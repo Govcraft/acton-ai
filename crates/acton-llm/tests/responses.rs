@@ -554,6 +554,38 @@ async fn a_sign_in_that_cannot_be_renewed_is_the_error() {
 }
 
 #[tokio::test]
+async fn a_refusal_from_the_model_is_its_answer_and_not_an_empty_reply() -> Result<(), LLMError> {
+    let rig = Rig::streaming(vec![
+        json!({"type": "response.created", "response": {"id": "resp_1"}}),
+        json!({"type": "response.refusal.delta", "delta": "I can't "}),
+        json!({"type": "response.refusal.delta", "delta": "help with that."}),
+        json!({"type": "response.refusal.done", "refusal": "I can't help with that."}),
+        completed(json!({"input_tokens": 4, "output_tokens": 6})),
+    ])
+    .await;
+    let messages = [Message::user("Do the thing")];
+
+    let events = rig.events(ClientRequest::new(&messages)).await?;
+
+    let said: String = events
+        .iter()
+        .filter_map(|event| match event {
+            LLMStreamEvent::Token { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(said, "I can't help with that.");
+    assert!(matches!(
+        events.last(),
+        Some(LLMStreamEvent::End {
+            stop_reason: StopReason::EndTurn,
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn sampling_the_route_does_not_take_is_refused_by_name_before_sending() {
     let rig = Rig::streaming(hello()).await;
     let messages = [Message::user("Hello")];
@@ -563,7 +595,7 @@ async fn sampling_the_route_does_not_take_is_refused_by_name_before_sending() {
         .events(ClientRequest::new(&messages).sampling(&sampling))
         .await
         .expect_err("temperature cannot be set here");
-    assert!(matches!(error.kind, LLMErrorKind::InvalidRequest { .. }));
+    assert!(matches!(error.kind, LLMErrorKind::InvalidConfig { .. }));
     let text = error.to_string();
     assert!(
         text.contains("`temperature`") && text.contains("chatgpt"),

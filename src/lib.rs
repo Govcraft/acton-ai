@@ -68,6 +68,8 @@ pub mod accounting;
 pub mod actor_host;
 pub mod agent;
 pub mod audit;
+#[cfg(any(feature = "tls-ring", feature = "fips"))]
+pub mod chatgpt;
 pub mod checkpoint;
 pub mod cli;
 pub mod clock;

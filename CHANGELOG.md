@@ -208,6 +208,31 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   in from the CLI is not part of this change.
 - `Message::reasoning_state` leaves room for reasoning a provider wants
   handed back between the rounds of a turn. Nothing fills it in yet.
+- `acton-ai login chatgpt` signs in with ChatGPT, so that a provider with
+  `type = "chatgpt"` sends its requests on your ChatGPT plan and needs no API
+  key. It opens your browser at OpenAI's sign-in page, waits for you to finish
+  there, and lists the models on your plan. `logout chatgpt` ends the session
+  at OpenAI and removes it from the machine. The sign-in is kept in the user
+  configuration folder (`~/.config/acton-ai/chatgpt` on Linux) in files only
+  you can read, and never in a config file, a log, a record or a receipt.
+  This is OpenAI's Sign in with ChatGPT for open-source apps that run on your
+  own machine; a paid or remotely hosted product built on acton-ai is not
+  covered by it. No other command opens a browser: a run that needs the
+  sign-in and finds none stops with the new exit code 10, `sign_in_required`.
+  See [Use your ChatGPT plan](docs/reference/providers.md#use-your-chatgpt-plan).
+- The `chatgpt` module is the same sign-in for an application built on the
+  library. `ChatGptApp::new(name, credential_folder)` names the app and where
+  it keeps its sign-in, `ActonAIBuilder::chatgpt` registers it, and
+  `ActonAI::chatgpt()` gives the service: `status`, `begin_sign_in` (returns
+  the address to open, so no terminal is needed), `sign_out` and `models`.
+  Nobody has to be signed in at launch. An app signs in as itself and keeps
+  its own credentials. A ChatGPT token is sent to OpenAI's API only: a
+  `base_url` on such a provider is refused at launch, since a configuration
+  file in a cloned repository could otherwise send the token elsewhere.
+- A ChatGPT plan that has run out and a sign-in that has ended do not count
+  against a provider's circuit breaker. `LLMError::is_account_state` tells
+  them apart from a provider that is failing. A refusal the model streams
+  on a ChatGPT plan is shown as its answer.
 - `[sandbox] enabled = false` turns the process sandbox off.
 - `run-job --record PATH`, or `record` under `[cli]`, writes a complete record
   of each run as JSON: every request and reply, every tool call and whether

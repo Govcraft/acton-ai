@@ -48,6 +48,35 @@ pub(crate) fn program_name() -> String {
     )
 }
 
+/// The app this CLI signs in to ChatGPT as, and where it keeps that
+/// sign-in: the user configuration folder, never a project's folder, so
+/// that it cannot end up in a repository.
+///
+/// Every copy of the CLI on a machine is the same app to OpenAI and
+/// shares the one sign-in.
+#[cfg(any(feature = "tls-ring", feature = "fips"))]
+pub(crate) fn chatgpt_app() -> Result<crate::chatgpt::ChatGptApp, error::CliError> {
+    let folder = crate::config::xdg_config_dir().ok_or_else(|| {
+        error::CliError::configuration(
+            "there is no user configuration folder to keep the ChatGPT sign-in in",
+        )
+    })?;
+    let app = crate::chatgpt::ChatGptApp::new("acton-ai", folder.join("chatgpt"));
+    // For this project's own tests, which sign in to a stand-in on this
+    // machine. An address that is neither OpenAI's nor local is refused
+    // when the sign-in starts.
+    Ok(match std::env::var(CHATGPT_STAND_IN_ENV) {
+        Ok(base) if !base.is_empty() => {
+            app.with_endpoints(crate::chatgpt::Endpoints::stand_in(&base))
+        }
+        _ => app,
+    })
+}
+
+/// Points the ChatGPT sign-in at a stand-in on this machine, for tests.
+#[cfg(any(feature = "tls-ring", feature = "fips"))]
+pub(crate) const CHATGPT_STAND_IN_ENV: &str = "ACTON_AI_CHATGPT_STAND_IN";
+
 /// The environment variable a launcher sets to the name its user types.
 pub(crate) const PROGRAM_NAME_ENV: &str = "ACTON_AI_PROGRAM_NAME";
 
@@ -198,6 +227,22 @@ pub enum Commands {
     )]
     Case(commands::eval::case::CaseArgs),
 
+    /// Sign in to use your ChatGPT plan instead of an API key.
+    #[command(
+        long_about = "Sign in with ChatGPT, so that a provider with `type = \"chatgpt\"` \
+                            sends its requests on your ChatGPT plan instead of an API key. \
+                            Opens your browser at OpenAI's sign-in page and waits for you to \
+                            finish there. The sign-in is kept in the user configuration \
+                            folder, readable by you only, and never in a config file.\n\n\
+                            This uses OpenAI's Sign in with ChatGPT for open-source apps that \
+                            run on your own machine. Requests count against your plan's \
+                            limits: see https://chatgpt.com/settings/usage."
+    )]
+    Login(commands::login::LoginArgs),
+
+    /// Sign out of ChatGPT on this machine.
+    Logout(commands::login::LogoutArgs),
+
     /// Manage persistent sessions (list, show, delete).
     Session(commands::session::SessionArgs),
 
@@ -328,7 +373,7 @@ pub async fn run(cli: Cli) -> i32 {
     let provider = cli.provider.as_deref();
 
     let result = match &cli.command {
-        Commands::Audit(_) | Commands::Status(_) | Commands::Pause(_) | Commands::Resume(_) | Commands::Drain(_) | Commands::Tick(_) | Commands::Init(_)
+        Commands::Audit(_) | Commands::Status(_) | Commands::Pause(_) | Commands::Resume(_) | Commands::Drain(_) | Commands::Tick(_) | Commands::Init(_) | Commands::Login(_) | Commands::Logout(_)
             if !cli.overrides.is_empty() => Err(error::CliError::request(
                 "--set and --unset require a runtime, config or session command. Use --file for audit or --socket for runtime controls.",
             )),
@@ -347,6 +392,8 @@ pub async fn run(cli: Cli) -> i32 {
             on_heap(|| commands::eval::execute(args, &output, source, provider, &cli.trust)).await
         }
         Commands::Case(args) => commands::eval::case::execute(args, &output, source),
+        Commands::Login(args) => on_heap(|| commands::login::login(args, &output)).await,
+        Commands::Logout(args) => on_heap(|| commands::login::logout(args, &output)).await,
         Commands::Session(args) => {
             on_heap(|| commands::session::execute(args, &output, source, provider)).await
         }

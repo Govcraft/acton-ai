@@ -1378,6 +1378,9 @@ impl NamedProviderConfig {
             "anthropic" => ProviderConfig::anthropic(&api_key).with_model(&self.model),
             "openai" => ProviderConfig::openai(&api_key).with_model(&self.model),
             "ollama" => ProviderConfig::ollama(&self.model),
+            // No key: the person signs in. A `base_url` is still applied
+            // below, and refused at launch unless it is OpenAI's or local.
+            "chatgpt" => ProviderConfig::chatgpt_plan(&self.model),
             _ => {
                 // Treat unknown types as OpenAI-compatible
                 let base_url = self

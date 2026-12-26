@@ -1,0 +1,552 @@
+//! Sign in with ChatGPT, end to end, against a stand-in for OpenAI's
+//! sign-in service on this machine.
+//!
+//! The stand-in enforces what OpenAI's documentation says the real service
+//! enforces: the registration client ID on a first sign-in, the PKCE proof
+//! at the token endpoint, a rotating refresh token that works once, and a
+//! signed ID token. The "browser" is an HTTP client that follows the
+//! redirect back to the app's address on 127.0.0.1.
+//!
+//! Nothing here reaches OpenAI.
+
+#![cfg(any(feature = "tls-ring", feature = "fips"))]
+
+mod chatgpt_stand_in;
+
+use acton_ai::chatgpt::{
+    AccessToken, ChatGpt, ChatGptApp, ChatGptErrorKind, Endpoints, SessionStatus, SignIn,
+};
+use acton_ai::clock::{EventTime, TimeSource};
+use acton_ai::llm::{ClientRequest, LLMClient, LLMErrorKind, LLMStreamEvent, ProviderConfig};
+use acton_ai::messages::Message;
+use acton_ai::prelude::ActorHost;
+use acton_reactive::prelude::*;
+use chatgpt_stand_in::{browse, Person, Refresh, Service, StandIn, ISSUED_CLIENT};
+use chrono::{Duration as ChronoDuration, Utc};
+use futures::StreamExt;
+use std::path::Path;
+use tempfile::TempDir;
+
+const APP_NAME: &str = "Stand-in Test App";
+/// The stand-in, an app pointed at it, and the folder its credentials are
+/// kept in.
+struct Rig {
+    stand_in: StandIn,
+    base: String,
+    dir: TempDir,
+    time: TimeSource,
+    runtime: ActorRuntime,
+    _host: ActorHost,
+}
+
+impl Rig {
+    async fn start() -> Self {
+        let stand_in = StandIn::start(APP_NAME).await;
+        let (host, runtime) = ActorHost::launch().await.expect("the actors start");
+        Self {
+            base: stand_in.base.clone(),
+            stand_in,
+            dir: tempfile::tempdir().unwrap(),
+            // Driven, starting now, so that a test can let an hour pass.
+            time: TimeSource::driven(EventTime::from_utc(Utc::now())),
+            runtime,
+            _host: host,
+        }
+    }
+
+    fn with<T>(&self, change: impl FnOnce(&mut Service) -> T) -> T {
+        self.stand_in.with(change)
+    }
+
+    /// The app as a fresh process would start it, on the same folder.
+    async fn app(&mut self) -> ChatGpt {
+        let app = ChatGptApp::new(APP_NAME, self.dir.path())
+            .with_endpoints(Endpoints::stand_in(&self.base))
+            .with_time_source(self.time.clone());
+        ChatGpt::start(&mut self.runtime, app)
+            .await
+            .expect("the sign-in service starts")
+    }
+
+    fn pass(&self, seconds: i64) {
+        let later = self.time.now().as_utc() + ChronoDuration::seconds(seconds);
+        self.time.advance_to(EventTime::from_utc(later)).unwrap();
+    }
+
+    fn config(&self) -> ProviderConfig {
+        ProviderConfig::chatgpt_plan("gpt-test").with_base_url(format!("{}/v1", self.base))
+    }
+
+    /// Everything saved in the credential folder, as text.
+    fn saved(&self) -> String {
+        fn read(dir: &Path, into: &mut String) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    read(&path, into);
+                } else {
+                    into.push_str(&std::fs::read_to_string(&path).unwrap_or_default());
+                }
+            }
+        }
+        let mut all = String::new();
+        read(self.dir.path(), &mut all);
+        all
+    }
+
+    async fn stop(mut self) {
+        self.runtime.shutdown_all().await.unwrap();
+    }
+}
+
+/// The person opens the page and the app waits for them, at once.
+async fn complete(
+    sign_in: SignIn,
+) -> Result<acton_ai::chatgpt::AccountStatus, acton_ai::chatgpt::ChatGptError> {
+    let url = sign_in.url().to_owned();
+    let (outcome, _page) = tokio::join!(sign_in.finished(), browse(&url));
+    outcome
+}
+
+async fn signed_in(rig: &mut Rig) -> ChatGpt {
+    let chatgpt = rig.app().await;
+    complete(chatgpt.begin_sign_in().await.unwrap())
+        .await
+        .expect("the sign-in succeeds");
+    chatgpt
+}
+
+async fn current(chatgpt: &ChatGpt) -> Result<String, LLMErrorKind> {
+    chatgpt
+        .access_tokens()
+        .current()
+        .await
+        .map(|token| token.expose().to_owned())
+        .map_err(|error| error.kind)
+}
+
+fn account(status: &SessionStatus) -> &acton_ai::chatgpt::AccountStatus {
+    status.account.as_ref().expect("a saved account")
+}
+
+#[tokio::test]
+async fn nobody_signed_in_is_a_state_and_not_a_failure() {
+    let mut rig = Rig::start().await;
+    let chatgpt = rig.app().await;
+
+    let status = chatgpt.status().await.unwrap();
+    assert_eq!(status.account, None);
+    assert!(!status.can_use_plan());
+    assert!(matches!(
+        current(&chatgpt).await,
+        Err(LLMErrorKind::SignInRequired { .. })
+    ));
+    let out = chatgpt.sign_out().await.unwrap();
+    assert!(!out.was_signed_in);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_first_sign_in_registers_the_app_and_keeps_what_it_was_issued() {
+    let mut rig = Rig::start().await;
+    let chatgpt = rig.app().await;
+
+    let account = complete(chatgpt.begin_sign_in().await.unwrap())
+        .await
+        .expect("the sign-in succeeds");
+
+    assert_eq!(account.email.as_deref(), Some("user-1@example.com"));
+    assert!(account.signed_in && account.plan_enabled && account.first_time);
+    assert!(chatgpt.status().await.unwrap().can_use_plan());
+    assert_eq!(current(&chatgpt).await.unwrap(), "access-2");
+
+    let first = rig.with(|service| service.authorize_queries[0].clone());
+    assert_eq!(first["client_id"], "dynamic_agent_client");
+    assert!(!first.contains_key("id_token_hint"));
+    let saved = rig.saved();
+    assert!(
+        saved.contains(ISSUED_CLIENT),
+        "the issued client ID is kept"
+    );
+    assert!(
+        !saved.contains("dynamic_agent_client"),
+        "the registration client ID is never saved"
+    );
+    rig.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn credentials_are_readable_by_their_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    fn check(dir: &Path) {
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(dir), 0o700, "{}", dir.display());
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                check(&path);
+            } else {
+                assert_eq!(mode(&path), 0o600, "{}", path.display());
+            }
+        }
+    }
+    let mut rig = Rig::start().await;
+    let chatgpt = signed_in(&mut rig).await;
+    // A renewal rewrites the account file.
+    let old = AccessToken::new(current(&chatgpt).await.unwrap());
+    chatgpt.access_tokens().replace(&old).await.unwrap();
+
+    check(rig.dir.path());
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_restart_keeps_the_sign_in_and_signs_in_again_as_the_same_registration() {
+    let mut rig = Rig::start().await;
+    let token = current(&signed_in(&mut rig).await).await.unwrap();
+
+    let restarted = rig.app().await;
+    let status = restarted.status().await.unwrap();
+    assert!(status.can_use_plan());
+    assert_eq!(current(&restarted).await.unwrap(), token);
+
+    complete(restarted.begin_sign_in().await.unwrap())
+        .await
+        .expect("signing in again succeeds");
+    let again = rig.with(|service| service.authorize_queries[1].clone());
+    assert_eq!(again["client_id"], ISSUED_CLIENT);
+    assert!(again.contains_key("id_token_hint"));
+    assert_eq!(again["login_hint"], "user-1@example.com");
+    assert!(!again.contains_key("agent_name_hint"));
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_refused_token_is_renewed_once_for_everyone_waiting() {
+    let mut rig = Rig::start().await;
+    let chatgpt = signed_in(&mut rig).await;
+    let refused = AccessToken::new(current(&chatgpt).await.unwrap());
+    let tokens = chatgpt.access_tokens();
+
+    let (a, b, c) = tokio::join!(
+        tokens.replace(&refused),
+        tokens.replace(&refused),
+        tokens.replace(&refused)
+    );
+
+    let renewed = a.unwrap().expose().to_owned();
+    assert_ne!(renewed, refused.expose());
+    assert_eq!(b.unwrap().expose(), renewed);
+    assert_eq!(c.unwrap().expose(), renewed);
+    assert_eq!(rig.with(|service| service.refreshes), 1);
+    assert_eq!(current(&chatgpt).await.unwrap(), renewed);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn an_expired_token_is_renewed_before_it_is_handed_out() {
+    let mut rig = Rig::start().await;
+    let chatgpt = signed_in(&mut rig).await;
+    let first = current(&chatgpt).await.unwrap();
+
+    rig.pass(2 * 3600);
+
+    let second = current(&chatgpt).await.unwrap();
+    assert_ne!(second, first);
+    assert_eq!(
+        rig.with(|service| service.access_token.clone()),
+        Some(second)
+    );
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn another_process_that_already_renewed_is_followed_not_raced() {
+    let mut rig = Rig::start().await;
+    let one = signed_in(&mut rig).await;
+    let two = rig.app().await;
+    let shared = AccessToken::new(current(&one).await.unwrap());
+
+    let renewed = one.access_tokens().replace(&shared).await.unwrap();
+    // The second one still holds the old tokens in memory. Using its old
+    // refresh token would end the session for both.
+    let followed = two.access_tokens().replace(&shared).await.unwrap();
+
+    assert_eq!(followed.expose(), renewed.expose());
+    assert_eq!(rig.with(|service| service.refreshes), 1);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_sign_in_that_ended_asks_for_a_new_one_and_keeps_the_registration() {
+    let mut rig = Rig::start().await;
+    let chatgpt = signed_in(&mut rig).await;
+    let refused = AccessToken::new(current(&chatgpt).await.unwrap());
+    rig.with(|service| service.refresh = Refresh::SessionOver);
+
+    let error = chatgpt.access_tokens().replace(&refused).await.unwrap_err();
+
+    assert!(matches!(error.kind, LLMErrorKind::SignInRequired { .. }));
+    let status = chatgpt.status().await.unwrap();
+    assert!(!account(&status).signed_in);
+    let saved = rig.saved();
+    assert!(!saved.contains("access-") && !saved.contains("refresh-"));
+    assert!(saved.contains(ISSUED_CLIENT));
+    // It does not keep asking the service with a token that is over.
+    assert!(current(&chatgpt).await.is_err());
+    assert_eq!(rig.with(|service| service.refreshes), 1);
+
+    rig.with(|service| service.refresh = Refresh::Works);
+    complete(chatgpt.begin_sign_in().await.unwrap())
+        .await
+        .unwrap();
+    let again = rig.with(|service| service.authorize_queries[1].clone());
+    assert_eq!(again["client_id"], ISSUED_CLIENT);
+    assert!(chatgpt.status().await.unwrap().can_use_plan());
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_renewal_that_fails_for_now_leaves_a_working_token_in_use() {
+    let mut rig = Rig::start().await;
+    let chatgpt = signed_in(&mut rig).await;
+    let token = current(&chatgpt).await.unwrap();
+    rig.with(|service| service.refresh = Refresh::Unavailable);
+
+    // Half a minute left: due for renewal, and still good.
+    rig.pass(3600 - 30);
+    assert_eq!(current(&chatgpt).await.unwrap(), token);
+    assert!(chatgpt.status().await.unwrap().can_use_plan());
+
+    // Once it has expired there is nothing to hand out, and the person is
+    // still signed in: the service may be back in a minute.
+    rig.pass(60);
+    assert!(matches!(
+        current(&chatgpt).await,
+        Err(LLMErrorKind::Network { .. })
+    ));
+    assert!(account(&chatgpt.status().await.unwrap()).signed_in);
+
+    rig.with(|service| service.refresh = Refresh::Works);
+    assert_ne!(current(&chatgpt).await.unwrap(), token);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn signing_out_ends_the_session_at_the_service_and_clears_this_machine() {
+    let mut rig = Rig::start().await;
+    let chatgpt = signed_in(&mut rig).await;
+
+    let out = chatgpt.sign_out().await.unwrap();
+
+    assert!(out.was_signed_in && out.revoked);
+    assert_eq!(rig.with(|service| service.revoked.clone()), ["refresh-2"]);
+    let saved = rig.saved();
+    assert!(!saved.contains("access-") && !saved.contains("refresh-"));
+    assert!(saved.contains(ISSUED_CLIENT), "the registration is kept");
+    assert!(matches!(
+        current(&chatgpt).await,
+        Err(LLMErrorKind::SignInRequired { .. })
+    ));
+    assert!(!rig.app().await.status().await.unwrap().can_use_plan());
+    assert!(!chatgpt.sign_out().await.unwrap().was_signed_in);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn declining_in_the_browser_signs_nobody_in() {
+    let mut rig = Rig::start().await;
+    rig.with(|service| service.person = Person::Declines);
+    let chatgpt = rig.app().await;
+
+    let error = complete(chatgpt.begin_sign_in().await.unwrap())
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.kind, ChatGptErrorKind::Declined);
+    assert_eq!(chatgpt.status().await.unwrap().account, None);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_callback_that_is_not_this_attempts_is_ignored() {
+    let mut rig = Rig::start().await;
+    let chatgpt = rig.app().await;
+    let sign_in = chatgpt.begin_sign_in().await.unwrap();
+    let url = url::Url::parse(sign_in.url()).unwrap();
+    let callback = url
+        .query_pairs()
+        .find(|(name, _)| name == "redirect_uri")
+        .map(|(_, value)| value.into_owned())
+        .unwrap();
+
+    // Someone else on this machine guesses the address.
+    let forged = format!("{callback}?code=stolen&state=not-ours&client_id=oaiapp_evil");
+    let page = browse(&forged).await;
+    assert!(!page.is_empty());
+    assert_eq!(
+        rig.with(|service| service.issued),
+        0,
+        "no code was exchanged"
+    );
+
+    // The real answer still gets through afterwards.
+    let account = complete(sign_in).await.expect("the real sign-in succeeds");
+    assert!(account.signed_in);
+    assert!(rig.saved().contains(ISSUED_CLIENT));
+    assert!(!rig.saved().contains("oaiapp_evil"));
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn an_id_token_for_another_attempt_signs_nobody_in() {
+    let mut rig = Rig::start().await;
+    rig.with(|service| service.wrong_nonce = true);
+    let chatgpt = rig.app().await;
+
+    let error = complete(chatgpt.begin_sign_in().await.unwrap())
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error.kind, ChatGptErrorKind::IdToken { .. }));
+    assert_eq!(chatgpt.status().await.unwrap().account, None);
+    assert!(!rig.saved().contains("access-"));
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_sign_in_without_plan_permission_makes_no_requests() {
+    let mut rig = Rig::start().await;
+    rig.with(|service| service.person = Person::ApprovesWithoutPlan);
+    let chatgpt = rig.app().await;
+
+    let account = complete(chatgpt.begin_sign_in().await.unwrap())
+        .await
+        .expect("the person did sign in");
+
+    assert!(account.signed_in && !account.plan_enabled);
+    assert!(!chatgpt.status().await.unwrap().can_use_plan());
+    assert!(matches!(
+        current(&chatgpt).await,
+        Err(LLMErrorKind::SignInRequired { .. })
+    ));
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn signing_in_again_as_someone_else_is_refused() {
+    let mut rig = Rig::start().await;
+    let chatgpt = signed_in(&mut rig).await;
+    let token = current(&chatgpt).await.unwrap();
+    rig.with(|service| service.subject = "user-2".into());
+
+    let error = complete(chatgpt.begin_sign_in().await.unwrap())
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.kind, ChatGptErrorKind::AccountMismatch);
+    let status = chatgpt.status().await.unwrap();
+    assert_eq!(
+        account(&status).email.as_deref(),
+        Some("user-1@example.com")
+    );
+    assert_eq!(current(&chatgpt).await.unwrap(), token);
+
+    // Asked for by name, another account registers apart from the first.
+    complete(chatgpt.begin_sign_in_as_another_account().await.unwrap())
+        .await
+        .expect("the other account signs in");
+    let status = chatgpt.status().await.unwrap();
+    assert_eq!(
+        account(&status).email.as_deref(),
+        Some("user-2@example.com")
+    );
+    let last = rig.with(|service| service.authorize_queries.last().cloned().unwrap());
+    assert_eq!(last["client_id"], "dynamic_agent_client");
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_cancelled_sign_in_closes_its_address() {
+    let mut rig = Rig::start().await;
+    let chatgpt = rig.app().await;
+    let sign_in = chatgpt.begin_sign_in().await.unwrap();
+    let url = sign_in.url().to_owned();
+
+    sign_in.cancel().await;
+
+    // The stand-in redirects to an address nobody listens on any more.
+    assert!(reqwest::get(&url).await.is_err());
+    assert_eq!(chatgpt.status().await.unwrap().account, None);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_chat_round_is_sent_with_the_sign_ins_token_and_survives_a_renewal() {
+    let mut rig = Rig::start().await;
+    let chatgpt = signed_in(&mut rig).await;
+    let client = chatgpt.client(&rig.config()).expect("a client");
+    let messages = [Message::user("Say hello")];
+    let text = |events: Vec<LLMStreamEvent>| -> String {
+        events
+            .into_iter()
+            .filter_map(|event| match event {
+                LLMStreamEvent::Token { text } => Some(text),
+                _ => None,
+            })
+            .collect()
+    };
+    let round = || async {
+        let stream = client
+            .send_streaming_request(ClientRequest::new(&messages))
+            .await?;
+        let events: Vec<_> = stream.collect().await;
+        events.into_iter().collect::<Result<Vec<_>, _>>()
+    };
+
+    assert_eq!(text(round().await.unwrap()), "Hello from the plan.");
+
+    // The service stops accepting the token early. The client asks the
+    // session for another and sends the round again, once.
+    let stale = rig.with(|service| service.access_token.replace("rotated-elsewhere".into()));
+    assert_eq!(text(round().await.unwrap()), "Hello from the plan.");
+    let bearers = rig.with(|service| service.bearers.clone());
+    assert_eq!(bearers.len(), 3);
+    assert_eq!(Some(&bearers[1]), stale.as_ref());
+    assert_ne!(bearers[2], bearers[1]);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_token_is_never_sent_to_an_address_that_is_not_openais() {
+    let mut rig = Rig::start().await;
+    let chatgpt = signed_in(&mut rig).await;
+
+    let elsewhere =
+        ProviderConfig::chatgpt_plan("gpt-test").with_base_url("https://example.com/v1");
+    let Err(error) = chatgpt.client(&elsewhere) else {
+        panic!("a token would be sent to example.com");
+    };
+    assert!(error.to_string().contains("example.com"), "{error}");
+
+    let plain = ProviderConfig::chatgpt_plan("gpt-test").with_base_url("http://api.openai.com/v1");
+    assert!(chatgpt.client(&plain).is_err(), "not without TLS");
+    // Not to a proxy on this machine either: only to the API the sign-in
+    // is for.
+    let proxy = ProviderConfig::chatgpt_plan("gpt-test").with_base_url("http://127.0.0.1:9/v1");
+    assert!(chatgpt.client(&proxy).is_err());
+    assert!(chatgpt.client(&rig.config()).is_ok());
+    assert!(chatgpt
+        .client(&ProviderConfig::chatgpt_plan("gpt-test"))
+        .is_ok());
+
+    let app = ChatGptApp::new(APP_NAME, rig.dir.path())
+        .with_endpoints(Endpoints::stand_in("https://auth.example.com"));
+    let refused = ChatGpt::start(&mut rig.runtime, app).await.err();
+    assert!(matches!(
+        refused.map(|error| error.kind),
+        Some(ChatGptErrorKind::Endpoint { .. })
+    ));
+    rig.stop().await;
+}
