@@ -474,6 +474,61 @@ fn same_text(one: &str, other: &str) -> bool {
     one.to_lowercase() == other.to_lowercase()
 }
 
+/// Words that carry none of what a fact says: who is speaking, and the
+/// small words around it. "We always test with cargo nextest" and "The
+/// user always tests with cargo nextest" differ only in these.
+const FILLER: [&str; 24] = [
+    "a", "an", "the", "i", "we", "you", "they", "user", "team", "our", "my", "your", "their", "is",
+    "are", "be", "to", "of", "that", "this", "it", "in", "on", "for",
+];
+
+/// Words that turn a fact into its opposite.
+const NEGATIONS: [&str; 5] = ["not", "never", "no", "without", "cannot"];
+
+/// The least words of substance a fact needs before it can be called
+/// nearly the same as another. Two short facts share words by chance.
+const NEAR_MIN_WORDS: usize = 3;
+
+/// What a fact says, as the set of its words of substance: lowercase,
+/// without [`FILLER`], and without a plural or third-person `s`.
+fn substance(text: &str) -> std::collections::BTreeSet<String> {
+    text.to_lowercase()
+        .replace("n't", " not")
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty() && !FILLER.contains(word))
+        .map(|word| match word.strip_suffix('s') {
+            Some(stem) if stem.len() >= 3 && !stem.ends_with('s') => stem.to_string(),
+            _ => word.to_string(),
+        })
+        .collect()
+}
+
+/// Whether two facts say nearly the same in other words: at least four in
+/// five of their words of substance are shared.
+///
+/// A model asked to remember something it was already told tends to save
+/// it again in a slightly different sentence, and a project's facts fill
+/// with copies. This is what tells a save tool to point at the fact that
+/// is there. It errs toward "different": facts that differ in a number or
+/// in a "not" are different, and so are facts too short to judge. Facts
+/// with the same text are not "nearly" the same; see [`save_fact`].
+#[must_use]
+pub fn says_nearly_the_same(one: &str, other: &str) -> bool {
+    let (one, other) = (substance(one), substance(other));
+    if one.len().min(other.len()) < NEAR_MIN_WORDS {
+        return false;
+    }
+    let apart = one
+        .symmetric_difference(&other)
+        .any(|word| NEGATIONS.contains(&word.as_str()) || word.chars().any(|c| c.is_ascii_digit()));
+    if apart {
+        return false;
+    }
+    let shared = one.intersection(&other).count();
+    let all = one.union(&other).count();
+    shared * 5 >= all * 4
+}
+
 /// A reference as typed, without the decoration it tends to arrive in: the
 /// brackets a list shows it in, a `#`, or surrounding space.
 fn bare_reference(reference: &str) -> String {
@@ -1711,6 +1766,51 @@ mod tests {
         assert_eq!(saved.fact.revision, 1);
         assert_eq!(saved.fact.updated_at, None);
         assert_eq!(list_facts(&conn, "/work/api").await.unwrap(), [saved.fact]);
+    }
+
+    #[test]
+    fn the_same_fact_in_other_words_is_nearly_the_same() {
+        for (one, other) in [
+            (
+                "The user always tests with cargo nextest",
+                "We always test with cargo nextest",
+            ),
+            (
+                "Releases are cut from the main branch",
+                "The release is cut from main branch.",
+            ),
+            (
+                "I prefer tabs over spaces in Makefiles",
+                "The user prefers tabs over spaces in Makefiles",
+            ),
+        ] {
+            assert!(says_nearly_the_same(one, other), "{one} / {other}");
+        }
+    }
+
+    #[test]
+    fn facts_that_differ_in_what_they_say_are_not_nearly_the_same() {
+        for (one, other) in [
+            // The opposite.
+            (
+                "We always test with cargo nextest",
+                "We don't always test with cargo nextest",
+            ),
+            // Another number.
+            (
+                "The API listens on port 8080",
+                "The API listens on port 8081",
+            ),
+            // Another thing.
+            (
+                "We always test with cargo nextest",
+                "We always lint with cargo clippy",
+            ),
+            // Too short to judge.
+            ("Use tabs", "We use tabs"),
+        ] {
+            assert!(!says_nearly_the_same(one, other), "{one} / {other}");
+        }
     }
 
     #[tokio::test]

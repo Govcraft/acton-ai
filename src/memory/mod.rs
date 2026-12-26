@@ -130,8 +130,8 @@ pub use fact_store::{
     UpdateFact,
 };
 pub use fact_tools::{
-    MemoryTools, MEMORY_FORGET_TOOL, MEMORY_SAVE_TOOL, MEMORY_SEARCH_TOOL, MEMORY_UPDATE_TOOL,
-    MEMORY_WRITE_TOOLS,
+    changed_nothing, MemoryTools, MEMORY_FORGET_TOOL, MEMORY_SAVE_TOOL, MEMORY_SEARCH_TOOL,
+    MEMORY_UPDATE_TOOL, MEMORY_WRITE_TOOLS,
 };
 pub use facts::{
     Fact, FactAction, FactAuthor, FactChange, FactError, FactEvent, FactOrigin, FactSource,
