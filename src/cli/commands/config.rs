@@ -58,6 +58,9 @@ struct ConfigReport {
     db_path: String,
     default_provider: DefaultProviderInfo,
     config: ActonAIConfig,
+    /// Settings of the folder's own file that are held back until the
+    /// person agrees to it. They are not in `config`.
+    held_back: Vec<crate::cli::project_config::Held>,
 }
 
 const SCHEMA_VERSION: u32 = 1;
@@ -84,7 +87,7 @@ fn build_report(
     provider_override: Option<&str>,
 ) -> Result<ConfigReport, CliError> {
     let search = config::search_paths();
-    let (config, resolved) = source.load()?;
+    let (config, resolved, held_back) = source.listed()?;
     let cfg = scrub_secrets(config);
     let db_path = resolve_db_path(source.explicit, &cfg);
 
@@ -110,6 +113,7 @@ fn build_report(
             cli_override: provider_override.map(str::to_string),
         },
         config: cfg,
+        held_back,
     })
 }
 
@@ -211,6 +215,12 @@ fn write_plain(output: &OutputWriter, report: &ConfigReport) -> Result<(), CliEr
         .unwrap_or_else(|| "<none — using built-in defaults>".to_string());
     output.write_line(&format!("Config file:      {cfg_path}"))?;
     output.write_line(&format!("Database path:    {}", report.db_path))?;
+    if !report.held_back.is_empty() {
+        output.write_line("")?;
+        output.write_line(&crate::cli::project_config::note_for_a_listing(
+            &report.held_back,
+        ))?;
+    }
 
     output.write_line("")?;
     output.write_line("Search paths (first match wins):")?;

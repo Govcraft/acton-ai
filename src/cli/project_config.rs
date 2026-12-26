@@ -59,7 +59,7 @@ pub(crate) const FLAG: &str = "--trust-project-config";
 pub(crate) const ENV: &str = "ACTON_AI_TRUST_PROJECT_CONFIG";
 
 /// One setting that was held back.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct Held {
     /// The key in the file, such as `mcp_servers.build`.
     pub key: String,
@@ -694,6 +694,17 @@ pub(crate) fn refusal(held: &[Held]) -> String {
         "./{LOCAL_NAME} in this folder has settings you have not agreed to, so nothing was \
          run:\n{}\nStart `acton-ai chat` in this folder to read and accept them, pass {FLAG} \
          (or set {ENV}=1) to accept them for this run, or name the file with --config.",
+        describe(held)
+    )
+}
+
+/// What a listing says under its settings when some were held back: each
+/// one, and how to accept them.
+pub(crate) fn note_for_a_listing(held: &[Held]) -> String {
+    format!(
+        "Held back until you agree to ./{LOCAL_NAME} (not in use, and not shown above):\n{}\n\
+         Start `acton-ai chat` in this folder to read and accept them, or pass {FLAG} to \
+         accept them for one run.",
         describe(held)
     )
 }
