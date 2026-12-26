@@ -382,13 +382,20 @@ fn said_lines(said: &str, width: usize, colors: bool) -> Vec<String> {
         .collect()
 }
 
-/// What a launch says while the chat waits for it.
-fn launch_text(event: &crate::launch::LaunchEvent) -> &str {
+/// What a launch says while the chat waits for it, and `None` for what
+/// the chat keeps to itself.
+///
+/// That an MCP server is started without a key of ours is true of every
+/// local server whenever a key is in the environment, and most servers
+/// never need one. It is not said at the top of every chat: it comes with
+/// the error when such a server does not start or its first call fails.
+fn launch_text(event: &crate::launch::LaunchEvent) -> Option<&str> {
     use crate::launch::LaunchEvent;
     match event {
         LaunchEvent::Waiting { text, .. }
         | LaunchEvent::Notice { text, .. }
-        | LaunchEvent::Safeguard { text } => text,
+        | LaunchEvent::Safeguard { text } => Some(text),
+        LaunchEvent::McpNotice { .. } => None,
     }
 }
 
@@ -396,7 +403,10 @@ fn launch_text(event: &crate::launch::LaunchEvent) -> &str {
 /// a local server is still loading the model, or what context window the
 /// model ended up with. Without this the same words come as a log line.
 pub fn print_launch(event: &crate::launch::LaunchEvent) {
-    for line in said_lines(launch_text(event), window().0, OutputWriter::use_colors()) {
+    let Some(text) = launch_text(event) else {
+        return;
+    };
+    for line in said_lines(text, window().0, OutputWriter::use_colors()) {
         eprintln!("{line}");
     }
 }
@@ -767,7 +777,7 @@ mod tests {
             model: "qwen3".to_string(),
             text: "Waiting for the server to load the model, which can take a minute.".to_string(),
         };
-        let text = launch_text(&waiting);
+        let text = launch_text(&waiting).expect("a wait is said");
         let lines = said_lines(text, 40, false);
         assert!(lines.len() > 1);
         assert!(lines.iter().all(|line| line.width() <= 40), "{lines:?}");
@@ -778,6 +788,12 @@ mod tests {
             provider: "ollama".to_string(),
             text: "A smaller window was loaded.".to_string(),
         };
-        assert_eq!(launch_text(&notice), "A smaller window was loaded.");
+        assert_eq!(launch_text(&notice), Some("A smaller window was loaded."));
+
+        let kept_back = LaunchEvent::McpNotice {
+            server: "docs".to_string(),
+            text: "MCP server 'docs' is started without A_KEY.".to_string(),
+        };
+        assert_eq!(launch_text(&kept_back), None);
     }
 }

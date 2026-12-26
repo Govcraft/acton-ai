@@ -13,7 +13,7 @@ use crate::cli::project::Project;
 use crate::cli::project_memory::ProjectMemory;
 use crate::cli::runtime::CliRuntime;
 use crate::cli::settings::keeper::{self, Reach};
-use crate::cli::settings::{self, Flags, Launch, Running, Source};
+use crate::cli::settings::{self, Flags, Launch, Ready, Relist, Running, Source};
 use crate::cli::trust::{Trust, TrustArgs};
 use crate::cli::ConfigSource;
 use crate::conversation::DEFAULT_SYSTEM_PROMPT;
@@ -196,6 +196,13 @@ pub async fn execute<'a>(
             crate::cli::chat_ui::start_on_an_empty_window();
         }
     }
+    // Where each provider's requests go, read while the configuration is
+    // still here: a session whose provider is gone needs it below.
+    let hosts: Vec<(String, Option<String>)> = config
+        .providers
+        .iter()
+        .map(|(name, provider)| (name.clone(), settings::hosted_at(provider)))
+        .collect();
     let rt = CliRuntime::from_config_with(
         config,
         source.explicit,
@@ -259,6 +266,61 @@ pub async fn execute<'a>(
     // this command's flags and over the configuration.
     let remembered = chat_session::remembered(&store, &opened.name).await?;
     let sampling = remembered.under(args.sampling.params(args.extra_body.as_ref()));
+    // A session that was moved to another provider reopens on it, unless
+    // this command names one. A provider the configuration no longer has
+    // cannot answer, and the chat says so.
+    let own_provider = remembered
+        .provider
+        .clone()
+        .filter(|_| provider_override.is_none());
+    let gone = own_provider
+        .as_deref()
+        .filter(|name| !rt.ai.has_provider(name));
+    if let Some(name) = gone {
+        // The conversation stayed on this machine or the person's own
+        // network, and the provider that would answer now is elsewhere.
+        // Nothing is sent there on the strength of a default.
+        let default = rt.ai.default_provider_name();
+        let elsewhere = hosts.iter().find(|(of, _)| of == default).map_or_else(
+            || Some("a hosted service".to_string()),
+            |(_, at)| at.clone(),
+        );
+        if let (None, Some(host)) = (&remembered.provider_hosted_at, elsewhere) {
+            let program = crate::cli::program_name();
+            return Err(CliError::configuration(format!(
+                "session '{}' was on the provider '{name}', which the configuration no longer \
+                 has. The default provider, '{default}', would send this conversation to \
+                 {host}, and until now it stayed on this machine or your own network. Nothing \
+                 was sent. Name the provider to use: `{program} chat --session {} --provider \
+                 NAME`. `/model NAME` in the chat then keeps the session there.",
+                opened.name, opened.name
+            )));
+        }
+    }
+    let moved_note = gone.map(|name| {
+        format!(
+            "This session was on the provider '{name}', which the configuration no longer \
+             has. It is on '{}' now.",
+            rt.ai.default_provider_name()
+        )
+    });
+    let own_provider = own_provider.filter(|name| rt.ai.has_provider(name));
+    // A chat that reopens on a provider other than the configuration's
+    // says which, so that nobody takes one model's answers for another's.
+    let moved_note = moved_note.or_else(|| {
+        let own = own_provider.as_deref()?;
+        (own != rt.ai.default_provider_name()).then(|| {
+            format!(
+                "This session is on '{own}' ({}), where /model put it. Your configuration's \
+                 default is '{}'.",
+                rt.ai.provider_model(own).unwrap_or(own),
+                rt.ai.default_provider_name()
+            )
+        })
+    });
+    let provider = own_provider
+        .clone()
+        .unwrap_or_else(|| rt.ai.default_provider_name().to_string());
     let passed_over = !opened.open_elsewhere.is_empty();
     let which_chat_note = chat_session::which_chat_note(&opened, &crate::cli::program_name());
     let unprotected_note = unprotected.map(|why| {
@@ -332,7 +394,6 @@ pub async fn execute<'a>(
     // files, the facts are read fresh on every run and never stored with
     // the session, so one that is corrected or forgotten is gone from the
     // next start.
-    let provider = rt.ai.default_provider_name().to_string();
     let window = rt.ai.context_window_for(&provider);
     let window_tokens = window.map(|window| window.config().max_tokens);
     let memory_wanted = !(args.no_memory || defaults.memory == Some(false));
@@ -381,40 +442,61 @@ pub async fn execute<'a>(
         }
     }
     let conv = conv.build().await;
+    if let Some(own) = &own_provider {
+        conv.set_provider(own.clone()).await?;
+    }
 
     // The settings keeper owns what `/settings` shows and changes. It is
     // told how to reach the two actors a change can take effect in at
     // once: the approval desk and this conversation.
     let keeper = match &listed {
         Some((config, origins, provider_from)) => {
-            let provider = rt.ai.default_provider_name();
-            let running = Running {
-                approval: trust.approval,
-                sandboxed: rt.ai.sandbox_config().is_some(),
-                workspace: trust.workspace.clone(),
-                workspace_flag: flags.workspace,
-                window: rt
-                    .ai
-                    .context_window_for(provider)
-                    .map(|window| window.config().max_tokens)
-                    .zip(rt.ai.context_window_source(provider)),
-                summaries: rt.ai.compaction().is_some(),
-                tool_rounds: rt.ai.default_max_tool_rounds(),
-                session: session_name.clone(),
-                session_source,
-                remembered,
+            let ready: Vec<Ready> = rt
+                .ai
+                .provider_names()
+                .map(|name| Ready {
+                    name: name.to_string(),
+                    window: rt
+                        .ai
+                        .context_window_for(name)
+                        .map(|window| window.config().max_tokens)
+                        .zip(rt.ai.context_window_source(name)),
+                    summaries: rt.ai.compaction_for(name).is_some(),
+                })
+                .collect();
+            let relist = Relist {
+                config: config.clone(),
+                origins: origins.clone(),
+                approval_flag: flags.approval,
+                flags: Flags {
+                    effort: args.sampling.reasoning_effort,
+                    temperature: args.sampling.temperature,
+                    max_tokens: args.sampling.max_tokens,
+                },
+                provider_from: *provider_from,
+                running: Running {
+                    approval: trust.approval,
+                    sandboxed: rt.ai.sandbox_config().is_some(),
+                    workspace: trust.workspace.clone(),
+                    workspace_flag: flags.workspace,
+                    window: None,
+                    summaries: false,
+                    tool_rounds: rt.ai.default_max_tool_rounds(),
+                    session: session_name.clone(),
+                    session_source,
+                    remembered: remembered.clone(),
+                    windows: Vec::new(),
+                },
+                ready,
             };
+            let running = relist.on(&provider);
             let sheet = settings::sheet(
                 Launch {
                     config,
                     origins,
                     provider_flag: provider_override,
                     approval_flag: flags.approval,
-                    flags: Flags {
-                        effort: args.sampling.reasoning_effort,
-                        temperature: args.sampling.temperature,
-                        max_tokens: args.sampling.max_tokens,
-                    },
+                    flags: relist.flags,
                     provider_from: *provider_from,
                 },
                 Some(&running),
@@ -429,6 +511,7 @@ pub async fn execute<'a>(
                     name: session_name.clone(),
                     remembered,
                 }),
+                relist: Some(relist),
             };
             let mut runtime = rt.ai.runtime().clone();
             Some(keeper::start(&mut runtime, sheet, reach).await)
@@ -451,6 +534,10 @@ pub async fn execute<'a>(
             }
             if let Some(note) = &unprotected_note {
                 tracing::warn!("{note}");
+            }
+            // Which provider answers is not what the configuration says.
+            if let Some(note) = moved_note.as_deref().filter(|_| !output.is_quiet()) {
+                output.status(note)?;
             }
             // Single-shot mode: send one message and output response
             let content = super::message_with_images(&msg, &args.images)?;
@@ -558,7 +645,7 @@ pub async fn execute<'a>(
             // per-session history, slash commands, styled labels + spinner.
             let history_path = crate::cli::chat_ui::history_path_for_session(&session_name);
             let theme = crate::cli::chat_ui::style::Theme::resolve();
-            let provider_name = rt.ai.default_provider_name().to_string();
+            let provider_name = provider.clone();
             let provider_count = rt.ai.provider_names().count();
             let banner_info = crate::cli::chat_ui::banner::BannerInfo {
                 session: &session_name,
@@ -575,7 +662,10 @@ pub async fn execute<'a>(
             if let Some(note) = earlier_chat_note.as_deref().filter(|_| !output.is_quiet()) {
                 output.status(&format!("{}{note}{}", theme.dim_open, theme.dim_close))?;
             }
-            for note in [&which_chat_note, &unprotected_note].into_iter().flatten() {
+            for note in [&which_chat_note, &unprotected_note, &moved_note]
+                .into_iter()
+                .flatten()
+            {
                 if !output.is_quiet() {
                     output.status(&format!("{}{note}{}", theme.dim_open, theme.dim_close))?;
                 }
@@ -619,6 +709,15 @@ pub async fn execute<'a>(
                 approvals: rt.approvals().cloned(),
                 settings: keeper.clone().map(|keeper| {
                     crate::cli::chat_ui::SettingsDesk::new(keeper, rt.ai.sandbox_config().is_some())
+                        .with_models(
+                            rt.ai
+                                .provider_names()
+                                .map(|name| {
+                                    let model = rt.ai.provider_model(name).unwrap_or(name);
+                                    (name.to_string(), model.to_string())
+                                })
+                                .collect(),
+                        )
                 }),
                 facts: crate::cli::chat_ui::Facts {
                     session: session_name.clone(),

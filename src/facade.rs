@@ -238,6 +238,8 @@ pub(crate) struct ActonAIInner {
     >,
     /// What the launch announced about each provider's window.
     launch_notices: HashMap<String, Vec<String>>,
+    /// What the launch announced about how each MCP server is started.
+    mcp_launch_notices: HashMap<String, Vec<String>>,
     /// The auto-compaction policy in force.
     pub(crate) compaction: CompactionPolicy,
     /// Handle to the cost accountant, when usage tracking is enabled.
@@ -1233,6 +1235,24 @@ impl ActonAI {
         self.inner
             .launch_notices
             .get(provider)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Returns what the launch had to say about how the MCP server `server`
+    /// is started: that it is started without an environment variable that
+    /// holds a key of this runtime, and the `inherit_env` line that gives
+    /// it back.
+    ///
+    /// These are the texts of the launch's
+    /// [`LaunchEvent::McpNotice`](crate::launch::LaunchEvent::McpNotice)s.
+    /// Empty for a server that is started with everything and for a name
+    /// that is not configured.
+    #[must_use]
+    pub fn mcp_launch_notices(&self, server: &str) -> Vec<String> {
+        self.inner
+            .mcp_launch_notices
+            .get(server)
             .cloned()
             .unwrap_or_default()
     }
@@ -3150,9 +3170,9 @@ impl ActonAIBuilder {
     ///     .app_name("chat")
     ///     .from_config()?
     ///     .launch_reporter(|event| match event {
-    ///         LaunchEvent::Waiting { text, .. } | LaunchEvent::Notice { text, .. } => {
-    ///             eprintln!("{text}");
-    ///         }
+    ///         LaunchEvent::Waiting { text, .. }
+    ///         | LaunchEvent::Notice { text, .. }
+    ///         | LaunchEvent::McpNotice { text, .. } => eprintln!("{text}"),
     ///         _ => {}
     ///     })
     ///     .launch()
@@ -4428,6 +4448,25 @@ impl ActonAIBuilder {
         // out. A server that cannot connect is a launch failure naming it:
         // silently starting without the tools the caller configured would
         // surface later as an unexplained "no such tool".
+        //
+        // A server we start is a program like one the model runs in a
+        // shell: it is not given the variables that hold our keys, unless
+        // its configuration asks for one with `inherit_env`. The names go
+        // into its configuration, which its connector keeps, so a server
+        // the supervisor restarts loses the same ones.
+        let mut mcp_launch_notices: HashMap<String, Vec<String>> = HashMap::new();
+        let mut mcp_names: Vec<String> = self.mcp_servers.keys().cloned().collect();
+        mcp_names.sort();
+        for name in mcp_names {
+            let Some(server) = self.mcp_servers.get_mut(&name) else {
+                continue;
+            };
+            server.withheld_env.extend(withheld_env.iter().cloned());
+            if let Some(notice) = server.withheld_env_hint(&name) {
+                announcer.mcp_notice(&name, &notice);
+                mcp_launch_notices.entry(name).or_default().push(notice);
+            }
+        }
         let mcp_specs =
             crate::mcp::launch::specs_from_config(&self.mcp_servers).map_err(ActonAIError::from)?;
         let mcp = if mcp_specs.is_empty() {
@@ -4662,6 +4701,7 @@ impl ActonAIBuilder {
                 context_window,
                 context_windows,
                 launch_notices,
+                mcp_launch_notices,
                 compaction,
                 accountant,
                 spend_journal,
