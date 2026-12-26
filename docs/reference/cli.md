@@ -118,7 +118,7 @@ tools = ["read_file", "grep", "edit_file", "bash"]
 
 The CLI adds the project's `AGENTS.md` files to the system prompt of every chat and job. It reads each `AGENTS.md` from the checkout root down to the workspace, then `~/.agents/AGENTS.md`. Files are read on each run and aren't stored with a session. Set `agents_md = false` under `[cli]` to leave them out.
 
-A project's files are sent to the model's provider without a question, so a project file is read only when it is in the project. `AGENTS.md` may be a link to another file in the checkout, such as `CLAUDE.md`. A link that leads outside the checkout is not read, whatever it leads to. Your own `~/.agents/AGENTS.md` may be a link to anywhere.
+A project's files are sent to the model's provider without a question, so a project file is read only when it is in the project. `AGENTS.md` may be a link to another file in the checkout, such as `CLAUDE.md`. Any link inside the checkout is followed, also one to a file that git does not track, such as `.env`, so look at where `AGENTS.md` leads before you run in a checkout you did not make. A link that leads outside the checkout is not read, whatever it leads to. Your own `~/.agents/AGENTS.md` may be a link to anywhere.
 
 A file may be at most 64 KiB, about 16,000 tokens; a larger one is left out whole. A directory, a pipe or a file that isn't UTF-8 text is left out too. The other files are still used, and the run says on stderr which file was left out and why:
 
