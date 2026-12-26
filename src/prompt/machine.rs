@@ -126,10 +126,19 @@ pub(super) struct ToolRound {
     /// caller reads them in the order the model asked and not the order in
     /// which they happened to finish.
     executed: BTreeMap<usize, ExecutedToolCall>,
+    /// Reasoning the provider returned with the calls, to go back with
+    /// them on the next request. It lives as long as this attempt: a turn
+    /// resumed after a crash sends the calls without it.
+    reasoning: Option<acton_llm::ReasoningState>,
 }
 
 impl ToolRound {
-    fn requested(correlation_id: CorrelationId, text: String, calls: Vec<ToolCall>) -> Self {
+    fn requested(
+        correlation_id: CorrelationId,
+        text: String,
+        calls: Vec<ToolCall>,
+        reasoning: Option<acton_llm::ReasoningState>,
+    ) -> Self {
         let ledger = PendingRound {
             assistant_text: text,
             calls: calls
@@ -140,7 +149,10 @@ impl ToolRound {
                 })
                 .collect(),
         };
-        Self::interrupted(correlation_id, ledger)
+        Self {
+            reasoning,
+            ..Self::interrupted(correlation_id, ledger)
+        }
     }
 
     /// A round an earlier attempt left unfinished.
@@ -152,6 +164,7 @@ impl ToolRound {
             running: Vec::new(),
             deciding: None,
             executed: BTreeMap::new(),
+            reasoning: None,
         }
     }
 
@@ -849,6 +862,7 @@ impl TurnMachine {
             text,
             stop_reason,
             tool_calls,
+            reasoning_state,
             ..
         } = result;
 
@@ -886,7 +900,7 @@ impl TurnMachine {
         }
 
         if stop_reason == StopReason::ToolUse && !tool_calls.is_empty() {
-            let round = ToolRound::requested(correlation_id, text, tool_calls);
+            let round = ToolRound::requested(correlation_id, text, tool_calls, reasoning_state);
             let asked = self.kept_asking(&round);
             return self.save_then(AfterSave::NextCall(round)).after(asked);
         }
@@ -1140,6 +1154,13 @@ impl TurnMachine {
                     .collect(),
             }
         }));
+        // The reasoning goes back with the calls for the rest of this turn.
+        // What is kept of the turn, above, is without it: a later turn and
+        // whatever reads the history have no use for it.
+        let asked = match round.reasoning {
+            Some(reasoning) => asked.with_reasoning_state(reasoning),
+            None => asked,
+        };
         self.messages.push(asked);
         self.messages.extend(answers);
         self.save_then(AfterSave::BeginRound).after(notices)
@@ -1234,7 +1255,18 @@ impl TurnMachine {
         }
         RoundProgress {
             rounds_completed: self.rounds,
-            messages: self.messages.clone(),
+            // What is saved to resume from is without the reasoning a
+            // provider wants back: that is written nowhere, and a resumed
+            // turn goes on without it.
+            messages: self
+                .messages
+                .iter()
+                .cloned()
+                .map(|mut message| {
+                    message.reasoning_state = None;
+                    message
+                })
+                .collect(),
             tool_calls,
             token_count: self.token_count,
             usage: self.usage,
@@ -1299,6 +1331,7 @@ mod tests {
                 transient_error: None,
                 failure_reason: None,
                 sign_in_required: false,
+                reasoning_state: None,
             },
         }
     }

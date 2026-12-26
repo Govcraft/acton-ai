@@ -289,6 +289,9 @@ pub(crate) struct Facts<'a> {
     pub(crate) file: Option<&'a toml::Table>,
     /// The keys changed for this run and not saved.
     pub(crate) this_run: &'a BTreeSet<Vec<String>>,
+    /// The keys the program that started the runtime gave another value
+    /// than the file's.
+    pub(crate) by_program: &'a BTreeSet<Vec<String>>,
     /// Whether an environment variable holds something.
     pub(crate) is_set: &'a dyn Fn(&str) -> bool,
 }
@@ -496,6 +499,8 @@ impl Facts<'_> {
         let held = lookup(self.held, key).is_some();
         if self.this_run.contains(key) {
             SettingSource::ThisRun
+        } else if held && self.by_program.contains(key) {
+            SettingSource::Host
         } else if held && self.file.is_some_and(|file| lookup(file, key).is_some()) {
             SettingSource::File
         } else if held {

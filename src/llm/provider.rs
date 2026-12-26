@@ -706,6 +706,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                         transient_error: None,
                         failure_reason: told,
                         sign_in_required: false,
+                        reasoning_state: None,
                     })
                     .await;
             })
@@ -1515,6 +1516,7 @@ fn failed_round(correlation_id: CorrelationId, model: String) -> LLMStreamEnd {
         transient_error: None,
         failure_reason: None,
         sign_in_required: false,
+        reasoning_state: None,
     }
 }
 
@@ -1533,6 +1535,7 @@ fn failed_round_because(
     LLMStreamEnd {
         failure_reason: failure_reason(error, &model),
         sign_in_required: needs_sign_in(error),
+        reasoning_state: None,
         ..failed_round(correlation_id, model)
     }
 }
@@ -1773,6 +1776,7 @@ async fn process_streaming_request(
             // What the caller may be told about a failure, if anything.
             let mut told: Option<String> = None;
             let mut sign_in_required = false;
+            let mut reasoning_state = None;
             let mut was_cancelled = false;
 
             // Taken once per round and cleared by the first token, which is
@@ -1792,6 +1796,11 @@ async fn process_streaming_request(
                             // Reasoning is available from the direct client.
                             // Keep it out of answer broadcasts and history.
                             LLMStreamEvent::Reasoning { .. } => {}
+                            // Kept for the next request of the turn, and
+                            // told to nobody but whoever runs the turn.
+                            LLMStreamEvent::ReasoningState { state } => {
+                                reasoning_state = Some(state);
+                            }
                             LLMStreamEvent::Token { text } => {
                                 if let Some(started) = awaiting_first_token.take() {
                                     crate::telemetry::metrics::record_time_to_first_token(
@@ -1932,6 +1941,8 @@ async fn process_streaming_request(
                     transient_error,
                     failure_reason: told,
                     sign_in_required,
+                    // A round that failed has no message to keep it on.
+                    reasoning_state: reasoning_state.filter(|_| stop_reason == StopReason::ToolUse),
                 })
                 .await;
 
@@ -2016,6 +2027,9 @@ async fn process_non_streaming_request(
         Ok(response) => {
             let usage = response.usage;
             let stop_reason = response.stop_reason;
+            let reasoning_state = response
+                .reasoning_state
+                .filter(|_| stop_reason == StopReason::ToolUse);
 
             // Settled before the round ends, as for a streamed one.
             let (counted, estimated) =
@@ -2051,6 +2065,7 @@ async fn process_non_streaming_request(
                     transient_error: None,
                     failure_reason: None,
                     sign_in_required: false,
+                    reasoning_state,
                 })
                 .await;
         }

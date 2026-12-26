@@ -1231,6 +1231,19 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_chatgpt_plan_provider_finds_its_models_window_in_the_table() {
+        // The plan goes to OpenAI's own API, so the table for that host
+        // applies and the window is not guessed.
+        let plan = ProviderConfig::chatgpt_plan("gpt-6-luna");
+        let limits = plan.catalog_limits("gpt-6-luna").expect("in the table");
+        assert_eq!(
+            limits,
+            crate::catalog_limits("api.openai.com", "gpt-6-luna").unwrap()
+        );
+        assert_eq!(plan.catalog_limits("gpt-stand-in"), None);
+    }
+
     // ProviderType tests
     #[test]
     fn provider_type_default_is_anthropic() {

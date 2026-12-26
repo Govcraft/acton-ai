@@ -170,6 +170,7 @@ pub(crate) fn sheet(
         held: &held,
         file: None,
         this_run: &std::collections::BTreeSet::new(),
+        by_program: &std::collections::BTreeSet::new(),
         is_set: &is_set,
     };
     let mut listed = list::listed(&facts);

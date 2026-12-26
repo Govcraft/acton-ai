@@ -934,6 +934,7 @@ impl LLMClient for OllamaClient {
             .collect::<Result<Vec<_>, LLMError>>()?;
 
         Ok(LLMClientResponse {
+            reasoning_state: None,
             content: message.content.unwrap_or_default(),
             reasoning: message.thinking.filter(|thinking| !thinking.is_empty()),
             stop_reason: chunk.stop_reason(!tool_calls.is_empty()),

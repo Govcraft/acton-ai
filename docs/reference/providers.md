@@ -175,6 +175,15 @@ Reported `reasoning_tokens` already count toward `output_tokens`. On streams
 with repeated finish markers, the client records trailing usage and processes
 each tool call once.
 
+A model on a ChatGPT plan that reasons before it calls a tool gets that
+reasoning back with the tool's result, for the rest of the turn. OpenAI
+returns it in a form only its API reads; the runtime keeps it on the message
+that holds the calls, sends it to that provider and no other, and writes it
+nowhere: not to a run record, a session or the progress a turn resumes from.
+A turn resumed after a crash, and the next turn of a conversation, go on
+without it. A client of your own can do the same by returning
+`LLMClientResponse::with_reasoning_state`.
+
 Ollama and OpenAI-compatible providers have no default client-side request
 cap. Anthropic and OpenAI default to 50 requests per minute. An explicit
 `rate_limit` table requires both fields. Only `requests_per_minute` controls
