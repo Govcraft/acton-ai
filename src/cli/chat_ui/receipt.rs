@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use crate::accounting::UsageSnapshot;
 
-use crate::cli::approval::Answer;
+use crate::approval::desk::Answer;
 use crate::cli::setup::Setup;
 use crate::messages::Usage;
 use crate::record::{RunRecord, ToolDecision};
