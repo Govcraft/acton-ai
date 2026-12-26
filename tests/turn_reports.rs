@@ -39,6 +39,7 @@ enum Seen {
     Finished(TurnId, TurnOutcome),
     ToolStarted(ToolStarted),
     ToolEnded(ToolEnded),
+    RoundStarted(RoundStarted),
 }
 
 /// Stands in for an application's actor: it is sent tokens and endings.
@@ -100,6 +101,9 @@ async fn session(
     actor.mutate_on_sync::<ToolEnded>(|actor, ctx| {
         actor.model.saw(Seen::ToolEnded(ctx.message().clone()));
     });
+    actor.mutate_on_sync::<RoundStarted>(|actor, ctx| {
+        actor.model.saw(Seen::RoundStarted(ctx.message().clone()));
+    });
     actor.mutate_on_sync::<TurnLifecycle>(|actor, ctx| {
         if let TurnLifecycle::TurnFinished {
             turn_id, outcome, ..
@@ -152,6 +156,7 @@ async fn stragglers(log: &mut mpsc::UnboundedReceiver<Seen>, turn: &TurnId) -> V
             Seen::Token(turn_id, _) | Seen::Ended { turn_id, .. } => Some(turn_id),
             Seen::ToolStarted(started) => Some(&started.turn_id),
             Seen::ToolEnded(ended) => Some(&ended.turn_id),
+            Seen::RoundStarted(started) => Some(&started.turn_id),
             Seen::Finished(..) => None,
         };
         if about == Some(turn) {
@@ -617,6 +622,7 @@ async fn a_tool_call_is_reported_between_the_words_around_it() {
     // What the actor was sent about the turn, in the order it came, with
     // runs of tokens joined.
     let mut order: Vec<String> = Vec::new();
+    let mut requests = Vec::new();
     loop {
         let entry = match next(&mut log).await {
             Seen::Token(turn_id, text) => {
@@ -636,10 +642,17 @@ async fn a_tool_call_is_reported_between_the_words_around_it() {
                 assert_eq!(started.arguments["expression"], "2 + 2");
                 format!("started {} {}", started.tool_name, started.tool_call_id)
             }
+            Seen::RoundStarted(started) => {
+                assert_eq!(started.turn_id, turn);
+                requests.push(started.correlation_id);
+                "a round".to_string()
+            }
             Seen::ToolEnded(ended) => {
                 assert_eq!(ended.turn_id, turn);
                 assert!(ended.success, "{ended:?}");
                 assert!(ended.summary.contains('4'), "{ended:?}");
+                let output = ended.output.expect("a call that ran has an output");
+                assert_eq!(output["result"], 4.0, "the tool's value: {output}");
                 format!("ended {} {}", ended.tool_name, ended.tool_call_id)
             }
             Seen::Ended {
@@ -657,12 +670,18 @@ async fn a_tool_call_is_reported_between_the_words_around_it() {
     assert_eq!(
         order,
         [
+            "a round",
             "said Let me work it out.",
             "started calculate call_1",
             "ended calculate call_1",
+            "a round",
             "said It is 4.",
             "the end",
         ]
+    );
+    assert_ne!(
+        requests[0], requests[1],
+        "each round is a request of its own"
     );
     assert!(stragglers(&mut log, &turn).await.is_empty());
 
@@ -709,6 +728,7 @@ async fn a_refused_tool_call_is_reported_as_started_and_ended_without_success() 
             Seen::ToolStarted(started) => tools.push(format!("started {}", started.tool_call_id)),
             Seen::ToolEnded(ended) => {
                 assert!(!ended.success, "{ended:?}");
+                assert_eq!(ended.output, None, "it never ran");
                 tools.push(format!("ended {}", ended.tool_call_id));
             }
             Seen::Ended { turn_id, .. } if turn_id == turn => break,
@@ -716,6 +736,53 @@ async fn a_refused_tool_call_is_reported_as_started_and_ended_without_success() 
         }
     }
     assert_eq!(tools, ["started call_1", "ended call_1"]);
+
+    ai.shutdown().await.expect("shutdown");
+}
+
+/// The summary is cut to a line. The output says all of it.
+#[tokio::test]
+async fn a_tool_call_that_failed_is_reported_with_its_whole_error() {
+    let error = "no such file, and more about it than fits on one line. ".repeat(20);
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "look", serde_json::json!({})),
+        Round::text("It is not there."),
+    ])
+    .await;
+    let look = ToolDefinition::new("look", "Looks", serde_json::json!({"type": "object"}));
+    let ai = ActonAI::builder()
+        .app_name("turn-reports-failed-tool")
+        .provider(ProviderConfig::openai_compatible(
+            server.base_url(),
+            "mock-model",
+        ))
+        .with_tool(look, {
+            let error = error.clone();
+            move |_args| {
+                let error = error.clone();
+                async move { Err(ToolError::execution_failed("look", error)) }
+            }
+        })
+        .launch()
+        .await
+        .expect("launching the runtime must succeed");
+    let (session, mut log) = session(&ai, None).await;
+
+    ai.prompt("Is it there?")
+        .report_to(&session)
+        .start()
+        .await
+        .expect("started");
+
+    let ended = loop {
+        if let Seen::ToolEnded(ended) = next(&mut log).await {
+            break ended;
+        }
+    };
+    assert!(!ended.success, "{ended:?}");
+    let output = ended.output.expect("it ran");
+    let output = output.as_str().expect("the error is a string");
+    assert!(output.contains(error.trim_end()), "{output}");
 
     ai.shutdown().await.expect("shutdown");
 }

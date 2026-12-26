@@ -1070,6 +1070,7 @@ impl ToolStep {
                 tool_name: self.call.name.clone(),
                 success,
                 summary: summary.clone(),
+                output: output.clone(),
             });
         }
         self.broadcaster

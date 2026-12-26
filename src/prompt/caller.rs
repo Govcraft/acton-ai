@@ -9,7 +9,7 @@
 
 use super::{StreamCallbacks, ToolResultCallback, ToolSpec};
 use crate::conversation::StreamToken;
-use crate::conversation::{ToolEnded, ToolStarted};
+use crate::conversation::{RoundStarted, ToolEnded, ToolStarted};
 use crate::error::ActonAIError;
 use crate::messages::StopReason;
 use crate::stream::{CollectedResponse, StreamContext};
@@ -239,6 +239,11 @@ impl Listener {
                     if let Some(callback) = &mut self.callbacks.on_start {
                         callback.get_mut()(&context);
                     }
+                    self.report(RoundStarted {
+                        turn_id: self.turn_id.clone(),
+                        correlation_id: context.correlation_id,
+                    })
+                    .await?;
                 }
                 Update::Token(text) => {
                     if let Some(callback) = &mut self.callbacks.on_token {

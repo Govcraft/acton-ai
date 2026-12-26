@@ -30,7 +30,7 @@ use super::composer::Composer;
 use super::markdown::{Markdown, Piece};
 use super::receipt::{tokens_in_short, Brief, Plans, Spend};
 use super::text::{count, elapsed, truncate, width, Line, Tone};
-use super::viewer::{Did, Kept, Viewer};
+use super::viewer::{AllOf, Did, Kept, Viewer};
 use super::{question, settings_view, slash, tool_render, tool_view};
 
 mod settings;
@@ -260,9 +260,10 @@ struct Asking {
     /// Set when the question is a change the model proposes to a setting,
     /// and not a call: whether the person may also save the change.
     setting: Option<bool>,
-    /// Whether the question shows only part of the call. All of it is
-    /// among the kept outputs then, for as long as the question is up.
-    shortened: bool,
+    /// What Ctrl+O opens, when the question shows only part of what it is
+    /// about. All of it is among the kept outputs then, for as long as the
+    /// question is up.
+    opens: Option<&'static str>,
 }
 
 impl Asking {
@@ -1094,14 +1095,7 @@ impl Screen {
         head.push(Tone::Dim, "  needs your OK");
         self.print(Block::Tool, head.clone(), 6);
         let shown = question::rows(invocation);
-        let shortened = shown.whole.is_some();
-        if let Some(rows) = shown.whole {
-            self.keep(Kept {
-                title: head,
-                rows,
-                asked: Some(ticket),
-            });
-        }
+        let opens = self.keep_whole(ticket, question::WHOLE_CALL, head, shown.whole);
         for row in shown.rows {
             let mut line = Line::plain("      ");
             line.0.extend(row.0);
@@ -1123,7 +1117,7 @@ impl Screen {
             typing,
             chosen: None,
             setting: None,
-            shortened,
+            opens,
         });
     }
 
@@ -1141,20 +1135,14 @@ impl Screen {
             .with(Tone::Plain, " The model asks to change ")
             .with(Tone::Strong, question.name)
             .with(Tone::Dim, "  needs your OK");
-        self.print(Block::Tool, head, 6);
-        let change = Line::plain("      ")
-            .with(Tone::Dim, "from ")
-            .with(Tone::Plain, truncate(&question.from, room / 2))
-            .with(Tone::Dim, " to ")
-            .with(Tone::Strong, truncate(&question.to, room / 2));
-        self.print(Block::Tool, change, 8);
-        if !question.reason.is_empty() {
-            // The model's own words, marked as such and kept to one row.
-            let reason = Line::plain("      ").with(Tone::Dim, "its reason: ").with(
-                Tone::Dim,
-                truncate(&question.reason, room.saturating_sub(12)),
-            );
-            self.print(Block::Tool, reason, 8);
+        self.print(Block::Tool, head.clone(), 6);
+        let shown = question::proposal_rows(question, room);
+        let called = question::WHOLE_PROPOSAL;
+        let opens = self.keep_whole(question.ticket, called, head, shown.whole);
+        for row in shown.rows {
+            let mut line = Line::plain("      ");
+            line.0.extend(row.0);
+            self.print(Block::Tool, line, 8);
         }
         self.asking.push_back(Asking {
             ticket: question.ticket,
@@ -1164,7 +1152,7 @@ impl Screen {
             typing,
             chosen: None,
             setting: Some(question.can_save),
-            shortened: false,
+            opens,
         });
     }
 
@@ -1178,7 +1166,7 @@ impl Screen {
             return;
         };
         self.asking.remove(at);
-        self.let_go_of_call(ticket);
+        self.let_go_of_whole(ticket);
         self.effects.push(Effect::Answer {
             ticket,
             answer: Answer::No,
@@ -1207,7 +1195,7 @@ impl Screen {
         let Some(asking) = self.asking.pop_front() else {
             return;
         };
-        self.let_go_of_call(asking.ticket);
+        self.let_go_of_whole(asking.ticket);
         let (mark, tone, said) = match (answer, asking.setting) {
             (Answer::Yes, None) => ("✓", Tone::Good, "allowed"),
             (Answer::Always, None) => ("✓", Tone::Good, "allowed for the rest of this session"),
@@ -1450,10 +1438,34 @@ impl Screen {
         }
     }
 
-    /// The question with this ticket is gone, and its whole call with it.
-    /// A view of that call closes: there is nothing left to decide by it.
-    fn let_go_of_call(&mut self, ticket: u64) {
-        let Some(at) = self.kept.iter().position(|kept| kept.asked == Some(ticket)) else {
+    /// Keeps all of what a question shows only part of, for as long as the
+    /// question is up. Returns what the key that opens it is said to open.
+    fn keep_whole(
+        &mut self,
+        ticket: u64,
+        called: &'static str,
+        title: Line,
+        whole: Option<Vec<Line>>,
+    ) -> Option<&'static str> {
+        self.keep(Kept {
+            title,
+            rows: whole?,
+            asked: Some(AllOf { ticket, called }),
+        });
+        Some(called)
+    }
+
+    /// Where all of what this question is about is kept.
+    fn kept_of(&self, ticket: u64) -> Option<usize> {
+        self.kept
+            .iter()
+            .position(|kept| kept.asked.is_some_and(|all| all.ticket == ticket))
+    }
+
+    /// The question with this ticket is gone, and the whole of it with it.
+    /// A view of that closes: there is nothing left to decide by it.
+    fn let_go_of_whole(&mut self, ticket: u64) {
+        let Some(at) = self.kept_of(ticket) else {
             return;
         };
         if self.viewer.as_ref().is_some_and(|viewer| viewer.at() == at) {
@@ -1462,15 +1474,13 @@ impl Screen {
         self.let_go(at);
     }
 
-    /// Covers the window with the whole call the question is about, when
-    /// it shows only part of it, and otherwise with the newest output the
+    /// Covers the window with all of what the question is about, when it
+    /// shows only part of it, and otherwise with the newest output the
     /// chat showed part of.
     fn open_output(&mut self, at: Instant) {
         let asked = self.asking.front().map(|asking| asking.ticket);
-        let call =
-            asked.and_then(|ticket| self.kept.iter().position(|kept| kept.asked == Some(ticket)));
-        if let Some(call) = call {
-            self.viewer = Some(Viewer::of(call));
+        if let Some(whole) = asked.and_then(|ticket| self.kept_of(ticket)) {
+            self.viewer = Some(Viewer::of(whole));
         } else if self.kept.is_empty() {
             // After a long output of their own, "nothing yet" reads as a
             // fault: say why there is nothing to open.
@@ -1979,17 +1989,21 @@ impl Screen {
         }
         if self.composer.is_empty() {
             let hint = if let Some(asking) = self.asking.front() {
-                if asking.shortened {
-                    "Answer y, a or n; Ctrl+O opens the whole call"
+                let keys = if asking.setting == Some(false) {
+                    "y or n"
                 } else {
-                    "Answer the question above with y, a or n"
+                    "y, a or n"
+                };
+                match asking.opens {
+                    Some(whole) => format!("Answer {keys}; Ctrl+O opens {whole}"),
+                    None => format!("Answer the question above with {keys}"),
                 }
             } else if self.busy {
-                "Type the next message; Enter queues it"
+                "Type the next message; Enter queues it".to_string()
             } else {
-                "Message the model, / for commands, ! to run a command yourself"
+                "Message the model, / for commands, ! to run a command yourself".to_string()
             };
-            let row = Line::of(Tone::Brand, "› ").with(Tone::Dim, truncate(hint, inner));
+            let row = Line::of(Tone::Brand, "› ").with(Tone::Dim, truncate(&hint, inner));
             return (vec![row], (0, 2));
         }
         let (mut lines, cursor_line, mut cursor_offset) = self.composer.lines_and_cursor();
@@ -4097,6 +4111,64 @@ mod tests {
             answer: Answer::No
         }));
         assert_eq!(printed(&effects), ["      ✗ no, nothing changes"]);
+    }
+
+    /// What the person is asked by is whole on the screen, or the screen
+    /// says that it is not and opens all of it.
+    #[test]
+    fn a_long_proposal_says_so_and_opens_whole() {
+        let start = Instant::now();
+        let mut screen = wide(80);
+        screen.turn_began(start);
+        let words = |count: usize| {
+            let words: Vec<String> = (0..count).map(|n| format!("word{n:03}")).collect();
+            words.join(" ")
+        };
+
+        // Longer than a row and short enough to read: all of it is there.
+        let (mut question, _held) = proposal(true);
+        question.reason = words(30);
+        screen.asked_setting(&question, start);
+        let lines = printed(&screen.take_effects());
+        assert_eq!(lines[2], format!("      its reason: {}", words(30)));
+        assert_eq!(lines.len(), 3);
+        screen.withdrawn(question.ticket, start);
+        screen.take_effects();
+
+        let (mut question, _held) = proposal(false);
+        question.reason = words(200);
+        screen.asked_setting(&question, start);
+        let asked = printed(&screen.take_effects()).join("\n");
+        assert!(asked.contains("word000") && asked.contains("word199"));
+        assert!(!asked.contains("word100") && asked.contains("characters not shown"));
+        assert!(asked.contains("This is not all of it. Ctrl+O opens the whole request."));
+        assert!(shown(&screen, start)
+            .iter()
+            .any(|row| row.contains("Answer y or n; Ctrl+O opens the whole request")));
+
+        let at = |seconds| start + Duration::from_secs(seconds);
+        screen.key(control('o'), at(2));
+        let mut read = cover(&mut screen);
+        assert!(read[0].contains("temperature") && read[0].ends_with("the whole request"));
+        for _ in 0..4 {
+            screen.key(press(KeyCode::Char(' ')), at(3));
+            read.extend(cover(&mut screen));
+        }
+        let read = read.join("\n");
+        assert!((0..200).all(|n| read.contains(&format!("word{n:03}"))));
+
+        // No key over the proposal answers it.
+        screen.key(press(KeyCode::Char('y')), at(4));
+        screen.key(press(KeyCode::Esc), at(5));
+        settle(&mut screen, at(6));
+        assert!(screen.take_effects().is_empty() && screen.is_asking());
+        screen.key(press(KeyCode::Char('n')), at(7));
+        settle(&mut screen, at(8));
+        assert!(screen.take_effects().contains(&Effect::Answer {
+            ticket: question.ticket,
+            answer: Answer::No
+        }));
+        assert!(screen.kept.is_empty());
     }
 
     #[test]
