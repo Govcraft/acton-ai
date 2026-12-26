@@ -222,6 +222,7 @@ pub async fn execute<'a>(
     let sampling = sampling_asked_for(&plan);
     let ids: Vec<String> = cases.iter().map(|case| case.id.clone()).collect();
     let trials = bench::schedule(cases.len(), args.trials);
+    let secrets_at_start = plan.rt.record_secrets().await;
     let work = Arc::new(Work {
         plan,
         cases,
@@ -298,7 +299,10 @@ pub async fn execute<'a>(
     // Written before anything is printed: the file is what a later run
     // compares itself with.
     let results_file = args.out.as_ref().map(|out| out.join(RESULTS_FILE));
-    let secrets = work.plan.rt.record_secrets().await;
+    // The tokens as they were when the runs began and as they are now: a
+    // long evaluation renews its sign-in on the way.
+    let mut secrets = secrets_at_start;
+    secrets.extend(work.plan.rt.record_secrets().await);
     let written = results_file
         .as_deref()
         .map(|path| write_whole(path, "results", &results, &secrets))

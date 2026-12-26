@@ -355,3 +355,50 @@ async fn a_token_a_command_printed_is_not_written_into_the_record() {
     assert!(written.contains("My token is"), "{written}");
     assert!(!written.contains(&token), "the record holds the token");
 }
+
+#[tokio::test]
+async fn a_token_renewed_during_the_run_is_not_written_into_the_record() {
+    let stand_in = StandIn::start("acton-ai").await;
+    let dir = project("");
+    let (output, said) = login(dir.path(), &stand_in, &[]).await;
+    assert!(output.status.success(), "{said}");
+    let record = dir.path().join("record.json");
+    // OpenAI stops taking the saved token, so the run renews it on its
+    // first request. The stand-in numbers what it issues, which is how
+    // the job's text can hold tokens that do not exist yet.
+    let next = stand_in.with(|service| {
+        service.access_token = Some("no-longer-taken".into());
+        service.issued + 1
+    });
+    let config = format!(
+        r#"
+        [providers.plan]
+        type = "chatgpt"
+        model = "gpt-stand-in"
+
+        [jobs.answer]
+        system_prompt = "Answer."
+        message_template = "Keep access-{next} and refresh-{next} safe."
+        tools = []
+        "#
+    );
+    std::fs::write(dir.path().join(PROJECT).join("acton-ai.toml"), config).unwrap();
+
+    let output = run(
+        dir.path(),
+        &stand_in,
+        &["run-job", "answer", "--record", record.to_str().unwrap()],
+    )
+    .await;
+
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(stand_in.with(|service| service.refreshes), 1);
+    assert_eq!(
+        stand_in.with(|service| service.access_token.clone()),
+        Some(format!("access-{next}"))
+    );
+    let written = std::fs::read_to_string(&record).expect("a record");
+    assert!(written.contains("Keep "), "{written}");
+    assert!(!written.contains(&format!("access-{next}")), "{written}");
+    assert!(!written.contains(&format!("refresh-{next}")), "{written}");
+}
