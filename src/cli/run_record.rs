@@ -205,7 +205,7 @@ impl Recording {
             Ok(mut record) => {
                 // What the run was made with, named by one id. It is read
                 // from the record itself, so it says what was sent.
-                let setups = crate::cli::setup::attach(&mut record);
+                let setups = crate::record::setup::attach(&mut record);
                 Ok(Taken {
                     record,
                     setups,
@@ -231,7 +231,7 @@ pub(super) struct Taken {
     pub(super) record: RunRecord,
     /// The setups the run was made with: the provider it first asked, then
     /// any that took over. Empty when no request was sent.
-    pub(super) setups: Vec<crate::cli::setup::Setup>,
+    pub(super) setups: Vec<crate::record::Setup>,
     keeper: ActorHandle,
 }
 
@@ -461,7 +461,7 @@ fn write_files(files: &Files, mut record: RunRecord) -> Result<Written, String> 
     scrub(&mut record);
     // Every record that is written names what its run was made with, the
     // one left by a run that was killed too.
-    crate::cli::setup::attach(&mut record);
+    crate::record::setup::attach(&mut record);
 
     let mut written = Written::default();
     if let Some(path) = &files.record {
@@ -860,13 +860,13 @@ impl ChatRecords<'_> {
     /// is the last turn. A turn that asked no model names no setup, so a
     /// few files are looked at, and no more: a chat does not wait at its
     /// start on a folder of records.
-    pub(super) async fn last_setup(&self) -> Option<crate::cli::setup::Setup> {
+    pub(super) async fn last_setup(&self) -> Option<crate::record::Setup> {
         let files = self.files().await;
         for file in files.iter().rev().take(RECORDS_READ_FOR_A_SETUP) {
             let Ok(stored) = tokio::fs::read(file).await else {
                 continue;
             };
-            if let Some(setup) = crate::cli::setup::read(&stored) {
+            if let Some(setup) = crate::record::setup::read(&stored) {
                 return Some(setup);
             }
         }

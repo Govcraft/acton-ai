@@ -62,6 +62,7 @@
 mod actor;
 pub mod budget;
 mod journal;
+mod plan;
 pub use acton_inference_accounting::ledger;
 pub use acton_inference_accounting::pricing;
 
@@ -74,6 +75,7 @@ pub use budget::{
     ReleaseBudget, ReserveBudget, ScopeStatus, TokenStatus, DEFAULT_WARN_AT_PERCENT,
 };
 pub(crate) use journal::SpendJournal;
+pub use plan::PlanUse;
 pub use pricing::{
     dollars_per_mtok_to_microusd, dollars_to_microusd, CostBreakdown, ModelPricing, PricingTable,
 };
