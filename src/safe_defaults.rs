@@ -11,7 +11,10 @@
 //! - **Approval.** A tool that can change something waits for a yes. With
 //!   nobody to ask, the call is refused and the model is told why. A
 //!   `[tool_policy] allow` list in the configuration is the operator's
-//!   approval in writing, and takes the place of asking.
+//!   approval in writing, and takes the place of asking. An application
+//!   that wants to refuse listed tools as well uses
+//!   [`on_tool_approval`](ActonAIBuilder::on_tool_approval), which wins
+//!   over the list: see [`SafeDefaults::ask`].
 //!
 //! [`ActonAIBuilder::with_safe_defaults`] applies a configuration and these
 //! three in the order they depend on each other, then adds the built-in
@@ -143,8 +146,19 @@ impl SafeDefaults {
     /// record of them. [`needs_approval`] says which calls can change
     /// something, [`question_parts`](crate::approval::question_parts) gives
     /// what to show for one, and [`refusal`] has the sentences to refuse
-    /// with. The hook is not installed when the configuration has a
-    /// `[tool_policy] allow` list.
+    /// with.
+    ///
+    /// **The hook is left out when an `allow` list is in force**, whether
+    /// from `[tool_policy]` or from
+    /// [`tool_policy`](ActonAIBuilder::tool_policy). Listed tools have been
+    /// approved in writing, so they run without a question, and the others
+    /// do not run. That holds for a stricter hook too: one that refuses
+    /// everything, as `[cli] approval = "deny"` asks for, does not get to
+    /// refuse a listed tool. [`ApprovalInForce::Allowlist`] says when this
+    /// is so. A front end that wants the last word gives its hook to
+    /// [`on_tool_approval`](ActonAIBuilder::on_tool_approval) instead. That
+    /// one is always installed, and is asked about every call the list
+    /// lets through.
     pub fn ask<H>(mut self, hook: H) -> Self
     where
         H: ApprovalHookFn + 'static,
