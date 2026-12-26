@@ -26,10 +26,9 @@ harbor run -d terminal-bench@2.0 \
     -m anthropic/claude-opus-5-6
 ```
 
-The adapter needs an acton-ai that has `run-job --trajectory`, which is newer
-than release 0.42.0. Until a release has it, build acton-ai from this checkout
-for Linux and add `--ak binary_path=/path/to/acton-ai`. A static build works in
-every task image:
+The adapter needs acton-ai 0.43.0 or newer, which has `run-job --trajectory`.
+Until 0.43.0 is released, build acton-ai from this checkout for Linux and add
+`--ak binary_path=/path/to/acton-ai`. A static build works in every task image:
 
 ```sh
 sudo apt-get install -y clang make musl-tools
