@@ -407,3 +407,86 @@ async fn a_repository_with_neither_releases_nor_tags_says_so() {
     assert!(said.contains("no releases and no tags"), "{said}");
     assert!(said.contains("web_search"), "{said}");
 }
+
+/// A first page that is plainly newest first is enough: three requests
+/// instead of one for every hundred tags.
+#[tokio::test]
+async fn a_first_page_that_is_newest_first_ends_the_reading() {
+    let (base, asked) = github(|path| {
+        if path.ends_with("/tags?per_page=100&page=1") {
+            let names = ["v3.16.0a2".to_string(), "v3.16.0a1".to_string()]
+                .into_iter()
+                .chain(
+                    (0..98)
+                        .rev()
+                        // v3.15.10 comes before v3.15.9: by version, not by letter.
+                        .map(|n| format!("v3.{}.{}", n / 12 + 7, n % 12)),
+                );
+            (StatusCode::OK, tag_page(names))
+        } else if path.contains("/git/commits/") {
+            (
+                StatusCode::OK,
+                r#"{"committer":{"date":"2026-12-02T10:00:00Z"}}"#.to_string(),
+            )
+        } else {
+            (
+                StatusCode::NOT_FOUND,
+                r#"{"message":"Not Found"}"#.to_string(),
+            )
+        }
+    })
+    .await;
+
+    let found = LatestReleaseTool::at(base)
+        .execute(json!({ "repository": "python/cpython" }))
+        .await
+        .expect("a tag");
+
+    assert_eq!(found["tag"], "v3.15.1");
+    let note = found["note"].as_str().expect("a note");
+    assert!(note.contains("among its newest 100 tags"), "{note}");
+    assert!(note.contains("older ones were not read"), "{note}");
+    assert_eq!(
+        paths(&asked),
+        [
+            "/repos/python/cpython/releases/latest",
+            "/repos/python/cpython/tags?per_page=100&page=1",
+            "/repos/python/cpython/git/commits/0123abcd",
+        ]
+    );
+}
+
+/// A list in reverse alphabetical order falls for a whole page too, with
+/// v10 and v11 after it. Nothing on the first page shows it is sorted by
+/// version, so every page is read and the right version is found.
+#[tokio::test]
+async fn a_first_page_in_reverse_alphabetical_order_does_not_end_the_reading() {
+    let (base, asked) = github(|path| {
+        if path.ends_with("/tags?per_page=100&page=1") {
+            let names = (0..100).rev().map(|n| format!("v{}.{}.0", n / 10, n % 10));
+            (StatusCode::OK, tag_page(names))
+        } else if path.ends_with("/tags?per_page=100&page=2") {
+            let names = ["v11.2.0", "v11.1.0", "v11.0.0", "v10.1.0", "v10.0.0"]
+                .into_iter()
+                .map(str::to_string);
+            (StatusCode::OK, tag_page(names))
+        } else {
+            (
+                StatusCode::NOT_FOUND,
+                r#"{"message":"Not Found"}"#.to_string(),
+            )
+        }
+    })
+    .await;
+
+    let found = LatestReleaseTool::at(base)
+        .execute(json!({ "repository": "acme/thing" }))
+        .await
+        .expect("a tag");
+
+    assert_eq!(found["tag"], "v11.2.0");
+    let note = found["note"].as_str().expect("a note");
+    assert!(note.contains("among its 105 tags"), "{note}");
+    assert!(!note.contains("not read"), "{note}");
+    assert!(paths(&asked).contains(&"/repos/acme/thing/tags?per_page=100&page=2".to_string()));
+}

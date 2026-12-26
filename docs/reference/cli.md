@@ -595,7 +595,10 @@ gives the highest stable version among them, said plainly to be a tag and
 not a release, with the date of the commit it names. Tags that look like
 pre-releases (`rc1`, `a2`, `-beta`, `.dev0`) are left out. GitHub promises
 no order for tags, so the tool reads up to 1,000 of them and sorts by
-version number itself, and says so when the list was longer. When a
+version number itself, and says so when the list was longer. It stops
+after the first 100 when those plainly came highest version first, which
+takes a pair such as `v3.14.10` before `v3.14.9` to show that the list is
+sorted by version and not by letter, and says that too. When a
 repository tags several things and none of the lines is clearly its own,
 the tool lists the highest of each and picks none.
 
@@ -620,8 +623,9 @@ latest_release = false
 
 **Limits.** GitHub allows 60 requests an hour from one address. A project
 with releases costs one. A project with tags only costs one for the missing
-release, one for every 100 tags, and one for the date: about ten for
-CPython. Over the limit, or when GitHub does not answer within 8 seconds,
+release, one for the date, and one for the first 100 tags when they came
+highest version first, as CPython's do: three in all. When they did not,
+one for every 100 tags. Over the limit, or when GitHub does not answer within 8 seconds,
 the model is told to search instead.
 
 ## Today's date
