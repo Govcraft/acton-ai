@@ -7,7 +7,6 @@ use super::sampling::{apply_completion_limit, SamplingArgs};
 use crate::cli::chat_session;
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
-use crate::cli::project_memory::MemoryUse;
 use crate::cli::run_record::{
     ConfigMeta, EvalRef, Input, Platform, ProviderMeta, Recording, RunMeta, RunStatus, Settings,
     Written,
@@ -17,6 +16,7 @@ use crate::cli::ConfigSource;
 use crate::extract::{AnswerSpec, StructuredSpec};
 use crate::memory::{MemoryTold, ProjectMemoryConfig};
 use crate::prompt::PromptBuilder;
+use crate::record::MemoryUse;
 use crate::stream::CollectedResponse;
 use crate::tools::builtins::BuiltinTools;
 use serde::Serialize;

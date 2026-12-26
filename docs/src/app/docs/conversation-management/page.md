@@ -865,6 +865,45 @@ While `Conversation` is safe to share across tasks, sends are serialized by the 
 
 ---
 
+## Recording every turn
+
+`TurnRecords` is an actor that writes a record of each turn: every request, every tool result, who decided each call, the settings the turn ran under and what it cost. It works for any front end, and for several conversations at once.
+
+```rust
+use acton_ai::prelude::*;
+use acton_ai::record::{
+    KeepConversation, RecordsConfig, TurnBegan, TurnEnding, TurnOver, TurnRecords,
+};
+
+let config = RecordsConfig::new("/home/me/app/turns").with_limit_mb(500);
+let records = TurnRecords::start(&runtime, config).await;
+
+let conv = runtime.conversation().build().await;
+let id = conv.id().clone();
+records
+    .ask(KeepConversation::new(id.clone(), "/work/project").report_to(&screen))
+    .await?;
+
+let turn = TurnId::new();
+let ready = records.ask(TurnBegan::new(id.clone(), turn.clone(), "hello")).await?;
+let options = TurnOptions::new().turn_id(turn.clone()).record(&ready.recorder?);
+let ending = match conv.send_with("hello", options).await {
+    Ok(response) => TurnEnding::answered(&response),
+    Err(error) => TurnEnding::Failed { why: error.to_string() },
+};
+let recorded = records.ask(TurnOver::new(id, turn, ending)).await?;
+```
+
+- **Nothing is recorded** for a conversation you did not name with `KeepConversation`. A record holds every tool result in full, so tell the person where the files are.
+- **`TurnRecorded`** has the record and its `TurnReceipt`. It does not wait for the disk. **`RecordKept`** follows when the file is written, and says how many older records were removed to stay within the limit. Both also go to the actor named in `report_to`.
+- **Files** are `<folder>/<conversation>/<turn>.json`, readable by their owner only. The keys of your providers and of the search service are replaced with `[redacted]`. Any other secret that a tool returned is stored as it came.
+- **A turn that is killed** leaves its record as far as it got, with the status `running`.
+- **The limit** counts all records in the folder. The oldest go first, and never those of a conversation that this program or another one has open.
+- **`LetGo`** ends the recording of a conversation and is answered once its last record is written. Send it before you shut the runtime down.
+- **`ListRecords`** and **`ReadRecord`** read the records of any conversation in the folder, open or not.
+
+---
+
 ## Next steps
 
 - [Multi-Agent Collaboration](/docs/multi-agent-collaboration) -- coordinate multiple conversations across agents

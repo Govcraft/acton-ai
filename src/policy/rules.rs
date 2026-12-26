@@ -115,7 +115,7 @@ impl fmt::Display for DenialReason {
 ///
 /// Recorded in every audit entry so a reviewer can tell a blanket denylist
 /// from a human pressing "no".
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Decider {
@@ -147,6 +147,14 @@ pub enum Decider {
     /// The writer was degraded or unreachable and the tool is not declared
     /// idempotent, so the call was refused before any policy looked at it.
     AuditGuard,
+}
+
+impl Decider {
+    /// The decider a stored record names, as [`Display`](fmt::Display)
+    /// writes it. `None` for a name this version does not know.
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        serde_json::from_value(serde_json::Value::from(name)).ok()
+    }
 }
 
 impl fmt::Display for Decider {

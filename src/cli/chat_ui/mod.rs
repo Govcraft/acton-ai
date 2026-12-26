@@ -150,10 +150,10 @@ pub struct PersistCtx<'a> {
     pub conversation_id: &'a ConversationId,
     pub session_name: &'a str,
     /// The secrets this run knows, such as its providers' keys. Each is
-    /// taken out of what a turn's tools returned before that is stored.
+    /// taken out of a turn's messages before they are stored.
     pub secrets: &'a [String],
     /// The secrets the run gets while it runs, such as a sign-in token it
-    /// has renewed. Read when a turn's tool work is stored.
+    /// has renewed. Read when a turn is stored.
     pub(in crate::cli) live: Option<crate::record::writer::LiveSecrets>,
 }
 
@@ -177,7 +177,7 @@ pub struct RunOptions<'a> {
     /// each turn's entry in the audit trail.
     pub context_sources: Vec<crate::audit::ContextSource>,
     /// What keeps a record of each turn. `None` records nothing.
-    pub(in crate::cli) records: Option<crate::cli::run_record::ChatRecords<'a>>,
+    pub(in crate::cli) records: Option<crate::cli::chat_records::ChatRecords>,
     /// What `/case` needs to keep a turn as a test case.
     pub cases: CaseDesk,
     /// The chat's [`ProjectMemory`](crate::memory::ProjectMemory), when it
@@ -1119,29 +1119,20 @@ async fn flush_new_messages(
         return Ok(());
     }
     let (asked, answered) = history[from..].split_at(asked.min(history.len() - from));
-    // Only tool work can hold what a tool printed, and only a chat that
-    // keeps it has any.
-    let mut known = Vec::new();
-    if history[from..]
-        .iter()
-        .any(|message| message.role == crate::messages::MessageRole::Tool)
-    {
-        known.extend_from_slice(ctx.secrets);
-        if let Some(live) = &ctx.live {
-            known.extend(live.now().await);
-        }
+    let mut known = ctx.secrets.to_vec();
+    if let Some(live) = &ctx.live {
+        known.extend(live.now().await);
     }
     let turn = SessionTurn {
         session: ctx.session_name.to_string(),
         conversation_id: ctx.conversation_id.clone(),
-        asked: crate::config::redact::stored(asked, &known),
+        asked: asked.to_vec(),
         compactions: records.to_vec(),
-        // What tools returned is stored as a run record stores it.
-        answered: crate::config::redact::stored(answered, &known),
+        answered: answered.to_vec(),
         note: None,
         position: None,
     };
-    crate::cli::chat_session::save_turn(ctx.store, turn)
+    crate::cli::chat_session::save_turn(ctx.store, turn, &known)
         .await
         .map_err(|e| ActonAIError::prompt_failed(format!("failed to save the turn: {e}")))?;
     *cursor = history.len();

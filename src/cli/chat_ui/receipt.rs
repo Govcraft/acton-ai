@@ -4,9 +4,8 @@
 //! took, what it cost and that it was recorded. `/receipt` says the rest:
 //! which model answered, who let each tool call run, the tokens, and where
 //! the record is. The figures are the library's [`TurnReceipt`], so they say
-//! what the record says and nothing else. The words are here, with what
-//! only this screen knows: where the record went and what the person
-//! answered when asked.
+//! what the record says and nothing else. The words are here, with where the
+//! record went.
 //!
 //! A cost is shown only when the record has one, which takes a price for
 //! every provider that answered. Without one the tokens stand in its place.
@@ -17,9 +16,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::approval::desk::Answer;
+use crate::approval::desk::DecidedBy;
 use crate::messages::Usage;
-use crate::record::{DecidedCall, RunRecord, TurnReceipt};
+use crate::policy::Decider;
+use crate::record::{DecidedCall, TurnReceipt};
 use crate::types::TurnId;
 
 use super::text::{count, elapsed, Line, Tone};
@@ -99,25 +99,22 @@ impl PlanUse {
 /// What a ChatGPT plan is called wherever the chat names it.
 pub(crate) const PLAN: &str = "ChatGPT plan";
 
-/// What one turn took, and what this screen knows of it besides.
+/// What one turn took, and where its record is.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Receipt {
     /// What the turn's record says.
     took: TurnReceipt,
     /// Where the record is, or why there is none.
     record: Result<PathBuf, String>,
-    /// What the person answered when asked about a call, by the call's id.
-    answers: Vec<(String, Answer)>,
 }
 
 impl Receipt {
-    /// Reads a turn's receipt from its record. `written` is where the record
-    /// goes, or why there is none.
-    pub(crate) fn of(turn: &TurnId, record: &RunRecord, written: Result<PathBuf, String>) -> Self {
+    /// What a turn's record says. `written` is where the record goes, or
+    /// why there is none.
+    pub(crate) const fn of(took: TurnReceipt, written: Result<PathBuf, String>) -> Self {
         Self {
-            took: TurnReceipt::of(turn, record),
+            took,
             record: written,
-            answers: Vec::new(),
         }
     }
 
@@ -131,15 +128,7 @@ impl Receipt {
         Self {
             took: TurnReceipt::empty(turn),
             record: Err(why),
-            answers: Vec::new(),
         }
-    }
-
-    /// Adds what the person answered when the screen asked about a call.
-    #[must_use]
-    pub(crate) fn answered(mut self, answers: Vec<(String, Answer)>) -> Self {
-        self.answers = answers;
-        self
     }
 
     /// Why the turn has no record, when it has none.
@@ -278,10 +267,10 @@ impl Receipt {
 
     /// Who let each call run or stopped it: the words for the decider, and
     /// the tools it decided on, in the order each decider first decided.
-    fn decisions(&self) -> Vec<(String, String)> {
-        let mut groups: Vec<(String, Vec<(String, usize)>)> = Vec::new();
+    fn decisions(&self) -> Vec<(&'static str, String)> {
+        let mut groups: Vec<(&'static str, Vec<(String, usize)>)> = Vec::new();
         for call in &self.took.calls {
-            let who = self.decider(call);
+            let who = decider(call);
             let at = match groups.iter().position(|(known, _)| *known == who) {
                 Some(at) => at,
                 None => {
@@ -309,35 +298,38 @@ impl Receipt {
             })
             .collect()
     }
+}
 
-    /// Who decided one call, in the person's words.
-    ///
-    /// The record names the part of the policy that decided. Only the screen
-    /// knows which calls the person was asked about, and what they said.
-    fn decider(&self, call: &DecidedCall) -> String {
-        let asked = self
-            .answers
-            .iter()
-            .find(|(id, _)| *id == call.id)
-            .map(|(_, answer)| *answer);
-        let said = match (asked, call.ran, call.decided_by.as_str()) {
-            (Some(Answer::Yes | Answer::Always), true, _) => "allowed by you",
-            (Some(Answer::No), false, _) => "refused by you",
-            (_, true, "rules") => "allowed by your rules",
-            (_, true, "allowlist") => "allowed by your allowlist",
-            (_, true, "no_policy") => "ran with no policy set",
-            (_, true, "callback") => "allowed without asking",
-            (_, true, "settlement") => "settled after a restart",
-            (_, false, "rules") => "refused by your rules",
-            (_, false, "allowlist") => "refused, not on your allowlist",
-            (_, false, "denylist") => "refused by your denylist",
-            (_, false, "per_turn_cap") => "refused by the limit on calls in a turn",
-            (_, false, "audit_guard") => "refused, the audit log could not be written",
-            (_, false, "callback") => "refused",
-            (_, true, other) => return format!("allowed by {other}"),
-            (_, false, other) => return format!("refused by {other}"),
-        };
-        said.to_string()
+/// Who decided one call, in the person's words.
+fn decider(call: &DecidedCall) -> &'static str {
+    use DecidedBy::{Declined, Listed, Mode, Person, PersonAlways, Program, ReadOnly, Unanswered};
+    match (call.decided_by, call.ran) {
+        (Some(Person), true) => "allowed by you",
+        (Some(PersonAlways), true) => "allowed by your \"always\"",
+        (Some(Listed), true) => "allowed by your allowlist",
+        (Some(ReadOnly | Mode | Program), true) => "allowed without asking",
+        (Some(Declined), false) => "refused by you",
+        (Some(Unanswered), false) => "refused, nobody answered",
+        (Some(Mode), false) => "refused by the approval mode",
+        _ => by_the_policy(call),
+    }
+}
+
+/// The same, from the step of the tool policy that decided.
+const fn by_the_policy(call: &DecidedCall) -> &'static str {
+    match (call.decider, call.ran) {
+        (Some(Decider::Rules), true) => "allowed by your rules",
+        (Some(Decider::Allowlist), true) => "allowed by your allowlist",
+        (Some(Decider::NoPolicy), true) => "ran with no policy set",
+        (Some(Decider::Callback), true) => "allowed without asking",
+        (Some(Decider::Settlement), true) => "settled after a restart",
+        (_, true) => "allowed",
+        (Some(Decider::Rules), false) => "refused by your rules",
+        (Some(Decider::Allowlist), false) => "refused, not on your allowlist",
+        (Some(Decider::Denylist), false) => "refused by your denylist",
+        (Some(Decider::PerTurnCap), false) => "refused by the limit on calls in a turn",
+        (Some(Decider::AuditGuard), false) => "refused, the audit log could not be written",
+        (_, false) => "refused",
     }
 }
 
@@ -434,7 +426,7 @@ mod tests {
     use super::*;
     use crate::record::{AnsweredBy, Setup};
 
-    fn receipt(calls: &[(&str, &str, bool, &str)]) -> Receipt {
+    fn receipt(calls: &[(&str, bool, Option<DecidedBy>, Decider)]) -> Receipt {
         let turn = TurnId::parse("turn_01maqgm5z0e9nv59tdwh9edd1r").expect("a turn's id");
         let mut took = TurnReceipt::empty(&turn);
         took.requests = 4;
@@ -445,11 +437,12 @@ mod tests {
         }];
         took.calls = calls
             .iter()
-            .map(|(id, name, ran, decided_by)| DecidedCall {
-                id: (*id).to_string(),
+            .map(|(name, ran, decided_by, decider)| DecidedCall {
+                id: String::new(),
                 name: (*name).to_string(),
                 ran: *ran,
-                decided_by: (*decided_by).to_string(),
+                decided_by: *decided_by,
+                decider: Some(*decider),
             })
             .collect();
         took.usage = Usage {
@@ -462,7 +455,6 @@ mod tests {
         Receipt {
             took,
             record: Ok(turns().join("turn_01maqgm5z0e9nv59tdwh9edd1r.json")),
-            answers: Vec::new(),
         }
     }
 
@@ -578,16 +570,23 @@ mod tests {
     #[test]
     fn the_receipt_says_who_let_each_call_run() {
         let receipt = receipt(&[
-            ("a", "read_file", true, "callback"),
-            ("b", "read_file", true, "callback"),
-            ("c", "grep", true, "callback"),
-            ("d", "bash", true, "callback"),
-            ("e", "bash", false, "callback"),
-            ("f", "fetch", false, "denylist"),
-        ])
-        .answered(vec![
-            ("d".to_string(), Answer::Yes),
-            ("e".to_string(), Answer::No),
+            (
+                "read_file",
+                true,
+                Some(DecidedBy::ReadOnly),
+                Decider::Callback,
+            ),
+            (
+                "read_file",
+                true,
+                Some(DecidedBy::ReadOnly),
+                Decider::Callback,
+            ),
+            // An older record, which does not say who.
+            ("grep", true, None, Decider::Callback),
+            ("bash", true, Some(DecidedBy::Person), Decider::Callback),
+            ("bash", false, Some(DecidedBy::Declined), Decider::Callback),
+            ("fetch", false, Some(DecidedBy::Rule), Decider::Denylist),
         ]);
         let spend = Spend {
             spent_microusd: 310_000,

@@ -42,16 +42,26 @@
 
 pub mod atif;
 mod context;
+pub(crate) mod meta;
 mod receipt;
 pub(crate) mod setup;
 pub(crate) mod shelf;
+mod turns;
 pub(crate) mod writer;
 
 pub use context::{ContextCarried, ContextFigures, ContextLost, HistoryRoom, PartSize};
+pub use meta::MemoryUse;
 pub use receipt::{AnsweredBy, DecidedCall, TurnReceipt};
 pub use setup::{Setup, SetupPart};
+pub use turns::{
+    ConversationKept, KeepConversation, LetGo, LetGone, ListRecords, ReadRecord, RecordFile,
+    RecordKept, RecordRead, Recorded, RecordsConfig, RecordsError, RecordsErrorKind, RecordsListed,
+    StoredRecord, TurnBegan, TurnEnding, TurnOver, TurnRecorded, TurnRecorder, TurnRecords,
+    WhenKept,
+};
 
 use crate::accounting::{CostBreakdown, PricingTable};
+use crate::approval::desk::DecidedBy;
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::llm::SamplingParams;
@@ -534,6 +544,7 @@ impl Recording {
                 .filter(|run| *run != finished.call.arguments),
             decision: finished.decision,
             decided_by: finished.decided_by.clone(),
+            answered: None,
             started_at: timestamp(started_at),
             duration_ms: millis(finished.elapsed),
             result: finished.result.clone(),
@@ -825,6 +836,7 @@ pub enum ToolResult {
 
 /// One tool call: what was asked, who decided, what happened.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ToolCallRecord {
     /// The turn the call belongs to.
     pub turn_id: String,
@@ -851,6 +863,11 @@ pub struct ToolCallRecord {
     /// What made that decision: `no_policy`, `allowlist`, `callback` and so
     /// on, as the audit trail names them.
     pub decided_by: String,
+    /// Who that was, where `decided_by` cannot say: a person, the approval
+    /// mode or a tool approved in writing all are `callback` there. Kept by
+    /// [`TurnRecords`], and absent from a record made without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered: Option<DecidedBy>,
     /// When the call was taken up, approval included.
     pub started_at: String,
     /// How long it took from then until its result was known.
