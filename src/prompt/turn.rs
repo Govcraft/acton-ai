@@ -106,6 +106,9 @@ struct Turns {
     /// Everyone waiting to hear that nothing more is on its way here. More
     /// than one can ask: each handle to a runtime may shut it down.
     asked: Vec<OutboundEnvelope>,
+    /// Everyone waiting to hear that no turn is open. Each is told once,
+    /// when the last open turn has stopped.
+    waiting_for_none: Vec<OutboundEnvelope>,
     /// The turns that have been handed over and have not stopped, each with
     /// the line to its caller. Written down when a turn is handed over,
     /// before its actor exists, so a cancel can never arrive too early.
@@ -158,6 +161,16 @@ impl Turns {
         }
     }
 
+    /// Everyone waiting to hear that no turn is open, once none is. Each
+    /// is told once.
+    fn take_waiters_when_none_open(&mut self) -> Vec<OutboundEnvelope> {
+        if self.open.is_empty() {
+            std::mem::take(&mut self.waiting_for_none)
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Everyone waiting to hear that the supervisor is quiet, once it is.
     /// Each is told once.
     fn take_askers_when_quiet(&mut self) -> Vec<OutboundEnvelope> {
@@ -198,6 +211,40 @@ impl Request for Quiesce {
 /// A stopped child has been forgotten, or could not be.
 #[acton_message]
 struct Released;
+
+/// Asks to be told when no turn is open.
+#[acton_message]
+struct WhenNoTurns;
+
+/// No turn is open.
+#[acton_message]
+pub(crate) struct NoTurns;
+
+impl Request for WhenNoTurns {
+    type Response = NoTurns;
+}
+
+/// Returns once every turn handed to the supervisor has stopped.
+///
+/// A turn that is handed over while this waits is waited for too. It does
+/// not stop anyone from starting one: the caller sees to that first. A
+/// supervisor that has already stopped has no turn open.
+///
+/// Waits at most `limit`, and returns `false` when a turn was still open
+/// as it passed.
+pub(crate) async fn no_turns_open(turns: &ActorHandle, limit: Duration) -> bool {
+    nothing_left_open(&turns.ask_with_timeout(WhenNoTurns, limit).await)
+}
+
+/// Reads the answer to a question an actor answers once it has nothing
+/// open, such as [`no_turns_open`] asks.
+///
+/// Only the wait running out says work is still open. An actor that could
+/// not be asked, or that went away holding the question, has stopped, and
+/// a stopped actor has nothing open.
+pub(crate) fn nothing_left_open<T>(answer: &Result<T, AskError>) -> bool {
+    !matches!(answer, Err(AskError::TimedOut { .. }))
+}
 
 /// Gets the turn supervisor ready for the runtime to stop.
 ///
@@ -263,12 +310,18 @@ pub(crate) async fn start_turns(runtime: &mut ActorRuntime) -> ActorHandle {
         actor.model.cancel(&ctx.message().turn_id);
     });
 
-    turns.mutate_on_sync::<ChildTerminated>(|actor, ctx| {
+    turns.mutate_on::<ChildTerminated>(|actor, ctx| {
         let stopped = &ctx.message().child_id;
         actor.model.open.retain(|turn| &turn.child != stopped);
         if actor.model.child_stopped() {
             release_and_report(actor.handle(), &ctx.message().child_id);
         }
+        answer_when_none_open(actor)
+    });
+
+    turns.mutate_on::<WhenNoTurns>(|actor, ctx| {
+        actor.model.waiting_for_none.push(ctx.reply_envelope());
+        answer_when_none_open(actor)
     });
 
     turns.mutate_on::<Released>(|actor, _ctx| {
@@ -286,6 +339,18 @@ pub(crate) async fn start_turns(runtime: &mut ActorRuntime) -> ActorHandle {
     // would miss a cancel.
     turns.handle().subscribe::<CancelTurn>().await;
     turns.start().await.into()
+}
+
+/// Tells everyone who asked that no turn is open, once none is.
+fn answer_when_none_open(
+    actor: &mut ManagedActor<Started, Turns, Supervising>,
+) -> BoxFuture<'static, ()> {
+    let waiting = actor.model.take_waiters_when_none_open();
+    Reply::pending(async move {
+        for waiter in waiting {
+            waiter.send(NoTurns).await;
+        }
+    })
 }
 
 /// Tells everyone who asked that the supervisor is quiet, once it is.
@@ -1176,6 +1241,29 @@ impl Identity {
 mod tests {
     use super::*;
     use crate::actor_host::ActorHost;
+
+    #[test]
+    fn only_a_wait_that_ran_out_says_work_is_still_open() {
+        let ran_out: Result<NoTurns, AskError> = Err(AskError::TimedOut {
+            after: Duration::from_secs(45),
+        });
+        assert!(
+            !nothing_left_open(&ran_out),
+            "a question still unanswered when the wait ends means work is open"
+        );
+
+        assert!(nothing_left_open(&Ok(NoTurns)));
+        // An actor that has stopped has nothing open, however the question
+        // to it failed.
+        for stopped in [
+            AskError::Undeliverable,
+            AskError::Cancelled,
+            AskError::NoReply,
+        ] {
+            let answer: Result<NoTurns, AskError> = Err(stopped.clone());
+            assert!(nothing_left_open(&answer), "{stopped:?}");
+        }
+    }
 
     #[test]
     fn a_supervisor_is_not_quiet_until_it_is_asked_to_be() {

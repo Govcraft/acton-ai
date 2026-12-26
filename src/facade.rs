@@ -2122,6 +2122,80 @@ impl ActonAI {
         Ok(count)
     }
 
+    /// Stops the runtime once its work is settled, and returns what it used.
+    ///
+    /// For an application that hands the count on to the next runtime with
+    /// [`spend_carried`](ActonAIBuilder::spend_carried), or shows a final
+    /// figure: a snapshot read while a request is still with its provider
+    /// misses that request.
+    ///
+    /// From the call on, no new prompt is taken. It then waits, for at most
+    /// `limit`, until every turn has stopped and no provider has a request
+    /// queued or with its server, streamed or not; a request that was
+    /// cancelled counts until its provider has let go of it. The usage is
+    /// read after that, and the runtime is stopped as by
+    /// [`shutdown`](Self::shutdown).
+    ///
+    /// When the limit passes first, the usage is read as it stands and
+    /// [`FinalUsage::settled`] is `false`: what was still running is
+    /// stopped with the runtime and may be missing from the figures.
+    /// A request sent straight to a provider actor, outside a prompt or a
+    /// conversation, is waited for as well.
+    ///
+    /// ```rust,ignore
+    /// let last = first.shutdown_with_usage(Duration::from_secs(10)).await?;
+    /// let carried = last.usage.map(|usage| usage.to_carry()).unwrap_or_default();
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// What [`shutdown`](Self::shutdown) returns when the actors do not
+    /// stop cleanly. An error loses the usage: nothing is returned with it.
+    pub async fn shutdown_with_usage(self, limit: Duration) -> Result<FinalUsage, ActonAIError> {
+        // No new work: a prompt started from here on is refused.
+        self.inner.is_shutdown.store(true, Ordering::SeqCst);
+
+        let settled = self.settled(limit).await;
+        // Every report a finished request sent is in the accountant's
+        // mailbox once the broker has passed on what it holds, and the
+        // question below queues behind them.
+        let _ = self.inner.runtime.broker().ask(FlushBroadcasts).await;
+        let usage = match self.inner.accountant.as_ref() {
+            Some(accountant) => accountant.ask(GetUsage).await.ok(),
+            None => None,
+        };
+        self.shutdown().await?;
+        Ok(FinalUsage { usage, settled })
+    }
+
+    /// Waits, for at most `limit`, until no turn is open and no provider
+    /// has a request queued or with its server. Returns whether that came
+    /// true in time.
+    ///
+    /// Each question is given what is left of the limit: an `ask` on its
+    /// own gives up after the framework's default wait, which would read
+    /// as "settled" while a long turn is still running.
+    async fn settled(&self, limit: Duration) -> bool {
+        let until = tokio::time::Instant::now() + limit;
+        let left = || until.saturating_duration_since(tokio::time::Instant::now());
+        // Turns first: one that is between two requests has nothing with a
+        // provider, and would send its next request after a provider said
+        // it was idle.
+        if !crate::prompt::no_turns_open(&self.inner.turns, left()).await {
+            return false;
+        }
+        let providers = self.inner.providers.values().map(|provider| async {
+            let answer = provider
+                .ask_with_timeout(crate::llm::WhenIdle, left())
+                .await;
+            crate::prompt::nothing_left_open(&answer)
+        });
+        futures::future::join_all(providers)
+            .await
+            .into_iter()
+            .all(|idle| idle)
+    }
+
     pub async fn shutdown(self) -> Result<(), ActonAIError> {
         self.inner.is_shutdown.store(true, Ordering::SeqCst);
 
@@ -2176,6 +2250,22 @@ impl ActonAI {
 
         stopped
     }
+}
+
+/// What a runtime used, read as it stopped.
+///
+/// Returned by [`ActonAI::shutdown_with_usage`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct FinalUsage {
+    /// The last snapshot of the runtime's books. `None` when usage tracking
+    /// is off. With [`spend_on`](ActonAIBuilder::spend_on) it is the
+    /// snapshot of the runtime that keeps the books, which goes on counting.
+    pub usage: Option<UsageSnapshot>,
+    /// Whether every turn had stopped and every request had ended before
+    /// the snapshot was read. `false` when the limit passed first: the
+    /// figures may then lack what was still running.
+    pub settled: bool,
 }
 
 /// Configuration for built-in tools.
@@ -2880,8 +2970,8 @@ impl ActonAIBuilder {
     /// [`UsageSnapshot::to_carry`] and give it to the next:
     ///
     /// ```rust,ignore
-    /// let carried = first.usage().await?.to_carry();
-    /// first.shutdown().await?;
+    /// let last = first.shutdown_with_usage(Duration::from_secs(10)).await?;
+    /// let carried = last.usage.map(|usage| usage.to_carry()).unwrap_or_default();
     /// let second = ActonAI::builder()
     ///     .from_config()?
     ///     .spend_carried(carried)
