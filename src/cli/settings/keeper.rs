@@ -209,6 +209,13 @@ struct Keeper {
     asked: u64,
 }
 
+/// Someone signed in with ChatGPT in the chat, or out. The chat says so
+/// once it knows, and the list then says the same.
+#[acton_message]
+pub(crate) struct SignedIn {
+    pub(crate) signed_in: bool,
+}
+
 /// The store has had its time to answer the request numbered `asked`.
 #[acton_message]
 struct Overdue {
@@ -773,6 +780,18 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
             .remembered(Some("the session's store did not answer".to_string()));
         Reply::pending(finish(actor, step, reply))
     });
+    keeper.mutate_on_sync::<SignedIn>(|actor, ctx| {
+        // Only a chat with a plan lists the sign-in, and only that row
+        // changes.
+        let row = actor
+            .model
+            .sheet
+            .as_mut()
+            .and_then(|sheet| sheet.entries.iter_mut().find(|e| e.id == Id::SignIn));
+        if let Some(row) = row {
+            row.shown = super::catalog::sign_in_shown(ctx.message().signed_in);
+        }
+    });
     keeper.mutate_on_sync::<Attach>(|actor, ctx| {
         actor.model.reach.conversation = Some(ctx.message().conversation.clone());
     });
@@ -948,6 +967,40 @@ pub(crate) mod tests {
             .expect("the store answers")
             .result
             .expect("read")
+    }
+
+    /// The sign-in row follows what the chat says happened, and cannot be
+    /// set: signing in is `/login`'s.
+    #[tokio::test]
+    async fn the_sign_in_row_says_what_the_chat_last_told_the_keeper() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let mut chat = running();
+        chat.signed_in = Some(false);
+        let reach = Reach {
+            approvals: None,
+            conversation: None,
+            sampling: SamplingParams::default(),
+            config: None,
+            session: None,
+            relist: None,
+        };
+        let keeper = start(&mut runtime, sheet_of(FILE, Some(&chat)), reach).await;
+        let row = |sheet: &Sheet| sheet.entry(Id::SignIn).expect("listed").shown.clone();
+
+        let sheet = keeper.ask(Look).await.expect("the keeper answers");
+        assert_eq!(row(&sheet), "nobody is signed in");
+
+        // A query through the same mailbox: it is answered after the news.
+        keeper.send(SignedIn { signed_in: true }).await;
+        let sheet = keeper.ask(Look).await.expect("the keeper answers");
+        assert_eq!(row(&sheet), "signed in");
+
+        let refused = ask(&keeper, change("sign-in", "on", Keep::ThisChat)).await;
+        let Outcome::Refused(why) = &refused else {
+            panic!("the row is not a setting: {refused:?}");
+        };
+        assert!(why.to_string().contains("/login"), "{why}");
+        keeper.stop().await.expect("the keeper stops");
     }
 
     /// A change that is not saved is the session's: the store has it by

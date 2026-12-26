@@ -48,6 +48,7 @@ pub(crate) enum Id {
     Temperature,
     AnswerLimit,
     ApiKey,
+    SignIn,
     Approval,
     Sandbox,
     SpendCap,

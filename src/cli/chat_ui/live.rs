@@ -483,7 +483,7 @@ pub(super) async fn run(
     screen.model.signals = Some(signals);
     screen.model.history = history_path;
     screen.model.closed = Some(closed.clone());
-    let has_settings = settings.is_some();
+    let keeper = settings.as_ref().map(|desk| desk.keeper.clone());
     screen.model.settings = settings;
     handle_messages(&mut screen);
 
@@ -525,7 +525,7 @@ pub(super) async fn run(
         shell: &shell,
         note_room: shell::note_room(ai.context_window().map(ContextWindow::available_tokens)),
         persist,
-        has_settings,
+        keeper: keeper.as_ref(),
         records,
         memory,
         approvals: approvals.as_ref(),
@@ -895,8 +895,9 @@ struct Chat<'a> {
     /// How many bytes of one command's output the model is given.
     note_room: usize,
     persist: Option<PersistCtx<'a>>,
-    /// Whether this chat has a settings keeper for `/settings` to reach.
-    has_settings: bool,
+    /// Who keeps this chat's settings, when `/settings` has anyone to
+    /// reach.
+    keeper: Option<&'a ActorHandle>,
     /// What keeps a record of each turn, when turns are recorded.
     records: Option<ChatRecords<'a>>,
     /// Where `/case` keeps cases, and how.
@@ -1018,7 +1019,7 @@ impl Chat<'_> {
                     Next::Go
                 }
                 action @ (slash::SlashAction::Settings(_) | slash::SlashAction::Model(_)) => {
-                    if self.has_settings {
+                    if self.keeper.is_some() {
                         let arguments = slash::settings_arguments(&action);
                         self.screen.send(Settings { arguments }).await;
                     } else {
@@ -1081,6 +1082,7 @@ impl Chat<'_> {
                     let mut leaving = false;
                     let lines = self.login(heard, &mut leaving).await;
                     self.say(lines).await;
+                    self.tell_settings_who_is_signed_in().await;
                     if leaving {
                         Next::Leave
                     } else {
@@ -1090,6 +1092,7 @@ impl Chat<'_> {
                 slash::SlashAction::Logout => {
                     let lines = self.logout().await;
                     self.say(lines).await;
+                    self.tell_settings_who_is_signed_in().await;
                     Next::Go
                 }
                 slash::SlashAction::Exit => Next::Leave,
@@ -1964,6 +1967,21 @@ impl Chat<'_> {
                 .with(Tone::Dim, " again."),
         );
         lines
+    }
+
+    /// After a sign-in or a sign-out: the settings list says whether
+    /// someone is signed in, and its keeper is told what is so now.
+    async fn tell_settings_who_is_signed_in(&self) {
+        #[cfg(any(feature = "tls-ring", feature = "fips"))]
+        if let (Some(keeper), Some(chatgpt)) = (self.keeper, self.ai.chatgpt()) {
+            if let Ok(status) = chatgpt.status().await {
+                keeper
+                    .send(crate::cli::settings::keeper::SignedIn {
+                        signed_in: status.can_use_plan(),
+                    })
+                    .await;
+            }
+        }
     }
 
     #[cfg(not(any(feature = "tls-ring", feature = "fips")))]

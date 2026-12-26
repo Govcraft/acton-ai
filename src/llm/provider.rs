@@ -1799,6 +1799,12 @@ async fn process_streaming_request(
                             // Kept for the next request of the turn, and
                             // told to nobody but whoever runs the turn.
                             LLMStreamEvent::ReasoningState { state } => {
+                                // How many, and nothing of what they hold.
+                                tracing::debug!(
+                                    correlation_id = %correlation_id,
+                                    items = state.items.len(),
+                                    "reasoning kept to hand back with this round's calls"
+                                );
                                 reasoning_state = Some(state);
                             }
                             LLMStreamEvent::Token { text } => {

@@ -472,6 +472,23 @@ pub async fn execute<'a>(
                     summaries: rt.ai.compaction_for(name).is_some(),
                 })
                 .collect();
+            // A chat with a provider on a ChatGPT plan lists the sign-in.
+            let on_a_plan = rt
+                .ai
+                .provider_names()
+                .any(|name| rt.ai.uses_chatgpt_plan(name));
+            #[cfg(any(feature = "tls-ring", feature = "fips"))]
+            let signed_in = if on_a_plan {
+                Some(
+                    crate::cli::runtime::chatgpt_not_ready(&rt.ai)
+                        .await
+                        .is_none(),
+                )
+            } else {
+                None
+            };
+            #[cfg(not(any(feature = "tls-ring", feature = "fips")))]
+            let signed_in = on_a_plan.then_some(false);
             let relist = Relist {
                 config: config.clone(),
                 origins: origins.clone(),
@@ -494,6 +511,7 @@ pub async fn execute<'a>(
                     session_source,
                     remembered: remembered.clone(),
                     windows: Vec::new(),
+                    signed_in,
                     caps_live: rt.ai.caps_follow_configuration(),
                 },
                 ready,
