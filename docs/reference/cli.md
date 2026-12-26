@@ -230,6 +230,8 @@ A turn's record can become a test: [`acton-ai case`](#a-turn-of-a-chat-as-a-case
   added case 'comment-count' to cases.jsonl (4 in all). Run it with: acton-ai eval chat --dataset cases.jsonl
 ```
 
+When the turn called a tool that waits for your yes, such as a command, the line ends with `--approval auto`: `eval` has nobody to ask, and without it the case would fail because the tool was refused. A `[tool_policy]` allow list does the same.
+
 - `/case keep` adds the proposed case to `cases.jsonl` in the workspace. A turn that went wrong should fail its check: read the line that says whether this turn's answer passes before you keep it.
 - `/case {"contains": "3"}` keeps the turn with checks you write, the same object `--expect` takes. No model is asked.
 - The proposal comes from a request of its own, made by an actor that does nothing else. It is sent the turn as text, cut to a few thousand characters, with no tools, and it joins no history: the conversation and the turn's record are as they were. It is a request like any other to the budget, and the chat says what it used. Ctrl+C stops it.

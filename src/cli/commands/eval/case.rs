@@ -134,6 +134,9 @@ struct Made {
     /// called, which `eval chat` does not
     /// offer.
     live: Vec<String>,
+    /// The tools a chat turn called that wait for a yes, each once. In
+    /// the chat somebody could say it. In `eval` nobody can.
+    asked_for: Vec<String>,
 }
 
 /// What shapes a case besides the record.
@@ -227,6 +230,20 @@ fn from_record(record: &Value, shape: &Shape<'_>) -> Result<Made, String> {
         Vec::new()
     };
 
+    let mut asked_for: Vec<String> = Vec::new();
+    if meta["command"].as_str() == Some("chat") {
+        for name in record["tool_calls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|call| call["name"].as_str())
+        {
+            if crate::approval::needs_approval(name) && !asked_for.iter().any(|had| had == name) {
+                asked_for.push(name.to_string());
+            }
+        }
+    }
+
     Ok(Made {
         case: NewCase {
             id,
@@ -248,6 +265,7 @@ fn from_record(record: &Value, shape: &Shape<'_>) -> Result<Made, String> {
         generated,
         images: images_in(&record["rounds"][0]),
         live,
+        asked_for,
     })
 }
 
@@ -504,21 +522,7 @@ impl RecordedTurn {
             )
         })?;
         let cases = add(path, &line).map_err(|error| error.to_string())?;
-        let mut notes = notes(Some(path), &made, Some(cases));
-        let called_tools = self.record["tool_calls"]
-            .as_array()
-            .is_some_and(|calls| !calls.is_empty());
-        if called_tools {
-            // In the chat somebody could say yes. In `eval` nobody can.
-            notes.insert(
-                1,
-                "this turn called tools. `eval` has nobody to ask, so a tool that can change \
-                 something is refused there unless you pass --approval auto or your \
-                 [tool_policy] allows it"
-                    .to_string(),
-            );
-        }
-        Ok(notes)
+        Ok(notes(Some(path), &made, Some(cases)))
     }
 }
 
@@ -593,14 +597,41 @@ fn notes(dataset: Option<&Path>, made: &Made, cases: Option<usize>) -> Vec<Strin
     let mut notes = Vec::new();
     let job = &made.case.meta.job;
     match (dataset, cases) {
-        (Some(path), Some(cases)) => notes.push(format!(
-            "added case '{}' to {} ({cases} in all). Run it with: {} eval {job} \
-             --dataset {}",
-            made.case.id,
-            path.display(),
-            crate::cli::program_name(),
-            path.display()
-        )),
+        (Some(path), Some(cases)) => {
+            // The command as it works when copied: a tool that waits for
+            // a yes is refused in `eval` unless the run approves it.
+            let approval = if made.asked_for.is_empty() {
+                ""
+            } else {
+                " --approval auto"
+            };
+            notes.push(format!(
+                "added case '{}' to {} ({cases} in all). Run it with: {} eval {job} \
+                 --dataset {}{approval}",
+                made.case.id,
+                path.display(),
+                crate::cli::program_name(),
+                path.display()
+            ));
+            if !made.asked_for.is_empty() {
+                notes.push(format!(
+                    "this turn called {}, which {} for a yes, and `eval` has nobody to ask: \
+                     --approval auto lets {} run unasked. A [tool_policy] allow list does \
+                     the same",
+                    made.asked_for.join(" and "),
+                    if made.asked_for.len() == 1 {
+                        "waits"
+                    } else {
+                        "wait"
+                    },
+                    if made.asked_for.len() == 1 {
+                        "it"
+                    } else {
+                        "them"
+                    },
+                ));
+            }
+        }
         _ => notes.push(format!(
             "a case for the job '{job}'. Add it to a dataset with --dataset FILE"
         )),
@@ -845,6 +876,52 @@ mod tests {
 
         let read = dataset::parse(&line.to_string()).expect("eval reads the case");
         assert_eq!(read[0].history.len(), 2);
+    }
+
+    #[test]
+    fn a_kept_case_is_given_with_the_command_that_runs_it() {
+        let mut record = record();
+        record["meta"]["command"] = json!("chat");
+        record["meta"]["job"] = json!("chat");
+        record["rounds"] = json!([{
+            "messages_carried": 0,
+            "messages_added": [{ "role": "user", "content": "Where is my refund?" }]
+        }]);
+        let said = |record: &Value| {
+            notes(
+                Some(Path::new("cases.jsonl")),
+                &made(record, &CLEANED),
+                Some(1),
+            )
+        };
+
+        // A turn that only read: nothing waits for a yes.
+        record["tool_calls"] = json!([{ "name": "read_file", "result": { "ok": "…" } }]);
+        let plain = said(&record);
+        assert!(
+            plain[0].ends_with("eval chat --dataset cases.jsonl"),
+            "{plain:?}"
+        );
+        assert!(
+            !plain.iter().any(|note| note.contains("--approval")),
+            "{plain:?}"
+        );
+
+        // A turn that ran a command: copied as printed, the case passes.
+        record["tool_calls"] = json!([
+            { "name": "bash", "result": { "ok": "…" } },
+            { "name": "read_file", "result": { "ok": "…" } },
+            { "name": "bash", "result": { "ok": "…" } },
+        ]);
+        let ran = said(&record);
+        assert!(
+            ran[0].ends_with("eval chat --dataset cases.jsonl --approval auto"),
+            "{ran:?}"
+        );
+        assert!(
+            ran[1].starts_with("this turn called bash, which waits for a yes"),
+            "{ran:?}"
+        );
     }
 
     #[test]
