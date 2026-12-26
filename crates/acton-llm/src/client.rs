@@ -1,6 +1,6 @@
 //! One request or stream per call, shared across provider implementations.
 
-use crate::config::SamplingParams;
+use crate::config::{ReasoningEffort, SamplingParams};
 use crate::error::LLMError;
 use crate::limits::ModelLimits;
 use crate::messages::{
@@ -46,6 +46,10 @@ pub struct ClientRequest<'a> {
     /// request, since a different value makes such a server load the model
     /// again. A client for any other kind of server ignores it.
     pub context_window: Option<usize>,
+    /// The reasoning levels the model takes, where
+    /// [`LLMClient::settle_window`] learned them. A client whose server
+    /// takes a level the model lacks without saying so refuses it instead.
+    pub reasoning_efforts: Option<&'a [ReasoningEffort]>,
 }
 
 impl<'a> ClientRequest<'a> {
@@ -60,6 +64,7 @@ impl<'a> ClientRequest<'a> {
             tool_choice: None,
             max_tokens: None,
             context_window: None,
+            reasoning_efforts: None,
         }
     }
 
@@ -100,6 +105,13 @@ impl<'a> ClientRequest<'a> {
         self
     }
 
+    /// Names the reasoning levels the model is known to take.
+    #[must_use]
+    pub const fn reasoning_efforts(mut self, levels: &'a [ReasoningEffort]) -> Self {
+        self.reasoning_efforts = Some(levels);
+        self
+    }
+
     /// The reply limit to send: the request's own, never above `configured`.
     #[must_use]
     pub fn reply_limit(&self, configured: u32) -> u32 {
@@ -124,6 +136,10 @@ pub struct WindowSettlement {
     /// window was chosen: that a larger one did not fit, or that the model
     /// does not fit the video memory. One sentence each.
     pub notices: Vec<String>,
+    /// The reasoning levels the server says the model takes, for a caller
+    /// to hand back as [`ClientRequest::reasoning_efforts`]. `None` when it
+    /// does not say.
+    pub reasoning_efforts: Option<Vec<ReasoningEffort>>,
 }
 
 impl WindowSettlement {
@@ -134,6 +150,7 @@ impl WindowSettlement {
             limits,
             per_request: None,
             notices: Vec::new(),
+            reasoning_efforts: None,
         }
     }
 
@@ -144,6 +161,7 @@ impl WindowSettlement {
             limits: ModelLimits::new(tokens),
             per_request: Some(tokens),
             notices: Vec::new(),
+            reasoning_efforts: None,
         }
     }
 

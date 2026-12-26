@@ -42,8 +42,9 @@ pub struct Message {
     ///
     /// Set by whoever runs a turn, from
     /// [`LLMClientResponse::reasoning_state`](crate::LLMClientResponse::reasoning_state),
-    /// on the message that holds the reply. The client for a ChatGPT plan
-    /// returns it and sends it back, and so does the OpenAI-compatible one
+    /// on the message that holds the reply. The clients for a ChatGPT plan
+    /// and for Anthropic return it and send it back, and so does the
+    /// OpenAI-compatible one
     /// when its provider names a
     /// [`reasoning_field`](crate::ProviderConfig::reasoning_field); the
     /// other clients ignore it.
@@ -92,6 +93,11 @@ pub struct ReasoningState {
     /// show. `None` everywhere else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_shown: Option<ReasoningSize>,
+    /// A fingerprint of everything the request held before this reply, for
+    /// a provider that takes reasoning back only while that is unchanged.
+    /// Never saved or recorded: it holds for this process alone.
+    #[serde(skip)]
+    pub after: Option<u64>,
 }
 
 /// For how long a provider wants a model's reasoning back.
@@ -134,6 +140,7 @@ impl ReasoningState {
             text: String::new(),
             kept: ReasoningKept::Turn,
             not_shown: None,
+            after: None,
         }
     }
 
@@ -141,6 +148,14 @@ impl ReasoningState {
     #[must_use]
     pub fn with_text(mut self, text: impl Into<String>) -> Self {
         self.text = text.into();
+        self
+    }
+
+    /// Ties the reasoning to what was sent before it. See
+    /// [`after`](Self::after).
+    #[must_use]
+    pub const fn following(mut self, fingerprint: u64) -> Self {
+        self.after = Some(fingerprint);
         self
     }
 
@@ -170,6 +185,7 @@ impl ReasoningState {
             } else {
                 Some(size(&self.items))
             },
+            after: None,
         }
     }
 }

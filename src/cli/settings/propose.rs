@@ -56,8 +56,8 @@ pub(crate) struct ProviderFacts {
     /// Where requests go when that is not this machine or a private
     /// network: the host, as a person would recognise it.
     pub(crate) hosted_at: Option<String>,
-    /// Whether its requests carry a reasoning effort.
-    pub(crate) takes_effort: bool,
+    /// The reasoning levels its model takes, least first.
+    pub(crate) efforts: Vec<ReasoningEffort>,
 }
 
 /// A change that takes away something that holds the model back.
@@ -164,6 +164,7 @@ impl Entry {
         let entry = self;
         let or_default = if entry.resets { ", or `default`" } else { "" };
         match &entry.kind {
+            Kind::Choice(choices) if choices.is_empty() => "only `default` here".to_string(),
             Kind::Choice(choices) => {
                 let values: Vec<&str> = choices.iter().map(|c| c.value.as_str()).collect();
                 format!("one of {}{or_default}", values.join(", "))
@@ -503,11 +504,14 @@ impl Sheet {
                 super::Source::ThisSession | super::Source::ThisChat | super::Source::Flag(_)
             )
         });
-        if let (Some(effort), false) = (effort, next.takes_effort) {
+        let effort = effort.and_then(|entry| ReasoningEffort::from_name(entry.value.as_deref()?));
+        if let Some(Err(error)) =
+            effort.map(|level| crate::llm::check_effort(&next.model, &next.efforts, level))
+        {
             means.push(format!(
-                "Reasoning effort {} is not sent to this provider. It is kept, and is sent \
-                 again when you move to a model that takes it.",
-                effort.shown
+                "This session's reasoning effort does not fit: {}. Your messages are refused \
+                 until you change it with /settings effort.",
+                effort_reason(error)
             ));
         }
         if means.is_empty() {
@@ -741,6 +745,14 @@ fn toml_value(wanted: &Wanted) -> toml::Value {
     }
 }
 
+/// Why an effort does not fit, without the setting's name before it.
+fn effort_reason(error: crate::llm::LLMError) -> String {
+    match error.kind {
+        crate::llm::LLMErrorKind::InvalidConfig { reason, .. } => reason,
+        _ => error.to_string(),
+    }
+}
+
 /// What a value does to a running chat, for the settings a chat can take.
 fn live(id: Id, value: Option<&str>) -> Option<Live> {
     match id {
@@ -748,7 +760,7 @@ fn live(id: Id, value: Option<&str>) -> Option<Live> {
         Id::Provider => value.map(|name| Live::Provider(name.to_string())),
         Id::Effort => match value {
             None => Some(Live::Effort(None)),
-            Some(level) => effort(level).map(|level| Live::Effort(Some(level))),
+            Some(level) => ReasoningEffort::from_name(level).map(|level| Live::Effort(Some(level))),
         },
         Id::Temperature => match value {
             None => Some(Live::Temperature(None)),
@@ -756,17 +768,6 @@ fn live(id: Id, value: Option<&str>) -> Option<Live> {
         },
         _ => None,
     }
-}
-
-fn effort(level: &str) -> Option<ReasoningEffort> {
-    Some(match level {
-        "none" => ReasoningEffort::None,
-        "minimal" => ReasoningEffort::Minimal,
-        "low" => ReasoningEffort::Low,
-        "medium" => ReasoningEffort::Medium,
-        "high" => ReasoningEffort::High,
-        _ => return None,
-    })
 }
 
 #[cfg(test)]
@@ -942,12 +943,12 @@ mod tests {
             .expect("the model names its provider");
         assert_eq!(by_model.value.as_deref(), Some("claude"));
 
-        // An effort the session set is not sent to a provider that takes
-        // none, and the person hears that before the move.
-        let high = sheet
-            .propose("effort", "high", Keep::ThisChat)
+        // An effort the session set that the next model lacks is said
+        // before the move.
+        let minimal = sheet
+            .propose("effort", "minimal", Keep::ThisChat)
             .expect("a valid change");
-        sheet.accept(&high, Keep::ThisChat);
+        sheet.accept(&minimal, Keep::ThisChat);
         let said = sheet
             .propose("provider", "claude", Keep::ThisChat)
             .expect("a configured provider")
@@ -956,7 +957,7 @@ mod tests {
         assert!(
             said.means
                 .iter()
-                .any(|line| line.contains("Reasoning effort high is not sent")),
+                .any(|line| line.contains("claude-opus-5-6 has no `minimal`. It takes low")),
             "{:#?}",
             said.means
         );
@@ -967,6 +968,32 @@ mod tests {
             .propose("provider", "claude", Keep::Saved)
             .expect("a configured provider");
         assert_eq!((saved.live, saved.loosens), (None, None));
+    }
+
+    /// A session can bring an effort to a model that takes none. Its
+    /// messages are refused, so the person must be able to drop it.
+    #[test]
+    fn an_effort_brought_to_a_model_without_any_can_be_dropped() {
+        use super::super::catalog::tests::relist;
+        let file = FILE.replace("claude-opus-5-6", "claude-haiku-4-5");
+        let relist = relist();
+        let mut chat = relist.on("claude");
+        chat.remembered = crate::config::conversation::ConversationSettings::read(Some(
+            r#"{"provider":"claude","reasoning_effort":"high"}"#,
+        ));
+        let sheet = sheet_of(&file, Some(&chat));
+        assert_eq!(sheet.entry(Id::Effort).expect("listed").shown, "high");
+        let dropped = sheet
+            .propose("effort", "default", Keep::ThisChat)
+            .expect("it can be dropped");
+        assert_eq!(dropped.live, Some(Live::Effort(None)));
+        assert_eq!(
+            sheet
+                .propose("effort", "low", Keep::ThisChat)
+                .expect_err("the model takes none")
+                .said(),
+            "reasoning effort takes only `default` here."
+        );
     }
 
     /// From a hosted model to one on this machine, with room to spare,
@@ -1014,7 +1041,7 @@ mod tests {
         assert_eq!(refused("temperature", "2.5"), refused("temperature", "NaN"));
         assert_eq!(
             refused("effort", "extreme"),
-            "reasoning effort takes one of none, minimal, low, medium, high, or `default`."
+            "reasoning effort takes one of none, minimal, low, medium, high, xhigh, max, or `default`."
         );
         assert_eq!(
             refused("approval", "sometimes"),

@@ -463,8 +463,22 @@ impl OllamaClient {
         }
         let shown: Value = serde_json::from_str(&shown).unwrap_or_default();
         let trained = trained_context(&shown);
+        let settled = self.settle_shown(wanted, &shown, trained, started).await?;
+        Ok(settled.map(|settled| WindowSettlement {
+            reasoning_efforts: crate::efforts_from_ollama_show(&shown),
+            ..settled
+        }))
+    }
 
-        if runs_remotely(&shown) || self.is_hosted() {
+    /// Settles the window of a model `/api/show` described as `shown`.
+    async fn settle_shown(
+        &self,
+        wanted: Option<usize>,
+        shown: &Value,
+        trained: Option<usize>,
+        started: Instant,
+    ) -> Result<Option<WindowSettlement>, LLMError> {
+        if runs_remotely(shown) || self.is_hosted() {
             return Ok(trained.map(|tokens| WindowSettlement::fixed(ModelLimits::new(tokens))));
         }
         if let Some(wanted) = wanted {
@@ -472,7 +486,7 @@ impl OllamaClient {
         }
         // A window the model's own Modelfile pins is a setting a person
         // made. It holds however the server is configured.
-        if let Some(pinned) = limits::limits_from_ollama_show(&shown) {
+        if let Some(pinned) = limits::limits_from_ollama_show(shown) {
             return Ok(Some(WindowSettlement::per_request(pinned.context_tokens)));
         }
         Ok(self.settle_by_default(trained, started).await)
@@ -743,9 +757,18 @@ impl OllamaClient {
             sampling,
             tool_choice,
             context_window,
+            reasoning_efforts,
             ..
         } = request;
         crate::validate_images(messages)?;
+        // Ollama takes a level the model lacks, uses the model's default
+        // and says nothing.
+        if let (Some(levels), Some(effort)) = (
+            reasoning_efforts,
+            sampling.and_then(|sampling| sampling.reasoning_effort),
+        ) {
+            crate::check_effort(&self.model, levels, effort)?;
+        }
 
         // The user's own fields first: a typed setting replaces the same
         // field written by hand.
@@ -890,14 +913,12 @@ impl OllamaClient {
 /// Ollama's `think` for a reasoning effort.
 ///
 /// `false` turns thinking off. A model that thinks at levels takes the
-/// level, and one that only thinks or does not takes any level as "think".
-/// Ollama has no level below `low`.
+/// level by its name, and one that only thinks or does not takes any level
+/// as "think".
 fn think(effort: ReasoningEffort) -> Value {
     match effort {
         ReasoningEffort::None => json!(false),
-        ReasoningEffort::Minimal | ReasoningEffort::Low => json!("low"),
-        ReasoningEffort::Medium => json!("medium"),
-        ReasoningEffort::High => json!("high"),
+        level => json!(level),
     }
 }
 
@@ -1170,10 +1191,25 @@ mod tests {
     #[test]
     fn a_reasoning_effort_becomes_a_thinking_level() {
         assert_eq!(think(ReasoningEffort::None), json!(false));
-        assert_eq!(think(ReasoningEffort::Minimal), json!("low"));
+        assert_eq!(think(ReasoningEffort::Minimal), json!("minimal"));
         assert_eq!(think(ReasoningEffort::Low), json!("low"));
         assert_eq!(think(ReasoningEffort::Medium), json!("medium"));
         assert_eq!(think(ReasoningEffort::High), json!("high"));
+        assert_eq!(think(ReasoningEffort::Max), json!("max"));
+    }
+
+    #[test]
+    fn a_level_the_server_did_not_name_is_refused() {
+        let messages = [Message::user("Hello")];
+        let sampling = SamplingParams::default().with_reasoning_effort(ReasoningEffort::Max);
+        let request = ClientRequest::new(&messages).sampling(&sampling);
+        let levels = [ReasoningEffort::Low, ReasoningEffort::High];
+
+        assert_eq!(body_of(request)["think"], "max", "the server named none");
+        let refused = client()
+            .chat_body(request.reasoning_efforts(&levels), true)
+            .expect_err("refused");
+        assert!(refused.to_string().contains("It takes low or high"));
     }
 
     #[test]

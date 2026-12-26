@@ -4949,6 +4949,12 @@ impl ActonAIBuilder {
         for (name, config) in std::mem::take(&mut self.providers) {
             provider_models.insert(name.clone(), config.model.clone());
             provider_facts.insert(name.clone(), crate::providers::ProviderFacts::of(&config));
+            // A supplied client decides for itself what it sends.
+            if !self.provider_clients.contains_key(&name) {
+                config
+                    .check_reasoning_effort()
+                    .map_err(|error| effort_refused(&name, error))?;
+            }
             if !config.sampling.is_empty() {
                 provider_sampling.insert(name.clone(), config.sampling.clone());
             }
@@ -5495,6 +5501,16 @@ impl ActonAIBuilder {
             seeds: window_seeds,
             asked: windows_asked,
         } = context_windows;
+        // A server that names its model's levels knows better than any list.
+        for (name, asked) in &windows_asked {
+            let levels = asked
+                .answer
+                .as_ref()
+                .and_then(|answer| answer.reasoning_efforts.clone());
+            if let (Some(facts), Some(levels)) = (provider_facts.get_mut(name), levels) {
+                facts.reasoning_efforts = levels;
+            }
+        }
 
         let compaction = resolve_compaction(
             self.compaction_override.take(),
@@ -6671,6 +6687,20 @@ struct WindowSeed {
     /// Ollama's own API does. Such a provider is always asked: it is how
     /// the model comes to be loaded with the window the runtime trims to.
     sized_per_request: bool,
+    /// The fallback model.
+    fallback_model: Option<String>,
+    /// The reasoning effort the provider is configured with, which the
+    /// server may say the model lacks.
+    effort: Option<crate::llm::ReasoningEffort>,
+}
+
+/// A provider's reasoning effort is one its model does not have.
+fn effort_refused(provider: &str, error: crate::llm::LLMError) -> ActonAIError {
+    let reason = match error.kind {
+        crate::llm::LLMErrorKind::InvalidConfig { reason, .. } => reason,
+        _ => error.to_string(),
+    };
+    ActonAIError::configuration(format!("providers.{provider}.reasoning_effort"), reason)
 }
 
 impl WindowSeed {
@@ -6687,7 +6717,27 @@ impl WindowSeed {
                 config.provider_type,
                 acton_llm::ProviderType::Ollama { .. }
             ),
+            fallback_model: config.fallback_model.clone(),
+            effort: config.sampling.reasoning_effort,
         }
+    }
+
+    /// Checks the configured reasoning effort against the levels the server
+    /// said its models take.
+    fn check_effort(&self, described: &ModelDescription) -> Result<(), crate::llm::LLMError> {
+        let Some(effort) = self.effort else {
+            return Ok(());
+        };
+        [
+            (Some(&self.model), &described.reasoning_efforts),
+            (
+                self.fallback_model.as_ref(),
+                &described.fallback_reasoning_efforts,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(model, levels)| model.zip(levels.as_deref()))
+        .try_for_each(|(model, levels)| acton_llm::check_effort(model, levels, effort))
     }
 
     /// Whether only the server can say how much this provider takes.
@@ -6833,6 +6883,10 @@ async fn resolve_context_windows(
                 format!("providers.{name}"),
                 refusal.clone(),
             ));
+        }
+        if let Some(seed) = seeds.get(name) {
+            seed.check_effort(described)
+                .map_err(|error| effort_refused(name, error))?;
         }
         for notice in &described.notices {
             announcer.notice(name, notice);

@@ -448,7 +448,7 @@ Three things are said before a move is made, and the move then waits for you to 
 
 - Your next message would send the whole conversation to a server that is not on this machine or your own network, when until now it stayed there.
 - The new model has a smaller window than the chat has now, so a long conversation is summarised or cut to fit on your next message.
-- The session has a reasoning effort that the new provider is not sent. It is kept for a model that takes it.
+- The session has a reasoning effort that the new model does not take. Your messages are refused until you change it with `/settings effort`; `default` drops it.
 
 A move from one hosted service to another asks for nothing, and the line that reports it names the server the conversation is sent to from your next message.
 

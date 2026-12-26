@@ -119,10 +119,37 @@ top_k = 64
 reasoning_effort = "high"
 ```
 
-Both `chat` and `run-job` use the selected provider's settings. Supported
-OpenAI and compatible models accept `"none"`, `"minimal"`, `"low"`,
-`"medium"` or `"high"`. Omit `reasoning_effort` to keep the server default.
-Anthropic ignores this option.
+Both `chat` and `run-job` use the selected provider's settings.
+
+### Reasoning effort
+
+`reasoning_effort` is one of `"none"`, `"minimal"`, `"low"`, `"medium"`,
+`"high"`, `"xhigh"` or `"max"`. Omit it to keep the model's own default.
+
+Which levels there are depends on the model:
+
+| Provider | Levels |
+|---|---|
+| `anthropic`, Claude 4.7 and later | `low`, `medium`, `high`, `xhigh`, `max`. Several also take `none`. |
+| `anthropic`, Claude Opus 4.6 and Sonnet 4.6 | `none`, `low`, `medium`, `high`, `max` |
+| `anthropic`, Claude Opus 4.5 | `none`, `low`, `medium`, `high` |
+| `anthropic`, older models, Haiku 4.5 and Sonnet 4.5 | none of them: leave the setting out |
+| `openai` and `chatgpt` | the levels on the model's own page, such as `none` to `xhigh` for GPT-5.5 and `low` to `max` for GPT-6 Astra |
+| `ollama` | what the server names for the model. Where it names none, every level but `none` means thinking on. |
+| `openai-compatible` | all seven are passed on, and the server decides |
+
+A level the model is known to lack is refused by name, with the ones it
+takes: when the program starts for a provider's own setting, and before the
+request is sent for one prompt's. It is never changed to another level. The
+lists for Anthropic and OpenAI are kept in this library, so a model newer than
+your version is offered every level its family could have, and the service has
+the last word.
+
+For Claude the level is sent as `output_config.effort`, and a model that has
+adaptive thinking is asked to think. `max_tokens` covers the thinking as well
+as the answer, so leave room for both. While one turn runs its tools, Claude's
+thinking blocks go back to it with their signatures. They are kept in memory
+for that turn only, and written nowhere. Reasoning is billed as output.
 
 ## Override settings for one call
 

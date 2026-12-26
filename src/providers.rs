@@ -42,11 +42,13 @@ pub struct ProviderInfo {
     /// runtime found it. `None` for a runtime launched without context
     /// windows.
     pub context_window: Option<(usize, ContextWindowSource)>,
-    /// The reasoning efforts a request to it can carry, least first. Empty
-    /// when its client sends none, so a picker shows no effort control.
+    /// The reasoning efforts to offer for its model, least first. Empty
+    /// when the model takes none, so a picker shows no effort control.
     ///
-    /// This is what the client sends, not what the model honours: a server
-    /// that knows nothing of reasoning effort ignores it.
+    /// They are the model's own where they are known: from the makers'
+    /// documentation for Anthropic and OpenAI, and from the server for
+    /// Ollama. For any other model it is every level there is, and the
+    /// server decides.
     pub reasoning_efforts: Vec<ReasoningEffort>,
     /// Whether it is a person's ChatGPT plan, reached with a sign-in. Its
     /// requests count against the plan's limits and have no price, so a
@@ -160,28 +162,6 @@ impl ProviderLocation {
     }
 }
 
-/// The reasoning efforts a request to a provider of this type can carry,
-/// least first.
-#[must_use]
-pub fn reasoning_efforts(provider_type: &ProviderType) -> Vec<ReasoningEffort> {
-    match provider_type {
-        // The Messages client sends no reasoning effort.
-        ProviderType::Anthropic => Vec::new(),
-        ProviderType::OpenAI { .. }
-        | ProviderType::Ollama { .. }
-        | ProviderType::ChatGptPlan { .. } => vec![
-            ReasoningEffort::None,
-            ReasoningEffort::Minimal,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-        // Whether a supplied client sends one is the application's to
-        // know, and a kind of provider added later says so here itself.
-        _ => Vec::new(),
-    }
-}
-
 /// What the launch keeps of a provider for [`ProviderInfo`]: the parts that
 /// do not change while the runtime runs.
 #[derive(Debug, Clone)]
@@ -214,7 +194,7 @@ impl ProviderFacts {
     pub(crate) fn of(config: &ProviderConfig) -> Self {
         Self {
             location: ProviderLocation::of(config),
-            reasoning_efforts: reasoning_efforts(&config.provider_type),
+            reasoning_efforts: config.reasoning_efforts(),
             chatgpt_plan: config.provider_type.is_chatgpt_plan(),
             reasoning: match config.provider_type {
                 crate::llm::ProviderType::Custom => ReasoningTaken::ByItsClient,
@@ -288,17 +268,6 @@ mod tests {
     fn a_supplied_client_is_not_guessed_at() {
         let config = ProviderConfig::custom("anything");
         assert_eq!(ProviderLocation::of(&config), ProviderLocation::Unknown);
-        assert!(reasoning_efforts(&config.provider_type).is_empty());
-    }
-
-    #[test]
-    fn the_messages_client_takes_no_effort_and_the_others_take_all() {
-        assert!(reasoning_efforts(&ProviderType::Anthropic).is_empty());
-        let efforts = reasoning_efforts(&ProviderType::OpenAI {
-            base_url: "http://localhost/v1".to_string(),
-        });
-        assert_eq!(efforts.first(), Some(&ReasoningEffort::None));
-        assert_eq!(efforts.last(), Some(&ReasoningEffort::High));
-        assert_eq!(efforts.len(), 5);
+        assert!(config.reasoning_efforts().is_empty());
     }
 }
