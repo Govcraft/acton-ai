@@ -22,7 +22,7 @@ use std::time::Duration;
 use acton_reactive::prelude::*;
 use tokio::sync::watch;
 
-use crate::approval::{needs_approval, refusal};
+use crate::approval::{needs_approval, refusal, too_long_to_ask, Limits};
 use crate::config::ApprovalMode;
 use crate::memory::facts::find_fact;
 use crate::memory::persistence::BUSY_WAIT;
@@ -504,6 +504,16 @@ impl Desk {
                 effects.push(Effect::Decided(reply, refusal));
             }
             Ruling::Ask => {
+                // Nobody is asked to allow what no screen would show them.
+                let ToolInvocation {
+                    tool_name,
+                    arguments,
+                    ..
+                } = &invocation;
+                if let Some(reason) = too_long_to_ask(tool_name, arguments, &Limits::default()) {
+                    effects.push(Effect::Decided(reply, ApprovalDecision::deny(reason)));
+                    return effects;
+                }
                 self.tickets += 1;
                 self.waiting.push_back(Open {
                     ticket: self.tickets,
@@ -707,6 +717,40 @@ mod tests {
             .result
             .expect("the fact is saved");
         (store, saved.fact.handle())
+    }
+
+    #[tokio::test]
+    async fn a_call_too_long_to_read_is_refused_unasked_and_a_long_one_is_asked_about() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let approvals = open(&mut runtime, ApprovalMode::Ask, &[]).await;
+        let person = person(&mut runtime, Answer::Yes).await;
+        approvals.staff(&person).await;
+        let write = |bytes: usize| {
+            call(
+                "write_file",
+                json!({ "path": "a", "content": "x".repeat(bytes) }),
+            )
+        };
+
+        for bytes in [20_000, 100_000] {
+            assert_eq!(
+                approvals.decide(write(bytes)).await,
+                ApprovalDecision::Approve
+            );
+        }
+        // The person would have said yes. They were not asked.
+        let ApprovalDecision::Deny { reason } = approvals.decide(write(250_000)).await else {
+            panic!("nobody could read all of it");
+        };
+        assert!(reason.contains("smaller calls"), "{reason}");
+        assert!(refusal::is_whole_message(&reason) && !refusal::is_declined(&reason));
+
+        // A run that asks nobody is not held to what a person can read.
+        let approvals = open(&mut runtime, ApprovalMode::Auto, &[]).await;
+        assert_eq!(
+            approvals.decide(write(250_000)).await,
+            ApprovalDecision::Approve
+        );
     }
 
     #[tokio::test]
