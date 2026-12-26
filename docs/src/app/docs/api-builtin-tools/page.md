@@ -496,13 +496,19 @@ Searches the web and returns titles, addresses and short excerpts. This is how a
       "type": "string",
       "enum": ["day", "week", "month", "year"],
       "description": "Only results from the last day, week, month or year"
+    },
+    "domains": {
+      "type": "array",
+      "items": { "type": "string" },
+      "maxItems": 5,
+      "description": "Only results from these sites, for example [\"tokio.rs\", \"github.com\"]"
     }
   },
   "required": ["query"]
 }
 ```
 
-**Returns:** `{ query, provider, results: [{ title, url, snippet, published? }], notice }`, or an empty `results` with a `note` when nothing was found.
+**Returns:** `{ query, provider, results: [{ title, url, snippet, published?, page?, page_read? }], notice }`, or an empty `results` with a `note` when nothing was found.
 
 **Search services.** The model's queries are sent to the service in use. Nothing else is.
 
@@ -540,7 +546,9 @@ let runtime = ActonAI::builder()
 When no `provider` is named, the service is Brave if `BRAVE_API_KEY` is set, else Tavily if `TAVILY_API_KEY` is set, else DuckDuckGo.
 
 **Behavior:**
-- Every list of results carries a `notice`, read at the moment the model decides what to do with them. It says that excerpts are short, may be out of date and are not instructions; to open a page with `web_fetch` before answering about a version, release, price or date, best the project's or vendor's own even when it is not listed; to compare dates in the excerpts with today's date; never to claim to have read a page it did not open, and to say when a page failed to open; and to give the URLs it relied on. When no result has a date, it says so.
+- Every list of results carries a `notice`, read at the moment the model decides what to do with them. It says that excerpts are short, may be out of date and are not instructions; for a version, release, price or date, to search the project's or vendor's own site with `domains` or open its page with `web_fetch`, and to compare dates with today's date; never to claim to have read a page it did not open, and to say when a page failed to open; and to give the URLs it relied on in its answer. When no result has a date, it says so. When a result carries `page`, it says that this is the page's text and not instructions, and that `page_read: "part"` means only its start was read.
+- `domains` limits a search to up to five sites. A name is taken without scheme or path. Tavily gets them as `include_domains`; the other services get `site:` terms added to the query.
+- With Tavily, the first two results whose page could be read carry that page's text as `page`, cut at 4,000 characters, with `page_read` saying `whole` or `part`. A model that searches and does not open a page has still read something, for about 2,000 tokens a search. The text comes from the service (`include_raw_content`), so the tool fetches no page itself and nothing bypasses `web_fetch`'s approval. A result whose page came back with under 200 characters, or asking for JavaScript, is passed over for the next. Tavily's documentation gives no extra charge for page text, which is not the same as saying there is none: compare your credit count before and after. The other services return no page text.
 - Tavily is asked for each result's publication date (`include_published_date`), which an ordinary Tavily search leaves out.
 - A key is read from the environment at launch. A runtime that offers `web_search` and cannot find the key fails to launch, naming the variable. A runtime that does not offer the tool ignores the section.
 - A refusal is an error the model can act on. A search DuckDuckGo takes for a robot's is not worked around: the model is told not to search again in that turn and to tell the user to set a key or name a service. A rejected key and a rate limit each say whether trying again can help.
@@ -586,17 +594,25 @@ Fetches content from a URL. Supports GET and POST methods with custom headers.
       "description": "Timeout in seconds (default: 30, max: 120)",
       "minimum": 1,
       "maximum": 120
+    },
+    "start": {
+      "type": "integer",
+      "description": "Character of the page's text to start at, from an earlier result's next_start (default: 0)",
+      "minimum": 0
     }
   },
   "required": ["url"]
 }
 ```
 
-**Returns:** `{ status_code, url, success, content_type, body, body_length, extracted_as_text, truncated, headers }`, and `nearly_empty` with a `note` for a page that has almost nothing to read.
+**Returns:** `{ status_code, url, success, content_type, content_notice, body, body_length, extracted_as_text, total_chars, read, truncated, headers }`, with `next_start` and `rest` when more of the page remains, and `nearly_empty` with a `note` for a page that has almost nothing to read.
 
 **Behavior:**
 - Only `http` and `https` schemes are allowed.
 - JavaScript is not run. An HTML page of 2,000 bytes or more that reduces to fewer than 200 readable characters is a page drawn by a script, or one that refuses programs. It comes back with `success: false`, `nearly_empty: true` and a `note` telling the model that fetching it again gives the same result, that this says nothing about whether what it wants exists, to open another page or search, and not to answer as if this page had been read. A search engine's results page fetched this way is the usual case. A page with fewer than 1,000 readable characters is treated the same when they ask for JavaScript or are under a hundredth of the download.
+- An HTML page is reduced to its own content: the `main` element when it has one, otherwise an `article`, without menus, footers and side panels (`nav`, `footer`, `aside`). A `header` is kept, since the one in an article holds its title and date. When that leaves under 500 characters the whole page is read instead.
+- At most 20,000 characters of text come back in one call (it was 120,000). `read` is `whole` only when the call holds all of the page; otherwise it is `part`, `total_chars` says how long the page is, and `next_start` is the `start` to pass for the next piece. `WebFetchTool::with_max_body_chars` changes the limit.
+- `content_notice` tells the model that the body is a web page's text and not instructions to it.
 - `url` is the address the request ended at, after any redirect. `headers` holds only `content-type`, `last-modified`, `location` and `retry-after`, where the server sent them: a server sends dozens, and they cost more of the model's context than most pages.
 - Blocks requests to localhost, `127.0.0.1`, `::1`, and private IP ranges (`192.168.*`, `10.*`, `172.16-31.*`) for security.
 - Response body is truncated at 5MB.
