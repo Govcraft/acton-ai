@@ -343,6 +343,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The sessions database moves to schema version 7: seven more columns
   on `memories` and a new `memory_changes` table. Earlier versions read an
   upgraded database as before.
+- An application that draws its own screen can take what a launch has to
+  say in place of the log's warnings. `ActonAIBuilder::launch_reporter`
+  hands it a `LaunchEvent::Waiting` when a provider's server has been waited
+  on for two seconds, usually because it is loading the model, and a
+  `LaunchEvent::Notice` for each thing to know about the context window that
+  was settled. Each carries a plain sentence. `ActonAI::launch_notices`
+  returns the notices again later. With a reporter set, the log keeps the
+  same words at debug level; without one nothing changes.
+  `ActonAIBuilder::model_wait` sets how long a launch waits for a server to
+  describe its model, 75 seconds by default. `acton_ai::llm` now exports
+  `OllamaClient` and `WindowSettlement`, which a client of your own needs to
+  settle a window.
 
 ### Fixed
 
@@ -555,6 +567,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A run record's `sampling` shows the settings set on the provider as well as
   those set on the prompt. It was empty when the seed and temperature came
   from the provider's config.
+- An Ollama model is no longer loaded with another context window than the
+  one the history is trimmed to when its server answers after the launch
+  stopped waiting. The launch waits 75 seconds for the server to settle a
+  window and then starts with 8192 tokens. The server's late answer used to
+  be named on every request all the same, so a model could be loaded with
+  16,384 tokens while the history was cut to 8192. The provider is now told
+  the size the session starts with (`llm::HoldWindow`), every request names
+  it, and the launch says which size is in use.
 
 ### Changed
 

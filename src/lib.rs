@@ -79,6 +79,7 @@ pub mod facade;
 pub mod fips;
 pub mod instructions;
 pub mod introspection;
+pub mod launch;
 pub mod llm;
 pub mod logging;
 pub mod mcp;
@@ -167,6 +168,7 @@ pub mod prelude {
         AgentInstructions, InstructionLayer, InstructionScope, InstructionsError,
     };
     pub use crate::introspection::{AdmissionGate, AdmissionState, IntrospectionConfig};
+    pub use crate::launch::{LaunchEvent, LaunchReporter};
     pub use crate::mcp::{
         EventError, EventMode, EventOccurrence, EventSubscription, EventUpdate, McpError,
         McpErrorKind, McpEvent, McpTools, WebhookConfig,
@@ -185,11 +187,11 @@ pub mod prelude {
     pub use crate::error::{AgentError, AgentErrorKind};
     pub use crate::llm::{
         async_trait, AnthropicClient, CheckHealth, CircuitBreakerConfig, ClientRequest,
-        DescribeModel, ExtraBody, FailoverEvent, InitLLMProvider, JsonSchemaFormat, LLMClient,
-        LLMClientResponse, LLMError, LLMErrorKind, LLMEventStream, LLMProvider, LLMStreamEvent,
-        ModelDescription, ModelLimits, OpenAIClient, ProviderConfig, ProviderHealth, ProviderType,
-        RateLimitConfig, ReasoningEffort, ResponseFormat, RetryConfig, SamplingParams,
-        DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
+        DescribeModel, ExtraBody, FailoverEvent, HoldWindow, InitLLMProvider, JsonSchemaFormat,
+        LLMClient, LLMClientResponse, LLMError, LLMErrorKind, LLMEventStream, LLMProvider,
+        LLMStreamEvent, ModelDescription, ModelLimits, OpenAIClient, ProviderConfig,
+        ProviderHealth, ProviderType, RateLimitConfig, ReasoningEffort, ResponseFormat,
+        RetryConfig, SamplingParams, DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
     };
     pub use crate::logging::{
         init_and_store_logging, init_journald_logging, journald_layer, mark_subscriber_installed,

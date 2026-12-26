@@ -3,7 +3,7 @@
 //! The LLM Provider actor manages API calls to language models with
 //! rate limiting, retry logic, and streaming support.
 
-use crate::llm::describe::{DescribeModel, ModelDescription};
+use crate::llm::describe::{DescribeModel, HoldWindow, ModelDescription};
 use crate::llm::failover::{CheckHealth, FailoverEvent, ProviderHealth};
 use crate::messages::{
     CancelRequest, LLMRequest, LLMResponse, LLMStreamEnd, LLMStreamStart, LLMStreamToken,
@@ -251,6 +251,9 @@ pub struct LLMProvider {
     request_window: Option<usize>,
     /// The same for the fallback model, which is loaded on its own.
     fallback_request_window: Option<usize>,
+    /// Whether the runtime fixed the window with [`HoldWindow`], after
+    /// which a settlement that arrives late changes nothing.
+    window_held: bool,
     /// This provider's circuit breaker.
     ///
     /// State per actor, never a shared registry behind a lock: the actor that
@@ -895,10 +898,29 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         });
     });
 
+    // The runtime stopped waiting and started with a size of its own. That
+    // size is the one in use from here on.
+    builder.mutate_on_sync::<HoldWindow>(|actor, envelope| {
+        let tokens = envelope.message().tokens;
+        actor.model.request_window = Some(tokens);
+        actor.model.fallback_request_window = Some(tokens);
+        actor.model.window_held = true;
+    });
+
     builder.mutate_on::<WindowSettled>(|actor, envelope| {
         let settled = envelope.message().clone();
-        actor.model.request_window = settled.window;
-        actor.model.fallback_request_window = settled.fallback_window;
+        if actor.model.window_held {
+            tracing::warn!(
+                provider = %actor.model.name,
+                settled = ?settled.window,
+                in_use = ?actor.model.request_window,
+                "the model's context window was settled after the runtime had started with \
+                 another size; the size in use stays, and the next start settles it again",
+            );
+        } else {
+            actor.model.request_window = settled.window;
+            actor.model.fallback_request_window = settled.fallback_window;
+        }
         Reply::pending(async move {
             settled.reply_to.send(settled.description).await;
         })

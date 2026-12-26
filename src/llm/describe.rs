@@ -60,3 +60,20 @@ pub struct ModelDescription {
     /// as configured. A runtime does not start with one.
     pub refusal: Option<String>,
 }
+
+/// Tells a provider which context window the runtime sizes the history by,
+/// when the provider's answer to [`DescribeModel`] did not come in time.
+///
+/// The runtime has to start with some size, and the provider's server may
+/// still be loading the model with another. Two sizes would leave the
+/// history trimmed to one while the model holds the other, and a server cuts
+/// what does not fit without saying so. So the provider names this size on
+/// every request from here on, and what its late answer settles is not
+/// used. A server that takes the window on each request then loads the
+/// model with this one.
+#[acton_message]
+#[derive(PartialEq, Eq)]
+pub struct HoldWindow {
+    /// The size the runtime trims the history to.
+    pub tokens: usize,
+}
