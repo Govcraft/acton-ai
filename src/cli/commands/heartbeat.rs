@@ -291,7 +291,7 @@ async fn update_entry_status(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::messages::{Message, MessageRole};
+    use crate::messages::Message;
 
     #[test]
     fn build_system_prompt_contains_task_and_context() {
@@ -309,22 +309,7 @@ mod tests {
 
     #[test]
     fn format_history_context_formats_roles() {
-        let messages = vec![
-            Message {
-                role: MessageRole::User,
-                content: "hello".into(),
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_state: None,
-            },
-            Message {
-                role: MessageRole::Assistant,
-                content: "hi there".into(),
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_state: None,
-            },
-        ];
+        let messages = vec![Message::user("hello"), Message::assistant("hi there")];
 
         let context = format_history_context(&messages);
         assert!(context.contains("[user]: hello"));
@@ -334,13 +319,7 @@ mod tests {
     #[test]
     fn format_history_context_truncates_long_history() {
         let messages: Vec<Message> = (0..30)
-            .map(|i| Message {
-                role: MessageRole::User,
-                content: format!("message {i}").into(),
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_state: None,
-            })
+            .map(|i| Message::user(format!("message {i}")))
             .collect();
 
         let context = format_history_context(&messages);

@@ -24,6 +24,7 @@ use tokio::sync::oneshot;
 
 /// Message to initialize the LLM Provider with configuration.
 #[acton_message]
+#[non_exhaustive]
 pub struct InitLLMProvider {
     /// The name this provider is registered under in the runtime.
     ///
@@ -40,6 +41,26 @@ pub struct InitLLMProvider {
     /// on: there is no registry of clients to look one up in, and nothing
     /// else holds it unless the application kept its own clone of the `Arc`.
     pub client: Option<Arc<dyn LLMClient>>,
+}
+
+impl InitLLMProvider {
+    /// Initializes a provider that builds the client its configuration
+    /// describes.
+    #[must_use]
+    pub fn new(name: impl Into<String>, config: ProviderConfig) -> Self {
+        Self {
+            name: name.into(),
+            config,
+            client: None,
+        }
+    }
+
+    /// Has the provider send its requests through this client.
+    #[must_use]
+    pub fn with_client(mut self, client: Arc<dyn LLMClient>) -> Self {
+        self.client = Some(client);
+        self
+    }
 }
 
 /// Internal message for processing queued requests.

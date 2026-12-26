@@ -344,18 +344,16 @@ async fn only_the_named_built_in_tools_are_offered() {
 
 #[test]
 fn what_is_shown_is_made_safe_and_long_values_keep_both_ends() {
-    let call = ToolInvocation {
-        tool_name: "bash".to_string(),
-        arguments: json!({
+    let call = ToolInvocation::new(
+        "bash",
+        json!({
             "timeout": 5,
             "command": format!("echo \u{202E}hidden\u{1b}[2J\n{}", "x".repeat(3000)),
         }),
-        tool_call_id: "call_1".to_string(),
-        correlation_id: CorrelationId::new(),
-        turn_id: TurnId::new(),
-        agent: None,
-        delegated_by: None,
-    };
+        "call_1",
+        CorrelationId::new(),
+        TurnId::new(),
+    );
     let parts = question_parts(&call);
     assert!(parts.change.is_none());
     assert_eq!(parts.fields[0].label, "command");
@@ -380,15 +378,13 @@ fn characters_that_hide_or_reorder_text_are_replaced() {
 }
 
 fn call(tool: &str, arguments: serde_json::Value) -> ToolInvocation {
-    ToolInvocation {
-        tool_name: tool.to_string(),
+    ToolInvocation::new(
+        tool,
         arguments,
-        tool_call_id: "call_1".to_string(),
-        correlation_id: CorrelationId::new(),
-        turn_id: TurnId::new(),
-        agent: None,
-        delegated_by: None,
-    }
+        "call_1",
+        CorrelationId::new(),
+        TurnId::new(),
+    )
 }
 
 #[test]

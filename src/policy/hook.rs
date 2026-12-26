@@ -13,6 +13,7 @@ use std::pin::Pin;
 /// The IDs are here so a human-in-the-loop prompt can be correlated with the
 /// turn that raised it, and with the audit entry that records the answer.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ToolInvocation {
     /// The tool the model asked for, in the name the model sees — which for
     /// an MCP tool is the prefixed `mcp__{server}__{tool}` form.
@@ -42,6 +43,33 @@ pub struct ToolInvocation {
     ///
     /// A hook that asks a person can use it to say whose request led here.
     pub delegated_by: Option<TurnId>,
+}
+
+impl ToolInvocation {
+    /// A call as a hook is shown it, for a turn no agent runs and nobody
+    /// delegated. Set [`agent`](Self::agent) and
+    /// [`delegated_by`](Self::delegated_by) on the value for the others.
+    ///
+    /// For a test of your own hook: the library builds the value it hands
+    /// to a hook itself.
+    #[must_use]
+    pub fn new(
+        tool_name: impl Into<String>,
+        arguments: serde_json::Value,
+        tool_call_id: impl Into<String>,
+        correlation_id: CorrelationId,
+        turn_id: TurnId,
+    ) -> Self {
+        Self {
+            tool_name: tool_name.into(),
+            arguments,
+            tool_call_id: tool_call_id.into(),
+            correlation_id,
+            turn_id,
+            agent: None,
+            delegated_by: None,
+        }
+    }
 }
 
 /// What an approval hook decided.

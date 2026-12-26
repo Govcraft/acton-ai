@@ -1079,6 +1079,7 @@ pub async fn save_compaction(
 
 /// What one turn of a session leaves to save, in the order it happened.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct SessionTurn {
     /// The session the turn belongs to. Its last-active time moves with the
     /// turn.
@@ -1102,6 +1103,39 @@ pub struct SessionTurn {
 }
 
 impl SessionTurn {
+    /// A turn of this session's conversation: what was asked and what was
+    /// answered, with no compaction and no note.
+    #[must_use]
+    pub fn new(
+        session: impl Into<String>,
+        conversation_id: ConversationId,
+        asked: Vec<Message>,
+        answered: Vec<Message>,
+    ) -> Self {
+        Self {
+            session: session.into(),
+            conversation_id,
+            asked,
+            compactions: Vec::new(),
+            answered,
+            note: None,
+        }
+    }
+
+    /// Sets the compactions the turn made.
+    #[must_use]
+    pub fn with_compactions(mut self, compactions: Vec<crate::memory::CompactionRecord>) -> Self {
+        self.compactions = compactions;
+        self
+    }
+
+    /// Gives the turn a note of the application's own.
+    #[must_use]
+    pub fn with_note(mut self, note: TurnNote) -> Self {
+        self.note = Some(note);
+        self
+    }
+
     /// How many message rows saving the turn adds. The note is not counted.
     #[must_use]
     pub fn rows(&self) -> usize {
@@ -1412,14 +1446,11 @@ async fn load_message_rows(
             .get(5)
             .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
 
+        let mut message = Message::new(role, content);
+        message.tool_calls = tool_calls;
+        message.tool_call_id = tool_call_id;
         messages.push((
-            Message {
-                role,
-                content,
-                tool_calls,
-                tool_call_id,
-                reasoning_state: None,
-            },
+            message,
             elided.map(|count| usize::try_from(count).unwrap_or(0)),
         ));
     }
@@ -1946,6 +1977,7 @@ pub async fn count_memories_for_agent(
 
 /// Information about a named session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SessionInfo {
     /// Human-friendly session name.
     pub name: String,
@@ -2453,6 +2485,7 @@ pub const SESSION_OPENING_CHARS: usize = 200;
 /// A session as a list shows it: enough to name it and sort it, and none
 /// of what an application stored with it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SessionSummary {
     /// Human-friendly session name.
     pub name: String,
