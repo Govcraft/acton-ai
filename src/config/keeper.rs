@@ -397,6 +397,8 @@ pub(crate) struct Kept {
     /// Which of the runtime's limits follow the configuration while it
     /// runs: windows, summaries, round limits.
     pub(crate) limits_live: crate::config::list::LimitsLive,
+    /// Whether changes are refused where nobody named an approval mode.
+    pub(crate) refuses_by_default: bool,
 }
 
 impl Kept {
@@ -409,17 +411,14 @@ impl Kept {
             turns: None,
             caps_live: false,
             limits_live: crate::config::list::LimitsLive::default(),
+            refuses_by_default: false,
         }
     }
 
-    /// The runtime starts under the approval mode `mode`. Where the
-    /// configuration says another, or says nothing and `mode` is not what
-    /// that means, the program gave it.
+    /// The runtime starts under the approval mode `mode`, which somebody
+    /// named. Where that was not the configuration, it was the program.
     pub(crate) fn approval_is(&mut self, mode: ApprovalMode) {
-        let named = self.shown.cli.as_ref().and_then(|cli| cli.approval);
-        if named.unwrap_or(ApprovalMode::Ask) != mode {
-            self.shown.cli.get_or_insert_with(Default::default).approval = Some(mode);
-        }
+        self.shown.cli.get_or_insert_with(Default::default).approval = Some(mode);
     }
 }
 
@@ -452,6 +451,8 @@ pub(crate) struct ConfigKeeper {
     caps_live: bool,
     /// Which limits follow a change at once.
     limits_live: crate::config::list::LimitsLive,
+    /// Whether changes are refused where nobody named an approval mode.
+    refuses_by_default: bool,
 }
 
 /// What a change was judged against: the keeper's own text by its
@@ -571,6 +572,7 @@ impl ConfigKeeper {
         keeper.model.turns = kept.turns;
         keeper.model.caps_live = kept.caps_live;
         keeper.model.limits_live = kept.limits_live;
+        keeper.model.refuses_by_default = kept.refuses_by_default;
         // What the program gave that the file does not say is the
         // program's, and is listed so. Compared once, here: a file that
         // is edited later differs for another reason.
@@ -914,6 +916,7 @@ impl ConfigKeeper {
             by_program: self.by_program.clone(),
             caps_live: self.caps_live,
             limits_live: self.limits_live,
+            refuses_by_default: self.refuses_by_default,
         }
     }
 
@@ -1054,6 +1057,8 @@ struct View {
     by_program: BTreeSet<Vec<String>>,
     caps_live: bool,
     limits_live: crate::config::list::LimitsLive,
+    /// Whether changes are refused where nobody named an approval mode.
+    refuses_by_default: bool,
 }
 
 /// What the file at `path` says, with its credentials taken out. `None`
@@ -1104,6 +1109,7 @@ impl View {
                 by_program: &self.by_program,
                 caps_live: self.caps_live,
                 limits_live: self.limits_live,
+                refuses_by_default: self.refuses_by_default,
                 is_set: &is_set,
             }),
         }

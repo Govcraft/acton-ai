@@ -329,7 +329,7 @@ The sandbox runs each shell command and file write in a second copy of your prog
 
 It applies the configuration, sets the workspace, turns on `safe_defaults::default_sandbox()` when the file has no `[sandbox]` section and no sandbox was set on the builder before (on Unix), and adds the built-in tools. Without `ask`, a call that can change something is refused and the model is told why. `approve_everything()` lets every call run, and `builtin_tools([...])` offers only the named tools.
 
-Who is asked is settled at launch, from the tool policy that is in force. An `allow` list is approval in writing and takes the place of asking, whether it is in `[tool_policy]` or on a policy given to `.tool_policy(..)`. A builder policy replaces the file's section, so a list in the file that was replaced approves nothing. After launch, `runtime.approval_in_force()` says which applies (`Asked`, `ChangesRefused`, `Allowlist` or `NotAsked`), and `runtime.sandbox_config()` returns the sandbox in force, or `None`.
+Who is asked is settled at launch, from the tool policy that is in force. An `allow` list is approval in writing and takes the place of asking, whether it is in `[tool_policy]` or on a policy given to `.tool_policy(..)`. A builder policy replaces the file's section, so a list in the file that was replaced approves nothing. An `approval = "deny"` under `[cli]` comes before the list and refuses every call that can change something. After launch, `runtime.approval_in_force()` says which applies (`Asked`, `ChangesRefused`, `Allowlist` or `NotAsked`), and `runtime.sandbox_config()` returns the sandbox in force, or `None`.
 
 ### Asking about a call
 
@@ -367,7 +367,9 @@ approvals.staff_while(&window, leash).await;
 - **Nobody there.** `staff_while` names the actor that answers until `open` is dropped. Then the open question, the calls behind it and every later one are refused, and the model is told that nobody could be asked, not that the person said no.
 - **Who decided** each call is broadcast as `CallAnswered`, before the call runs.
 
-"Always" covers one tool in the whole runtime, and `deny` takes back every "always". With a `[tool_policy] allow` list in force there is no desk, and `runtime.approvals()` returns `None`.
+"Always" covers one tool in the whole runtime, and `deny` takes back every "always". With a `[tool_policy] allow` list in force, the listed tools run without a question under `ask` and `auto`. Under `deny` they are refused too.
+
+For a run with nobody to ask, use `Approvals::refusing_by_default(tools)`. Where the configuration names no mode, it refuses every call that can change something except those by `tools`, or by the allow list. A `deny` that the configuration names, or that you give to `Approvals::new`, refuses those as well.
 
 ## Built-in tools
 

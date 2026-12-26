@@ -53,6 +53,13 @@
 //! for the calls that come after it. An application can be stricter than
 //! the mode and never looser.
 //!
+//! `deny` comes before every other yes. When the configuration names it, or
+//! the program was told to start with it, a tool in a `[tool_policy] allow`
+//! list or in a job's `tools` is refused too. A program can also refuse by
+//! default, where nobody said anything:
+//! [`refusing_by_default`](Approvals::refusing_by_default) leaves the tools
+//! that were approved in writing running.
+//!
 //! There is one mode for a runtime. "Always" covers one tool in the whole
 //! runtime, and a mode that refuses everything takes back every "always".
 //!
@@ -222,8 +229,9 @@ pub struct Answered {
 #[derive(Debug, Clone)]
 pub struct Approvals {
     rules: ApprovalRules,
-    /// Whether the mode is the configuration's to say, and not one the
-    /// program fixed when it made these.
+    /// Whether the mode is the configuration's to say, and
+    /// `rules.mode` only what holds where it names none. Otherwise the
+    /// program gave `rules.mode`.
     as_configured: bool,
     /// Whether a mode that asks nothing asks all the same.
     never_unasked: bool,
@@ -272,7 +280,19 @@ impl Approvals {
     /// `[cli] approval`, and under `ask` when it names none.
     #[must_use]
     pub fn as_configured() -> Self {
-        Self::under(ApprovalRules::new(UNSET))
+        Self::under(ApprovalRules::new(ApprovalMode::Ask))
+    }
+
+    /// Approvals under the mode the configuration names, for a run with
+    /// nobody to ask: where it names none, calls that could change
+    /// something are refused, except by the tools in `preapproved`.
+    #[must_use]
+    pub fn refusing_by_default<I, S>(preapproved: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self::under(ApprovalRules::new(ApprovalMode::Deny).preapprove(preapproved))
     }
 
     /// Asks even where the mode would let every call run. `deny` still
@@ -373,24 +393,39 @@ impl Approvals {
         invocation
     }
 
-    /// The mode the desk opens with in a runtime that has `config`.
-    pub(crate) fn mode_under(&self, config: &ActonAIConfig) -> ApprovalMode {
+    /// The mode somebody named for a runtime that has `config`: the
+    /// program, or the configuration. `None` where nobody did.
+    pub(crate) fn named_under(&self, config: &ActonAIConfig) -> Option<ApprovalMode> {
         if self.as_configured {
             mode_in(config)
         } else {
-            self.rules.mode
+            Some(self.rules.mode)
         }
     }
 
-    /// Starts the desk under `mode`. Until someone [staffs](Self::staff)
-    /// it, a call that would need asking about is refused.
-    pub(crate) async fn open(&self, runtime: &mut ActorRuntime, mode: ApprovalMode) {
+    /// Whether changes are refused where nobody named a mode.
+    pub(crate) fn refuses_by_default(&self) -> bool {
+        self.as_configured && self.rules.mode == ApprovalMode::Deny
+    }
+
+    /// Starts the desk under the mode `named`, or the one these stand for
+    /// where nobody named one. `listed` is the `allow` list of the tool
+    /// policy in force, when it has one. Until someone
+    /// [staffs](Self::staff) the desk, a call that would need asking about
+    /// is refused.
+    pub(crate) async fn open(
+        &self,
+        runtime: &mut ActorRuntime,
+        named: Option<ApprovalMode>,
+        listed: Option<Vec<String>>,
+    ) {
         if self.desk.get().is_some() {
             return;
         }
         let mut desk = runtime.new_actor_with_name::<Desk>("approval_desk".to_string());
         desk.model.rules = self.rules.clone();
-        desk.model.rules.mode = mode;
+        desk.model.named = named;
+        desk.model.listed = listed;
         desk.model.never_unasked = self.never_unasked;
 
         desk.mutate_on::<Decide>(|actor, ctx| {
@@ -428,7 +463,7 @@ impl Approvals {
             Reply::pending(deliver(actor.handle(), actor.broker(), effects))
         });
         desk.mutate_on_sync::<SetMode>(|actor, ctx| {
-            actor.model.set_mode(ctx.message().mode);
+            actor.model.set_mode(Some(ctx.message().mode));
         });
         // The mode is the configuration's to change while the runtime
         // runs, whoever gave the one it started with.
@@ -436,8 +471,12 @@ impl Approvals {
             let held = ctx.message();
             let (was, now) = (mode_in(&held.before), mode_in(&held.after));
             if was != now {
-                tracing::info!(revision = held.revision, mode = %now, "the approval mode changed");
                 actor.model.set_mode(now);
+                tracing::info!(
+                    revision = held.revision,
+                    mode = %actor.model.mode(),
+                    "the approval mode changed"
+                );
             }
         });
         desk.mutate_on_sync::<AskEachTime>(|actor, ctx| {
@@ -548,16 +587,9 @@ impl Approvals {
     }
 }
 
-/// The mode of a configuration that names none.
-const UNSET: ApprovalMode = ApprovalMode::Ask;
-
-/// The approval mode `config` gives.
-fn mode_in(config: &ActonAIConfig) -> ApprovalMode {
-    config
-        .cli
-        .as_ref()
-        .and_then(|cli| cli.approval)
-        .unwrap_or(UNSET)
+/// The approval mode `config` names.
+fn mode_in(config: &ActonAIConfig) -> Option<ApprovalMode> {
+    config.cli.as_ref().and_then(|cli| cli.approval)
 }
 
 /// Refuses a call the desk could not rule on. Nothing runs unapproved
@@ -704,6 +736,12 @@ enum Ruling {
 #[acton_actor]
 struct Desk {
     rules: ApprovalRules,
+    /// The mode somebody named: the configuration, the program, or a
+    /// person while the runtime runs. `None` leaves the rules' own.
+    named: Option<ApprovalMode>,
+    /// The `allow` list of the tool policy in force. The gate refuses
+    /// every other tool before it asks the desk.
+    listed: Option<Vec<String>>,
     /// Whether a mode that asks nothing asks all the same.
     never_unasked: bool,
     /// Who answers questions, when anyone does.
@@ -735,9 +773,9 @@ impl Desk {
         self.each_time.insert(tool.to_owned());
     }
 
-    /// The mode in force: the configuration's, or stricter.
+    /// The mode in force: the one that was named, or stricter.
     fn mode(&self) -> ApprovalMode {
-        match self.rules.mode {
+        match self.named.unwrap_or(self.rules.mode) {
             ApprovalMode::Auto if self.never_unasked => ApprovalMode::Ask,
             mode => mode,
         }
@@ -785,6 +823,11 @@ impl Desk {
         if !needs_approval(tool) {
             return Ruling::Approve(DecidedBy::ReadOnly);
         }
+        // Somebody who says "deny" means it for the tools they once listed
+        // too. A run that only refuses because nobody is there does not.
+        if self.named == Some(ApprovalMode::Deny) {
+            return Ruling::Refuse;
+        }
         if let Some(by) = self.preapproved(tool) {
             return Ruling::Approve(by);
         }
@@ -799,9 +842,9 @@ impl Desk {
     /// Takes a new mode. Refusing everything also forgets each "always"
     /// the person gave: they asked for nothing to run unasked, and a tool
     /// they waved through an hour ago is part of that.
-    fn set_mode(&mut self, mode: ApprovalMode) {
-        self.rules.mode = mode;
-        if mode == ApprovalMode::Deny {
+    fn set_mode(&mut self, mode: Option<ApprovalMode>) {
+        self.named = mode;
+        if self.mode() == ApprovalMode::Deny {
             self.remembered.clear();
         }
     }
@@ -817,6 +860,7 @@ impl Desk {
             .rules
             .preapproved
             .iter()
+            .chain(self.listed.iter().flatten())
             .any(|pattern| name_matches(pattern, tool));
         if listed {
             return Some(DecidedBy::Listed);
@@ -835,7 +879,17 @@ impl Desk {
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
         match self.rule_on(&invocation.tool_name) {
-            Ruling::Approve(by) => effects.push(decided(invocation, by, None, reply)),
+            Ruling::Approve(by) => {
+                let mut effect = decided(invocation, by, None, reply);
+                // With an allow list in force it is the list that lets the
+                // call run, and the record says so.
+                if let (Effect::Decided(_, decision, _), true) =
+                    (&mut effect, self.listed.is_some())
+                {
+                    *decision = ApprovalDecision::AsListed;
+                }
+                effects.push(effect);
+            }
             Ruling::Refuse => {
                 let refusal = self.refuse(&invocation.tool_name);
                 effects.push(decided(invocation, DecidedBy::Mode, Some(refusal), reply));
@@ -930,7 +984,13 @@ impl Desk {
 
     /// What the model is told about a call the mode refuses.
     fn refuse(&mut self, tool: &str) -> String {
-        if self.staffing > 0 {
+        if self.named == Some(ApprovalMode::Deny) {
+            if self.warned.insert(tool.to_string()) {
+                tracing::warn!(
+                    "`{tool}` was refused: the approval mode is `deny`, which comes before any \
+                     list of tools that may run."
+                );
+            }
             refusal::by_mode(tool)
         } else {
             self.unattended(tool)
@@ -1047,9 +1107,17 @@ mod tests {
         approvals
             .open(
                 runtime,
-                approvals.mode_under(&crate::config::ActonAIConfig::default()),
+                approvals.named_under(&crate::config::ActonAIConfig::default()),
+                None,
             )
             .await;
+        approvals
+    }
+
+    /// Approvals of a run with nobody to ask, where nobody named a mode.
+    async fn open_unattended(runtime: &mut ActorRuntime, named: &[&str]) -> Approvals {
+        let approvals = Approvals::refusing_by_default(named.iter().copied());
+        approvals.open(runtime, None, None).await;
         approvals
     }
 
@@ -1198,7 +1266,7 @@ mod tests {
     #[tokio::test]
     async fn an_unattended_run_refuses_a_shell_command_but_still_reads_files() {
         let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let approvals = open(&mut runtime, ApprovalMode::Deny, &[]).await;
+        let approvals = open_unattended(&mut runtime, &[]).await;
 
         let refused = approvals
             .decide(call("bash", json!({"command": "rm -rf ."})))
@@ -1218,7 +1286,7 @@ mod tests {
     #[tokio::test]
     async fn a_tool_named_in_the_job_runs_without_asking() {
         let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let approvals = open(&mut runtime, ApprovalMode::Deny, &["bash", "mcp__docs__*"]).await;
+        let approvals = open_unattended(&mut runtime, &["bash", "mcp__docs__*"]).await;
 
         for tool in ["bash", "mcp__docs__search"] {
             assert_eq!(
@@ -1231,6 +1299,18 @@ mod tests {
             approvals.decide(call("write_file", json!({}))).await,
             ApprovalDecision::Deny { .. }
         ));
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_named_deny_comes_before_a_tool_named_in_the_job() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let approvals = open(&mut runtime, ApprovalMode::Deny, &["bash"]).await;
+
+        assert_eq!(
+            approvals.decide(call("bash", json!({}))).await,
+            ApprovalDecision::deny(refusal::by_mode("bash"))
+        );
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
@@ -1450,7 +1530,8 @@ mod tests {
         approvals
             .open(
                 &mut runtime,
-                approvals.mode_under(&crate::config::ActonAIConfig::default()),
+                approvals.named_under(&crate::config::ActonAIConfig::default()),
+                None,
             )
             .await;
         assert_eq!(approvals.mode().await, Some(ApprovalMode::Ask));

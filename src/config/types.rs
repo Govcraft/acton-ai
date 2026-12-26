@@ -2039,9 +2039,11 @@ pub struct CliFileConfig {
 /// What the CLI does when the model asks for a tool that can change
 /// something: run a command, write a file, fetch a URL, call an MCP server.
 ///
-/// Read-only built-ins never wait on this, and neither does a tool the
-/// operator already approved in writing, by listing it under
-/// `[tool_policy] allow` or in a job's `tools`.
+/// Read-only built-ins never wait on this. A tool the operator approved in
+/// writing, by listing it under `[tool_policy] allow` or in a job's
+/// `tools`, runs without a question under `ask`. A `deny` that somebody
+/// named comes before those lists. A run that only refuses because nobody
+/// is there to ask, and nobody named a mode, still runs the listed tools.
 ///
 /// ```toml
 /// [cli]
@@ -2055,7 +2057,7 @@ pub enum ApprovalMode {
     Ask,
     /// Run the call without asking.
     Auto,
-    /// Refuse the call and tell the model why.
+    /// Refuse the call and tell the model why, whatever lists the tool.
     Deny,
 }
 

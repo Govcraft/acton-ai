@@ -194,6 +194,7 @@ pub(crate) fn sheet(
         limits_live: running
             .map(|running| running.limits_live)
             .unwrap_or_default(),
+        refuses_by_default: false,
         is_set: &is_set,
     };
     let mut listed = list::listed(&facts);
@@ -619,11 +620,16 @@ impl Book<'_> {
             .or(self.launch.approval_flag)
             .or(configured);
         let base = self.base(&key, Id::Approval, "approval");
-        let allowlist = matches!(base.kind, Kind::Fixed(_));
+        // "deny" comes before an allow list, and the other two do not.
+        let allowlist = mode != Some(crate::config::ApprovalMode::Deny)
+            && config
+                .tool_policy
+                .as_ref()
+                .is_some_and(|policy| policy.allow.is_some());
         Entry {
             value: mode.map(|mode| mode.as_str().to_string()),
             shown: match mode {
-                _ if allowlist => base.shown.clone(),
+                _ if allowlist => "by the allow list".to_string(),
                 Some(mode) => approval_shown(mode.as_str()).to_string(),
                 None => approval_shown("").to_string(),
             },
@@ -1211,13 +1217,23 @@ approval = "ask"
         let effort = sheet.entry(Id::Effort).expect("listed");
         assert_eq!(effort.shown, "not used");
         assert!(matches!(&effort.kind, Kind::Fixed(why) if why.contains("Anthropic")));
+    }
 
-        // An allow list decides everything, so the mode has nothing to do.
+    /// An allow list decides what runs unasked, and a `deny` comes before
+    /// it.
+    #[test]
+    fn with_an_allow_list_the_mode_can_still_refuse() {
         let listed = format!("{FILE}\n[tool_policy]\nallow = [\"read_file\"]\n");
         let approval = sheet_of(&listed, None);
         let approval = approval.entry(Id::Approval).expect("listed");
         assert_eq!(approval.shown, "by the allow list");
-        assert!(!approval.changes());
+        assert!(approval.changes());
+
+        let refused = listed.replace("approval = \"ask\"", "approval = \"deny\"");
+        assert_ne!(refused, listed);
+        let approval = sheet_of(&refused, None);
+        let approval = approval.entry(Id::Approval).expect("listed");
+        assert_eq!(approval.shown, "refuses changes");
     }
 
     #[test]

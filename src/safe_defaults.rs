@@ -88,7 +88,8 @@ pub enum ApprovalInForce {
     /// A hook is asked about every call: the one given to
     /// [`SafeDefaults::ask`] or to `on_tool_approval`.
     Asked,
-    /// Nobody can be asked. Calls that could change something are refused.
+    /// Calls that could change something are refused: nobody can be asked,
+    /// or the approval mode is `deny`.
     ChangesRefused,
     /// The tool policy in force has an `allow` list, which is the
     /// operator's approval in writing. Only listed tools run, and nobody
@@ -148,7 +149,11 @@ impl SafeDefaults {
     /// something, [`question_parts`](crate::approval::question_parts) gives
     /// what to show for one, and [`refusal`] has the sentences to refuse
     /// with. The hook is not installed when the configuration has a
-    /// `[tool_policy] allow` list.
+    /// `[tool_policy] allow` list. The listed tools then run without a
+    /// question, unless the configuration has `approval = "deny"` under
+    /// `[cli]`: that refuses every call that could change something. A
+    /// change of the mode while the runtime runs is followed only with
+    /// [`ask_through`](Self::ask_through).
     pub fn ask<H>(mut self, hook: H) -> Self
     where
         H: ApprovalHookFn + 'static,
@@ -162,8 +167,8 @@ impl SafeDefaults {
     ///
     /// Launch opens the desk, and
     /// [`ActonAI::approvals`](crate::facade::ActonAI::approvals) returns
-    /// it. Like a hook, it is not used when the configuration has a
-    /// `[tool_policy] allow` list, and then `approvals` returns `None`.
+    /// it. With a `[tool_policy] allow` list in force the listed tools run
+    /// without a question, unless the approval mode is `deny`.
     pub fn ask_through(mut self, approvals: &Approvals) -> Self {
         self.approval = Approval::Desk(approvals.clone());
         self
@@ -271,6 +276,16 @@ pub(crate) async fn refuse_changes(invocation: ToolInvocation) -> ApprovalDecisi
         ApprovalDecision::deny(refusal::not_approved(&invocation.tool_name))
     } else {
         ApprovalDecision::Approve
+    }
+}
+
+/// The ruling where the configuration has a list of tools that may run and
+/// an approval mode that refuses changes. The mode comes first.
+pub(crate) async fn refused_by_mode(invocation: ToolInvocation) -> ApprovalDecision {
+    if needs_approval(&invocation.tool_name) {
+        ApprovalDecision::deny(refusal::by_mode(&invocation.tool_name))
+    } else {
+        ApprovalDecision::AsListed
     }
 }
 
