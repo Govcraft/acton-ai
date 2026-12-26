@@ -1,6 +1,7 @@
 //! What an application's saved chats need from the `MemoryStore` actor: a
-//! note per turn, and a list of sessions that carries none of what the
-//! application stored in them.
+//! note per turn, a list of sessions that carries none of what the
+//! application stored in them, a title the person can change, and a new
+//! chat in a project that already has one.
 //!
 //! # Determinism
 //!
@@ -9,9 +10,10 @@
 
 use acton_ai::memory::{
     CreateSession, DeleteSession, InitMemoryStore, ListConversations, ListSessionSummaries,
-    LoadConversationHistory, LoadTurnNotes, MemoryStore, OperationCompleted, PersistenceConfig,
-    PersistenceErrorKind, SaveSessionTurn, SessionCreated, SessionSummary, SessionTurn, TurnNote,
-    UpdateSessionMetadata, MAX_TURN_NOTE_BYTES, SESSION_OPENING_CHARS,
+    ListSessions, LoadConversationHistory, LoadTurnNotes, MemoryStore, OperationCompleted,
+    PersistenceConfig, PersistenceErrorKind, SaveSessionTurn, SessionCreated, SessionSummary,
+    SessionTurn, SetSessionTitle, TurnNote, UpdateSessionMetadata, MAX_SESSION_TITLE_BYTES,
+    MAX_TURN_NOTE_BYTES, SESSION_OPENING_CHARS,
 };
 use acton_ai::prelude::*;
 use acton_ai::types::{ConversationId, TurnId};
@@ -47,6 +49,7 @@ async fn create(store: &ActorHandle, name: &str, metadata: Option<&str>) -> Conv
                 agent_id: AgentId::new(),
                 system_prompt: Some("a long system prompt".to_string()),
                 metadata: metadata.map(str::to_string),
+                project: None,
             },
             REPLY_DEADLINE,
         )
@@ -363,6 +366,156 @@ async fn the_light_list_has_what_a_sidebar_shows_and_nothing_an_app_stored() {
     assert_eq!(session.conversation_id, empty);
     assert_eq!(session.message_count, 0);
     assert_eq!(session.opening, None);
+
+    runtime.shutdown_all().await.expect("shutdown");
+}
+
+async fn set_title(
+    store: &ActorHandle,
+    name: &str,
+    title: Option<&str>,
+) -> Result<(), acton_ai::memory::PersistenceError> {
+    let done: OperationCompleted = store
+        .ask_with_timeout(
+            SetSessionTitle {
+                name: name.to_string(),
+                title: title.map(str::to_string),
+            },
+            REPLY_DEADLINE,
+        )
+        .await
+        .expect("the store must answer a rename");
+    done.result
+}
+
+#[tokio::test]
+async fn a_session_takes_a_title_and_a_rename_is_not_a_use() {
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let store = spawn_ready_store(&mut runtime).await;
+    let api = create(&store, "api", None).await;
+    create(&store, "other", None).await;
+    let of = |listed: &[SessionSummary], name: &str| {
+        listed
+            .iter()
+            .find(|s| s.name == name)
+            .expect("listed")
+            .clone()
+    };
+
+    // A session nobody named has no title.
+    let before = of(&summaries(&store).await, "api");
+    assert_eq!(before.title, None);
+
+    // The title is trimmed. The name, the conversation and the time the
+    // session was last used stay as they were.
+    set_title(&store, "api", Some("  Release notes  "))
+        .await
+        .expect("the title is set");
+    let named = of(&summaries(&store).await, "api");
+    assert_eq!(named.title.as_deref(), Some("Release notes"));
+    assert_eq!(named.conversation_id, api);
+    assert_eq!(named.last_active, before.last_active);
+    assert_eq!(of(&summaries(&store).await, "other").title, None);
+
+    // The full listing carries it too.
+    let listed: acton_ai::memory::SessionList = store
+        .ask_with_timeout(ListSessions, REPLY_DEADLINE)
+        .await
+        .expect("the store must answer a list");
+    let listed = listed.result.expect("the sessions are listed");
+    let api_info = listed.iter().find(|s| s.name == "api").expect("listed");
+    assert_eq!(api_info.title.as_deref(), Some("Release notes"));
+
+    // One over the limit is refused and the title stays.
+    let long = "t".repeat(MAX_SESSION_TITLE_BYTES + 1);
+    let refused = set_title(&store, "api", Some(&long))
+        .await
+        .expect_err("a title over the limit is refused");
+    assert!(
+        matches!(refused.kind(), PersistenceErrorKind::TooLarge { .. }),
+        "{refused}"
+    );
+    set_title(&store, "api", Some(&"t".repeat(MAX_SESSION_TITLE_BYTES)))
+        .await
+        .expect("a title at the limit is taken");
+    set_title(&store, "api", Some("Release notes"))
+        .await
+        .expect("the title is set again");
+
+    // No such session is an error, not a silent nothing.
+    let missing = set_title(&store, "gone", Some("Anything"))
+        .await
+        .expect_err("a session nobody has cannot be named");
+    assert!(missing.is_not_found(), "{missing}");
+
+    // `None` clears it, and so does a title of spaces.
+    set_title(&store, "api", None)
+        .await
+        .expect("the title clears");
+    assert_eq!(of(&summaries(&store).await, "api").title, None);
+    set_title(&store, "api", Some("Again")).await.expect("set");
+    set_title(&store, "api", Some("   "))
+        .await
+        .expect("an empty title clears");
+    assert_eq!(of(&summaries(&store).await, "api").title, None);
+
+    runtime.shutdown_all().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_new_session_can_be_another_chat_of_a_project() {
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let store = spawn_ready_store(&mut runtime).await;
+    let in_project = |name: &str, project: Option<&str>| {
+        let store = store.clone();
+        let name = name.to_string();
+        let project = project.map(str::to_string);
+        async move {
+            let created: SessionCreated = store
+                .ask_with_timeout(
+                    CreateSession {
+                        name,
+                        agent_id: AgentId::new(),
+                        system_prompt: None,
+                        metadata: Some("kept".to_string()),
+                        project,
+                    },
+                    REPLY_DEADLINE,
+                )
+                .await
+                .expect("the store must answer a create");
+            created.result
+        }
+    };
+
+    // Two chats of one project, each under its own name, and one of none.
+    let first = in_project("chat_a", Some("/work/api"))
+        .await
+        .expect("created");
+    let second = in_project("chat_b", Some("/work/api"))
+        .await
+        .expect("created");
+    in_project("loose", None).await.expect("created");
+    assert_ne!(first, second);
+
+    let listed = summaries(&store).await;
+    let project_of = |name: &str| {
+        listed
+            .iter()
+            .find(|s| s.name == name)
+            .expect("listed")
+            .project
+            .clone()
+    };
+    assert_eq!(project_of("chat_a").as_deref(), Some("/work/api"));
+    assert_eq!(project_of("chat_b").as_deref(), Some("/work/api"));
+    assert_eq!(project_of("loose"), None);
+
+    // A name that is taken is refused, and leaves no session behind.
+    in_project("chat_a", Some("/work/api"))
+        .await
+        .expect_err("a taken name is refused");
+    assert_eq!(summaries(&store).await.len(), 3);
 
     runtime.shutdown_all().await.expect("shutdown");
 }

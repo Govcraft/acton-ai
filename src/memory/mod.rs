@@ -99,7 +99,7 @@ pub use persistence::{
 // Re-export what an application's saved chats use
 pub use persistence::{
     list_session_summaries, load_turn_notes, schema_state, SchemaState, SessionSummary, TurnNote,
-    MAX_TURN_NOTE_BYTES, SESSION_OPENING_CHARS,
+    MAX_SESSION_TITLE_BYTES, MAX_TURN_NOTE_BYTES, SESSION_OPENING_CHARS,
 };
 pub use store::{ListSessionSummaries, LoadTurnNotes, SessionSummaryList, TurnNotesLoaded};
 
@@ -118,7 +118,7 @@ pub use store::{
     ConversationHistoryLoaded, CreateSession, DeleteSession, ListSessions, LoadConversationHistory,
     LoadSessionSettings, OpenProjectSession, ProjectSessionOpened, ResolveSession,
     SaveSessionSettings, SaveSessionTurn, SessionCreated, SessionList, SessionResolved,
-    SessionSettingsLoaded, SessionTurnSaved, TouchSession, UpdateSessionMetadata,
+    SessionSettingsLoaded, SessionTurnSaved, SetSessionTitle, TouchSession, UpdateSessionMetadata,
 };
 
 // Re-export project fact types and store messages

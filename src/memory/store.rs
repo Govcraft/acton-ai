@@ -318,6 +318,11 @@ pub struct CreateSession {
     pub system_prompt: Option<String>,
     /// The caller's own state for the session, stored verbatim.
     pub metadata: Option<String>,
+    /// The project the session is a chat of, stored as given: pass what
+    /// [`OpenProjectSession`] is passed for the same folder. For a new chat
+    /// in a project that already has chats. `None` for a session of no
+    /// project.
+    pub project: Option<String>,
 }
 
 /// Reply to [`CreateSession`].
@@ -449,6 +454,27 @@ pub struct UpdateSessionMetadata {
 }
 
 impl Request for UpdateSessionMetadata {
+    type Response = OperationCompleted;
+}
+
+/// Request to set what the person calls a session, or to clear it with
+/// `None`.
+///
+/// The session's name is its identity and stays. A rename is not a use:
+/// the session's last-active time is left alone, so it keeps its place in
+/// a list sorted by it. Fails with a not-found error when no session has
+/// that name, and when the title is over
+/// [`MAX_SESSION_TITLE_BYTES`](super::persistence::MAX_SESSION_TITLE_BYTES).
+#[acton_message]
+pub struct SetSessionTitle {
+    /// The session's name.
+    pub name: String,
+    /// The title, trimmed before it is stored. `None` or an empty one
+    /// clears it.
+    pub title: Option<String>,
+}
+
+impl Request for SetSessionTitle {
     type Response = OperationCompleted;
 }
 
@@ -1445,6 +1471,7 @@ fn configure_session_write_handlers(builder: &mut ManagedActor<Idle, MemoryStore
         let agent_id = msg.agent_id.clone();
         let system_prompt = msg.system_prompt.clone();
         let metadata = msg.metadata.clone();
+        let project = msg.project.clone();
 
         let conn = match actor.model.ready_connection() {
             Ok(conn) => conn,
@@ -1459,12 +1486,13 @@ fn configure_session_write_handlers(builder: &mut ManagedActor<Idle, MemoryStore
             .fetch_add(1, Ordering::Relaxed);
 
         Reply::pending(async move {
-            let result = persistence::create_session(
+            let result = persistence::create_session_in(
                 &conn,
                 &name,
                 &agent_id,
                 system_prompt.as_deref(),
                 metadata.as_deref(),
+                project.as_deref(),
             )
             .await;
             log_failure("create_session", &result);
@@ -1520,6 +1548,19 @@ fn configure_session_write_handlers(builder: &mut ManagedActor<Idle, MemoryStore
                 })
             },
         )
+    });
+
+    builder.mutate_on::<SetSessionTitle>(|actor, envelope| {
+        let reply = envelope.reply_envelope();
+        let msg = envelope.message();
+        let name = msg.name.clone();
+        let title = msg.title.clone();
+
+        session_operation(&actor.model, reply, "set_session_title", move |conn| {
+            Box::pin(
+                async move { persistence::set_session_title(&conn, &name, title.as_deref()).await },
+            )
+        })
     });
 
     builder.mutate_on::<DeleteSession>(|actor, envelope| {

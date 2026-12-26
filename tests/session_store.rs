@@ -70,6 +70,7 @@ async fn create(store: &ActorHandle, name: &str, metadata: Option<&str>) -> Conv
                 agent_id: AgentId::new(),
                 system_prompt: Some("Be brief.".to_string()),
                 metadata: metadata.map(str::to_string),
+                project: None,
             },
             REPLY_DEADLINE,
         )
@@ -281,6 +282,7 @@ async fn a_session_name_is_taken_once() {
                 agent_id: AgentId::new(),
                 system_prompt: None,
                 metadata: None,
+                project: None,
             },
             REPLY_DEADLINE,
         )

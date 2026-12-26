@@ -103,6 +103,9 @@ const SESSION_METADATA_COLUMN: &str = "metadata";
 /// The column that holds what a chat remembers of its settings.
 const SESSION_SETTINGS_COLUMN: &str = "settings";
 
+/// The column that holds what the person calls a session.
+const SESSION_TITLE_COLUMN: &str = "title";
+
 /// The column a project's own chat names its project in.
 const SESSION_PROJECT_COLUMN: &str = "project";
 
@@ -206,7 +209,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     last_active TEXT NOT NULL DEFAULT (datetime('now')),
     metadata TEXT,
     project TEXT,
-    settings TEXT
+    settings TEXT,
+    title TEXT
 );
 
 CREATE TABLE IF NOT EXISTS heartbeat_entries (
@@ -668,6 +672,7 @@ pub async fn initialize_schema(conn: &Connection) -> Result<(), PersistenceError
     ensure_message_elided_column(&setup).await?;
     ensure_session_project_column(&setup).await?;
     ensure_session_settings_column(&setup).await?;
+    ensure_session_title_column(&setup).await?;
     ensure_memory_fact_columns(&setup).await?;
 
     // Set schema version
@@ -712,6 +717,30 @@ async fn ensure_session_settings_column(conn: &Connection) -> Result<(), Persist
 
     tracing::info!(
         column = SESSION_SETTINGS_COLUMN,
+        "upgraded the sessions table to schema version {SCHEMA_VERSION}"
+    );
+    Ok(())
+}
+
+/// Adds `sessions.title` to a database created before schema version 10.
+/// Every session there keeps what it has and gets no title.
+///
+/// A no-op when the column is already there.
+async fn ensure_session_title_column(conn: &Connection) -> Result<(), PersistenceError> {
+    let columns = table_columns(conn, "sessions").await?;
+    if has_column(&columns, SESSION_TITLE_COLUMN) {
+        return Ok(());
+    }
+
+    conn.execute(
+        &format!("ALTER TABLE sessions ADD COLUMN {SESSION_TITLE_COLUMN} TEXT"),
+        (),
+    )
+    .await
+    .map_err(|e| PersistenceError::schema_init(e.to_string()))?;
+
+    tracing::info!(
+        column = SESSION_TITLE_COLUMN,
         "upgraded the sessions table to schema version {SCHEMA_VERSION}"
     );
     Ok(())
@@ -1858,6 +1887,54 @@ pub struct SessionInfo {
     /// every session written before schema version 6.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// What the person calls the session, when they have named it. The
+    /// session's `name` is its identity and never changes; this is for
+    /// showing. `None` for every session written before schema version 10.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// The longest title a session takes, in bytes of UTF-8.
+pub const MAX_SESSION_TITLE_BYTES: usize = 512;
+
+/// Sets what the person calls a session, or clears it with `None`.
+///
+/// The title is trimmed, and one that is then empty clears it. The
+/// session's `last_active` is left alone: a rename is not a use, and must
+/// not move the session to the top of a list sorted by it.
+///
+/// # Errors
+///
+/// A not-found error when no session has that name, and
+/// [`PersistenceErrorKind::TooLarge`](super::error::PersistenceErrorKind::TooLarge)
+/// for a title over [`MAX_SESSION_TITLE_BYTES`]; nothing is written then.
+pub async fn set_session_title(
+    conn: &Connection,
+    name: &str,
+    title: Option<&str>,
+) -> Result<(), PersistenceError> {
+    let title = title.map(str::trim).filter(|title| !title.is_empty());
+    if let Some(title) = title {
+        if title.len() > MAX_SESSION_TITLE_BYTES {
+            return Err(PersistenceError::too_large(
+                "session title",
+                title.len(),
+                MAX_SESSION_TITLE_BYTES,
+            ));
+        }
+    }
+    let changed = conn
+        .execute(
+            "UPDATE sessions SET title = ?1 WHERE name = ?2",
+            libsql::params![title.map(str::to_string), name.to_string()],
+        )
+        .await
+        .map_err(failed("set_session_title"))?;
+
+    if changed == 0 {
+        return Err(PersistenceError::not_found("session", name));
+    }
+    Ok(())
 }
 
 /// Creates a new session, including its backing conversation.
@@ -1866,6 +1943,79 @@ pub struct SessionInfo {
 /// [`SessionInfo::metadata`]; pass `None` when the caller keeps no state of
 /// its own.
 pub async fn create_session(
+    conn: &Connection,
+    name: &str,
+    agent_id: &AgentId,
+    system_prompt: Option<&str>,
+    metadata: Option<&str>,
+) -> Result<ConversationId, PersistenceError> {
+    create_session_in(conn, name, agent_id, system_prompt, metadata, None).await
+}
+
+/// Creates a new session as a chat of `project`, or of no project.
+///
+/// `project` is stored as given, the way [`open_project_session`] stores
+/// it, so a caller that passes both the same value for a folder finds this
+/// session among the project's chats. It is for a second chat in a project
+/// under a name of the caller's choosing: [`open_project_session`] answers
+/// with a chat the project already has when one is free.
+///
+/// With a project, the conversation and the session are written in one
+/// transaction that takes the write lock first.
+///
+/// # Errors
+///
+/// When a session of that name exists, the database is busy for longer
+/// than [`BUSY_WAIT`], or a query fails.
+pub async fn create_session_in(
+    conn: &Connection,
+    name: &str,
+    agent_id: &AgentId,
+    system_prompt: Option<&str>,
+    metadata: Option<&str>,
+    project: Option<&str>,
+) -> Result<ConversationId, PersistenceError> {
+    const OPERATION: &str = "create_session";
+    let Some(project) = project else {
+        return create_session_of_no_project(conn, name, agent_id, system_prompt, metadata).await;
+    };
+    let failed = |e: libsql::Error| {
+        if is_busy(&e) {
+            PersistenceError::busy("create the session", BUSY_WAIT.as_secs())
+        } else {
+            PersistenceError::query_failed(OPERATION, e.to_string())
+        }
+    };
+    let work = conn
+        .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
+        .await
+        .map_err(failed)?;
+    // A build from before schema version 8 puts its rule of one chat for a
+    // project back when it opens the database. It goes before a project's
+    // second chat is made.
+    work.execute(DROP_ONE_CHAT_PER_PROJECT, ())
+        .await
+        .map_err(failed)?;
+    let conv_id = create_conversation(&work, agent_id).await?;
+    work.execute(
+        "INSERT INTO sessions (name, conversation_id, agent_id, system_prompt, metadata, project)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        libsql::params![
+            name.to_string(),
+            conv_id.to_string(),
+            agent_id.to_string(),
+            system_prompt.map(str::to_string),
+            metadata.map(str::to_string),
+            project.to_string(),
+        ],
+    )
+    .await
+    .map_err(failed)?;
+    work.commit().await.map_err(failed)?;
+    Ok(conv_id)
+}
+
+async fn create_session_of_no_project(
     conn: &Connection,
     name: &str,
     agent_id: &AgentId,
@@ -1977,7 +2127,7 @@ pub async fn resolve_session(
             "SELECT s.name, s.conversation_id, s.agent_id, s.system_prompt,
                     s.created_at, s.last_active,
                     (SELECT COUNT(*) FROM messages WHERE conversation_id = s.conversation_id) as msg_count,
-                    s.metadata, s.project
+                    s.metadata, s.project, s.title
              FROM sessions s WHERE s.name = ?1",
             [name.to_string()],
         )
@@ -2052,7 +2202,7 @@ pub async fn project_sessions(
             "SELECT s.name, s.conversation_id, s.agent_id, s.system_prompt,
                     s.created_at, s.last_active,
                     (SELECT COUNT(*) FROM messages WHERE conversation_id = s.conversation_id) as msg_count,
-                    s.metadata, s.project
+                    s.metadata, s.project, s.title
              FROM sessions s WHERE s.project = ?1
              ORDER BY s.last_active DESC, s.created_at DESC, s.name",
             [project.to_string()],
@@ -2196,7 +2346,7 @@ pub async fn list_sessions(conn: &Connection) -> Result<Vec<SessionInfo>, Persis
             "SELECT s.name, s.conversation_id, s.agent_id, s.system_prompt,
                     s.created_at, s.last_active,
                     (SELECT COUNT(*) FROM messages WHERE conversation_id = s.conversation_id) as msg_count,
-                    s.metadata, s.project
+                    s.metadata, s.project, s.title
              FROM sessions s ORDER BY s.last_active DESC",
             (),
         )
@@ -2235,6 +2385,9 @@ pub struct SessionSummary {
     /// has written in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opening: Option<String>,
+    /// What the person calls the session, when they have named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// Lists all sessions, most recently active first, without their metadata,
@@ -2259,7 +2412,8 @@ pub async fn list_session_summaries(
                         (SELECT COUNT(*) FROM messages WHERE conversation_id = s.conversation_id),
                         (SELECT substr(m.content, 1, {SESSION_OPENING_CHARS}) FROM messages m
                           WHERE m.conversation_id = s.conversation_id AND m.role = 'user'
-                          ORDER BY m.rowid LIMIT 1)
+                          ORDER BY m.rowid LIMIT 1),
+                        s.title
                  FROM sessions s ORDER BY s.last_active DESC"
             ),
             (),
@@ -2280,6 +2434,7 @@ pub async fn list_session_summaries(
             last_active: row.get(4).map_err(read)?,
             message_count: usize::try_from(count).unwrap_or_default(),
             opening: row.get(6).map_err(read)?,
+            title: row.get(7).map_err(read)?,
         });
     }
     Ok(sessions)
@@ -2345,6 +2500,9 @@ fn parse_session_row(row: &libsql::Row) -> Result<SessionInfo, PersistenceError>
     let project: Option<String> = row
         .get(8)
         .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
+    let title: Option<String> = row
+        .get(9)
+        .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
 
     Ok(SessionInfo {
         name,
@@ -2358,6 +2516,7 @@ fn parse_session_row(row: &libsql::Row) -> Result<SessionInfo, PersistenceError>
         message_count: msg_count as usize,
         metadata,
         project,
+        title,
     })
 }
 
@@ -3579,6 +3738,12 @@ CREATE TABLE IF NOT EXISTS sessions (
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "main");
         assert_eq!(listed[0].project, None);
+        // Nor has it a title, and it takes one.
+        assert!(has_column(&columns, SESSION_TITLE_COLUMN), "{columns:?}");
+        assert_eq!(listed[0].title, None);
+        set_session_title(&conn, "main", Some("Main work"))
+            .await
+            .expect("an upgraded session takes a title");
         let opened = open_project_session(&conn, &project_chat("/work/main", "main"))
             .await
             .expect("a project opens its chat in the upgraded database");

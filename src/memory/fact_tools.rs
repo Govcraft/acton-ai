@@ -495,6 +495,7 @@ mod tests {
                 agent_id: AgentId::new(),
                 system_prompt: None,
                 metadata: None,
+                project: None,
             })
             .await
             .expect("the store answers")
