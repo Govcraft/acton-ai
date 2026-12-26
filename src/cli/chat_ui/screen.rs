@@ -259,6 +259,9 @@ struct Asking {
     /// Set when the question is a change the model proposes to a setting,
     /// and not a call: whether the person may also save the change.
     setting: Option<bool>,
+    /// Whether the question shows only part of the call. All of it is
+    /// among the kept outputs then, for as long as the question is up.
+    shortened: bool,
 }
 
 impl Asking {
@@ -1011,6 +1014,7 @@ impl Screen {
             self.keep(Kept {
                 title: head.clone(),
                 rows,
+                asked: None,
             });
         }
         let note = Line::of(if view.failed { Tone::Bad } else { Tone::Dim }, note);
@@ -1090,8 +1094,16 @@ impl Screen {
         let tool_name = make_safe(&invocation.tool_name).replace('\n', " ");
         head.push(Tone::Strong, tool_name.clone());
         head.push(Tone::Dim, "  needs your OK");
-        self.print(Block::Tool, head, 6);
+        self.print(Block::Tool, head.clone(), 6);
         let shown = question::rows(invocation);
+        let shortened = shown.whole.is_some();
+        if let Some(rows) = shown.whole {
+            self.keep(Kept {
+                title: head,
+                rows,
+                asked: Some(ticket),
+            });
+        }
         for row in shown.rows {
             let mut line = Line::plain("      ");
             line.0.extend(row.0);
@@ -1113,6 +1125,7 @@ impl Screen {
             typing,
             chosen: None,
             setting: None,
+            shortened,
         });
     }
 
@@ -1153,6 +1166,7 @@ impl Screen {
             typing,
             chosen: None,
             setting: Some(question.can_save),
+            shortened: false,
         });
     }
 
@@ -1166,6 +1180,7 @@ impl Screen {
             return;
         };
         self.asking.remove(at);
+        self.let_go_of_call(ticket);
         self.effects.push(Effect::Answer {
             ticket,
             answer: Answer::No,
@@ -1194,6 +1209,7 @@ impl Screen {
         let Some(asking) = self.asking.pop_front() else {
             return;
         };
+        self.let_go_of_call(asking.ticket);
         let (mark, tone, said) = match (answer, asking.setting) {
             (Answer::Yes, None) => ("✓", Tone::Good, "allowed"),
             (Answer::Always, None) => ("✓", Tone::Good, "allowed for the rest of this session"),
@@ -1409,24 +1425,55 @@ impl Screen {
 
     /// Keeps an output for the person to open, and lets the oldest go
     /// while there are more than [`KEPT_OUTPUTS`] or they hold more than
-    /// [`KEPT_BYTES`] between them. The newest is kept whatever its size.
+    /// [`KEPT_BYTES`] between them. The newest is kept whatever its size,
+    /// and so is a call somebody is being asked about.
     fn keep(&mut self, kept: Kept) {
         self.kept.push(kept);
-        while self.kept.len() > 1
-            && (self.kept.len() > KEPT_OUTPUTS
-                || self.kept.iter().map(Kept::bytes).sum::<usize>() > KEPT_BYTES)
+        while self.kept.len() > KEPT_OUTPUTS
+            || self.kept.iter().map(Kept::bytes).sum::<usize>() > KEPT_BYTES
         {
-            self.kept.remove(0);
-            // The view holds its output by where it is in the list.
-            if let Some(viewer) = &mut self.viewer {
-                viewer.moved_up();
-            }
+            let newest = self.kept.len() - 1;
+            let Some(oldest) = self.kept[..newest]
+                .iter()
+                .position(|kept| kept.asked.is_none())
+            else {
+                break;
+            };
+            self.let_go(oldest);
         }
     }
 
-    /// Covers the window with the newest output the chat showed part of.
+    /// Lets go of one kept output. The view holds its own by where it is
+    /// in the list.
+    fn let_go(&mut self, at: usize) {
+        self.kept.remove(at);
+        if let Some(viewer) = &mut self.viewer {
+            viewer.let_go(at);
+        }
+    }
+
+    /// The question with this ticket is gone, and its whole call with it.
+    /// A view of that call closes: there is nothing left to decide by it.
+    fn let_go_of_call(&mut self, ticket: u64) {
+        let Some(at) = self.kept.iter().position(|kept| kept.asked == Some(ticket)) else {
+            return;
+        };
+        if self.viewer.as_ref().is_some_and(|viewer| viewer.at() == at) {
+            self.viewer = None;
+        }
+        self.let_go(at);
+    }
+
+    /// Covers the window with the whole call the question is about, when
+    /// it shows only part of it, and otherwise with the newest output the
+    /// chat showed part of.
     fn open_output(&mut self, at: Instant) {
-        if self.kept.is_empty() {
+        let asked = self.asking.front().map(|asking| asking.ticket);
+        let call =
+            asked.and_then(|ticket| self.kept.iter().position(|kept| kept.asked == Some(ticket)));
+        if let Some(call) = call {
+            self.viewer = Some(Viewer::of(call));
+        } else if self.kept.is_empty() {
             // After a long output of their own, "nothing yet" reads as a
             // fault: say why there is nothing to open.
             let said = if self.ran_own {
@@ -1436,7 +1483,7 @@ impl Screen {
             };
             self.notice = Some((said.to_string(), at + NOTICE));
         } else {
-            self.viewer = Some(Viewer::newest(&self.kept));
+            self.viewer = Some(Viewer::of(self.kept.len() - 1));
         }
     }
 
@@ -1934,8 +1981,12 @@ impl Screen {
             return (vec![row], (0, 2));
         }
         if self.composer.is_empty() {
-            let hint = if !self.asking.is_empty() {
-                "Answer the question above with y, a or n"
+            let hint = if let Some(asking) = self.asking.front() {
+                if asking.shortened {
+                    "Answer y, a or n; Ctrl+O opens the whole call"
+                } else {
+                    "Answer the question above with y, a or n"
+                }
             } else if self.busy {
                 "Type the next message; Enter queues it"
             } else {
@@ -4631,6 +4682,109 @@ mod tests {
         screen.asked(7, &invocation("bash"), now + Duration::from_secs(5));
         assert!(screen.cover().is_none());
         assert!(screen.is_asking());
+    }
+
+    /// A command that the question has to shorten.
+    fn long_command() -> ToolInvocation {
+        let words: Vec<String> = (0..600).map(|n| format!("word{n:03}")).collect();
+        ToolInvocation {
+            arguments: serde_json::json!({ "command": words.join(" ") }),
+            ..invocation("bash")
+        }
+    }
+
+    #[test]
+    fn a_shortened_question_opens_the_whole_call_and_is_answered_after() {
+        let start = Instant::now();
+        let mut screen = after_a_command(30, start);
+        screen.turn_began(start);
+        screen.asked(7, &long_command(), start);
+        let asked = printed(&screen.take_effects()).join("\n");
+        assert!(asked.contains("word000") && asked.contains("word599"));
+        assert!(!asked.contains("word300"), "{asked}");
+        assert!(asked.contains("This is not all of it. Ctrl+O opens the whole call."));
+        assert!(shown(&screen, start)
+            .iter()
+            .any(|row| row.contains("Ctrl+O opens the whole call")));
+
+        // The call opens, not the output of the command before it.
+        let at = |seconds| start + Duration::from_secs(seconds);
+        screen.key(control('o'), at(2));
+        let mut read = cover(&mut screen);
+        assert!(read[0].contains("bash") && read[0].ends_with("the whole call"));
+        for _ in 0..40 {
+            screen.key(press(KeyCode::Char(' ')), at(3));
+            read.extend(cover(&mut screen));
+        }
+        let read = read.join("\n");
+        for n in 0..600 {
+            assert!(read.contains(&format!("word{n:03}")), "word{n:03}");
+        }
+
+        // An answer pressed over the call is not one.
+        for (key, second) in [('y', 4), ('a', 5), ('n', 6)] {
+            screen.key(press(KeyCode::Char(key)), at(second));
+        }
+        screen.key(press(KeyCode::Esc), at(7));
+        settle(&mut screen, at(8));
+        assert!(screen.take_effects().is_empty());
+        assert!(screen.is_asking() && screen.cover().is_none());
+
+        screen.key(press(KeyCode::Char('y')), at(9));
+        settle(&mut screen, at(10));
+        assert!(screen.take_effects().contains(&Effect::Answer {
+            ticket: 7,
+            answer: Answer::Yes
+        }));
+        // With the question gone, the key opens the last output again.
+        screen.key(control('o'), at(11));
+        assert!(!cover(&mut screen)[0].ends_with("the whole call"));
+    }
+
+    #[test]
+    fn a_call_that_is_abandoned_closes_the_view_of_it_and_no_other() {
+        let now = Instant::now();
+        let mut screen = after_a_command(30, now);
+        screen.asked(7, &long_command(), now);
+        screen.key(control('o'), now);
+        screen.withdrawn(7, now);
+        assert!(screen.cover().is_none());
+        assert!(!screen.is_asking());
+
+        screen.asked(8, &long_command(), now);
+        screen.key(control('o'), now);
+        screen.key(press(KeyCode::Left), now);
+        let before = cover(&mut screen);
+        screen.withdrawn(8, now);
+        let after = cover(&mut screen);
+        assert_eq!(before[1..after.len() - 1], after[1..after.len() - 1]);
+    }
+
+    #[test]
+    fn a_call_being_asked_about_is_kept_while_outputs_come_and_go() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(now);
+        screen.asked(7, &long_command(), now);
+        for n in 0..2 * KEPT_OUTPUTS {
+            let id = format!("c{n}");
+            screen.tool_called(&call(&id, "bash"), now);
+            screen.tool_finished(&finished(&id, "bash", Some(long_output(10))), now);
+        }
+        assert_eq!(screen.kept.len(), KEPT_OUTPUTS);
+        screen.key(control('o'), now);
+        assert!(cover(&mut screen)[0].ends_with("the whole call"));
+    }
+
+    #[test]
+    fn a_call_shown_whole_says_nothing_of_opening_it() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.asked(7, &invocation("bash"), now);
+        assert!(!printed(&screen.take_effects())
+            .join("\n")
+            .contains("Ctrl+O"));
+        assert!(screen.kept.is_empty());
     }
 
     #[test]

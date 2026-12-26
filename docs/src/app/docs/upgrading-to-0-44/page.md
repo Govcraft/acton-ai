@@ -17,6 +17,10 @@ New, for an application that asks a person before it uses a file somebody else w
 - `AgentInstructions::keeping` drops the layers a person left out.
 - `TurnOptions::context_sources` names the files a turn was told of in the audit trail.
 
+## Approval questions
+
+A person can now read all of a call before they allow it, and a call that no front end would show in full is refused without asking. The approval desk refuses it for you. An application with its own approval hook should do the same: before it asks, deny a call that `approval::too_long_to_ask` names a reason for. The reason tells the model to make smaller calls. It applies to a call with more than 200,000 bytes of arguments (`Limits::whole_bytes`).
+
 ## Approvals
 
 **Breaking.** The approval desk moved from `acton_ai::cli::approval` to `acton_ai::approval::desk`, for any front end. Its types keep their names:
