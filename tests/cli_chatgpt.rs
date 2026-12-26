@@ -1013,8 +1013,19 @@ async fn a_first_run_signs_in_with_chatgpt_and_goes_on_to_the_chat() {
         written["providers"]["chatgpt"]["model"].as_str(),
         Some("gpt-stand-in")
     );
-    // The project's folder got no file, and the file has no token.
-    assert!(!dir.path().join(PROJECT).join("acton-ai.toml").exists());
+    // Everything the run wrote is under the configuration and data
+    // folders it was pointed at: nothing else in the home folder, and
+    // nothing in the project.
+    let entries = |folder: &Path| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(entries(dir.path()), [".config", ".data", PROJECT]);
+    assert_eq!(entries(&dir.path().join(PROJECT)), Vec::<String>::new());
     assert!(!written.to_string().contains("access-"));
 }
 
