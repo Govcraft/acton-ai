@@ -392,22 +392,38 @@ fn asks_for_newest(query: &str) -> bool {
 /// Page text stays on at most [`MAX_PAGES`] results that pass the same
 /// floor: the newest dated ones for such a search, with an undated page
 /// only when there are not enough dated, and otherwise the first.
-fn arrange(mut results: Vec<SearchResult>, wanted: usize, newest: bool) -> Vec<SearchResult> {
+///
+/// `newest` is today's date for a search that asks for the newest, and
+/// `None` for any other. A date more than a day after it is a wrong date,
+/// and a page that carries one is ordered as undated, so that it does not
+/// lead the list. The one day allows for a time zone ahead of this one.
+fn arrange(
+    mut results: Vec<SearchResult>,
+    wanted: usize,
+    newest: Option<NaiveDate>,
+) -> Vec<SearchResult> {
     let best = results.iter().filter_map(|result| result.score).max();
     let floor = best.map_or(0.0, |best| f64::from(best) * SCORE_FLOOR);
     let fits = |result: &SearchResult| result.score.is_none_or(|score| f64::from(score) >= floor);
 
-    if newest {
+    let latest_believed = newest.and_then(|today| today.succ_opt());
+    let day = |result: &SearchResult| {
+        result
+            .day
+            .filter(|day| latest_believed.is_none_or(|latest| *day <= latest))
+    };
+
+    if newest.is_some() {
         // Stable: results of one day, and the rest, keep the service's order.
-        results.sort_by_key(|result| std::cmp::Reverse(result.day.filter(|_| fits(result))));
+        results.sort_by_key(|result| std::cmp::Reverse(day(result).filter(|_| fits(result))));
     }
     results.truncate(wanted);
 
     let mut with_page: Vec<usize> = (0..results.len())
         .filter(|&at| results[at].page.is_some() && fits(&results[at]))
         .collect();
-    if newest {
-        with_page.sort_by_key(|&at| std::cmp::Reverse(results[at].day));
+    if newest.is_some() {
+        with_page.sort_by_key(|&at| std::cmp::Reverse(day(&results[at])));
     }
     with_page.truncate(MAX_PAGES);
     for (at, result) in results.iter_mut().enumerate() {
@@ -723,11 +739,6 @@ impl ToolExecutorTrait for WebSearchTool {
                 return Err(failed(refusal));
             }
 
-            // A search that names a recency, says `newest`, or asks in so
-            // many words wants the newest: its dated results come first.
-            let newest = args.newest || args.recency.is_some() || asks_for_newest(query);
-            let results = arrange(parse_results(&provider, &body)?, wanted, newest);
-
             // The day in this machine's time zone, as the date line in the
             // prompt gives it.
             let now = time.now();
@@ -735,6 +746,15 @@ impl ToolExecutorTrait for WebSearchTool {
                 .as_utc()
                 .with_timezone(&crate::prompt::today::local_offset(now))
                 .date_naive();
+
+            // A search that names a recency, says `newest`, or asks in so
+            // many words wants the newest: its dated results come first.
+            let newest = args.newest || args.recency.is_some() || asks_for_newest(query);
+            let results = arrange(
+                parse_results(&provider, &body)?,
+                wanted,
+                newest.then_some(today),
+            );
             let mut answer = json!({
                 "query": query,
                 "provider": provider.name(),
@@ -1586,13 +1606,13 @@ mod tests {
             result("https://mid.example", Some("2026-12-10"), Some(650)),
         ];
 
-        let as_ranked = arrange(results.clone(), 8, false);
+        let as_ranked = arrange(results.clone(), 8, None);
         assert_eq!(urls(&as_ranked), urls(&results));
 
         // Newest first among the results near the best score. The thin one
         // is not moved up for being new, and the undated one keeps its
         // place among what is left.
-        let by_age = arrange(results, 8, true);
+        let by_age = arrange(results, 8, Some(day("2026-12-26")));
         assert_eq!(
             urls(&by_age),
             [
@@ -1606,6 +1626,42 @@ mod tests {
     }
 
     #[test]
+    fn a_page_dated_after_tomorrow_does_not_lead_the_list_or_bring_its_text() {
+        let with_page = |url: &str, published: &str| SearchResult {
+            page: PageText::of(&"Release notes. ".repeat(40)),
+            ..result(url, Some(published), None)
+        };
+        let results = vec![
+            with_page("https://last-week.example", "2026-12-20"),
+            with_page("https://next-year.example", "2027-12-01"),
+            with_page("https://tomorrow.example", "2026-12-27"),
+            with_page("https://yesterday.example", "2026-12-25"),
+        ];
+
+        let arranged = arrange(results, 8, Some(day("2026-12-26")));
+
+        // Tomorrow is today somewhere. Next year is a mistake.
+        assert_eq!(
+            urls(&arranged),
+            [
+                "https://tomorrow.example",
+                "https://yesterday.example",
+                "https://last-week.example",
+                "https://next-year.example",
+            ]
+        );
+        let paged: Vec<&str> = arranged
+            .iter()
+            .filter(|result| result.page.is_some())
+            .map(|result| result.url.as_str())
+            .collect();
+        assert_eq!(
+            paged,
+            ["https://tomorrow.example", "https://yesterday.example"]
+        );
+    }
+
+    #[test]
     fn results_without_scores_are_all_ordered_by_age_and_cut_to_the_number_wanted() {
         let results = vec![
             result("https://a.example", Some("2026-12-01"), None),
@@ -1613,7 +1669,7 @@ mod tests {
             result("https://c.example", Some("2026-12-20"), None),
         ];
 
-        let arranged = arrange(results, 2, true);
+        let arranged = arrange(results, 2, Some(day("2026-12-26")));
 
         assert_eq!(urls(&arranged), ["https://c.example", "https://a.example"]);
     }
@@ -1642,18 +1698,18 @@ mod tests {
 
         // As ranked: the first two.
         assert_eq!(
-            paged(&arrange(results.clone(), 8, false)),
+            paged(&arrange(results.clone(), 8, None)),
             ["https://old.example", "https://undated.example"]
         );
         // For the newest: the two newest that are near the best score.
         assert_eq!(
-            paged(&arrange(results.clone(), 8, true)),
+            paged(&arrange(results.clone(), 8, Some(day("2026-12-26")))),
             ["https://new.example", "https://mid.example"]
         );
         // An undated page only when there are not two dated ones.
         let few = vec![results[1].clone(), results[2].clone(), results[3].clone()];
         assert_eq!(
-            paged(&arrange(few, 8, true)),
+            paged(&arrange(few, 8, Some(day("2026-12-26")))),
             ["https://new.example", "https://undated.example"]
         );
     }
@@ -1681,7 +1737,7 @@ mod tests {
         let results = arrange(
             parse_results(&tavily, &body).expect("results"),
             DEFAULT_SEARCH_RESULTS,
-            true,
+            Some(day("2026-12-26")),
         );
         let today = day("2026-12-26");
         let answer = json!({
@@ -1738,7 +1794,7 @@ mod tests {
         ]})
         .to_string();
 
-        let results = arrange(parse_results(&tavily, &body).expect("results"), 8, false);
+        let results = arrange(parse_results(&tavily, &body).expect("results"), 8, None);
         let today = day("2026-12-26");
 
         let read: Vec<Option<bool>> = results
