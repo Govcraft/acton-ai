@@ -438,7 +438,6 @@ impl LLMProvider {
     }
 }
 
-/// Configures message handlers for the LLM Provider actor.
 /// Tells everyone who asked that the provider is idle, once it is: nothing
 /// queued and nothing with its server.
 fn answer_when_idle(
@@ -455,6 +454,7 @@ fn answer_when_idle(
     })
 }
 
+/// Configures message handlers for the LLM Provider actor.
 fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
     // Handle initialization
     builder.mutate_on::<InitLLMProvider>(|actor, envelope| {

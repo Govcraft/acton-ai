@@ -2150,12 +2150,12 @@ impl ActonAI {
     /// # Errors
     ///
     /// What [`shutdown`](Self::shutdown) returns when the actors do not
-    /// stop cleanly. The usage is lost with it only then.
+    /// stop cleanly. An error loses the usage: nothing is returned with it.
     pub async fn shutdown_with_usage(self, limit: Duration) -> Result<FinalUsage, ActonAIError> {
         // No new work: a prompt started from here on is refused.
         self.inner.is_shutdown.store(true, Ordering::SeqCst);
 
-        let settled = tokio::time::timeout(limit, self.settled()).await.is_ok();
+        let settled = self.settled(limit).await;
         // Every report a finished request sent is in the accountant's
         // mailbox once the broker has passed on what it holds, and the
         // question below queues behind them.
@@ -2168,19 +2168,32 @@ impl ActonAI {
         Ok(FinalUsage { usage, settled })
     }
 
-    /// Returns once no turn is open and no provider has a request queued or
-    /// with its server.
-    async fn settled(&self) {
+    /// Waits, for at most `limit`, until no turn is open and no provider
+    /// has a request queued or with its server. Returns whether that came
+    /// true in time.
+    ///
+    /// Each question is given what is left of the limit: an `ask` on its
+    /// own gives up after the framework's default wait, which would read
+    /// as "settled" while a long turn is still running.
+    async fn settled(&self, limit: Duration) -> bool {
+        let until = tokio::time::Instant::now() + limit;
+        let left = || until.saturating_duration_since(tokio::time::Instant::now());
         // Turns first: one that is between two requests has nothing with a
         // provider, and would send its next request after a provider said
         // it was idle.
-        crate::prompt::no_turns_open(&self.inner.turns).await;
-        let providers = self
-            .inner
-            .providers
-            .values()
-            .map(|provider| provider.ask(crate::llm::WhenIdle));
-        futures::future::join_all(providers).await;
+        if !crate::prompt::no_turns_open(&self.inner.turns, left()).await {
+            return false;
+        }
+        let providers = self.inner.providers.values().map(|provider| async {
+            let answer = provider
+                .ask_with_timeout(crate::llm::WhenIdle, left())
+                .await;
+            crate::prompt::nothing_left_open(&answer)
+        });
+        futures::future::join_all(providers)
+            .await
+            .into_iter()
+            .all(|idle| idle)
     }
 
     pub async fn shutdown(self) -> Result<(), ActonAIError> {

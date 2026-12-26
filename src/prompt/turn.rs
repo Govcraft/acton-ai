@@ -229,8 +229,21 @@ impl Request for WhenNoTurns {
 /// A turn that is handed over while this waits is waited for too. It does
 /// not stop anyone from starting one: the caller sees to that first. A
 /// supervisor that has already stopped has no turn open.
-pub(crate) async fn no_turns_open(turns: &ActorHandle) {
-    let _ = turns.ask(WhenNoTurns).await;
+///
+/// Waits at most `limit`, and returns `false` when a turn was still open
+/// as it passed.
+pub(crate) async fn no_turns_open(turns: &ActorHandle, limit: Duration) -> bool {
+    nothing_left_open(&turns.ask_with_timeout(WhenNoTurns, limit).await)
+}
+
+/// Reads the answer to a question an actor answers once it has nothing
+/// open, such as [`no_turns_open`] asks.
+///
+/// Only the wait running out says work is still open. An actor that could
+/// not be asked, or that went away holding the question, has stopped, and
+/// a stopped actor has nothing open.
+pub(crate) fn nothing_left_open<T>(answer: &Result<T, AskError>) -> bool {
+    !matches!(answer, Err(AskError::TimedOut { .. }))
 }
 
 /// Gets the turn supervisor ready for the runtime to stop.
@@ -1228,6 +1241,29 @@ impl Identity {
 mod tests {
     use super::*;
     use crate::actor_host::ActorHost;
+
+    #[test]
+    fn only_a_wait_that_ran_out_says_work_is_still_open() {
+        let ran_out: Result<NoTurns, AskError> = Err(AskError::TimedOut {
+            after: Duration::from_secs(45),
+        });
+        assert!(
+            !nothing_left_open(&ran_out),
+            "a question still unanswered when the wait ends means work is open"
+        );
+
+        assert!(nothing_left_open(&Ok(NoTurns)));
+        // An actor that has stopped has nothing open, however the question
+        // to it failed.
+        for stopped in [
+            AskError::Undeliverable,
+            AskError::Cancelled,
+            AskError::NoReply,
+        ] {
+            let answer: Result<NoTurns, AskError> = Err(stopped.clone());
+            assert!(nothing_left_open(&answer), "{stopped:?}");
+        }
+    }
 
     #[test]
     fn a_supervisor_is_not_quiet_until_it_is_asked_to_be() {
