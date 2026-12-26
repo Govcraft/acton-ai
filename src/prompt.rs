@@ -90,7 +90,7 @@ use machine::{CompactionPass, ToolRound, TurnConfig, TurnMachine, TurnSeed};
 pub(crate) use origin::{Delegation, Origin};
 use tool_call::ToolOutcome;
 use turn::Prepared;
-pub(crate) use turn::{quiesce, start_turns};
+pub(crate) use turn::{no_turns_open, quiesce, start_turns};
 
 /// Where a turn's tokens collect when it was asked to keep them.
 pub(crate) type Heard = tokio::sync::mpsc::UnboundedReceiver<String>;

@@ -173,7 +173,7 @@ pub mod prelude {
     };
     pub use crate::error::{ActonAIError, ActonAIErrorKind, ProviderAttempt};
     pub use crate::extract::STRUCTURED_OUTPUT_TOOL;
-    pub use crate::facade::{ActonAI, ActonAIBuilder, DEFAULT_PROVIDER_NAME};
+    pub use crate::facade::{ActonAI, ActonAIBuilder, FinalUsage, DEFAULT_PROVIDER_NAME};
     pub use crate::fips::{install_crypto_provider, is_fips_build};
     pub use crate::instructions::{
         AgentInstructions, InstructionLayer, InstructionScope, InstructionsError,

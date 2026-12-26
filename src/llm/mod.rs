@@ -19,5 +19,6 @@ pub use acton_llm::{
 pub(crate) use acton_llm::{describes_model_tool_fault, sanitize};
 pub use describe::{DescribeModel, HoldWindow, ModelDescription};
 pub use failover::{CheckHealth, FailoverEvent, ProviderHealth};
+pub(crate) use provider::WhenIdle;
 pub use provider::{InitLLMProvider, LLMProvider};
 pub use streaming::{ActiveStream, StreamAccumulator};
