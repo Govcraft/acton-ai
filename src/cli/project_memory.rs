@@ -9,9 +9,7 @@
 use crate::cli::chat_session::STORE_REPLY;
 use crate::cli::error::CliError;
 use crate::cli::project::Project;
-use crate::memory::facts::{
-    facts_for_prompt, prompt_fact_budget, PromptFacts, PROMPT_FACTS_RULE,
-};
+use crate::memory::facts::{facts_for_prompt, prompt_fact_budget, PromptFacts, PROMPT_FACTS_RULE};
 use crate::memory::{ContextWindow, Fact, ListFacts};
 use acton_reactive::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -266,7 +264,10 @@ mod tests {
         let job = memory.after("Be brief.", false);
         assert!(!job.contains("memory_update"), "{job}");
         // The fingerprint is of the text that was sent.
-        assert_ne!(memory.used(true).content_hash, memory.used(false).content_hash);
+        assert_ne!(
+            memory.used(true).content_hash,
+            memory.used(false).content_hash
+        );
     }
 
     #[test]

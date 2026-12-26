@@ -17,7 +17,8 @@ use crate::conversation::ConversationBuilder;
 use crate::error::ActonAIError;
 use crate::memory::fact_store::{ForgetFact, ListFacts, SaveFact, UpdateFact};
 use crate::memory::facts::{
-    find_fact, search_facts, Fact, FactAuthor, FactChange, FactError, NewFact, MAX_FACT_CHARS, MAX_FACT_TAGS,
+    find_fact, search_facts, Fact, FactAuthor, FactChange, FactError, NewFact, MAX_FACT_CHARS,
+    MAX_FACT_TAGS,
 };
 use crate::memory::persistence::BUSY_WAIT;
 use crate::messages::ToolDefinition;
@@ -572,11 +573,10 @@ mod tests {
 
         // The text changed and the tags were sent again as they stood,
         // in other letters: a tag may still name the old text.
-        let again = update(
-            json!({ "id": id, "content": "Next: Pied Wagtail", "tags": ["Grey-Wagtail"] }),
-        )
-        .await
-        .expect("the fact changes");
+        let again =
+            update(json!({ "id": id, "content": "Next: Pied Wagtail", "tags": ["Grey-Wagtail"] }))
+                .await
+                .expect("the fact changes");
         assert_eq!(again["tags"], json!(["grey-wagtail"]));
         assert_eq!(again["note"], KEPT_TAGS_NOTE);
 
