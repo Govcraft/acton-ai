@@ -98,6 +98,10 @@ pub struct TurnInputs<'a> {
     /// The configured provider name the turn bills to.
     pub provider: &'a str,
     /// The round ceiling the turn runs under.
+    ///
+    /// Not part of the fingerprint: a turn that stopped at its ceiling is
+    /// the same turn when it is resumed under a higher one. The planner
+    /// holds the rounds a record already spent against it.
     pub max_tool_rounds: usize,
     /// The JSON Schema of the extraction target, when the turn is extracting.
     ///
@@ -123,9 +127,21 @@ impl TurnFingerprint {
     ///
     /// Pure: the same inputs always hash to the same value, in any process, on
     /// any host. Tool names are sorted first, so offering the same tools in a
-    /// different order is the same turn.
+    /// different order is the same turn. So is running under another round
+    /// ceiling: [`TurnInputs::max_tool_rounds`] is left out.
     #[must_use]
     pub fn of(inputs: &TurnInputs<'_>) -> Self {
+        Self::hashed(inputs, false)
+    }
+
+    /// The fingerprint as it was computed before the round ceiling was
+    /// left out of it. A record written then still names its turn by this,
+    /// and resumes under the ceiling it was written with.
+    pub(crate) fn with_round_ceiling(inputs: &TurnInputs<'_>) -> Self {
+        Self::hashed(inputs, true)
+    }
+
+    fn hashed(inputs: &TurnInputs<'_>, with_ceiling: bool) -> Self {
         let mut hasher = blake3::Hasher::new();
 
         // Every field is length-prefixed, so no concatenation of two fields
@@ -138,7 +154,9 @@ impl TurnFingerprint {
         );
         update_field(&mut hasher, inputs.user_content.as_bytes());
         update_field(&mut hasher, inputs.provider.as_bytes());
-        update_field(&mut hasher, &widen(inputs.max_tool_rounds).to_le_bytes());
+        if with_ceiling {
+            update_field(&mut hasher, &widen(inputs.max_tool_rounds).to_le_bytes());
+        }
         update_field(
             &mut hasher,
             inputs.structured_schema.unwrap_or_default().as_bytes(),
@@ -719,13 +737,23 @@ mod tests {
     }
 
     #[test]
-    fn a_different_round_ceiling_changes_the_fingerprint() {
+    fn a_different_round_ceiling_is_the_same_turn() {
         let tools = Vec::new();
         let mut other = inputs("hello", &tools);
         other.max_tool_rounds = 9;
-        assert_ne!(
+        assert_eq!(
             TurnFingerprint::of(&inputs("hello", &tools)),
             TurnFingerprint::of(&other),
+        );
+        // The older form, which records written before still carry, did
+        // tell the two apart.
+        assert_ne!(
+            TurnFingerprint::with_round_ceiling(&inputs("hello", &tools)),
+            TurnFingerprint::with_round_ceiling(&other),
+        );
+        assert_ne!(
+            TurnFingerprint::of(&other),
+            TurnFingerprint::with_round_ceiling(&other),
         );
     }
 

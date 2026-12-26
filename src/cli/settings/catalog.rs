@@ -63,6 +63,9 @@ pub(crate) struct Running {
     /// Whether the runtime's caps follow the configuration while the
     /// chat runs, so that a saved cap counts from the next request.
     pub(crate) caps_live: bool,
+    /// Which of the runtime's limits follow the configuration while the
+    /// chat runs: windows, summaries, tool rounds.
+    pub(crate) limits_live: crate::config::list::LimitsLive,
 }
 
 /// What the list shows for the ChatGPT sign-in. Not who: the list is also
@@ -188,6 +191,9 @@ pub(crate) fn sheet(
         this_run: &std::collections::BTreeSet::new(),
         by_program: &std::collections::BTreeSet::new(),
         caps_live: running.is_some_and(|running| running.caps_live),
+        limits_live: running
+            .map(|running| running.limits_live)
+            .unwrap_or_default(),
         is_set: &is_set,
     };
     let mut listed = list::listed(&facts);
@@ -953,6 +959,7 @@ approval = "ask"
             windows: Vec::new(),
             signed_in: None,
             caps_live: false,
+            limits_live: crate::config::list::LimitsLive::default(),
         }
     }
 

@@ -331,6 +331,9 @@ pub(crate) struct Reach {
     /// What the list is made from again when the chat moves to another
     /// provider.
     pub(crate) relist: Option<super::Relist>,
+    /// The runtime, whose limits the list is made from again when they
+    /// change while the chat runs.
+    pub(crate) runtime: Option<crate::facade::ActonAI>,
 }
 
 /// The session a chat's changes are remembered with.
@@ -535,7 +538,7 @@ impl Keeper {
                 .find(|provider| &provider.name == name)
                 .is_none_or(|provider| provider.hosted_at.is_some()),
             Some(Live::Effort(_) | Live::Temperature(_)) => false,
-            Some(Live::Approval(_) | Live::Caps) | None => true,
+            Some(Live::Approval(_) | Live::Caps | Live::Limits) | None => true,
         };
         let asks = matches!(proposal.id, Id::Effort | Id::Temperature | Id::Provider);
         if !asks || elsewhere || proposal.loosens.is_some() {
@@ -687,7 +690,7 @@ impl Keeper {
             Some(Live::Effort(level)) => self.reach.sampling.reasoning_effort = *level,
             Some(Live::Temperature(value)) => self.reach.sampling.temperature = *value,
             Some(Live::Provider(name)) => self.moved_to(name),
-            Some(Live::Approval(_) | Live::Caps) | None => {}
+            Some(Live::Approval(_) | Live::Caps | Live::Limits) | None => {}
         }
         let Some(sheet) = self.sheet.as_ref() else {
             return Step::refused("The settings are not available.");
@@ -751,6 +754,23 @@ impl Keeper {
             by_model: false,
             remember,
         }
+    }
+
+    /// The runtime's limits changed under the chat. What a later move to
+    /// another provider lists is that provider's window as it is now.
+    fn limits_changed(&mut self) {
+        let (Some(ai), Some(relist)) = (self.reach.runtime.as_ref(), self.reach.relist.as_mut())
+        else {
+            return;
+        };
+        for ready in &mut relist.ready {
+            ready.window = ai
+                .context_window_for(&ready.name)
+                .map(|window| window.config().max_tokens)
+                .zip(ai.context_window_source(&ready.name));
+            ready.summaries = ai.compaction_for(&ready.name).is_some();
+        }
+        relist.running.tool_rounds = ai.default_max_tool_rounds();
     }
 
     /// The chat is on another provider from its next message. What the
@@ -967,7 +987,7 @@ fn finish(
             }
             // The accountant heard of the saved cap from the library's
             // keeper.
-            Some(Live::Caps) | None => {}
+            Some(Live::Caps | Live::Limits) | None => {}
         }
         if let Some((request, name, settings)) = keeping {
             request.send(SaveSessionSettings { name, settings }).await;
@@ -998,6 +1018,9 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
                 reply.send(sheet).await;
             }
         })
+    });
+    keeper.mutate_on_sync::<crate::facade::LimitsChanged>(|actor, _| {
+        actor.model.limits_changed();
     });
     keeper.mutate_on::<Change>(|actor, ctx| {
         let step = actor.model.change(ctx.message());
@@ -1168,6 +1191,12 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
             }
         })
     });
+    if keeper.model.reach.runtime.is_some() {
+        keeper
+            .handle()
+            .subscribe::<crate::facade::LimitsChanged>()
+            .await;
+    }
     keeper.start().await
 }
 
@@ -1252,6 +1281,7 @@ pub(crate) mod tests {
             config: Some(config_keeper(runtime, &file, &folder.join("locks")).await),
             session: None,
             relist: None,
+            runtime: None,
         };
         (start(runtime, sheet, reach).await, approvals, file)
     }
@@ -1305,6 +1335,7 @@ pub(crate) mod tests {
             config: Some(ConfigKeeper::spawn(runtime, kept).await),
             session: None,
             relist: None,
+            runtime: None,
         };
         let keeper = start(runtime, sheet, reach).await;
 
@@ -1738,6 +1769,7 @@ pub(crate) mod tests {
                 remembered: Remembered::default(),
             }),
             relist: Some(super::super::catalog::tests::relist()),
+            runtime: None,
         };
         (start(runtime, sheet, reach).await, store)
     }
@@ -1767,6 +1799,7 @@ pub(crate) mod tests {
             config: None,
             session: None,
             relist: None,
+            runtime: None,
         };
         let keeper = start(&mut runtime, sheet_of(FILE, Some(&chat)), reach).await;
         let row = |sheet: &Sheet| sheet.entry(Id::SignIn).expect("listed").shown.clone();
@@ -1982,6 +2015,7 @@ pub(crate) mod tests {
                 remembered: Remembered::default(),
             }),
             relist: None,
+            runtime: None,
         };
         let keeper = start(&mut runtime, sheet, reach).await;
 

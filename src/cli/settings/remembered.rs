@@ -84,7 +84,7 @@ impl Remembered {
             }
             Live::Effort(level) => self.reasoning_effort = level.filter(|_| kept),
             Live::Temperature(value) => self.temperature = value.filter(|_| kept),
-            Live::Approval(_) | Live::Caps => {}
+            Live::Approval(_) | Live::Caps | Live::Limits => {}
         }
         *self != before
     }

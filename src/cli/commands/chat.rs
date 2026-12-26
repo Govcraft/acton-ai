@@ -513,6 +513,7 @@ pub async fn execute<'a>(
                     windows: Vec::new(),
                     signed_in,
                     caps_live: rt.ai.caps_follow_configuration(),
+                    limits_live: rt.ai.limits_live(),
                 },
                 ready,
             };
@@ -541,6 +542,7 @@ pub async fn execute<'a>(
                     remembered,
                 }),
                 relist: Some(relist),
+                runtime: Some(rt.ai.clone()),
             };
             let mut runtime = rt.ai.runtime().clone();
             Some(keeper::start(&mut runtime, sheet, reach).await)

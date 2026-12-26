@@ -1978,13 +1978,17 @@ impl PromptBuilder {
         // The window of the provider this turn is sent to, less what the
         // tool definitions take: they ride on every request and count
         // against the model's window like the messages do.
-        let window = runtime
-            .context_window_for(&billed_provider)
+        //
+        // The limits are read here, once. A setting that moves a window or
+        // the summaries policy while this turn runs counts from the next.
+        let limits = runtime.limits();
+        let window = limits
+            .window_for(&billed_provider)
             .map(|window| with_tool_overhead(&window, &tool_definitions));
         // Summaries go to the provider the turn itself uses, under the same
         // budget, and are sized by the same window.
         let compaction = CompactionGate::resolve(
-            &runtime,
+            &limits,
             window.clone(),
             provider_handle.clone(),
             billed_provider.clone(),
@@ -2123,8 +2127,8 @@ impl PromptBuilder {
                     .iter()
                     .skip(1)
                     .map(|(name, _)| {
-                        runtime
-                            .context_window_for(name)
+                        limits
+                            .window_for(name)
                             .map(|window| with_tool_overhead(&window, &tool_definitions))
                     })
                     .collect(),
@@ -2420,13 +2424,13 @@ struct CompactionGate {
 impl CompactionGate {
     /// Builds the gate, or `None` when this runtime does not compact.
     fn resolve(
-        runtime: &ActonAI,
+        limits: &crate::facade::Limits,
         window: Option<crate::memory::ContextWindow>,
         provider: ActorHandle,
         provider_name: String,
         accountant: Option<ActorHandle>,
     ) -> Option<Self> {
-        let config = runtime.compaction_for(&provider_name)?;
+        let config = limits.compaction_for(&provider_name)?;
         // No window means no budget to measure against, so a policy alone is
         // inert rather than an error: `without_context_window` is an explicit
         // choice to ship the whole history.

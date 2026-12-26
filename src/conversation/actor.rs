@@ -125,7 +125,9 @@ pub(super) struct Dialogue {
     pub(super) sampling: SamplingParams,
     /// Identifies this conversation on every audit entry its turns produce.
     pub(super) conversation_id: ConversationId,
-    /// Applied to the history before each turn. `None` sends all of it.
+    /// The window this conversation's builder gave it, applied to the
+    /// history before each turn when `window_is_own`. `None` sends all
+    /// of it.
     pub(super) context_window: Option<ContextWindow>,
     /// Whether the window was given to this conversation by its builder.
     /// One that was stays when the provider changes. One that came from
@@ -237,10 +239,7 @@ impl Dialogue {
                 Some(Operation::Note(text)) => {
                     // Nothing cuts a user message later, so the note is
                     // sized here to the window it will be sent in.
-                    let room = self
-                        .context_window
-                        .as_ref()
-                        .map(ContextWindow::available_tokens);
+                    let room = self.window().as_ref().map(ContextWindow::available_tokens);
                     let cap = crate::memory::note::cap_for(room);
                     let note = crate::memory::note::wrap_within(&text, cap);
                     self.change_history(|history| history.push(Message::user(note)));
@@ -251,10 +250,8 @@ impl Dialogue {
                 }
                 Some(Operation::SetSampling(sampling)) => self.sampling = sampling,
                 Some(Operation::SetProvider(name)) => {
-                    // Each provider has a window sized for its model.
-                    if !self.window_is_own {
-                        self.context_window = self.runtime.context_window_for(&name);
-                    }
+                    // Each provider has a window sized for its model,
+                    // which `window` reads for the provider in use.
                     self.provider = Some(name);
                 }
                 Some(Operation::Acknowledge(asker)) => due.push(asker),
@@ -400,7 +397,7 @@ impl Dialogue {
     /// Only here, at the end of a turn, so the history a turn was sent is
     /// the history the next one starts from unless the cap was passed.
     fn cap_tool_results(&self, history: &mut [Message]) {
-        let Some(window) = &self.context_window else {
+        let Some(window) = self.window() else {
             return;
         };
         let cap = self
@@ -461,6 +458,20 @@ impl Dialogue {
         }
     }
 
+    /// The window the history is cut to now: the one this conversation's
+    /// builder gave it, or else the runtime's for the provider in use,
+    /// read each time because a setting can size it again while the
+    /// runtime runs.
+    fn window(&self) -> Option<ContextWindow> {
+        if self.window_is_own {
+            return self.context_window.clone();
+        }
+        match &self.provider {
+            Some(provider) => self.runtime.context_window_for(provider),
+            None => self.runtime.context_window(),
+        }
+    }
+
     fn change_history(&self, change: impl FnOnce(&mut Vec<Message>)) {
         self.history.send_modify(|history| {
             change(history);
@@ -472,7 +483,7 @@ impl Dialogue {
     /// messages that came to.
     fn prompt(&self, token_target: Option<ActorHandle>) -> (PromptBuilder, usize) {
         let history = self.history.borrow().clone();
-        let history = fit_history_for_request(&self.context_window, history);
+        let history = fit_history_for_request(&self.window(), history);
         let sent = history.len();
         // The conversation's tools join the injected built-in and MCP tools,
         // which keeps them behind the same policy gate and audit trail.

@@ -94,6 +94,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod limits;
+pub(crate) use limits::Limits;
+pub use limits::{LimitsChanged, WindowKept};
+
 /// The default provider name used when registering single providers.
 pub const DEFAULT_PROVIDER_NAME: &str = "default";
 
@@ -207,44 +211,22 @@ pub(crate) struct ActonAIInner {
     /// Whether nothing but a person keeps a shell command out of the
     /// sign-in, so that each one must be asked about.
     pub(crate) shell_needs_asking: bool,
-    /// Default `max_tool_rounds` seeded into every new `PromptBuilder`.
-    ///
-    /// Resolved at launch from the cascade:
-    /// `DEFAULT_MAX_TOOL_ROUNDS → [defaults] TOML → builder override`.
-    pub(crate) default_max_tool_rounds: usize,
-    /// How many rounds in a row a turn may repeat itself, seeded into every
-    /// new `PromptBuilder`. Zero is no limit.
-    pub(crate) default_max_repeated_rounds: usize,
     /// Whether a prompt's system message ends with today's date, seeded
     /// into every new `PromptBuilder`.
     pub(crate) default_date_in_prompt: bool,
     /// How long one tool call may run, seeded into every new `PromptBuilder`.
     pub(crate) default_tool_timeout: Option<Duration>,
-    /// The default provider's context window, applied to every
-    /// [`Conversation`](crate::conversation::Conversation).
-    ///
-    /// `None` means unbounded history (explicit opt-out via
-    /// [`ActonAIBuilder::without_context_window`]).
-    pub(crate) context_window: Option<crate::memory::ContextWindow>,
-    /// Each provider's context window and where its size came from.
-    ///
-    /// Resolved at launch, per provider, from the cascade documented on
-    /// [`resolve_context_window`]. A turn is bounded by the window of the
-    /// provider it is sent to, since two providers seldom serve models of
-    /// one size. Empty after `without_context_window`.
-    pub(crate) context_windows: HashMap<
-        String,
-        (
-            crate::memory::ContextWindow,
-            crate::memory::ContextWindowSource,
-        ),
-    >,
+    /// What bounds a turn: each provider's context window, the summaries
+    /// policy and the round limits, as the limits keeper last published
+    /// them.
+    pub(crate) limits: tokio::sync::watch::Receiver<Arc<limits::Limits>>,
+    /// Which of the limits follow the configuration while the runtime
+    /// runs.
+    pub(crate) limits_follow: limits::Follows,
     /// What the launch announced about each provider's window.
     launch_notices: HashMap<String, Vec<String>>,
     /// What the launch announced about how each MCP server is started.
     mcp_launch_notices: HashMap<String, Vec<String>>,
-    /// The auto-compaction policy in force.
-    pub(crate) compaction: CompactionPolicy,
     /// Whether a conversation keeps its turns' tool work, unless it says.
     keep_tool_rounds: bool,
     /// The cap on kept tool results that was set, if one was.
@@ -457,7 +439,7 @@ impl std::fmt::Debug for ActonAI {
             .field("default_provider", &self.inner.default_provider)
             .field(
                 "default_max_tool_rounds",
-                &self.inner.default_max_tool_rounds,
+                &self.inner.limits.borrow().max_tool_rounds,
             )
             .field("usage_tracking", &self.inner.accountant.is_some())
             .field("telemetry", &self.inner.telemetry.is_some())
@@ -783,8 +765,8 @@ impl ActonAI {
             is_default: name == self.default_provider_name(),
             location: facts.location.clone(),
             context_window: self
-                .inner
-                .context_windows
+                .limits()
+                .windows
                 .get(name)
                 .map(|(window, source)| (window.config().max_tokens, *source)),
             reasoning_efforts: facts.reasoning_efforts.clone(),
@@ -839,7 +821,7 @@ impl ActonAI {
     /// calls still override this value.
     #[must_use]
     pub fn default_max_tool_rounds(&self) -> usize {
-        self.inner.default_max_tool_rounds
+        self.inner.limits.borrow().max_tool_rounds
     }
 
     /// Returns how many rounds in a row a turn may repeat itself before it
@@ -853,7 +835,52 @@ impl ActonAI {
     /// for what counts as a repeat.
     #[must_use]
     pub fn default_max_repeated_rounds(&self) -> usize {
-        self.inner.default_max_repeated_rounds
+        self.inner.limits.borrow().max_repeated_rounds
+    }
+
+    /// What bounds a turn that starts now. A turn takes this once and
+    /// keeps it until it ends.
+    pub(crate) fn limits(&self) -> Arc<limits::Limits> {
+        self.inner.limits.borrow().clone()
+    }
+
+    /// Which of the limits follow the configuration while this runtime
+    /// runs.
+    pub(crate) fn limits_live(&self) -> limits::Follows {
+        self.inner.limits_follow
+    }
+
+    /// Whether the context windows follow the configuration while this
+    /// runtime runs.
+    ///
+    /// When they do, a changed `context_window_tokens` on a provider or a
+    /// changed `[context]` section sizes the windows again, and
+    /// [`LimitsChanged`] is broadcast. A turn in flight keeps the window it
+    /// started with. They do not follow when the application handed the
+    /// builder a window, or launched without windows: what code fixed, a
+    /// setting does not move.
+    #[must_use]
+    pub fn windows_follow_configuration(&self) -> bool {
+        self.inner.limits_follow.windows
+    }
+
+    /// Whether the summaries policy follows the `[context]` section while
+    /// this runtime runs. It does unless the builder was given a policy
+    /// or told to go without one.
+    #[must_use]
+    pub fn summaries_follow_configuration(&self) -> bool {
+        self.inner.limits_follow.summaries
+    }
+
+    /// Whether the round limits follow `[defaults]` while this runtime
+    /// runs: `max_tool_rounds` first, `max_repeated_rounds` second. A limit
+    /// set on the builder does not.
+    #[must_use]
+    pub fn round_limits_follow_configuration(&self) -> (bool, bool) {
+        (
+            self.inner.limits_follow.tool_rounds,
+            self.inner.limits_follow.repeated_rounds,
+        )
     }
 
     /// Returns whether a prompt's system message ends with today's date
@@ -1423,7 +1450,7 @@ impl ActonAI {
     /// [`without_context_window`](ActonAIBuilder::without_context_window).
     #[must_use]
     pub fn context_window(&self) -> Option<crate::memory::ContextWindow> {
-        self.inner.context_window.clone()
+        self.context_window_for(self.default_provider_name())
     }
 
     /// Returns the context window that bounds requests to `provider`.
@@ -1434,10 +1461,7 @@ impl ActonAI {
     /// [`without_context_window`](ActonAIBuilder::without_context_window).
     #[must_use]
     pub fn context_window_for(&self, provider: &str) -> Option<crate::memory::ContextWindow> {
-        self.inner
-            .context_windows
-            .get(provider)
-            .map(|(window, _)| window.clone())
+        self.inner.limits.borrow().window_for(provider)
     }
 
     /// Returns where the size of `provider`'s context window came from: a
@@ -1449,7 +1473,9 @@ impl ActonAI {
         provider: &str,
     ) -> Option<crate::memory::ContextWindowSource> {
         self.inner
-            .context_windows
+            .limits
+            .borrow()
+            .windows
             .get(provider)
             .map(|(_, source)| *source)
     }
@@ -1501,7 +1527,8 @@ impl ActonAI {
     /// [`small_window_notice`](crate::memory::small_window_notice).
     #[must_use]
     pub fn small_window_notice(&self, provider: &str) -> Option<String> {
-        let (window, source) = self.inner.context_windows.get(provider)?;
+        let limits = self.limits();
+        let (window, source) = limits.windows.get(provider)?;
         let model = self.provider_model(provider).unwrap_or_default();
         crate::memory::small_window_notice(provider, model, window, *source)
     }
@@ -1542,16 +1569,7 @@ impl ActonAI {
     /// would summarize every few rounds, and each summary is a paid request.
     #[must_use]
     pub fn compaction_for(&self, provider: &str) -> Option<crate::memory::CompactionConfig> {
-        match &self.inner.compaction {
-            CompactionPolicy::Off => None,
-            CompactionPolicy::On(config) => Some(*config),
-            CompactionPolicy::WhereWindowAllows(config) => {
-                let (window, source) = self.inner.context_windows.get(provider)?;
-                let allows = *source != ContextWindowSource::Default
-                    && window.config().max_tokens >= crate::memory::AUTO_COMPACT_MIN_WINDOW;
-                allows.then_some(*config)
-            }
-        }
+        self.inner.limits.borrow().compaction_for(provider)
     }
 
     /// Returns a handle that executes tools under this runtime's sandbox.
@@ -2397,6 +2415,10 @@ pub struct ActonAIBuilder {
     default_max_tool_rounds: Option<usize>,
     /// How many rounds in a row a turn may repeat itself. Builder beats TOML.
     default_max_repeated_rounds: Option<usize>,
+    /// Whether the round limits above are the configuration's, which a
+    /// running runtime then follows, and not ones set in code.
+    tool_rounds_from_file: bool,
+    repeated_rounds_from_file: bool,
     /// Whether prompts are told today's date. Builder beats TOML.
     default_date_in_prompt: Option<bool>,
     /// How long one tool call may run. Builder beats TOML.
@@ -2774,6 +2796,7 @@ impl ActonAIBuilder {
     #[must_use]
     pub fn max_tool_rounds(mut self, max: usize) -> Self {
         self.default_max_tool_rounds = Some(max);
+        self.tool_rounds_from_file = false;
         self
     }
 
@@ -2789,6 +2812,7 @@ impl ActonAIBuilder {
     #[must_use]
     pub fn max_repeated_rounds(mut self, max: usize) -> Self {
         self.default_max_repeated_rounds = Some(max);
+        self.repeated_rounds_from_file = false;
         self
     }
 
@@ -3835,9 +3859,11 @@ impl ActonAIBuilder {
         if let Some(defaults) = config.defaults {
             if self.default_max_tool_rounds.is_none() {
                 self.default_max_tool_rounds = defaults.max_tool_rounds;
+                self.tool_rounds_from_file = defaults.max_tool_rounds.is_some();
             }
             if self.default_max_repeated_rounds.is_none() {
                 self.default_max_repeated_rounds = defaults.max_repeated_rounds;
+                self.repeated_rounds_from_file = defaults.max_repeated_rounds.is_some();
             }
             if self.default_date_in_prompt.is_none() {
                 self.default_date_in_prompt = defaults.date_in_prompt;
@@ -4553,6 +4579,16 @@ impl ActonAIBuilder {
             && self.budget_file.is_some()
             && self.usage_tracking.unwrap_or(true);
         self.config_kept.caps_live = caps_follow_config;
+        // What code fixed on the builder, a setting does not move: a window
+        // handed over or refused, a summaries policy, a round limit.
+        let limits_follow = limits::Follows {
+            windows: self.context_window_override.is_none() && !self.context_window_disabled,
+            summaries: self.compaction_override.is_none() && !self.compaction_disabled,
+            tool_rounds: self.default_max_tool_rounds.is_none() || self.tool_rounds_from_file,
+            repeated_rounds: self.default_max_repeated_rounds.is_none()
+                || self.repeated_rounds_from_file,
+        };
+        self.config_kept.limits_live = limits_follow;
         // The most output each provider may be asked for. With a ledger, the
         // accountant sets a request's worst case aside before it is sent,
         // and this is the output half of that worst case.
@@ -5211,15 +5247,16 @@ impl ActonAIBuilder {
             None => None,
         };
 
+        let model_wait = self
+            .model_wait
+            .unwrap_or(acton_llm::limits::MODEL_LIMITS_TIMEOUT);
         let context_windows = resolve_context_windows(
             WindowSettings {
                 override_window: self.context_window_override.take(),
                 disabled: self.context_window_disabled,
                 context_config: self.context_config.as_ref(),
                 per_provider_tokens: &self.context_window_per_provider,
-                wait: self
-                    .model_wait
-                    .unwrap_or(acton_llm::limits::MODEL_LIMITS_TIMEOUT),
+                wait: model_wait,
             },
             window_seeds,
             &providers,
@@ -5229,16 +5266,35 @@ impl ActonAIBuilder {
         let ResolvedWindows {
             windows: context_windows,
             notices: launch_notices,
+            seeds: window_seeds,
+            asked: windows_asked,
         } = context_windows;
-        let context_window = context_windows
-            .get(&default_provider_name)
-            .map(|(window, _)| window.clone());
 
         let compaction = resolve_compaction(
             self.compaction_override.take(),
             self.compaction_disabled,
             self.context_config.as_ref(),
         )?;
+        let (_, limits) = limits::LimitsKeeper::spawn(
+            &mut runtime,
+            limits::Founding {
+                limits: limits::Limits {
+                    revision: 0,
+                    windows: context_windows,
+                    compaction,
+                    max_tool_rounds: default_max_tool_rounds,
+                    max_repeated_rounds: default_max_repeated_rounds,
+                },
+                follows: limits_follow,
+                seeds: window_seeds,
+                asked: windows_asked,
+                providers: providers.clone(),
+                context: self.context_config.clone(),
+                per_provider: self.context_window_per_provider.clone(),
+                wait: model_wait,
+            },
+        )
+        .await;
 
         let keep_tool_rounds = self
             .keep_tool_rounds
@@ -5275,15 +5331,12 @@ impl ActonAIBuilder {
                 withheld_env,
                 kept_out,
                 shell_needs_asking,
-                default_max_tool_rounds,
-                default_max_repeated_rounds,
                 default_date_in_prompt: self.default_date_in_prompt.unwrap_or(false),
                 default_tool_timeout: self.default_tool_timeout.filter(|limit| !limit.is_zero()),
-                context_window,
-                context_windows,
+                limits,
+                limits_follow,
                 launch_notices,
                 mcp_launch_notices,
-                compaction,
                 keep_tool_rounds,
                 tool_history_tokens,
                 accountant,
@@ -6329,6 +6382,7 @@ fn spawn_sigterm_drain(admission: crate::introspection::AdmissionGate) {
 
 /// What is known about a provider's context window before its server is
 /// asked.
+#[derive(Debug, Clone)]
 struct WindowSeed {
     /// The model, which the token estimator is chosen for.
     model: String,
@@ -6482,11 +6536,19 @@ async fn resolve_context_windows(
             async move {
                 let described =
                     describe_model(&provider, &name, seed, wanted, wait, announcer).await;
-                (name, described)
+                (name, (wanted, described))
             }
         });
-    let described: HashMap<String, Option<ModelDescription>> =
+    let answers: HashMap<String, (Option<usize>, Option<ModelDescription>)> =
         futures::future::join_all(asked).await.into_iter().collect();
+    let described: HashMap<String, Option<ModelDescription>> = answers
+        .iter()
+        .map(|(name, (_, answer))| (name.clone(), answer.clone()))
+        .collect();
+    let asked: HashMap<String, limits::Asked> = answers
+        .into_iter()
+        .map(|(name, (wanted, answer))| (name, limits::Asked { wanted, answer }))
+        .collect();
     let mut notices: HashMap<String, Vec<String>> = HashMap::new();
 
     for (name, described) in &described {
@@ -6521,15 +6583,16 @@ async fn resolve_context_windows(
 
     let mut small: Vec<(String, String)> = Vec::new();
     let windows: HashMap<String, (ContextWindow, ContextWindowSource)> = seeds
-        .into_iter()
+        .iter()
         .filter_map(|(name, seed)| {
+            let name = name.clone();
             let discovered = seed.limits(described.get(&name).and_then(Option::as_ref));
             let (window, source) = resolve_context_window(
                 settings.override_window.clone(),
                 settings.disabled,
                 settings.context_config,
                 settings.per_provider_tokens.get(&name).copied(),
-                &seed,
+                seed,
                 discovered,
             )?;
             let config = window.config();
@@ -6571,7 +6634,12 @@ async fn resolve_context_windows(
         announcer.notice(&name, &notice);
         notices.entry(name).or_default().push(notice);
     }
-    Ok(ResolvedWindows { windows, notices })
+    Ok(ResolvedWindows {
+        windows,
+        notices,
+        seeds,
+        asked,
+    })
 }
 
 /// What [`resolve_context_windows`] settles for a launch.
@@ -6580,6 +6648,10 @@ struct ResolvedWindows {
     windows: HashMap<String, (ContextWindow, ContextWindowSource)>,
     /// What was announced about each provider's window on the way.
     notices: HashMap<String, Vec<String>>,
+    /// What was known about each provider before its server was asked.
+    seeds: HashMap<String, WindowSeed>,
+    /// What each server that was asked said.
+    asked: HashMap<String, limits::Asked>,
 }
 
 /// How long a provider may take to describe its model before the wait is

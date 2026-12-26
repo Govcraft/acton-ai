@@ -46,6 +46,11 @@ struct Machine {
     chats: Vec<Value>,
     /// What each chat request in turn is answered with.
     script: VecDeque<Value>,
+    /// When set, a load waits here for a permit before it is answered, as
+    /// a server does while it loads a model.
+    gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// Gains a permit for every load that has reached the server.
+    arrived: Arc<tokio::sync::Semaphore>,
 }
 
 type Shared = Arc<Mutex<Machine>>;
@@ -86,9 +91,17 @@ async fn ps(State(machine): State<Shared>) -> Response {
 }
 
 async fn generate(State(machine): State<Shared>, Json(body): Json<Value>) -> Response {
-    let mut machine = machine.lock().unwrap();
     let named = body["options"]["num_ctx"].as_u64().map(|n| n as usize);
-    machine.loads.push(named);
+    let gate = {
+        let mut machine = machine.lock().unwrap();
+        machine.loads.push(named);
+        machine.arrived.add_permits(1);
+        machine.gate.clone()
+    };
+    if let Some(gate) = gate {
+        gate.acquire().await.expect("the gate stays open").forget();
+    }
+    let mut machine = machine.lock().unwrap();
     let window = named.unwrap_or(machine.default_window);
     if window > machine.fits_memory {
         return (
@@ -124,6 +137,8 @@ async fn ollama(default_window: usize, fits_memory: usize, script: Vec<Value>) -
         loads: Vec::new(),
         chats: Vec::new(),
         script: script.into(),
+        gate: None,
+        arrived: Arc::new(tokio::sync::Semaphore::new(0)),
     }));
     let router = Router::new()
         .route(
@@ -537,5 +552,233 @@ async fn a_size_the_model_cannot_have_leaves_a_running_provider_its_window() {
     // what does not fit without a word.
     assert_eq!(ai.prompt("second").collect().await.unwrap().text, "two");
     assert_eq!(windows_named(&machine), [json!(16_384), json!(16_384)]);
+    ai.shutdown().await.unwrap();
+}
+
+// =============================================================================
+// A window set while the runtime runs
+// =============================================================================
+
+/// Hears what the limits keeper says about a window and hands it to the
+/// test: that it changed, or that the provider keeps the one it had.
+#[acton_actor]
+struct Listener {
+    changed: Option<tokio::sync::mpsc::UnboundedSender<LimitsChanged>>,
+    kept: Option<tokio::sync::mpsc::UnboundedSender<WindowKept>>,
+}
+
+type Hears<T> = tokio::sync::mpsc::UnboundedReceiver<T>;
+
+async fn listen(ai: &ActonAI) -> (ActorHandle, Hears<LimitsChanged>, Hears<WindowKept>) {
+    let (changed, hears_changed) = tokio::sync::mpsc::unbounded_channel();
+    let (kept, hears_kept) = tokio::sync::mpsc::unbounded_channel();
+    let mut runtime = ai.runtime().clone();
+    let mut listener = runtime.new_actor::<Listener>();
+    listener.model.changed = Some(changed);
+    listener.model.kept = Some(kept);
+    listener.mutate_on_sync::<LimitsChanged>(|actor, envelope| {
+        if let Some(changed) = &actor.model.changed {
+            let _ = changed.send(envelope.message().clone());
+        }
+    });
+    listener.mutate_on_sync::<WindowKept>(|actor, envelope| {
+        if let Some(kept) = &actor.model.kept {
+            let _ = kept.send(envelope.message().clone());
+        }
+    });
+    listener.handle().subscribe::<LimitsChanged>().await;
+    listener.handle().subscribe::<WindowKept>().await;
+    (listener.start().await, hears_changed, hears_kept)
+}
+
+async fn set_window(ai: &ActonAI, tokens: i64) {
+    use acton_ai::config::{Caller, ChangeSettings, SettingChange, SettingsOutcome};
+    let outcome = ai
+        .change_settings(ChangeSettings::for_this_run(
+            [SettingChange::set(
+                ["providers", "local", "context_window_tokens"],
+                tokens,
+            )],
+            Caller::Person,
+        ))
+        .await
+        .expect("answered");
+    assert!(
+        matches!(outcome, SettingsOutcome::Changed { .. }),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_window_set_while_running_is_loaded_and_named_from_the_next_request() {
+    let (root, machine) = ollama(4_096, usize::MAX, vec![says("one"), says("two")]).await;
+    let ai = launch(
+        &format!("type = \"ollama\"\nbase_url = \"{root}\"\nmodel = \"{MODEL}\""),
+        "",
+    )
+    .await
+    .expect("launch");
+    assert!(ai.windows_follow_configuration());
+    assert_eq!(ai.prompt("first").collect().await.unwrap().text, "one");
+    let (listener, mut changed, _kept) = listen(&ai).await;
+
+    set_window(&ai, 32_768).await;
+    // The server is asked from a task. The window moves when it has
+    // loaded the model with the new one.
+    let heard = changed.recv().await.expect("the limits changed");
+    assert_eq!(heard.windows, ["local"]);
+    let window = ai.context_window_for("local").expect("a window");
+    assert_eq!(window.config().max_tokens, 32_768);
+    assert_eq!(
+        ai.context_window_source("local"),
+        Some(ContextWindowSource::ProviderSetting)
+    );
+    assert_eq!(loads(&machine), [None, Some(16_384), Some(32_768)]);
+
+    assert_eq!(ai.prompt("second").collect().await.unwrap().text, "two");
+    assert_eq!(windows_named(&machine), [json!(16_384), json!(32_768)]);
+
+    listener.stop().await.unwrap();
+    ai.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_window_set_while_running_that_does_not_fit_leaves_the_one_in_use() {
+    let (root, machine) = ollama(4_096, 16_384, vec![says("one")]).await;
+    let ai = launch(
+        &format!("type = \"ollama\"\nbase_url = \"{root}\"\nmodel = \"{MODEL}\""),
+        "",
+    )
+    .await
+    .expect("launch");
+    let (listener, _changed, mut kept) = listen(&ai).await;
+
+    set_window(&ai, 65_536).await;
+    let heard = kept.recv().await.expect("the window was kept");
+    assert_eq!(heard.provider, "local");
+    assert!(
+        heard.reason.contains("insufficient memory"),
+        "the server's words: {}",
+        heard.reason
+    );
+    let window = ai.context_window_for("local").expect("a window");
+    assert_eq!(window.config().max_tokens, 16_384);
+    assert_eq!(
+        ai.context_window_source("local"),
+        Some(ContextWindowSource::Server)
+    );
+
+    // The model still answers, in the window it was loaded with.
+    assert_eq!(ai.prompt("first").collect().await.unwrap().text, "one");
+    assert_eq!(windows_named(&machine), [json!(16_384)]);
+
+    listener.stop().await.unwrap();
+    ai.shutdown().await.unwrap();
+}
+
+// =============================================================================
+// A window set again while the server is still being asked
+// =============================================================================
+
+/// Makes every load from here on wait for [`answer_one`], and returns the
+/// count of loads that reach the server.
+fn hold_loads(machine: &Shared) -> (Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>) {
+    let mut machine = machine.lock().unwrap();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    machine.gate = Some(gate.clone());
+    // The loads of the launch are not waited for.
+    let arrived = Arc::new(tokio::sync::Semaphore::new(0));
+    machine.arrived = arrived.clone();
+    (gate, arrived)
+}
+
+/// Waits until one more load has reached the server.
+async fn a_load_arrives(arrived: &tokio::sync::Semaphore) {
+    arrived.acquire().await.expect("counted").forget();
+}
+
+#[tokio::test]
+async fn a_size_wanted_again_while_another_is_asked_for_is_asked_for_again() {
+    let (root, machine) = ollama(4_096, usize::MAX, vec![says("one")]).await;
+    let ai = launch(
+        &format!("type = \"ollama\"\nbase_url = \"{root}\"\nmodel = \"{MODEL}\""),
+        "",
+    )
+    .await
+    .expect("launch");
+    let (listener, mut changed, _kept) = listen(&ai).await;
+    let (gate, arrived) = hold_loads(&machine);
+
+    set_window(&ai, 32_768).await;
+    a_load_arrives(&arrived).await;
+    gate.add_permits(1);
+    assert_eq!(changed.recv().await.expect("changed").windows, ["local"]);
+
+    // The server is asked for 8,192 and takes its time. Meanwhile 32,768
+    // is wanted again, a size the server has answered for.
+    set_window(&ai, 8_192).await;
+    a_load_arrives(&arrived).await;
+    set_window(&ai, 32_768).await;
+    gate.add_permits(1);
+    // The answer for 8,192 moved the provider, so the server is asked for
+    // 32,768 once more: only its answer moves the provider back.
+    a_load_arrives(&arrived).await;
+    assert_eq!(
+        loads(&machine)[2..],
+        [Some(32_768), Some(8_192), Some(32_768)]
+    );
+    // The runtime never trimmed to 8,192.
+    let window = ai.context_window_for("local").expect("a window");
+    assert_eq!(window.config().max_tokens, 32_768);
+
+    // One more size while that question is open: it is asked for when the
+    // open one is answered, and it is the one both sides end on.
+    set_window(&ai, 65_536).await;
+    gate.add_permits(2);
+    assert_eq!(changed.recv().await.expect("changed").windows, ["local"]);
+    let window = ai.context_window_for("local").expect("a window");
+    assert_eq!(window.config().max_tokens, 65_536);
+    assert_eq!(loads(&machine).last(), Some(&Some(65_536)));
+
+    assert_eq!(ai.prompt("first").collect().await.unwrap().text, "one");
+    assert_eq!(windows_named(&machine), [json!(65_536)]);
+    assert!(changed.try_recv().is_err(), "nothing else moved");
+
+    listener.stop().await.unwrap();
+    ai.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_refusal_for_a_size_no_longer_wanted_is_followed_by_the_size_that_is() {
+    let (root, machine) = ollama(4_096, 40_000, vec![says("one")]).await;
+    let ai = launch(
+        &format!("type = \"ollama\"\nbase_url = \"{root}\"\nmodel = \"{MODEL}\""),
+        "",
+    )
+    .await
+    .expect("launch");
+    let (listener, mut changed, mut kept) = listen(&ai).await;
+    let (gate, arrived) = hold_loads(&machine);
+
+    // More than the model can have, and while the server finds that out
+    // a size it can have is set.
+    set_window(&ai, 65_536).await;
+    a_load_arrives(&arrived).await;
+    set_window(&ai, 32_768).await;
+    gate.add_permits(1);
+    a_load_arrives(&arrived).await;
+    gate.add_permits(1);
+
+    assert_eq!(changed.recv().await.expect("changed").windows, ["local"]);
+    let window = ai.context_window_for("local").expect("a window");
+    assert_eq!(window.config().max_tokens, 32_768);
+    assert_eq!(loads(&machine)[2..], [Some(65_536), Some(32_768)]);
+    // Nobody wanted 65,536 any more when it was refused.
+    assert!(kept.try_recv().is_err(), "no size was kept");
+
+    assert_eq!(ai.prompt("first").collect().await.unwrap().text, "one");
+    assert_eq!(windows_named(&machine), [json!(32_768)]);
+
+    listener.stop().await.unwrap();
     ai.shutdown().await.unwrap();
 }
