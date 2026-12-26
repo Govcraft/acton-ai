@@ -23,6 +23,7 @@ use tokio::sync::watch;
 use super::keeper::{Look, Outcome, Propose};
 use super::{Entry, Kind, Sheet, When};
 use crate::approval::SETTINGS_TOOL;
+use crate::config::tool::{proposal_in, PERSON_REPLY};
 use crate::conversation::ConversationBuilder;
 use crate::error::ActonAIError;
 use crate::messages::ToolDefinition;
@@ -30,10 +31,6 @@ use crate::tools::{ToolError, ToolExecutionFuture, ToolExecutorTrait};
 
 /// How long the keeper has to answer. It answers from memory.
 const KEEPER_REPLY: Duration = Duration::from_secs(5);
-
-/// How long a person has to answer a proposal: as long as they like, as
-/// for a call that waits for their yes.
-const PERSON_REPLY: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// Gives `builder`'s conversation the tool, answered by `keeper`.
 pub(crate) fn install(
@@ -134,22 +131,6 @@ impl ToolExecutorTrait for SettingsTool {
     fn waits_for_person(&self, args: &Value) -> bool {
         proposal_in(args).is_some()
     }
-}
-
-/// The proposal a call carries, when it carries one: the setting, the
-/// value and the reason.
-fn proposal_in(args: &Value) -> Option<Result<(String, String, String), ToolError>> {
-    let propose = args.get("propose").filter(|propose| !propose.is_null())?;
-    let text = |field: &str| match propose.get(field) {
-        Some(Value::String(text)) if !text.trim().is_empty() => Ok(text.trim().to_string()),
-        // A number is how a model writes a temperature.
-        Some(Value::Number(number)) => Ok(number.to_string()),
-        _ => Err(ToolError::validation_failed(
-            SETTINGS_TOOL,
-            format!("`propose` needs `{field}` as text"),
-        )),
-    };
-    Some((|| Ok((text("setting")?, text("value")?, text("reason")?)))())
 }
 
 /// What became of a proposal, as the model reads it. A word a person

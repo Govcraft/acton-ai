@@ -463,6 +463,7 @@ pub(super) async fn run(
         facts,
         settings,
         records,
+        context_sources,
         cases,
         memory,
     } = options;
@@ -556,6 +557,7 @@ pub(super) async fn run(
         persist,
         keeper: keeper.as_ref(),
         records,
+        context_sources,
         memory,
         approvals: approvals.as_ref(),
     };
@@ -966,6 +968,8 @@ struct Chat<'a> {
     keeper: Option<&'a ActorHandle>,
     /// What keeps a record of each turn, when turns are recorded.
     records: Option<ChatRecords<'a>>,
+    /// The instruction files in the chat's system prompt.
+    context_sources: Vec<crate::audit::ContextSource>,
     /// Where `/case` keeps cases, and how.
     cases: super::CaseDesk,
     /// Whether the model can change project memory in this chat.
@@ -1285,7 +1289,10 @@ impl Chat<'_> {
             Some(records) => Some(records.begin(content).await),
             None => None,
         };
-        let mut options = sent.options().stream_to(self.screen);
+        let mut options = sent
+            .options()
+            .stream_to(self.screen)
+            .context_sources(self.context_sources.iter().cloned());
         if let Some(recording) = &recording {
             options = options
                 .record(&recording.recorder)
