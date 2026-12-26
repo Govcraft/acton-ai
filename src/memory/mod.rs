@@ -81,6 +81,11 @@ pub use context::{
     TruncationStrategy, EARLIER_REQUESTS_NOTICE, MIN_REPLY_TOKENS, REPLY_SHARE,
     WORKABLE_PROMPT_TOKENS,
 };
+// How a request shows a tool result that was replaced or shortened, for
+// what reads a request back.
+#[cfg(test)]
+pub(crate) use context::shortened_result_notice;
+pub(crate) use context::OVERSIZED_TOOL_RESULT_PLACEHOLDER;
 
 // Re-export embedding types
 pub use embeddings::{

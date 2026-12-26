@@ -139,12 +139,15 @@ impl TurnDriver {
                 tokens_available,
                 messages_before,
                 messages_after,
+                given_up,
             } => {
                 self.note(ContextNote::LeftOut(LeftOut {
                     messages_before: messages_before as u64,
                     messages_after: messages_after as u64,
                     tokens_before: tokens_before as u64,
                     tokens_available: tokens_available as u64,
+                    results_replaced: given_up.results_replaced as u64,
+                    rounds_dropped: given_up.rounds_dropped as u64,
                 }))
                 .await;
                 self.runtime

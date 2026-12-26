@@ -279,7 +279,7 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
 
 ### What the model no longer has
 
-`/context` shows what the last request of the last recorded turn carried, and leads with what the model was not sent. Three things take something from a model without your doing anything, and each has a row:
+`/context` shows what the last request of the last recorded turn carried, and leads with what the model was not sent. Several things take something from a model without your doing anything, and each has a row:
 
 ```text
 › /context
@@ -287,7 +287,9 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
     14 messages     replaced by a summary in this turn, 9.1k → 2.3k tokens
     6 messages      left out: 12k tokens of history, room for 8.0k
     1 command       output cut at 1 MB before the model saw it
-    tool results    of 3 earlier turns: only each turn's answer is kept
+    2 tool rounds   dropped whole in this turn: calls and results
+    3 tool results  replaced by a note that the output was dropped; calls kept
+    1 tool result   cut to fit: only the start and the end are kept
     /context summary shows the summary the model reads in their place
 
   What the last request carried                    about
@@ -304,7 +306,8 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
 
 - A summary takes the place of older messages when a history nears its room. `/context summary` prints the summary as the model reads it.
 - Messages are left out, with nothing but a note in their place, when a history does not fit even so. A row that says "older parts" means a message was shortened and none was removed.
-- A turn's tool calls and their results are not carried into the turns after it. The conversation keeps what you wrote and what the model answered, so a later turn does not see the file an earlier one read.
+- Tool work goes in three ways, each with its own row. A round, which is the model's request for calls together with their results, is dropped whole when the history does not fit; nothing in the request stands for it, so this row counts what the loop noted during this turn. A result is replaced by a note that its output was dropped, while its call stays, either for lack of room in this turn or because the chat's tool history passed its cap in an earlier one; this row counts the notes in the request, whenever they were written. And a large result of the newest calls keeps only its start and its end.
+- A chat started with tool history off keeps what you wrote and what the model answered, and none of a turn's tool work for the turns after it. Then a row says so: `tool results    of 3 earlier turns: answers only, tool history is off`. It is read from the turn's record, which states the setting the turn ran under. A record written before the setting was kept does not state it, and the row is then shown when the turn's first request carried no tool result.
 - `nothing` in a row means the loop took nothing of that kind from this turn.
 - The total is what the provider counted for the request, the part it read from its cache included. The parts are estimates made without the provider's tokenizer, so they do not add up to it.
 - All of it is read from the turn's [record](#what-a-turn-took), so a chat you take up again shows it for its last turn, and nothing is shown when `record_chat` is off.

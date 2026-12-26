@@ -5,14 +5,18 @@
 //! strange answer needs first is narrower: what did the model *not* see.
 //! Three things take something from it without the person doing anything.
 //! Older messages are replaced by a summary, messages are left out when
-//! the history does not fit, and a turn's tool calls are not carried into
-//! the turns after it. Each is said here, from the turn's [`RunRecord`]:
+//! the history does not fit, and tool work goes: a result is replaced by a
+//! line saying it was dropped, a round of calls is dropped whole, or, in
+//! a chat that keeps no tool history, none of a turn's tool work is
+//! carried into the turns after it. Each is said here, from the turn's [`RunRecord`]:
 //! the loop's own notes of what it took away, and the messages it sent.
 //!
 //! Only the request's total is counted by the provider. The parts are
 //! estimates, and the screen says so.
 
-use crate::memory::{ContextWindow, COMPACTION_NOTICE, EARLIER_REQUESTS_NOTICE};
+use crate::memory::{
+    ContextWindow, COMPACTION_NOTICE, EARLIER_REQUESTS_NOTICE, OVERSIZED_TOOL_RESULT_PLACEHOLDER,
+};
 use crate::messages::{Message, MessageRole};
 use crate::record::{LeftOut, RoundRecord, RunRecord, Summarized};
 use crate::types::TurnId;
@@ -21,6 +25,11 @@ use super::text::{count, Line, Tone};
 
 /// What the shell tool writes where it cut its output.
 const CUT_OUTPUT: &str = "... (output truncated, ";
+
+/// What a tool result holds where its middle was left out so that it fit.
+/// Part of [`crate::memory::shortened_result_notice`], which a test here
+/// holds it to.
+const SHORTENED_RESULT: &str = "characters left out here: this tool output was too large";
 
 /// How wide the table of parts is, so its figures line up at the right.
 const TABLE: usize = 56;
@@ -58,8 +67,15 @@ struct Lost {
     /// The last time messages were left out during this turn.
     left_out: Option<LeftOut>,
     /// Earlier turns whose answers the request holds without their tool
-    /// calls.
+    /// calls, in a chat that keeps no tool history.
     earlier_turns: usize,
+    /// Tool results in the request that read only that their output was
+    /// dropped, whenever that was done.
+    replaced_results: usize,
+    /// Rounds of tool work dropped whole during this turn.
+    dropped_rounds: u64,
+    /// Tool results in the request that keep only their start and end.
+    shortened_results: usize,
     /// Command outputs in the request that were cut at the size limit.
     cut_outputs: usize,
 }
@@ -98,6 +114,8 @@ impl Context {
         let mut carried = Carried::default();
         let mut summary = None;
         let mut cut_outputs = 0;
+        let mut replaced_results = 0;
+        let mut shortened_results = 0;
         for message in &messages {
             let tokens = size(message);
             let text = message.text();
@@ -107,6 +125,11 @@ impl Context {
                     add(&mut carried.tool_results, tokens);
                     if text.contains(CUT_OUTPUT) {
                         cut_outputs += 1;
+                    }
+                    if text == OVERSIZED_TOOL_RESULT_PLACEHOLDER {
+                        replaced_results += 1;
+                    } else if text.contains(SHORTENED_RESULT) {
+                        shortened_results += 1;
                     }
                 }
                 _ if text.contains(COMPACTION_NOTICE) => {
@@ -141,8 +164,13 @@ impl Context {
 
         let notes: Vec<_> = own.iter().filter_map(|round| round.context).collect();
         let summarized: Vec<Summarized> = notes.iter().filter_map(|note| note.summarized).collect();
-        // The turn's first request shows what it began with: the answers
-        // of earlier turns, and none of what their tools returned.
+        // Whether the chat keeps each turn's tool work for the turns after
+        // it, as the turn's record says. A record from before that was
+        // kept does not say, and then the request itself has to show it.
+        let keeps_tool_work = record.meta["settings"]["tool_history"].as_bool();
+        // The turn's first request shows what it began with: in a chat
+        // that keeps no tool work, the answers of earlier turns and none
+        // of what their tools returned.
         let earlier_turns = own
             .first()
             .and_then(|first| record.request_messages(first.index))
@@ -152,10 +180,11 @@ impl Context {
                     .iter()
                     .filter(|m| m.role == MessageRole::Assistant)
                     .count();
-                if carries_tools {
-                    0
-                } else {
-                    answers
+                match keeps_tool_work {
+                    Some(true) => 0,
+                    Some(false) => answers,
+                    None if carries_tools => 0,
+                    None => answers,
                 }
             });
         let lost = Lost {
@@ -169,6 +198,14 @@ impl Context {
             left_out: notes.iter().rev().find_map(|note| note.left_out),
             earlier_turns,
             cut_outputs,
+            replaced_results,
+            // Each fit counts what it dropped, so a turn's fits add up.
+            dropped_rounds: notes
+                .iter()
+                .filter_map(|note| note.left_out)
+                .map(|left_out| left_out.rounds_dropped)
+                .sum(),
+            shortened_results,
         };
 
         let id = turn.to_string();
@@ -351,11 +388,32 @@ impl Lost {
                 Tone::Strong,
             );
         }
+        if self.dropped_rounds > 0 {
+            lost(
+                many(self.dropped_rounds as usize, "tool round"),
+                "dropped whole in this turn: calls and results".to_string(),
+                Tone::Strong,
+            );
+        }
+        if self.replaced_results > 0 {
+            lost(
+                many(self.replaced_results, "tool result"),
+                "replaced by a note that the output was dropped; calls kept".to_string(),
+                Tone::Strong,
+            );
+        }
+        if self.shortened_results > 0 {
+            lost(
+                many(self.shortened_results, "tool result"),
+                "cut to fit: only the start and the end are kept".to_string(),
+                Tone::Strong,
+            );
+        }
         if self.earlier_turns > 0 {
             lost(
                 "tool results".to_string(),
                 format!(
-                    "of {}: only each turn's answer is kept",
+                    "of {}: answers only, tool history is off",
                     many(self.earlier_turns, "earlier turn")
                 ),
                 Tone::Plain,
@@ -493,6 +551,101 @@ mod tests {
             shown.iter().all(|l| super::super::text::width(l) <= 80),
             "{shown:#?}"
         );
+    }
+
+    #[test]
+    fn tool_work_that_went_is_counted_from_the_request_and_the_fits_notes() {
+        let shortened = format!(
+            "line 1{}line 900",
+            crate::memory::shortened_result_notice(40_000)
+        );
+        assert!(shortened.contains(SHORTENED_RESULT));
+
+        let mut first = round(
+            0,
+            0,
+            vec![
+                Message::user("read the logs"),
+                Message::assistant("Reading."),
+                Message::tool("call_1", OVERSIZED_TOOL_RESULT_PLACEHOLDER),
+                Message::tool("call_2", OVERSIZED_TOOL_RESULT_PLACEHOLDER),
+                Message::assistant("Two logs read."),
+                Message::user("and the third?"),
+            ],
+        );
+        first.context = noted(serde_json::json!({
+            "history_tokens": 900,
+            "history_room": 1000,
+            "left_out": {
+                "messages_before": 12, "messages_after": 6,
+                "tokens_before": 2400, "tokens_available": 1000,
+                "results_replaced": 1, "rounds_dropped": 2,
+            },
+        }));
+        let mut second = round(1, 6, vec![Message::tool("call_3", shortened)]);
+        second.context = noted(serde_json::json!({
+            "history_tokens": 990,
+            "history_room": 1000,
+            "left_out": {
+                "messages_before": 7, "messages_after": 7,
+                "tokens_before": 1800, "tokens_available": 1000,
+                "rounds_dropped": 1,
+            },
+        }));
+        let mut record = record(vec![first, second]);
+        record.meta = serde_json::json!({"settings": {"tool_history": true}});
+
+        let shown = text(&Context::of(&turn(), &record).expect("a request").lines());
+        assert!(
+            shown
+                .iter()
+                .any(|l| l.contains("3 tool rounds") && l.contains("dropped whole")),
+            "{shown:#?}"
+        );
+        assert!(shown
+            .iter()
+            .any(|l| l.contains("2 tool results") && l.contains("calls kept")));
+        assert!(shown
+            .iter()
+            .any(|l| l.contains("1 tool result ") && l.contains("only the start and the end")));
+        // The chat keeps its tool work, so nothing is said of earlier
+        // turns keeping only their answers.
+        assert!(
+            !shown.iter().any(|l| l.contains("earlier turn")),
+            "{shown:#?}"
+        );
+        assert!(
+            shown.iter().all(|l| super::super::text::width(l) <= 80),
+            "{shown:#?}"
+        );
+    }
+
+    #[test]
+    fn a_chat_that_keeps_no_tool_work_says_so_and_one_that_does_says_nothing() {
+        let began = || {
+            let mut first = round(
+                0,
+                0,
+                vec![
+                    Message::user("count the lines"),
+                    Message::assistant("There are 16."),
+                    Message::user("and the words?"),
+                ],
+            );
+            first.context = noted(serde_json::json!({"history_tokens": 10, "history_room": 100}));
+            record(vec![first])
+        };
+        let shown = |tool_history: bool| {
+            let mut record = began();
+            record.meta = serde_json::json!({"settings": {"tool_history": tool_history}});
+            text(&Context::of(&turn(), &record).expect("a request").lines())
+        };
+        assert!(shown(false)
+            .iter()
+            .any(|l| l.contains("of 1 earlier turn") && l.contains("tool history is off")));
+        // An earlier turn that called no tool looks the same in the
+        // request. The record's setting tells the two apart.
+        assert!(!shown(true).iter().any(|l| l.contains("earlier turn")));
     }
 
     #[test]

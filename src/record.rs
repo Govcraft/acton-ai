@@ -769,6 +769,19 @@ pub struct LeftOut {
     pub tokens_before: u64,
     /// Estimated tokens the history had room for.
     pub tokens_available: u64,
+    /// Tool results that were replaced by a line saying the output was
+    /// dropped. Their calls are still in the request. Zero in records
+    /// written before this was kept.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub results_replaced: u64,
+    /// Rounds of tool work that were dropped whole: a request for calls
+    /// together with its results. Nothing in the request stands for them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rounds_dropped: u64,
+}
+
+fn is_zero(number: &u64) -> bool {
+    *number == 0
 }
 
 /// Whether a tool call was allowed to run.
@@ -921,6 +934,8 @@ mod tests {
                 messages_after: 4,
                 tokens_before: 900,
                 tokens_available: 400,
+                results_replaced: 0,
+                rounds_dropped: 0,
             }),
         );
         recording.ask("p", &[Message::user("summary")]);
