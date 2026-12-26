@@ -26,6 +26,9 @@ pub enum SlashAction<'a> {
     Model(&'a str),
     /// `/receipt` — what the last turn took.
     Receipt,
+    /// `/case` — keep the last turn as a test case. Carries what follows
+    /// the command: nothing, `keep`, or the checks as JSON.
+    Case(&'a str),
     /// `/exit`, `/quit`, or `/q`.
     Exit,
     /// Unrecognized `/something` — name is the raw first token.
@@ -51,6 +54,7 @@ pub fn parse(input: &str) -> SlashAction<'_> {
         "/settings" | "/config" | "/options" => SlashAction::Settings(rest),
         "/model" | "/provider" => SlashAction::Model(rest),
         "/receipt" => SlashAction::Receipt,
+        "/case" => SlashAction::Case(rest),
         "/exit" | "/quit" | "/q" => SlashAction::Exit,
         other => SlashAction::Unknown(other),
     }
@@ -80,6 +84,10 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      /model NAME       move this session to it, from your next message\n  \
      /receipt          show what the last turn took and where its record is.\n  \
      \x20                 The oldest records are removed past a size limit.\n  \
+     /case             keep the last turn as a test case: the model proposes\n  \
+     \x20                 the check, and /case keep adds it to cases.jsonl\n  \
+     /case {\"contains\": \"…\"}\n  \
+     \x20                 keep it with a check you write\n  \
      /exit, /quit, /q  end the session\n\n\
      Keys:\n  \
      Tab               complete a command\n  \
@@ -99,6 +107,7 @@ pub const COMMANDS: [(&str, &str); 8] = [
     ("/settings", "show the settings and change one"),
     ("/model", "move this session to another model"),
     ("/receipt", "show what the last turn took"),
+    ("/case", "keep the last turn as a test case"),
     ("/exit", "end the session"),
 ];
 

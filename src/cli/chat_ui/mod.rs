@@ -166,6 +166,19 @@ pub struct RunOptions<'a> {
     pub settings: Option<SettingsDesk>,
     /// What keeps a record of each turn. `None` records nothing.
     pub(in crate::cli) records: Option<crate::cli::run_record::ChatRecords<'a>>,
+    /// What `/case` needs to keep a turn as a test case.
+    pub cases: CaseDesk,
+}
+
+/// Where `/case` keeps cases, and how.
+#[derive(Debug, Clone, Default)]
+pub struct CaseDesk {
+    /// The dataset cases are added to.
+    pub dataset: PathBuf,
+    /// The configured providers' API keys, which never reach a case.
+    pub keys: Vec<String>,
+    /// Whether the model is asked to propose the check.
+    pub suggest: bool,
 }
 
 /// How the screen reaches the chat's settings.
@@ -316,6 +329,7 @@ pub async fn run(
         // The line prompt has nowhere to show a receipt, and records
         // nothing it could not show.
         records: _,
+        cases: _,
     } = options;
 
     let theme = Theme::resolve();
@@ -583,6 +597,10 @@ pub async fn run(
             slash::SlashAction::Receipt => println!(
                 "A turn's receipt is shown on the chat screen with the input box, which this \
                  terminal does not have."
+            ),
+            slash::SlashAction::Case(_) => println!(
+                "A turn is kept as a case from the chat screen with the input box, which this \
+                 terminal does not have. `acton-ai case RECORD` does the same from the shell."
             ),
             slash::SlashAction::Exit => break Ok(()),
             slash::SlashAction::Retry => match last_user_message.clone() {
