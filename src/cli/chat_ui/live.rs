@@ -288,6 +288,9 @@ struct TurnOver {
     /// What to say under the turn about its setup: that it changed, or
     /// that another provider took over.
     notes: Vec<Line>,
+    /// The web pages the turn drew on, listed between the answer and the
+    /// line on what the turn took.
+    sources: Vec<Line>,
 }
 
 /// The screen has drawn the turn.
@@ -599,6 +602,7 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             plans,
             setup,
             notes,
+            sources,
         } = ctx.message().clone();
         let now = actor.model.clock.now();
         let screen = &mut actor.model.screen;
@@ -612,6 +616,7 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             screen.set_up(setup);
         }
         screen.noted(notes);
+        screen.sourced(sources);
         screen.turn_over(ended, now);
         let answers = screen.take_answered();
         actor.model.settle();
@@ -1264,6 +1269,14 @@ impl Chat<'_> {
         if let Some(first) = setups.first() {
             carried.setup = Some(first.clone());
         }
+        // The pages the turn drew on, from its calls: the record's when
+        // there is one, since a turn that failed or was stopped has no
+        // answer to read them from.
+        let sources = super::sources::lines(&match (&receipt, &outcome) {
+            (Some(receipt), _) if receipt.not_recorded().is_none() => receipt.sources().to_vec(),
+            (_, Some(Ok(response))) => crate::tools::sources(&response.tool_calls),
+            _ => Vec::new(),
+        });
         // Wait for the screen before saving: what the turn sent it is
         // drawn, in order, ahead of anything said about the turn below.
         let settled = self
@@ -1276,6 +1289,7 @@ impl Chat<'_> {
                 plans: self.plans().await,
                 setup: setups.first().map(Setup::short),
                 notes,
+                sources,
             })
             .await;
         if let Some(mut receipt) = receipt {
@@ -2025,6 +2039,7 @@ mod tests {
             plans: Plans::new(),
             setup: None,
             notes: Vec::new(),
+            sources: Vec::new(),
         }
     }
 
@@ -2254,6 +2269,7 @@ mod tests {
                 plans: Plans::new(),
                 setup: Some("rtbpvd".to_string()),
                 notes: Vec::new(),
+                sources: Vec::new(),
             })
             .await
             .expect("the screen answers");

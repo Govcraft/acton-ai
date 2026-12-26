@@ -165,6 +165,8 @@ pub(crate) struct Receipt {
     /// The id of the setup each provider answered with, by the provider's
     /// name: the one first asked, then any that took over.
     setups: Vec<(String, String)>,
+    /// The web pages the turn drew on, and how far each was read.
+    sources: Vec<crate::tools::Source>,
 }
 
 impl Receipt {
@@ -199,7 +201,13 @@ impl Receipt {
             record: written,
             answers: Vec::new(),
             setups: Vec::new(),
+            sources: crate::tools::sources_recorded(&record.tool_calls),
         }
+    }
+
+    /// The web pages the turn drew on, as its record has them.
+    pub(crate) fn sources(&self) -> &[crate::tools::Source] {
+        &self.sources
     }
 
     /// Adds what the turn was made with.
@@ -225,6 +233,7 @@ impl Receipt {
             record: Err(why),
             answers: Vec::new(),
             setups: Vec::new(),
+            sources: Vec::new(),
         }
     }
 
@@ -374,6 +383,7 @@ impl Receipt {
             }
             Err(why) => lines.push(row("record", Line::dim(format!("none: {why}")))),
         }
+        lines.extend(super::sources::lines(&self.sources));
         lines
     }
 
@@ -561,6 +571,7 @@ mod tests {
                 "claude".to_string(),
                 "setup_4yctm7dkwra53rjf4j5rtbpvdw".to_string(),
             )],
+            sources: Vec::new(),
         }
     }
 

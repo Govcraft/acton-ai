@@ -1035,3 +1035,72 @@ async fn a_run_again_does_not_fetch_from_the_web_unless_the_policy_allows_it() {
         shown.ever
     );
 }
+
+/// Plays the person: sends a message, asks for the receipt once the turn
+/// is recorded, and leaves when the receipt has named the record.
+fn person_who_reads_the_receipt(terminal: &OwnedFd) -> Vec<u8> {
+    let send = |bytes: &[u8]| {
+        let _ = nix::unistd::write(terminal, bytes);
+    };
+    let mut drawn = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let (mut sent, mut asked_for_it, mut left) = (false, false, false);
+    let mut told = 0;
+    while let Ok(read) = nix::unistd::read(terminal, &mut chunk) {
+        if read == 0 {
+            break;
+        }
+        drawn.extend_from_slice(&chunk[..read]);
+        let asked = drawn.windows(4).filter(|seen| seen == b"\x1b[6n").count();
+        if asked > told {
+            let row = drawn.iter().filter(|byte| **byte == b'\n').count() + 1;
+            send(format!("\x1b[{row};1R").as_bytes());
+            told = asked;
+        }
+        if !sent && contains(&drawn, b"Message the model") {
+            send(b"what changed?\r");
+            sent = true;
+        }
+        if !asked_for_it && contains(&drawn, b"recorded ") && contains(&drawn, b"setup ") {
+            send(b"/receipt\r");
+            asked_for_it = true;
+        }
+        // The receipt ends with where the record is.
+        if !left && asked_for_it && contains(&drawn, b".json") {
+            send(b"\x04");
+            left = true;
+        }
+    }
+    drawn
+}
+
+#[tokio::test]
+async fn the_pages_a_turn_drew_on_are_listed_under_its_answer_and_in_its_receipt() {
+    // Nothing listens at the address the model asks for, so the page does
+    // not open, and the list says so whatever the answer claims.
+    let server = MockServer::start(vec![
+        Round::tool_call(
+            "call_1",
+            "web_fetch",
+            json!({ "url": "http://127.0.0.1:9/release-notes" }),
+        )
+        .with_usage(900, 12),
+        Round::text("According to the release notes, nothing changed.").with_usage(1_000, 12),
+    ])
+    .await;
+    let dir = project(&server, "approval = \"auto\"");
+
+    let shown = on_a_terminal(dir.path(), person_who_reads_the_receipt).await;
+
+    let row = "failed to open  http://127.0.0.1:9/release-notes";
+    // Under the answer and above the line on what the turn took.
+    let (answer, sources, took) = (
+        shown.left.find("According to the release notes"),
+        shown.left.find("Sources"),
+        shown.left.find("recorded "),
+    );
+    assert!(answer < sources && sources < took, "{}", shown.left);
+    assert!(answer.is_some() && took.is_some(), "{}", shown.left);
+    // Once under the turn, once in the receipt read from its record.
+    assert_eq!(shown.left.matches(row).count(), 2, "{}", shown.left);
+}
