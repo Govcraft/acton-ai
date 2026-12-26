@@ -40,7 +40,7 @@ struct CancelRound(CorrelationId);
 enum RoundEvent {
     Start,
     Token(String),
-    End(RoundResult),
+    End(Box<RoundResult>),
 }
 
 /// Register the subscriber once, before the runtime starts serving turns.
@@ -103,7 +103,7 @@ pub(crate) async fn start_stream_collector(runtime: &mut ActorRuntime) -> ActorH
     collector.mutate_on_sync::<LLMStreamEnd>(|actor, ctx| {
         let end = ctx.message();
         if let Some(round) = actor.model.rounds.remove(&end.correlation_id) {
-            let _ = round.events.send(RoundEvent::End(RoundResult {
+            let _ = round.events.send(RoundEvent::End(Box::new(RoundResult {
                 text: round.text,
                 token_count: round.token_count,
                 tool_calls: round.tool_calls,
@@ -114,7 +114,7 @@ pub(crate) async fn start_stream_collector(runtime: &mut ActorRuntime) -> ActorH
                 failure_reason: end.failure_reason.clone(),
                 sign_in_required: end.sign_in_required,
                 reasoning_state: end.reasoning_state.clone(),
-            }));
+            })));
         }
     });
 
@@ -232,7 +232,7 @@ pub(super) async fn run_stream_round(
                 if let Some(line) = line {
                     line.round_ended(context, result.stop_reason).await;
                 }
-                return Ok(result);
+                return Ok(*result);
             }
         }
     }

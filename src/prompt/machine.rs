@@ -128,7 +128,8 @@ pub(super) struct ToolRound {
     executed: BTreeMap<usize, ExecutedToolCall>,
     /// Reasoning the provider returned with the calls, to go back with
     /// them on the next request. It lives as long as this attempt: a turn
-    /// resumed after a crash sends the calls without it.
+    /// resumed after a crash sends the calls without it. What a provider
+    /// wants for the whole chat also goes with the round into the history.
     reasoning: Option<acton_llm::ReasoningState>,
 }
 
@@ -889,8 +890,9 @@ impl TurnMachine {
                     }
                     // Echo one call with one result. Its siblings did not run
                     // and cannot be given a result.
-                    self.messages
-                        .push(Message::assistant_with_tools(text, vec![call.clone()]));
+                    let mut echo = Message::assistant_with_tools(text, vec![call.clone()]);
+                    echo.reasoning_state = reasoning_state.filter(kept_for_the_chat);
+                    self.messages.push(echo);
                     self.messages
                         .push(Message::tool(&call.id, spec.feedback(&error)));
                     self.force_structured = true;
@@ -908,7 +910,12 @@ impl TurnMachine {
             if text.trim().is_empty() {
                 return self.empty_answer(stop_reason);
             }
-            return self.finish(text, stop_reason, None);
+            let reasoned = reasoning_state
+                .filter(kept_for_the_chat)
+                .and_then(|state| self.kept(|| Kept::Reasoned(state)));
+            return self
+                .finish(text, stop_reason, None)
+                .after(reasoned.into_iter().collect());
         }
 
         // The turn ended in prose with no answer recorded. Ask once.
@@ -921,7 +928,9 @@ impl TurnMachine {
         self.nudged = true;
         self.force_structured = true;
         if !text.is_empty() {
-            self.messages.push(Message::assistant(text));
+            let mut said = Message::assistant(text);
+            said.reasoning_state = reasoning_state.filter(kept_for_the_chat);
+            self.messages.push(said);
         }
         self.messages.push(Message::user(STRUCTURED_OUTPUT_NUDGE));
         self.begin_round()
@@ -1146,7 +1155,12 @@ impl TurnMachine {
             }
         }
 
-        let asked = Message::assistant_with_tools(round.ledger.assistant_text, calls);
+        let mut asked = Message::assistant_with_tools(round.ledger.assistant_text, calls);
+        let (for_the_chat, for_the_turn) = match round.reasoning {
+            Some(state) if kept_for_the_chat(&state) => (Some(state), None),
+            state => (None, state),
+        };
+        asked.reasoning_state = for_the_chat;
         notices.extend(self.kept(|| {
             Kept::Closed {
                 messages: std::iter::once(asked.clone())
@@ -1154,10 +1168,10 @@ impl TurnMachine {
                     .collect(),
             }
         }));
-        // The reasoning goes back with the calls for the rest of this turn.
-        // What is kept of the turn, above, is without it: a later turn and
-        // whatever reads the history have no use for it.
-        let asked = match round.reasoning {
+        // Reasoning goes back with the calls for the rest of this turn. What
+        // is kept of the turn, above, is without it unless the provider
+        // wants it for the whole chat.
+        let asked = match for_the_turn {
             Some(reasoning) => asked.with_reasoning_state(reasoning),
             None => asked,
         };
@@ -1274,6 +1288,11 @@ impl TurnMachine {
             pending_round: round.map(|round| round.ledger.clone()),
         }
     }
+}
+
+/// Whether a provider wants this reasoning back after the turn as well.
+fn kept_for_the_chat(state: &acton_llm::ReasoningState) -> bool {
+    state.kept == acton_llm::ReasoningKept::Chat
 }
 
 #[cfg(test)]

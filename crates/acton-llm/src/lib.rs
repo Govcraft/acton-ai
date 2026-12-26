@@ -12,7 +12,7 @@ pub mod sanitize;
 
 pub use config::{
     CircuitBreakerConfig, JsonSchemaFormat, ProviderConfig, ProviderType, RateLimitConfig,
-    ReasoningEffort, ResponseFormat, RetryConfig, SamplingParams, DEFAULT_COOLDOWN,
+    ReasoningEffort, ReasoningField, ResponseFormat, RetryConfig, SamplingParams, DEFAULT_COOLDOWN,
     DEFAULT_FAILURE_THRESHOLD,
 };
 pub use content::{
@@ -23,7 +23,8 @@ pub use error::{describes_model_tool_fault, LLMError, LLMErrorKind};
 pub use extra_body::ExtraBody;
 pub use limits::{catalog_limits, ModelLimits};
 pub use messages::{
-    Message, MessageRole, ReasoningState, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
+    Message, MessageRole, ReasoningKept, ReasoningSize, ReasoningState, StopReason, ToolCall,
+    ToolChoice, ToolDefinition, Usage,
 };
 pub use sanitize::sanitize_history;
 

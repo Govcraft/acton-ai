@@ -4,18 +4,19 @@
 //! OpenAI, Ollama, vLLM, LocalAI, and other compatible endpoints.
 
 use crate::client::{ClientRequest, LLMClient, LLMClientResponse, LLMEventStream, LLMStreamEvent};
-use crate::config::ProviderConfig;
+use crate::config::{ProviderConfig, ReasoningField};
 use crate::content::{Content, ContentPart, Image, ImageDetail};
 use crate::error::LLMError;
 use crate::limits::{self, ModelLimits};
 use crate::messages::{
-    Message, MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
+    Message, MessageRole, ReasoningState, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
 use crate::ExtraBody;
 use async_trait::async_trait;
 use futures::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// Client for OpenAI-compatible APIs (OpenAI, Ollama, vLLM, LocalAI, etc.).
@@ -33,6 +34,141 @@ pub struct OpenAIClient {
     max_tokens: u32,
     openai_extensions: bool,
     extra_body: ExtraBody,
+    /// How reasoning goes back to this provider, if it does.
+    reasoning: Option<SentBack>,
+}
+
+/// How a model's reasoning goes back to the provider it came from.
+#[derive(Debug, Clone)]
+struct SentBack {
+    field: ReasoningField,
+    /// The name this provider's reasoning goes by.
+    origin: String,
+}
+
+impl SentBack {
+    /// What an assistant message carries in the provider's field.
+    ///
+    /// Reasoning is not saved with a chat, so in a reopened one the earlier
+    /// messages have none, and neither has a message another model wrote.
+    /// DeepSeek, which asks for `reasoning_content`, refuses a request in
+    /// which one assistant message lacks the field and takes an empty text
+    /// in its place. The other two fields are left out.
+    fn on(&self, message: &Message) -> Option<serde_json::Value> {
+        let state = message
+            .reasoning_state
+            .as_ref()
+            .filter(|state| state.provider == self.origin);
+        match self.field {
+            ReasoningField::ReasoningContent => {
+                Some(state.map_or("", |state| state.text.as_str()).into())
+            }
+            ReasoningField::Reasoning => state
+                .filter(|state| !state.text.is_empty())
+                .map(|state| state.text.as_str().into()),
+            ReasoningField::ReasoningDetails => state
+                .filter(|state| !state.items.is_empty())
+                .map(|state| state.items.clone().into()),
+        }
+    }
+
+    /// What a reply's reasoning is kept as, if it had any.
+    fn keep(&self, received: ReceivedReasoning) -> Option<ReasoningState> {
+        let items = match self.field {
+            ReasoningField::ReasoningDetails => received.details,
+            _ => Vec::new(),
+        };
+        let text = if received.text.is_empty() {
+            readable(&items)
+        } else {
+            received.text
+        };
+        (!items.is_empty() || !text.is_empty()).then(|| {
+            ReasoningState::new(self.origin.clone(), items)
+                .with_text(text)
+                .kept_for_the_chat()
+        })
+    }
+}
+
+/// A reply's reasoning as it comes in.
+#[derive(Debug, Default)]
+struct ReceivedReasoning {
+    text: String,
+    details: Vec<serde_json::Value>,
+}
+
+impl ReceivedReasoning {
+    /// Adds the details of one chunk.
+    ///
+    /// A stream spells each one out in pieces: the text of an entry in many
+    /// chunks, and its signature in a last one. Pieces that follow each
+    /// other and belong to one entry are put together again, so that what
+    /// goes back is one entry and not hundreds.
+    fn add_details(&mut self, details: serde_json::Value) {
+        let serde_json::Value::Array(details) = details else {
+            return;
+        };
+        for detail in details {
+            match self.details.last_mut() {
+                Some(last) if continues(last, &detail) => append(last, detail),
+                _ => self.details.push(detail),
+            }
+        }
+    }
+}
+
+/// The fields of a reasoning entry that arrive in pieces.
+const DETAIL_TEXTS: [&str; 2] = ["text", "summary"];
+
+/// Whether `next` is another piece of the entry `last`.
+fn continues(last: &serde_json::Value, next: &serde_json::Value) -> bool {
+    let same = |key: &str| last.get(key) == next.get(key);
+    let written = |entry: &serde_json::Value| {
+        DETAIL_TEXTS
+            .iter()
+            .any(|key| entry.get(key).is_some_and(serde_json::Value::is_string))
+    };
+    // An encrypted entry has neither text, and is whole as it comes. One
+    // that was signed is complete.
+    let signed = last
+        .get("signature")
+        .is_some_and(serde_json::Value::is_string);
+    same("type") && same("index") && written(last) && !signed
+}
+
+/// Puts another piece of an entry to what there is of it.
+fn append(entry: &mut serde_json::Value, piece: serde_json::Value) {
+    let (Some(entry), serde_json::Value::Object(piece)) = (entry.as_object_mut(), piece) else {
+        return;
+    };
+    for (key, value) in piece {
+        match (entry.get_mut(&key), value) {
+            (Some(serde_json::Value::String(so_far)), serde_json::Value::String(more))
+                if DETAIL_TEXTS.contains(&key.as_str()) =>
+            {
+                so_far.push_str(&more);
+            }
+            (Some(present), more) if present.is_null() => *present = more,
+            (Some(_), _) => {}
+            (None, more) => {
+                entry.insert(key, more);
+            }
+        }
+    }
+}
+
+/// The text in a reply's reasoning entries.
+fn readable(details: &[serde_json::Value]) -> String {
+    details
+        .iter()
+        .flat_map(|detail| {
+            DETAIL_TEXTS
+                .iter()
+                .filter_map(|key| detail.get(key)?.as_str())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Request body for OpenAI chat completions API.
@@ -143,7 +279,7 @@ impl OpenAIUsage {
     }
 }
 
-/// An outgoing message. Reasoning is never replayed in the history.
+/// An outgoing message.
 #[derive(Debug, Clone, Serialize)]
 struct OpenAIMessage {
     role: String,
@@ -153,6 +289,10 @@ struct OpenAIMessage {
     tool_calls: Option<Vec<OpenAIToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_call_id: Option<String>,
+    /// The model's reasoning in the field its provider wants it in, when it
+    /// wants it back. See [`SentBack`].
+    #[serde(flatten)]
+    reasoning: BTreeMap<&'static str, serde_json::Value>,
 }
 
 /// Message content: a plain string, or parts when there is an image.
@@ -300,6 +440,8 @@ struct AssistantOutput<Call> {
     reasoning_content: serde_json::Value,
     #[serde(default)]
     reasoning: serde_json::Value,
+    #[serde(default)]
+    reasoning_details: serde_json::Value,
 }
 
 impl<Call> AssistantOutput<Call> {
@@ -434,6 +576,7 @@ fn flush_tool_images(messages: &mut Vec<OpenAIMessage>, images: &mut Vec<OpenAIP
         content: Some(OpenAIContent::Parts(std::mem::take(images))),
         tool_calls: None,
         tool_call_id: None,
+        reasoning: BTreeMap::new(),
     });
 }
 
@@ -513,6 +656,10 @@ impl OpenAIClient {
             max_tokens: config.max_tokens,
             openai_extensions,
             extra_body: config.extra_body.clone(),
+            reasoning: config
+                .reasoning_field
+                .zip(config.reasoning_origin())
+                .map(|(field, origin)| SentBack { field, origin }),
         })
     }
 
@@ -700,12 +847,14 @@ impl OpenAIClient {
                     content: Some(OpenAIContent::text(&msg.content)),
                     tool_calls: None,
                     tool_call_id: None,
+                    reasoning: BTreeMap::new(),
                 },
                 MessageRole::User => OpenAIMessage {
                     role: "user".to_string(),
                     content: Some(OpenAIContent::of(&msg.content)),
                     tool_calls: None,
                     tool_call_id: None,
+                    reasoning: BTreeMap::new(),
                 },
                 MessageRole::Assistant => {
                     let tool_calls = msg.tool_calls.as_ref().map(|tcs| {
@@ -730,6 +879,12 @@ impl OpenAIClient {
                         },
                         tool_calls,
                         tool_call_id: None,
+                        reasoning: self
+                            .reasoning
+                            .as_ref()
+                            .and_then(|sent| Some((sent.field.name(), sent.on(msg)?)))
+                            .into_iter()
+                            .collect(),
                     }
                 }
                 MessageRole::Tool => {
@@ -753,6 +908,7 @@ impl OpenAIClient {
                         })),
                         tool_calls: None,
                         tool_call_id: msg.tool_call_id.clone(),
+                        reasoning: BTreeMap::new(),
                     }
                 }
             });
@@ -946,6 +1102,14 @@ impl LLMClient for OpenAIClient {
             })?;
 
         let reasoning = choice.message.take_reasoning();
+        let reasoning_state = self.reasoning.as_ref().and_then(|sent| {
+            let mut received = ReceivedReasoning {
+                text: reasoning.clone().unwrap_or_default(),
+                ..ReceivedReasoning::default()
+            };
+            received.add_details(choice.message.reasoning_details.take());
+            sent.keep(received)
+        });
         let content = choice.message.content.unwrap_or_default();
 
         // A call whose arguments will not parse is an error, not something to
@@ -986,7 +1150,7 @@ impl LLMClient for OpenAIClient {
             tool_calls,
             stop_reason,
             usage: completion.usage.map(|u| u.to_usage()).unwrap_or_default(),
-            reasoning_state: None,
+            reasoning_state,
         })
     }
 
@@ -994,7 +1158,7 @@ impl LLMClient for OpenAIClient {
         &self,
         request: ClientRequest<'_>,
     ) -> Result<LLMEventStream, LLMError> {
-        use std::collections::{BTreeMap, VecDeque};
+        use std::collections::VecDeque;
 
         let request_body = self.chat_request(request, true)?;
         let request = self.build_request(&request_body)?;
@@ -1019,6 +1183,10 @@ impl LLMClient for OpenAIClient {
         // This eliminates the need for Arc<Mutex<>> by owning state directly.
         struct StreamState<S> {
             stream: S,
+            /// How this reply's reasoning goes back, and what came of it.
+            /// Nothing is gathered for a provider that wants none.
+            sent_back: Option<SentBack>,
+            reasoning: ReceivedReasoning,
             /// By index, so the calls come out in the order the model made them.
             tool_accumulators: BTreeMap<usize, ToolCallAccumulator>,
             pending_events: VecDeque<Result<LLMStreamEvent, LLMError>>,
@@ -1040,6 +1208,8 @@ impl LLMClient for OpenAIClient {
         let event_stream = futures::stream::unfold(
             StreamState {
                 stream,
+                sent_back: self.reasoning.clone(),
+                reasoning: ReceivedReasoning::default(),
                 tool_accumulators: BTreeMap::new(),
                 pending_events: VecDeque::new(),
                 usage: Usage::default(),
@@ -1098,7 +1268,15 @@ impl LLMClient for OpenAIClient {
                                                 if state.pending_end.is_some() {
                                                     break;
                                                 }
+                                                if state.sent_back.is_some() {
+                                                    state.reasoning.add_details(
+                                                        choice.delta.reasoning_details.take(),
+                                                    );
+                                                }
                                                 if let Some(text) = choice.delta.take_reasoning() {
+                                                    if state.sent_back.is_some() {
+                                                        state.reasoning.text.push_str(&text);
+                                                    }
                                                     state.pending_events.push_back(Ok(
                                                         LLMStreamEvent::Reasoning { text },
                                                     ));
@@ -1189,6 +1367,20 @@ impl LLMClient for OpenAIClient {
                                                             reason,
                                                         ))
                                                     };
+
+                                                    let received =
+                                                        std::mem::take(&mut state.reasoning);
+                                                    if let Some(kept) = state
+                                                        .sent_back
+                                                        .as_ref()
+                                                        .and_then(|sent| sent.keep(received))
+                                                    {
+                                                        state.pending_events.push_back(Ok(
+                                                            LLMStreamEvent::ReasoningState {
+                                                                state: kept,
+                                                            },
+                                                        ));
+                                                    }
 
                                                     // Held back until the
                                                     // usage chunk (or the end
