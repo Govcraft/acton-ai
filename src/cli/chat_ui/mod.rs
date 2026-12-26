@@ -194,8 +194,6 @@ pub struct RunOptions<'a> {
 pub struct CaseDesk {
     /// The dataset cases are added to.
     pub dataset: PathBuf,
-    /// The configured providers' API keys, which never reach a case.
-    pub keys: Vec<String>,
     /// Whether the model is asked to propose the check.
     pub suggest: bool,
     /// What `/again` needs to start a runtime for each run. `None` when
