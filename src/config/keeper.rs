@@ -208,6 +208,25 @@ total_usd = 5.0
 deny = ["bash"]
 "#;
 
+    /// The places a credential can hide that are not named for one.
+    const ELSEWHERE: &str = r#"
+[web_search]
+provider = "searxng"
+base_url = "https://searcher:hunter3@search.example.com"
+
+[persistence]
+db_path = "sessions/chat.db"
+
+[mcp_servers.docs]
+url = "https://mcp.example.com/sse"
+
+[mcp_servers.docs.events.changes]
+name = "changes"
+mode = "webhook"
+arguments = { api_key = "hunter4", topic = "docs" }
+webhook = { url = "https://hook:hunter5@hooks.example.com/in", listen = "127.0.0.1:9000" }
+"#;
+
     async fn asked(kept: Kept) -> Settings {
         let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
         let keeper = ConfigKeeper::spawn(&mut runtime, kept).await;
@@ -241,12 +260,32 @@ deny = ["bash"]
 
     #[tokio::test]
     async fn the_keeper_holds_no_credential() {
-        let config = crate::config::from_str(FILE).expect("a configuration");
+        let config =
+            crate::config::from_str(&format!("{FILE}{ELSEWHERE}")).expect("a configuration");
         let settings = asked(Kept::of(&config, None)).await;
 
         let all = format!("{settings:?}");
         assert!(!all.contains("sk-ant-not-a-real-key"), "{all}");
         assert!(!all.contains("hunter2"), "{all}");
+        // Nor the ones in an address or a free-form value elsewhere.
+        for secret in ["hunter3", "hunter4", "hunter5"] {
+            assert!(!all.contains(secret), "{secret} in {all}");
+        }
+        // What is no credential stays as it was written.
+        assert_eq!(
+            settings.get("persistence.db_path"),
+            Some("\"sessions/chat.db\"")
+        );
+        assert_eq!(
+            settings.get("mcp_servers.docs.events.changes.arguments.topic"),
+            Some("\"docs\"")
+        );
+        assert!(
+            settings
+                .get("web_search.base_url")
+                .is_some_and(|address| address.contains("search.example.com")),
+            "{all}"
+        );
         // That a key is set is still said.
         assert_eq!(
             settings.get("providers.claude.api_key"),

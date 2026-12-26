@@ -154,6 +154,42 @@ pub(crate) fn scrub_secrets(mut cfg: ActonAIConfig) -> ActonAIConfig {
         if let Some(url) = server.url.as_mut() {
             *url = redact::url(url);
         }
+        // What a server is asked to send events about, and where it is to
+        // send them: free-form arguments and one more address.
+        for event in server.events.values_mut() {
+            let mut arguments = serde_json::Value::Object(std::mem::take(&mut event.arguments));
+            redact::json(&mut arguments);
+            if let serde_json::Value::Object(scrubbed) = arguments {
+                event.arguments = scrubbed;
+            }
+            if let Some(webhook) = event.webhook.as_mut() {
+                webhook.url = redact::url(&webhook.url);
+            }
+        }
+    }
+    // A search server of one's own is reached at an address, and an
+    // address can carry a password.
+    if let Some(base_url) = cfg
+        .web_search
+        .as_mut()
+        .and_then(|search| search.base_url.as_mut())
+    {
+        *base_url = redact::url(base_url);
+    }
+    // A database can be named by an address as well as by a path. A path
+    // comes back as it was.
+    for path in [
+        cfg.persistence
+            .as_mut()
+            .and_then(|held| held.db_path.as_mut()),
+        cfg.checkpoint
+            .as_mut()
+            .and_then(|held| held.db_path.as_mut()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        *path = redact::url(path);
     }
     // Telemetry headers are how a collector is authenticated, so their values
     // are bearer tokens as surely as `api_key` is. Scrubbed here as well as at
