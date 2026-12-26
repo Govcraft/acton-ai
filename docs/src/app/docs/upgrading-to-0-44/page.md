@@ -140,6 +140,12 @@ Programs that share a database share its claims, because the locks are in `sessi
 
 New: `SessionTurn::starting_at` says how many messages the session holds before the turn. The store saves the turn only there and otherwise answers with `PersistenceErrorKind::TurnOutOfPlace`. Use it when your program can give up on a save and send it again, so that no turn is stored twice.
 
+## Commands and other notes in saved chats
+
+`memory::note::read` takes a user message apart: what the person said, and the notes in it by kind, such as a command they ran with its output and ending. See [Let the person run a command](/docs/conversation-management#let-the-person-run-a-command).
+
+`SessionSummary::opening` passes over notes. It is the start of the person's first question, or the first command they ran, as `!cargo test`, when they asked nothing.
+
 ## Setting up a first model
 
 New: `acton_ai::first_model` says what a machine has that can serve a model, asks a server which models it lists, and creates a first configuration file at a path you choose. It is what the CLI's first run and `init` now use. See [Writing a first file from your own app](/docs/providers-and-configuration#writing-a-first-file-from-your-own-app).
