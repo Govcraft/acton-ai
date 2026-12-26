@@ -88,11 +88,12 @@
 //! inside an address, an MCP server's environment and telemetry headers are
 //! treated the same way. A key therefore cannot leave in a message.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 
 use acton_reactive::prelude::*;
 
+use super::list::{self, CompareWithFile, Facts, FileDifferences, ListSettings, SettingsList};
 use super::loosening::{self, Loosens};
 use super::ActonAIConfig;
 use crate::config::config_file::{self, Edit, Turns};
@@ -391,6 +392,8 @@ pub(crate) struct ConfigKeeper {
     held: Option<HeldChange>,
     /// The change being written to the file.
     writing: Option<Writing>,
+    /// The keys changed for this run and not saved.
+    this_run: BTreeSet<Vec<String>>,
 }
 
 /// What a change was judged against: the keeper's own text by its
@@ -471,6 +474,40 @@ impl ConfigKeeper {
                 entries: actor.model.entries.clone(),
             };
             Reply::pending(async move { reply.send(settings).await })
+        });
+        // The list is made from what the keeper holds now and the file as
+        // it is read now. A read-only handler: the keeper goes on with
+        // other reads while the file is fetched.
+        keeper.act_on::<ListSettings>(|actor, ctx| {
+            let reply = ctx.reply_envelope();
+            let view = actor.model.view();
+            Reply::pending(async move {
+                let file = view.file().await;
+                reply
+                    .send(view.list(file.as_ref().and_then(|file| file.as_ref().ok())))
+                    .await;
+            })
+        });
+        keeper.act_on::<CompareWithFile>(|actor, ctx| {
+            let reply = ctx.reply_envelope();
+            let view = actor.model.view();
+            Reply::pending(async move {
+                let differences = match view.file().await {
+                    None => FileDifferences {
+                        keys: Vec::new(),
+                        unreadable: None,
+                    },
+                    Some(Err(why)) => FileDifferences {
+                        keys: Vec::new(),
+                        unreadable: Some(why),
+                    },
+                    Some(Ok(file)) => FileDifferences {
+                        keys: list::differences(&view.held(), &file),
+                        unreadable: None,
+                    },
+                };
+                reply.send(differences).await;
+            })
         });
         keeper.mutate_on::<ChangeSettings>(|actor, ctx| {
             actor
@@ -584,7 +621,9 @@ impl ConfigKeeper {
                 .changes
                 .iter()
                 .flat_map(|one| touched(one, &held))
-                .filter(|key| is_the_persons(key))
+                .filter(|key| {
+                    is_the_persons(key) || (change.by == Caller::Model && measures_the_model(key))
+                })
                 .map(|key| format!("`{}`", key.join(".")))
                 .collect();
             if !theirs.is_empty() {
@@ -647,18 +686,37 @@ impl ConfigKeeper {
         ))
     }
 
+    /// What the list of settings is made from, for a task that reads the
+    /// file off the keeper's state.
+    fn view(&self) -> View {
+        View {
+            revision: self.revision,
+            text: self.text.clone(),
+            save_to: self.save_to.clone(),
+            this_run: self.this_run.clone(),
+        }
+    }
+
     /// Counts `change` as made: the keeper holds `after` from now on.
     fn apply(&mut self, change: &ChangeSettings, after: String) -> ConfigChanged {
         let before: toml::Table = self.text.parse().unwrap_or_default();
         self.entries = entries(&after);
         self.text = after;
         self.revision += 1;
-        let mut keys: Vec<String> = change
+        let touched: Vec<Vec<String>> = change
             .changes
             .iter()
             .flat_map(|one| touched(one, &before))
-            .map(|key| key.join("."))
             .collect();
+        // A value saved is the file's from now on. One kept to this run
+        // is the run's own until it is saved or the run ends.
+        for key in &touched {
+            match change.keep {
+                KeepSetting::ThisRun => self.this_run.insert(key.clone()),
+                KeepSetting::Saved => self.this_run.remove(key),
+            };
+        }
+        let mut keys: Vec<String> = touched.iter().map(|key| key.join(".")).collect();
         keys.sort_unstable();
         keys.dedup();
         ConfigChanged {
@@ -678,6 +736,61 @@ impl ConfigKeeper {
                 .collect(),
             keep: change.keep,
             by: change.by,
+        }
+    }
+}
+
+/// The keeper's state as one answer about the settings needs it.
+struct View {
+    revision: u64,
+    text: String,
+    save_to: Option<PathBuf>,
+    this_run: BTreeSet<Vec<String>>,
+}
+
+impl View {
+    fn held(&self) -> toml::Table {
+        self.text.parse().unwrap_or_default()
+    }
+
+    /// What the file says, with its credentials taken out. `None` when
+    /// there is no file; an error when it cannot be read as a
+    /// configuration.
+    async fn file(&self) -> Option<Result<toml::Table, String>> {
+        let path = self.save_to.as_ref()?;
+        let text = match tokio::fs::read_to_string(path).await {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => {
+                return Some(Err(format!(
+                    "{} could not be read: {error}.",
+                    path.display()
+                )))
+            }
+        };
+        let read = || {
+            let config = crate::config::from_str(&text).map_err(|why| why.to_string())?;
+            let scrubbed = crate::config::scrub::scrub_secrets(config);
+            toml::Table::try_from(&scrubbed).map_err(|why| why.to_string())
+        };
+        Some(read().map_err(|why| format!("{} is not a configuration: {why}", path.display())))
+    }
+
+    fn list(&self, file: Option<&toml::Table>) -> SettingsList {
+        let held = self.held();
+        let config = crate::config::from_str(&self.text).unwrap_or_default();
+        let is_set = |name: &str| std::env::var(name).is_ok_and(|value| !value.is_empty());
+        SettingsList {
+            revision: self.revision,
+            file_exists: self.save_to.as_deref().is_some_and(std::path::Path::exists),
+            file: self.save_to.clone(),
+            entries: list::listed(&Facts {
+                config: &config,
+                held: &held,
+                file,
+                this_run: &self.this_run,
+                is_set: &is_set,
+            }),
         }
     }
 }
@@ -733,6 +846,22 @@ fn touched(change: &SettingChange, held: &toml::Table) -> Vec<Vec<String>> {
     found.sort_unstable();
     found.dedup();
     found
+}
+
+/// Whether `key` decides how the model's own work is counted or what is
+/// kept of it. No value of such a key loosens a rule, so a program may
+/// change it. The model may not: lower prices stretch a cap in dollars,
+/// counting turned off stops the count, and the records are what a
+/// person reads afterwards to see what it did.
+fn measures_the_model(key: &[String]) -> bool {
+    let parts: Vec<&str> = key.iter().map(String::as_str).collect();
+    matches!(
+        parts.as_slice(),
+        ["providers", _, "pricing", ..]
+            | ["defaults", "usage_tracking"]
+            | ["cli", "record" | "record_chat" | "record_chat_max_mb"]
+            | ["persistence", "db_path"]
+    )
 }
 
 /// Whether `key` is one that only a person changes, set or taken out.
@@ -917,10 +1046,12 @@ fn answer(
 ) -> Doing {
     let broker = actor.broker().clone();
     Box::pin(async move {
-        asker.send(outcome).await;
+        // Announced before it is answered: whoever asked can then flush
+        // the broker and know every listener has heard of the change.
         if let Some(changed) = announced {
             broker.broadcast(changed).await;
         }
+        asker.send(outcome).await;
     })
 }
 
@@ -1361,6 +1492,387 @@ temperature = 0.7   # warm on purpose
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
+    const LISTED: &str = r#"default_provider = "local"
+
+[providers.local]
+type = "openai-compatible"
+model = "gemma"
+base_url = "http://127.0.0.1:1/v1"
+temperature = 0.7
+
+[providers.claude]
+type = "anthropic"
+model = "claude-opus-5-6"
+api_key = "sk-ant-not-a-real-key"
+
+[cli]
+approval = "ask"
+
+[budget.provider_tokens]
+local = 1000
+"#;
+
+    async fn listed(keeper: &ActorHandle) -> SettingsList {
+        keeper.ask(ListSettings).await.expect("answered")
+    }
+
+    fn entry<'a>(list: &'a SettingsList, key: &str) -> &'a list::SettingEntry {
+        list.get(key)
+            .unwrap_or_else(|| panic!("{key} is listed: {list:?}"))
+    }
+
+    /// The list gives a settings screen each setting with a name, the
+    /// value in force, the values it takes and the provider it belongs
+    /// to, and no credential.
+    #[tokio::test]
+    async fn the_list_says_what_a_settings_screen_needs() {
+        use list::{SettingKind, SettingSource, SettingWhen};
+
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, file) = keeper_on(&mut runtime, folder.path(), LISTED).await;
+        let list = listed(&keeper).await;
+
+        assert_eq!(list.revision, 0);
+        assert_eq!(list.file.as_deref(), Some(file.as_path()));
+        assert!(list.file_exists);
+
+        let provider = entry(&list, "default_provider");
+        assert_eq!(provider.value, Some("local".into()));
+        assert_eq!(provider.source, SettingSource::File);
+        assert_eq!(provider.when, SettingWhen::AtOnce);
+        assert!(provider.loosens, "a move to a hosted provider is held");
+        let SettingKind::Choice(choices) = &provider.kind else {
+            panic!("the providers are a choice: {provider:?}");
+        };
+        let offered: Vec<(&str, &str)> = choices
+            .iter()
+            .map(|choice| (choice.label.as_str(), choice.note.as_str()))
+            .collect();
+        assert_eq!(offered, [("claude", "claude-opus-5-6"), ("local", "gemma")]);
+
+        let warm = entry(&list, "providers.local.temperature");
+        assert_eq!(warm.value, Some(0.7.into()));
+        assert_eq!(warm.shown, "0.7");
+        assert_eq!(warm.source, SettingSource::File);
+        assert!(!warm.loosens);
+        let of = warm.provider.as_ref().expect("a provider's own");
+        assert_eq!((of.name.as_str(), of.in_force), ("local", true));
+
+        let other = entry(&list, "providers.claude.temperature");
+        assert_eq!(other.value, None);
+        assert_eq!(other.shown, "the provider's own");
+        assert_eq!(other.source, SettingSource::Default);
+        assert!(!other.provider.as_ref().expect("a provider's own").in_force);
+        assert!(matches!(
+            &entry(&list, "providers.claude.reasoning_effort").kind,
+            SettingKind::Fixed { why } if why.contains("Anthropic")
+        ));
+
+        // A key is said to be set, and where from. It is not in the list.
+        let key = entry(&list, "providers.claude.api_key");
+        assert_eq!((key.shown.as_str(), &key.value), ("set", &None));
+        assert_eq!(key.source, SettingSource::File);
+        assert!(matches!(key.kind, SettingKind::Fixed { .. }));
+        let all = format!("{list:?}");
+        assert!(!all.contains("sk-ant-not-a-real-key"), "{all}");
+        assert!(!all.contains("redacted"), "{all}");
+
+        let cap = entry(&list, "budget.provider_tokens.local");
+        assert_eq!(cap.value, Some(1000.into()));
+        assert_eq!(cap.shown, "1,000 tokens");
+        assert_eq!(cap.kind, SettingKind::Tokens);
+        assert!(cap.loosens);
+        assert_eq!(entry(&list, "budget.provider_tokens.claude").value, None);
+
+        // Every setting has one entry, and what a choice offers is what a
+        // change takes.
+        let mut keys: Vec<&Vec<String>> = list.entries.iter().map(|entry| &entry.key).collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), list.entries.len());
+        let effort = entry(&list, "providers.local.reasoning_effort");
+        let SettingKind::Choice(levels) = &effort.kind else {
+            panic!("the levels are a choice: {effort:?}");
+        };
+        let low = levels
+            .iter()
+            .find(|level| level.label == "low")
+            .expect("offered");
+        let change = ChangeSettings::for_this_run(
+            [SettingChange::set(effort.key.clone(), low.value.clone())],
+            Caller::Program,
+        );
+        let outcome = keeper.ask(change).await.expect("answered");
+        assert!(
+            matches!(outcome, SettingsOutcome::Changed { .. }),
+            "{outcome:?}"
+        );
+        let list = listed(&keeper).await;
+        assert_eq!(
+            entry(&list, "providers.local.reasoning_effort").shown,
+            "low"
+        );
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// With no flag anywhere, the list still says where each value came
+    /// from: the file, a change kept to this run, the program that
+    /// started the runtime, or nothing at all. And it says what the next
+    /// start will have when that is something else.
+    #[tokio::test]
+    async fn the_list_names_where_each_value_came_from() {
+        use list::SettingSource;
+
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, _file) = keeper_on(&mut runtime, folder.path(), LISTED).await;
+        let warm = ["providers", "local", "temperature"];
+
+        let change = ChangeSettings::for_this_run([SettingChange::set(warm, 0.2)], Caller::Program);
+        keeper.ask(change).await.expect("answered");
+        let list = listed(&keeper).await;
+        let now = entry(&list, "providers.local.temperature");
+        assert_eq!(now.source, SettingSource::ThisRun);
+        assert_eq!(now.value, Some(0.2.into()));
+        let next = now.next.as_ref().expect("the file still says 0.7");
+        assert_eq!(next.value, Some(0.7.into()));
+        assert_eq!(next.shown, "0.7");
+        assert_eq!(next.source, SettingSource::File);
+
+        // A value the file never had goes back to its default.
+        let effort = ["providers", "local", "reasoning_effort"];
+        let change =
+            ChangeSettings::for_this_run([SettingChange::set(effort, "high")], Caller::Program);
+        keeper.ask(change).await.expect("answered");
+        let list = listed(&keeper).await;
+        let now = entry(&list, "providers.local.reasoning_effort");
+        assert_eq!(now.source, SettingSource::ThisRun);
+        let next = now.next.as_ref().expect("the file names no effort");
+        assert_eq!(next.value, None);
+        assert_eq!(next.shown, "the model's own");
+        assert_eq!(next.source, SettingSource::Default);
+
+        // Saved, it is the file's, and nothing else is coming.
+        let change = ChangeSettings::saved([SettingChange::set(warm, 0.3)], Caller::Program);
+        keeper.ask(change).await.expect("answered");
+        let list = listed(&keeper).await;
+        let now = entry(&list, "providers.local.temperature");
+        assert_eq!(now.source, SettingSource::File);
+        assert_eq!(now.value, Some(0.3.into()));
+        assert_eq!(now.next, None);
+
+        // A runtime that was handed a configuration and no file.
+        let config = crate::config::from_str(LISTED).expect("a configuration");
+        let alone = ConfigKeeper::spawn(&mut runtime, Kept::of(&config, None)).await;
+        let list = listed(&alone).await;
+        assert_eq!(list.file, None);
+        assert!(!list.file_exists);
+        let now = entry(&list, "providers.local.temperature");
+        assert_eq!(now.source, SettingSource::Host);
+        assert_eq!(now.next, None);
+        assert_eq!(
+            entry(&list, "providers.local.max_tokens").source,
+            SettingSource::Default
+        );
+
+        // One provider and no default named: it answers because it is
+        // the only one.
+        let config = crate::config::from_str(SMALL).expect("a configuration");
+        let single = ConfigKeeper::spawn(&mut runtime, Kept::of(&config, None)).await;
+        let list = listed(&single).await;
+        let provider = entry(&list, "default_provider");
+        assert_eq!(provider.value, Some("local".into()));
+        assert_eq!(
+            provider.source,
+            SettingSource::Because("the only one".to_string())
+        );
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    const SMALL: &str = r#"[providers.local]
+type = "openai-compatible"
+model = "gemma"
+base_url = "http://127.0.0.1:1/v1"
+"#;
+
+    /// A program may start the runtime on a configuration it changed: a
+    /// section taken out, a provider of its own added. What it added is
+    /// listed as the program's, and a saved change writes its own key
+    /// and nothing the program added.
+    #[tokio::test]
+    async fn what_the_program_added_is_listed_as_its_own_and_never_written() {
+        use list::SettingSource;
+
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let file = folder.path().join("acton-ai.toml");
+        std::fs::write(&file, LISTED).expect("written");
+
+        let mut config = crate::config::from_str(LISTED).expect("a configuration");
+        config.cli = None;
+        let added = crate::config::from_str(
+            r#"[providers.plan]
+type = "openai-compatible"
+model = "gpt-plan"
+base_url = "http://127.0.0.1:2/v1"
+temperature = 1.0
+"#,
+        )
+        .expect("a configuration");
+        config.providers.extend(added.providers);
+        let kept = Kept {
+            turns: Some(Turns::kept_in(&folder.path().join("locks"))),
+            ..Kept::of(&config, Some(file.clone()))
+        };
+        let keeper = ConfigKeeper::spawn(&mut runtime, kept).await;
+
+        let list = listed(&keeper).await;
+        let model = entry(&list, "providers.plan.model");
+        assert_eq!(model.source, SettingSource::Host);
+        assert_eq!(model.next, None, "the program adds it again");
+        // What the program took out is still coming from the file.
+        let approval = entry(&list, "cli.approval");
+        assert_eq!(approval.source, SettingSource::Default);
+        let next = approval.next.as_ref().expect("the file says ask");
+        assert_eq!(next.value, Some("ask".into()));
+        assert_eq!(next.source, SettingSource::File);
+
+        let outcome = keeper.ask(cooler(Caller::Person)).await.expect("answered");
+        assert!(
+            matches!(outcome, SettingsOutcome::Changed { .. }),
+            "{outcome:?}"
+        );
+        let written = std::fs::read_to_string(&file).expect("read");
+        assert_eq!(
+            written,
+            LISTED.replace("temperature = 0.7", "temperature = 0.2")
+        );
+
+        // A setting of the provider the file does not hold cannot be
+        // saved: the file would name a provider with no type or model.
+        // It is refused and the file stays as it was.
+        let change = ChangeSettings::saved(
+            [SettingChange::set(
+                ["providers", "plan", "temperature"],
+                0.5,
+            )],
+            Caller::Person,
+        );
+        let outcome = keeper.ask(change).await.expect("answered");
+        let written = std::fs::read_to_string(&file).expect("read");
+        assert!(
+            matches!(outcome, SettingsOutcome::Refused { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            written,
+            LISTED.replace("temperature = 0.7", "temperature = 0.2")
+        );
+        assert!(!written.contains("gpt-plan"), "{outcome:?}\n{written}");
+        assert!(!written.contains("127.0.0.1:2"), "{outcome:?}\n{written}");
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// The file is compared with what is in force when a front end asks.
+    #[tokio::test]
+    async fn the_file_is_compared_with_what_is_in_force_when_asked() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, file) = keeper_on(&mut runtime, folder.path(), LISTED).await;
+        let compared = || async { keeper.ask(CompareWithFile).await.expect("answered") };
+
+        let same = compared().await;
+        assert_eq!((same.keys.len(), &same.unreadable), (0, &None), "{same:?}");
+
+        // Someone edits the file in an editor.
+        let edited = LISTED.replace("temperature = 0.7", "temperature = 0.9\nmax_tokens = 512");
+        std::fs::write(&file, edited).expect("written");
+        let differs = compared().await;
+        let keys: Vec<String> = differs.keys.iter().map(|key| key.join(".")).collect();
+        assert_eq!(
+            keys,
+            ["providers.local.max_tokens", "providers.local.temperature"]
+        );
+        let list = listed(&keeper).await;
+        let next = entry(&list, "providers.local.temperature")
+            .next
+            .as_ref()
+            .expect("the file moved on");
+        assert_eq!(next.value, Some(0.9.into()));
+
+        std::fs::write(&file, "default_provider = [").expect("written");
+        let broken = compared().await;
+        assert!(broken.keys.is_empty(), "{broken:?}");
+        let why = broken.unreadable.expect("said why");
+        assert!(why.contains("acton-ai.toml"), "{why}");
+        assert!(!why.contains("sk-ant"), "{why}");
+        // The list is still made, from what is in force.
+        let list = listed(&keeper).await;
+        assert_eq!(
+            entry(&list, "providers.local.temperature").value,
+            Some(0.7.into())
+        );
+
+        std::fs::remove_file(&file).expect("removed");
+        let gone = compared().await;
+        assert_eq!((gone.keys.len(), &gone.unreadable), (0, &None), "{gone:?}");
+        assert!(!listed(&keeper).await.file_exists);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// A provider's token cap is changed like any setting. Raising it or
+    /// taking it away waits for the person's word; lowering it does not.
+    #[tokio::test]
+    async fn raising_a_token_cap_waits_for_the_persons_word() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, file) = keeper_on(&mut runtime, folder.path(), LISTED).await;
+        let cap = ["budget", "provider_tokens", "local"];
+        let to =
+            |tokens: i64| ChangeSettings::saved([SettingChange::set(cap, tokens)], Caller::Person);
+
+        let lower = keeper.ask(to(500)).await.expect("answered");
+        assert!(
+            matches!(lower, SettingsOutcome::Changed { .. }),
+            "{lower:?}"
+        );
+
+        let raise = keeper.ask(to(5000)).await.expect("answered");
+        let SettingsOutcome::Held { ticket, word, .. } = raise else {
+            panic!("a raised cap is held: {raise:?}");
+        };
+        assert_eq!(word, "5000");
+        assert!(std::fs::read_to_string(&file)
+            .expect("read")
+            .contains("local = 500"));
+        let confirmed = keeper
+            .ask(ConfirmChange { ticket, word })
+            .await
+            .expect("answered");
+        assert!(
+            matches!(confirmed, SettingsOutcome::Changed { .. }),
+            "{confirmed:?}"
+        );
+        let list = listed(&keeper).await;
+        assert_eq!(
+            entry(&list, "budget.provider_tokens.local").shown,
+            "5,000 tokens"
+        );
+
+        let removed = ChangeSettings::saved([SettingChange::unset(cap)], Caller::Person);
+        let held = keeper.ask(removed).await.expect("answered");
+        assert!(matches!(held, SettingsOutcome::Held { .. }), "{held:?}");
+        // The model may not raise it at all.
+        let by_model = ChangeSettings::for_this_run([SettingChange::set(cap, 9000)], Caller::Model);
+        let refused = keeper.ask(by_model).await.expect("answered");
+        assert!(
+            matches!(refused, SettingsOutcome::Refused { .. }),
+            "{refused:?}"
+        );
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
     fn cooler(by: Caller) -> ChangeSettings {
         ChangeSettings::saved(
             [SettingChange::set(
@@ -1595,6 +2107,32 @@ temperature = 0.7   # warm on purpose
         assert!(
             !written.contains("auto") && !written.contains("api.example.com"),
             "{written}"
+        );
+
+        // What counts the model's work and what is kept of it: no value
+        // loosens a rule, so a program may change these. The model may
+        // not.
+        for change in [
+            SettingChange::set(["providers", "local", "pricing", "input_per_mtok"], 0.01),
+            SettingChange::set(["defaults", "usage_tracking"], false),
+            SettingChange::set(["cli", "record_chat"], false),
+            SettingChange::set(["cli", "record_chat_max_mb"], 1),
+        ] {
+            let asked = ChangeSettings::for_this_run([change.clone()], Caller::Model);
+            let outcome = keeper.ask(asked).await.expect("answered");
+            let SettingsOutcome::Refused { why } = outcome else {
+                panic!("{change:?} from the model is refused, not {outcome:?}");
+            };
+            assert!(why.contains("not the model"), "{why}");
+        }
+        let by_program = ChangeSettings::for_this_run(
+            [SettingChange::set(["cli", "record_chat"], false)],
+            Caller::Program,
+        );
+        let outcome = keeper.ask(by_program).await.expect("answered");
+        assert!(
+            matches!(outcome, SettingsOutcome::Changed { .. }),
+            "{outcome:?}"
         );
 
         // The same from a person is made, once they have typed its word.

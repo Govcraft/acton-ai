@@ -6,7 +6,12 @@ use super::propose::{Context, ProviderFacts};
 use super::{Choice, Entry, Group, Id, Kind, Remembered, Sheet, Source, When};
 use crate::cli::overrides::Origins;
 use crate::cli::trust::SANDBOX_BY_DEFAULT;
-use crate::config::{ActonAIConfig, ApprovalMode, NamedProviderConfig};
+use crate::config::list::{self, Facts};
+pub(crate) use crate::config::list::{approval_shown, dollars, grouped, number};
+use crate::config::{
+    ActonAIConfig, ApprovalMode, NamedProviderConfig, SettingEntry, SettingGroup, SettingKind,
+    SettingSource, SettingWhen,
+};
 use crate::llm::ReasoningEffort;
 use crate::memory::ContextWindowSource;
 
@@ -124,46 +129,8 @@ pub(crate) fn tilde(path: &Path) -> String {
     path.display().to_string()
 }
 
-/// A count with its thousands set apart: `131,072`.
-pub(crate) fn grouped(count: u64) -> String {
-    let digits = count.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
-}
-
-pub(crate) fn dollars(amount: f64) -> String {
-    let cents = format!("{amount:.2}");
-    let (whole, fraction) = cents.split_once('.').unwrap_or((&cents, "00"));
-    format!("${}.{fraction}", grouped(whole.parse().unwrap_or(0)))
-}
-
-/// A number as short as it can be written: `0.7`, `1`.
-pub(crate) fn number(value: f64) -> String {
-    let text = format!("{value:.3}");
-    let text = text.trim_end_matches('0').trim_end_matches('.');
-    text.to_string()
-}
-
-pub(crate) fn approval_shown(mode: ApprovalMode) -> &'static str {
-    match mode {
-        ApprovalMode::Ask => "asks before changes",
-        ApprovalMode::Auto => "changes without asking",
-        ApprovalMode::Deny => "refuses changes",
-    }
-}
-
 fn key<const N: usize>(parts: [&str; N]) -> Vec<String> {
     parts.iter().map(ToString::to_string).collect()
-}
-
-fn switch(on: &str, off: &str) -> Kind {
-    Kind::Choice(vec![Choice::new("on", on), Choice::new("off", off)])
 }
 
 /// Builds the sheet for an invocation. `running` is what a chat that is
@@ -193,8 +160,25 @@ pub(crate) fn sheet(
     let mut names: Vec<String> = config.providers.keys().cloned().collect();
     names.sort_unstable();
 
+    // What each setting is called, what it takes and when a change
+    // counts come from the library's list, which a desktop's settings
+    // screen reads too.
+    let held = toml::Table::try_from(config).unwrap_or_default();
+    let is_set = |name: &str| std::env::var(name).is_ok_and(|value| !value.is_empty());
+    let facts = Facts {
+        config,
+        held: &held,
+        file: None,
+        this_run: &std::collections::BTreeSet::new(),
+        is_set: &is_set,
+    };
+    let mut listed = list::listed(&facts);
+    if chosen.is_none() {
+        listed.extend(list::for_provider(&facts, &provider));
+    }
     let book = Book {
         launch,
+        listed,
         running,
         own_provider: own.is_some(),
         provider: &provider,
@@ -214,14 +198,15 @@ pub(crate) fn sheet(
         book.approval(),
         book.sandbox(),
         book.spend_cap(),
+        book.token_cap(),
         book.window(),
         book.summaries(),
         book.agents_md(),
         book.tool_rounds(),
     ];
     if let Some(running) = running {
-        entries.insert(9, book.workspace(running));
-        entries.insert(12, book.session(running));
+        entries.insert(10, book.workspace(running));
+        entries.insert(13, book.session(running));
     }
 
     let budget = config.budget.as_ref();
@@ -232,6 +217,10 @@ pub(crate) fn sheet(
         cap.as_float()
             .or_else(|| cap.as_integer().map(|n| n as f64))
     });
+    let file_token_cap = origins
+        .in_file(&["budget", "provider_tokens", provider.as_str()])
+        .and_then(toml::Value::as_integer)
+        .and_then(|cap| u64::try_from(cap).ok());
     let file_caps_a_provider = origins
         .in_file(&["budget", "providers"])
         .and_then(toml::Value::as_table)
@@ -270,6 +259,8 @@ pub(crate) fn sheet(
             sandbox_saved,
             workspace: running.map(|running| tilde(&running.workspace)),
             saved_cap: file_cap,
+            saved_token_cap: file_token_cap,
+            priced: chosen.is_some_and(|provider| provider.pricing.is_some()),
             providers: running.map_or_else(Vec::new, |running| {
                 names
                     .iter()
@@ -317,6 +308,8 @@ pub(crate) fn hosted_at(provider: &NamedProviderConfig) -> Option<String> {
 /// What the entries are read from.
 struct Book<'a> {
     launch: Launch<'a>,
+    /// The library's list for this configuration.
+    listed: Vec<SettingEntry>,
     running: Option<&'a Running>,
     /// The provider is the one the session remembers.
     own_provider: bool,
@@ -371,6 +364,77 @@ impl Book<'_> {
         }
     }
 
+    /// The entry the library lists under `key`, as this list holds one:
+    /// its name, its sentence, the values it takes and when a change
+    /// counts are the library's. What it is now and where that came from
+    /// are laid over it by the caller, which knows the flags, the session
+    /// and the chat.
+    fn base(&self, key: &[String], id: Id, word: &'static str) -> Entry {
+        let Some(listed) = self.listed.iter().find(|entry| entry.key == key) else {
+            return Entry {
+                id,
+                group: Group::Chat,
+                name: word,
+                word,
+                about: "",
+                key: Some(key.to_vec()),
+                value: None,
+                shown: String::new(),
+                source: Source::Default,
+                kind: Kind::Fixed("This setting is not listed.".to_string()),
+                when: When::NextChat,
+                resets: false,
+                next: None,
+            };
+        };
+        Entry {
+            id,
+            group: match listed.group {
+                SettingGroup::Model => Group::Model,
+                SettingGroup::Safety => Group::Safety,
+                SettingGroup::Context => Group::Context,
+                _ => Group::Chat,
+            },
+            name: listed.name,
+            word,
+            about: listed.about,
+            key: Some(listed.key.clone()),
+            value: listed.value.as_ref().map(typed),
+            shown: listed.shown.clone(),
+            source: Source::Default,
+            kind: match &listed.kind {
+                SettingKind::Choice(choices) => Kind::Choice(
+                    choices
+                        .iter()
+                        .map(|choice| Choice::new(&choice.label, &choice.note))
+                        .collect(),
+                ),
+                SettingKind::Whole { least, most } => Kind::Whole {
+                    least: *least,
+                    most: *most,
+                },
+                SettingKind::Decimal { least, most } => Kind::Decimal {
+                    least: *least,
+                    most: *most,
+                },
+                SettingKind::Dollars => Kind::Dollars,
+                SettingKind::Text => Kind::Text,
+                SettingKind::Fixed { why } => Kind::Fixed(why.clone()),
+                // A count of tokens, as large as the file can hold.
+                _ => Kind::Whole {
+                    least: 1,
+                    most: i64::MAX.unsigned_abs(),
+                },
+            },
+            when: match listed.when {
+                SettingWhen::AtOnce => When::AtOnce,
+                _ => When::NextChat,
+            },
+            resets: listed.resets,
+            next: None,
+        }
+    }
+
     fn provider(&self, names: &[String]) -> Entry {
         let key = key(["default_provider"]);
         let source = if self.launch.provider_flag.is_some() {
@@ -390,24 +454,8 @@ impl Book<'_> {
                 other => other,
             }
         };
-        let choices = names
-            .iter()
-            .map(|name| {
-                let model = self
-                    .launch
-                    .config
-                    .providers
-                    .get(name)
-                    .map_or("", |provider| provider.model.as_str());
-                Choice::new(name, model)
-            })
-            .collect();
+        let base = self.base(&key, Id::Provider, "provider");
         Entry {
-            id: Id::Provider,
-            group: Group::Model,
-            name: "provider",
-            word: "provider",
-            about: "Which of the configured providers answers.",
             value: (!self.provider.is_empty()).then(|| self.provider.to_string()),
             shown: if self.provider.is_empty() {
                 "none".to_string()
@@ -415,38 +463,23 @@ impl Book<'_> {
                 self.provider.to_string()
             },
             source,
-            kind: self.provider_kind(Kind::Choice(choices)),
-            key: Some(key),
-            // Every configured provider is ready in a running chat, so it
-            // can move to another from its next message.
-            when: When::AtOnce,
-            resets: false,
-            next: None,
+            kind: self.provider_kind(base.kind.clone()),
+            ..base
         }
     }
 
     fn model(&self) -> Entry {
         let key = self.of_provider("model");
-        let model = self.chosen.map(|provider| provider.model.clone());
+        let base = self.base(&key, Id::Model, "model");
         Entry {
-            id: Id::Model,
-            group: Group::Model,
-            name: "model",
-            word: "model",
-            about: "The model the provider is asked for.",
-            shown: model.clone().unwrap_or_else(|| "none".to_string()),
-            value: model,
             source: match (self.source(&key), self.launch.provider_from) {
                 (Source::Default, Some(variable)) if !self.provider_in_file => {
                     Source::Environment(variable.to_string())
                 }
                 (other, _) => other,
             },
-            kind: self.provider_kind(Kind::Text),
-            key: Some(key),
-            when: When::NextChat,
-            resets: false,
-            next: None,
+            kind: self.provider_kind(base.kind.clone()),
+            ..base
         }
     }
 
@@ -460,35 +493,9 @@ impl Book<'_> {
         let value = flag
             .or(own)
             .or(self.chosen.and_then(|provider| provider.reasoning_effort));
-        let anthropic = self
-            .chosen
-            .is_some_and(|provider| provider.provider_type.eq_ignore_ascii_case("anthropic"));
-        let kind = if anthropic {
-            Kind::Fixed(
-                "Requests to an Anthropic provider carry no reasoning effort, so there is \
-                 nothing for this to change."
-                    .to_string(),
-            )
-        } else {
-            self.provider_kind(Kind::Choice(
-                ["none", "minimal", "low", "medium", "high"]
-                    .into_iter()
-                    .map(|level| Choice::new(level, ""))
-                    .collect(),
-            ))
-        };
+        let base = self.base(&key, Id::Effort, "effort");
         Entry {
-            id: Id::Effort,
-            group: Group::Model,
-            name: "reasoning effort",
-            word: "effort",
-            about: "How much the model reasons before it answers, on a model that takes the \
-                    setting.",
-            shown: match value {
-                Some(level) => level.to_string(),
-                None if anthropic => "not used".to_string(),
-                None => "the model's own".to_string(),
-            },
+            shown: value.map_or_else(|| base.shown.clone(), |level| level.to_string()),
             value: value.map(|level| level.to_string()),
             source: if flag.is_some() {
                 Source::Flag("--reasoning-effort")
@@ -497,11 +504,13 @@ impl Book<'_> {
             } else {
                 self.source(&key)
             },
-            kind,
-            key: Some(key),
-            when: When::AtOnce,
-            resets: true,
-            next: None,
+            // A provider that takes no effort says so whatever file it is
+            // in.
+            kind: match &base.kind {
+                Kind::Fixed(_) => base.kind.clone(),
+                other => self.provider_kind(other.clone()),
+            },
+            ..base
         }
     }
 
@@ -512,12 +521,8 @@ impl Book<'_> {
         let value = flag
             .or(own)
             .or(self.chosen.and_then(|provider| provider.temperature));
+        let base = self.base(&key, Id::Temperature, "temperature");
         Entry {
-            id: Id::Temperature,
-            group: Group::Model,
-            name: "temperature",
-            word: "temperature",
-            about: "How varied the model's wording is. Lower is steadier.",
             shown: value.map_or_else(|| "the provider's own".to_string(), number),
             value: value.map(number),
             source: if flag.is_some() {
@@ -527,14 +532,8 @@ impl Book<'_> {
             } else {
                 self.source(&key)
             },
-            kind: self.provider_kind(Kind::Decimal {
-                least: 0.0,
-                most: 2.0,
-            }),
-            key: Some(key),
-            when: When::AtOnce,
-            resets: true,
-            next: None,
+            kind: self.provider_kind(base.kind.clone()),
+            ..base
         }
     }
 
@@ -542,12 +541,8 @@ impl Book<'_> {
         let key = self.of_provider("max_tokens");
         let flag = self.launch.flags.max_tokens;
         let value = flag.or(self.chosen.and_then(|provider| provider.max_tokens));
+        let base = self.base(&key, Id::AnswerLimit, "max-tokens");
         Entry {
-            id: Id::AnswerLimit,
-            group: Group::Model,
-            name: "answer limit",
-            word: "max-tokens",
-            about: "The most tokens the model may write in one reply.",
             shown: value.map_or_else(
                 || "the provider's own".to_string(),
                 |limit| format!("{} tokens", grouped(u64::from(limit))),
@@ -558,46 +553,24 @@ impl Book<'_> {
             } else {
                 self.source(&key)
             },
-            kind: self.provider_kind(Kind::Whole {
-                least: 1,
-                most: u64::from(u32::MAX),
-            }),
-            key: Some(key),
-            when: When::NextChat,
-            resets: true,
-            next: None,
+            kind: self.provider_kind(base.kind.clone()),
+            ..base
         }
     }
 
     /// Whether a key is set and where it is read from. Never the key.
     fn api_key(&self) -> Entry {
-        let (shown, source) = self.chosen.map_or_else(
-            || ("not set".to_string(), Source::Default),
-            |provider| match key_source(provider, |name| {
-                std::env::var(name).is_ok_and(|value| !value.is_empty())
-            }) {
-                Some(source) => ("set".to_string(), source),
-                None => ("not set".to_string(), Source::Default),
-            },
-        );
+        let base = self.base(&self.of_provider("api_key"), Id::ApiKey, "key");
+        let source = self
+            .listed
+            .iter()
+            .find(|entry| Some(&entry.key) == base.key.as_ref())
+            .map_or(Source::Default, |entry| from_library(&entry.source));
         Entry {
-            id: Id::ApiKey,
-            group: Group::Model,
-            name: "API key",
-            word: "key",
-            about: "Whether the provider's key is set, and where it is read from.",
-            value: None,
-            shown,
-            source,
-            kind: Kind::Fixed(
-                "A key is never typed here or shown. Put it in the environment variable the \
-                 configuration names with api_key_env."
-                    .to_string(),
-            ),
             key: None,
-            when: When::NextChat,
-            resets: false,
-            next: None,
+            value: None,
+            source,
+            ..base
         }
     }
 
@@ -610,35 +583,14 @@ impl Book<'_> {
             .map(|running| running.approval)
             .or(self.launch.approval_flag)
             .or(configured);
-        let allowlist = config
-            .tool_policy
-            .as_ref()
-            .is_some_and(|policy| policy.allow.is_some());
-        let kind = if allowlist {
-            Kind::Fixed(
-                "The configuration lists the tools that may run under [tool_policy] allow. \
-                 Those run, and nothing else is offered to the model, so there is nothing \
-                 left to approve."
-                    .to_string(),
-            )
-        } else {
-            Kind::Choice(vec![
-                Choice::new("ask", "shows you each change and waits for a yes"),
-                Choice::new("auto", "runs every tool without asking"),
-                Choice::new("deny", "refuses every tool that can change something"),
-            ])
-        };
+        let base = self.base(&key, Id::Approval, "approval");
+        let allowlist = matches!(base.kind, Kind::Fixed(_));
         Entry {
-            id: Id::Approval,
-            group: Group::Safety,
-            name: "approval",
-            word: "approval",
-            about: "What happens when the model asks for a tool that can change something.",
             value: mode.map(|mode| mode.as_str().to_string()),
             shown: match mode {
-                _ if allowlist => "by the allow list".to_string(),
-                Some(mode) => approval_shown(mode).to_string(),
-                None => "asks in a chat, refuses elsewhere".to_string(),
+                _ if allowlist => base.shown.clone(),
+                Some(mode) => approval_shown(mode.as_str()).to_string(),
+                None => approval_shown("").to_string(),
             },
             source: if allowlist {
                 Source::File
@@ -647,50 +599,24 @@ impl Book<'_> {
             } else {
                 self.source(&key)
             },
-            kind,
-            key: Some(key),
-            when: When::AtOnce,
-            resets: false,
-            next: None,
+            ..base
         }
     }
 
     fn sandbox(&self) -> Entry {
         let key = key(["sandbox", "enabled"]);
         let section = self.launch.config.sandbox.as_ref();
-        let saved = match section {
-            Some(section) => section.enabled != Some(false),
-            None => SANDBOX_BY_DEFAULT,
-        };
-        let on = self.running.map_or(saved, |running| running.sandboxed);
-        let own_profile = section.is_some_and(|section| {
-            section.hardening.is_some()
-                || section.limits.is_some()
-                || section.env_allowlist.is_some()
-                || section.paths.is_some()
-        });
-        let kind = if !SANDBOX_BY_DEFAULT && section.is_none() {
-            Kind::Fixed(
-                "On this system the sandbox is off unless the configuration has a [sandbox] \
-                 section that sets one up."
-                    .to_string(),
-            )
-        } else {
-            switch(
-                "commands and file writes run in a child process held to the workspace",
-                "commands run with everything you can reach",
-            )
-        };
+        let base = self.base(&key, Id::Sandbox, "sandbox");
+        let on = self
+            .running
+            .map_or(base.value.as_deref() == Some("on"), |running| {
+                running.sandboxed
+            });
         Entry {
-            id: Id::Sandbox,
-            group: Group::Safety,
-            name: "sandbox",
-            word: "sandbox",
-            about: "Whether shell commands and file writes run in a sandbox.",
             value: Some(if on { "on" } else { "off" }.to_string()),
-            shown: match (on, own_profile) {
-                (true, true) => "on, your own profile".to_string(),
-                (true, false) => "on".to_string(),
+            shown: match (on, base.shown.as_str()) {
+                (true, "off") => "on".to_string(),
+                (true, shown) => shown.to_string(),
                 (false, _) => "off".to_string(),
             },
             source: if section.is_some() {
@@ -701,36 +627,27 @@ impl Book<'_> {
             } else {
                 Source::Default
             },
-            kind,
-            key: Some(key),
-            when: When::NextChat,
-            resets: false,
-            next: None,
+            ..base
         }
     }
 
     fn spend_cap(&self) -> Entry {
         let key = key(["budget", "total_usd"]);
-        let cap = self
-            .launch
-            .config
-            .budget
-            .as_ref()
-            .and_then(|budget| budget.total_usd);
         Entry {
-            id: Id::SpendCap,
-            group: Group::Safety,
-            name: "spend cap",
-            word: "cap",
-            about: "The most a run may spend, in dollars, at the prices in the configuration.",
-            value: cap.map(number),
-            shown: cap.map_or_else(|| "none".to_string(), dollars),
             source: self.source(&key),
-            kind: Kind::Dollars,
-            key: Some(key),
-            when: When::NextChat,
-            resets: true,
-            next: None,
+            ..self.base(&key, Id::SpendCap, "cap")
+        }
+    }
+
+    /// The cap in tokens on the provider in use: what holds a plan that
+    /// is paid for by the month and has no prices.
+    fn token_cap(&self) -> Entry {
+        let key = key(["budget", "provider_tokens", self.provider]);
+        let base = self.base(&key, Id::TokenCap, "token-cap");
+        Entry {
+            source: self.source(&key),
+            kind: self.provider_kind(base.kind.clone()),
+            ..base
         }
     }
 
@@ -762,18 +679,14 @@ impl Book<'_> {
 
     fn window(&self) -> Entry {
         let key = self.of_provider("context_window_tokens");
-        let configured = self
-            .chosen
-            .and_then(|provider| provider.context_window_tokens);
-        let section = self
-            .launch
-            .config
-            .context
-            .as_ref()
-            .and_then(|context| context.max_tokens);
-        let (size, source) = match self.running.and_then(|running| running.window) {
+        let base = self.base(&key, Id::Window, "context");
+        let listed = (base.value.clone(), base.shown.clone());
+        // A chat knows the window the runtime settled on, which may be
+        // one the provider or the model's own card gave.
+        let (value, shown, source) = match self.running.and_then(|running| running.window) {
             Some((size, found)) => (
-                Some(size),
+                Some(size.to_string()),
+                format!("{} tokens", grouped(size as u64)),
                 match found {
                     ContextWindowSource::ProviderSetting => self.source(&key),
                     ContextWindowSource::ContextSetting => {
@@ -782,69 +695,42 @@ impl Book<'_> {
                     other => Source::Because(other.to_string()),
                 },
             ),
-            None => match (configured, section) {
-                (Some(size), _) => (Some(size), self.source(&key)),
-                (None, Some(size)) => (
-                    Some(size),
-                    Source::Because("[context] max_tokens".to_string()),
-                ),
-                (None, None) => (None, Source::Default),
-            },
+            None => {
+                let own = self
+                    .chosen
+                    .and_then(|provider| provider.context_window_tokens);
+                let source = match (own, &listed.0) {
+                    (Some(_), _) => self.source(&key),
+                    (None, Some(_)) => Source::Because("[context] max_tokens".to_string()),
+                    (None, None) => Source::Default,
+                };
+                (listed.0, listed.1, source)
+            }
         };
         Entry {
-            id: Id::Window,
-            group: Group::Context,
-            name: "window",
-            word: "context",
-            about: "How many tokens of conversation the model is sent at most.",
-            value: size.map(|size| size.to_string()),
-            shown: size.map_or_else(
-                || "the model's own".to_string(),
-                |size| format!("{} tokens", grouped(size as u64)),
-            ),
+            value,
+            shown,
             source,
-            kind: self.provider_kind(Kind::Whole {
-                least: 1024,
-                most: 100_000_000,
-            }),
-            key: Some(key),
-            when: When::NextChat,
-            resets: true,
-            next: None,
+            kind: self.provider_kind(base.kind.clone()),
+            ..base
         }
     }
 
     fn summaries(&self) -> Entry {
         let key = key(["context", "auto_compact"]);
-        let asked = self
-            .launch
-            .config
-            .context
-            .as_ref()
-            .and_then(|context| context.auto_compact);
-        let on = self.running.map(|running| running.summaries).or(asked);
+        let base = self.base(&key, Id::Summaries, "summaries");
+        let on = self.running.map(|running| running.summaries);
         Entry {
-            id: Id::Summaries,
-            group: Group::Context,
-            name: "summaries",
-            word: "summaries",
-            about: "Whether a long conversation is summarized when the window fills, instead \
-                    of its oldest messages being left out.",
-            value: on.map(|on| if on { "on" } else { "off" }.to_string()),
-            shown: match on {
-                Some(true) => "on".to_string(),
-                Some(false) => "off".to_string(),
-                None => "on for a known window".to_string(),
-            },
-            source: self.source(&key),
-            kind: switch(
-                "an extra request to the model writes the summary",
-                "the oldest messages are left out",
+            value: on.map_or_else(
+                || base.value.clone(),
+                |on| Some(if on { "on" } else { "off" }.to_string()),
             ),
-            key: Some(key),
-            when: When::NextChat,
-            resets: true,
-            next: None,
+            shown: on.map_or_else(
+                || base.shown.clone(),
+                |on| if on { "on" } else { "off" }.to_string(),
+            ),
+            source: self.source(&key),
+            ..base
         }
     }
 
@@ -871,89 +757,54 @@ impl Book<'_> {
 
     fn agents_md(&self) -> Entry {
         let key = key(["cli", "agents_md"]);
-        let read = self
-            .launch
-            .config
-            .cli
-            .as_ref()
-            .and_then(|cli| cli.agents_md)
-            .unwrap_or(true);
         Entry {
-            id: Id::AgentsMd,
-            group: Group::Chat,
-            name: "AGENTS.md",
-            word: "agents",
-            about: "Whether the workspace's AGENTS.md files are given to the model as \
-                    instructions.",
-            value: Some(if read { "on" } else { "off" }.to_string()),
-            shown: if read { "read" } else { "ignored" }.to_string(),
             source: self.source(&key),
-            kind: switch("read at the start of each chat", "ignored"),
-            key: Some(key),
-            when: When::NextChat,
-            resets: true,
-            next: None,
+            ..self.base(&key, Id::AgentsMd, "agents")
         }
     }
 
     fn tool_rounds(&self) -> Entry {
         let key = key(["defaults", "max_tool_rounds"]);
-        let configured = self
-            .launch
-            .config
-            .defaults
-            .as_ref()
-            .and_then(|defaults| defaults.max_tool_rounds);
-        let rounds = self
-            .running
-            .map(|running| running.tool_rounds)
-            .or(configured)
-            .unwrap_or(crate::prompt::DEFAULT_MAX_TOOL_ROUNDS);
+        let base = self.base(&key, Id::ToolRounds, "rounds");
+        let rounds = self.running.map(|running| running.tool_rounds);
         Entry {
-            id: Id::ToolRounds,
-            group: Group::Chat,
-            name: "tool rounds",
-            word: "rounds",
-            about: "How many times in one turn the model may call tools and read the results.",
-            value: Some(rounds.to_string()),
-            shown: format!("{} a turn", grouped(rounds as u64)),
+            value: rounds.map_or_else(|| base.value.clone(), |rounds| Some(rounds.to_string())),
+            shown: rounds.map_or_else(
+                || base.shown.clone(),
+                |rounds| format!("{} a turn", grouped(rounds as u64)),
+            ),
             source: self.source(&key),
-            kind: Kind::Whole {
-                least: 1,
-                most: 100_000,
-            },
-            key: Some(key),
-            when: When::NextChat,
-            resets: true,
-            next: None,
+            ..base
         }
     }
 }
 
-/// Where a provider's key is read from, in the order a launch tries them.
-/// `is_set` says whether an environment variable holds something.
-fn key_source(provider: &NamedProviderConfig, is_set: impl Fn(&str) -> bool) -> Option<Source> {
-    if let Some(variable) = provider.api_key_env.as_deref().filter(|name| is_set(name)) {
-        return Some(Source::Environment(variable.to_string()));
+/// A listed value as it is typed: `on`, `0.7`, a name.
+fn typed(value: &toml::Value) -> String {
+    match value {
+        toml::Value::String(text) => text.clone(),
+        toml::Value::Boolean(on) => if *on { "on" } else { "off" }.to_string(),
+        toml::Value::Float(amount) => number(*amount),
+        other => other.to_string(),
     }
-    let standard = match provider.provider_type.to_lowercase().as_str() {
-        "anthropic" => Some("ANTHROPIC_API_KEY"),
-        "openai" => Some("OPENAI_API_KEY"),
-        _ => None,
-    };
-    if let Some(variable) = standard.filter(|name| is_set(name)) {
-        return Some(Source::Environment(variable.to_string()));
+}
+
+/// A source the library names, as this list names it.
+fn from_library(source: &SettingSource) -> Source {
+    match source {
+        SettingSource::File => Source::File,
+        SettingSource::Environment(variable) => Source::Environment(variable.clone()),
+        SettingSource::Because(why) => Source::Because(why.clone()),
+        SettingSource::ThisRun => Source::ThisChat,
+        _ => Source::Default,
     }
-    if let Some(path) = &provider.api_key_file {
-        return Some(Source::Because(format!("the file {}", path.display())));
-    }
-    provider.api_key.as_ref().map(|_| Source::File)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::cli::settings::Keep;
+    use crate::config::list::key_source;
 
     pub(crate) const FILE: &str = r#"
 default_provider = "local"

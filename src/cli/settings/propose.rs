@@ -31,6 +31,11 @@ pub(crate) struct Context {
     /// The cap the configuration file holds, which the next chat starts
     /// with. A chat that is running may still have another.
     pub(crate) saved_cap: Option<f64>,
+    /// The token cap the configuration file holds for the provider in
+    /// use.
+    pub(crate) saved_token_cap: Option<u64>,
+    /// Whether the configuration gives the provider in use prices.
+    pub(crate) priced: bool,
     /// The reasoning effort and the temperature the chat's provider was
     /// started with, as they are shown. A request that sets neither is
     /// sent with these, so a running chat cannot go back to sending none.
@@ -191,7 +196,8 @@ fn parse(entry: &Entry, raw: &str) -> Result<Wanted, Refusal> {
     };
     let text = raw.trim();
     let lowered = text.to_ascii_lowercase();
-    let reset = lowered == "default" || (entry.id == Id::SpendCap && lowered == "none");
+    let reset = lowered == "default"
+        || (matches!(entry.id, Id::SpendCap | Id::TokenCap) && lowered == "none");
     if reset && entry.resets {
         return Ok(Wanted::Default);
     }
@@ -496,16 +502,17 @@ impl Sheet {
             Wanted::Decimal(amount) => Some(number(*amount)),
         };
         let shown = match (entry.id, wanted) {
-            (Id::Approval, Wanted::Word(word)) => word
-                .parse::<ApprovalMode>()
-                .map_or_else(|_| word.clone(), |mode| approval_shown(mode).to_string()),
+            (Id::Approval, Wanted::Word(word)) => word.parse::<ApprovalMode>().map_or_else(
+                |_| word.clone(),
+                |mode| approval_shown(mode.as_str()).to_string(),
+            ),
             (Id::AgentsMd, Wanted::Word(word)) => {
                 if word == "on" { "read" } else { "ignored" }.to_string()
             }
             (Id::AgentsMd, Wanted::Default) => "read".to_string(),
             (Id::SpendCap, Wanted::Decimal(amount)) => dollars(*amount),
-            (Id::SpendCap, Wanted::Default) => "none".to_string(),
-            (Id::Window | Id::AnswerLimit, Wanted::Whole(count)) => {
+            (Id::SpendCap | Id::TokenCap, Wanted::Default) => "none".to_string(),
+            (Id::Window | Id::AnswerLimit | Id::TokenCap, Wanted::Whole(count)) => {
                 format!("{} tokens", grouped(*count))
             }
             (Id::ToolRounds, Wanted::Whole(count)) => format!("{} a turn", grouped(*count)),
@@ -549,6 +556,25 @@ impl Sheet {
                         "have"
                     },
                     tables.join(" and "),
+                ),
+            });
+        }
+        // A provider with no prices is let past a dollar cap only by a
+        // cap in tokens of its own.
+        if entry.id == Id::TokenCap
+            && value.is_none()
+            && context.saved_cap.is_some()
+            && !context.priced
+            && !context.allow_unpriced
+        {
+            return Err(Refusal::WouldBreak {
+                name: entry.name,
+                why: format!(
+                    "The configuration has a spend cap in dollars, and {provider} has no \
+                     prices to count it with. Its token cap is what lets a chat on it \
+                     start. Lower or raise the cap, or add input_per_mtok and \
+                     output_per_mtok under [providers.{provider}.pricing] first.",
+                    provider = context.provider,
                 ),
             });
         }
@@ -629,6 +655,23 @@ impl Sheet {
             ],
             (Id::SpendCap, None) if context.capped => {
                 vec!["Nothing will stop a run on what it has spent.".to_string()]
+            }
+            (Id::TokenCap, None) if context.saved_token_cap.is_some() => {
+                vec![format!(
+                    "Nothing will stop a run on the tokens it has used on {}.",
+                    context.provider
+                )]
+            }
+            (Id::TokenCap, Some(new)) => {
+                let before = context.saved_token_cap?;
+                let after: u64 = new.parse().ok()?;
+                if after <= before {
+                    return None;
+                }
+                vec![format!(
+                    "A run may use up to {to} on {} before it is stopped.",
+                    context.provider
+                )]
             }
             (Id::SpendCap, Some(new)) => {
                 // Against the cap the file holds, which is the one being
@@ -1291,5 +1334,55 @@ total_usd = 5.0
             .propose("cap", "5", Keep::Saved)
             .expect("every provider is priced");
         assert_eq!(proposal.loosens, None);
+    }
+
+    /// A plan paid for by the month has no prices: a cap in tokens holds
+    /// it. The cap is a setting like the others, raising it loosens, and
+    /// it cannot be taken away from under a dollar cap that needs it.
+    #[test]
+    fn a_token_cap_is_changed_like_the_spend_cap() {
+        let plan = format!("{FILE}\n[budget.provider_tokens]\nlocal = 1000\n");
+        let sheet = sheet_of(&plan, None);
+        let entry = sheet.entry(Id::TokenCap).expect("listed");
+        assert_eq!(entry.shown, "1,000 tokens");
+        assert_eq!(
+            entry.key_shown().as_deref(),
+            Some("budget.provider_tokens.local")
+        );
+        assert_eq!(
+            sheet.find("token-cap").map(|found| found.id),
+            Some(Id::TokenCap)
+        );
+        let propose = |raw: &str| {
+            sheet
+                .propose("token-cap", raw, Keep::Saved)
+                .unwrap_or_else(|refusal| panic!("{}", refusal.said()))
+        };
+
+        let raised = propose("5,000");
+        assert_eq!(raised.to, "5,000 tokens");
+        let loosens = raised.loosens.expect("it loosens");
+        assert_eq!(loosens.word, "5000");
+        assert!(
+            loosens.means[0].contains("5,000 tokens on local"),
+            "{loosens:?}"
+        );
+        assert_eq!(propose("500").loosens, None);
+        let removed = propose("none");
+        assert_eq!(removed.to, "none");
+        assert!(removed.loosens.expect("it loosens").means[0].contains("Nothing will stop"));
+        assert!(sheet.propose("token-cap", "0", Keep::Saved).is_err());
+
+        // Beside a dollar cap, the token cap is what lets a provider
+        // without prices start.
+        let both = format!("{plan}\n[budget]\ntotal_usd = 5.0\n")
+            .replace("[providers.claude]", "[providers.claude.pricing]\ninput_per_mtok = 1.0\noutput_per_mtok = 2.0\n\n[providers.claude]");
+        let sheet = sheet_of(&both, None);
+        let refusal = sheet
+            .propose("token-cap", "none", Keep::Saved)
+            .expect_err("the next chat could not start");
+        let said = refusal.said();
+        assert!(said.contains("local has no prices"), "{said}");
+        assert!(sheet.propose("token-cap", "2000", Keep::Saved).is_ok());
     }
 }

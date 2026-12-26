@@ -621,6 +621,58 @@ impl ActonAI {
             })
     }
 
+    /// The settings that have a control, as a settings screen lists
+    /// them: each with its name, the value in force and where it came
+    /// from, the values it takes, when a change counts, and what the next
+    /// start will have when that differs. No credential is in it.
+    ///
+    /// A value in the list is what
+    /// [`SettingChange::set`](crate::config::SettingChange::set) takes.
+    /// A key the file sets that has no entry here is in
+    /// [`settings`](Self::settings): the two together are the whole
+    /// configuration.
+    ///
+    /// # Errors
+    ///
+    /// When the keeper does not answer, which means the runtime is shutting
+    /// down.
+    pub async fn list_settings(&self) -> Result<crate::config::SettingsList, ActonAIError> {
+        self.inner
+            .config_keeper
+            .ask(crate::config::ListSettings)
+            .await
+            .map_err(|error| {
+                ActonAIError::configuration(
+                    "settings",
+                    format!("the configuration keeper did not answer: {error}"),
+                )
+            })
+    }
+
+    /// The keys the configuration file now sets to something other than
+    /// what is in force, for a front end that wants to say the file was
+    /// changed from outside. The file is read when this is called;
+    /// nothing watches it.
+    ///
+    /// # Errors
+    ///
+    /// When the keeper does not answer, which means the runtime is shutting
+    /// down.
+    pub async fn settings_file_differences(
+        &self,
+    ) -> Result<crate::config::FileDifferences, ActonAIError> {
+        self.inner
+            .config_keeper
+            .ask(crate::config::CompareWithFile)
+            .await
+            .map_err(|error| {
+                ActonAIError::configuration(
+                    "settings",
+                    format!("the configuration keeper did not answer: {error}"),
+                )
+            })
+    }
+
     /// Asks the runtime's configuration keeper to change settings.
     ///
     /// The change is checked, written to the configuration file when it
