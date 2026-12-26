@@ -983,6 +983,15 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                 "the model's context window was settled after the runtime had started with \
                  another size; the size in use stays, and the next start settles it again",
             );
+        } else if settled.description.refusal.is_some() && actor.model.request_window.is_some() {
+            // The model cannot have the size that was asked for while the
+            // runtime was running. The size in use stays in use: requests
+            // go on naming it, and the server loads the model with it again.
+            tracing::warn!(
+                provider = %actor.model.name,
+                in_use = ?actor.model.request_window,
+                "the model's context window stays as it was",
+            );
         } else {
             actor.model.request_window = settled.window;
             actor.model.fallback_request_window = settled.fallback_window;
