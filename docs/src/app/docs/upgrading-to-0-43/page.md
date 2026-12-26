@@ -244,13 +244,13 @@ command = "docs-server"
 inherit_env = ["OPENAI_API_KEY"]
 ```
 
-The launch names each server and variable this applies to, with the line to add, and repeats it when the server does not start or its first call fails. A variable set in the entry's `env` table is unaffected. In Rust, use `McpServerConfig::with_inherit_env`.
+When such a server does not start, or its first call fails, the error names the server and the variable, with the line to add. The launch logs the same sentence at info level. A variable set in the entry's `env` table is unaffected. In Rust, use `McpServerConfig::with_inherit_env`.
 
 If you use the `acton-mcp` crate directly: `TransportPlan::Stdio` has a new field, `env_remove`, and `McpConnector` has a new method with a default, `start_hint`. `McpServerConfig` has two new fields, `inherit_env` and `withheld_env`; nothing is withheld unless you call `with_withheld_env`.
 
 ## Smaller changes
 
-- `LaunchEvent` has a new variant, `McpNotice`. A `match` on it outside this crate already needs a wildcard arm; show its `text` like the other two.
+- `LaunchEvent` has a new variant, `McpNotice`. A `match` on it outside this crate already needs a wildcard arm; an application can show its `text`, and the `acton-ai` chat does not.
 
 - `ActonAIErrorKind` has a new variant, `TurnCancelled`, for a turn stopped with `CancelTurn`. It is not a failure: test for it with `ActonAIError::is_turn_cancelled` before you show an error.
 - `ActonAI::launch` no longer writes to stderr when the application has installed its own tracing subscriber. Nothing is printed in its place.

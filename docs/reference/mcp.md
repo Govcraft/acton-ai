@@ -31,7 +31,7 @@ command = "docs-server"
 inherit_env = ["OPENAI_API_KEY"]
 ```
 
-A variable set in the entry's `env` table is always given, with the value set there. When a server is started without a variable, the launch says so once, naming the server, the variable and the `inherit_env` line that gives it back. The same sentence follows the error when that server does not start or its first tool call fails. A server that is restarted is started the same way. Read the sentences in Rust with `ActonAI::mcp_launch_notices("docs")`, or take them as `LaunchEvent::McpNotice` from a `launch_reporter`.
+A variable set in the entry's `env` table is always given, with the value set there. Most servers need none of those variables, so nothing is printed when one is kept back. When such a server does not start, or its first tool call fails, the error ends with a sentence that names the server, the variable and the `inherit_env` line that gives it back. A server that is restarted is started the same way. The launch also writes that sentence to the log at info level, once per server. In Rust, read it with `ActonAI::mcp_launch_notices("docs")`, or take it as `LaunchEvent::McpNotice` from a `launch_reporter`.
 
 This covers only the runtime's keys. Any other secret in your environment still reaches a local server, so start `acton-ai` without the ones a server should not have.
 

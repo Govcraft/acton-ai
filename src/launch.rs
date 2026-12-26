@@ -41,7 +41,9 @@ pub enum LaunchEvent {
     /// Something about how an MCP server is started: for one, that it is
     /// started without an environment variable that holds a key of ours,
     /// and the line of configuration that gives it back. Sent at most once
-    /// for a server.
+    /// for a server. Most servers need no such variable, so this is not a
+    /// warning: the same words come with the error when the server does
+    /// not start or its first call fails.
     McpNotice {
         /// The server's name in the configuration.
         server: String,
@@ -110,7 +112,9 @@ impl Announcer {
                     text: text.to_string(),
                 });
             }
-            None => tracing::warn!(server, "{text}"),
+            // Not a warning: it is how every local server is started
+            // while a key is in the environment, and most need none.
+            None => tracing::info!(server, "{text}"),
         }
     }
 }
