@@ -51,6 +51,7 @@
 //! }
 //! ```
 
+mod claims;
 pub mod compaction;
 mod context;
 mod embeddings;
@@ -122,6 +123,7 @@ pub use store::{
 };
 
 // Re-export project fact types and store messages
+pub use claims::{claims_a_change_it_did_not_make, says_memory_changed, MEMORY_UNCHANGED_NOTE};
 pub use fact_store::{
     EraseFactHistory, FactEventList, FactForgotten, FactHistoryErased, FactList, FactProjectList,
     FactSaved, FactUpdated, ForgetFact, ListFactEvents, ListFactProjects, ListFacts, SaveFact,

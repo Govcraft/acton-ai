@@ -34,7 +34,7 @@ use crate::cli::suggestions::{self, Check, Skip, Suggest, Suggested};
 use crate::conversation::{Conversation, StreamToken};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
-use crate::memory::{note, ContextWindow};
+use crate::memory::{claims_a_change_it_did_not_make, note, ContextWindow, MEMORY_UNCHANGED_NOTE};
 use crate::messages::{
     LLMStreamEnd, LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message, PlanUpdated,
     TurnLifecycle,
@@ -444,6 +444,7 @@ pub(super) async fn run(
         settings,
         records,
         cases,
+        memory,
     } = options;
 
     // A terminal that reports no size is taken to be the usual one.
@@ -519,6 +520,7 @@ pub(super) async fn run(
         persist,
         has_settings,
         records,
+        memory,
         approvals: approvals.as_ref(),
     };
     let result = chat.run(&mut heard).await;
@@ -880,6 +882,8 @@ struct Chat<'a> {
     records: Option<ChatRecords<'a>>,
     /// Where `/case` keeps cases, and how.
     cases: super::CaseDesk,
+    /// Whether the model can change project memory in this chat.
+    memory: bool,
     /// The actor that asks the model for suggestions, unless they are off.
     suggestions: Option<&'a ActorHandle>,
     /// Who rules on this chat's tool calls, when anyone has to.
@@ -1231,10 +1235,17 @@ impl Chat<'_> {
         };
         // What the turn was made with, held against the turn before it.
         let setups = taken.as_ref().map_or(&[][..], |taken| &taken.setups);
-        let notes = setup::said_of_turn(carried.setup.as_ref(), setups)
+        let mut notes: Vec<Line> = setup::said_of_turn(carried.setup.as_ref(), setups)
             .into_iter()
             .map(|said| Line::dim(format!("  {said}")))
             .collect();
+        // What the turn did is known from its calls, whatever its answer
+        // says of them.
+        if let (true, Some(Ok(response))) = (self.memory, &outcome) {
+            if claims_a_change_it_did_not_make(response) {
+                notes.push(Line::dim(format!("  {MEMORY_UNCHANGED_NOTE}")));
+            }
+        }
         if let Some(first) = setups.first() {
             carried.setup = Some(first.clone());
         }
