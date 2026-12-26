@@ -6,11 +6,11 @@
 //! can then discover them via `list_skills` / `activate_skill`.
 
 use super::sampling::{apply_completion_limit, SamplingArgs};
+use crate::cli::chat_records::ChatRecords;
 use crate::cli::chat_session::{self, SessionChoice};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
 use crate::cli::project::Project;
-use crate::cli::project_memory::MemoryUse;
 use crate::cli::runtime::CliRuntime;
 use crate::cli::settings::keeper::{self, Reach};
 use crate::cli::settings::{self, Flags, Launch, Ready, Relist, Running, Source};
@@ -20,6 +20,7 @@ use crate::conversation::DEFAULT_SYSTEM_PROMPT;
 use crate::memory::facts::window_holds_memory;
 use crate::memory::{MemoryTools, ProjectMemoryConfig, SessionTurn};
 use crate::messages::Message;
+use crate::record::{MemoryUse, TurnEnding};
 use acton_reactive::prelude::ActorHandleInterface as _;
 use serde::Serialize;
 use std::io::{self, Read as _};
@@ -603,6 +604,15 @@ pub async fn execute<'a>(
         conv.set_provider(own.clone()).await?;
     }
 
+    // What a record of a turn says of the chat it belongs to.
+    let recorded = crate::cli::chat_records::Chat {
+        conversation: &conversation_id,
+        session: &session_name,
+        // A chat has the tools to change what is saved.
+        memory: memory.as_ref().map(MemoryUse::of),
+        tool_history: conv.keeps_tool_rounds(),
+    };
+
     match message {
         Some(msg) => {
             tracing::info!(
@@ -631,38 +641,20 @@ pub async fn execute<'a>(
             // in the same place and under the same limit, so what a
             // one-line question did can be read afterwards: `/receipt` in
             // the chat shows it, and `case` takes it.
-            let turns = rt.turns_directory(&conversation_id);
+            let turn = crate::types::TurnId::new();
             let records = if defaults.record_chat.unwrap_or(true) {
-                Some(crate::cli::run_record::ChatRecords {
-                    rt: &rt,
-                    trust: &trust,
-                    shelf: crate::cli::run_record::ChatRecords::shelf_for(
-                        &rt,
-                        &turns,
-                        defaults
-                            .record_chat_max_mb
-                            .unwrap_or(crate::cli::turn_shelf::DEFAULT_LIMIT_MB),
-                    )
-                    .await,
-                    directory: turns,
-                    session: &session_name,
-                    config_file: config_file.as_deref(),
-                    memory: memory.as_ref().map(MemoryUse::of),
-                    tool_history: conv.keeps_tool_rounds(),
-                })
+                ChatRecords::start(&rt, &trust, defaults.record_chat_max_mb, recorded).await
             } else {
                 None
             };
-            let recording = match &records {
-                Some(records) => Some(records.begin(&msg).await),
+            let recorder = match &records {
+                Some(records) => Some(records.begin(&turn, &msg, &rt.context_sources()).await),
                 None => None,
             };
             let mut options =
                 crate::conversation::TurnOptions::new().context_sources(rt.context_sources());
-            if let Some(recording) = &recording {
-                options = options
-                    .record(&recording.recorder)
-                    .turn_id(recording.id.clone());
+            if let Some(Ok(recorder)) = &recorder {
+                options = options.record(recorder).turn_id(turn.clone());
             }
             let outcome = conv.send_with(content.clone(), options).await;
             // The answer comes first: it is saved and printed before the
@@ -712,12 +704,13 @@ pub async fn execute<'a>(
             // A turn that failed is recorded too: it is the one somebody
             // will want to read. Nothing about the record fails the
             // command: a note that cannot be written is dropped.
-            if let (Some(records), Some(recording)) = (&records, recording) {
-                let said = records.finish(recording, &msg, &outcome).await;
-                if !output.is_quiet() {
-                    for line in said {
-                        let _ = output.status(&line);
-                    }
+            if let (Some(records), Some(recorder)) = (&records, recorder) {
+                let said = match recorder {
+                    Ok(_) => finish_record(records, &turn, &outcome).await,
+                    Err(why) => Some(not_kept(&why)),
+                };
+                if let Some(said) = said.filter(|_| !output.is_quiet()) {
+                    let _ = output.status(&said);
                 }
             }
             // A failed turn ends the command with its own error.
@@ -801,17 +794,8 @@ pub async fn execute<'a>(
             // Each turn is recorded as a run is, unless that is turned
             // off: the record is what a receipt is read from. The oldest
             // records go once together they take more than the limit.
-            let turns = rt.turns_directory(&conversation_id);
-            let record_chat = defaults.record_chat.unwrap_or(true);
-            let shelf = if record_chat {
-                crate::cli::run_record::ChatRecords::shelf_for(
-                    &rt,
-                    &turns,
-                    defaults
-                        .record_chat_max_mb
-                        .unwrap_or(crate::cli::turn_shelf::DEFAULT_LIMIT_MB),
-                )
-                .await
+            let records = if defaults.record_chat.unwrap_or(true) {
+                ChatRecords::start(&rt, &trust, defaults.record_chat_max_mb, recorded).await
             } else {
                 None
             };
@@ -875,17 +859,7 @@ pub async fn execute<'a>(
                 },
                 memory: project_memory.clone(),
                 context_sources: rt.context_sources(),
-                records: record_chat.then(|| crate::cli::run_record::ChatRecords {
-                    rt: &rt,
-                    trust: &trust,
-                    directory: turns,
-                    session: &session_name,
-                    config_file: config_file.as_deref(),
-                    shelf,
-                    // A chat has the tools to change what is saved.
-                    memory: memory.as_ref().map(MemoryUse::of),
-                    tool_history: conv.keeps_tool_rounds(),
-                }),
+                records,
             };
             let run_result = crate::cli::chat_ui::run(&conv, &rt.ai, run_options).await;
             // The keeper was started for this chat and ends with it.
@@ -1003,6 +977,31 @@ fn resolve_message(args: &ChatArgs) -> Result<Option<String>, CliError> {
 
     // stdin is a TTY and no --message → interactive mode
     Ok(None)
+}
+
+/// Ends the record of a one-shot turn. Returns what there is to tell the
+/// person: that the record could not be kept, or that older ones were
+/// removed for it. A record that was kept says nothing.
+async fn finish_record(
+    records: &ChatRecords,
+    turn: &crate::types::TurnId,
+    outcome: &Result<crate::stream::CollectedResponse, crate::error::ActonAIError>,
+) -> Option<String> {
+    let ending = match outcome {
+        Ok(response) => TurnEnding::answered(response),
+        Err(failure) => TurnEnding::Failed {
+            why: failure.to_string(),
+        },
+    };
+    let kept = match records.over(turn, ending).await {
+        Ok(_) => records.kept(turn).await,
+        Err(why) => Err(why),
+    };
+    kept.unwrap_or_else(|why| Some(not_kept(&why)))
+}
+
+fn not_kept(why: &str) -> String {
+    format!("This turn's record was not kept: {why}")
 }
 
 #[cfg(test)]

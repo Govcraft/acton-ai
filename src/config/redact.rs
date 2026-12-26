@@ -18,6 +18,44 @@ use serde_json::Value;
 /// What a removed value is replaced with.
 pub(crate) const REDACTED: &str = "[redacted]";
 
+/// The keys a runtime calls its services with, for whoever writes down what
+/// it did: a shell command can print one, and its output is recorded.
+#[derive(Clone, Default)]
+pub(crate) struct Keys(Vec<String>);
+
+impl Keys {
+    /// The providers' keys, and the search service's when one is set. A
+    /// search section that cannot be resolved is the launch's to report.
+    pub(crate) fn of(
+        providers: impl IntoIterator<Item = String>,
+        search: Option<&crate::config::WebSearchFileConfig>,
+    ) -> Self {
+        let mut keys: Vec<String> = providers.into_iter().collect();
+        let search = search.cloned().unwrap_or_default();
+        if let Ok(provider) = crate::tools::builtins::SearchProvider::from_config(&search, |name| {
+            std::env::var(name).ok()
+        }) {
+            keys.extend(provider.api_key().map(str::to_string));
+        }
+        keys.retain(|key| !key.is_empty());
+        keys.sort();
+        keys.dedup();
+        Self(keys)
+    }
+
+    /// The keys themselves.
+    pub(crate) fn to_vec(&self) -> Vec<String> {
+        self.0.clone()
+    }
+}
+
+/// Says how many there are and nothing about them.
+impl std::fmt::Debug for Keys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Keys({} {REDACTED})", self.0.len())
+    }
+}
+
 /// Words that mark a name as holding a credential.
 const SECRET_WORDS: [&str; 24] = [
     "key",

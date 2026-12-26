@@ -355,9 +355,8 @@ pub(crate) struct Screen {
     /// `/settings`: the panel, a change waiting for its word, and whether
     /// the keeper has yet to answer.
     settings: settings::Settings,
-    /// What the person answered when asked about a call of this turn, by
-    /// the call's id.
-    answered: Vec<(String, Answer)>,
+    /// How many calls of this turn the person said yes to when asked.
+    approved: usize,
     /// What the turn's record adds to the line under it.
     brief: Option<Brief>,
     /// Why the turn failed, shown above the line on what it took.
@@ -416,7 +415,7 @@ impl Screen {
             said_trimmed: false,
             own_turn: None,
             settings: settings::Settings::default(),
-            answered: Vec::new(),
+            approved: 0,
             brief: None,
             failure: Vec::new(),
             spend: None,
@@ -597,17 +596,11 @@ impl Screen {
         self.failure = lines;
     }
 
-    /// What the person answered when asked about a call of the turn that
-    /// just ended, by the call's id.
-    pub(crate) fn take_answered(&mut self) -> Vec<(String, Answer)> {
-        std::mem::take(&mut self.answered)
-    }
-
     pub(crate) fn turn_began(&mut self, now: Instant) {
         self.muted = false;
         self.said_trimmed = false;
         self.own_turn = None;
-        self.answered.clear();
+        self.approved = 0;
         self.brief = None;
         self.failure.clear();
         self.notes.clear();
@@ -666,11 +659,6 @@ impl Screen {
             return;
         };
         let took = elapsed(now.saturating_duration_since(turn.began).as_secs());
-        let approved = self
-            .answered
-            .iter()
-            .filter(|(_, answer)| *answer != Answer::No)
-            .count();
         let summary = match (ended, &brief) {
             // A turn that failed is explained by the lines above. What it
             // took is said as well once there is a record to point to.
@@ -681,7 +669,7 @@ impl Screen {
                 Some(parts.join(" · "))
             }
             (Ended::Completed | Ended::Failed, _) => {
-                Some(summarize(&turn, &took, approved, brief.as_ref()))
+                Some(summarize(&turn, &took, self.approved, brief.as_ref()))
             }
         };
         // Under the answer and above what the turn took: where the answer
@@ -1215,8 +1203,8 @@ impl Screen {
             answer,
         });
         // A proposal is not a call, and is not counted as one approved.
-        if asking.setting.is_none() {
-            self.answered.push((asking.call.clone(), answer));
+        if asking.setting.is_none() && answer != Answer::No {
+            self.approved += 1;
         }
         // The call's own time starts now, not when it began to wait. One
         // that was refused stays as it is until its result says so.
@@ -3671,11 +3659,6 @@ mod tests {
                 "  1 tool call, 1 you approved · 38s · $0.04 · recorded …9edd1r"
             ]
         );
-        assert_eq!(
-            screen.take_answered(),
-            [("call_1".to_string(), Answer::Yes)]
-        );
-        assert!(screen.take_answered().is_empty());
     }
 
     #[test]
@@ -3710,7 +3693,6 @@ mod tests {
             lines.last().map(String::as_str),
             Some("  1 tool call · 5s · $0.04 · recorded …9edd1r")
         );
-        assert_eq!(screen.take_answered(), [("call_1".to_string(), Answer::No)]);
     }
 
     #[test]
@@ -3724,7 +3706,7 @@ mod tests {
         screen.turn_over(Ended::Completed, start + Duration::from_secs(2));
 
         screen.turn_began(start + Duration::from_secs(3));
-        assert!(screen.take_answered().is_empty());
+        assert_eq!(screen.approved, 0);
     }
 
     #[test]
@@ -4076,7 +4058,7 @@ mod tests {
         }));
         assert_eq!(printed(&effects), ["      ✓ yes, saved as the default"]);
         // A proposal is not a call the person approved.
-        assert!(screen.take_answered().is_empty());
+        assert_eq!(screen.approved, 0);
     }
 
     /// Where the change cannot be saved there is no third answer, on the

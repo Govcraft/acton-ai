@@ -9,8 +9,10 @@
 use std::collections::BTreeMap;
 
 use crate::accounting::PlanUse;
+use crate::approval::desk::DecidedBy;
 use crate::messages::Usage;
-use crate::record::{RunRecord, Setup, ToolDecision};
+use crate::policy::Decider;
+use crate::record::{RunRecord, Setup, ToolCallRecord, ToolDecision};
 use crate::tools::Source;
 use crate::types::TurnId;
 
@@ -76,9 +78,38 @@ pub struct DecidedCall {
     pub name: String,
     /// Whether the call ran.
     pub ran: bool,
-    /// What made that decision, as the record names it: see
-    /// [`ToolCallRecord::decided_by`](crate::record::ToolCallRecord::decided_by).
-    pub decided_by: String,
+    /// Who made that decision. `None` when the record does not say, as the
+    /// record of an older version may not.
+    pub decided_by: Option<DecidedBy>,
+    /// The step of the tool policy it was made at, which tells one rule
+    /// from another. `None` for a name this version does not know.
+    pub decider: Option<Decider>,
+}
+
+impl DecidedCall {
+    /// What a record says of one call.
+    fn of(call: &ToolCallRecord) -> Self {
+        let decider = Decider::named(&call.decided_by);
+        Self {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            ran: call.decision == ToolDecision::Approved,
+            decided_by: call.answered.or_else(|| decider.and_then(by_rule)),
+            decider,
+        }
+    }
+}
+
+/// [`DecidedBy::Rule`] for a step of the policy that asks nobody.
+pub(crate) const fn by_rule(decider: Decider) -> Option<DecidedBy> {
+    match decider {
+        Decider::Rules
+        | Decider::Allowlist
+        | Decider::Denylist
+        | Decider::PerTurnCap
+        | Decider::AuditGuard => Some(DecidedBy::Rule),
+        Decider::NoPolicy | Decider::Callback | Decider::Settlement => None,
+    }
 }
 
 impl TurnReceipt {
@@ -100,16 +131,7 @@ impl TurnReceipt {
             requests: record.rounds.len(),
             duration_ms: record.duration_ms,
             answered_by,
-            calls: record
-                .tool_calls
-                .iter()
-                .map(|call| DecidedCall {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    ran: call.decision == ToolDecision::Approved,
-                    decided_by: call.decided_by.clone(),
-                })
-                .collect(),
+            calls: record.tool_calls.iter().map(DecidedCall::of).collect(),
             usage: record.usage,
             cost_microusd: record.cost.map(|cost| cost.total_microusd),
             setups: Setup::of_record(record),
