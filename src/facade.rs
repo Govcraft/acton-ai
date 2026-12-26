@@ -4450,6 +4450,16 @@ impl ActonAIBuilder {
             });
         #[cfg(not(any(feature = "tls-ring", feature = "fips")))]
         let sign_in_folder: Option<PathBuf> = None;
+        // This runtime can sign someone in while it runs, and the tokens
+        // then land in that folder. What keeps the tools out of it is
+        // decided once, below, from the folders that exist. So the folder
+        // is made now, empty: the decision then covers a sign-in that
+        // happens later, as it covers one that is already there.
+        if let Some(folder) = sign_in_folder.as_deref().filter(|folder| !folder.is_dir()) {
+            if let Err(error) = make_private_folder(folder) {
+                tracing::debug!(%error, "the sign-in folder could not be made ahead of a sign-in");
+            }
+        }
         #[cfg(any(feature = "tls-ring", feature = "fips"))]
         let chatgpt = {
             let service = match (self.chatgpt_service.take(), self.chatgpt.take()) {
@@ -4616,7 +4626,8 @@ impl ActonAIBuilder {
                     return Err(ActonAIError::configuration(
                         "sandbox",
                         format!(
-                            "a sign-in is kept in '{}', inside '{}', and nothing here \
+                            "a sign-in is kept in '{}', or will be once someone signs in, \
+                             inside '{}', and nothing here \
                              keeps a shell command out of it: the sandbox is off or cannot \
                              confine a process on this system, and commands run without \
                              being asked about. Turn the sandbox on, ask before each command, \
@@ -4628,15 +4639,17 @@ impl ActonAIBuilder {
                 }
                 if held {
                     announcer.safeguard(&format!(
-                        "A sign-in is kept inside this folder, so commands cannot create or \
+                        "A sign-in is kept inside this folder, or will be once someone signs \
+                         in, so commands cannot create or \
                          list entries directly in '{}' or the folders between it and the \
                          sign-in. Start in a project folder to work without that limit.",
                         root.display()
                     ));
                 } else {
                     announcer.safeguard(
-                        "A sign-in is kept inside this folder and the sandbox does not keep \
-                         commands out of it here, so every shell command will be asked about.",
+                        "A sign-in is kept inside this folder, or will be once someone signs \
+                         in, and the sandbox does not keep commands out of it here, so every \
+                         shell command will be asked about.",
                     );
                 }
                 !held
@@ -4645,15 +4658,17 @@ impl ActonAIBuilder {
                 // Outside the workspace the sandbox keeps commands away
                 // from it. Without one, nothing does, anywhere.
                 let sign_in_exists = kept_out.iter().any(|folder| folder.is_dir());
-                if has_shell
-                    && sign_in_exists
-                    && sandbox_factory.is_none()
-                    && !self.shell_asked_each_time
-                {
-                    announcer.safeguard(
+                if has_shell && sign_in_exists && sandbox_factory.is_none() {
+                    // A host that asks about each command is told too: the
+                    // question is the only guard, and "always" ends it.
+                    announcer.safeguard(if self.shell_asked_each_time {
+                        "The sandbox is off: a shell command you allow can read any file you \
+                         can, a saved sign-in included, and one allowed always is not asked \
+                         about again."
+                    } else {
                         "The sandbox is off and commands run without being asked about: a \
-                         shell command can read any file you can, a saved sign-in included.",
-                    );
+                         shell command can read any file you can, a saved sign-in included."
+                    });
                 }
                 false
             }
@@ -5666,6 +5681,18 @@ fn tool_reach(workspace: Option<&Path>) -> Vec<PathBuf> {
         },
         |workspace| vec![workspace.to_path_buf()],
     )
+}
+
+/// Makes `folder` and what is above it, for its owner alone where the
+/// system has such a thing.
+fn make_private_folder(folder: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(folder)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// The first of `roots` that `folder` is inside of, or is. Links are
