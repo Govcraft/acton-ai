@@ -8,7 +8,8 @@
 //! it was.
 //!
 //! A call too long for its approval question is opened the same way, so
-//! that nobody has to allow what they could not read.
+//! that nobody has to allow what they could not read. So is a change the
+//! model proposes to a setting.
 //!
 //! The chat's lines are ordinary lines of the terminal. Once written they
 //! are the terminal's, to scroll, select and search, and the chat cannot
@@ -30,9 +31,17 @@ pub(crate) struct Kept {
     pub title: Line,
     /// All of it, a line to a row.
     pub rows: Vec<Line>,
-    /// The ticket of the question this is the whole call of. `None` for an
-    /// output.
-    pub asked: Option<u64>,
+    /// The question this is all of. `None` for an output.
+    pub asked: Option<AllOf>,
+}
+
+/// What a question that shows only part of itself can be opened to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AllOf {
+    /// The question's ticket.
+    pub ticket: u64,
+    /// What it is called on the screen.
+    pub called: &'static str,
 }
 
 impl Kept {
@@ -166,9 +175,9 @@ impl Viewer {
 
         let mut rows = Vec::with_capacity(height);
         if height >= 3 {
-            let asked = kept.get(self.at).is_some_and(|kept| kept.asked.is_some());
-            let which = if asked {
-                "the whole call".to_string()
+            let asked = kept.get(self.at).and_then(|kept| kept.asked);
+            let which = if let Some(all) = asked {
+                all.called.to_string()
             } else if kept.len() > 1 {
                 format!("output {} of {}", self.at + 1, kept.len())
             } else {

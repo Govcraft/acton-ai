@@ -18,6 +18,8 @@ use crate::approval::{
     QuestionParts, Showing,
 };
 use crate::cli::approval::Answer;
+use crate::cli::settings::keeper::SettingQuestion;
+use crate::config::tool::{proposal_parts, ProposalPart, ProposalParts};
 use crate::policy::ToolInvocation;
 
 /// What the person is shown: every argument of the call, by name.
@@ -50,7 +52,7 @@ pub(super) fn rows(invocation: &ToolInvocation) -> Shown {
     let mut rows = drawn_parts(&parts);
     let whole = whole(invocation);
     if whole.is_some() {
-        rows.push(Line::of(Tone::Busy, SHORTENED));
+        rows.push(shortened(WHOLE_CALL));
     }
     Shown {
         rows,
@@ -62,8 +64,86 @@ pub(super) fn rows(invocation: &ToolInvocation) -> Shown {
     }
 }
 
-/// Said under a call that the question shows only the ends of.
-const SHORTENED: &str = "This is not all of it. Ctrl+O opens the whole call.";
+/// What a call and a proposal are called where all of them can be opened.
+pub(super) const WHOLE_CALL: &str = "the whole call";
+pub(super) const WHOLE_PROPOSAL: &str = "the whole request";
+
+/// Said under a question that shows only the ends of something.
+fn shortened(whole: &str) -> Line {
+    Line::of(
+        Tone::Busy,
+        format!("This is not all of it. Ctrl+O opens {whole}."),
+    )
+}
+
+/// How many of the window's rows one value or the reason of a proposal may
+/// take, the last of them for its end.
+const PROPOSAL_ROWS: usize = 4;
+
+/// A change the model proposes to a setting: from what, to what, and the
+/// reason it gives. `room` is how many columns a row has.
+#[must_use]
+pub(super) fn proposal_rows(question: &SettingQuestion, room: usize) -> Shown {
+    let limits = Limits {
+        value_chars: PROPOSAL_ROWS * room,
+        value_tail_chars: room,
+        ..Limits::default()
+    };
+    let parts = |extent| {
+        proposal_parts(
+            &question.from,
+            &question.to,
+            &question.reason,
+            extent,
+            &limits,
+        )
+    };
+    let short = parts(Extent::Short);
+    let mut rows = drawn_proposal(&short);
+    let whole = short
+        .shortened
+        .then(|| drawn_proposal(&parts(Extent::Whole)));
+    if whole.is_some() {
+        rows.push(shortened(WHOLE_PROPOSAL));
+    }
+    Shown {
+        rows,
+        whole_edit: false,
+        whole,
+    }
+}
+
+fn drawn_proposal(parts: &ProposalParts) -> Vec<Line> {
+    let mut change = Line::of(Tone::Dim, "from ");
+    push_part(&mut change, Tone::Plain, &parts.now);
+    change.push(Tone::Dim, " to ");
+    push_part(&mut change, Tone::Strong, &parts.proposed);
+    let mut rows = vec![change];
+    if parts.reason != ProposalPart::Whole(String::new()) {
+        // The model's own words, marked as such.
+        let mut reason = Line::of(Tone::Dim, "its reason: ");
+        push_part(&mut reason, Tone::Dim, &parts.reason);
+        rows.push(reason);
+    }
+    rows
+}
+
+fn push_part(line: &mut Line, tone: Tone, part: &ProposalPart) {
+    match part {
+        ProposalPart::Whole(text) => line.push(tone, text.clone()),
+        ProposalPart::Ends(cut) => {
+            line.push(tone, cut.start.clone());
+            line.push(
+                Tone::Busy,
+                format!(
+                    " [... {} of {} characters not shown ...] ",
+                    cut.hidden, cut.total
+                ),
+            );
+            line.push(tone, cut.end.clone());
+        }
+    }
+}
 
 fn parts(invocation: &ToolInvocation, extent: Extent) -> QuestionParts {
     call_parts(
@@ -461,7 +541,13 @@ mod tests {
         assert_eq!(rows.len(), 1 + CHANGE_ROWS + 2);
         assert_eq!(rows[1], "+ line 1");
         assert_eq!(rows[61], "[... 120 of 200 lines not shown ...]");
-        assert_eq!(rows[rows.len() - 2..], ["+ line 200", SHORTENED]);
+        assert_eq!(
+            rows[rows.len() - 2..],
+            [
+                "+ line 200",
+                "This is not all of it. Ctrl+O opens the whole call."
+            ]
+        );
     }
 
     #[test]
