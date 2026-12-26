@@ -298,6 +298,10 @@ impl ToolPolicy {
                         arguments: proposed,
                         decided_by: Decider::Callback,
                     },
+                    ApprovalDecision::AsListed => GateOutcome::Allow {
+                        arguments: proposed,
+                        decided_by: Decider::Rules,
+                    },
                     ApprovalDecision::ApproveWith { arguments } => GateOutcome::Allow {
                         arguments,
                         decided_by: Decider::Callback,

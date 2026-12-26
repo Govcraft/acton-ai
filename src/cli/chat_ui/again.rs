@@ -105,6 +105,10 @@ impl Brief {
                 ToolsRun::Allowlist => {
                     note("[tool_policy] decides which tools run, as in this chat".to_string());
                 }
+                ToolsRun::Refused => note(
+                    "a tool call that could change something is refused, as in this chat"
+                        .to_string(),
+                ),
                 ToolsRun::Unproven => note(
                     "no proof the sandbox protects your files here, so changes need [tool_policy]"
                         .to_string(),
