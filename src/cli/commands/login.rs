@@ -39,8 +39,13 @@ pub struct LoginArgs {
     #[arg(long)]
     pub make_default: bool,
 
+    /// Cap that provider at this many tokens, under [budget.provider_tokens].
+    /// A config with a dollar budget needs it, because a plan has no price.
+    #[arg(long, value_name = "TOKENS", value_parser = clap::value_parser!(u64).range(1..))]
+    pub token_cap: Option<u64>,
+
     /// Sign in only: do not ask about, or change, the config file.
-    #[arg(long, conflicts_with_all = ["model", "make_default"])]
+    #[arg(long, conflicts_with_all = ["model", "make_default", "token_cap"])]
     pub no_setup: bool,
 }
 
@@ -67,6 +72,32 @@ mod setup {
         pub(crate) file: std::path::PathBuf,
         /// Whether it is now the provider used when none is named.
         pub(crate) default: bool,
+        /// The token cap written with it, when one was.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub(crate) token_cap: Option<u64>,
+    }
+
+    /// Whether adding a plan's provider called `name` would stop `config`
+    /// from launching: it has a dollar budget, a plan has no price, and
+    /// nothing says that is accepted or caps the provider in tokens.
+    pub(crate) fn needs_token_cap(config: &crate::config::ActonAIConfig, name: &str) -> bool {
+        config.budget.as_ref().is_some_and(|budget| {
+            (budget.total_usd.is_some() || !budget.providers.is_empty())
+                && budget.allow_unpriced != Some(true)
+                && !budget.provider_tokens.contains_key(name)
+        })
+    }
+
+    /// The number of tokens a typed answer names. Digits, with `_` or `,`
+    /// between them if the person likes. Anything else, and zero, is no
+    /// answer.
+    pub(crate) fn tokens_typed(answer: &str) -> Option<u64> {
+        let digits: String = answer
+            .trim()
+            .chars()
+            .filter(|c| !matches!(c, '_' | ','))
+            .collect();
+        digits.parse().ok().filter(|tokens| *tokens > 0)
     }
 
     /// What the config file needs for the plan to be usable, decided from the
@@ -137,6 +168,7 @@ mod setup {
         name: &str,
         model: &str,
         make_default: bool,
+        token_cap: Option<u64>,
     ) -> Vec<crate::cli::config_file::Edit> {
         use crate::cli::config_file::Edit;
         let mut edits = vec![
@@ -145,6 +177,11 @@ mod setup {
         ];
         if make_default {
             edits.push(Edit::set(["default_provider"], name));
+        }
+        if let Some(tokens) = token_cap {
+            // TOML's integers are signed. A cap past that is past any use.
+            let tokens = i64::try_from(tokens).unwrap_or(i64::MAX);
+            edits.push(Edit::set(["budget", "provider_tokens", name], tokens));
         }
         edits
     }
@@ -171,7 +208,9 @@ mod imp {
 
 #[cfg(any(feature = "tls-ring", feature = "fips"))]
 mod imp {
-    use super::setup::{picked, provider_edits, ProviderWritten, Setup};
+    use super::setup::{
+        needs_token_cap, picked, provider_edits, tokens_typed, ProviderWritten, Setup,
+    };
     use super::{CliError, ConfigSource, LoginArgs, LogoutArgs, OutputWriter};
     use crate::actor_host::ActorHost;
     use crate::chatgpt::{ChatGpt, ChatGptError, ChatGptErrorKind, CHATGPT_USAGE_URL};
@@ -303,7 +342,7 @@ mod imp {
         use crate::cli::config_file::{self, Turns};
 
         let program = crate::cli::program_name();
-        let asked_by_name = args.model.is_some() || args.make_default;
+        let asked_by_name = args.model.is_some() || args.make_default || args.token_cap.is_some();
         let (config, loaded) = match source.load() {
             Ok(read) => read,
             Err(error) if asked_by_name => return Err(error),
@@ -381,6 +420,47 @@ mod imp {
             }
         };
 
+        // A dollar budget cannot see a plan, and a launch refuses a config
+        // where it would have to. So the provider is never written into
+        // such a file without its token cap.
+        let token_cap = match args.token_cap {
+            Some(tokens) => Some(tokens),
+            None if current.is_some() || !needs_token_cap(&config, &name) => None,
+            None if interactive => {
+                let answer = typed(format!(
+                    "\nYour config has a dollar budget, and a ChatGPT plan has no price, so \
+                     that budget cannot cover it. acton-ai will not start with such a provider \
+                     until it has a cap in tokens.\nHow many tokens may `{name}` use in all? \
+                     Type a number such as 2000000, or press Enter to leave the config as it \
+                     is: "
+                ))
+                .await;
+                match tokens_typed(&answer) {
+                    Some(tokens) => Some(tokens),
+                    None => {
+                        say(
+                            output,
+                            &format!(
+                                "The config was left as it is. To add the provider later, run \
+                                 `{program} login chatgpt --model {model} --token-cap <TOKENS>`."
+                            ),
+                        )?;
+                        return Ok(None);
+                    }
+                }
+            }
+            None => {
+                return Err(CliError::configuration(format!(
+                    "you are signed in, but the config file was left alone: it has a dollar \
+                     budget, and a ChatGPT plan has no price, so {program} would not start \
+                     with this provider in it. Run `{program} login chatgpt --model {model} \
+                     --token-cap <TOKENS>` to add it with a cap in tokens, or add these \
+                     lines yourself:\n\n[providers.{name}]\ntype = \"chatgpt\"\nmodel = \
+                     \"{model}\"\n\n[budget.provider_tokens]\n{name} = 2000000"
+                )));
+            }
+        };
+
         // The only provider is the default without a line saying so.
         let effective = config.effective_default();
         let already_default = effective == Some(name.as_str());
@@ -400,7 +480,7 @@ mod imp {
         };
 
         let file = config_file::target(loaded.as_deref())?;
-        let edits = provider_edits(&name, &model, make_default);
+        let edits = provider_edits(&name, &model, make_default, token_cap);
         let note = config_file::apply(&Turns::own(), &file, &edits).await?;
         if let Some(note) = note {
             output.status(&note)?;
@@ -410,6 +490,7 @@ mod imp {
             model,
             file,
             default: only || already_default || make_default,
+            token_cap,
         }))
     }
 
@@ -491,6 +572,11 @@ mod imp {
                     written.model,
                     written.file.display()
                 ))?;
+                if let Some(tokens) = written.token_cap {
+                    output.write_line(&format!(
+                        "It may use {tokens} tokens in all, under [budget.provider_tokens]."
+                    ))?;
+                }
                 output.write_line(&if written.default {
                     format!("Start with `{program} chat`.")
                 } else {
@@ -611,7 +697,7 @@ mod tests {
 
     #[test]
     fn the_edits_hold_a_type_and_a_model_and_never_a_secret() {
-        let edits = provider_edits("chatgpt", "gpt-a", true);
+        let edits = provider_edits("chatgpt", "gpt-a", true, None);
         let text = crate::cli::config_file::edited("", &edits).expect("the edits apply");
 
         let written: toml::Value = toml::from_str(&text).unwrap();
@@ -621,6 +707,53 @@ mod tests {
             2,
             "{text}"
         );
-        assert_eq!(provider_edits("chatgpt", "gpt-a", false).len(), 2);
+        assert_eq!(provider_edits("chatgpt", "gpt-a", false, None).len(), 2);
+    }
+
+    #[test]
+    fn a_dollar_budget_needs_a_token_cap_for_the_plan_unless_something_covers_it() {
+        let plan = "chatgpt";
+        for (toml, needed) in [
+            ("", false),
+            ("[budget]\ntotal_usd = 5.0\n", true),
+            ("[budget.providers]\nother = 1.0\n", true),
+            ("[budget]\ntotal_usd = 5.0\nallow_unpriced = true\n", false),
+            (
+                "[budget]\ntotal_usd = 5.0\n[budget.provider_tokens]\nchatgpt = 10\n",
+                false,
+            ),
+            // A token cap on another provider covers only that one.
+            (
+                "[budget]\ntotal_usd = 5.0\n[budget.provider_tokens]\nother = 10\n",
+                true,
+            ),
+            ("[budget.provider_tokens]\nother = 10\n", false),
+        ] {
+            assert_eq!(needs_token_cap(&config(toml), plan), needed, "{toml}");
+        }
+    }
+
+    #[test]
+    fn a_typed_cap_is_a_whole_number_above_zero() {
+        assert_eq!(tokens_typed("2000000\n"), Some(2_000_000));
+        assert_eq!(tokens_typed(" 2_000_000 "), Some(2_000_000));
+        assert_eq!(tokens_typed("2,000,000"), Some(2_000_000));
+        for nothing in ["", "\n", "0", "-5", "2m", "two", "1.5"] {
+            assert_eq!(tokens_typed(nothing), None, "{nothing:?}");
+        }
+    }
+
+    #[test]
+    fn the_cap_is_written_under_the_providers_own_name() {
+        let edits = provider_edits("chatgpt", "gpt-a", false, Some(2_000_000));
+        let text = crate::cli::config_file::edited("[budget]\ntotal_usd = 5.0\n", &edits)
+            .expect("the edits apply");
+
+        let written = config(&text);
+        assert!(!needs_token_cap(&written, "chatgpt"), "{text}");
+        assert_eq!(
+            written.budget.unwrap().provider_tokens["chatgpt"],
+            2_000_000
+        );
     }
 }

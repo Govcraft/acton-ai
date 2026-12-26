@@ -579,3 +579,241 @@ async fn login_with_nobody_to_ask_and_no_model_changes_no_file() {
         before
     );
 }
+
+/// A config with a dollar budget, which cannot see a plan.
+const WITH_A_DOLLAR_BUDGET: &str = "[budget]\ntotal_usd = 5.0\n\n[jobs.answer]\n\
+     system_prompt = \"Answer.\"\nmessage_template = \"Go.\"\ntools = []\n";
+
+#[tokio::test]
+async fn login_does_not_add_the_plan_to_a_config_whose_dollar_budget_would_refuse_it() {
+    let stand_in = StandIn::start("acton-ai").await;
+    let dir = project_without_the_plan(WITH_A_DOLLAR_BUDGET);
+    let file = dir.path().join(PROJECT).join("acton-ai.toml");
+
+    let (output, said) = login(
+        dir.path(),
+        &stand_in,
+        &["--json", "--model", "gpt-stand-in"],
+    )
+    .await;
+
+    assert_eq!(output.status.code(), Some(4), "{said}");
+    let message = failure(&output)["message"].as_str().unwrap().to_owned();
+    assert!(message.contains("you are signed in"), "{message}");
+    assert!(
+        message.contains("--model gpt-stand-in --token-cap <TOKENS>"),
+        "{message}"
+    );
+    assert!(
+        message.contains("[budget.provider_tokens]\nchatgpt = 2000000"),
+        "{message}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        WITH_A_DOLLAR_BUDGET
+    );
+    assert!(saved(dir.path()).contains("access-"), "the sign-in stands");
+
+    // What login declined to write is exactly what a launch refuses: the
+    // same provider, added by hand without a cap, stops the program.
+    std::fs::write(
+        &file,
+        format!(
+            "{WITH_A_DOLLAR_BUDGET}\n[providers.chatgpt]\ntype = \"chatgpt\"\n\
+             model = \"gpt-stand-in\"\n"
+        ),
+    )
+    .unwrap();
+    let refused = run(dir.path(), &stand_in, &["--json", "run-job", "answer"]).await;
+    assert!(!refused.status.success());
+    let message = failure(&refused)["message"].as_str().unwrap().to_owned();
+    assert!(message.contains("[budget.provider_tokens]"), "{message}");
+    assert_eq!(stand_in.with(|service| service.bearers.len()), 0);
+}
+
+#[tokio::test]
+async fn login_with_a_token_cap_adds_the_plan_beside_a_dollar_budget_and_it_launches() {
+    let stand_in = StandIn::start("acton-ai").await;
+    let dir = project_without_the_plan(WITH_A_DOLLAR_BUDGET);
+    let file = dir.path().join(PROJECT).join("acton-ai.toml");
+
+    let (output, said) = login(
+        dir.path(),
+        &stand_in,
+        &[
+            "--json",
+            "--model",
+            "gpt-stand-in",
+            "--token-cap",
+            "2000000",
+        ],
+    )
+    .await;
+
+    assert!(output.status.success(), "{said}\n{}", text(&output.stdout));
+    let report: Value = serde_json::from_str(text(&output.stdout).trim()).unwrap();
+    assert_eq!(report["provider"]["token_cap"], 2_000_000);
+    let after = std::fs::read_to_string(&file).unwrap();
+    let written: toml::Value = toml::from_str(&after).unwrap();
+    assert_eq!(
+        written["budget"]["provider_tokens"]["chatgpt"].as_integer(),
+        Some(2_000_000),
+        "{after}"
+    );
+    assert_eq!(written["budget"]["total_usd"].as_float(), Some(5.0));
+
+    let answer = run(dir.path(), &stand_in, &["--json", "run-job", "answer"]).await;
+    assert!(
+        answer.status.success(),
+        "{}\n{}",
+        text(&answer.stdout),
+        text(&answer.stderr)
+    );
+    assert_eq!(stand_in.with(|service| service.bearers.len()), 1);
+}
+
+/// `login chatgpt` at a terminal: the program runs under `script`, which
+/// gives it a terminal of its own, and each answer is typed once its
+/// question has been printed. Returns everything the terminal showed.
+#[cfg(target_os = "linux")]
+async fn login_at_a_terminal(dir: &Path, stand_in: &StandIn, answers: &[(&str, &str)]) -> String {
+    use tokio::io::AsyncWriteExt;
+
+    let program = format!(
+        "{} login chatgpt --no-browser",
+        env!("CARGO_BIN_EXE_acton-ai")
+    );
+    let mut command = acton(dir, stand_in, &[]);
+    let mut child = {
+        let std = command.as_std_mut();
+        let mut under = tokio::process::Command::new("script");
+        under
+            .args(["-qec", &program, "/dev/null"])
+            .current_dir(std.get_current_dir().expect("a folder"));
+        for (name, value) in std.get_envs() {
+            match value {
+                Some(value) => under.env(name, value),
+                None => under.env_remove(name),
+            };
+        }
+        under
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("`script` starts")
+    };
+    let mut keys = child.stdin.take().expect("stdin");
+    let mut screen = child.stdout.take().expect("stdout");
+    let mut shown = String::new();
+
+    // Reads the terminal until `wanted` is on it.
+    async fn until(
+        screen: &mut tokio::process::ChildStdout,
+        shown: &mut String,
+        from: usize,
+        wanted: &str,
+    ) -> usize {
+        let mut buffer = [0_u8; 4096];
+        loop {
+            if let Some(at) = shown[from..].find(wanted) {
+                return from + at + wanted.len();
+            }
+            let read = screen.read(&mut buffer).await.expect("the terminal reads");
+            assert!(read > 0, "the program ended before `{wanted}`:\n{shown}");
+            shown.push_str(&String::from_utf8_lossy(&buffer[..read]));
+        }
+    }
+
+    let start = until(&mut screen, &mut shown, 0, "http").await - "http".len();
+    let end = until(&mut screen, &mut shown, start, "\n").await;
+    browse(shown[start..end].trim()).await;
+
+    let mut from = end;
+    for (question, answer) in answers {
+        from = until(&mut screen, &mut shown, from, question).await;
+        keys.write_all(format!("{answer}\n").as_bytes())
+            .await
+            .expect("the answer is typed");
+    }
+    let mut rest = String::new();
+    screen
+        .read_to_string(&mut rest)
+        .await
+        .expect("the terminal reads");
+    shown.push_str(&rest);
+    let status = child.wait().await.expect("the program ends");
+    assert!(status.success(), "{shown}");
+    shown
+}
+
+/// Another provider and a dollar budget, so every question gets asked.
+#[cfg(target_os = "linux")]
+const EVERY_QUESTION: &str = "[providers.local]\ntype = \"ollama\"\nmodel = \"m\"\n\n\
+     [budget]\ntotal_usd = 5.0\nallow_unpriced = false\n";
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn at_a_terminal_login_asks_for_the_model_the_cap_and_the_default() {
+    let stand_in = StandIn::start("acton-ai").await;
+    let dir = project_without_the_plan(EVERY_QUESTION);
+
+    let shown = login_at_a_terminal(
+        dir.path(),
+        &stand_in,
+        &[
+            ("Type a number, or press Enter", "1"),
+            ("How many tokens may `chatgpt` use in all?", "2_000_000"),
+            ("Use it when no provider is named?", "y"),
+        ],
+    )
+    .await;
+
+    assert!(shown.contains("1. gpt-stand-in"), "{shown}");
+    assert!(
+        shown.contains("It may use 2000000 tokens in all"),
+        "{shown}"
+    );
+    let after = std::fs::read_to_string(dir.path().join(PROJECT).join("acton-ai.toml")).unwrap();
+    let written: toml::Value = toml::from_str(&after).unwrap();
+    assert_eq!(written["providers"]["local"]["model"].as_str(), Some("m"));
+    assert_eq!(written["budget"]["total_usd"].as_float(), Some(5.0));
+    assert_eq!(
+        written["providers"]["chatgpt"]["model"].as_str(),
+        Some("gpt-stand-in")
+    );
+    assert_eq!(
+        written["budget"]["provider_tokens"]["chatgpt"].as_integer(),
+        Some(2_000_000)
+    );
+    assert_eq!(written["default_provider"].as_str(), Some("chatgpt"));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn at_a_terminal_an_empty_answer_about_the_cap_leaves_the_config_alone() {
+    let stand_in = StandIn::start("acton-ai").await;
+    let dir = project_without_the_plan(EVERY_QUESTION);
+
+    let shown = login_at_a_terminal(
+        dir.path(),
+        &stand_in,
+        &[
+            ("Type a number, or press Enter", "1"),
+            ("How many tokens may `chatgpt` use in all?", ""),
+        ],
+    )
+    .await;
+
+    assert!(shown.contains("The config was left as it is"), "{shown}");
+    assert!(
+        shown.contains("--model gpt-stand-in --token-cap <TOKENS>"),
+        "{shown}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(PROJECT).join("acton-ai.toml")).unwrap(),
+        EVERY_QUESTION
+    );
+    assert!(saved(dir.path()).contains("access-"), "the sign-in stands");
+}

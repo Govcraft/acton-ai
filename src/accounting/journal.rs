@@ -381,21 +381,54 @@ async fn initialize(connection: &Connection, version: i64) -> Result<(), libsql:
             (),
         )
         .await?;
+    upgrade(connection, version).await
+}
+
+/// Brings a file's tables to this build's layout and says so in the file,
+/// as one transaction: a process that dies partway leaves the file exactly
+/// as it was, at its old layout, and the next open does it all again.
+///
+/// A column is also added only when it is missing, so a file that some
+/// other tool left half changed still opens.
+async fn upgrade(connection: &Connection, version: i64) -> Result<(), libsql::Error> {
+    let transaction = connection.transaction().await?;
     if version == 1 {
-        connection
-            .execute("ALTER TABLE spend ADD COLUMN charged_tokens INTEGER", ())
-            .await?;
-        connection
-            .execute(
-                "ALTER TABLE holds ADD COLUMN bound_tokens INTEGER NOT NULL DEFAULT 0",
-                (),
-            )
-            .await?;
+        for (table, column, definition) in [
+            ("spend", "charged_tokens", "INTEGER"),
+            ("holds", "bound_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            if !has_column(&transaction, table, column).await? {
+                transaction
+                    .execute(
+                        &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+                        (),
+                    )
+                    .await?;
+            }
+        }
     }
-    connection
+    // The version is part of the database's header and is written with
+    // the transaction, so it changes together with the columns or not at
+    // all.
+    transaction
         .execute(&format!("PRAGMA user_version = {SCHEMA_VERSION}"), ())
         .await?;
-    Ok(())
+    transaction.commit().await
+}
+
+/// Whether `table` has a column called `column`.
+async fn has_column(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+) -> Result<bool, libsql::Error> {
+    let mut rows = connection
+        .query(
+            "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2",
+            libsql::params![table, column],
+        )
+        .await?;
+    Ok(rows.next().await?.is_some())
 }
 
 /// Reads every record, oldest first.
@@ -862,14 +895,12 @@ mod tests {
         assert_eq!(reopened.records[0].tokens(), 4_200);
     }
 
-    #[tokio::test]
-    async fn a_file_of_the_layout_before_token_caps_is_upgraded_and_keeps_its_rows() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("spend.db");
-        // The tables exactly as layout 1 made them.
-        let database = libsql::Builder::new_local(&path).build().await.unwrap();
+    /// A file exactly as layout 1 made it, with one cost and one hold, and
+    /// then whatever `more` does to it.
+    async fn layout_one(path: &Path, more: &[&str]) {
+        let database = libsql::Builder::new_local(path).build().await.unwrap();
         let old = database.connect().unwrap();
-        for statement in [
+        let made = [
             "CREATE TABLE spend (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 key TEXT NOT NULL UNIQUE,
@@ -891,13 +922,77 @@ mod tests {
              VALUES ('old', 'claude', 'm',
                      '{\"input_tokens\":12,\"output_tokens\":3,\"cache_read_tokens\":0,\"cache_creation_tokens\":0}',
                      7, 1798156800000)",
-            "INSERT INTO holds VALUES ('left', 'claude', 'm', 900, 1798156800000)",
+            "INSERT INTO holds (key, provider, model, bound_microusd, placed_at_ms)
+             VALUES ('left', 'claude', 'm', 900, 1798156800000)",
             "PRAGMA user_version = 1",
-        ] {
+        ];
+        for statement in made.iter().chain(more) {
             old.execute(statement, ()).await.unwrap();
         }
-        drop(old);
+    }
+
+    #[tokio::test]
+    async fn a_file_left_half_upgraded_still_opens_and_keeps_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        // One of the two columns is there and the file still says layout 1,
+        // as a process that died between two separate statements left it.
+        layout_one(
+            &path,
+            &["ALTER TABLE spend ADD COLUMN charged_tokens INTEGER"],
+        )
+        .await;
+
+        let opened = SpendJournal::open(&path).await.unwrap();
+
+        assert_eq!(
+            opened.records,
+            [record("old", Some(7)), hold("left", 900).settled_in_full()]
+        );
+        assert_eq!(read_version(&opened.connection).await.unwrap(), 2);
+        assert!(has_column(&opened.connection, "holds", "bound_tokens")
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_that_does_not_finish_leaves_the_file_at_its_old_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        layout_one(&path, &[]).await;
+        let database = libsql::Builder::new_local(&path).build().await.unwrap();
+        let connection = database.connect().unwrap();
+
+        // Everything the upgrade does, in its transaction, which then ends
+        // without a commit, as it does when the process dies.
+        let transaction = connection.transaction().await.unwrap();
+        transaction
+            .execute("ALTER TABLE spend ADD COLUMN charged_tokens INTEGER", ())
+            .await
+            .unwrap();
+        transaction
+            .execute("PRAGMA user_version = 2", ())
+            .await
+            .unwrap();
+        transaction.rollback().await.unwrap();
+
+        assert_eq!(read_version(&connection).await.unwrap(), 1);
+        assert!(!has_column(&connection, "spend", "charged_tokens")
+            .await
+            .unwrap());
+        drop(connection);
         drop(database);
+        // And the next open does the whole upgrade.
+        let opened = SpendJournal::open(&path).await.unwrap();
+        assert_eq!(read_version(&opened.connection).await.unwrap(), 2);
+        assert_eq!(opened.records.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_file_of_the_layout_before_token_caps_is_upgraded_and_keeps_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        layout_one(&path, &[]).await;
 
         let opened = SpendJournal::open(&path).await.unwrap();
 

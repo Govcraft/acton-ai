@@ -587,9 +587,6 @@ pub enum BudgetDecision {
         /// The most this request could cost, in micro-USD.
         request_microusd: u64,
     },
-    /// The budget keeps a ledger file and a write to it failed, so spend
-    /// would be forgotten by the next process. [`decide`] never returns
-    /// this; whoever owns the file does.
     /// A provider's token cap is spent.
     TokensSpent {
         /// The provider the cap is on.
@@ -610,6 +607,9 @@ pub enum BudgetDecision {
         /// The most this request can use.
         request_tokens: u64,
     },
+    /// The budget keeps a ledger file and a write to it failed, so spend
+    /// would be forgotten by the next process. [`decide`] never returns
+    /// this; whoever owns the file does.
     LedgerUnavailable {
         /// Where the ledger file is.
         ledger: String,
@@ -959,7 +959,6 @@ impl ScopeStatus {
     }
 }
 
-/// Current spend and limits for each configured scope.
 /// Where one provider stands against its token cap.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenStatus {
@@ -989,6 +988,7 @@ impl TokenStatus {
     }
 }
 
+/// Current spend and limits for each configured scope.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetStatus {
     /// The process-wide cap and its usage, when one is configured.

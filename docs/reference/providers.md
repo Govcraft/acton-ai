@@ -75,8 +75,11 @@ At a terminal it then asks which of those models to use and adds the provider to
 ```sh
 acton-ai login chatgpt --model gpt-5.2                  # add it without being asked
 acton-ai login chatgpt --model gpt-5.2 --make-default   # and use it when no provider is named
+acton-ai login chatgpt --model gpt-5.2 --token-cap 2000000   # with a cap in tokens
 acton-ai login chatgpt --no-setup                       # sign in only
 ```
+
+A config with a dollar budget cannot cover a plan, which has no price, and acton-ai does not start with a provider its budget cannot see. So where your file has a dollar budget and no `allow_unpriced = true`, `login` does not add the provider without a [cap in tokens](#capping-a-provider-in-tokens). At a terminal it asks for one and writes it under `[budget.provider_tokens]`; press Enter and the file stays as it is. Without a terminal, `--model` alone leaves the file alone and prints the lines to add, and `--token-cap <TOKENS>` writes the provider and its cap together.
 
 Without a terminal and without `--model`, no file is changed. A model that is not on your plan is refused with the list of those that are; the sign-in stands. When a provider already uses the plan, `--model` changes its model and nothing is added. This is what ends up in the file:
 
