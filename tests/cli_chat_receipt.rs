@@ -12,7 +12,7 @@
 mod mock_llm;
 
 use mock_llm::{MockServer, Round};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -433,4 +433,120 @@ async fn records_past_the_size_limit_go_oldest_first_and_the_chat_says_so() {
     let files = records(dir.path());
     assert_eq!(files.len(), 1, "{files:?}");
     assert!(setup_of(&files[0]).starts_with("setup_"));
+}
+
+/// Sends one message with `chat -m`, with no terminal.
+async fn one_shot(dir: &Path, message: &str) -> std::process::Output {
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
+        .current_dir(dir)
+        .args(["chat", "--session", "receipts", "--create", "-m", message])
+        .env_remove("ACTON_SESSION")
+        .env_remove("ACTON_PROVIDER")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join(".config"))
+        .env("XDG_DATA_HOME", dir.join(".data"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("the binary runs")
+}
+
+/// Plays a person who opens the chat, asks for the receipt before sending
+/// anything, and leaves once it is shown.
+fn person_who_only_asks_for_the_receipt(terminal: &OwnedFd) -> Vec<u8> {
+    let send = |bytes: &[u8]| {
+        let _ = nix::unistd::write(terminal, bytes);
+    };
+    let mut drawn = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let (mut asked_for_it, mut left) = (false, false);
+    let mut told = 0;
+    while let Ok(read) = nix::unistd::read(terminal, &mut chunk) {
+        if read == 0 {
+            break;
+        }
+        drawn.extend_from_slice(&chunk[..read]);
+        let asked = drawn.windows(4).filter(|seen| seen == b"\x1b[6n").count();
+        if asked > told {
+            let row = drawn.iter().filter(|byte| **byte == b'\n').count() + 1;
+            send(format!("\x1b[{row};1R").as_bytes());
+            told = asked;
+        }
+        if !asked_for_it && contains(&drawn, b"Message the model") {
+            send(b"/receipt\r");
+            asked_for_it = true;
+        }
+        let shown = contains(&drawn, b".json") || contains(&drawn, b"on record yet");
+        if !left && asked_for_it && shown {
+            send(b"\x04");
+            left = true;
+        }
+    }
+    drawn
+}
+
+#[tokio::test]
+async fn a_one_shot_message_is_recorded_like_a_turn_of_the_chat() {
+    let server = MockServer::start(vec![Round::text("It has 15 lines.").with_usage(900, 12)]).await;
+    let dir = project(&server, "");
+
+    let output = one_shot(dir.path(), "how many lines?").await;
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "It has 15 lines."
+    );
+    let files = records(dir.path());
+    assert_eq!(files.len(), 1, "{files:?}");
+    let text = std::fs::read_to_string(&files[0]).expect("the record is read");
+    assert!(!text.contains(KEY), "the key is in the record");
+    let record: Value = serde_json::from_str(&text).expect("the record is JSON");
+    assert_eq!(record["meta"]["command"], "chat");
+    assert_eq!(record["meta"]["session"], "receipts");
+    assert_eq!(record["meta"]["status"], "completed");
+    assert_eq!(record["meta"]["input"]["stdin"], "how many lines?");
+    assert_eq!(record["meta"]["answer"]["text"], "It has 15 lines.");
+    assert!(
+        record["meta"]["setup"]["id"].is_string(),
+        "{}",
+        record["meta"]
+    );
+
+    // The chat, opened on the same conversation, shows that turn's receipt.
+    let shown = on_a_terminal(dir.path(), person_who_only_asks_for_the_receipt).await;
+    let name = files[0]
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("a file name");
+    assert!(shown.ever.contains(name), "{}", shown.ever);
+    assert!(shown.ever.contains("900 in"), "{}", shown.ever);
+}
+
+#[tokio::test]
+async fn a_one_shot_message_that_fails_leaves_its_record_and_one_told_not_to_record_leaves_none() {
+    // Every try is refused, so the turn fails.
+    let server = MockServer::start(vec![Round::server_error(); 8]).await;
+    let dir = project(&server, "");
+
+    let output = one_shot(dir.path(), "hello").await;
+
+    assert_ne!(output.status.code(), Some(0), "{output:?}");
+    let files = records(dir.path());
+    assert_eq!(files.len(), 1, "{files:?}");
+    let record: Value =
+        serde_json::from_str(&std::fs::read_to_string(&files[0]).expect("the record is read"))
+            .expect("the record is JSON");
+    assert_eq!(record["meta"]["status"], "failed");
+
+    let server = MockServer::start(vec![Round::text("hi")]).await;
+    let quiet = project(&server, "record_chat = false");
+    let output = one_shot(quiet.path(), "hello").await;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(records(quiet.path()).is_empty());
 }
