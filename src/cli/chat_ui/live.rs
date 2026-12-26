@@ -1203,18 +1203,7 @@ impl Chat<'_> {
     /// this chat's requests cost, once there are any. `None` when that is
     /// not known: a provider that answered has no price.
     async fn spend(&self) -> Option<Spend> {
-        let usage = self.ai.usage().await.ok()?;
-        if let Some(total) = usage.budget.as_ref().and_then(|budget| budget.total) {
-            return Some(Spend {
-                spent_microusd: total.spent_microusd,
-                cap_microusd: Some(total.limit_microusd),
-            });
-        }
-        let cost = usage.cost.filter(|_| usage.requests > 0)?;
-        Some(Spend {
-            spent_microusd: cost.total_microusd,
-            cap_microusd: None,
-        })
+        self.ai.usage().await.ok()?.spend()
     }
 }
 

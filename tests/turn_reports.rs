@@ -1,0 +1,482 @@
+//! Turns that report to an actor, and cancelling a turn by its id.
+//!
+//! An actor cannot wait for an answer inside a handler, so it starts a turn
+//! and is told how it went. What it may rely on is tested here:
+//!
+//! - the answer is in the conversation's history before `TurnEnded` arrives;
+//! - a `CancelTurn` sent any time after `start` returns is never lost;
+//! - `TurnEnded` follows the turn's last `StreamToken`, and none follows it.
+//!
+//! The model is a scripted server that sends its answer a word at a time,
+//! slowly, so there is a middle of an answer to act in.
+
+mod mock_llm;
+
+use acton_ai::prelude::*;
+use mock_llm::{runtime_pointed_at, MockServer, Round};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+/// Long enough for anything that is going to happen.
+const PATIENCE: Duration = Duration::from_secs(20);
+/// Long enough for a token that should not come to have come.
+const QUIET: Duration = Duration::from_millis(400);
+
+/// What the session actor was sent, in the order it handled it.
+// One of each is made per message, in a test: their sizes do not matter.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+enum Seen {
+    Token(TurnId, String),
+    Ended {
+        turn_id: TurnId,
+        result: Result<CollectedResponse, ActonAIError>,
+        /// The conversation's history as the handler found it.
+        history: Vec<Message>,
+    },
+    Finished(TurnId, TurnOutcome),
+}
+
+/// Stands in for an application's actor: it is sent tokens and endings.
+#[derive(Default)]
+struct Session {
+    seen: Option<mpsc::UnboundedSender<Seen>>,
+    conversation: Option<Conversation>,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Session")
+    }
+}
+
+impl Session {
+    fn saw(&self, seen: Seen) {
+        if let Some(log) = &self.seen {
+            let _ = log.send(seen);
+        }
+    }
+}
+
+/// Starts a session actor. `conversation` is the one whose history it reads
+/// when a turn ends.
+async fn session(
+    ai: &ActonAI,
+    conversation: Option<&Conversation>,
+) -> (ActorHandle, mpsc::UnboundedReceiver<Seen>) {
+    let (seen, log) = mpsc::unbounded_channel();
+    let mut actor = ai.runtime().clone().new_actor::<Session>();
+    actor.model.seen = Some(seen);
+    actor.model.conversation = conversation.cloned();
+
+    actor.mutate_on_sync::<StreamToken>(|actor, ctx| {
+        let token = ctx.message();
+        actor
+            .model
+            .saw(Seen::Token(token.turn_id.clone(), token.text.clone()));
+    });
+    actor.mutate_on_sync::<TurnEnded>(|actor, ctx| {
+        let ended = ctx.message();
+        let history = actor
+            .model
+            .conversation
+            .as_ref()
+            .map(Conversation::history)
+            .unwrap_or_default();
+        actor.model.saw(Seen::Ended {
+            turn_id: ended.turn_id.clone(),
+            result: ended.result.clone(),
+            history,
+        });
+    });
+    actor.mutate_on_sync::<TurnLifecycle>(|actor, ctx| {
+        if let TurnLifecycle::TurnFinished {
+            turn_id, outcome, ..
+        } = ctx.message()
+        {
+            actor.model.saw(Seen::Finished(turn_id.clone(), *outcome));
+        }
+    });
+    actor.handle().subscribe::<TurnLifecycle>().await;
+    (actor.start().await, log)
+}
+
+async fn next(log: &mut mpsc::UnboundedReceiver<Seen>) -> Seen {
+    timeout(PATIENCE, log.recv())
+        .await
+        .expect("the session hears something in time")
+        .expect("the session is still there")
+}
+
+/// Reads on until `turn` has ended. Returns its tokens joined, its result
+/// and the history its ending found.
+async fn until_ended(
+    log: &mut mpsc::UnboundedReceiver<Seen>,
+    turn: &TurnId,
+) -> (
+    String,
+    Result<CollectedResponse, ActonAIError>,
+    Vec<Message>,
+) {
+    let mut text = String::new();
+    loop {
+        match next(log).await {
+            Seen::Token(turn_id, token) if &turn_id == turn => text.push_str(&token),
+            Seen::Ended {
+                turn_id,
+                result,
+                history,
+            } if &turn_id == turn => return (text, result, history),
+            _ => {}
+        }
+    }
+}
+
+/// Whatever of `turn` arrives in the next little while.
+async fn stragglers(log: &mut mpsc::UnboundedReceiver<Seen>, turn: &TurnId) -> Vec<Seen> {
+    let mut late = Vec::new();
+    while let Ok(Some(seen)) = timeout(QUIET, log.recv()).await {
+        let about = match &seen {
+            Seen::Token(turn_id, _) | Seen::Ended { turn_id, .. } => Some(turn_id),
+            Seen::Finished(..) => None,
+        };
+        if about == Some(turn) {
+            late.push(seen);
+        }
+    }
+    late
+}
+
+/// An answer that takes about two seconds to arrive in full.
+fn slow_answer() -> Round {
+    let text = (1..=40).map(|n| format!("word{n}")).collect::<Vec<_>>();
+    Round::text_by_word(&text.join(" ")).paced(Duration::from_millis(50))
+}
+
+fn roles(history: &[Message]) -> Vec<MessageRole> {
+    history.iter().map(|message| message.role).collect()
+}
+
+fn was_cancelled(result: &Result<CollectedResponse, ActonAIError>) -> bool {
+    result.as_ref().is_err_and(ActonAIError::is_turn_cancelled)
+}
+
+#[tokio::test]
+async fn the_answer_is_in_the_history_before_the_turn_is_reported() {
+    let server = MockServer::start(vec![
+        Round::text_chunks(["The first ", "answer."]),
+        Round::text("The second answer."),
+    ])
+    .await;
+    let ai = runtime_pointed_at(&server, "turn-reports-history").await;
+    let conv = ai.conversation().build().await;
+    let (session, mut log) = session(&ai, Some(&conv)).await;
+    let options = || TurnOptions::new().report_to(&session);
+
+    let first = conv
+        .start("First question.", options())
+        .await
+        .expect("started");
+    let (streamed, result, history) = until_ended(&mut log, &first).await;
+
+    let response = result.expect("the turn answered");
+    assert_eq!(response.text, "The first answer.");
+    assert_eq!(response.turn_id, first);
+    assert_eq!(streamed, "The first answer.", "every token named its turn");
+    assert_eq!(
+        roles(&history),
+        [MessageRole::User, MessageRole::Assistant],
+        "the handler of TurnEnded already finds the answer in the history"
+    );
+
+    // So a question asked on hearing of the end goes out with the answer.
+    let second = conv
+        .start("Second question.", options())
+        .await
+        .expect("started");
+    let (_, result, _) = until_ended(&mut log, &second).await;
+    assert_eq!(result.expect("answered").text, "The second answer.");
+    let sent = &server.requests()[1]["messages"];
+    assert!(
+        sent.to_string().contains("The first answer."),
+        "the second request carries the first answer: {sent}"
+    );
+
+    ai.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_cancel_sent_the_moment_start_returns_is_never_lost() {
+    let server = MockServer::start_looping(vec![slow_answer()]).await;
+    let ai = runtime_pointed_at(&server, "turn-reports-no-lost-cancel").await;
+    let conv = ai.conversation().build().await;
+    let (session, mut log) = session(&ai, Some(&conv)).await;
+
+    // Often enough to land before the turn's actor exists, while it starts
+    // and after it has begun.
+    for round in 0..30 {
+        let started = std::time::Instant::now();
+        let turn = if round % 2 == 0 {
+            conv.start("Go on.", TurnOptions::new().report_to(&session))
+                .await
+                .expect("started")
+        } else {
+            ai.prompt("Go on.")
+                .report_to(&session)
+                .start()
+                .await
+                .expect("started")
+        };
+        ai.cancel_turn(&turn).await;
+
+        let (_, result, _) = until_ended(&mut log, &turn).await;
+        assert!(was_cancelled(&result), "round {round}: {result:?}");
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "round {round}: the turn ran on for {:?}, as if nobody had cancelled it",
+            started.elapsed()
+        );
+    }
+
+    ai.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn the_end_follows_the_last_token_and_no_token_follows_it() {
+    let server = MockServer::start_looping(vec![
+        Round::text_by_word("one two three four five").paced(Duration::from_millis(20)),
+        slow_answer(),
+    ])
+    .await;
+    let ai = runtime_pointed_at(&server, "turn-reports-order").await;
+    let conv = ai.conversation().build().await;
+    let (session, mut log) = session(&ai, Some(&conv)).await;
+    let options = || TurnOptions::new().report_to(&session);
+
+    // A turn that answers: every token, then the end.
+    let answered = conv.start("Count.", options()).await.expect("started");
+    let (streamed, result, _) = until_ended(&mut log, &answered).await;
+    assert_eq!(streamed, "one two three four five");
+    assert_eq!(result.expect("answered").text, streamed);
+    assert!(stragglers(&mut log, &answered).await.is_empty());
+
+    // A turn cancelled in the middle of its answer: some tokens, the end,
+    // and then nothing, though the model had more to say.
+    let cancelled = conv
+        .start("Count slowly.", options())
+        .await
+        .expect("started");
+    let mut heard = 0;
+    while heard < 3 {
+        if matches!(next(&mut log).await, Seen::Token(turn, _) if turn == cancelled) {
+            heard += 1;
+        }
+    }
+    ai.cancel_turn(&cancelled).await;
+    let (_, result, _) = until_ended(&mut log, &cancelled).await;
+    assert!(was_cancelled(&result), "{result:?}");
+    let late = stragglers(&mut log, &cancelled).await;
+    assert!(late.is_empty(), "after the end came {late:?}");
+
+    ai.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_cancelled_turn_leaves_the_history_a_send_that_was_dropped_leaves() {
+    let server = MockServer::start_looping(vec![slow_answer()]).await;
+    let ai = runtime_pointed_at(&server, "turn-reports-cancel-history").await;
+
+    // Cancelled by id.
+    let cancelled = ai.conversation().build().await;
+    let (session, mut log) = session(&ai, Some(&cancelled)).await;
+    let turn = cancelled
+        .start("A question.", TurnOptions::new().report_to(&session))
+        .await
+        .expect("started");
+    while !matches!(next(&mut log).await, Seen::Token(..)) {}
+    ai.cancel_turn(&turn).await;
+    let (_, result, history) = until_ended(&mut log, &turn).await;
+    assert!(was_cancelled(&result));
+
+    // Cancelled the old way: the caller stops waiting.
+    let dropped = ai.conversation().build().await;
+    let _ = timeout(Duration::from_millis(300), dropped.send("A question.")).await;
+    dropped.sync().await.expect("synced");
+
+    assert_eq!(roles(&history), [MessageRole::User]);
+    assert_eq!(roles(&history), roles(&dropped.history()));
+
+    ai.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_turn_waiting_in_line_is_cancelled_without_touching_the_history() {
+    let server = MockServer::start_looping(vec![
+        Round::text_by_word("the first answer in full").paced(Duration::from_millis(60)),
+        Round::text("never asked for"),
+    ])
+    .await;
+    let ai = runtime_pointed_at(&server, "turn-reports-in-line").await;
+    let conv = ai.conversation().build().await;
+    let (session, mut log) = session(&ai, Some(&conv)).await;
+    let options = || TurnOptions::new().report_to(&session);
+
+    let running = conv.start("First.", options()).await.expect("started");
+    let waiting = conv.start("Second.", options()).await.expect("started");
+    ai.cancel_turn(&waiting).await;
+
+    // The one in line is answered at once, ahead of the one still running.
+    let (_, result, _) = until_ended(&mut log, &waiting).await;
+    assert!(was_cancelled(&result), "{result:?}");
+    let (_, result, history) = until_ended(&mut log, &running).await;
+    assert_eq!(result.expect("answered").text, "the first answer in full");
+    assert_eq!(roles(&history), [MessageRole::User, MessageRole::Assistant]);
+
+    conv.sync().await.expect("synced");
+    assert_eq!(conv.len(), 2, "the cancelled question never joined");
+    assert_eq!(server.request_count(), 1, "and was never sent");
+
+    ai.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_cancelled_turn_is_finished_as_an_interrupted_one() {
+    let server = MockServer::start_looping(vec![slow_answer()]).await;
+    let ai = runtime_pointed_at(&server, "turn-reports-interrupted").await;
+    let conv = ai.conversation().build().await;
+    let (session, mut log) = session(&ai, Some(&conv)).await;
+
+    let turn = conv
+        .start("A question.", TurnOptions::new().report_to(&session))
+        .await
+        .expect("started");
+    while !matches!(next(&mut log).await, Seen::Token(..)) {}
+    ai.cancel_turn(&turn).await;
+
+    let outcome = loop {
+        if let Seen::Finished(turn_id, outcome) = next(&mut log).await {
+            assert_eq!(turn_id, turn);
+            break outcome;
+        }
+    };
+    assert!(
+        matches!(outcome, TurnOutcome::Interrupted),
+        "finished as {outcome:?}"
+    );
+
+    ai.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_turn_whose_actor_has_stopped_does_not_run_on_unseen() {
+    let server = MockServer::start_looping(vec![slow_answer()]).await;
+    let ai = runtime_pointed_at(&server, "turn-reports-receiver-gone").await;
+    let conv = ai.conversation().build().await;
+    let (watcher, mut watched) = session(&ai, None).await;
+    let (receiver, mut log) = session(&ai, Some(&conv)).await;
+
+    let started = std::time::Instant::now();
+    let turn = conv
+        .start("A question.", TurnOptions::new().report_to(&receiver))
+        .await
+        .expect("started");
+    while !matches!(next(&mut log).await, Seen::Token(..)) {}
+    receiver.stop().await.expect("the receiver stops");
+
+    // Nobody is told, since nobody is there. The turn itself shows it.
+    let outcome = loop {
+        if let Seen::Finished(turn_id, outcome) = next(&mut watched).await {
+            assert_eq!(turn_id, turn);
+            break outcome;
+        }
+    };
+    assert!(matches!(outcome, TurnOutcome::Interrupted), "{outcome:?}");
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "the turn ran to its end, {:?}",
+        started.elapsed()
+    );
+
+    drop(watcher);
+    ai.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_send_someone_is_waiting_on_can_be_cancelled_by_its_id() {
+    let server = MockServer::start_looping(vec![slow_answer()]).await;
+    let ai = runtime_pointed_at(&server, "turn-reports-awaited").await;
+    let conv = ai.conversation().build().await;
+
+    let turn = TurnId::new();
+    let waiting = tokio::spawn({
+        let (conv, turn) = (conv.clone(), turn.clone());
+        async move {
+            conv.send_with("A question.", TurnOptions::new().turn_id(turn))
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    ai.cancel_turn(&turn).await;
+
+    let result = timeout(PATIENCE, waiting)
+        .await
+        .expect("the send returns")
+        .expect("no panic");
+    assert!(was_cancelled(&result), "{result:?}");
+
+    // And a prompt of its own, outside any conversation.
+    let turn = TurnId::new();
+    let waiting = tokio::spawn(ai.prompt("A question.").turn_id(turn.clone()).collect());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    ai.cancel_turn(&turn).await;
+    let result = timeout(PATIENCE, waiting)
+        .await
+        .expect("collect returns")
+        .expect("no panic");
+    assert!(was_cancelled(&result), "{result:?}");
+
+    ai.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_prompt_started_for_an_actor_reports_its_tokens_then_its_end() {
+    let server = MockServer::start(vec![Round::text_chunks(["Just ", "this."])]).await;
+    let ai = runtime_pointed_at(&server, "turn-reports-prompt").await;
+    let (session, mut log) = session(&ai, None).await;
+
+    let chosen = TurnId::new();
+    let turn = ai
+        .prompt("Say it.")
+        .turn_id(chosen.clone())
+        .report_to(&session)
+        .start()
+        .await
+        .expect("started");
+    assert_eq!(turn, chosen, "a turn keeps the id it was given");
+
+    let (streamed, result, _) = until_ended(&mut log, &turn).await;
+    assert_eq!(streamed, "Just this.");
+    assert_eq!(result.expect("answered").text, "Just this.");
+    assert!(stragglers(&mut log, &turn).await.is_empty());
+
+    ai.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_turn_cannot_be_started_with_nobody_to_report_to() {
+    let server = MockServer::start(vec![]).await;
+    let ai = runtime_pointed_at(&server, "turn-reports-nobody").await;
+    let conv = ai.conversation().build().await;
+
+    let refused = conv.start("A question.", TurnOptions::new()).await;
+    assert!(refused.is_err_and(|error| error.is_configuration()));
+    let refused = ai.prompt("A question.").start().await;
+    assert!(refused.is_err_and(|error| error.is_configuration()));
+
+    conv.sync().await.expect("synced");
+    assert!(conv.is_empty(), "nothing joined the history");
+    assert_eq!(server.request_count(), 0);
+
+    ai.shutdown().await.expect("shutdown");
+}

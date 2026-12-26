@@ -78,6 +78,27 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reads a note under a label of its own. A note is cut when it is added, to
   an eighth of the conversation's context window and 16,000 bytes at most.
   A note is text: it can no longer carry an image.
+- A turn can report to an actor instead of being waited for.
+  `Conversation::start` with `TurnOptions::report_to`, and
+  `PromptBuilder::report_to` with `start`, return the turn's `TurnId` at
+  once. The actor is sent a `StreamToken` for each token and one `TurnEnded`
+  with the answer or the error, after the last token. A conversation's
+  history holds the answer before `TurnEnded` is sent. If the actor has
+  stopped when a token is due, the turn is cancelled.
+- A turn can be cancelled by its id: broadcast `CancelTurn`, or call
+  `ActonAI::cancel_turn`. It ends as a turn whose caller stopped waiting
+  does: its spend is settled and it is recorded as interrupted. Whoever
+  waited for it gets the new `ActonAIErrorKind::TurnCancelled`
+  (`ActonAIError::is_turn_cancelled`). A cancel sent any time after `start`
+  returns reaches the turn, and one for a message still waiting in a
+  conversation's line takes it out of the line.
+- `UsageSnapshot::spend` gives what has been spent and the cap it counts
+  against, the figure the chat's status row shows. `ActonAI::pricing` is now
+  public, and `ActonAI::is_priced` says whether a provider has a price.
+- `acton-ai-testkit` 0.1.1: `Round::text_chunks` and `Round::text_by_word`
+  send an answer in pieces, `.paced` waits before each stream event so a
+  test can act in the middle of an answer, and `MockServer::start_looping`
+  starts its script again instead of failing after the last round.
 - `Conversation::note` adds a user message to the history without sending
   it, for something the model should know and is not asked about. The model
   reads it with the next message.
@@ -409,6 +430,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `ActonAI::launch` no longer prints "Warning: journald logging
+  initialization failed" to stderr when the application has already
+  installed a tracing subscriber. It leaves that subscriber alone, silently,
+  and never writes to stderr itself.
+
 - Stopping a shell command stops everything it started. A turn stopped with
   Esc or Ctrl+C, a command out of time and a dropped `execute` future ended
   only the process they had started, with and without the sandbox. The
@@ -646,6 +672,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   it, and the launch says which size is in use.
 
 ### Changed
+
+- **Breaking:** `StreamToken` has a new field, `turn_id`, and is
+  `#[non_exhaustive]`. Handlers that read `text` are unchanged. Code that
+  builds one calls `StreamToken::new(turn_id, text)`.
+- The command line runs on a thread with an 8 MiB stack on every platform.
 
 - **Breaking:** `ProviderType::ollama()` returns the new
   `ProviderType::Ollama` variant, and `ProviderConfig::ollama` and

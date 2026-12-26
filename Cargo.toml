@@ -167,7 +167,7 @@ ignore = "0.4.35"
 globset = "0.4.22"
 
 [dev-dependencies]
-acton-ai-testkit = { version = "0.1.0", path = "crates/acton-ai-testkit" }
+acton-ai-testkit = { version = "0.1.1", path = "crates/acton-ai-testkit" }
 anyhow = "1.0.100"
 axum = "0.8.9"
 colored = "3.1.1"

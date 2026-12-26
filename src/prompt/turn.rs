@@ -37,12 +37,12 @@ use crate::audit::TurnAuditOutcome;
 use crate::checkpoint::CheckpointSink;
 use crate::error::ActonAIError;
 use crate::introspection::AdmissionState;
-use crate::messages::{TurnLifecycle, TurnOutcome, Usage};
+use crate::messages::{CancelTurn, TurnLifecycle, TurnOutcome, Usage};
 use crate::policy::TurnCounts;
 use crate::stream::ExecutedToolCall;
 use crate::telemetry::metrics;
 use crate::telemetry::spans::TurnSpan;
-use crate::types::CorrelationId;
+use crate::types::{CorrelationId, TurnId};
 use acton_reactive::prelude::*;
 use futures::future::BoxFuture;
 use futures::FutureExt;
@@ -105,6 +105,18 @@ struct Turns {
     closing: bool,
     /// Who is waiting to hear that nothing more is on its way here.
     asked: Option<OutboundEnvelope>,
+    /// The turns that have been handed over and have not stopped, each with
+    /// the line to its caller. Written down when a turn is handed over,
+    /// before its actor exists, so a cancel can never arrive too early.
+    open: Vec<OpenTurn>,
+}
+
+/// A turn the supervisor can still cancel.
+#[derive(Debug)]
+struct OpenTurn {
+    child: Ern,
+    turn_id: TurnId,
+    line: Line,
 }
 
 impl Turns {
@@ -133,6 +145,18 @@ impl Turns {
         self.closing && self.releasing == 0
     }
 
+    /// Tells the caller of `turn_id` that its turn was cancelled.
+    ///
+    /// The caller hangs up on hearing it, and a turn whose caller has hung
+    /// up ends as it always has: it stops what it was doing, settles what
+    /// it spent and is recorded as interrupted. A turn that is not open,
+    /// because it ended or never was, has nobody to tell.
+    fn cancel(&self, turn_id: &TurnId) {
+        for turn in self.open.iter().filter(|turn| &turn.turn_id == turn_id) {
+            turn.line.finish(Err(ActonAIError::turn_cancelled()));
+        }
+    }
+
     /// Whoever is waiting to hear that the supervisor is quiet, once it is.
     /// They are told once.
     fn take_asker_when_quiet(&mut self) -> Option<OutboundEnvelope> {
@@ -141,7 +165,12 @@ impl Turns {
 }
 
 #[acton_message]
-struct StartTurn(Parcel<Assignment>);
+struct StartTurn {
+    assignment: Parcel<Assignment>,
+    turn_id: TurnId,
+    /// The supervisor's own end of the caller's line, for a cancel.
+    line: Line,
+}
 
 /// Asks the supervisor to get ready to stop.
 ///
@@ -186,7 +215,11 @@ pub(crate) async fn start_turns(runtime: &mut ActorRuntime) -> ActorHandle {
     });
 
     turns.mutate_on_sync::<StartTurn>(|actor, ctx| {
-        let assignment = ctx.message().0.clone();
+        let StartTurn {
+            assignment,
+            turn_id,
+            line,
+        } = ctx.message().clone();
         actor.model.started += 1;
         let name = format!("turn-{}", actor.model.started);
         let config = ActorConfig::for_supervised_child(
@@ -211,12 +244,23 @@ pub(crate) async fn start_turns(runtime: &mut ActorRuntime) -> ActorHandle {
             });
         // The assignment is dropped with the failed child, which closes the
         // caller's line and fails its future.
-        if let Err(error) = started {
-            tracing::error!(%error, "could not start a turn");
+        match started {
+            Ok(child) => actor.model.open.push(OpenTurn {
+                child: child.ern().clone(),
+                turn_id,
+                line,
+            }),
+            Err(error) => tracing::error!(%error, "could not start a turn"),
         }
     });
 
+    turns.mutate_on_sync::<CancelTurn>(|actor, ctx| {
+        actor.model.cancel(&ctx.message().turn_id);
+    });
+
     turns.mutate_on_sync::<ChildTerminated>(|actor, ctx| {
+        let stopped = &ctx.message().child_id;
+        actor.model.open.retain(|turn| &turn.child != stopped);
         if actor.model.child_stopped() {
             release_and_report(actor.handle(), &ctx.message().child_id);
         }
@@ -233,6 +277,9 @@ pub(crate) async fn start_turns(runtime: &mut ActorRuntime) -> ActorHandle {
         answer_when_quiet(actor)
     });
 
+    // Before the supervisor starts, so no turn is ever handed to one that
+    // would miss a cancel.
+    turns.handle().subscribe::<CancelTurn>().await;
     turns.start().await.into()
 }
 
@@ -281,13 +328,18 @@ pub(super) async fn start_turn(
     prompt: PromptBuilder,
     line: Line,
 ) -> Result<(), ActonAIError> {
+    let turn_id = prompt.turn_id.clone().unwrap_or_default();
     turns
         .create_envelope(None)
-        .try_send(StartTurn(Parcel::new(Assignment {
-            prompt: Box::new(prompt),
-            line,
-            log: tracing::Span::current(),
-        })))
+        .try_send(StartTurn {
+            turn_id,
+            line: line.clone(),
+            assignment: Parcel::new(Assignment {
+                prompt: Box::new(prompt),
+                line,
+                log: tracing::Span::current(),
+            }),
+        })
         .await
         .map_err(|_| ActonAIError::runtime_shutdown())
 }

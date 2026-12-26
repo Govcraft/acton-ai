@@ -2,19 +2,23 @@
 //!
 //! It owns the history and applies one [`Operation`] at a time, in the order
 //! they arrived. A send takes as long as its turn does, so the turn runs off
-//! the mailbox and comes back as [`TurnEnded`]; whatever arrives meanwhile
+//! the mailbox and comes back as [`TurnOver`]; whatever arrives meanwhile
 //! waits in line behind it.
 //!
 //! ```text
-//! idle ──Send──→ running ──TurnEnded──→ idle, or on to the next in line
+//! idle ──Send──→ running ──TurnOver──→ idle, or on to the next in line
 //! ```
+//!
+//! A [`CancelTurn`] ends the running turn early or takes a waiting one out
+//! of the line. Either way the turn is answered, with an error that says it
+//! was cancelled.
 
-use super::exit_tool_definition;
+use super::{exit_tool_definition, TurnEnded};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::llm::SamplingParams;
 use crate::memory::{CompactionRecord, ContextWindow};
-use crate::messages::{Content, Message, MessageRole};
+use crate::messages::{CancelTurn, Content, Message, MessageRole};
 use crate::prompt::{BackgroundTurn, PromptBuilder, SharedToolSpec};
 use crate::stream::CollectedResponse;
 use crate::types::{ConversationId, TurnId};
@@ -23,7 +27,7 @@ use futures::future::{join_all, BoxFuture};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// Something to do to the conversation, in turn.
 #[derive(Clone, Debug)]
@@ -49,8 +53,35 @@ pub(super) struct SendTurn {
     pub(super) recorder: Option<crate::record::RunRecorder>,
     /// The id the caller chose for the turn, when it chose one.
     pub(super) turn_id: Option<TurnId>,
-    /// Where the answer goes. Closed once the caller stops waiting.
-    pub(super) caller: mpsc::Sender<Result<CollectedResponse, ActonAIError>>,
+    pub(super) asker: Asker,
+}
+
+/// Who a turn's answer goes to.
+#[derive(Clone, Debug)]
+pub(super) enum Asker {
+    /// A caller awaiting the send. Closed once it stops waiting.
+    Waiting(mpsc::Sender<Result<CollectedResponse, ActonAIError>>),
+    /// An actor, which is sent a [`TurnEnded`].
+    Actor(ActorHandle),
+}
+
+impl Asker {
+    /// Whether nobody is waiting any more. An actor is taken to be: one
+    /// that has stopped is noticed when a token cannot be delivered to it.
+    fn has_left(&self) -> bool {
+        match self {
+            Self::Waiting(caller) => caller.is_closed(),
+            Self::Actor(_) => false,
+        }
+    }
+
+    /// Resolves once nobody is waiting any more.
+    async fn left(&self) {
+        match self {
+            Self::Waiting(caller) => caller.closed().await,
+            Self::Actor(_) => std::future::pending().await,
+        }
+    }
 }
 
 /// Asks to hear back once every earlier operation has been applied.
@@ -66,7 +97,7 @@ impl Request for Settle {
 
 /// The running turn is over.
 #[derive(Clone, Debug)]
-struct TurnEnded {
+struct TurnOver {
     turn_id: TurnId,
     /// `None` when the caller stopped waiting, which cancelled the turn.
     result: Option<Result<CollectedResponse, ActonAIError>>,
@@ -92,6 +123,9 @@ pub(super) struct Dialogue {
     /// What arrived while a turn was running.
     pub(super) waiting: VecDeque<Operation>,
     pub(super) running: Option<Running>,
+    /// What actors are owed about turns that ended in this step, oldest
+    /// first. Sent before the next message is taken.
+    pub(super) reports: Vec<(ActorHandle, TurnEnded)>,
 }
 
 /// The turn a send started.
@@ -101,7 +135,9 @@ pub(super) struct Running {
     /// How many messages of the history the turn was sent, counted from its
     /// end. Fewer than all of them when the history had outgrown the window.
     sent: usize,
-    caller: mpsc::Sender<Result<CollectedResponse, ActonAIError>>,
+    asker: Asker,
+    /// Ends the turn early, as cancelled. Used once.
+    cancel: Option<oneshot::Sender<()>>,
     /// Stops the turn if the conversation goes first.
     _turn: BackgroundTurn,
 }
@@ -127,10 +163,17 @@ pub(super) async fn start(dialogue: Dialogue) -> ActorHandle {
         let operation = Operation::Acknowledge(ctx.reply_envelope());
         step(actor, |dialogue| dialogue.waiting.push_back(operation))
     });
-    conversation.mutate_on::<TurnEnded>(|actor, ctx| {
+    conversation.mutate_on::<TurnOver>(|actor, ctx| {
         let ended = ctx.message().clone();
         step(actor, |dialogue| dialogue.finish(ended))
     });
+    conversation.mutate_on::<CancelTurn>(|actor, ctx| {
+        let turn_id = ctx.message().turn_id.clone();
+        step(actor, |dialogue| dialogue.cancel(&turn_id))
+    });
+    // Before the actor starts, so it never holds a turn it could not be
+    // told to cancel.
+    conversation.handle().subscribe::<CancelTurn>().await;
     conversation.start().await
 }
 
@@ -145,10 +188,15 @@ fn step(
     };
     advance(dialogue);
     let due = dialogue.apply_waiting(&handle);
-    if due.is_empty() {
+    let reports = std::mem::take(&mut dialogue.reports);
+    if due.is_empty() && reports.is_empty() {
         return Reply::ready();
     }
     Reply::pending(async move {
+        // In the order the turns ended. The history already holds them.
+        for (receiver, ended) in reports {
+            receiver.send(ended).await;
+        }
         join_all(due.iter().map(|asker| asker.send(Settled))).await;
     })
 }
@@ -190,10 +238,10 @@ impl Dialogue {
             token_target,
             recorder,
             turn_id,
-            caller,
+            asker,
         } = send;
         // Gave up while waiting in line, so there is nobody to spend money for.
-        if caller.is_closed() {
+        if asker.has_left() {
             return;
         }
         self.change_history(|history| history.push(Message::user(content)));
@@ -201,16 +249,23 @@ impl Dialogue {
         let turn_id = turn_id.unwrap_or_default();
         let (turn, sent) = self.prompt(token_target);
         let mut turn = turn.turn_id(turn_id.clone());
+        if let Asker::Actor(receiver) = &asker {
+            turn = turn.report_to(receiver);
+        }
         if let Some(recorder) = &recorder {
             turn = turn.record(recorder);
         }
-        let (hung_up, reported_as) = (caller.clone(), turn_id.clone());
+        let (hung_up, reported_as) = (asker.clone(), turn_id.clone());
+        let (cancel, mut cancelled) = oneshot::channel();
         let turn = BackgroundTurn::start(actor, async move {
+            // Whichever branch wins, the turn's future is dropped here before
+            // anything is reported, so no token of it follows the report.
             let result = tokio::select! {
                 result = turn.collect_caught() => Some(result),
-                () = hung_up.closed() => None,
+                () = hung_up.left() => None,
+                Ok(()) = &mut cancelled => Some(Err(ActonAIError::turn_cancelled())),
             };
-            TurnEnded {
+            TurnOver {
                 turn_id: reported_as,
                 result,
             }
@@ -218,7 +273,8 @@ impl Dialogue {
         self.running = Some(Running {
             turn_id,
             sent,
-            caller,
+            asker,
+            cancel: Some(cancel),
             _turn: turn,
         });
     }
@@ -235,7 +291,7 @@ impl Dialogue {
     /// of it again. A summary that a failed or cancelled turn paid for is
     /// not kept: its record ends with the turn, and the next turn that needs
     /// one asks again.
-    fn finish(&mut self, ended: TurnEnded) {
+    fn finish(&mut self, ended: TurnOver) {
         let Some(running) = self
             .running
             .take_if(|running| running.turn_id == ended.turn_id)
@@ -252,8 +308,53 @@ impl Dialogue {
                 history.push(answer);
             });
         }
-        // Fails only when the caller has just left, or has its answer.
-        let _ = running.caller.try_send(result);
+        self.answer(running.asker, running.turn_id, result);
+    }
+
+    /// Hands a turn's result to whoever asked for it.
+    fn answer(
+        &mut self,
+        asker: Asker,
+        turn_id: TurnId,
+        result: Result<CollectedResponse, ActonAIError>,
+    ) {
+        match asker {
+            // Fails only when the caller has just left, or has its answer.
+            Asker::Waiting(caller) => drop(caller.try_send(result)),
+            Asker::Actor(receiver) => self
+                .reports
+                .push((receiver, TurnEnded::new(turn_id, result))),
+        }
+    }
+
+    /// Stops the turn `turn_id` if it is this conversation's.
+    ///
+    /// The running turn is told to end, and reports back as cancelled like
+    /// any other ending. It leaves the history what a caller that stopped
+    /// waiting leaves: the user's message without an answer. A turn still
+    /// in line is taken out before it has touched the history at all.
+    fn cancel(&mut self, turn_id: &TurnId) {
+        if let Some(running) = self
+            .running
+            .as_mut()
+            .filter(|running| &running.turn_id == turn_id)
+        {
+            if let Some(cancel) = running.cancel.take() {
+                // Fails only when the turn has just ended by itself.
+                let _ = cancel.send(());
+            }
+            return;
+        }
+        let in_line = self.waiting.iter().position(|operation| {
+            matches!(operation, Operation::Send(send) if send.turn_id.as_ref() == Some(turn_id))
+        });
+        if let Some(Operation::Send(send)) = in_line.and_then(|at| self.waiting.remove(at)) {
+            self.answer(
+                send.asker,
+                turn_id.clone(),
+                Err(ActonAIError::turn_cancelled()),
+            );
+        }
     }
 
     fn change_history(&self, change: impl FnOnce(&mut Vec<Message>)) {

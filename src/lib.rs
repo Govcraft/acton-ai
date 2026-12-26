@@ -135,7 +135,7 @@ pub mod prelude {
     pub use crate::accounting::{
         dollars_to_microusd, Budget, BudgetConfig, BudgetDecision, BudgetEvent, BudgetScope,
         BudgetStatus, CheckBudget, CostBreakdown, GetUsage, ModelPricing, ModelUsage, PricingTable,
-        ProviderUsage, ReleaseBudget, ReserveBudget, ScopeStatus, UsageSnapshot,
+        ProviderUsage, ReleaseBudget, ReserveBudget, ScopeStatus, SpendSoFar, UsageSnapshot,
         DEFAULT_WARN_AT_PERCENT,
     };
     pub use crate::actor_host::ActorHost;
@@ -157,7 +157,7 @@ pub mod prelude {
         PricingFileConfig, RateLimitFileConfig, ToolPolicyFileConfig,
     };
     pub use crate::conversation::{
-        ChatConfig, Conversation, ConversationBuilder, StreamToken, TurnOptions,
+        ChatConfig, Conversation, ConversationBuilder, StreamToken, TurnEnded, TurnOptions,
         DEFAULT_SYSTEM_PROMPT,
     };
     pub use crate::error::{ActonAIError, ActonAIErrorKind, ProviderAttempt};
