@@ -639,6 +639,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `ServerAddress::parse` refuses an address with a user name, a password or a query in it, because that is where a key would be.
 - An app that is itself an actor can send `LookAround`, `ListModels` and `CreateStarter` to `first.handle()` and get the replies in its own mailbox.
 
+`Choosing` is the state of the whole choice, for an app that shows it step by step. It holds what was found, which server was asked last and what it said, and how far the file is. It listens only to the server that was asked last, takes no provider whose key was not found, and writes one file for one choice. `first.chooser(&mut actors, notes)` starts an actor that holds one. Send it a `Choice` and draw its view:
+
+```rust
+let chooser = first.chooser(&mut actors, Notes::default()).await;
+let mut view = chooser.view();
+
+chooser.send(Choice::Look).await;
+chooser.send(Choice::AskAt("http://localhost:8080/v1".to_string())).await;
+while view.changed().await.is_ok() {
+    let now = view.borrow_and_update().clone();
+    // Draw `now.machine`, `now.server` and `now.writing`.
+}
+```
+
+A front end that is an actor can hold a `Choosing` itself, as the CLI's first run does. `choose` returns a `Todo`, whose `send` goes to `first.handle()`. Hand the replies to `found`, `listed` and `created`.
+
 ### Loading from a specific path
 
 ```rust
