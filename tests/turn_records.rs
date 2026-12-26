@@ -716,9 +716,9 @@ async fn what_goes_with_a_no_reaches_the_model_the_screen_and_the_record() {
         let messages = requests[request]["messages"].as_array().expect("messages");
         messages.last().expect("one")["content"].to_string()
     };
-    assert!(told(1).contains("act on it now"), "{}", told(1));
+    assert!(told(1).contains("Follow it now"), "{}", told(1));
     assert!(told(1).contains(words), "{}", told(1));
-    assert!(!told(2).contains("act on it now"), "{}", told(2));
+    assert!(!told(2).contains("Follow it now"), "{}", told(2));
     assert!(told(3).contains("a moment ago"), "{}", told(3));
 
     let file = kept(&records, &chat, &turn)

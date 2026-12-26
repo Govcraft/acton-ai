@@ -113,12 +113,20 @@ pub mod refusal {
         format!("The user declined this one `{tool}`{DECLINED}")
     }
 
-    /// [`declined`], and then what the person said with their no.
+    /// The person said no and wrote why, or what to do instead.
     ///
-    /// `declined` tells the model to wait for their next message. What they
-    /// wrote is that message, so this says to act on it now.
+    /// Not [`declined`] with the words behind it. That text tells the model
+    /// to wait for the person's next message, and replayed against a small
+    /// live model it did wait, and never did what they had written. With
+    /// this one it acted on their words in the same turn. Keep the wording
+    /// unless another does better in such a replay.
     pub(crate) fn declined_saying(tool: &str, words: &str) -> String {
-        format!("{}{SAID}\n\n{words}", declined(tool))
+        format!(
+            "This `{tool}` call did not run and changed nothing: the user said no to it as it \
+             was, and told you what to do instead. Their message is below. Follow it now and go \
+             on with the task, making a new, changed call where one is needed. They are asked \
+             about each call.\n\nThe user's message: {words}"
+        )
     }
 
     /// The model sent again, in the same turn, the call the person had just
@@ -197,9 +205,6 @@ pub mod refusal {
         not. Their no was for this call only: any other call may be made as usual, and they \
         are asked each time. Do not retry this one now. Answer them and wait for their next \
         message.";
-
-    const SAID: &str = " That next message is here already. They wrote it with their no, so \
-        do not wait: act on it now.";
 
     const DECLINED_ALREADY: &str = " call a moment ago, so they were not asked again and \
         it did not run. Their no stands until their next message. Answer them and wait for \
