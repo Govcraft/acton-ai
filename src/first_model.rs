@@ -67,7 +67,7 @@ use crate::error::ActonAIError;
 
 pub use address::{AddressProblem, ServerAddress};
 pub use choosing::{Asked, Choice, Chooser, Choosing, ChoosingView, Todo, Writing};
-pub(crate) use machine::key_is_set;
+pub(crate) use machine::{key_is_set, nameable};
 pub use machine::{ListedModel, Machine, Provider, Server, ServerAnswer};
 pub use starter::{CreateError, Notes, Starter};
 

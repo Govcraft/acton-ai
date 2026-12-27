@@ -11,6 +11,7 @@ use crate::limits::{self, ModelLimits};
 use crate::messages::{
     Message, MessageRole, ReasoningState, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
+use crate::models::{chats, not_listed, read_models, ListedModel, LIST_TIMEOUT};
 use crate::responses::AccessToken;
 use crate::ExtraBody;
 use async_trait::async_trait;
@@ -746,6 +747,25 @@ impl OpenAIClient {
         Ok(response.json().await.ok())
     }
 
+    /// Asks the server for every model it serves.
+    async fn fetch_models(&self) -> Result<Vec<ListedModel>, LLMError> {
+        let mut request = self.client.get(format!("{}/models", self.base_url));
+        if let Some(api_key) = &self.api_key {
+            request = request.bearer_auth(api_key.expose());
+        }
+        let response = request
+            .timeout(LIST_TIMEOUT)
+            .send()
+            .await
+            .map_err(not_listed)?;
+        if !response.status().is_success() {
+            return Err(self.parse_error_response(response).await);
+        }
+        let mut models = read_models(response, "data", "id").await?;
+        models.retain(|model| chats(&self.base_url, &model.name));
+        Ok(models)
+    }
+
     /// Asks the server what the configured model can take.
     ///
     /// The model list comes first, since gateways and vLLM state the size
@@ -1458,6 +1478,10 @@ impl LLMClient for OpenAIClient {
 
     async fn model_limits(&self) -> Option<ModelLimits> {
         self.fetch_model_limits().await
+    }
+
+    async fn available_models(&self) -> Result<Option<Vec<ListedModel>>, LLMError> {
+        self.fetch_models().await.map(Some)
     }
 
     fn provider_name(&self) -> &'static str {

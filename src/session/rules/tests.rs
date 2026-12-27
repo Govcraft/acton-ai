@@ -1,5 +1,7 @@
 use super::*;
+use crate::policy::ToolInvocation;
 use crate::shell;
+use crate::types::CorrelationId;
 use serde_json::json;
 
 /// This many seconds into a made-up day.
@@ -568,4 +570,104 @@ fn a_running_turn_takes_in_what_may_go_and_the_rest_goes_after_it() {
     assert_eq!(rules.view().queue.waiting().len(), 2);
     let next = saved(&mut rules, row);
     assert!(matches!(&next[..], [Effect::RunCommand { .. }]), "{next:?}");
+}
+
+fn call_asked(rules: &mut Rules, turn: &TurnId, ticket: u64, call: &str) {
+    let round = CorrelationId::new();
+    let call = ToolInvocation::new("bash", json!({}), call, round, turn.clone());
+    let asked = AskedCall::new(ticket, call);
+    assert_eq!(rules.apply(Event::CallAsked(asked)), []);
+}
+
+fn answers(rules: &mut Rules, ticket: u64, answer: Answers) -> Vec<Effect> {
+    let words = None;
+    rules.apply(Event::CallAnswered {
+        ticket,
+        answer,
+        words,
+    })
+}
+
+fn decided(rules: &mut Rules, turn: &TurnId, call: &str, by: DecidedBy) {
+    let (turn, call) = (turn.clone(), call.to_string());
+    assert_eq!(rules.apply(Event::CallDecided { turn, call, by }), []);
+}
+
+#[test]
+fn an_answer_says_who_let_each_of_its_calls_run() {
+    let mut rules = Rules::default();
+    let (_, effects) = submit(&mut rules, "one");
+    let (turn, ..) = asked(&effects);
+    for (at, call) in ["a", "b", "c", "d"].into_iter().enumerate() {
+        started(&mut rules, &turn, call);
+        // Nobody is asked about the last one.
+        if call != "d" {
+            call_asked(&mut rules, &turn, at as u64, call);
+        }
+    }
+    assert_eq!(rules.view().asked_calls.len(), 3);
+
+    let took = |ticket, answer| Effect::AnswerCall {
+        ticket,
+        answer,
+        words: None,
+    };
+    let always = answers(&mut rules, 0, Answers::Always);
+    assert_eq!(always, [took(0, Answers::Always)]);
+    // The desk calls that a yes.
+    decided(&mut rules, &turn, "a", DecidedBy::Person);
+    let no = answers(&mut rules, 1, Answers::No);
+    assert_eq!(no, [took(1, Answers::No)]);
+    let late = answers(&mut rules, 1, Answers::Yes);
+    assert_eq!(late, [Effect::NotOpen { ticket: 1 }]);
+    // Of "c" nothing is heard any more.
+    assert_eq!(rules.apply(Event::CallLetGo { ticket: 2 }), []);
+    assert!(rules.view().asked_calls.is_empty());
+    decided(&mut rules, &turn, "d", DecidedBy::PersonAlways);
+    end(&mut rules, &turn, Outcome::answered("done"));
+
+    let consents: Vec<_> = last_answer(&rules)
+        .tools
+        .iter()
+        .map(|tool| tool.consent)
+        .collect();
+    let expected = [
+        Consent::AlwaysAllowed,
+        Consent::Declined,
+        Consent::Unanswered,
+        Consent::AlwaysAllowed,
+    ];
+    assert_eq!(consents, expected);
+}
+
+#[test]
+fn who_let_a_call_run_may_be_heard_before_that_it_started() {
+    let mut rules = Rules::default();
+    let (_, effects) = submit(&mut rules, "one");
+    let (turn, ..) = asked(&effects);
+    decided(&mut rules, &turn, "a", DecidedBy::PersonAlways);
+    call_asked(&mut rules, &turn, 1, "b");
+    answers(&mut rules, 1, Answers::No);
+    for call in ["a", "b", "c"] {
+        started(&mut rules, &turn, call);
+    }
+    let live = rules.view().turn.expect("it runs");
+    let consents: Vec<_> = live.tools.iter().map(|tool| tool.consent).collect();
+    let expected = [Consent::AlwaysAllowed, Consent::Declined, Consent::NotAsked];
+    assert_eq!(consents, expected);
+}
+
+#[test]
+fn a_turn_that_is_being_stopped_asks_nothing() {
+    let mut rules = Rules::default();
+    let (_, effects) = submit(&mut rules, "one");
+    let (turn, ..) = asked(&effects);
+    call_asked(&mut rules, &turn, 1, "a");
+    let row = rules.view().turn.expect("it runs").row;
+    rules.apply(Event::StopRequested { row });
+    assert!(rules.view().asked_calls.is_empty());
+    call_asked(&mut rules, &turn, 2, "b");
+    assert!(rules.view().asked_calls.is_empty());
+    let late = answers(&mut rules, 2, Answers::Yes);
+    assert_eq!(late, [Effect::NotOpen { ticket: 2 }]);
 }

@@ -90,6 +90,34 @@ pub struct Put {
 }
 
 impl Put {
+    /// `text` in place of `range`, with the cursor kept at what it was at.
+    /// From inside the range it goes behind the new text.
+    pub(super) fn replacing(range: Range<usize>, text: String, cursor: usize) -> Self {
+        let cursor = if cursor <= range.start {
+            cursor
+        } else {
+            range.start + text.len() + cursor.saturating_sub(range.end)
+        };
+        Self {
+            range,
+            text,
+            cursor,
+        }
+    }
+
+    /// The change that takes this one back. `before` is the text it was
+    /// applied to, `now` the text as it is, with the cursor at byte
+    /// `cursor`: more may have been typed behind it.
+    ///
+    /// `None` when what was put there does not stand there any more.
+    #[must_use]
+    pub fn undo(&self, before: &str, now: &str, cursor: usize) -> Option<Self> {
+        let range = self.range.start..self.range.start + self.text.len();
+        let there = now.get(range.clone()) == Some(self.text.as_str());
+        let was = before.get(self.range.clone()).filter(|_| there)?;
+        Some(Self::replacing(range, was.to_string(), cursor))
+    }
+
     /// `text` with the change made.
     ///
     /// The text has to be the one the picker was last told of.

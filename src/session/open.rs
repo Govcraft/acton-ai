@@ -34,7 +34,7 @@ use crate::memory::{
     LoadSessionSettings, LoadTurnNotes, NewProjectSession, OpenProjectSession, PersistenceError,
     ReleaseSession, ResolveSession, SessionClaim, SessionInfo,
 };
-use crate::messages::{Message, MessageRole};
+use crate::messages::Message;
 use crate::types::{AgentId, ConversationId};
 use acton_reactive::prelude::*;
 use std::fmt;
@@ -521,12 +521,12 @@ async fn read(store: &ActorHandle, found: Found) -> Result<OpenedChat, OpenError
         conversation_id: found.session.conversation_id.clone(),
     };
     let history = ask(store, "load the session", request).await?.result?;
-    let added = match asked_since_an_answer(&history).len() {
+    let added = match note::asked_since_an_answer(&history).len() {
         // One question, which nothing was added to.
         0 | 1 => Vec::new(),
         _ => {
             let (said, notes) = everything(store, &found.session.conversation_id).await?;
-            added_last(&history, &note::began_a_turn(&said, &notes))
+            note::added_last(&history, &note::began_a_turn(&said, &notes))
         }
     };
     Ok(OpenedChat {
@@ -539,32 +539,6 @@ async fn read(store: &ActorHandle, found: Found) -> Result<OpenedChat, OpenError
         added,
         settings: ConversationSettings::read(settings.as_deref()),
     })
-}
-
-/// The questions at the end of `history` that no answer follows. Tool work
-/// is none.
-fn asked_since_an_answer(history: &[Message]) -> Vec<&Message> {
-    let is_answer = |message: &&Message| {
-        let calls = message.tool_calls.as_ref();
-        message.role == MessageRole::Assistant && calls.is_none_or(Vec::is_empty)
-    };
-    let mut asked: Vec<_> = history
-        .iter()
-        .rev()
-        .take_while(|message| !is_answer(message))
-        .filter(|message| note::is_question(message))
-        .collect();
-    asked.reverse();
-    asked
-}
-
-/// What was added to the last question that `began` a turn and got no
-/// answer.
-fn added_last(history: &[Message], began: &[bool]) -> Vec<Message> {
-    let asked = asked_since_an_answer(history);
-    let added = began.iter().rev().take_while(|began| !**began).count();
-    let before = asked.len().saturating_sub(added);
-    asked.into_iter().skip(before).cloned().collect()
 }
 
 #[cfg(test)]

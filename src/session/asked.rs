@@ -1,0 +1,280 @@
+//! What an open chat asks a person, and who is there to answer.
+//!
+//! A tool call that needs a yes is an [`AskedCall`] in the
+//! [`View`](super::view::View) of its chat, so every front end shows it, in
+//! whatever way it likes. Any of them answers with [`AnswerCall`]. The first
+//! answer counts, and the next one hears that the question is not open any
+//! more.
+//!
+//! Somebody has to be there to ask. A front end says so with a [`Presence`],
+//! which [`Session::attend`](super::sessions::Session::attend) gives it, and
+//! holds it for as long as a person can answer. While nobody holds one, a
+//! call that needs a yes goes to whoever staffs the
+//! [desk](crate::approval::desk) for the whole runtime, and is refused when
+//! nobody does.
+
+use super::chat::{apply, Chat, ChatSession, Doing};
+use super::rules::Event;
+use crate::approval::desk::{Answer, Answered, CallAnswered, Question as CallQuestion};
+use crate::policy::ToolInvocation;
+use crate::prompt::BackgroundTurn;
+use crate::types::TurnId;
+use acton_reactive::prelude::*;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::watch;
+
+/// A tool call that waits for the person's yes.
+///
+/// [`call_parts`](crate::approval::call_parts) splits the tool and its
+/// arguments into what a person has to read before they answer.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct AskedCall {
+    /// Names the question in the answer.
+    pub ticket: u64,
+    /// The turn that made the call. It is not the one the chat runs when an
+    /// agent asks that was given a part of it.
+    pub turn: TurnId,
+    /// The model's name for the call: the same as
+    /// [`Tool::call`](super::note::Tool::call) in the answer of that turn.
+    pub call: String,
+    /// The tool.
+    pub tool: String,
+    /// What the model called it with. A call that changes a remembered fact
+    /// also says what the fact reads now.
+    pub arguments: Arc<Value>,
+    /// The agent whose turn asks. `None` when it is the chat's own model.
+    pub agent: Option<String>,
+    /// The turn that gave the agent its part.
+    pub delegated_by: Option<TurnId>,
+}
+
+impl AskedCall {
+    pub(super) fn new(ticket: u64, call: ToolInvocation) -> Self {
+        Self {
+            ticket,
+            turn: call.turn_id,
+            call: call.tool_call_id,
+            tool: call.tool_name,
+            arguments: Arc::new(call.arguments),
+            agent: call.agent,
+            delegated_by: call.delegated_by,
+        }
+    }
+}
+
+/// Somebody is there who can answer.
+///
+/// Each front end holds its own for as long as its person can. When the last
+/// one is dropped, the questions that are open are refused, and the model is
+/// told that nobody could be asked.
+#[derive(Debug)]
+#[must_use = "nobody is there any more once it is dropped"]
+pub struct Presence {
+    _held: watch::Receiver<()>,
+}
+
+impl Presence {
+    pub(super) fn of(people: &watch::Sender<()>) -> Self {
+        Self {
+            _held: people.subscribe(),
+        }
+    }
+}
+
+/// To the session: the person's answer to an [`AskedCall`].
+///
+/// The answer to it is [`AnswerTaken`].
+#[acton_message]
+pub struct AnswerCall {
+    ticket: u64,
+    answer: Answer,
+    words: Option<String>,
+}
+
+impl AnswerCall {
+    /// This answer to the question `ticket`.
+    #[must_use]
+    pub const fn new(ticket: u64, answer: Answer) -> Self {
+        Self {
+            ticket,
+            answer,
+            words: None,
+        }
+    }
+
+    /// Adds what the person wrote with a no, for the model to act on. See
+    /// [`Answered::saying`].
+    #[must_use]
+    pub fn saying(mut self, words: impl Into<String>) -> Self {
+        self.words = Some(words.into());
+        self
+    }
+}
+
+/// Reply to [`AnswerCall`].
+#[acton_message]
+pub struct AnswerTaken {
+    /// Whether the question was open. `false` when somebody else answered
+    /// it first, or its turn was stopped.
+    pub taken: bool,
+}
+
+impl Request for AnswerCall {
+    type Response = AnswerTaken;
+}
+
+/// To the session: there is a new [`Presence`].
+#[acton_message]
+pub(super) struct Attend;
+
+/// Reply to [`Attend`]: questions go to the session now.
+#[acton_message]
+pub(super) struct Attended;
+
+impl Request for Attend {
+    type Response = Attended;
+}
+
+/// To itself: there was a moment with no [`Presence`].
+#[acton_message]
+struct NobodyLeft;
+
+/// To itself: nobody waits for the answer to this question any more.
+#[acton_message]
+struct CallLetGo {
+    ticket: u64,
+}
+
+/// What a run of the actor holds to have the person asked.
+#[derive(Debug, Default)]
+pub(super) struct Asking {
+    /// While it is there, the desk puts the chat's questions to this actor.
+    staffed: Option<watch::Sender<()>>,
+    /// Waits for the last [`Presence`] to go.
+    watching: Option<BackgroundTurn>,
+    /// The questions the desk has open, by their tickets.
+    calls: HashMap<u64, OpenCall>,
+}
+
+#[derive(Debug)]
+struct OpenCall {
+    desk: OutboundEnvelope,
+    /// Waits for the call to be let go of.
+    _watching: BackgroundTurn,
+}
+
+impl Asking {
+    /// Sends the person's answer to the desk.
+    pub(super) fn answer(&mut self, answered: Answered, doing: &mut Doing) {
+        if let Some(open) = self.calls.remove(&answered.ticket) {
+            doing.then(async move { open.desk.send(answered).await });
+        }
+    }
+}
+
+pub(super) fn handlers(chat: &mut ManagedActor<Idle, ChatSession>) {
+    chat.mutate_on::<Attend>(|actor, ctx| {
+        let mut doing = Doing::default();
+        staff(actor, &mut doing);
+        let asker = ctx.reply_envelope();
+        doing.then(async move { asker.send(Attended).await });
+        doing.all()
+    });
+    chat.mutate_on::<NobodyLeft>(|actor, _| {
+        actor.model.asking_person.watching = None;
+        let mut doing = Doing::default();
+        // Somebody may have come since.
+        staff(actor, &mut doing);
+        doing.all()
+    });
+    chat.mutate_on::<CallQuestion>(|actor, ctx| {
+        let CallQuestion {
+            ticket,
+            invocation,
+            mut leash,
+            ..
+        } = ctx.message().clone();
+        let gone = async move {
+            // It says nothing by its value, only by closing.
+            while leash.changed().await.is_ok() {}
+            CallLetGo { ticket }
+        };
+        let open = OpenCall {
+            desk: ctx.reply_envelope(),
+            _watching: BackgroundTurn::start(actor.handle(), gone),
+        };
+        actor.model.asking_person.calls.insert(ticket, open);
+        let asked = AskedCall::new(ticket, invocation);
+        apply(actor, |_| Event::CallAsked(asked)).0.all()
+    });
+    chat.mutate_on::<CallLetGo>(|actor, ctx| {
+        let ticket = ctx.message().ticket;
+        actor.model.asking_person.calls.remove(&ticket);
+        apply(actor, |_| Event::CallLetGo { ticket }).0.all()
+    });
+    chat.mutate_on::<AnswerCall>(|actor, ctx| {
+        let AnswerCall {
+            ticket,
+            answer,
+            words,
+        } = ctx.message().clone();
+        let answered = |_| Event::CallAnswered {
+            ticket,
+            answer,
+            words,
+        };
+        let (mut doing, heard) = apply(actor, answered);
+        let asker = ctx.reply_envelope();
+        let taken = !heard.not_open;
+        doing.then(async move { asker.send(AnswerTaken { taken }).await });
+        doing.all()
+    });
+    // Everybody hears of every chat's answers.
+    chat.mutate_on::<CallAnswered>(|actor, ctx| {
+        let decided = ctx.message();
+        if decided.conversation.as_ref() != Some(actor.model.setup().conversation.id()) {
+            return Reply::ready();
+        }
+        let decided = decided.clone();
+        let decided = |_| Event::CallDecided {
+            turn: decided.turn,
+            call: decided.call,
+            by: decided.by,
+        };
+        apply(actor, decided).0.all()
+    });
+}
+
+/// Has the desk put the chat's questions to this actor while somebody is
+/// there, and not a moment longer.
+pub(super) fn staff(actor: &mut Chat, doing: &mut Doing) {
+    let setup = actor.model.setup();
+    let me = actor.handle().clone();
+    let asking = &mut actor.model.asking_person;
+    if setup.people.receiver_count() == 0 {
+        asking.staffed = None;
+        return;
+    }
+    if asking.watching.is_none() {
+        let people = setup.people.clone();
+        let gone = async move {
+            people.closed().await;
+            NobodyLeft
+        };
+        asking.watching = Some(BackgroundTurn::start(&me, gone));
+    }
+    if asking.staffed.is_some() {
+        return;
+    }
+    let (staffed, leash) = watch::channel(());
+    asking.staffed = Some(staffed);
+    if let Some(desk) = setup.ai.approvals().cloned() {
+        doing.then(async move {
+            desk.staff_conversation(setup.conversation.id(), &me, leash)
+                .await;
+        });
+    }
+}

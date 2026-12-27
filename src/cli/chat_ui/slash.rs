@@ -151,8 +151,9 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      /settings NAME VALUE [--session]\n  \
      \x20                 change one and save it, or keep it to this session.\n  \
      \x20                 What loosens safety is saved only with --save\n  \
-     /model            choose another of your configured models\n  \
-     /model NAME       move this session to it, from your next message\n  \
+     /model            choose another model of your providers\n  \
+     /model NAME       move this session to it, from your next message.\n  \
+     \x20                 PROVIDER/MODEL adds one you haven't configured\n  \
      /receipt          show what the last turn took and where its record is.\n  \
      \x20                 The oldest records are removed past a size limit.\n  \
      /agents           read this project's AGENTS.md files again, and use them\n  \
@@ -177,6 +178,8 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      Tab               complete a command. At a question about a call: say\n  \
      \x20                 no, and what to do instead\n  \
      Alt+Enter, Ctrl+J start a new line in the message\n  \
+     Ctrl+Z            put back the path of a picture that was dropped on\n  \
+     \x20                 the window, so that it is only text\n  \
      Ctrl+C            stop the answer in progress\n  \
      Ctrl+O            open the whole output of a command, or all of\n  \
      \x20                 what a question is about, and close it\n  \

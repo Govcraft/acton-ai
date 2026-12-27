@@ -227,7 +227,7 @@ pub async fn execute<'a>(
         }
     }
 
-    let provider = serde_json::to_value(ProviderMeta::of(&plan.rt, plan.provider.as_deref()))
+    let provider = serde_json::to_value(ProviderMeta::of(&plan.rt, plan.rules.provider.as_deref()))
         .unwrap_or_default();
     let sampling = sampling_asked_for(&plan);
     let ids: Vec<String> = cases.iter().map(|case| case.id.clone()).collect();

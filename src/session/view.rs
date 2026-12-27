@@ -9,6 +9,7 @@
 //! it runs goes only to the front end that started it. The others see that
 //! it runs, and what it printed once it is over, in the row it leaves.
 
+use super::asked::AskedCall;
 use super::note::Tool;
 use super::row::{Added, Row, RowId, What};
 use crate::clock::EventTime;
@@ -31,6 +32,8 @@ pub struct View {
     /// becomes a row. One that goes into the running turn becomes part of
     /// its answer: see [`RunningTurn::added`].
     pub queue: MessageQueue<RowId>,
+    /// The tool calls that wait for the person's yes, oldest first.
+    pub asked_calls: Arc<[AskedCall]>,
     /// What is not in the store yet.
     pub unsaved: Unsaved,
     /// Whether the chat is closing. Nothing new is taken then.

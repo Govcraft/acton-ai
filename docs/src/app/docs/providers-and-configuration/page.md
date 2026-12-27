@@ -437,6 +437,8 @@ acton-ai chat --message "What is in this screenshot?" --image screen.png
 acton-ai run-job review --image before.png --image after.png --record runs/ < notes.txt
 ```
 
+In an interactive chat, name an image with `@`, as in `@docs/shot.png`, or drop its file on the terminal. The chat puts a mention in the place of the path the terminal pastes, and sends that image from wherever it is. Ctrl+Z puts the path back as text. In a command that starts with `!` or `/` a dropped path stays a path.
+
 ### Images and limits
 
 - **Context window.** The conversation's token estimate counts each image as 1,600 tokens, whatever its size. Providers charge by pixel dimensions, which the runtime does not read. The figure suits a typical image on older models and is low for large images on newer ones: Claude 4.7 and later can use up to 4,784 tokens for one image. Raise it with `CharRatioEstimator::default().with_image_tokens(n)` or `TiktokenEstimator::with_image_tokens` if you send large images to those models.

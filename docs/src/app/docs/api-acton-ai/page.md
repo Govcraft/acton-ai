@@ -192,6 +192,33 @@ conversation.set_provider(&added.name).await?;
 
 An actor sends `AddModel::new(provider, model, Caller::Person)` to `provider_registry()` instead and handles the `ModelAdded` that comes back. `ModelAdded::Added` carries notices to show, and `Refused` says why. The model behind a conversation is refused: `Caller::Model` can't add one. Every model that joins is announced with a `ProvidersChanged`, so a list of models on a screen can be drawn again. A provider whose client the application supplied takes no further models.
 
+#### `list_models()` {% #list-models %}
+
+```rust
+pub async fn list_models(&self, provider: &str) -> Result<ProviderModels, ActonAIError>
+```
+
+Asks a provider's service which models it has, for a person to pick from. Call it when the person opens the list: the service is asked each time, with the provider's key or sign-in, and never at a launch.
+
+```rust
+let answer = ai.list_models("claude").await?;
+match &answer.listed {
+    Ok(list) => {
+        let running = ai.providers();
+        for model in list.not_added(&answer.provider, &running) {
+            println!("{}", model.name);
+        }
+    }
+    Err(none) => println!("{}", none.why),
+}
+```
+
+- **The list.** A `ModelList` has the `models`, `at`, the time the service gave them, and `from`, where the service is. A `ListedModel` has a `name`, which `add_model()` takes, and where the service says so a `label` for people and its size on disk in `bytes`. Models known to be for other work, such as embeddings, are left out. `not_added()` leaves out those the runtime has already.
+- **No list.** A `NotListed` has `why`, a sentence to show as it is, a `remedy` when there is something to do about it, and `last`, the last list the service gave in this run. An error is returned only when there is no such provider or the runtime has ended.
+- **Which services.** Anthropic, OpenAI, a ChatGPT plan, Ollama, and servers with OpenAI's `/v1/models`. A client of your own implements `LLMClient::available_models()`.
+
+An actor sends `ListProviderModels::new(provider)` to `provider_registry()` and handles the `ProviderModels` that comes back.
+
 #### `settings()`
 
 ```rust
@@ -820,6 +847,7 @@ conversation.send(ready.content).await?;
 - **Left out:** what git ignores, cache folders, links to folders, and whatever the file tools refuse. A file that an ignore rule matches is left out even if git tracks it. The person can still type its path.
 - **Only the path is sent.** The model reads the file with its tools. A picture goes along as a picture, up to 20 MB, and `left_out` names each one that did not with the reason. A name with no file behind it stays text.
 - **A picture that is pasted, dropped or chosen in a dialog** goes along with `PrepareMessage::attach`, as bytes or as a file anywhere on the disk, and gets the same checks. For a file in the project, `mention_of` writes the mention to put into the text instead.
+- **A picture that arrives as the path of its file**, which is what a terminal pastes when one is dropped on it: `ReadPaste::new(pasted)` gives the question to ask `ProjectFiles`, or `None` for a paste that can't be a path. `PasteRead::put` then puts a mention in the place of the paste, and `Put::undo` takes that back. All of the paste has to be the full paths of pictures that are there, quoted, escaped, as `file://` addresses or as they are; anything else stays text. From then on a message may name these pictures wherever they are, and no other file beside them.
 - **Whether the model takes pictures** isn't known here. A provider refuses a message with a picture that its model can't take. Send it with `TurnOptions::leave_out_refused_images()` and the turn goes on without the refused ones; `CollectedResponse::images_left_out` names them, so tell the person.
 
 ## When to call a person back

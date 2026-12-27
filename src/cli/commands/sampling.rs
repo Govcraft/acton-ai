@@ -1,5 +1,4 @@
 //! Per-invocation model settings common to chat and jobs.
-use crate::config::ActonAIConfig;
 use crate::llm::{ExtraBody, ReasoningEffort, SamplingParams};
 use serde::de::value::{Error, StrDeserializer};
 use serde::Deserialize;
@@ -71,30 +70,5 @@ impl SamplingArgs {
             extra_body: fields.cloned().unwrap_or_default(),
             ..SamplingParams::default()
         }
-    }
-}
-
-/// A completion limit is captured when the HTTP client and context reserve
-/// are built. Override only this invocation's selected endpoint and its
-/// direct failovers, leaving context window sizes and other endpoints alone.
-pub(super) fn apply_completion_limit(
-    config: &mut ActonAIConfig,
-    provider: Option<&str>,
-    limit: Option<u32>,
-) {
-    let Some(limit) = limit else { return };
-    let Some(name) = provider
-        .or_else(|| config.effective_default())
-        .map(str::to_owned)
-    else {
-        // Launch reports ambiguous defaults and unknown provider names.
-        return;
-    };
-    let Some(selected) = config.provider_named(&name) else {
-        return;
-    };
-    config.limit_answers(&name, limit);
-    for backup in &selected.failover {
-        config.limit_answers(backup, limit);
     }
 }

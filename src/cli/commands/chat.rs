@@ -5,7 +5,7 @@
 //! `--skill-dir` flag that loads agent skills into the runtime; the model
 //! can then discover them via `list_skills` / `activate_skill`.
 
-use super::sampling::{apply_completion_limit, SamplingArgs};
+use super::sampling::SamplingArgs;
 use crate::cli::chat_changes::ChatChanges;
 use crate::cli::chat_records::ChatRecords;
 use crate::cli::chat_session::{self, SessionChoice};
@@ -158,7 +158,7 @@ pub async fn execute<'a>(
         }
         (config, _, config_file) = CliRuntime::load_config(source)?;
     }
-    apply_completion_limit(&mut config, provider_override, args.sampling.max_tokens);
+    config.limit_answers_of(provider_override, args.sampling.max_tokens);
 
     // What `/settings` lists: the configuration as this chat runs with it,
     // and which of its values the file holds. Only a chat with a person in
@@ -327,9 +327,9 @@ pub async fn execute<'a>(
         // Nothing is sent there on the strength of a default.
         OpensOn::AskFirst { gone, host } => {
             let program = crate::cli::program_name();
+            let gone = gone_provider(gone, &rt.ai.providers());
             return Err(CliError::configuration(format!(
-                "session '{}' was on the provider '{gone}', which the configuration no longer \
-                 has. The default provider, '{default}', would send this conversation to \
+                "session '{}' was on {gone}. The default provider, '{default}', would send this conversation to \
                  {host}, and until now it stayed on this machine or your own network. Nothing \
                  was sent. Name the provider to use: `{program} chat --session {} --provider \
                  NAME`. `/model NAME` in the chat then keeps the session there.",
@@ -337,8 +337,8 @@ pub async fn execute<'a>(
             )));
         }
         OpensOn::DefaultInstead { gone } => Some(format!(
-            "This session was on the provider '{gone}', which the configuration no longer \
-             has. It is on '{default}' now."
+            "This session was on {}. It is on '{default}' now.",
+            gone_provider(gone, &rt.ai.providers())
         )),
         _ => None,
     };
@@ -880,15 +880,7 @@ pub async fn execute<'a>(
                         rt.ai.sandbox_config().is_some(),
                         allowlist,
                     )
-                    .with_models(
-                        rt.ai
-                            .provider_names()
-                            .map(|name| {
-                                let model = rt.ai.provider_model(&name);
-                                (name.clone(), model.unwrap_or(name))
-                            })
-                            .collect(),
-                    )
+                    .with_providers_of(rt.ai.clone())
                 }),
                 facts: crate::cli::chat_ui::Facts {
                     session: session_name.clone(),
@@ -1067,6 +1059,22 @@ async fn finish_record(
 
 fn not_kept(why: &str) -> String {
     format!("This turn's record was not kept: {why}")
+}
+
+/// What a session was on that is not there now, as the end of a sentence. A
+/// model that was picked and never saved was not taken out by anyone.
+fn gone_provider(gone: &str, providers: &[crate::providers::ProviderInfo]) -> String {
+    let model = providers
+        .iter()
+        .filter_map(|one| gone.strip_prefix(one.service.as_str())?.strip_prefix('/'))
+        .min_by_key(|model| model.len());
+    match model {
+        Some(model) => format!(
+            "the model '{model}', which is not in your configuration. `/model {gone}` in the \
+             chat moves it there again and adds the model"
+        ),
+        None => format!("the provider '{gone}', which the configuration no longer has"),
+    }
 }
 
 #[cfg(test)]

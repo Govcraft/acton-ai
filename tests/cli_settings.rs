@@ -685,6 +685,67 @@ mod in_a_chat {
         assert_eq!(first.requests().len(), 2);
     }
 
+    /// `/model` also offers what the provider's service has. Choosing one
+    /// moves the chat to it and adds it to the file, which is how the
+    /// session finds it again.
+    #[tokio::test]
+    async fn a_model_the_service_offers_is_picked_from_the_list() {
+        static STEPS: &[Step] = &[
+            Step {
+                after: "Message the model",
+                typed: &[b"/model\r"],
+            },
+            Step {
+                after: "local/bigger",
+                typed: &[b"\x1b[F", b"\r"],
+            },
+            Step {
+                after: "local → local/bigger",
+                typed: &[b"one\r"],
+            },
+            Step {
+                after: "from the bigger",
+                typed: &[b"\x03", b"\x04"],
+            },
+        ];
+        let rounds = vec![
+            Round::text("from the bigger"),
+            Round::text("from the bigger again"),
+        ];
+        let models = ["scripted", "text-embedding-small", "bigger"];
+        let server = MockServer::start_with_models(rounds, &models).await;
+        let dir = project(&server);
+
+        let drawn = played(dir.path(), STEPS).await;
+        assert_eq!(server.models_requested(), ["bigger"], "{drawn}");
+        assert!(drawn.contains("The model was added to"), "{drawn}");
+        let after = config(dir.path());
+        assert!(after.contains("bigger"), "{after}");
+        assert!(after.contains("default_provider = \"local\""), "{after}");
+
+        let later = invoke(dir.path(), &["chat", "--session", "settings", "-m", "two"]).await;
+        assert!(later.status.success(), "{later:?}");
+        assert_eq!(server.models_requested(), ["bigger", "bigger"]);
+
+        // Out of the file again, it is not there to go back to.
+        let without: String = after
+            .lines()
+            .filter(|line| !line.contains("bigger"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        std::fs::write(dir.path().join("acton-ai.toml"), without).expect("config is written");
+        let gone = invoke(
+            dir.path(),
+            &["chat", "--session", "settings", "-m", "three"],
+        )
+        .await;
+        let noted = String::from_utf8_lossy(&gone.stderr);
+        assert!(
+            noted.contains("was on the model 'bigger', which is not in your configuration"),
+            "{noted}"
+        );
+    }
+
     /// A chat started with `--config` in a folder that has a config file of
     /// its own. Asked where its config file is, the model looks it up, with
     /// no question to the person, and is told the file the chat runs on,

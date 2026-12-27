@@ -96,6 +96,35 @@ impl Screen {
             }
         }
         self.settings.panel = Some(Panel::new(sheet, open));
+        self.ask_for_models();
+    }
+
+    /// Has the providers' services asked for their models when the panel
+    /// has just opened the list of providers.
+    fn ask_for_models(&mut self) {
+        if self
+            .settings
+            .panel
+            .as_mut()
+            .is_some_and(Panel::wants_models)
+        {
+            self.effects.push(Effect::Settings(Ask::Models));
+        }
+    }
+
+    /// These services were asked for their models.
+    pub(crate) fn models_asked(&mut self, services: Vec<(String, String)>) {
+        if let Some(panel) = self.settings.panel.as_mut() {
+            panel.asked(services);
+        }
+    }
+
+    /// A service said which models it has. Where the list is not open any
+    /// more, nobody is waiting for it.
+    pub(crate) fn models_offered(&mut self, offer: &settings_view::Offer) {
+        if let Some(panel) = self.settings.panel.as_mut() {
+            panel.offered(offer);
+        }
     }
 
     /// The keeper answered a change.
@@ -154,7 +183,7 @@ impl Screen {
     pub(super) fn settings_key(&mut self, key: KeyEvent) -> bool {
         if let Some(panel) = self.settings.panel.as_mut() {
             match panel.key(key) {
-                Did::Stay => {}
+                Did::Stay => self.ask_for_models(),
                 Did::Close => {
                     self.settings.panel = None;
                     self.settings_closed();

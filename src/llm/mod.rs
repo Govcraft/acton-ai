@@ -12,7 +12,7 @@ mod streaming;
 pub use acton_llm::{
     async_trait, AnthropicClient, CircuitBreakerConfig, ClientRequest, ExtraBody, JsonSchemaFormat,
     LLMClient, LLMClientResponse, LLMError, LLMErrorKind, LLMEventStream, LLMStreamEvent,
-    ModelLimits, OllamaClient, OpenAIClient, OpenAiApi, ProviderConfig, ProviderType,
+    ListedModel, ModelLimits, OllamaClient, OpenAIClient, OpenAiApi, ProviderConfig, ProviderType,
     RateLimitConfig, ReasoningEffort, ReasoningField, ResponseFormat, RetryConfig, SamplingParams,
     WindowSettlement, DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
 };

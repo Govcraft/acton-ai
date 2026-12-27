@@ -48,7 +48,9 @@ use crate::facade::ActonAI;
 use crate::memory::{
     claims_a_change_it_did_not_make, note, note::Noted, ContextWindow, MEMORY_UNCHANGED_NOTE,
 };
-use crate::mention::{FilesFound, FindFiles, Looking, ProjectFiles, StopFinding};
+use crate::mention::{
+    FilesFound, FindFiles, Looking, PasteRead, ProjectFiles, ReadPaste, StopFinding,
+};
 use crate::messages::{
     Content, LLMStreamEnd, LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message,
     PlanUpdated, TurnLifecycle,
@@ -70,7 +72,7 @@ use super::composer::load_history;
 use super::painter::Painter;
 use super::receipt::{Brief, Plans, Receipt, Spend};
 use super::screen::{Effect, Ended, Facts, Screen, FILES_SHOWN, TICK};
-use super::settings_view::{self, Ask};
+use super::settings_view::{self, Ask, Offer};
 use super::text::{Line, Tone};
 use super::{
     agents_md::{AgentsDesk, FileQuestion, Said, NOT_USED, NO_FILES},
@@ -83,7 +85,9 @@ use crate::cli::settings::keeper::{
 };
 use crate::cli::settings::Sheet;
 use crate::cli::typed::{self, TypedJustNow};
+use crate::clock::EventTime;
 use crate::config::ConfigFileInvalid;
+use crate::facade::{ListProviderModels, ProviderModels};
 
 /// How many signals from the screen the loop may have unread. One message
 /// is out at a time, so this only bounds repeated presses of a key.
@@ -136,6 +140,8 @@ struct LiveScreen {
     opening: Option<String>,
     /// What the screen has for the settings keeper that is not sent yet.
     to_ask: Vec<Ask>,
+    /// The providers whose services are to be asked for their models.
+    to_list: Vec<String>,
     /// Who lists the project's files for `@`.
     files: Option<ActorHandle>,
     /// Messages that wait for a pause of the turn, as they will go in, with
@@ -144,6 +150,8 @@ struct LiveScreen {
     /// What the screen has for them that is not sent yet. Only the newest
     /// question matters.
     to_find: Option<Looking>,
+    /// Pastes to ask it about.
+    to_read: Vec<ReadPaste>,
     /// Where the loop waits for the end of the person's running command.
     command_over: Option<mpsc::Sender<CommandEnded>>,
     /// Where the loop waits to hear about each instruction file on screen.
@@ -183,9 +191,11 @@ impl Default for LiveScreen {
             settings: None,
             opening: None,
             to_ask: Vec::new(),
+            to_list: Vec::new(),
             files: None,
             read_ahead: HashMap::new(),
             to_find: None,
+            to_read: Vec::new(),
             command_over: None,
             about_files: HashMap::new(),
             files_asked: 0,
@@ -203,8 +213,12 @@ struct Mail {
     /// What to ask the settings keeper, and the envelope its answer comes
     /// back to this actor in.
     asks: Vec<(OutboundEnvelope, Ask)>,
+    /// Which providers' models to ask the registry for, in the same way.
+    lists: Vec<(OutboundEnvelope, ListProviderModels)>,
     /// What to ask whoever lists the project's files.
     find: Option<(ActorHandle, Looking)>,
+    /// Pastes to ask it about, and the envelope its answers come back in.
+    pastes: Option<(OutboundEnvelope, Vec<ReadPaste>)>,
     /// What the person sent, for the actor that keeps it.
     typed: Option<(ActorHandle, Vec<String>)>,
     /// What happened, for the actor that decides when to call the person
@@ -241,13 +255,23 @@ impl Mail {
                 _ => {}
             }
         }
+        if let Some((files, pastes)) = self.pastes {
+            for paste in pastes {
+                files.send(paste).await;
+            }
+        }
         for (keeper, ask) in self.asks {
             match ask {
                 Ask::Look { .. } => keeper.send(Look).await,
                 Ask::Change(change) => keeper.send(change).await,
                 Ask::Confirm(ticket) => keeper.send(Confirm { ticket }).await,
                 Ask::Withdraw(ticket) => keeper.send(Withdraw { ticket }).await,
+                // Kept apart: the registry answers it, not the keeper.
+                Ask::Models => {}
             }
+        }
+        for (registry, wanted) in self.lists {
+            registry.send(wanted).await;
         }
     }
 }
@@ -287,6 +311,16 @@ impl LiveScreen {
                         let _ = loops.try_send(said);
                     }
                 }
+                Effect::Settings(Ask::Models) => {
+                    // Each service is asked once, whatever the number of
+                    // its models here. It answers this screen.
+                    let ai = self.settings.as_ref().and_then(|desk| desk.ai.as_ref());
+                    let services = ai.map(|ai| settings_view::services(&ai.providers()));
+                    let services = services.unwrap_or_default();
+                    let names = services.iter().map(|(name, _)| name.clone());
+                    self.to_list.extend(names);
+                    self.screen.models_asked(services);
+                }
                 Effect::Settings(ask) => {
                     if let Ask::Look { open } = &ask {
                         self.opening.clone_from(open);
@@ -294,6 +328,7 @@ impl LiveScreen {
                     self.to_ask.push(ask);
                 }
                 Effect::Files(looking) => self.to_find = Some(looking),
+                Effect::ReadPaste(paste) => self.to_read.push(paste),
             }
         }
         match self.screen.cover() {
@@ -326,6 +361,18 @@ impl LiveScreen {
                 .collect(),
             None => Vec::new(),
         };
+        let to_list = std::mem::take(&mut self.to_list);
+        let registry = self.settings.as_ref().and_then(|desk| desk.ai.as_ref());
+        let lists = registry.map_or_else(Vec::new, |ai| {
+            let to = ai.provider_registry().reply_address();
+            to_list
+                .into_iter()
+                .map(|name| {
+                    let registry = own.create_envelope(Some(to.clone()));
+                    (registry, ListProviderModels::new(name))
+                })
+                .collect()
+        });
         let happened = std::mem::take(&mut self.happened);
         let happened = self
             .calling
@@ -333,11 +380,19 @@ impl LiveScreen {
             .filter(|_| !happened.is_empty())
             .map(|(attention, _)| (attention.clone(), happened));
         let find = self.files.clone().zip(self.to_find.take());
+        let pastes = std::mem::take(&mut self.to_read);
+        let files = self.files.as_ref().filter(|_| !pastes.is_empty());
+        let pastes = files.map(|files| {
+            let files = own.create_envelope(Some(files.reply_address()));
+            (files, pastes)
+        });
         let typed = std::mem::take(&mut self.typed);
         Mail {
             answers,
             asks,
+            lists,
             find,
+            pastes,
             typed: self.writer.clone().zip(Some(typed)),
             happened,
         }
@@ -836,6 +891,13 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         actor.model.screen.files_found(ctx.message().clone(), now);
         Reply::pending(actor.model.mail(&own).send())
     });
+    // What a paste stands for, when it may be a dropped picture.
+    screen.mutate_on::<PasteRead>(|actor, ctx| {
+        let own = actor.handle().clone();
+        let now = actor.model.clock.now();
+        actor.model.screen.paste_read(ctx.message(), now);
+        Reply::pending(actor.model.mail(&own).send())
+    });
     screen.mutate_on_sync::<TerminalLost>(|actor, _ctx| {
         // Nobody is left to answer, and the loop is not to wait for it.
         actor.model.about_files.clear();
@@ -1009,6 +1071,16 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             .settings_shown(ctx.message().clone(), open.as_deref());
         Reply::pending(actor.model.mail(&own).send())
     });
+    // What a provider's service has, for the list of providers.
+    screen.mutate_on_sync::<ProviderModels>(|actor, ctx| {
+        let desk = actor.model.settings.as_ref();
+        let Some(ai) = desk.and_then(|desk| desk.ai.as_ref()) else {
+            return;
+        };
+        let offer = Offer::of(ctx.message(), &ai.providers(), EventTime::wall_clock());
+        actor.model.screen.models_offered(&offer);
+        actor.model.settle();
+    });
     screen.mutate_on::<Outcome>(|actor, ctx| {
         let own = actor.handle().clone();
         actor.model.screen.settings_outcome(ctx.message());
@@ -1022,10 +1094,11 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             return;
         };
         if changed.in_effect && changed.key == "default_provider" {
-            let model = changed.value.as_deref().and_then(|provider| {
-                let named = desk.models.iter().find(|(name, _)| name == provider);
-                named.map(|(_, model)| model.clone())
-            });
+            let model = desk
+                .ai
+                .as_ref()
+                .zip(changed.value.as_deref())
+                .and_then(|(ai, provider)| ai.provider_model(provider));
             // The row names a plan by the provider that answers.
             if let Some(provider) = &changed.value {
                 actor.model.screen.provider_changed(provider.clone());

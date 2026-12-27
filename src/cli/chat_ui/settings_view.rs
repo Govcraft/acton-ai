@@ -13,12 +13,16 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use super::setup::size;
 use super::text::{truncate, width, Line, Tone};
 use crate::cli::settings::keeper::{
     Change, ChangeId, Changed, FileNews, FromTheFile, Outcome, Pending,
 };
 use crate::cli::settings::{tilde, Entry, Group, Id, Keep, Kind, Sheet, When};
-use crate::config::ConfigFileInvalid;
+use crate::clock::EventTime;
+use crate::config::{model_name, ConfigFileInvalid};
+use crate::facade::ProviderModels;
+use crate::providers::{ProviderInfo, ProviderLocation};
 
 /// Something for the settings keeper.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,6 +35,9 @@ pub(crate) enum Ask {
     Change(Change),
     Confirm(ChangeId),
     Withdraw(ChangeId),
+    /// The models each provider's service has, for the list of providers
+    /// that is open. The provider registry answers this one.
+    Models,
 }
 
 /// What `/settings ...` asked for.
@@ -106,11 +113,46 @@ pub(crate) enum Did {
     Type(String),
 }
 
+/// A value that can be chosen.
+#[derive(Debug, Clone, PartialEq)]
+struct Choice {
+    value: String,
+    /// What is said beside it.
+    note: String,
+    /// The provider whose service has it, for a model that is not in the
+    /// configuration.
+    of: Option<String>,
+}
+
+impl Choice {
+    fn new(value: impl Into<String>, note: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            note: note.into(),
+            of: None,
+        }
+    }
+}
+
+/// What a provider's service has said of its models.
+#[derive(Debug, Clone, PartialEq)]
+struct Service {
+    provider: String,
+    /// Where it is, as the words that follow its name.
+    place: String,
+    /// `None` while it has not answered.
+    said: Option<String>,
+}
+
 /// The values under the chosen setting.
 #[derive(Debug, Clone, PartialEq)]
 struct Choosing {
-    /// What can be chosen, and a note beside each.
-    options: Vec<(String, String)>,
+    /// What can be chosen. The models that services have beyond the
+    /// configuration's come last, a provider's together.
+    options: Vec<Choice>,
+    /// The services that were asked for their models, in the order their
+    /// answers are shown in.
+    services: Vec<Service>,
     at: usize,
     /// Where the person said to keep the change, with Tab. Until they
     /// do, it is where the highlighted value is kept by default.
@@ -127,6 +169,83 @@ pub(crate) struct Panel {
     /// Why the chosen setting cannot be changed, shown until the mark
     /// moves.
     why_not: Option<String>,
+    /// The list of providers was just opened, and nobody has asked their
+    /// services for more yet.
+    to_list: bool,
+}
+
+/// What a list of a provider's further models is shown under.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Offer {
+    pub(crate) provider: String,
+    /// The models that are not in the configuration, by the name that
+    /// moves a chat to them, with what is said beside each.
+    pub(crate) models: Vec<(String, String)>,
+    /// A sentence on the list: how old it is, or why there is none.
+    pub(crate) said: String,
+}
+
+impl Offer {
+    /// What `answer` leaves to choose beyond `providers`, the runtime's.
+    pub(crate) fn of(answer: &ProviderModels, providers: &[ProviderInfo], now: EventTime) -> Self {
+        let provider = answer.provider.clone();
+        let (list, trouble) = match &answer.listed {
+            Ok(list) => (Some(list), None),
+            Err(none) => (none.last.as_ref(), Some(none)),
+        };
+        let models: Vec<(String, String)> = list
+            .into_iter()
+            .flat_map(|list| list.not_added(&provider, providers))
+            // What a command cannot name cannot be moved to by one.
+            .filter(|model| !model.name.contains(char::is_whitespace))
+            .map(|model| {
+                let size = model.bytes.map(size);
+                let about: Vec<String> = model.label.iter().cloned().chain(size).collect();
+                (model_name(&provider, &model.name), about.join(" · "))
+            })
+            .collect();
+        let said = match (trouble, list) {
+            (Some(none), Some(list)) => format!("{} This list is {}.", none.why, age(list.at, now)),
+            (Some(none), None) => none.why.clone(),
+            (None, _) if models.is_empty() => "It has no other models.".to_string(),
+            (None, _) => "Not in your configuration yet.".to_string(),
+        };
+        Self {
+            provider,
+            models,
+            said,
+        }
+    }
+}
+
+/// How long ago `then` was, as a person says it.
+fn age(then: EventTime, now: EventTime) -> String {
+    let minutes = (now.as_utc() - then.as_utc()).num_minutes();
+    match minutes {
+        ..=0 => "less than a minute old".to_string(),
+        1 => "a minute old".to_string(),
+        2..=119 => format!("{minutes} minutes old"),
+        _ => format!("{} hours old", minutes / 60),
+    }
+}
+
+/// The services to ask for their models, each with the words that say
+/// where it is, such as ` at api.openai.com`: one for a provider, however many of its models the runtime has.
+pub(crate) fn services(providers: &[ProviderInfo]) -> Vec<(String, String)> {
+    let mut asked: Vec<(String, String)> = Vec::new();
+    for one in providers {
+        if asked.iter().any(|(service, _)| *service == one.service) {
+            continue;
+        }
+        let place = match &one.location {
+            ProviderLocation::ThisMachine => " on this machine".to_string(),
+            elsewhere => elsewhere
+                .host()
+                .map_or_else(String::new, |host| format!(" at {host}")),
+        };
+        asked.push((one.service.clone(), place));
+    }
+    asked
 }
 
 impl Panel {
@@ -138,6 +257,7 @@ impl Panel {
             at: 0,
             choosing: None,
             why_not: None,
+            to_list: false,
         };
         // The mark starts on something that can be changed.
         panel.at = panel
@@ -172,19 +292,23 @@ impl Panel {
                 None
             }
             Kind::Choice(choices) => {
-                let mut options: Vec<(String, String)> = choices
+                let mut options: Vec<Choice> = choices
                     .iter()
-                    .map(|choice| (choice.value.clone(), choice.note.clone()))
+                    .map(|choice| Choice::new(&choice.value, &choice.note))
                     .collect();
                 if entry.resets {
-                    options.push(("default".to_string(), default_note.to_string()));
+                    options.push(Choice::new("default", default_note));
                 }
+                // A chat can also move to a model that only a provider's
+                // service knows of.
+                self.to_list = entry.id == Id::Provider;
                 let at = options
                     .iter()
-                    .position(|(value, _)| Some(value) == entry.value.as_ref())
+                    .position(|choice| Some(&choice.value) == entry.value.as_ref())
                     .unwrap_or(options.len().saturating_sub(1));
                 self.choosing = Some(Choosing {
                     options,
+                    services: Vec::new(),
                     at,
                     // A value read when a chat starts can only be saved.
                     keep: (entry.when == When::NextChat).then_some(Keep::Saved),
@@ -197,6 +321,82 @@ impl Panel {
         }
     }
 
+    /// Whether the services of the providers are to be asked for their
+    /// models now. It is so once each time their list is opened.
+    pub(crate) fn wants_models(&mut self) -> bool {
+        std::mem::take(&mut self.to_list)
+    }
+
+    /// The list of providers, while it is what is open.
+    fn providers_open(&mut self) -> Option<&mut Choosing> {
+        let open = self.entry()?.id == Id::Provider;
+        self.choosing.as_mut().filter(|_| open)
+    }
+
+    /// These services were asked, each with where it is.
+    pub(crate) fn asked(&mut self, services: Vec<(String, String)>) {
+        if let Some(choosing) = self.providers_open() {
+            choosing.services = services
+                .into_iter()
+                .map(|(provider, place)| Service {
+                    provider,
+                    place,
+                    said: None,
+                })
+                .collect();
+        }
+    }
+
+    /// A service answered. The mark stays on the value it is on.
+    pub(crate) fn offered(&mut self, offer: &Offer) {
+        let Some(choosing) = self.providers_open() else {
+            return;
+        };
+        let Some(service) = choosing
+            .services
+            .iter_mut()
+            .find(|service| service.provider == offer.provider)
+        else {
+            return;
+        };
+        service.said = Some(offer.said.clone());
+        let marked = choosing.options.get(choosing.at).cloned();
+        choosing
+            .options
+            .retain(|choice| choice.of.as_ref() != Some(&offer.provider));
+        let more = offer.models.iter().map(|(value, note)| Choice {
+            of: Some(offer.provider.clone()),
+            ..Choice::new(value, note)
+        });
+        choosing.options.extend(more);
+        let order: Vec<String> = choosing
+            .services
+            .iter()
+            .map(|service| service.provider.clone())
+            .collect();
+        // The configuration's own come before any service's.
+        choosing.options.sort_by_key(|choice| {
+            choice
+                .of
+                .as_ref()
+                .map(|of| order.iter().position(|o| o == of))
+        });
+        choosing.at = choosing
+            .options
+            .iter()
+            .position(|choice| Some(choice) == marked.as_ref())
+            .unwrap_or(0);
+    }
+
+    /// Whether the highlighted value is a model that is not in the
+    /// configuration.
+    fn on_an_offer(&self) -> bool {
+        self.choosing
+            .as_ref()
+            .and_then(|choosing| choosing.options.get(choosing.at))
+            .is_some_and(|choice| choice.of.is_some())
+    }
+
     /// Where the highlighted value would be kept: where the person said
     /// with Tab, or else where a change to that value is kept by default.
     fn keeping(&self) -> Keep {
@@ -205,8 +405,8 @@ impl Panel {
         };
         choosing.keep.unwrap_or_else(|| {
             let value = choosing.options.get(choosing.at);
-            value.map_or(Keep::Saved, |(value, _)| {
-                self.sheet.keeps(entry.word, value)
+            value.map_or(Keep::Saved, |choice| {
+                self.sheet.keeps(entry.word, &choice.value)
             })
         })
     }
@@ -222,6 +422,10 @@ impl Panel {
                 KeyCode::Char('p') if control => choosing.at = choosing.at.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => choosing.at = (choosing.at + 1).min(last),
                 KeyCode::Char('n') if control => choosing.at = (choosing.at + 1).min(last),
+                KeyCode::PageUp => choosing.at = choosing.at.saturating_sub(PAGE),
+                KeyCode::PageDown => choosing.at = (choosing.at + PAGE).min(last),
+                KeyCode::Home => choosing.at = 0,
+                KeyCode::End => choosing.at = last,
                 KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
                     let at_once = self
                         .sheet
@@ -236,17 +440,21 @@ impl Panel {
                     }
                 }
                 KeyCode::Enter => {
-                    let Some((value, _)) = choosing.options.get(choosing.at).cloned() else {
+                    let Some(chosen) = choosing.options.get(choosing.at).cloned() else {
                         return Did::Stay;
                     };
                     let Some(entry) = self.entry() else {
                         return Did::Close;
                     };
-                    // What the panel showed is what is asked for.
+                    // What the panel showed is what is asked for. A move to
+                    // a model that is not in the configuration stays with
+                    // the session and adds the model, which is what the
+                    // keeper does when nothing is said.
+                    let adds = chosen.of.is_some() && kept == Keep::ThisChat;
                     return Did::Ask(Ask::Change(Change {
                         named: entry.word.to_string(),
-                        value,
-                        keep: Some(kept),
+                        value: chosen.value,
+                        keep: (!adds).then_some(kept),
                     }));
                 }
                 KeyCode::Esc => self.choosing = None,
@@ -297,11 +505,20 @@ impl Panel {
 
     /// The panel's rows, in at most `most` of them and `room` columns.
     pub(crate) fn rows(&self, room: usize, most: usize) -> Vec<Line> {
-        let rows = match &self.choosing {
-            Some(choosing) => self.choosing_rows(choosing, room),
-            None => self.list_rows(room),
+        let Some(choosing) = &self.choosing else {
+            return window(self.list_rows(room), most);
         };
-        window(rows, most)
+        // A list too long for the screen moves under its heading, so that
+        // where the choice is kept stays in view.
+        let foot = self.keeping_rows();
+        let rows = self.choosing_rows(choosing, room);
+        if rows.len() + foot.len() <= most || most < foot.len() + 6 {
+            let foot = foot.into_iter().map(|line| (line, false));
+            return window(rows.into_iter().chain(foot).collect(), most);
+        }
+        let mut shown = window(rows, most - foot.len());
+        shown.extend(foot);
+        shown
     }
 
     /// The list: a heading, then every setting under its group. Each row
@@ -375,10 +592,22 @@ impl Panel {
         let widest = choosing
             .options
             .iter()
-            .map(|(value, _)| width(value))
+            .map(|choice| width(&choice.value))
             .max()
             .unwrap_or(0);
-        for (index, (value, note)) in choosing.options.iter().enumerate() {
+        let mut services = choosing.services.iter().peekable();
+        let mut under: Option<&String> = None;
+        for (index, Choice { value, note, of }) in choosing.options.iter().enumerate() {
+            if of.as_ref() != under {
+                under = of.as_ref();
+                // Those before it that have nothing to choose.
+                for service in services.by_ref() {
+                    rows.extend(service.rows(room));
+                    if Some(&service.provider) == under {
+                        break;
+                    }
+                }
+            }
             let marked = index == choosing.at;
             let now = entry.value.as_deref() == Some(value.as_str())
                 || (entry.value.is_none() && value == "default");
@@ -395,12 +624,23 @@ impl Panel {
                 (true, false) => format!("now · {note}"),
                 (false, _) => note.clone(),
             };
-            line.push(Tone::Dim, note);
+            let left = room.saturating_sub(line.width());
+            line.push(Tone::Dim, truncate(&note, left));
             rows.push((line, marked));
         }
+        for service in services {
+            rows.extend(service.rows(room));
+        }
         rows.push((Line::new(), false));
+        rows
+    }
 
-        rows.push((Line::dim("  Keep it for"), false));
+    /// Where the highlighted value is kept, under the values.
+    fn keeping_rows(&self) -> Vec<Line> {
+        let Some(entry) = self.entry() else {
+            return Vec::new();
+        };
+        let mut rows = vec![Line::dim("  Keep it for")];
         let keeping = self.keeping();
         let file = tilde(&self.sheet.file);
         let every = if self.sheet.file_exists {
@@ -423,17 +663,34 @@ impl Panel {
         if entry.when == When::AtOnce {
             // A setting the session remembers is there again when the
             // session is reopened. Any other ends with the chat.
-            let (label, note) = if entry.id.remembered() {
-                ("this session", "remembered when you reopen it")
+            let (label, note) = if self.on_an_offer() {
+                ("this session", format!("adds the model to {file}"))
+            } else if entry.id.remembered() {
+                ("this session", "remembered when you reopen it".to_string())
             } else {
-                ("this chat ", "nothing is saved")
+                ("this chat ", "nothing is saved".to_string())
             };
-            rows.push((
-                kept(label, note.to_string(), keeping == Keep::ThisChat),
-                false,
-            ));
+            rows.push(kept(label, note, keeping == Keep::ThisChat));
         }
-        rows.push((kept("every chat", every, keeping == Keep::Saved), false));
+        rows.push(kept("every chat", every, keeping == Keep::Saved));
+        rows
+    }
+}
+
+/// How far a page key moves the mark.
+const PAGE: usize = 10;
+
+impl Service {
+    /// The rows its models stand under.
+    fn rows(&self, room: usize) -> Vec<(Line, bool)> {
+        let said = self.said.as_deref().unwrap_or("Asking for its models…");
+        let line = Line::of(
+            Tone::Dim,
+            format!("  More from {}{}. {said}", self.provider, self.place),
+        );
+        let mut rows = vec![(Line::new(), false)];
+        let wrapped = line.wrap_with_indent(room.saturating_sub(2), 2);
+        rows.extend(wrapped.into_iter().map(|row| (row, false)));
         rows
     }
 }
@@ -699,12 +956,26 @@ pub(crate) fn sheet_lines(sheet: &Sheet, room: usize) -> Vec<Line> {
         at: usize::MAX,
         choosing: None,
         why_not: None,
+        to_list: false,
     };
     panel
         .list_rows(room)
         .into_iter()
         .map(|(line, _)| line)
         .collect()
+}
+
+/// The models a service has beyond the configuration's, for a screen with
+/// no panel.
+pub(crate) fn offer_lines(offer: &Offer, place: &str) -> Vec<Line> {
+    let head = format!("  More from {}{place}. {}", offer.provider, offer.said);
+    let widest = offer.models.iter().map(|(name, _)| width(name)).max();
+    let mut lines = vec![Line::dim(head)];
+    lines.extend(offer.models.iter().map(|(name, note)| {
+        let pad = widest.unwrap_or(0) - width(name) + 3;
+        Line::plain(format!("    {name}{}", " ".repeat(pad))).with(Tone::Dim, note.as_str())
+    }));
+    lines
 }
 
 /// The lines for an outcome that needs no more from the person.
@@ -1073,5 +1344,159 @@ approval = "ask"
                 "    Starts with your next chat. This chat keeps what it started with.",
             ]
         );
+    }
+
+    fn providers_open() -> Panel {
+        let mut panel = Panel::new(a_sheet(), Some("provider"));
+        assert!(panel.wants_models(), "opening the list asks for more");
+        assert!(!panel.wants_models(), "once");
+        let services = [
+            ("local", " on this machine"),
+            ("claude", " at api.anthropic.com"),
+        ];
+        panel.asked(
+            services
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .to_vec(),
+        );
+        panel
+    }
+
+    fn offer(provider: &str, models: &[&str], said: &str) -> Offer {
+        Offer {
+            provider: provider.to_string(),
+            models: models
+                .iter()
+                .map(|model| (format!("{provider}/{model}"), "4.7 GB".to_string()))
+                .collect(),
+            said: said.to_string(),
+        }
+    }
+
+    fn text_of(panel: &Panel, most: usize) -> String {
+        let rows: Vec<String> = panel.rows(100, most).iter().map(Line::text).collect();
+        rows.join("\n")
+    }
+
+    /// Services answer in any order. Their models stand in the order the
+    /// services were asked in, and the mark stays where it was.
+    #[test]
+    fn what_a_service_has_joins_the_list_under_its_provider() {
+        let mut panel = providers_open();
+        let text = text_of(&panel, 40);
+        assert!(
+            text.contains("More from claude at api.anthropic.com. Asking for its models…"),
+            "{text}"
+        );
+
+        panel.offered(&offer(
+            "claude",
+            &["haiku"],
+            "Not in your configuration yet.",
+        ));
+        panel.key(press(KeyCode::End));
+        assert!(text_of(&panel, 40).contains("› claude/haiku"));
+        panel.offered(&offer(
+            "local",
+            &["qwen", "phi"],
+            "Not in your configuration yet.",
+        ));
+        let text = text_of(&panel, 40);
+        assert!(text.contains("› claude/haiku"), "the mark stays: {text}");
+        let at = |what: &str| text.find(what).unwrap_or_else(|| panic!("{what}: {text}"));
+        let order = [
+            "More from local",
+            "local/qwen",
+            "local/phi",
+            "More from claude",
+            "claude/haiku",
+        ];
+        assert!(
+            order.windows(2).all(|two| at(two[0]) < at(two[1])),
+            "{text}"
+        );
+        assert!(text.contains("adds the model to"), "{text}");
+
+        // One that has nothing says why.
+        panel.offered(&offer("local", &[], "It did not answer."));
+        let text = text_of(&panel, 40);
+        assert!(
+            text.contains("on this machine. It did not answer."),
+            "{text}"
+        );
+        assert!(!text.contains("local/qwen"), "{text}");
+    }
+
+    /// Enter leaves it to the keeper where such a move is kept, and Tab
+    /// saves it as the default.
+    #[test]
+    fn a_model_that_is_not_configured_is_asked_for_by_its_full_name() {
+        for (keys, keep) in [
+            (vec![KeyCode::End, KeyCode::Enter], None),
+            (
+                vec![KeyCode::End, KeyCode::Tab, KeyCode::Enter],
+                Some(Keep::Saved),
+            ),
+        ] {
+            let mut panel = providers_open();
+            panel.offered(&offer("claude", &["haiku"], ""));
+            let last = keys.into_iter().map(|code| panel.key(press(code))).last();
+            let wanted = Change {
+                named: "provider".to_string(),
+                value: "claude/haiku".to_string(),
+                keep,
+            };
+            assert_eq!(last, Some(Did::Ask(Ask::Change(wanted))));
+        }
+    }
+
+    /// With more models than rows, the list moves and what the choice
+    /// means stays in view.
+    #[test]
+    fn a_long_list_keeps_where_the_choice_is_kept_in_view() {
+        let mut panel = providers_open();
+        let names: Vec<String> = (0..300).map(|n| format!("model-{n}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        panel.offered(&offer("local", &names, ""));
+        for _ in 0..12 {
+            panel.key(press(KeyCode::PageDown));
+        }
+        let text = text_of(&panel, 14);
+        assert_eq!(text.lines().count(), 14, "{text}");
+        assert!(text.contains("› local/model-119"), "{text}");
+        assert!(
+            text.contains("Keep it for") && text.contains("every chat"),
+            "{text}"
+        );
+    }
+
+    /// The words on a list come from the answer: its age when the service
+    /// gave no new one, and why.
+    #[test]
+    fn an_old_list_says_how_old_it_is() {
+        use crate::facade::{ModelList, NotListed};
+        use crate::llm::ListedModel;
+        let time = |text: &str| EventTime::parse_rfc3339(text).expect("a time");
+        let mut listed = ListedModel::named("qwen").with_label("Qwen 3");
+        listed.bytes = Some(4_700_000_000);
+        let last = ModelList {
+            models: vec![listed, ListedModel::named("two words")],
+            at: time("2026-01-01T00:00:00Z"),
+            from: ProviderLocation::ThisMachine,
+        };
+        let answer = ProviderModels {
+            provider: "local".to_string(),
+            listed: Err(NotListed {
+                why: "It is not running.".to_string(),
+                remedy: None,
+                last: Some(last),
+            }),
+        };
+        let offer = Offer::of(&answer, &[], time("2026-01-01T00:05:00Z"));
+        assert_eq!(
+            offer.models,
+            [("local/qwen".to_string(), "Qwen 3 · 4.7 GB".to_string())]
+        );
+        assert_eq!(offer.said, "It is not running. This list is 5 minutes old.");
     }
 }
