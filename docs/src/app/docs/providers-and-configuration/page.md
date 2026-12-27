@@ -532,7 +532,20 @@ if !chatgpt.status().await?.can_use_plan() {
 }
 ```
 
-Launching does not need anyone to be signed in. Until someone is, a request to that provider fails with `LLMErrorKind::SignInRequired`, and `status()` reports no account, which an app shows as "not signed in". One actor owns the tokens and renews them before they expire; a `SessionEnded` broadcast says when a sign-in can no longer be renewed.
+An app that keeps its providers in a configuration file asks `PlanProvider` what that file needs, and saves the changes where it keeps its own settings:
+
+```rust
+use acton_ai::chatgpt::{PlanProvider, PlanProviderChoice};
+
+let provider = PlanProvider::of(&config);
+let mut choice = PlanProviderChoice::one_of(&models_on_the_plan, "gpt-5.2")?;
+if provider.needs_token_cap() {      // the config has a budget in dollars, and a plan has no price
+    choice = choice.token_cap(cap_from_the_person);
+}
+let change = provider.change(&choice)?;   // change.changes: Vec<SettingChange>
+```
+
+Launching does not need anyone to be signed in. Until someone is, a request to that provider fails with `LLMErrorKind::SignInRequired`, and `status()` reports no account, which an app shows as "not signed in". `SessionStatus::plan_unavailable()` says why the plan cannot be used. One actor owns the tokens and renews them before they expire; a `SessionEnded` broadcast says when a sign-in can no longer be renewed.
 
 What to know:
 

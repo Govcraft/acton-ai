@@ -594,17 +594,7 @@ fn discover_instructions(trust: &Trust) -> Option<crate::instructions::AgentInst
 #[cfg(any(feature = "tls-ring", feature = "fips"))]
 pub(crate) async fn chatgpt_not_ready(ai: &ActonAI) -> Option<String> {
     let status = ai.chatgpt()?.status().await.ok()?;
-    if status.can_use_plan() {
-        return None;
-    }
-    Some(
-        match status.account {
-            None => "nobody is signed in",
-            Some(account) if !account.signed_in => "the sign-in has ended or was signed out",
-            Some(_) => "the sign-in does not include permission to use the plan",
-        }
-        .to_string(),
-    )
+    status.plan_unavailable().map(|why| why.to_string())
 }
 
 /// Resolve the database path from config or XDG data directory.
