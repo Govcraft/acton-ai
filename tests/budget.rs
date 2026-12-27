@@ -1758,6 +1758,8 @@ async fn a_cap_on_the_sign_in_is_changed_while_running() {
     let set = change(vec![SettingChange::set(shared, 400)]).await;
     let set = set.expect("answered");
     assert!(matches!(set, SettingsOutcome::Changed { .. }), "{set:?}");
+    // Whoever counts hears of the change through the broker.
+    flush_broadcasts(&ai).await;
     let refused = asked(&ai, "careful").await.expect_err("fast used it up");
     assert!(
         matches!(refused.kind, ActonAIErrorKind::SignInTokenCapReached { .. }),
