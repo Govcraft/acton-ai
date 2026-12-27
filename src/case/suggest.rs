@@ -337,7 +337,7 @@ impl Waiting {
 
 /// The actor's state: who is waiting for which suggestion.
 #[acton_actor]
-struct Suggesting {
+pub(super) struct Suggesting {
     /// The runtime suggestions are asked of. Set before the actor starts.
     ai: Option<ActonAI>,
     waiting: HashMap<TurnId, Waiting>,
@@ -352,9 +352,14 @@ impl Suggestions {
     pub async fn start(ai: &ActonAI) -> ActorHandle {
         let mut runtime = ai.runtime().clone();
         let mut actor = runtime.new_actor::<Suggesting>();
-        actor.model.ai = Some(ai.clone());
-        handlers(&mut actor);
+        Self::set_up(&mut actor, ai);
         actor.start().await
+    }
+
+    /// Makes `actor` ask the models of `ai`.
+    pub(super) fn set_up(actor: &mut ManagedActor<Idle, Suggesting>, ai: &ActonAI) {
+        actor.model.ai = Some(ai.clone());
+        handlers(actor);
     }
 }
 

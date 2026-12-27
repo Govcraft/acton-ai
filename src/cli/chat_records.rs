@@ -202,6 +202,18 @@ impl ChatRecords {
         })
     }
 
+    /// The session's conversation, which the records are kept under. The
+    /// chat's own ID is another one: it is new each time a session is
+    /// opened.
+    pub(super) const fn conversation(&self) -> &ConversationId {
+        &self.conversation
+    }
+
+    /// The actor that keeps the records.
+    pub(super) const fn handle(&self) -> &ActorHandle {
+        &self.records
+    }
+
     /// The folder the chat's tools work in.
     pub(super) fn workspace(&self) -> &Path {
         &self.workspace

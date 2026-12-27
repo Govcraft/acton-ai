@@ -13,9 +13,11 @@
 //! - [`Dataset::parse`] reads a dataset, and [`Dataset::keep`] adds a case
 //!   to one.
 //! - [`suggest`] asks a model which check a case should make.
+//! - [`Cases`] is the actor a front end asks for all of it, step by step:
+//!   a check is proposed for a recorded turn, looked at and kept.
 //!
-//! Apart from [`suggest`], these are plain functions with no actor behind
-//! them. What all of it finds is data: a front end says it in its own
+//! Apart from [`suggest`] and [`Cases`], these are plain functions with no
+//! actor behind them. What all of it finds is data: a front end says it in its own
 //! words.
 //!
 //! ```
@@ -34,12 +36,17 @@
 //! }
 //! ```
 
+mod cases;
 mod checks;
 mod dataset;
 mod error;
 mod made;
 pub mod suggest;
 
+pub use cases::{
+    CaseKept, Cases, CasesConfig, CasesError, CasesErrorKind, CheckProposed, CheckRead, KeepCheck,
+    KeepWritten, Kept, Proposal, ProposeCheck, ReadCheck, SkipCheck,
+};
 pub use checks::{CheckFailure, JsonDifference, JsonDifferenceKind, Observed};
 pub use dataset::{Case, Dataset, Expect, KeptCase, Pattern, Said, Speaker, TakenId};
 pub use error::{CaseError, CaseErrorKind};
