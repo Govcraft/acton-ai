@@ -227,6 +227,7 @@ impl UsageSnapshot {
                 cap_microusd: Some(total.limit_microusd),
                 estimated,
                 unpriced,
+                one_provider: false,
             });
         }
         // This runtime's own work has to be priced in full, as before.
@@ -239,6 +240,36 @@ impl UsageSnapshot {
             cap_microusd: None,
             estimated,
             unpriced,
+            one_provider: false,
+        })
+    }
+
+    /// What has been spent, as it matters to someone who works with the
+    /// provider `name`: against the cap in dollars that refuses it first.
+    ///
+    /// That is [`spend`](Self::spend) unless a cap on the provider, or on
+    /// the one whose further model it is, has less left than the
+    /// process-wide one. The figures are then of that cap.
+    #[must_use]
+    pub fn spend_on(&self, name: &str) -> Option<SpendSoFar> {
+        let nearest = self
+            .budget
+            .as_ref()
+            .and_then(|budget| budget.nearest_dollar_cap(name))
+            .filter(|cap| cap.provider.is_some());
+        let Some(cap) = nearest else {
+            return self.spend();
+        };
+        let estimated = self
+            .providers
+            .get(name)
+            .is_some_and(|provider| provider.estimated_requests > 0);
+        Some(SpendSoFar {
+            spent_microusd: cap.status.spent_microusd,
+            cap_microusd: Some(cap.status.limit_microusd),
+            estimated: estimated || self.carried.estimated,
+            unpriced: self.unpriced.iter().any(|unpriced| unpriced == name),
+            one_provider: true,
         })
     }
 }
@@ -263,6 +294,10 @@ pub struct SpendSoFar {
     /// less than what was spent.
     #[serde(default)]
     pub unpriced: bool,
+    /// Whether the figures are those of one provider, with its further
+    /// models, against the cap on it, and not of everything.
+    #[serde(default)]
+    pub one_provider: bool,
 }
 
 impl SpendSoFar {
@@ -1938,6 +1973,7 @@ mod tests {
                 cap_microusd: None,
                 estimated: false,
                 unpriced: false,
+                one_provider: false,
             })
         );
 

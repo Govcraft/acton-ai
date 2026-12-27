@@ -55,6 +55,7 @@ impl Brief {
     }
 }
 
+use crate::accounting::UsageSnapshot;
 pub(crate) use crate::accounting::{PlanUse, SpendSoFar as Spend};
 
 impl Spend {
@@ -63,8 +64,54 @@ impl Spend {
     pub(crate) fn said(self) -> String {
         let about = if self.estimated { "about " } else { "" };
         match self.cap_microusd {
-            Some(cap) => format!("{about}{} of {}", usd(self.spent_microusd), round_usd(cap)),
+            Some(cap) => {
+                let whose = if self.one_provider {
+                    " provider cap"
+                } else {
+                    ""
+                };
+                let spent = usd(self.spent_microusd);
+                format!("{about}{spent} of {}{whose}", round_usd(cap))
+            }
             None => format!("{about}{}", usd(self.spent_microusd)),
+        }
+    }
+}
+
+/// What has been spent, as the status row and the receipt show it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Spends {
+    /// Against the cap over everything, or without one.
+    pub(crate) all: Option<Spend>,
+    /// Against the cap on a provider, for each that such a cap refuses
+    /// before the one over everything does.
+    pub(crate) on: BTreeMap<String, Spend>,
+}
+
+impl Spends {
+    /// What `usage` says for a chat that can be on any of `providers`.
+    pub(crate) fn of(usage: &UsageSnapshot, providers: impl Iterator<Item = String>) -> Self {
+        let on = providers.filter_map(|name| {
+            let spend = usage.spend_on(&name).filter(|spend| spend.one_provider)?;
+            Some((name, spend))
+        });
+        Self {
+            all: usage.spend(),
+            on: on.collect(),
+        }
+    }
+
+    /// The figure to show while `provider` answers.
+    pub(crate) fn while_on(&self, provider: &str) -> Option<Spend> {
+        self.on.get(provider).copied().or(self.all)
+    }
+}
+
+impl From<Option<Spend>> for Spends {
+    fn from(all: Option<Spend>) -> Self {
+        Self {
+            all,
+            on: BTreeMap::new(),
         }
     }
 }
@@ -156,15 +203,15 @@ impl Receipt {
         }
     }
 
-    /// The whole receipt, for `/receipt`. `spend` is where the session's
+    /// The whole receipt, for `/receipt`. `spends` is where the session's
     /// spending stands now.
-    pub(crate) fn lines(&self, spend: Option<Spend>, plans: &Plans) -> Vec<Line> {
-        self.lines_from(spend, plans, dirs::home_dir())
+    pub(crate) fn lines(&self, spends: &Spends, plans: &Plans) -> Vec<Line> {
+        self.lines_from(spends, plans, dirs::home_dir())
     }
 
     /// [`lines`](Self::lines), with the home directory that paths are
     /// shortened against.
-    fn lines_from(&self, spend: Option<Spend>, plans: &Plans, home: Option<PathBuf>) -> Vec<Line> {
+    fn lines_from(&self, spends: &Spends, plans: &Plans, home: Option<PathBuf>) -> Vec<Line> {
         let mut head = Line::plain("  ").with(Tone::Strong, self.took.turn.to_string());
         let requests = match self.took.requests {
             1 => "1 request".to_string(),
@@ -205,8 +252,12 @@ impl Receipt {
             (Some(cost), _) => {
                 let mut said = Line::plain(usd(cost));
                 said.push(Tone::Dim, " at the prices in your config");
+                // The cap is the one that refuses the last provider first.
+                let last = self.took.answered_by.last();
+                let spend = last.map_or(spends.all, |by| spends.while_on(&by.provider));
                 if let Some(spend) = spend {
                     let total = match spend.cap_microusd {
+                        Some(_) if spend.one_provider => format!(" · {}", spend.said()),
                         Some(_) => format!(" · {} cap", spend.said()),
                         None => format!(" · {} this session", spend.said()),
                     };
@@ -231,6 +282,8 @@ impl Receipt {
                             count(cap),
                             if plan.shared {
                                 ", for all providers on your plan"
+                            } else if plan.whole_provider {
+                                ", for all models of the provider"
                             } else {
                                 ""
                             }
@@ -537,6 +590,7 @@ mod tests {
             cap_microusd: Some(5_000_000),
             estimated: false,
             unpriced: false,
+            one_provider: false,
         };
         assert_eq!(capped.said(), "$0.31 of $5");
         let free = Spend {
@@ -544,8 +598,22 @@ mod tests {
             cap_microusd: None,
             estimated: false,
             unpriced: false,
+            one_provider: false,
         };
         assert_eq!(free.said(), "$0.31");
+
+        // The cap on the provider in use, when that refuses first.
+        let own = Spend {
+            one_provider: true,
+            ..capped
+        };
+        assert_eq!(own.said(), "$0.31 of $5 provider cap");
+        let spends = Spends {
+            all: Some(free),
+            on: BTreeMap::from([("claude".to_string(), own)]),
+        };
+        assert_eq!(spends.while_on("claude"), Some(own));
+        assert_eq!(spends.while_on("local"), Some(free));
     }
 
     #[test]
@@ -598,13 +666,14 @@ mod tests {
             cap_microusd: Some(5_000_000),
             estimated: false,
             unpriced: false,
+            one_provider: false,
         };
         let within = PathBuf::from("~")
             .join("data")
             .join("turns")
             .join("conv_01abc");
         assert_eq!(
-            text(&receipt.lines_from(Some(spend), &Plans::new(), Some(home()))),
+            text(&receipt.lines_from(&Some(spend).into(), &Plans::new(), Some(home()))),
             [
                 "  turn_01maqgm5z0e9nv59tdwh9edd1r · 4 requests · 38s",
                 "    model    sonnet from provider claude",
@@ -627,7 +696,7 @@ mod tests {
             .took
             .setups
             .push(setup("setup_5h3q0c2n8x9j7m4k6t1v0w2y3z", "backup"));
-        let lines = text(&failed_over.lines_from(None, &Plans::new(), Some(home())));
+        let lines = text(&failed_over.lines_from(&Spends::default(), &Plans::new(), Some(home())));
         assert_eq!(
             lines[2..4],
             [
@@ -638,7 +707,7 @@ mod tests {
 
         // A record somewhere else is shown where it is.
         let elsewhere = receipt.lines_from(
-            None,
+            &Spends::default(),
             &Plans::new(),
             Some(PathBuf::from("other").join("home")),
         );
@@ -652,7 +721,7 @@ mod tests {
     fn a_turn_without_a_price_says_so_and_shows_no_dollars() {
         let mut receipt = receipt(&[]);
         receipt.took.cost_microusd = None;
-        let lines = text(&receipt.lines(None, &Plans::new()));
+        let lines = text(&receipt.lines(&Spends::default(), &Plans::new()));
         assert!(
             lines.contains(
                 &"    cost     not known: a provider that answered has no price in your config"
@@ -670,6 +739,7 @@ mod tests {
                 used_tokens,
                 cap_tokens,
                 shared: false,
+                whole_provider: false,
             },
         )])
     }
@@ -681,6 +751,7 @@ mod tests {
                 used_tokens: used,
                 cap_tokens: cap,
                 shared: false,
+                whole_provider: false,
             }
             .said()
         };
@@ -698,6 +769,7 @@ mod tests {
                 used_tokens: used,
                 cap_tokens: cap,
                 shared: false,
+                whole_provider: false,
             }
             .at_cap()
         };
@@ -711,7 +783,7 @@ mod tests {
         let mut receipt = receipt(&[]);
         receipt.took.cost_microusd = None;
 
-        let lines = text(&receipt.lines(None, &plan(412_000, Some(2_000_000))));
+        let lines = text(&receipt.lines(&Spends::default(), &plan(412_000, Some(2_000_000))));
         let at = lines
             .iter()
             .position(|line| line.starts_with("    cost "))
@@ -727,7 +799,7 @@ mod tests {
         );
 
         // Without a cap the tokens are this session's.
-        let lines = text(&receipt.lines(None, &plan(412_000, None)));
+        let lines = text(&receipt.lines(&Spends::default(), &plan(412_000, None)));
         assert!(
             lines.contains(&"             412k tokens this session".to_string()),
             "{lines:?}"
@@ -738,7 +810,7 @@ mod tests {
             model: "m".to_string(),
             provider: "local".to_string(),
         });
-        let lines = text(&receipt.lines(None, &plan(412_000, None)));
+        let lines = text(&receipt.lines(&Spends::default(), &plan(412_000, None)));
         assert!(
             lines
                 .iter()
@@ -755,7 +827,7 @@ mod tests {
     fn a_turn_that_was_not_recorded_says_why() {
         let turn = TurnId::new();
         let receipt = Receipt::unrecorded(&turn, "no place to keep it".to_string());
-        let lines = text(&receipt.lines(None, &Plans::new()));
+        let lines = text(&receipt.lines(&Spends::default(), &Plans::new()));
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[0].contains(&turn.to_string()));
         assert_eq!(lines[1], "    record   none: no place to keep it");

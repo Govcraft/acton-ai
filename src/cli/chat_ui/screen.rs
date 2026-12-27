@@ -32,7 +32,7 @@ use crate::types::TurnId;
 
 use super::composer::Composer;
 use super::markdown::{Markdown, Piece};
-use super::receipt::{tokens_in_short, Brief, Plans, Spend};
+use super::receipt::{tokens_in_short, Brief, Plans, Spends};
 use super::text::{count, elapsed, truncate, width, Line, Tone};
 use super::viewer::{AllOf, Did, Kept, Viewer};
 use super::{question, settings_view, slash, tool_render, tool_view};
@@ -414,7 +414,7 @@ pub(crate) struct Screen {
     /// Why the turn failed, shown above the line on what it took.
     failure: Vec<Line>,
     /// What the session has spent, when every request could be priced.
-    spend: Option<Spend>,
+    spend: Spends,
     /// What each provider that is a ChatGPT plan has used.
     plans: Plans,
     /// What the chat showed only part of, oldest first, for the person to
@@ -471,7 +471,7 @@ impl Screen {
             approved: 0,
             brief: None,
             failure: Vec::new(),
-            spend: None,
+            spend: Spends::default(),
             plans: Plans::new(),
             kept: Vec::new(),
             viewer: None,
@@ -608,14 +608,21 @@ impl Screen {
 
     /// What the session has spent so far, or `None` when that is not
     /// known: a provider without a price has answered.
-    pub(crate) fn spent(&mut self, spend: Option<Spend>) {
-        self.spend = spend;
+    pub(crate) fn spent(&mut self, spend: impl Into<Spends>) {
+        self.spend = spend.into();
+    }
+
+    /// A cap on a provider changed, so the figures against such caps are
+    /// not known until the next turn has told them. The row shows the
+    /// session's until then.
+    pub(crate) fn provider_caps_changed(&mut self) {
+        self.spend.on.clear();
     }
 
     /// The cap changed. What was spent is told again after the next turn,
     /// and the row must not name the old cap until then.
     pub(crate) fn cap_changed(&mut self, dollars: Option<f64>) {
-        if let Some(spend) = &mut self.spend {
+        if let Some(spend) = &mut self.spend.all {
             spend.cap_microusd = dollars.map(|cap| (cap * 1_000_000.0).round() as u64);
         }
     }
@@ -2517,7 +2524,7 @@ impl Screen {
             let tone = if plan.at_cap() { Tone::Busy } else { Tone::Dim };
             parts.push((tone, plan.said()));
         }
-        if let Some(spend) = self.spend {
+        if let Some(spend) = self.spend.while_on(&self.facts.provider) {
             // At the cap the next request is refused, which is worth more
             // than a dim figure.
             let tone = match spend.cap_microusd {
@@ -2804,6 +2811,7 @@ fn file_row(asking: &Asking, room: usize) -> Line {
 
 #[cfg(test)]
 mod tests {
+    use super::super::receipt::Spend;
     use super::*;
     use crate::tools::plan::PlanStep;
     use crate::types::{CorrelationId, TurnId};
@@ -4262,6 +4270,7 @@ mod tests {
                 cap_microusd: Some(5_000_000),
                 estimated: false,
                 unpriced: false,
+                one_provider: false,
             }));
             screen.set_up(Some("rtbpvd".to_string()));
             status(&screen, now)
@@ -4322,6 +4331,7 @@ mod tests {
             cap_microusd: Some(5_000_000),
             estimated: false,
             unpriced: false,
+            one_provider: false,
         }));
         let row = status(&screen, now);
         assert!(
@@ -4336,6 +4346,7 @@ mod tests {
             cap_microusd: None,
             estimated: false,
             unpriced: false,
+            one_provider: false,
         }));
         assert!(status(&screen, now).ends_with("$0.31 · 41% context · /help"));
 
@@ -4372,6 +4383,7 @@ mod tests {
                     used_tokens,
                     cap_tokens: Some(2_000_000),
                     shared: false,
+                    whole_provider: false,
                 },
             )])
         };
@@ -4411,6 +4423,7 @@ mod tests {
             cap_microusd: Some(5_000_000),
             estimated: false,
             unpriced: false,
+            one_provider: false,
         });
         let row_at = |width: usize| {
             let mut screen = wide(width);

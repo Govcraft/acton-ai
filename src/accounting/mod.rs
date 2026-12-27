@@ -73,8 +73,8 @@ pub use actor::{
 };
 pub use budget::{
     Budget, BudgetConfig, BudgetDecision, BudgetEvent, BudgetScope, BudgetStatus, CheckBudget,
-    ReleaseBudget, ReserveBudget, ScopeStatus, SharedTokenCap, TokenStatus, CHATGPT_SIGN_IN,
-    DEFAULT_WARN_AT_PERCENT,
+    DollarCap, ReleaseBudget, ReserveBudget, ScopeStatus, SharedTokenCap, TokenStatus,
+    TokensCapped, CHATGPT_SIGN_IN, DEFAULT_WARN_AT_PERCENT,
 };
 pub(crate) use journal::SpendJournal;
 pub use plan::PlanUse;

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{TokenStatus, UsageSnapshot, CHATGPT_SIGN_IN};
+use super::{TokenStatus, TokensCapped, UsageSnapshot, CHATGPT_SIGN_IN};
 
 /// What one provider that is a ChatGPT plan has used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +17,9 @@ pub struct PlanUse {
     /// Whether that cap is the one on the whole ChatGPT sign-in. The tokens
     /// used are then those of every provider on it.
     pub shared: bool,
+    /// Whether that cap is on a provider with further models. The tokens
+    /// used are then those of all its models.
+    pub whole_provider: bool,
 }
 
 impl PlanUse {
@@ -25,6 +28,14 @@ impl PlanUse {
             used_tokens: cap.spent_tokens,
             cap_tokens: Some(cap.limit_tokens),
             shared,
+            whole_provider: false,
+        }
+    }
+
+    fn on_provider(cap: &TokensCapped<'_>) -> Self {
+        Self {
+            whole_provider: cap.counts_others,
+            ..Self::against(&cap.status, false)
         }
     }
 
@@ -54,23 +65,23 @@ impl UsageSnapshot {
         plans
             .into_iter()
             .map(|name| {
-                let own = self.budget.as_ref().and_then(|budget| {
-                    budget
-                        .token_caps_on(name)
-                        .min_by_key(|cap| cap.remaining_tokens())
-                });
+                let own = self
+                    .budget
+                    .as_ref()
+                    .and_then(|budget| budget.nearest_token_cap(name));
                 let plan = match (own, shared) {
                     (Some(own), Some(shared))
-                        if own.remaining_tokens() <= shared.remaining_tokens() =>
+                        if own.status.remaining_tokens() <= shared.remaining_tokens() =>
                     {
-                        PlanUse::against(own, false)
+                        PlanUse::on_provider(&own)
                     }
                     (_, Some(shared)) => PlanUse::against(shared, true),
-                    (Some(own), None) => PlanUse::against(own, false),
+                    (Some(own), None) => PlanUse::on_provider(&own),
                     (None, None) => PlanUse {
                         used_tokens: self.tokens_of(name),
                         cap_tokens: None,
                         shared: false,
+                        whole_provider: false,
                     },
                 };
                 (name.to_string(), plan)
@@ -92,6 +103,7 @@ impl UsageSnapshot {
                     .fold(0, |sum, name| sum.saturating_add(self.tokens_of(name))),
                 cap_tokens: None,
                 shared: true,
+                whole_provider: false,
             },
         }
     }
@@ -151,6 +163,7 @@ mod tests {
                 used_tokens: 1_050,
                 cap_tokens: None,
                 shared: false,
+                whole_provider: false,
             }
         );
         assert_eq!(
@@ -159,6 +172,7 @@ mod tests {
                 used_tokens: 0,
                 cap_tokens: None,
                 shared: false,
+                whole_provider: false,
             }
         );
         // A provider that is no plan is not in it, whatever it used.
@@ -180,6 +194,7 @@ mod tests {
                 used_tokens: 700_000,
                 cap_tokens: Some(2_000_000),
                 shared: false,
+                whole_provider: false,
             }
         );
 
@@ -197,6 +212,7 @@ mod tests {
             used_tokens: 1_900_000,
             cap_tokens: Some(3_000_000),
             shared: true,
+            whole_provider: false,
         };
         let plans = usage.plan_use(["plan", "unused"]);
         assert_eq!((plans["plan"], plans["unused"]), (whole, whole));

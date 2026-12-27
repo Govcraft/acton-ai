@@ -235,6 +235,22 @@ impl ProviderLocation {
     }
 }
 
+/// Puts providers in the order a person chooses from: the default first,
+/// then by entry, each entry's own model before its further ones.
+pub(crate) fn sort_for_a_picker(providers: &mut [ProviderInfo]) {
+    providers.sort_unstable_by(|one, other| {
+        let key = |info: &ProviderInfo| (!info.is_default, info.name != info.service);
+        let (first, further) = key(one);
+        let (first_other, further_other) = key(other);
+        (first, &one.service, further, &one.name).cmp(&(
+            first_other,
+            &other.service,
+            further_other,
+            &other.name,
+        ))
+    });
+}
+
 /// What the launch keeps of a provider for [`ProviderInfo`]: the parts that
 /// do not change while the runtime runs.
 #[derive(Debug, Clone)]

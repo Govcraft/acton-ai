@@ -783,21 +783,12 @@ impl ActonAI {
     #[must_use]
     pub fn providers(&self) -> Vec<crate::providers::ProviderInfo> {
         let roster = self.inner.roster.now();
-        let mut running: Vec<_> = roster.iter().collect();
-        // An entry's own name is its main model's, and comes before those
-        // of its further models.
-        running.sort_unstable_by_key(|(name, one)| {
-            (
-                *name != self.default_provider_name(),
-                one.service.as_str(),
-                **name != one.service,
-                name.as_str(),
-            )
-        });
-        running
-            .into_iter()
+        let mut providers: Vec<_> = roster
+            .iter()
             .map(|(name, one)| self.info_of(name, one))
-            .collect()
+            .collect();
+        crate::providers::sort_for_a_picker(&mut providers);
+        providers
     }
 
     /// Adds a further model of a provider while the runtime runs, for a
