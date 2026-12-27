@@ -38,7 +38,7 @@ use crate::cli::commands::eval::again;
 use crate::cli::commands::eval::case::RecordedTurn;
 use crate::cli::error::CliError;
 use crate::cli::setup;
-use crate::conversation::{Conversation, StreamToken};
+use crate::conversation::{Added, AnythingToAdd, Conversation, StreamToken};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::memory::{
@@ -749,6 +749,33 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         actor.model.screen.turn_began(actor.model.clock.now());
         actor.model.happened.push(Happened::WorkBegan);
         Reply::pending(actor.model.mail(&own).send())
+    });
+    // The turn asks between two of its steps what the person has written
+    // meanwhile, and says which of it is in.
+    screen.mutate_on::<AnythingToAdd>(|actor, ctx| {
+        let answer = ctx.message().answer(actor.model.screen.anything_to_add());
+        actor.model.settle();
+        let reply = ctx.reply_envelope();
+        Reply::pending(async move { reply.send(answer).await })
+    });
+    screen.mutate_on::<Added>(|actor, ctx| {
+        let own = actor.handle().clone();
+        let messages = &ctx.message().messages;
+        let ids: Vec<_> = messages.iter().map(|one| one.id.clone()).collect();
+        actor.model.screen.went_in(&ids);
+        // As with a message the loop sends: the model may propose again
+        // what the person had said no to before.
+        let keeper = actor.model.settings.as_ref().map(|desk| {
+            let keeper = desk.keeper.reply_address();
+            own.create_envelope(Some(keeper))
+        });
+        let mail = actor.model.mail(&own);
+        Reply::pending(async move {
+            if let Some(keeper) = keeper {
+                keeper.send(PersonSpoke).await;
+            }
+            mail.send().await;
+        })
     });
     screen.mutate_on::<TurnOver>(|actor, ctx| {
         let TurnOver {
@@ -1561,6 +1588,7 @@ impl Chat<'_> {
         let mut options = sent
             .options()
             .stream_to(self.screen)
+            .add_from(self.screen)
             .context_sources(files.iter().cloned());
         if let Some(Ok(recorder)) = &recorder {
             options = options.record(recorder).turn_id(turn.clone());
@@ -1977,6 +2005,10 @@ impl Chat<'_> {
                 ))]
             }
         };
+        // Said before anything is asked of the model for it.
+        if let Some(why) = turn.no_case() {
+            return vec![refused(format!("The last turn makes no case: {why}."))];
+        }
 
         match rest {
             "" => self.propose(turn, heard, carried, leaving).await,
@@ -2458,7 +2490,7 @@ fn help() -> Vec<Line> {
     for (key, what) in [
         (
             "Enter",
-            "send the message, or queue it while the model works",
+            "send the message; while the model works, it goes in at the next step",
         ),
         (
             "Alt+Enter, Ctrl+J",
