@@ -56,7 +56,8 @@
 //! }
 //! ```
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -289,6 +290,64 @@ impl ActonAIBuilder {
     }
 }
 
+/// Every folder on this machine that one of the project's own applications
+/// keeps a ChatGPT sign-in in, whether or not it exists: the `acton-ai`
+/// command's, the one that `ACTON_AI_CHATGPT_DIR` puts in its place, and the
+/// desktop application's.
+///
+/// The tokens in them are files, and the default sandbox lets a shell
+/// command read the whole disk. So a run closes all of them with
+/// [`keep_tools_out_of`](ActonAIBuilder::keep_tools_out_of), whichever
+/// application it belongs to and whichever model answers. The folder of an
+/// application of your own is not on this list: name it yourself.
+///
+/// A folder that is not there yet is closed as well. The file tools refuse
+/// it by name. The sandbox looks again before each command, so the first
+/// command after a sign-in is kept out of it. A command that was already
+/// running when the folder was made is not.
+///
+/// ```rust
+/// use acton_ai::prelude::*;
+/// use acton_ai::safe_defaults::sign_in_folders;
+///
+/// let builder = sign_in_folders()
+///     .into_iter()
+///     .fold(ActonAI::builder(), ActonAIBuilder::keep_tools_out_of);
+/// # let _ = builder;
+/// ```
+#[must_use]
+pub fn sign_in_folders() -> Vec<PathBuf> {
+    sign_in_folders_in(
+        dirs::config_dir().as_deref(),
+        std::env::var_os(SIGN_IN_FOLDER_ENV),
+    )
+}
+
+/// Names another folder for the `acton-ai` command to keep its ChatGPT
+/// sign-in in. Windows has no other way to move it, which this project's
+/// tests need.
+pub(crate) const SIGN_IN_FOLDER_ENV: &str = "ACTON_AI_CHATGPT_DIR";
+
+/// [`sign_in_folders`], for a person whose configuration is in `config`
+/// and whose environment names `moved`.
+fn sign_in_folders_in(config: Option<&Path>, moved: Option<OsString>) -> Vec<PathBuf> {
+    // The desktop application's second folder is for its own tests, which
+    // sign in to a stand-in.
+    const FOLDERS: [[&str; 2]; 3] = [
+        ["acton-ai", "chatgpt"],
+        ["acton-ai-desktop", "chatgpt"],
+        ["acton-ai-desktop", "chatgpt-stand-in"],
+    ];
+    let moved = moved
+        .filter(|folder| !folder.is_empty())
+        .and_then(|folder| std::path::absolute(folder).ok());
+    config
+        .into_iter()
+        .flat_map(|config| FOLDERS.map(|[app, folder]| config.join(app).join(folder)))
+        .chain(moved)
+        .collect()
+}
+
 /// The ruling when nobody can be asked: reading runs, changing does not.
 pub(crate) async fn refuse_changes(invocation: ToolInvocation) -> ApprovalDecision {
     if needs_approval(&invocation.tool_name) {
@@ -377,3 +436,28 @@ const DEFAULT_SANDBOX_ENV: &[&str] = &[
     "PYENV_ROOT",
     "VIRTUAL_ENV",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_place_a_sign_in_can_be_in_is_named_and_a_moved_one_is_one_more() {
+        let config = Path::new("config");
+        let usual = [
+            config.join("acton-ai").join("chatgpt"),
+            config.join("acton-ai-desktop").join("chatgpt"),
+            config.join("acton-ai-desktop").join("chatgpt-stand-in"),
+        ];
+
+        assert_eq!(sign_in_folders_in(Some(config), None), usual);
+        assert_eq!(sign_in_folders_in(Some(config), Some("".into())), usual);
+
+        // Moving it does not open the folder an earlier sign-in is in.
+        let folders = sign_in_folders_in(Some(config), Some("moved".into()));
+        assert_eq!(folders[..3], usual);
+        assert!(folders[3].is_absolute() && folders[3].ends_with("moved"));
+
+        assert_eq!(sign_in_folders_in(None, Some("moved".into())).len(), 1);
+    }
+}

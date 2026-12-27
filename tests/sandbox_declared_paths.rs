@@ -303,6 +303,46 @@ async fn a_kept_out_folder_is_not_reached_inside_a_granted_one() {
     assert!(!succeeded(&new_in_home), "{new_in_home}");
 }
 
+/// A sign-in can be made while a chat is open. Each command gets its own
+/// rules, so the folder is closed to the first one after that, and until
+/// then a folder that is not there costs nothing.
+#[tokio::test]
+async fn a_kept_out_folder_made_later_is_closed_to_the_next_command() {
+    let home = tempfile::tempdir().expect("a home folder");
+    let home_path = home.path().canonicalize().expect("canonical");
+    let kept = home_path.join(".config/acton-ai/chatgpt");
+    let sandbox = hardened_sandbox(|cfg| {
+        cfg.with_read_write_paths([home_path.clone()])
+            .with_kept_out_paths([kept.clone()])
+    })
+    .await;
+    let unconfined = hardened_sandbox(|cfg| cfg).await;
+    fs::write(home_path.join("notes.txt"), "notes").expect("a file");
+    let notes = format!("cat {}", home_path.join("notes.txt").display());
+    if succeeded(&run(unconfined.as_ref(), &notes).await) {
+        eprintln!("skipping: this kernel does not enforce landlock, so nothing is confined");
+        return;
+    }
+
+    let before = run(
+        sandbox.as_ref(),
+        &format!("echo new > {}", home_path.join("new").display()),
+    )
+    .await;
+    assert!(succeeded(&before), "{before}");
+
+    fs::create_dir_all(&kept).expect("someone signs in");
+    fs::write(kept.join("account.json"), "the-refresh-token").expect("a credential");
+
+    let after = run(
+        sandbox.as_ref(),
+        &format!("cat {}", kept.join("account.json").display()),
+    )
+    .await;
+    assert!(!succeeded(&after), "{after}");
+    assert!(!after.to_string().contains("the-refresh-token"), "{after}");
+}
+
 /// The folder itself, or one inside it, is never granted.
 #[tokio::test]
 async fn a_granted_folder_inside_a_kept_out_one_grants_nothing() {

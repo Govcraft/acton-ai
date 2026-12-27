@@ -86,24 +86,37 @@ pub fn execute<'a>(
     if let Some(id) = &args.id {
         options = options.named(id);
     }
+    // The keys this machine is configured with are taken out of what the
+    // run was given wherever they stand. A record made elsewhere, or with
+    // no config in reach, is still cleaned of what is marked as a
+    // credential.
+    let secrets = (!args.as_recorded).then(|| configured_keys(config_path.into()));
     if let Some(expect) = &args.expect {
+        if secrets
+            .as_ref()
+            .is_some_and(|secrets| secrets.are_in(expect))
+        {
+            return Err(CliError::request(format!(
+                "the case was not made: {}",
+                CaseErrorKind::SecretInTheCheck
+            )));
+        }
         // A check that is misspelled or a pattern that does not compile
         // stops here.
         options = options.checking(Expect::from_json(expect).map_err(|problem| {
             CliError::request(format!("the case is not one `eval` can run: {problem}"))
         })?);
     }
-    options = if args.as_recorded {
-        options.with_credentials()
-    } else {
-        // The keys this machine is configured with are removed
-        // wherever they stand. A record made elsewhere, or with no config in
-        // reach, is still cleaned of what is marked as a credential.
-        options.without_secrets(configured_keys(config_path.into()))
+    options = match secrets {
+        Some(secrets) => options.without_secrets(secrets),
+        None => options.with_credentials(),
     };
     let made = Case::from_json(&record, options).map_err(|problem| match problem.kind {
         CaseErrorKind::IdNotNamed => {
             CliError::request(format!("the case is not one `eval` can run: {problem}"))
+        }
+        CaseErrorKind::SecretInTheName => {
+            CliError::request(format!("the case was not made: {problem}"))
         }
         _ => unusable(&format!("{problem}{}", what_helps(&problem))),
     })?;
@@ -177,6 +190,11 @@ impl RecordedTurn {
         path: &Path,
         secrets: Secrets,
     ) -> Result<Vec<String>, String> {
+        // Before the checks are read: what is wrong with one is said with
+        // the words in it.
+        if secrets.are_in(expect) {
+            return Err(CaseErrorKind::SecretInTheCheck.to_string());
+        }
         let expect = Expect::from_json(expect)
             .map_err(|problem| format!("the case is not one `eval` can run: {problem}"))?;
         let mut options = CaseOptions::new().checking(expect).without_secrets(secrets);

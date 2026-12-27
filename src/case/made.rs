@@ -48,8 +48,8 @@ impl CaseOptions {
         self
     }
 
-    /// Takes `secrets` out of the case, wherever they stand in it. The ones
-    /// a runtime knows come from
+    /// Takes `secrets` out of what the run was given, and refuses a check
+    /// or a name that holds one. The ones a runtime knows come from
     /// [`ActonAI::secrets`](crate::facade::ActonAI::secrets).
     ///
     /// A record that [`TurnRecords`](crate::record::TurnRecords) made no
@@ -164,7 +164,8 @@ impl Case {
     ///
     /// When the record does not say what the run was asked, when the
     /// conversation before it holds a message that a case cannot, or when
-    /// the case is given a blank ID.
+    /// the case is given a blank ID. When a check or the ID holds one of
+    /// the [secrets](CaseOptions::without_secrets).
     pub fn from_record(record: &RunRecord, options: CaseOptions) -> Result<MadeCase, CaseError> {
         let recorded = serde_json::to_value(record).map_err(|error| {
             CaseError::new(CaseErrorKind::NotRead {
@@ -245,8 +246,33 @@ fn heard_more_while_it_ran(record: &Value) -> bool {
     })
 }
 
+/// Refuses a check or a name that holds a known secret. In the input a
+/// secret can be replaced, and the question is still the same one. A check
+/// with a word replaced checks something else.
+fn no_secret_in(options: &CaseOptions) -> Result<(), CaseError> {
+    let refused = |kind| Err(CaseError::new(kind));
+    if options
+        .id
+        .as_ref()
+        .is_some_and(|id| options.secrets.are_in_text(id))
+    {
+        return refused(CaseErrorKind::SecretInTheName);
+    }
+    let expect = options
+        .expect
+        .as_ref()
+        .map(|expect| serde_json::to_value(expect).unwrap_or_default());
+    if expect.is_some_and(|expect| options.secrets.are_in(&expect)) {
+        return refused(CaseErrorKind::SecretInTheCheck);
+    }
+    Ok(())
+}
+
 /// Makes a case from a run record.
 fn make(record: &Value, options: CaseOptions) -> Result<MadeCase, CaseError> {
+    if !options.as_recorded {
+        no_secret_in(&options)?;
+    }
     let meta = &record["meta"];
     let (Some(job), Some(input)) = (meta["job"].as_str(), meta["input"].as_object()) else {
         return Err(CaseError::new(CaseErrorKind::NotAJobsRecord));
@@ -526,6 +552,37 @@ mod tests {
         assert_eq!(made.removed, 3);
         // The order number stays, and is pointed out.
         assert_eq!(made.generated, 1);
+    }
+
+    #[test]
+    fn a_check_or_a_name_that_holds_a_key_makes_no_case_and_is_not_repeated() {
+        let key = "sk-live.0123456789";
+        let refusal = |options: CaseOptions| {
+            let known = Secrets::new([key]);
+            let options = options.without_secrets(known);
+            let error = Case::from_json(&record(), options).expect_err("it is refused");
+            for said in [error.to_string(), format!("{error:?}")] {
+                assert!(!said.contains(key), "{said}");
+            }
+            error.kind
+        };
+        let checking = |expect: Value| {
+            CaseOptions::new().checking(Expect::from_json(&expect).expect("checks"))
+        };
+
+        for expect in [
+            json!({ "contains": ["5 days", format!("the key {key}")] }),
+            json!({ "not_contains": key }),
+            // As it is written in a pattern.
+            json!({ "regex": "^sk-live\\.0123456789$" }),
+            json!({ "tools_called": key }),
+            json!({ "json": { "used": [{ key: true }] } }),
+        ] {
+            let kind = refusal(checking(expect));
+            assert_eq!(kind, CaseErrorKind::SecretInTheCheck);
+        }
+        let named = checking(json!({ "contains": "5 days" })).named(format!("no-{key}"));
+        assert_eq!(refusal(named), CaseErrorKind::SecretInTheName);
     }
 
     #[test]

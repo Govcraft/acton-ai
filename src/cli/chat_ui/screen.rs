@@ -38,6 +38,7 @@ use super::viewer::{AllOf, Did, Kept, Viewer};
 use super::{question, settings_view, slash, tool_render, tool_view};
 
 mod files;
+mod reopened;
 mod settings;
 
 pub(crate) use files::FILES_SHOWN;

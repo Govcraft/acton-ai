@@ -4,16 +4,15 @@
 //! pasted with line breaks arrives as one message, a message can have more
 //! than one line, and Tab completes a slash command.
 
-use std::path::Path;
-
 use reedline::{
     default_emacs_keybindings, ColumnarMenu, Completer, EditCommand, Emacs, FileBackedHistory,
-    KeyCode, KeyModifiers, MenuBuilder, Reedline, ReedlineEvent, ReedlineMenu, Span, Suggestion,
+    History, HistoryItem, KeyCode, KeyModifiers, MenuBuilder, Reedline, ReedlineEvent,
+    ReedlineMenu, Span, Suggestion,
 };
 
 use super::slash;
 
-/// Number of lines kept in the persistent reedline history file.
+/// How many of the messages typed before the up arrow goes through.
 const HISTORY_SIZE: usize = 1000;
 
 /// The name the Tab key and the menu agree on.
@@ -42,8 +41,10 @@ impl Completer for SlashCompleter {
     }
 }
 
-/// Builds the editor, with the session's history when it has a file.
-pub(super) fn build(history_path: Option<&Path>) -> Reedline {
+/// Builds the editor, with what was typed in the session before, oldest
+/// first. The editor writes none of it down: what is typed can hold a key,
+/// so the chat's own writer does.
+pub(super) fn build(earlier: Vec<String>) -> Reedline {
     let mut keys = default_emacs_keybindings();
     // Enter sends, so a new line needs its own key. Alt+Enter is what most
     // terminals can tell apart from Enter; Ctrl+J works in all of them.
@@ -71,17 +72,16 @@ pub(super) fn build(history_path: Option<&Path>) -> Reedline {
             ColumnarMenu::default().with_name(COMPLETION_MENU),
         )));
 
-    let Some(path) = history_path else {
-        return editor;
-    };
-    match FileBackedHistory::with_file(HISTORY_SIZE, path.to_path_buf()) {
+    let history = FileBackedHistory::new(HISTORY_SIZE).and_then(|mut history| {
+        for text in earlier {
+            history.save(HistoryItem::from_command_line(text))?;
+        }
+        Ok(history)
+    });
+    match history {
         Ok(history) => editor.with_history(Box::new(history)),
-        Err(e) => {
-            tracing::warn!(
-                path = %path.display(),
-                error = %e,
-                "failed to open reedline history file — continuing without persistence",
-            );
+        Err(error) => {
+            tracing::warn!(%error, "the messages typed before are not brought back");
             editor
         }
     }
