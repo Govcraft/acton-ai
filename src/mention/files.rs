@@ -1,6 +1,6 @@
 //! The actor that keeps one folder's list of files.
 
-use super::pictures::{prepare, LeftOut};
+use super::pictures::{prepare, Attached, LeftOut};
 use super::rank::{matches, FileMatch, Parts};
 use super::walk::{walk, Coverage, Entry, Limits, Reach};
 use crate::messages::Content;
@@ -62,17 +62,47 @@ pub struct FilesFound {
 
 /// Request for a message as it is sent, at the start of a turn or during
 /// one.
+///
+/// ```
+/// use acton_ai::mention::{Attached, PrepareMessage};
+///
+/// let message = PrepareMessage::new("What is wrong in this one?")
+///     .attach(Attached::file("/home/me/Pictures/shot.png"));
+/// assert_eq!(message.attached.len(), 1);
+/// ```
 #[acton_message]
+#[non_exhaustive]
 pub struct PrepareMessage {
     /// The text as the person wrote it.
     pub text: String,
+    /// The pictures that go with it without being named in it, in order.
+    pub attached: Vec<Attached>,
+}
+
+impl PrepareMessage {
+    /// A message of this text.
+    #[must_use]
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            attached: Vec::new(),
+        }
+    }
+
+    /// Adds a picture the person pasted, dropped or chose.
+    #[must_use]
+    pub fn attach(mut self, picture: Attached) -> Self {
+        self.attached.push(picture);
+        self
+    }
 }
 
 /// Reply to [`PrepareMessage`].
 #[acton_message]
 #[non_exhaustive]
 pub struct MessagePrepared {
-    /// The pictures the text names, then the text as it was written.
+    /// The attached pictures, those the text names, then the text as it was
+    /// written.
     ///
     /// Whether the model takes pictures isn't known here. The provider of
     /// one that does not refuses the message, and a turn can go on without
@@ -262,7 +292,7 @@ impl ProjectFiles {
             told
         });
         files.act_on::<PrepareMessage>(|actor, ctx| {
-            start_preparing(actor, ctx.message().text.clone(), ctx.reply_envelope());
+            start_preparing(actor, ctx.message().clone(), ctx.reply_envelope());
             Reply::ready()
         });
 
@@ -377,26 +407,24 @@ fn start_walk(actor: &mut ManagedActor<Started, ProjectFiles>) {
     });
 }
 
-/// Reads the pictures `text` names and sends the message back.
+/// Reads the pictures of `message` and sends it back as it is sent.
 fn start_preparing(
     actor: &ManagedActor<Started, ProjectFiles>,
-    text: String,
+    message: PrepareMessage,
     asker: OutboundEnvelope,
 ) {
     let Some(config) = actor.model.config.clone() else {
         return;
     };
     actor.handle().tracker().spawn(async move {
-        let as_text = text.clone();
+        let as_text = message.text.clone();
         let prepared = runtime::task::spawn_blocking(move || {
-            let reach = Reach::new(&config.folder, &config.kept_out).ok()?;
-            Some(prepare(&reach, &text))
+            let reach = Reach::new(&config.folder, &config.kept_out).ok();
+            prepare(reach.as_ref(), &message.text, &message.attached)
         });
         let (content, left_out) = prepared
             .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| (as_text.into(), Vec::new()));
+            .unwrap_or_else(|_| (as_text.into(), Vec::new()));
         asker.send(MessagePrepared { content, left_out }).await;
     });
 }
@@ -496,9 +524,8 @@ mod tests {
         }
 
         async fn prepare(&self, text: &str) -> MessagePrepared {
-            let text = text.to_string();
             self.files
-                .ask(PrepareMessage { text })
+                .ask(PrepareMessage::new(text))
                 .await
                 .expect("a message")
         }
@@ -717,6 +744,45 @@ mod tests {
             ]
         );
         assert_eq!(prepared.content, Content::from(text));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attached_pictures_go_first_and_get_the_same_checks() {
+        let place = Place::with(&[], |dir, config| {
+            config.keep_out_of(dir.join("project/shut"))
+        })
+        .await;
+        for file in ["outside.png", "project/in.png"] {
+            write(place.dir.path(), file, &PNG);
+        }
+        write(place.dir.path(), "notes.txt", b"text");
+        let at = |name: &str| place.dir.path().join(name);
+        let message = PrepareMessage::new("compare with @in.png")
+            .attach(Attached::file(at("outside.png")))
+            .attach(Attached::bytes("pasted", PNG))
+            .attach(Attached::file(at("project/in.png")))
+            .attach(Attached::file(at("notes.txt")))
+            .attach(Attached::file(at("project")))
+            .attach(Attached::bytes("broken", *b"x"));
+        let prepared = place.files.ask(message).await.expect("a message");
+
+        let names: Vec<_> = prepared.content.images().map(|i| i.name.clone()).collect();
+        let shown = |name: &str| Some(at(name).display().to_string());
+        assert_eq!(
+            names,
+            [
+                shown("outside.png"),
+                Some("pasted".to_string()),
+                shown("project/in.png")
+            ],
+            "the one that is named too goes once"
+        );
+        let [notes, folder, broken] = &prepared.left_out[..] else {
+            panic!("three are left out: {:?}", prepared.left_out);
+        };
+        assert_eq!(notes.why, WhyLeftOut::NotAPicture);
+        assert!(matches!(folder.why, WhyLeftOut::Unreadable { .. }));
+        assert_eq!(broken.why, WhyLeftOut::NotAPicture);
     }
 
     /// The name is the project's, the file is not.

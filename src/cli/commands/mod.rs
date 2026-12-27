@@ -15,6 +15,8 @@ pub mod serve;
 pub mod session;
 pub mod settings;
 
+use crate::mention::{Attached, WhyLeftOut, MAX_PICTURE_BYTES};
+
 /// Builds the user's message from its text and the files given with
 /// `--image`.
 ///
@@ -47,13 +49,20 @@ fn attached(
 ) -> Result<crate::messages::Content, crate::cli::error::CliError> {
     let mut content = crate::messages::Content::new();
     for path in images {
-        let image = crate::messages::Image::from_file(path).map_err(|error| {
-            let reason = if error.kind() == std::io::ErrorKind::InvalidData {
-                error.to_string()
-            } else {
-                format!("cannot read '{}': {error}", path.display())
-            };
-            crate::cli::error::CliError::request(format!("--image: {reason}"))
+        let picture = Attached::file(path);
+        let image = picture.read().map_err(|why| {
+            let shown = picture.shown();
+            crate::cli::error::CliError::request(match why {
+                WhyLeftOut::Unreadable { reason } => {
+                    format!("--image: cannot read '{shown}': {reason}")
+                }
+                WhyLeftOut::TooLarge { bytes } => format!(
+                    "--image: '{shown}' is {} MB large; at most {} MB can be sent",
+                    bytes.div_ceil(1 << 20),
+                    MAX_PICTURE_BYTES >> 20
+                ),
+                _ => format!("--image: '{shown}' is not a JPEG, PNG, GIF or WebP image"),
+            })
         })?;
         content.push_image(image);
     }
