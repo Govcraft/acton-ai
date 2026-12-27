@@ -54,6 +54,7 @@
 //! }
 //! ```
 
+mod branch;
 mod claims;
 pub mod compaction;
 mod context;
@@ -126,15 +127,16 @@ pub use persistence::{
     SessionTurn,
 };
 
+pub use branch::{Branched, SessionBranch, SetAside};
 pub use session_claims::SessionClaim;
 // Re-export session store messages
 pub use store::{
-    ClaimSession, ConversationHistoryLoaded, CreateSession, DeleteSession, ListSessions,
-    LoadConversationHistory, LoadSessionSettings, OpenProjectSession, ProjectSessionOpened,
-    ReleaseSession, ResolveSession, SaveSessionSettings, SaveSessionTurn, SessionClaimed,
-    SessionCreated, SessionDeleted, SessionList, SessionReleased, SessionResolved,
-    SessionSettingsLoaded, SessionTurnCounted, SessionTurnNow, SessionTurnSaved, SetSessionTitle,
-    TouchSession, UpdateSessionMetadata,
+    AlsoIn, AlsoInFound, BranchSession, ClaimSession, ConversationHistoryLoaded, CreateSession,
+    DeleteSession, ListSessions, LoadConversationHistory, LoadSessionSettings, OpenProjectSession,
+    ProjectSessionOpened, ReleaseSession, ResolveSession, SaveSessionSettings, SaveSessionTurn,
+    SessionBranched, SessionClaimed, SessionCreated, SessionDeleted, SessionList, SessionReleased,
+    SessionResolved, SessionSettingsLoaded, SessionTurnCounted, SessionTurnNow, SessionTurnSaved,
+    SetSessionTitle, TouchSession, UpdateSessionMetadata,
 };
 
 // Re-export project fact types and store messages

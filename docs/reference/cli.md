@@ -253,7 +253,7 @@ Each tool is listed with who let it run or stopped it: you, when the chat asked;
 
 A record is the same [run record](#record-a-run) that `run-job --record` writes, one file per turn, named by the turn's id. The files of a conversation are in one directory, named by the conversation's id, in `turns` beside the session database. The files are readable by their owner only. Provider API keys are replaced with `[redacted]`; any other secret a command prints or a file holds is stored as the tool returned it. A record holds every tool result of its turn in full, which the session database does not, along with the conversation that led up to the turn. Records add up: in a chat of 30 turns that each read 60 KB, every turn wrote a file of about 210 KB.
 
-**Old records are removed.** Once the records of all your chats together take more than 1,024 MB, the oldest are removed after a turn until they fit, whichever conversation they belong to, and the chat says how many went. A chat never removes a record of its own conversation, so one very long conversation can pass the limit on its own. Nor does it remove a record of a chat that is open in another terminal: each chat holds a lock on an `open.lock` file in its conversation's folder while it is open, and a folder whose lock is held is left alone. The lock ends with the chat, however it ends. Only files named `turn_….json` in the `turns` directory are counted or removed. Set the limit in mebibytes with `record_chat_max_mb` under `[cli]`; `0` means no limit. `acton-ai session delete` removes the records of that session's turns too. The runs that `/again` made of them stay in `again/` beside `turns/`. Copy a record elsewhere to keep it for good.
+**Old records are removed.** Once the records of all your chats together take more than 1,024 MB, the oldest are removed after a turn until they fit, whichever conversation they belong to, and the chat says how many went. A chat never removes a record of its own conversation, so one very long conversation can pass the limit on its own. Nor does it remove a record of a chat that is open in another terminal: each chat holds a lock on an `open.lock` file in its conversation's folder while it is open, and a folder whose lock is held is left alone. The lock ends with the chat, however it ends. Only files named `turn_….json` in the `turns` directory are counted or removed. Set the limit in mebibytes with `record_chat_max_mb` under `[cli]`; `0` means no limit. The records of the runs that `/again` made are kept in `again/` beside `turns/`, under the same limit counted for themselves: the oldest go once a new `/again` has ended, and never those of an `/again` that still runs. `acton-ai session delete` removes the records of that session's turns, and of the runs made of them. Copy a record elsewhere to keep it for good.
 
 ```toml
 [cli]
@@ -329,7 +329,7 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
 - **Ctrl+C** stops the runs. A run that was stopped or did not finish is counted apart and is no part of the pass rate. The request a stopped run was in the middle of counts on your budget at the most it could have cost, since the provider may still bill it.
 - **How far to trust the rate**: beside a rate that is neither 0% nor 100% stands its standard error. When every run went the same way that figure would be zero, which reads as certainty, so the line says instead how far off the true rate can still be after that many runs: `5 of 5 passed, pass rate 100.0% (5 runs: the true rate may be as low as 57%)`. That is the 95% Wilson bound, and [`eval`](#evaluate-a-job) prints the same thing, counting cases when there are several.
 - **A failed run** says why in the row when it fits and on the lines under it when it does not. The reason is never cut short.
-- Each `/again` keeps its runs' records in a folder of its own, `again/<conversation id>/<turn id>/<again id>/records`, beside the turn records, so running a turn again a second time keeps the first runs' records. These are not removed by the size limit on turn records. With `[audit]` on, each run has an audit trail of its own in `audit`, beside `records`.
+- Each `/again` keeps its runs' records in a folder of its own, `again/<conversation id>/<turn id>/<again id>/records`, beside the turn records, so running a turn again a second time keeps the first runs' records. The oldest are removed once all of them together pass the [limit](#what-a-turn-took) that turn records have, and the chat says so. With `[audit]` on, each run has an audit trail of its own in `audit`, beside `records`.
 
 ### What the model no longer has
 
@@ -354,7 +354,8 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
     6 tool results                                   7.6k
     total, counted by the provider                    33k
 
-  41% of the 81k tokens there is room for · request 4 of turn …9edd1r
+  the conversation takes 41% of the 81k tokens it has room for
+  request 4 of turn …9edd1r
   only the total is counted by the provider; the parts are estimates
 ```
 
@@ -364,6 +365,7 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
 - A chat started with tool history off keeps what you wrote and what the model answered, and none of a turn's tool work for the turns after it. Then a row says so: `tool results    of 3 earlier turns: answers only, tool history is off`. It is read from the turn's record, which states the setting the turn ran under. A record written before the setting was kept does not state it, and the row is then shown when the turn's first request carried no tool result.
 - `nothing` in a row means the loop took nothing of that kind from this turn.
 - The total is what the provider counted for the request, the part it read from its cache included. The parts are estimates made without the provider's tokenizer, so they do not add up to it.
+- The percentage is of the conversation alone, by the same estimates: the summary, the messages and the tool results, against the room that the instructions, the tool definitions and the reply leave them.
 - All of it is read from the turn's [record](#what-a-turn-took), so a chat you take up again shows it for its last turn, and nothing is shown when `record_chat` is off.
 
 ### The setup a turn was made with
@@ -459,6 +461,19 @@ Every value is checked before it is used, and a value that would stop the next c
 
 **Saved, or this session only.** A change is saved to the configuration file the chat was started with, so every chat has it, and a chat that can take it uses it at once. Add `--session` (or pick "this session" in the panel) to keep it out of the file. Three kinds of change stay with the chat unless you say otherwise: one that takes away something that holds the model back (`approval auto`, the sandbox off, a higher or no spend cap or token cap), which is saved only with `--save`; a move to another model, which `--save` makes the default for new chats; and `default` for a value the session set itself, which undoes that and leaves the file alone. The line that confirms a change always says where it went: "saved to" with the file, "this session" or "this chat". When a saved value is not the one in use, because the chat was started with another, or a flag or an environment variable comes first, the line under it says so and why. A session remembers the `effort` and `temperature` changed in it: close the chat, open the session again, and it runs with them, and `/settings` lists them as "this session". So two sessions open side by side can each keep their own. A flag on the command line still comes first, then what the session remembers, then the configuration file. `chat -m` on a session uses what it remembers too. `run-job` and `eval` never do: they run with what their command and the configuration say. A change to `approval` is never remembered. It lasts until the chat closes, and the next chat starts with the mode from its flag or the file. Saving a value takes the session's own away, so the session follows the file again. Saving changes that one key and leaves the comments, the order and everything else in the file as they were.
 
+**Editing the file while a chat runs.** A chat with the input box at the bottom follows its configuration file. Change it in an editor, or save a setting from another chat, and within a few seconds a line in this one says what the edit did:
+
+```text
+  ~/.config/acton-ai/config.toml was edited.
+  ✓ spend cap  $5.00 → $2.00
+  – model  qwen from your next chat
+  ! approval  asks before changes in this chat, changes without asking from your next chat
+    Approval goes from ask to auto: tools run without asking you first.
+    To have it here too, type /settings approval auto
+```
+
+Caps, prices, the context window, `summaries`, `rounds` and a stricter `approval` are used at once. A change that takes away something that holds the model back is not, because nobody knows who made the edit: the chat keeps what it has until you type the command it names, and its word. Everything else counts from your next chat, and so do `effort` and `temperature`. A value given on the command line stays as it is. When the file cannot be read as a configuration, the chat says why and keeps its settings. The line prompt, `chat -m`, `run-job`, `eval` and `serve` do not follow the file: they run with what they were started with.
+
 **Another model in the same chat.** `/model` lists the providers in your configuration with the model each serves, and `/model NAME` moves the chat to one from your next message. `NAME` is a provider's name, or its model's name when only one provider has that model. It is the `provider` setting, so `/settings provider NAME` does the same. The conversation so far goes along, the window and the summaries policy become the new provider's, and the status row names the new model. The session remembers the move: it reopens on that provider, says so under the banner, and `chat -m` on the session asks it too. `--provider` on the command line still wins for that run, and `--save` makes the provider the default for every new chat. A session whose provider is no longer in the configuration opens on the default and says so, on the status stream for `chat -m`. One case is refused instead: the session's provider was on this machine or your own network and the default is not. Nothing is sent, and the message asks you to name a provider with `--provider NAME`.
 
 Three things are said before a move is made, and the move then waits for you to type the provider's name:
@@ -475,7 +490,7 @@ A switch is between `[providers.NAME]` entries. To use another model of the same
 
 **Loosening safety.** Three changes let the model do more: approval to `auto`, the sandbox `off`, and a spend cap that is raised or removed. Each one says what it means and waits for you to type its word and press Enter. Pasted text does not count, and anything else leaves the setting as it was. The model cannot make any of these changes.
 
-**Five that count from the next chat.** `/settings records 256` sets the most the [turn records](#what-a-turn-took) of every chat may take together, in MB (`cli.record_chat_max_mb`; `0` is no limit). `/settings suggestions off` stops the chat asking the model for the check `/case` proposes (`cli.suggestions`). `/settings notify off` stops the chat [calling you back](#being-called-back) (`cli.notify`). `/settings date off` leaves today's date out of the instructions the model is sent (`defaults.date_in_prompt`; on in a chat when nothing sets it). `/settings releases off` stops offering the model `latest_release` (`web_search.latest_release`). None of them changes a chat that is already open.
+**Five that count from the next chat.** `/settings records 256` sets the most the [turn records](#what-a-turn-took) of every chat may take together, and the records of the runs `/again` made, in MB each (`cli.record_chat_max_mb`; `0` is no limit). `/settings suggestions off` stops the chat asking the model for the check `/case` proposes (`cli.suggestions`). `/settings notify off` stops the chat [calling you back](#being-called-back) (`cli.notify`). `/settings date off` leaves today's date out of the instructions the model is sent (`defaults.date_in_prompt`; on in a chat when nothing sets it). `/settings releases off` stops offering the model `latest_release` (`web_search.latest_release`). None of them changes a chat that is already open.
 
 **A cap in tokens.** `token-cap` is the most tokens a run may use on the chat's provider, kept as `[budget.provider_tokens]` under the provider's name. It is the cap for a provider paid for by plan, which has no prices for a spend cap to count. `/settings token-cap 2,000,000` sets it and `/settings token-cap none` takes it away. Raising it or taking it away asks for the word, like the spend cap. It cannot be taken away while the configuration has a spend cap in dollars and the provider has no prices, because the next chat would refuse to start.
 
@@ -517,7 +532,7 @@ acton-ai memory export -o memory.json
 
 - Saving, correcting and forgetting are tool calls like any other, so [approval](#what-a-run-may-touch) applies. An interactive chat shows you the fact and asks before it is saved, and shows what a fact says before it is forgotten, or its old and new text before it is corrected. A one-shot `chat -m` has nobody to ask and refuses the call unless you pass `--approval auto` or allow the tool in `[tool_policy]`. `memory_search` only reads and never waits.
 - `memory list` shows each fact's id, when it was saved, and who saved it: `model api:3` is the model in the session `api`, in its third turn, and `person` is you. A fact that another application saved says which, such as `model api:3 in acton-ai-desktop`. A fact that was changed says when and by whom.
-- Nothing the model does to its memory is lost. A fact it corrects or forgets keeps every earlier wording in `memory log`. Only you can remove that: `memory forget ID --erase` also takes the text out of the history and overwrites the space it took in the database file. Use it for something that should never have been saved. It does not reach what a chat has kept of the same words: the session's messages, the [records of its turns](#what-a-turn-took) and the messages you typed in it. `session delete NAME --force` removes those three together. A test case made from a turn and the runs `/again` made of it are files of their own, and stay.
+- Nothing the model does to its memory is lost. A fact it corrects or forgets keeps every earlier wording in `memory log`. Only you can remove that: `memory forget ID --erase` also takes the text out of the history and overwrites the space it took in the database file. Use it for something that should never have been saved. It does not reach what a chat has kept of the same words: the session's messages, the [records of its turns](#what-a-turn-took) and of the runs `/again` made of them, and the messages you typed in it. `session delete NAME --force` removes all of these together. A test case made from a turn is a file of its own, and stays.
 - Your provider keys, your search service's key and your ChatGPT sign-in's tokens are replaced with `[redacted]` in a fact before it is saved, whether the model, `memory add` or `memory edit` writes it. Another secret is saved as it is, and so is a key in a fact from before 0.44: take that one out with `memory forget ID --erase`. When your settings can't be read, `memory add` and `memory edit` save nothing, because they can't tell what your keys are.
 - With an [audit trail](tools.md#audit-trail) configured, each memory tool call is an entry in it, like every other tool call.
 - `chat --no-memory` leaves memory out of one chat: no facts and no memory tools. `memory = false` under `[cli]` does that for every chat.
@@ -1167,7 +1182,7 @@ support `SKILL.md` can load the same directory. The skill uses the
 ```bash
 acton-ai session list                  # List all sessions, each with its project
 acton-ai session show work             # Session metadata + recent messages
-acton-ai session delete work --force   # Delete session, history, turn records and typed messages
+acton-ai session delete work --force   # Delete session, history, turn and run records, and typed messages
 ```
 
 ## Heartbeat

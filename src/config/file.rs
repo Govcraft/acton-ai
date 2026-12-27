@@ -120,20 +120,31 @@ pub fn from_path(path: &Path) -> Result<ActonAIConfig, ActonAIError> {
 /// let config = from_str(toml)?;
 /// ```
 pub fn from_str(toml_str: &str) -> Result<ActonAIConfig, ActonAIError> {
-    // Report schema errors by path without echoing a source line that could
-    // contain a credential under a misspelled key. Keep syntax diagnostics
-    // when deserialization failed before reaching a named field.
+    // No line of the source is echoed: it could hold a credential. A
+    // schema error is reported by its path, and one of syntax by its line.
     serde_path_to_error::deserialize(toml::Deserializer::new(toml_str)).map_err(|e| {
         let reason = if e.path().iter().next().is_some() {
             format!("invalid TOML at {}: {}", e.path(), e.inner().message())
         } else {
-            format!("invalid TOML: {e}")
+            invalid_toml(toml_str, e.inner())
         };
         ActonAIError::new(ActonAIErrorKind::Configuration {
             field: "config".to_string(),
             reason,
         })
     })
+}
+
+/// What is wrong with `text`, by the number of the line and not by what
+/// the line says.
+pub(crate) fn invalid_toml(text: &str, error: &toml::de::Error) -> String {
+    let line = error.span().map_or_else(String::new, |span| {
+        let before = &text.as_bytes()[..span.start.min(text.len())];
+        let line = 1 + before.iter().filter(|byte| **byte == b'\n').count();
+        format!(" at line {line}")
+    });
+    let what = error.message().replace('\n', ", ");
+    format!("invalid TOML{line}: {what}")
 }
 
 /// Returns the paths that would be searched for configuration files.
@@ -192,6 +203,14 @@ mod tests {
         // We can't assert it's empty since the user might have a config file
         // Just verify it doesn't error
         let _ = config;
+    }
+
+    #[test]
+    fn a_syntax_error_names_the_line_and_does_not_quote_it() {
+        let text = "[providers.x]\napi_key = \"sk-canary\nmodel = 1\n";
+        let why = from_str(text).expect_err("no closing quote").to_string();
+        assert!(why.contains("at line 2"), "{why}");
+        assert!(!why.contains("canary"), "{why}");
     }
 
     #[test]

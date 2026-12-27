@@ -4,9 +4,10 @@
 //! refuses, so a request that passes here is one the documentation allows.
 
 use acton_llm::{
-    async_trait, AccessToken, AccessTokens, ClientRequest, LLMClient, LLMError, LLMErrorKind,
-    LLMStreamEvent, Message, ProviderConfig, ResponsesClient, SamplingParams, StopReason, ToolCall,
-    ToolChoice, ToolDefinition,
+    async_trait, AccessToken, AccessTokens, ClientRequest, Content, Image, LLMClient, LLMError,
+    LLMErrorKind, LLMStreamEvent, Message, ProviderConfig, ReasoningEffort, ReasoningState,
+    ResponseFormat, ResponsesClient, SamplingParams, StopReason, ToolCall, ToolChoice,
+    ToolDefinition,
 };
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -342,6 +343,99 @@ async fn a_history_is_sent_in_the_shape_the_route_accepts() -> Result<(), LLMErr
     assert_eq!(body["tools"][0]["type"], "namespace");
     assert_eq!(body["tools"][0]["tools"][0]["name"], "echo");
     assert_eq!(body["tool_choice"], "required");
+    Ok(())
+}
+
+/// The whole body, so that a change to the code shared with other routes
+/// cannot change what this one sends.
+#[tokio::test]
+async fn a_request_is_sent_exactly_like_this() -> Result<(), LLMError> {
+    let rig = Rig::streaming(hello()).await;
+    let calls = ["call_1", "call_2"].map(|id| ToolCall {
+        id: id.into(),
+        name: "echo".into(),
+        arguments: json!({"value": 42}),
+    });
+    let reasoning = json!({"type": "reasoning", "id": "rs_1", "summary": [],
+                           "encrypted_content": "c2VhbGVk"});
+    let mut said = Message::assistant_with_tools("On it.", calls.to_vec());
+    said.reasoning_state = Some(ReasoningState::new("chatgpt", vec![reasoning.clone()]));
+    let mut elsewhere = Message::assistant("Hello.");
+    elsewhere.reasoning_state = Some(ReasoningState::new("another", vec![json!({"a": 1})]));
+    let picture = |data: &str| Image::from_base64("image/png", data);
+    let messages = [
+        Message::system("Be brief."),
+        Message::user("Hi"),
+        elsewhere,
+        Message::user(Content::from("Echo this").image(picture("aGk="))),
+        said,
+        Message::tool("call_1", "42"),
+        Message::tool("call_2", picture("eW8=")),
+        Message::system("Summarized."),
+    ];
+    let tools = [echo_tool()];
+    let sampling = SamplingParams::default()
+        .with_reasoning_effort(ReasoningEffort::High)
+        .with_response_format(ResponseFormat::json_schema(
+            "out",
+            json!({"type": "object"}),
+        ))
+        .with_extra_body(json!({"service_tier": "flex"}))?;
+    let force = ToolChoice::Tool("echo".into());
+    rig.events(
+        ClientRequest::new(&messages)
+            .tools(&tools)
+            .tool_choice(&force)
+            .sampling(&sampling),
+    )
+    .await?;
+
+    let call = |id: &str| {
+        json!({"type": "function_call", "call_id": id, "namespace": "tools", "name": "echo",
+               "arguments": "{\"value\":42}"})
+    };
+    let echo = &tools[0];
+    assert_eq!(
+        rig.only_request(),
+        json!({
+            "model": "gpt-large",
+            "store": false,
+            "stream": true,
+            "service_tier": "flex",
+            "instructions": "Be brief.",
+            "reasoning": {"effort": "high"},
+            "text": {"format": {"type": "json_schema", "name": "out",
+                                "schema": {"type": "object"}}},
+            "tool_choice": {"type": "function", "name": "echo"},
+            "tools": [{
+                "type": "namespace",
+                "name": "tools",
+                "description": "The tools available in this session.",
+                "tools": [{"type": "function", "name": "echo", "description": echo.description,
+                           "parameters": echo.input_schema}],
+            }],
+            "input": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello."},
+                {"role": "user", "content": [
+                    {"type": "input_text", "text": "Echo this"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,aGk="},
+                ]},
+                reasoning,
+                {"role": "assistant", "content": "On it."},
+                call("call_1"),
+                call("call_2"),
+                {"type": "function_call_output", "call_id": "call_1", "output": "42"},
+                {"type": "function_call_output", "call_id": "call_2",
+                 "output": "The tool returned an image. It follows in the next message."},
+                {"role": "user", "content": [
+                    {"type": "input_text", "text": "Image returned by tool call call_2:"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,eW8="},
+                ]},
+                {"role": "developer", "content": "Summarized."},
+            ],
+        })
+    );
     Ok(())
 }
 

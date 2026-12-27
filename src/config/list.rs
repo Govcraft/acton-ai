@@ -612,10 +612,6 @@ enum What {
     Releases,
 }
 
-/// The most a chat's turn records take together when nothing sets it, in
-/// mebibytes.
-pub(crate) const DEFAULT_RECORDS_LIMIT_MB: u64 = 1024;
-
 /// A size limit in mebibytes as a list shows it. 0 is no limit.
 pub(crate) fn mebibytes(limit: u64) -> String {
     match limit {
@@ -636,7 +632,7 @@ impl What {
             // command turns it on in a chat, and says so in its own list.
             (Self::DateLine, None) => Some(false.into()),
             (Self::RecordsLimit, None) => Some(
-                i64::try_from(DEFAULT_RECORDS_LIMIT_MB)
+                i64::try_from(crate::record::DEFAULT_RECORDS_LIMIT_MB)
                     .map_or(toml::Value::Integer(i64::MAX), toml::Value::Integer),
             ),
             (Self::ToolRounds, None) => Some(
@@ -687,7 +683,7 @@ impl What {
             },
             Self::SpendCap => value.map_or_else(
                 || "none".to_string(),
-                |value| amount(value).map_or_else(|| text(value), dollars),
+                |value| amount(value).map_or_else(|| text(value), exact_dollars),
             ),
             Self::TokenCap => value.map_or_else(|| "none".to_string(), tokens),
             Self::Window => value.map_or_else(|| "the model's own".to_string(), tokens),

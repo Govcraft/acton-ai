@@ -419,6 +419,7 @@ pub fn encode_record(record: &CheckpointRecord) -> Result<CheckpointColumns, Che
                 StopReason::MaxTokens => "max_tokens",
                 StopReason::ToolUse => "tool_use",
                 StopReason::StopSequence => "stop_sequence",
+                StopReason::SchemaEnforcementFailed => "schema_enforcement_failed",
                 StopReason::Error => "error",
             }
             .to_string()
@@ -511,6 +512,7 @@ fn decode_stop_reason(raw: &str) -> Result<StopReason, CheckpointError> {
         "max_tokens" => Ok(StopReason::MaxTokens),
         "tool_use" => Ok(StopReason::ToolUse),
         "stop_sequence" => Ok(StopReason::StopSequence),
+        "schema_enforcement_failed" => Ok(StopReason::SchemaEnforcementFailed),
         "error" => Ok(StopReason::Error),
         other => Err(CheckpointError::corrupt(
             "stop_reason",
@@ -631,6 +633,7 @@ mod tests {
             StopReason::MaxTokens,
             StopReason::ToolUse,
             StopReason::StopSequence,
+            StopReason::SchemaEnforcementFailed,
             StopReason::Error,
         ] {
             let mut record = a_record();

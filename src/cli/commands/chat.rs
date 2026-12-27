@@ -260,7 +260,10 @@ pub async fn execute<'a>(
                 // banner in the banner's style and not as a log line.
                 // The same goes for a server or a skill path that is left
                 // out: the person can chat without it, and reads why.
+                // The pinned screen can say what an edit to the file did,
+                // so its chat follows the file.
                 builder
+                    .follow_config_file(crate::cli::chat_ui::pinned())
                     .start_without_what_failed()
                     .launch_reporter(|event| {
                         crate::cli::chat_ui::banner::print_launch(&event);

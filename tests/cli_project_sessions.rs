@@ -338,6 +338,16 @@ async fn a_chat_open_in_another_terminal_is_left_to_that_terminal() {
         turns(session(&sessions, "api-2")),
     );
     assert!(gone.exists() && stays.exists());
+    // What `/again` keeps: under the conversation, beside the turns.
+    let runs = |turns: &Path| {
+        let root = turns.parent().and_then(Path::parent).expect("a folder");
+        root.join("again").join(turns.file_name().expect("an ID"))
+    };
+    for turns in [&gone, &stays] {
+        let records = runs(turns).join("turn_01").join("again_01").join("records");
+        std::fs::create_dir_all(&records).expect("a folder");
+        std::fs::write(records.join("0001-turn-t1.json"), "{}").expect("written");
+    }
     let deleted = fixture
         .invoke(&api, &["session", "delete", "api", "--force"])
         .await;
@@ -347,7 +357,9 @@ async fn a_chat_open_in_another_terminal_is_left_to_that_terminal() {
         said.contains("Deleted session 'api'. The records of its"),
         "{said}"
     );
+    assert!(said.contains("1 run made with /again"), "{said}");
     assert!(!gone.exists() && stays.exists());
+    assert!(!runs(&gone).exists() && runs(&stays).exists());
 }
 
 /// The messages typed in a session are kept beside the database under the

@@ -163,12 +163,7 @@ pub(crate) async fn look(path: &Path, known: Option<Stamp>) -> Glance {
 /// could hold a credential.
 fn says(text: &str) -> Result<String, String> {
     if let Err(error) = text.parse::<toml::Table>() {
-        let line = error.span().map_or_else(String::new, |span| {
-            let before = &text.as_bytes()[..span.start.min(text.len())];
-            let line = 1 + before.iter().filter(|byte| **byte == b'\n').count();
-            format!(" at line {line}")
-        });
-        return Err(format!("invalid TOML{line}: {}", error.message()));
+        return Err(super::file::invalid_toml(text, &error));
     }
     let config = super::from_str(text).map_err(|why| why.to_string())?;
     toml::to_string(&super::scrub::scrub_secrets(config)).map_err(|why| why.to_string())

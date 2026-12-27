@@ -117,6 +117,12 @@ pub enum PersistenceErrorKind {
         /// How many the conversation holds
         found: usize,
     },
+    /// A session was to go back to a message, and what is at that position
+    /// is no message of the person's
+    NoMessageToGoBackTo {
+        /// How many messages were to be kept before it
+        position: usize,
+    },
     /// Another store has the session open and may write to it
     SessionOpenElsewhere {
         /// The session's name
@@ -451,6 +457,13 @@ impl fmt::Display for PersistenceError {
                     f,
                     "the turn was to be saved after {expected} messages and the conversation \
                      holds {found}, so it was not saved: it may have been saved already"
+                )
+            }
+            PersistenceErrorKind::NoMessageToGoBackTo { position } => {
+                write!(
+                    f,
+                    "there is no message of yours after the first {position} to go back to; \
+                     nothing was changed"
                 )
             }
             PersistenceErrorKind::SessionOpenElsewhere { name } => {

@@ -41,6 +41,7 @@ use crate::cli::chat_records::ChatRecords;
 use crate::cli::commands::eval::case::RecordedTurn;
 use crate::cli::error::CliError;
 use crate::cli::setup;
+use crate::cli::turn_shelf;
 use crate::conversation::{Conversation, StreamToken, DEFAULT_SYSTEM_PROMPT};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
@@ -74,9 +75,11 @@ use super::{
     SettingsDesk, Turn,
 };
 use crate::cli::settings::keeper::{
-    Confirm, Look, Outcome, PersonSpoke, SettingChanged, SettingQuestion, Staffed, Withdraw,
+    Confirm, FileNews, Look, Outcome, PersonSpoke, SettingChanged, SettingQuestion, Staffed,
+    Withdraw,
 };
 use crate::cli::settings::Sheet;
+use crate::config::ConfigFileInvalid;
 
 /// How many signals from the screen the loop may have unread. One message
 /// is out at a time, so this only bounds repeated presses of a key.
@@ -612,6 +615,8 @@ pub(super) async fn run(
     screen.handle().subscribe::<PlanUpdated>().await;
     screen.handle().subscribe::<TurnLifecycle>().await;
     screen.handle().subscribe::<SettingChanged>().await;
+    screen.handle().subscribe::<FileNews>().await;
+    screen.handle().subscribe::<ConfigFileInvalid>().await;
 
     // From here the terminal belongs to the screen, and log lines written
     // to it would land in the middle of the rows it keeps.
@@ -658,7 +663,8 @@ pub(super) async fn run(
     // records of the chat's turns.
     let again = match (&records, &cases.again) {
         (Some(records), Some(desk)) => {
-            let mut how = RunsConfig::new(records.again(), desk.config.clone());
+            let mut how = RunsConfig::new(records.again(), desk.config.clone())
+                .with_limit_mb(records.limit_mb());
             if let Some(file) = &desk.config_file {
                 how = how.config_file(file);
             }
@@ -865,6 +871,12 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             }
             return;
         }
+        if changed.in_effect && changed.key == "budget.total_usd" {
+            let cap = changed.value.as_deref().and_then(|cap| cap.parse().ok());
+            actor.model.screen.cap_changed(cap);
+            actor.model.settle();
+            return;
+        }
         if !(changed.in_effect && changed.key == "cli.approval") {
             return;
         }
@@ -874,6 +886,16 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         let safety = super::safety_summary(desk.sandboxed, mode, desk.allowlist);
         let short = super::safety_in_short(desk.sandboxed, mode, desk.allowlist);
         actor.model.screen.safety_changed(safety, short);
+        actor.model.settle();
+    });
+    screen.mutate_on_sync::<FileNews>(|actor, ctx| {
+        let lines = settings_view::file_lines(ctx.message());
+        actor.model.screen.say(lines);
+        actor.model.settle();
+    });
+    screen.mutate_on_sync::<ConfigFileInvalid>(|actor, ctx| {
+        let lines = settings_view::unusable_lines(ctx.message());
+        actor.model.screen.say(lines);
         actor.model.settle();
     });
     screen.mutate_on::<Close>(|actor, ctx| {
@@ -1854,7 +1876,13 @@ impl Chat<'_> {
             .await;
         match over {
             Ok(over) => {
-                super::again::summary(&over, plan.expect.is_some(), dirs::home_dir().as_deref())
+                let home = dirs::home_dir();
+                let mut lines =
+                    super::again::summary(&over, plan.expect.is_some(), home.as_deref());
+                let limit = self.records.as_ref().map_or(0, ChatRecords::limit_mb);
+                let made_room = turn_shelf::said_of_runs(over.removed, over.removed_bytes, limit);
+                lines.extend(made_room.map(|said| Line::dim(format!("  {said}"))));
+                lines
             }
             Err(why) => vec![refused(format!("The runs did not finish: {why}"))],
         }

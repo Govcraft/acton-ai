@@ -1,6 +1,6 @@
 //! Checking a change before anything is touched.
 
-use super::catalog::{approval_shown, dollars, grouped, number};
+use super::catalog::{approval_shown, exact_dollars, grouped, number};
 use super::{Entry, Id, Keep, Kind, Live, Sheet, When};
 use crate::config::config_file::Edit;
 use crate::config::list::{price_from, price_shown, price_typed, INPUT_PRICE, OUTPUT_PRICE};
@@ -353,8 +353,26 @@ impl Sheet {
         }
 
         let (value, to) = self.outcome(entry, &wanted);
+        // The provider was started with a value of its own, and sends it
+        // with every request that does not name another. Taking the
+        // setting back to its default therefore changes the file, and the
+        // next chat, but not this one.
+        let held = value
+            .is_none()
+            .then(|| {
+                let started = &self.context.started_with;
+                started.iter().find(|(id, _)| *id == entry.id)
+            })
+            .flatten()
+            .filter(|_| self.in_chat);
+        // What the file has for the next chat. The chat itself may be able
+        // to take it now, when it was held back from an edit to the file.
+        let waits = entry
+            .next
+            .as_deref()
+            .filter(|_| !self.in_chat || entry.when == When::NextChat || held.is_some());
         // Saved for the next chat already, and asked for again.
-        let pending_same = entry.next.as_deref() == Some(to.as_str());
+        let pending_same = waits == Some(to.as_str());
         let same_now = value == entry.value && entry.next.is_none();
         // Saving a value that only this run has, from a flag or an earlier
         // change, is a change: the file does not hold it yet.
@@ -373,18 +391,6 @@ impl Sheet {
             });
         }
         self.would_break(entry, value.as_deref())?;
-        // The provider was started with a value of its own, and sends it
-        // with every request that does not name another. Taking the
-        // setting back to its default therefore changes the file, and the
-        // next chat, but not this one.
-        let held = value
-            .is_none()
-            .then(|| {
-                let started = &self.context.started_with;
-                started.iter().find(|(id, _)| *id == entry.id)
-            })
-            .flatten()
-            .filter(|_| self.in_chat);
         if let (Some((_, held)), Keep::ThisChat) = (held, keep) {
             // The value is the session's own, laid over the one the chat
             // started with. Dropping it uncovers that one, and says so.
@@ -442,7 +448,7 @@ impl Sheet {
         Ok(Proposal {
             id: entry.id,
             name: entry.name,
-            from: entry.next.clone().unwrap_or_else(|| entry.shown.clone()),
+            from: waits.unwrap_or(&entry.shown).to_string(),
             live: live(entry.id, value.as_deref())
                 .filter(|_| self.in_chat && held.is_none())
                 // A cap changes under a chat whose runtime follows the
@@ -580,6 +586,8 @@ impl Sheet {
             Wanted::Default => None,
             Wanted::Word(word) => Some(word.clone()),
             Wanted::Whole(count) => Some(count.to_string()),
+            // A cap is kept as it was typed, however small.
+            Wanted::Decimal(amount) if entry.id == Id::SpendCap => Some(amount.to_string()),
             Wanted::Decimal(amount) => Some(number(*amount)),
             Wanted::Price(input, output) => Some(price_typed(*input, *output)),
         };
@@ -592,7 +600,7 @@ impl Sheet {
                 if word == "on" { "read" } else { "ignored" }.to_string()
             }
             (Id::AgentsMd, Wanted::Default) => "read".to_string(),
-            (Id::SpendCap, Wanted::Decimal(amount)) => dollars(*amount),
+            (Id::SpendCap, Wanted::Decimal(amount)) => exact_dollars(*amount),
             (_, Wanted::Price(input, output)) => price_shown(*input, *output),
             (Id::SpendCap | Id::TokenCap | Id::Price, Wanted::Default) => "none".to_string(),
             (Id::Window | Id::AnswerLimit | Id::TokenCap, Wanted::Whole(count)) => {
@@ -604,7 +612,7 @@ impl Sheet {
             }
             (Id::RecordsLimit, Wanted::Whole(limit)) => crate::config::list::mebibytes(*limit),
             (Id::RecordsLimit, Wanted::Default) => {
-                crate::config::list::mebibytes(crate::config::list::DEFAULT_RECORDS_LIMIT_MB)
+                crate::config::list::mebibytes(crate::record::DEFAULT_RECORDS_LIMIT_MB)
             }
             (Id::Suggestions | Id::Notify | Id::DateLine | Id::Releases, Wanted::Default) => {
                 "on".to_string()
@@ -1156,6 +1164,11 @@ mod tests {
         assert_eq!(to("context", "65,536"), "65,536 tokens");
         assert_eq!(to("context", "65_536"), "65,536 tokens");
         let priced = sheet_of(PRICED, None);
+        let small = priced
+            .propose("cap", "0.0005", Keep::Saved)
+            .expect("an amount");
+        assert_eq!(small.to, "$0.0005");
+        assert_eq!(small.value.as_deref(), Some("0.0005"));
         let cap = |raw: &str| priced.propose("cap", raw, Keep::Saved).map(|p| p.to);
         assert_eq!(cap("$2.50").as_deref(), Ok("$2.50"));
         assert_eq!(cap("7").as_deref(), Ok("$7.00"));

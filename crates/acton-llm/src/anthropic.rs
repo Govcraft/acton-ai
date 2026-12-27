@@ -3,7 +3,9 @@
 //! HTTP client for communicating with the Anthropic Claude API,
 //! including streaming SSE response handling.
 
+mod answer;
 mod cache;
+mod schema;
 mod thinking;
 
 use cache::CacheControl;
@@ -537,7 +539,7 @@ impl AnthropicClient {
         request: ClientRequest<'_>,
         stream: bool,
         thinking_back: ThinkingBack,
-    ) -> Result<(MessagesRequest, u64), LLMError> {
+    ) -> Result<(MessagesRequest, thinking::Asked, Option<answer::Answer>), LLMError> {
         let mut extra_body = self.config.extra_body.for_request(request.sampling);
         let max_tokens = self.reply_limit(&request, &extra_body);
         let ClientRequest {
@@ -548,7 +550,17 @@ impl AnthropicClient {
             ..
         } = request;
         crate::validate_images(messages)?;
-        let (thinking, output_config) = self.effort(sampling, &mut extra_body)?;
+        let form = answer::Form::of(
+            &self.config.model,
+            tools.unwrap_or_default(),
+            tool_choice,
+            sampling.and_then(|s| s.response_format.as_ref()),
+        );
+        let (thinking, mut output_config) = self.effort(sampling, &mut extra_body)?;
+        if form.schema.is_some() {
+            output_config = output_config.or_else(|| extra_body.remove("output_config"));
+            form.put_into(&mut output_config);
+        }
         let (system, mut api_messages, returned) = self.convert_messages(messages);
         let system = system.map(ApiSystem::Text);
         let tools = tools.map(|t| self.convert_tools(t));
@@ -572,7 +584,7 @@ impl AnthropicClient {
             system,
             messages: api_messages,
             tools,
-            tool_choice: tool_choice.map(ApiToolChoice::from),
+            tool_choice: form.tool_choice,
             stream,
             temperature: sampling.and_then(|s| s.temperature),
             top_k: sampling.and_then(|s| s.top_k),
@@ -585,7 +597,11 @@ impl AnthropicClient {
         if self.config.prompt_caching {
             cache::mark(&mut body);
         }
-        Ok((body, fingerprint))
+        let asked = thinking::Asked {
+            fingerprint,
+            refused: None,
+        };
+        Ok((body, asked, form.answer))
     }
 
     /// The `thinking` and `output_config` fields that carry the reasoning
@@ -654,7 +670,8 @@ impl AnthropicClient {
     }
 
     /// Sends a request in either response mode. Beside the response comes
-    /// what the reply answers, for the reasoning in it.
+    /// what is needed to read it: what the reply answers, for the reasoning
+    /// in it, and the tool call it stands for, if it does.
     ///
     /// The service can refuse the thinking of earlier replies, for reasons
     /// it alone knows. The request then goes out once more without any.
@@ -662,23 +679,20 @@ impl AnthropicClient {
         &self,
         request: ClientRequest<'_>,
         stream: bool,
-    ) -> Result<(reqwest::Response, thinking::Asked), LLMError> {
-        let (body, fingerprint) = self.request_body(request, stream, ThinkingBack::Sent)?;
-        let asked = |refused| thinking::Asked {
-            fingerprint,
-            refused,
-        };
+    ) -> Result<(reqwest::Response, thinking::Asked, Option<answer::Answer>), LLMError> {
+        let (body, mut asked, answer) = self.request_body(request, stream, ThinkingBack::Sent)?;
         let error = match self.post(&body).await {
-            Ok(response) => return Ok((response, asked(None))),
+            Ok(response) => return Ok((response, asked, answer)),
             Err(error) => error,
         };
         let refused = thinking::refused(&error).filter(|_| thinking::any_in(&body.messages));
         let Some(refused) = refused.map(str::to_string) else {
             return Err(error);
         };
-        let (body, _) = self.request_body(request, stream, ThinkingBack::LeftOut)?;
+        asked.refused = Some(refused);
+        let (body, ..) = self.request_body(request, stream, ThinkingBack::LeftOut)?;
         let response = self.post(&body).await?;
-        Ok((response, asked(Some(refused))))
+        Ok((response, asked, answer))
     }
 
     /// Posts `body`, and reads what the service says when it refuses it.
@@ -731,11 +745,17 @@ impl AnthropicClient {
         &self,
         request: ClientRequest<'_>,
     ) -> Result<(MessagesResponse, thinking::Asked), LLMError> {
-        let (response, asked) = self.send(request, false).await?;
-        let response = response
+        let (response, asked, answer) = self.send(request, false).await?;
+        let mut response = response
             .json::<MessagesResponse>()
             .await
             .map_err(|e| LLMError::parse_error(format!("failed to parse response: {}", e)))?;
+        if response.stop_reason.as_deref() == Some(answer::SCHEMA_ENFORCEMENT_FAILED) {
+            // No part of such a reply is to be used.
+            response.content.clear();
+        } else if let Some(answer) = answer {
+            answer.read(&mut response);
+        }
         Ok((response, asked))
     }
 
@@ -776,7 +796,7 @@ impl AnthropicClient {
         ),
         LLMError,
     > {
-        let (response, asked) = self.send(request, true).await?;
+        let (response, asked, answer) = self.send(request, true).await?;
 
         // Chunk boundaries can split an SSE line (or a UTF-8 character)
         // anywhere, so reassemble complete lines before parsing.
@@ -790,7 +810,7 @@ impl AnthropicClient {
                 Err(e) => vec![Err(e)],
             })
         });
-        Ok((events, asked))
+        Ok((answer::read_stream(answer, events), asked))
     }
 
     /// Converts internal messages to API format.
@@ -1127,6 +1147,11 @@ fn convert_anthropic_stream(
             // when an event happens to carry nothing worth emitting.
             let event = convert_one_event(state, result);
             let thought = match &event {
+                // Nothing of a discarded reply is kept.
+                Some(Ok(LLMStreamEvent::End {
+                    stop_reason: StopReason::SchemaEnforcementFailed,
+                    ..
+                })) => None,
                 Some(Ok(LLMStreamEvent::End { .. })) => state.reply.take(&asked),
                 _ => None,
             };
@@ -1352,6 +1377,7 @@ pub fn parse_stop_reason(reason: &str) -> StopReason {
         "max_tokens" => StopReason::MaxTokens,
         "tool_use" => StopReason::ToolUse,
         "stop_sequence" => StopReason::StopSequence,
+        answer::SCHEMA_ENFORCEMENT_FAILED => StopReason::SchemaEnforcementFailed,
         _ => StopReason::EndTurn,
     }
 }
@@ -1428,7 +1454,7 @@ mod tests {
     /// The `max_tokens` a client configured with `config` sends for `request`.
     fn wire_limit(config: ProviderConfig, request: ClientRequest<'_>) -> serde_json::Value {
         let client = AnthropicClient::new(config).unwrap();
-        let (body, _) = client
+        let (body, ..) = client
             .request_body(request, false, ThinkingBack::Sent)
             .unwrap();
         serde_json::to_value(&body).unwrap()["max_tokens"].clone()

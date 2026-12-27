@@ -19,19 +19,22 @@
 //! the calling actor to receive the reply in its mailbox.
 
 use crate::checkpoint::{CheckpointRecord, CheckpointStatus};
-use crate::clock::TimeSource;
+use crate::clock::{EventTime, TimeSource};
+use crate::memory::branch::{self, Branched, SessionBranch};
 use crate::memory::context::{ContextStats, ContextWindow, ContextWindowConfig};
 use crate::memory::embeddings::{Embedding, Memory, ScoredMemory};
 use crate::memory::error::PersistenceError;
+use crate::memory::persistence::free_session_name;
 use crate::memory::persistence::{
     self, AgentStateSnapshot, NewProjectSession, PersistenceConfig, ProjectSession, SessionInfo,
     SessionTurn,
 };
-use crate::memory::session_claims::{Locked, SessionClaim, SessionClaims, SessionLocks};
+use crate::memory::session_claims::{Locked, NamedSlot, SessionClaim, SessionClaims, SessionLocks};
 use crate::messages::Message;
 use crate::types::{AgentId, CheckpointId, ConversationId, MemoryId, MessageId};
 use acton_reactive::prelude::*;
 use libsql::{Connection, Database};
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -615,6 +618,66 @@ pub struct SessionDeleted {
     pub conversation: ConversationId,
 }
 
+/// Request to have a session go on from an earlier message, with what it
+/// had kept as a chat of its own.
+///
+/// The messages before the point are copied into a new conversation, which
+/// the session goes on with. Nothing is deleted. The copy, the session's
+/// move and the old chat's new name happen together or not at all.
+///
+/// Save every turn first: the store copies what it holds. The answer says
+/// how many messages the session then has, which is where its next turn is
+/// saved.
+///
+/// The old chat is claimed for this store before it can be opened anywhere,
+/// so that the caller can copy what else goes with it. Let it go with
+/// [`ReleaseSession`].
+///
+/// Sending the same request twice is safe. When the session already goes on
+/// with [`SessionBranch::conversation`], the store copies nothing and
+/// answers with the two chats as they are.
+///
+/// A session that another store has claimed is refused
+/// ([`is_session_open_elsewhere`](PersistenceError::is_session_open_elsewhere)).
+#[acton_message]
+pub struct BranchSession {
+    /// The session and where it goes on from.
+    pub branch: SessionBranch,
+}
+
+/// Reply to [`BranchSession`].
+#[acton_message]
+pub struct SessionBranched {
+    /// The two chats, or why nothing was changed.
+    pub result: Result<Branched, PersistenceError>,
+}
+
+impl Request for BranchSession {
+    type Response = SessionBranched;
+}
+
+/// Request for the other sessions that hold some of the same messages: the
+/// ones set aside for it, or the one it was set aside for.
+///
+/// Ask before a person confirms a [`DeleteSession`]. The words they want
+/// gone may be in those too, and are not deleted there.
+#[acton_message]
+pub struct AlsoIn {
+    /// The session's name.
+    pub session: String,
+}
+
+/// Reply to [`AlsoIn`].
+#[acton_message]
+pub struct AlsoInFound {
+    /// The names of the other sessions, the one used last first.
+    pub result: Result<Vec<String>, PersistenceError>,
+}
+
+impl Request for AlsoIn {
+    type Response = AlsoInFound;
+}
+
 // -----------------------------------------------------------------------------
 // Memory Messages
 // -----------------------------------------------------------------------------
@@ -1155,6 +1218,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, MemoryStore>) {
     configure_conversation_read_handlers(builder);
     configure_session_write_handlers(builder);
     configure_session_claim_handlers(builder);
+    configure_branch_handler(builder);
     configure_session_read_handlers(builder);
     configure_state_handlers(builder);
     configure_memory_write_handlers(builder);
@@ -1847,11 +1911,119 @@ fn configure_session_claim_handlers(builder: &mut ManagedActor<Idle, MemoryStore
 }
 
 // -----------------------------------------------------------------------------
+// Going back
+// -----------------------------------------------------------------------------
+
+/// Configures the handler that has a session go on from an earlier message.
+fn configure_branch_handler(builder: &mut ManagedActor<Idle, MemoryStore>) {
+    builder.mutate_on::<BranchSession>(|actor, envelope| {
+        let reply = envelope.reply_envelope();
+        let branch = envelope.message().branch.clone();
+        let now = actor.model.time.now();
+        let ready = actor
+            .model
+            .ready_connection()
+            .and_then(|conn| Ok((conn, actor.model.session_locks()?)));
+        let (conn, locks) = match ready {
+            Ok(ready) => ready,
+            Err(e) => return reply_now(reply, SessionBranched { result: Err(e) }),
+        };
+        let claims = &mut actor.model.session_claims;
+        let ours = claims.names();
+        let claimed_here = ours.contains(&branch.session);
+        // Its name is known only once it is made.
+        let place = claims.place_to_be_named();
+
+        Reply::pending(async move {
+            let result = if claimed_here {
+                branch_and_claim(&conn, locks, &branch, ours, &place, now).await
+            } else {
+                // Held until it is done, so nobody opens it meanwhile.
+                match locks.clone().lock(branch.session.clone()).await {
+                    Locked::OpenElsewhere => {
+                        Err(PersistenceError::session_open_elsewhere(&branch.session))
+                    }
+                    _hold @ (Locked::Held(_) | Locked::Unprotected(_)) => {
+                        branch_and_claim(&conn, locks, &branch, ours, &place, now).await
+                    }
+                }
+            };
+            log_failure("branch_session", &result);
+            drop(place);
+            reply.send(SessionBranched { result }).await;
+        })
+    });
+}
+
+/// Branches the session under the first name for the old chat that no
+/// session has and nobody has claimed for one, and leaves the claim to that
+/// name in `place`.
+async fn branch_and_claim(
+    conn: &Connection,
+    locks: SessionLocks,
+    branch: &SessionBranch,
+    ours: HashSet<String>,
+    place: &NamedSlot,
+    now: EventTime,
+) -> Result<Branched, PersistenceError> {
+    if let Some(done) = branch::done_before(conn, branch).await? {
+        return Ok(done);
+    }
+    let mut taken: HashSet<String> = persistence::list_sessions(conn)
+        .await?
+        .into_iter()
+        .map(|session| session.name)
+        .chain(ours)
+        .collect();
+    loop {
+        let name = free_session_name(&branch.set_aside_as, |name| taken.contains(name));
+        let hold = match locks.clone().lock(name.clone()).await {
+            // Claimed for a session that is not there yet.
+            Locked::OpenElsewhere => {
+                taken.insert(name);
+                continue;
+            }
+            Locked::Held(hold) => Some(hold),
+            Locked::Unprotected(_) => None,
+        };
+        let branched = branch::branch_session(conn, branch, &name, now).await;
+        if let Ok(Some(branched)) = branched {
+            if let Some(hold) = hold {
+                let _ = place.set((name, hold));
+            }
+            return Ok(branched);
+        }
+        if let Some(hold) = hold {
+            hold.retire().await;
+        }
+        branched?;
+        // Somebody made a session of that name in between.
+        taken.insert(name);
+    }
+}
+
+// -----------------------------------------------------------------------------
 // Session reads
 // -----------------------------------------------------------------------------
 
 /// Configures the session handlers that only read.
 fn configure_session_read_handlers(builder: &mut ManagedActor<Idle, MemoryStore>) {
+    builder.act_on::<AlsoIn>(|actor, envelope| {
+        let reply = envelope.reply_envelope();
+        let session = envelope.message().session.clone();
+
+        let conn = match actor.model.ready_connection() {
+            Ok(conn) => conn,
+            Err(e) => return reply_now(reply, AlsoInFound { result: Err(e) }),
+        };
+
+        Reply::pending(async move {
+            let result = branch::also_in(&conn, &session).await;
+            log_failure("also_in", &result);
+            reply.send(AlsoInFound { result }).await;
+        })
+    });
+
     builder.act_on::<LoadSessionSettings>(|actor, envelope| {
         let reply = envelope.reply_envelope();
         let name = envelope.message().name.clone();

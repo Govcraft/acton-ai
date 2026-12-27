@@ -17,8 +17,11 @@ use acton_ai::again::{
 };
 use acton_ai::case::Expect;
 use acton_ai::config::{ActonAIConfig, SandboxFileConfig};
+use acton_ai::memory::{
+    CreateSession, DeleteSession, InitMemoryStore, MemoryStore, PersistenceConfig,
+};
 use acton_ai::prelude::*;
-use acton_ai::record::RunRecord;
+use acton_ai::record::{RecordsConfig, RecordsRemoved, RecordsRemover, RunRecord};
 use serde_json::json;
 use tokio::sync::{mpsc, Semaphore};
 
@@ -104,7 +107,9 @@ async fn app(priced: bool) -> App {
         }),
         ..ActonAIConfig::default()
     };
-    let how = RunsConfig::new(dir.path().join("again"), config).building(adds);
+    let how = RunsConfig::new(dir.path().join("again"), config)
+        .building(adds)
+        .with_limit_mb(1);
     let runs = RunsAgain::start(&ai, how).await;
     App {
         ai,
@@ -418,4 +423,95 @@ async fn an_actor_that_stops_leaves_no_run_going_and_nobody_waiting() {
     let (_, over) = all_of(&mut heard).await;
     assert_eq!(over.runs.len(), 2);
     assert!(over.runs.iter().all(|run| run.ending == RunEnding::Stopped));
+}
+
+/// What a remover of records says is heard here.
+#[acton_actor]
+struct Removals {
+    tell: Option<mpsc::UnboundedSender<RecordsRemoved>>,
+}
+
+/// The records of runs are removed with the session, and one that is out is
+/// stopped first, so that it leaves nothing behind.
+#[tokio::test]
+async fn deleting_a_session_stops_its_runs_and_removes_what_they_wrote() {
+    let mut app = app(false).await;
+    let mut runtime = app.ai.runtime().clone();
+    let store = MemoryStore::spawn(&mut runtime).await;
+    let config = PersistenceConfig::in_memory();
+    let ready = store.ask(InitMemoryStore { config }).await;
+    ready.expect("answered").result.expect("the store opens");
+    let create = CreateSession::named("gone", AgentId::new());
+    let created = store.ask(create).await.expect("answered");
+    let conversation = created.result.expect("created");
+
+    let root = app.dir.path().join("again");
+    let config = RecordsConfig::new(app.dir.path().join("turns")).with_runs(&root);
+    RecordsRemover::start(&runtime, config).await;
+    let (tell, mut removed) = mpsc::unbounded_channel();
+    let mut removals = runtime.new_actor::<Removals>();
+    removals.model.tell = Some(tell);
+    removals.act_on_sync::<RecordsRemoved>(|actor, ctx| {
+        let tell = actor.model.tell.as_ref().expect("set before the start");
+        let _ = tell.send(ctx.message().clone());
+    });
+    removals.handle().subscribe::<RecordsRemoved>().await;
+    removals.start().await;
+
+    let other = planned(&app, asked_of(&app, &ConversationId::new(), "Else", 1)).await;
+    let waiting = planned(&app, asked_of(&app, &conversation, "What is ten", 1)).await;
+    let (screen, mut heard) = front_end(&app.ai).await;
+    let start = StartRuns::new(waiting.batch, &screen);
+    app.runs.ask(start).await.expect("it is answered");
+    app.asked.recv().await.expect("a run asks");
+    let left = planned(&app, asked_of(&app, &conversation, "What is one", 1)).await;
+
+    let name = "gone".to_string();
+    let deleted = store.ask(DeleteSession { name }).await.expect("answered");
+    deleted.result.expect("deleted");
+
+    let (_, over) = all_of(&mut heard).await;
+    assert_eq!(over.runs[0].ending, RunEnding::Stopped);
+    let gone = removed.recv().await.expect("told");
+    assert_eq!(gone.conversation, conversation);
+    assert_eq!((gone.runs, gone.result), (1, Ok(0)));
+    assert!(!root.join(conversation.to_string()).exists());
+    // Its plan went too, and that of another conversation did not.
+    for (plan, starts) in [(left, false), (other, true)] {
+        let answer = app.runs.ask(StartRuns::new(plan.batch, &screen)).await;
+        assert_eq!(answer.expect("answered").result.is_ok(), starts);
+    }
+}
+
+#[tokio::test]
+async fn older_runs_make_room_for_new_ones() {
+    let app = app(false).await;
+    // Kept by its turn alone, as before 0.44.
+    let old = app
+        .dir
+        .path()
+        .join("again")
+        .join("turn_01")
+        .join("again_01");
+    std::fs::create_dir_all(old.join("records")).expect("a folder");
+    let record = old.join("records").join("0001-turn-t1.json");
+    std::fs::write(record, vec![b'x'; 2 * 1024 * 1024]).expect("written");
+
+    let conversation = ConversationId::new();
+    let plan = planned(&app, asked_of(&app, &conversation, "What is ten", 1)).await;
+    app.go.add_permits(8);
+    let (screen, mut heard) = front_end(&app.ai).await;
+    let start = StartRuns::new(plan.batch, &screen);
+    app.runs.ask(start).await.expect("it is answered");
+
+    let (_, over) = all_of(&mut heard).await;
+    assert_eq!((over.removed, over.removed_bytes), (1, 2 * 1024 * 1024));
+    assert!(!old.exists() && over.folder.exists());
+    // What marked the folder while the run was out is gone.
+    let mut held: Vec<_> = std::fs::read_dir(&over.folder)
+        .expect("the folder is there")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    held.sort();
+    assert_eq!(held, ["records"]);
 }
