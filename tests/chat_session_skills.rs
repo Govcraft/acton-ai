@@ -135,7 +135,7 @@ fn read(rows: &[Row]) -> Vec<String> {
 
 #[tokio::test]
 async fn the_model_hears_once_which_skills_changed_and_never_of_one_that_waits() {
-    let answers = ["1.", "2.", "3.", "4.", "5."].map(Round::text);
+    let answers = ["1.", "2.", "3.", "4.", "4½.", "5."].map(Round::text);
     let app = App::new(answers.into()).await;
     write(&app.own(), "notes", "Writes notes", "Short ones.");
     write(&app.own(), "old", "Is old", "x");
@@ -152,7 +152,10 @@ async fn the_model_hears_once_which_skills_changed_and_never_of_one_that_waits()
     say(&session, "two").await;
     let view = at_rest(&session, 5).await;
     assert!(view.went_without.is_empty());
-    let told = "- changed: `notes` (Writes notes) - gone: `old` - new: `tidy` (Tidies up)";
+    let told = "- changed: `notes` (Writes notes) What you read of it before no longer holds. \
+                Call activate_skill to read it again before you use it. - gone: `old`. Its rules \
+                no longer hold, also where your earlier answers followed them. Do such work \
+                without them. - new: `tidy` (Tidies up)";
     let said = read(&view.rows);
     assert_eq!(said, ["> one", "1.", told, "> two", "2."]);
     assert!(app.request(1).contains("- new: `tidy` (Tidies up)"));
@@ -166,6 +169,21 @@ async fn the_model_hears_once_which_skills_changed_and_never_of_one_that_waits()
     say(&session, "four").await;
     let said = read(&at_rest(&session, 10).await.rows);
     assert_eq!(said[7], "- new: `deploy` (Ships it)");
+
+    // Its new text waits for another yes. The model hears that it is gone,
+    // the person that it is there to look at.
+    write(&app.of_project(), "deploy", "Ships it", "y");
+    say(&session, "four and a half").await;
+    let rows = at_rest(&session, 13).await.rows;
+    match &rows[10].what {
+        What::SkillsChanged(told) => {
+            assert_eq!(
+                (&told.gone, &told.to_agree_again),
+                (&vec!["deploy".into()], &told.gone)
+            );
+        }
+        other => panic!("{other:?}"),
+    }
 
     // The saved chat reads the same.
     let left = session.close(CLOSE_LIMIT).await;
@@ -195,4 +213,50 @@ async fn news_of_skills_waits_while_a_question_is_tried_again() {
     say(&session, "two").await;
     let said = read(&at_rest(&session, 6).await.rows);
     assert_eq!(said[3..5], ["- new: `tidy` (Tidies up)", "> two"]);
+}
+
+/// The model of a chat that is opened again goes by what it read before. It
+/// hears what no longer holds with the first question, and once.
+#[tokio::test]
+async fn the_model_of_a_reopened_chat_hears_what_changed_meanwhile() {
+    let app = App::new(vec![
+        Round::tool_call("call_1", "list_skills", serde_json::json!({})),
+        Round::tool_call(
+            "call_2",
+            "activate_skill",
+            serde_json::json!({ "name": "notes" }),
+        ),
+        Round::text("1."),
+        Round::text("2."),
+        Round::text("3."),
+    ])
+    .await;
+    write(&app.own(), "notes", "Writes notes", "Short ones.");
+    write(&app.own(), "old", "Is old", "x");
+    let session = app.open().await;
+    say(&session, "one").await;
+    at_rest(&session, 2).await;
+    session.close(CLOSE_LIMIT).await;
+
+    write(&app.own(), "notes", "Writes notes", "Long ones.");
+    std::fs::remove_dir_all(app.own().join("old")).expect("it goes");
+    let again = app.open().await;
+    say(&again, "two").await;
+    let rows = at_rest(&again, 5).await.rows;
+    match &rows[2].what {
+        What::SkillsChanged(told) => {
+            assert_eq!(
+                (&told.changed, &told.gone),
+                (&vec!["notes".into()], &vec!["old".into()])
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    again.close(CLOSE_LIMIT).await;
+
+    let third = app.open().await;
+    say(&third, "three").await;
+    let said = read(&at_rest(&third, 7).await.rows);
+    assert_eq!(said[5..], ["> three", "3."]);
+    assert_eq!(app.request(4).matches("- gone: `old`").count(), 1);
 }

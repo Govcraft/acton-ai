@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+/// The name the model calls the tool by.
+pub(crate) const ACTIVATE_SKILL_TOOL: &str = "activate_skill";
+
 /// Activate skill tool executor.
 ///
 /// Activates a skill by name and returns its full instructions.
@@ -53,7 +56,7 @@ impl ActivateSkillTool {
         ToolConfig::new(ToolDefinition {
             idempotent: false,
             parallel: false,
-            name: "activate_skill".to_string(),
+            name: ACTIVATE_SKILL_TOOL.to_string(),
             description: "Activate a skill and receive its full instructions. Call list_skills first to see available skills.".to_string(),
             input_schema: json!({
                 "type": "object",

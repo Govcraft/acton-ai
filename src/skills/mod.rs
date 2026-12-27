@@ -43,6 +43,7 @@
 //! ```
 
 mod folders;
+mod heard;
 mod keeper;
 mod offered;
 mod registry;
