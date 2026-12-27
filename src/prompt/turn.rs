@@ -127,7 +127,7 @@ struct Turns {
     /// the line to its caller. Written down when a turn is handed over,
     /// before its actor exists, so a cancel can never arrive too early.
     open: Vec<OpenTurn>,
-    /// The actors to tell once a turn has stopped, each told once.
+    /// Whoever is to be told once a turn has stopped, each told once.
     owed: Vec<Owed>,
     /// Goes away with the supervisor, which is how [`Stopped`] knows.
     stopped: watch::Sender<()>,
@@ -143,11 +143,11 @@ struct OpenTurn {
     line: Line,
 }
 
-/// An actor that is told when a turn has stopped.
-#[derive(Debug)]
+/// Someone who is told when a turn has stopped.
+#[derive(Debug, Clone)]
 struct Owed {
     turn_id: TurnId,
-    to: ActorHandle,
+    to: OutboundEnvelope,
 }
 
 impl Turns {
@@ -286,10 +286,46 @@ pub(crate) async fn tell_when_settled(
         stopped.wait().await;
         say_settled([Owed {
             turn_id,
-            to: to.clone(),
+            to: to.create_envelope(None),
         }])
         .await;
     }
+}
+
+/// Asks to be told when the turn `turn_id` has stopped, or at once when it
+/// is not open.
+#[acton_message]
+struct WhenSettled {
+    turn_id: TurnId,
+}
+
+impl Request for WhenSettled {
+    type Response = TurnSettled;
+}
+
+/// Returns once nothing of the turn `turn_id` runs any more: the turn, its
+/// tool calls and every turn delegated below it. At once for a turn that is
+/// not open.
+///
+/// For a caller that let go of its turn's future and is no actor. Waits at
+/// most `limit`, and returns `false` when the turn was still open as it
+/// passed.
+pub(crate) async fn settled(
+    turns: &ActorHandle,
+    stopped: &Stopped,
+    turn_id: &TurnId,
+    limit: Duration,
+) -> bool {
+    let turn_id = turn_id.clone();
+    let settling = async {
+        let asked = turns.ask_with_timeout(WhenSettled { turn_id }, limit).await;
+        if asked.is_err() {
+            // The supervisor stops after every turn under it. One that is
+            // merely slow to answer runs into the limit below.
+            stopped.wait().await;
+        }
+    };
+    tokio::time::timeout(limit, settling).await.is_ok()
 }
 
 /// Knows when the turn supervisor has stopped, which it does after every turn
@@ -307,14 +343,11 @@ impl Stopped {
     }
 }
 
-/// Tells each actor that its turn has stopped. One that has stopped itself
-/// no longer needs to know.
+/// Tells each that its turn has stopped. One that has gone itself no longer
+/// needs to know.
 async fn say_settled(settled: impl IntoIterator<Item = Owed>) {
     for Owed { turn_id, to } in settled {
-        let _ = to
-            .create_envelope(None)
-            .try_send(TurnSettled::new(turn_id))
-            .await;
+        let _ = to.try_send(TurnSettled::new(turn_id)).await;
     }
 }
 
@@ -465,6 +498,14 @@ pub(crate) async fn start_turns(runtime: &mut ActorRuntime) -> (ActorHandle, Sto
 
     turns.mutate_on_sync::<TellWhenSettled>(|actor, ctx| {
         let TellWhenSettled { turn_id, to } = ctx.message().clone();
+        let to = to.create_envelope(None);
+        actor.model.owed.push(Owed { turn_id, to });
+        pay_owed(actor);
+    });
+
+    turns.mutate_on_sync::<WhenSettled>(|actor, ctx| {
+        let turn_id = ctx.message().turn_id.clone();
+        let to = ctx.reply_envelope();
         actor.model.owed.push(Owed { turn_id, to });
         pay_owed(actor);
     });
@@ -487,13 +528,7 @@ pub(crate) async fn start_turns(runtime: &mut ActorRuntime) -> (ActorHandle, Sto
 
     // Its turns stop before it does, and what each says on stopping can
     // find the mailbox closed. So whoever is still owed word gets it here.
-    turns.after_stop(|actor| {
-        let owed = actor.model.owed.iter().map(|owed| Owed {
-            turn_id: owed.turn_id.clone(),
-            to: owed.to.clone(),
-        });
-        say_settled(owed.collect::<Vec<_>>())
-    });
+    turns.after_stop(|actor| say_settled(actor.model.owed.clone()));
 
     #[cfg(test)]
     turns.mutate_on_sync::<tests::Crash>(|actor, _| {
