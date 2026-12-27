@@ -1,0 +1,571 @@
+use super::*;
+use crate::shell;
+use serde_json::json;
+
+/// This many seconds into a made-up day.
+fn at(seconds: u32) -> EventTime {
+    EventTime::parse_rfc3339(&format!("2026-12-27T00:00:{seconds:02}Z")).expect("a time")
+}
+
+fn submit(rules: &mut Rules, text: &str) -> (RowId, Vec<Effect>) {
+    let row = RowId::new();
+    let effects = rules.apply(Event::Submitted {
+        row: row.clone(),
+        said: Question::new(text),
+        goes: Goes::default(),
+        at: at(0),
+    });
+    (row, effects)
+}
+
+/// The one question that is put to the model by `effects`.
+fn asked(effects: &[Effect]) -> (TurnId, &str, bool) {
+    match effects {
+        [Effect::Ask { turn, said, again }] => (turn.clone(), &said.text, *again),
+        other => panic!("expected one question, got {other:?}"),
+    }
+}
+
+/// The one row that is to be saved by `effects`.
+fn to_save(effects: &[Effect]) -> RowId {
+    match effects {
+        [Effect::Save { row }] => row.clone(),
+        other => panic!("expected one save, got {other:?}"),
+    }
+}
+
+fn end(rules: &mut Rules, turn: &TurnId, outcome: Outcome) -> Vec<Effect> {
+    let effects = rules.apply(Event::TurnEnded {
+        turn: turn.clone(),
+        outcome,
+        at: at(9),
+    });
+    let settled = rules.apply(Event::TurnSettled { turn: turn.clone() });
+    effects.into_iter().chain(settled).collect()
+}
+
+fn saved(rules: &mut Rules, row: RowId) -> Vec<Effect> {
+    rules.apply(Event::Saved { row, at: at(10) })
+}
+
+fn not_saved(rules: &mut Rules, row: RowId) -> Vec<Effect> {
+    rules.apply(Event::NotSaved {
+        row,
+        why: Arc::from("the disk is full"),
+        at: at(10),
+    })
+}
+
+fn wrote(rules: &mut Rules, turn: &TurnId, text: &str) {
+    let (turn, text) = (turn.clone(), text.to_string());
+    assert_eq!(rules.apply(Event::Wrote { turn, text }), []);
+}
+
+fn started(rules: &mut Rules, turn: &TurnId, call: &str) {
+    rules.apply(Event::ToolStarted {
+        turn: turn.clone(),
+        call: call.to_string(),
+        name: "bash".to_string(),
+        arguments: json!({}),
+    });
+}
+
+fn returned(rules: &mut Rules, turn: &TurnId, call: &str) {
+    rules.apply(Event::ToolEnded {
+        turn: turn.clone(),
+        call: call.to_string(),
+        returned: Returned::new(true, "done"),
+        refused: None,
+    });
+}
+
+fn last_answer(rules: &Rules) -> Arc<Answer> {
+    match rules.view().rows.last().map(|row| row.what.clone()) {
+        Some(What::Answer(answer)) => answer,
+        other => panic!("expected an answer, got {other:?}"),
+    }
+}
+
+/// The texts that wait.
+fn waiting(rules: &Rules) -> Vec<String> {
+    let queue = rules.view().queue;
+    queue
+        .waiting()
+        .iter()
+        .map(|waits| waits.text.to_string())
+        .collect()
+}
+
+/// A chat with one question that ended this way and is saved.
+fn after(outcome: Outcome) -> Rules {
+    let mut rules = Rules::default();
+    let (_, effects) = submit(&mut rules, "one");
+    let (turn, ..) = asked(&effects);
+    let row = to_save(&end(&mut rules, &turn, outcome));
+    assert_eq!(saved(&mut rules, row), []);
+    rules
+}
+
+#[test]
+fn a_question_is_asked_shown_answered_and_saved() {
+    let mut rules = Rules::default();
+
+    let (question, effects) = submit(&mut rules, "  what is new? ");
+    let (turn, text, again) = asked(&effects);
+    assert_eq!((text, again), ("what is new?", false));
+    let view = rules.view();
+    assert_eq!(view.rows[0].id, question);
+    let live = view.turn.expect("a turn runs");
+    assert_eq!((live.step, live.since), (Step::Sending, at(0)));
+
+    rules.apply(Event::RoundStarted { turn: turn.clone() });
+    assert_eq!(rules.view().turn.expect("runs").step, Step::Thinking);
+    wrote(&mut rules, &turn, "Nothing");
+    assert_eq!(rules.view().turn.expect("runs").step, Step::Answering);
+
+    let effects = end(&mut rules, &turn, Outcome::answered("Nothing is new."));
+
+    // The answer keeps the row it grew in, and the view says it is not
+    // saved until the store has answered.
+    assert_eq!(to_save(&effects), live.row);
+    let view = rules.view();
+    assert_eq!((view.turn, view.rows.len()), (None, 2));
+    assert_eq!(view.rows[1].id, live.row);
+    assert_eq!(view.unsaved.rows.to_vec(), vec![live.row.clone()]);
+    let answer = last_answer(&rules);
+    assert_eq!(&*answer.text, "Nothing is new.");
+    assert_eq!(answer.turn, Some(turn));
+
+    assert_eq!(saved(&mut rules, live.row), []);
+    assert_eq!(rules.view().unsaved, Unsaved::default());
+}
+
+#[test]
+fn a_call_stands_behind_the_words_written_before_it() {
+    let mut rules = Rules::default();
+    let (_, effects) = submit(&mut rules, "one");
+    let (turn, ..) = asked(&effects);
+    wrote(&mut rules, &turn, "Let me ");
+    started(&mut rules, &turn, "call_1");
+    // Its last words come after the call was announced.
+    wrote(&mut rules, &turn, "look.");
+    assert_eq!(rules.view().turn.expect("runs").step, Step::Working);
+    returned(&mut rules, &turn, "call_1");
+    assert_eq!(rules.view().turn.expect("runs").step, Step::Answering);
+    wrote(&mut rules, &turn, "Done.");
+    // The server uses the name again, and that call never returns.
+    started(&mut rules, &turn, "call_1");
+
+    end(&mut rules, &turn, Outcome::answered("Done."));
+
+    let answer = last_answer(&rules);
+    assert_eq!(&*answer.text, "Let me look.Done.");
+    let calls: Vec<_> = answer
+        .tools
+        .iter()
+        .map(|tool| (tool.at, tool.result.is_some()))
+        .collect();
+    assert_eq!(calls, [(12, true), (17, false)]);
+}
+
+#[test]
+fn what_is_sent_meanwhile_goes_once_the_answer_is_saved() {
+    let mut rules = Rules::default();
+    let (_, effects) = submit(&mut rules, "one");
+    let (turn, ..) = asked(&effects);
+    let (second, effects) = submit(&mut rules, "two");
+    assert_eq!(effects, []);
+    let row = to_save(&end(&mut rules, &turn, Outcome::answered("1")));
+    // Sent while the store is asked, it goes behind the one that waits.
+    assert_eq!(submit(&mut rules, "three").1, []);
+    assert_eq!(waiting(&rules), ["two", "three"]);
+
+    let effects = saved(&mut rules, row);
+
+    assert_eq!(asked(&effects).1, "two");
+    assert_eq!(rules.view().rows[2].id, second);
+    assert_eq!(waiting(&rules), ["three"]);
+}
+
+#[test]
+fn images_wait_and_go_with_their_words() {
+    let image = crate::messages::Image::from_url("https://example.com/chart.png");
+    let mut rules = Rules::default().unstored();
+    let (_, effects) = submit(&mut rules, "one");
+    let (turn, ..) = asked(&effects);
+    let said = Question::new("!what is this?").with_images([image]);
+    rules.apply(Event::Submitted {
+        row: RowId::new(),
+        said: said.clone(),
+        goes: Goes::default(),
+        at: at(1),
+    });
+
+    // With no store there is no save to wait for. And words that come with
+    // an image are no command, whatever they begin with.
+    match &end(&mut rules, &turn, Outcome::answered("1"))[..] {
+        [Effect::Ask { said: sent, .. }] => assert_eq!(*sent, said),
+        other => panic!("expected the question, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_message_taken_back_does_not_go() {
+    let mut rules = Rules::default().unstored();
+    let (_, effects) = submit(&mut rules, "one");
+    let (turn, ..) = asked(&effects);
+    let (row, _) = submit(&mut rules, "two");
+
+    rules.apply(Event::TakenBack { row });
+
+    assert_eq!(end(&mut rules, &turn, Outcome::answered("1")), []);
+}
+
+#[test]
+fn a_failed_answer_holds_what_waits_until_the_person_sends_it() {
+    let mut rules = Rules::default();
+    let (_, effects) = submit(&mut rules, "one");
+    let (turn, ..) = asked(&effects);
+    submit(&mut rules, "two");
+    let row = to_save(&end(&mut rules, &turn, Outcome::failed("no server")));
+    assert_eq!(saved(&mut rules, row), []);
+    assert_eq!(last_answer(&rules).why.as_deref(), Some("no server"));
+
+    let effects = rules.apply(Event::NextSent { at: at(20) });
+
+    assert_eq!(asked(&effects).1, "two");
+}
+
+#[test]
+fn a_stop_reaches_only_the_turn_it_names() {
+    let mut rules = Rules::default();
+    let (_, effects) = submit(&mut rules, "one");
+    let (turn, ..) = asked(&effects);
+    let row = rules.view().turn.expect("runs").row;
+    wrote(&mut rules, &turn, "Half");
+
+    let other = RowId::new();
+    assert_eq!(rules.apply(Event::StopRequested { row: other }), []);
+    let stop = Event::StopRequested { row };
+    let cancel = Effect::CancelTurn { turn: turn.clone() };
+    assert_eq!(rules.apply(stop.clone()), [cancel]);
+    assert_eq!(rules.apply(stop), []);
+
+    // What the model still writes is not part of what the person saw.
+    wrote(&mut rules, &turn, " and more");
+    rules.apply(Event::RoundStarted { turn: turn.clone() });
+    assert_eq!(rules.view().turn.expect("runs").step, Step::Stopping);
+    end(&mut rules, &turn, Outcome::stopped());
+    let answer = last_answer(&rules);
+    assert_eq!((&*answer.text, answer.ending), ("Half", Ending::Stopped));
+}
+
+#[test]
+fn news_of_another_turn_changes_nothing() {
+    let mut rules = Rules::default();
+    submit(&mut rules, "one");
+    let before = rules.view();
+    let old = TurnId::new();
+
+    wrote(&mut rules, &old, "late");
+    started(&mut rules, &old, "call_1");
+    returned(&mut rules, &old, "call_1");
+    assert_eq!(end(&mut rules, &old, Outcome::answered("late")), []);
+    assert_eq!(saved(&mut rules, RowId::new()), []);
+    assert_eq!(not_saved(&mut rules, RowId::new()), []);
+
+    assert_eq!(rules.view(), before);
+}
+
+#[test]
+fn a_command_runs_as_the_person_and_leaves_a_row() {
+    let mut rules = Rules::default();
+    let (row, effects) = submit(&mut rules, "!ls -l");
+    let command: Arc<str> = Arc::from("ls -l");
+    let run = Effect::RunCommand {
+        row: row.clone(),
+        command: Arc::clone(&command),
+    };
+    assert_eq!(effects, [run]);
+    submit(&mut rules, "what are these?");
+    let stop = Event::StopRequested { row: row.clone() };
+    let stopping = Effect::StopCommand { row: row.clone() };
+    assert_eq!(rules.apply(stop.clone()), [stopping]);
+    assert_eq!(rules.apply(stop), []);
+    assert!(rules.view().command.expect("it runs").stopping);
+
+    let ran = Command::new(
+        command,
+        super::super::row::Printed::default(),
+        shell::Ending::Stopped,
+    );
+    let effects = rules.apply(Event::CommandEnded {
+        row: row.clone(),
+        ran,
+        at: at(3),
+    });
+
+    // The question waits until the store has the command.
+    assert_eq!(to_save(&effects), row);
+    match &rules.view().rows[0].what {
+        What::Command(ran) => assert_eq!(ran.took, Some(std::time::Duration::from_secs(3))),
+        other => panic!("expected the command, got {other:?}"),
+    }
+    assert_eq!(asked(&saved(&mut rules, row)).1, "what are these?");
+}
+
+#[test]
+fn nothing_is_sent_for_nothing() {
+    let mut rules = Rules::default();
+    for text in ["", "  \n", "!", " ! "] {
+        let (row, effects) = submit(&mut rules, text);
+        let because = Refusal::Empty;
+        assert_eq!(effects, [Effect::Refused { row, because }]);
+    }
+    assert_eq!(rules.view(), View::default());
+}
+
+#[test]
+fn an_unanswered_question_is_tried_where_it_stands() {
+    let mut rules = after(Outcome::failed("no server"));
+    assert_eq!(rules.view().retry(), Some(Retry::TryAgain));
+
+    let effects = rules.apply(Event::Retried {
+        row: RowId::new(),
+        at: at(20),
+    });
+
+    let (_, text, again) = asked(&effects);
+    assert_eq!((text, again), ("one", true));
+    assert_eq!(rules.view().rows.len(), 2);
+    assert_eq!(rules.view().retry(), None);
+}
+
+#[test]
+fn an_answered_question_is_asked_once_more() {
+    let mut rules = after(Outcome::answered("1"));
+    assert_eq!(rules.view().retry(), Some(Retry::AskAgain));
+
+    let row = RowId::new();
+    let effects = rules.apply(Event::Retried {
+        row: row.clone(),
+        at: at(20),
+    });
+
+    let (_, text, again) = asked(&effects);
+    assert_eq!((text, again), ("one", false));
+    assert_eq!(rules.view().rows[2].id, row);
+}
+
+#[test]
+fn a_row_that_says_no_answer_is_on_record_makes_way_for_one() {
+    let rows = [
+        Row::new(What::Question(Question::new("one"))),
+        Row::new(What::Answer(Arc::default())),
+    ];
+    let mut rules = Rules::new(rows.into());
+
+    let effects = rules.apply(Event::Retried {
+        row: RowId::new(),
+        at: at(0),
+    });
+
+    assert!(asked(&effects).2);
+    assert_eq!(rules.view().rows.len(), 1);
+}
+
+#[test]
+fn a_failed_save_never_ends_the_chat_and_goes_first_with_the_next() {
+    let mut rules = Rules::default();
+    let (_, effects) = submit(&mut rules, "one");
+    let (turn, ..) = asked(&effects);
+    let first = to_save(&end(&mut rules, &turn, Outcome::answered("1")));
+    assert_eq!(not_saved(&mut rules, first.clone()), []);
+    let unsaved = rules.view().unsaved;
+    assert_eq!(unsaved.rows.to_vec(), vec![first.clone()]);
+    assert_eq!(unsaved.why.as_deref(), Some("the disk is full"));
+
+    let (_, effects) = submit(&mut rules, "two");
+    let (turn, ..) = asked(&effects);
+    let effects = end(&mut rules, &turn, Outcome::answered("2"));
+
+    assert_eq!(to_save(&effects), first);
+    let second = to_save(&saved(&mut rules, first));
+    assert_eq!(rules.view().unsaved.why, None);
+    assert_eq!(saved(&mut rules, second), []);
+    assert_eq!(rules.view().unsaved, Unsaved::default());
+}
+
+#[test]
+fn what_waits_stays_while_another_model_takes_over() {
+    let mut rules = Rules::default().unstored();
+    rules.apply(Event::Paused);
+    assert_eq!(submit(&mut rules, "one").1, []);
+    let carried = rules.view().queue.carried();
+    assert_eq!(rules.apply(Event::HandedOver), []);
+    assert!(rules.view().queue.is_handed_over());
+
+    let mut next = Rules::default().unstored().queueing(carried);
+    assert_eq!(submit(&mut next, "two").1, []);
+
+    let effects = next.apply(Event::Resumed { at: at(5) });
+    assert_eq!(asked(&effects).1, "one");
+}
+
+#[test]
+fn a_chat_is_cleared_only_at_rest() {
+    let mut rules = Rules::default();
+    let (_, effects) = submit(&mut rules, "one");
+    let (turn, ..) = asked(&effects);
+    let clear = || Event::ClearRequested;
+    assert_eq!(rules.apply(clear()), [Effect::NotCleared]);
+    let row = to_save(&end(&mut rules, &turn, Outcome::answered("1")));
+    assert_eq!(rules.apply(clear()), [Effect::NotCleared]);
+    saved(&mut rules, row);
+
+    assert_eq!(rules.apply(clear()), [Effect::Clear]);
+
+    assert_eq!(rules.view(), View::default());
+}
+
+#[test]
+fn closing_stops_the_turn_saves_it_and_waits_for_its_tools() {
+    let mut rules = Rules::default();
+    let (_, effects) = submit(&mut rules, "one");
+    let (turn, ..) = asked(&effects);
+    submit(&mut rules, "two");
+
+    let cancel = Effect::CancelTurn { turn: turn.clone() };
+    assert_eq!(rules.apply(Event::CloseRequested), [cancel]);
+    let (row, effects) = submit(&mut rules, "three");
+    let because = Refusal::Closing;
+    assert_eq!(effects, [Effect::Refused { row, because }]);
+    let ended = Event::TurnEnded {
+        turn: turn.clone(),
+        outcome: Outcome::stopped(),
+        at: at(5),
+    };
+    let row = to_save(&rules.apply(ended));
+    // What waits does not go any more. It is still there to be taken along.
+    assert_eq!(saved(&mut rules, row), []);
+    assert_eq!(waiting(&rules), ["two"]);
+
+    let settled = Event::TurnSettled { turn };
+    assert_eq!(rules.apply(settled.clone()), [Effect::Close]);
+    assert_eq!(rules.apply(settled), []);
+    assert!(rules.view().closing);
+}
+
+#[test]
+fn closing_tries_once_more_to_save_and_closes_all_the_same() {
+    let mut rules = Rules::default();
+    let (_, effects) = submit(&mut rules, "one");
+    let (turn, ..) = asked(&effects);
+    let row = to_save(&end(&mut rules, &turn, Outcome::answered("1")));
+    not_saved(&mut rules, row.clone());
+
+    let effects = rules.apply(Event::CloseRequested);
+
+    assert_eq!(to_save(&effects), row);
+    assert_eq!(not_saved(&mut rules, row.clone()), [Effect::Close]);
+    assert_eq!(*rules.view().unsaved.rows, [row]);
+}
+
+#[test]
+fn a_chat_that_is_taken_up_ends_what_ran_and_then_goes_on() {
+    let mut before = Rules::new(Arc::default());
+    let (_, effects) = submit(&mut before, "one");
+    let (turn, ..) = asked(&effects);
+    wrote(&mut before, &turn, "Half an ans");
+    submit(&mut before, "two");
+
+    let mut rules = Rules::resumed(before.view());
+    let running = rules.view().turn.expect("it is still shown");
+    assert_eq!(running.step, Step::Stopping);
+    assert_eq!(rules.apply(Event::Started), []);
+    let row = to_save(&end(&mut rules, &turn, Outcome::stopped()));
+
+    let What::Answer(answer) = &rules.view().rows[1].what.clone() else {
+        panic!("an answer");
+    };
+    assert_eq!(&*answer.text, "Half an ans");
+    assert_eq!(asked(&saved(&mut rules, row)).1, "two");
+}
+
+#[test]
+fn a_chat_that_is_taken_up_saves_what_was_not_saved() {
+    let mut before = Rules::new(Arc::default());
+    let (_, effects) = submit(&mut before, "one");
+    let (turn, ..) = asked(&effects);
+    let row = to_save(&end(&mut before, &turn, Outcome::answered("First.")));
+
+    let mut rules = Rules::resumed(before.view());
+    assert_eq!(to_save(&rules.apply(Event::Started)), row);
+    assert_eq!(saved(&mut rules, row), []);
+    assert_eq!(rules.view().unsaved, Unsaved::default());
+}
+
+#[test]
+fn a_chat_that_takes_too_long_to_close_closes_with_what_still_runs() {
+    let mut rules = Rules::new(Arc::default());
+    submit(&mut rules, "one");
+    assert_eq!(rules.apply(Event::CloseOverdue), []);
+    rules.apply(Event::CloseRequested);
+
+    assert_eq!(rules.apply(Event::CloseOverdue), [Effect::Close]);
+    assert_eq!(rules.apply(Event::CloseOverdue), []);
+    assert!(rules.view().turn.is_some());
+}
+
+#[test]
+fn a_chat_with_no_commands_asks_what_begins_with_the_mark() {
+    let mut rules = Rules::new(Arc::default()).questions_only();
+    let (_, effects) = submit(&mut rules, "!important");
+    assert_eq!(asked(&effects).1, "!important");
+}
+
+#[test]
+fn what_is_not_saved_is_still_to_be_saved_after_the_chat_is_cleared() {
+    let mut rules = Rules::new(Arc::default());
+    let (_, effects) = submit(&mut rules, "one");
+    let (turn, ..) = asked(&effects);
+    let row = to_save(&end(&mut rules, &turn, Outcome::answered("First.")));
+    not_saved(&mut rules, row.clone());
+
+    assert_eq!(rules.apply(Event::ClearRequested), [Effect::Clear]);
+    assert_eq!(rules.view().rows, Arc::default());
+    assert_eq!(*rules.view().unsaved.rows, [row]);
+}
+
+#[test]
+fn a_running_turn_takes_in_what_may_go_and_the_rest_goes_after_it() {
+    let mut rules = Rules::new(Arc::default());
+    let (_, effects) = submit(&mut rules, "one");
+    let (turn, ..) = asked(&effects);
+    wrote(&mut rules, &turn, "Looking.");
+    let (tabs, _) = submit(&mut rules, "use tabs");
+    submit(&mut rules, "!ls");
+    submit(&mut rules, "and spaces?");
+
+    // The command goes after the turn, and nothing overtakes it.
+    let handed = rules.hand_in(&turn);
+    assert_eq!(handed.len(), 1);
+    assert_eq!(handed[0].id, tabs);
+    assert_eq!(rules.hand_in(&TurnId::new()), []);
+    rules.apply(Event::WentIn {
+        turn: turn.clone(),
+        rows: vec![tabs],
+    });
+    let added = [Added::new(Question::new("use tabs"), "Looking.".len())];
+    assert_eq!(*rules.view().turn.expect("it runs").added, added);
+
+    wrote(&mut rules, &turn, " Tabs it is.");
+    let row = to_save(&end(&mut rules, &turn, Outcome::answered(" Tabs it is.")));
+    let What::Answer(answer) = &rules.view().rows[1].what.clone() else {
+        panic!("an answer");
+    };
+    assert_eq!(*answer.added, added);
+    assert_eq!(rules.view().queue.waiting().len(), 2);
+    let next = saved(&mut rules, row);
+    assert!(matches!(&next[..], [Effect::RunCommand { .. }]), "{next:?}");
+}
