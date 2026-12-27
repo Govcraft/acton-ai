@@ -6,7 +6,11 @@
 //! - [`open`] finds a saved chat or makes a new one, and reads it.
 //! - [`turn`] is what one turn added to the conversation, ready to save.
 //! - [`note`] is what is kept with a saved turn besides its messages.
+//! - [`row`] is a chat as a list to draw: questions, answers and commands.
+//! - [`view`] is an open chat at one moment, with what runs and what waits.
 
 pub mod note;
 pub mod open;
+pub mod row;
 pub mod turn;
+pub mod view;

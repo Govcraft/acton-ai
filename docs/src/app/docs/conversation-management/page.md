@@ -396,6 +396,29 @@ let conv = runtime.conversation().restore(chat.history).build().await;
 - A chat you started without a session gets one later with `CreateSession::named(name, agent).for_conversation(conversation.id().clone())`. Then a chat in which nothing was said leaves nothing in the store, and turn records kept under the conversation's ID belong to the session. The store refuses an ID it already has.
 - The chat stays claimed until the store stops or is sent `ReleaseSession`. After an error nothing stays claimed.
 
+#### Draw what was said
+
+`chat.rows(&store)` reads everything the store holds of an opened chat as a list to draw, with one row for each question, each answer and each command the person ran:
+
+```rust
+use acton_ai::session::row::What;
+
+for row in chat.rows(&store).await?.iter() {
+    match &row.what {
+        What::Question(asked) => screen.question(&asked.text),
+        What::Answer(answer) => screen.answer(&answer.text, &answer.tools, answer.ending),
+        What::Command(ran) => screen.command(&ran.command, &ran.printed),
+        _ => {}
+    }
+}
+```
+
+- `chat.history` is for the model and `chat.rows` is for the person: it has the messages that a summary stands for in the history.
+- An answer says what the person saw when a note was saved with its turn: the tool calls, how it ended, and what it had written before it was stopped. Without a note it says what the messages hold. `answer.note(..)` makes the note for an answer you show.
+- What the person added while the turn ran is in `answer.added`, with its place in the text.
+- A tool call that was refused says why in `tool.refused`, with the words the person gave.
+- The rows are data. How a stopped answer or a missing one is worded is up to you.
+
 ### What a turn's tools returned
 
 A conversation keeps each turn's tool work in its history: the model's requests for tool calls and what each call returned, between the message and its answer. A later turn can then use what an earlier one read or ran without doing it again. Ask a chat to read three files and then which is longest, and it answers from what it read.

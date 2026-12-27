@@ -1,0 +1,549 @@
+//! A chat as a list of rows, for a front end to draw.
+//!
+//! The messages of a saved chat hold what was said, in the pieces a model
+//! needs them in. What a person saw besides is in the [`note`] kept with
+//! each turn. [`rows`] puts the two together: one [`Row`] for each question,
+//! each answer and each command the person ran, in the order they came.
+//! [`Answer::note`] is the way back: the note to save for an answer.
+//!
+//! A row is data. It holds no sentence for a screen and says nothing about
+//! how it looks: where something is missing, a field says so.
+//!
+//! ```rust,ignore
+//! let kept: Vec<_> = stored.iter().filter_map(note::read).collect();
+//! for row in rows(&messages, &kept).iter() {
+//!     match &row.what {
+//!         What::Question(asked) => screen.question(&asked.text),
+//!         What::Answer(answer) => screen.answer(&answer.text, answer.ending),
+//!         What::Command(ran) => screen.command(&ran.command, &ran.printed),
+//!         _ => {}
+//!     }
+//! }
+//! ```
+
+mod printed;
+
+pub use printed::{Printed, BYTES_MAX, LINES_MAX};
+
+use super::note::{self, AnsweredBy, Ending, Kept, Note, Receipt, Tool, TurnSources};
+use crate::memory::note::{self as said_note, Noted};
+use crate::messages::{Content, Image, Message, MessageRole};
+use crate::shell::{self, OutputLine, RanCommand};
+use crate::stream::ExecutedToolCall;
+use crate::types::TurnId;
+use mti::prelude::*;
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Names one row of an open chat, for as long as the chat is open.
+///
+/// A chat that is opened again gets new ones: nothing in the store carries
+/// them.
+///
+/// Example: `row_01h455vb4pex5vsknk084sn02q`
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RowId(MagicTypeId);
+
+impl RowId {
+    /// The TypeID prefix for rows.
+    pub const PREFIX: &'static str = "row";
+
+    /// A fresh, time-sortable identifier.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Self::PREFIX.create_type_id::<V7>())
+    }
+}
+
+impl Default for RowId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Display for RowId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// One row of a chat. Cheap to clone: the texts are shared.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Row {
+    /// Stable for as long as the row exists.
+    pub id: RowId,
+    /// What it is.
+    pub what: What,
+}
+
+impl Row {
+    /// A row with a fresh identifier.
+    #[must_use]
+    pub fn new(what: What) -> Self {
+        Self::named(RowId::new(), what)
+    }
+
+    /// A row with an identifier that was given out before it.
+    #[must_use]
+    pub const fn named(id: RowId, what: What) -> Self {
+        Self { id, what }
+    }
+}
+
+/// What a row is.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum What {
+    /// What the person asked.
+    Question(Question),
+    /// What one try at a question gave. A question that was tried more than
+    /// once is followed by one of these for each try.
+    Answer(Arc<Answer>),
+    /// A command the person ran themselves. It is neither a question nor an
+    /// answer: the model reads what came of it with the next question.
+    Command(Command),
+    /// What changed in the project's memory outside this chat, as the model
+    /// was told it. The person did not say it.
+    MemoryChanged(Arc<str>),
+    /// Any other note the application added to the conversation, whole.
+    Noted(Arc<str>),
+}
+
+/// What the person asked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Question {
+    /// Their words. Empty for a question that is only an image.
+    pub text: Arc<str>,
+    /// The images that came with them.
+    pub images: Arc<[Image]>,
+}
+
+impl Question {
+    /// A question in words.
+    #[must_use]
+    pub fn new(text: impl Into<Arc<str>>) -> Self {
+        Self {
+            text: text.into(),
+            images: Arc::default(),
+        }
+    }
+
+    /// The same question with these images.
+    #[must_use]
+    pub fn with_images(mut self, images: impl Into<Arc<[Image]>>) -> Self {
+        self.images = images.into();
+        self
+    }
+
+    /// The question as a message holds it: the words, then the images.
+    #[must_use]
+    pub fn content(&self) -> Content {
+        let words = Content::new().text(&*self.text);
+        self.images.iter().cloned().fold(words, Content::image)
+    }
+}
+
+impl From<&Content> for Question {
+    fn from(content: &Content) -> Self {
+        Self {
+            text: Arc::from(content.to_text()),
+            images: content.images().cloned().collect(),
+        }
+    }
+}
+
+/// What one try at a question gave.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Answer {
+    /// The text the model wrote, in all of the turn's rounds.
+    pub text: Arc<str>,
+    /// How long the text was, in bytes, when only its start was kept.
+    pub clipped: Option<usize>,
+    /// How the try ended. [`Ending::Unanswered`] when nothing is on record.
+    pub ending: Ending,
+    /// Why, for one that failed.
+    pub why: Option<Arc<str>>,
+    /// The tools it called, in the order it called them. Each says where in
+    /// the text it was called, always between two characters of it.
+    pub tools: Arc<[Tool]>,
+    /// How many more calls there were that the note had no room for.
+    pub tools_dropped: Option<usize>,
+    /// What the person added while the model worked on it, in order.
+    pub added: Arc<[Added]>,
+    /// The web pages those calls drew on.
+    pub sources: Arc<TurnSources>,
+    /// What answered, and where the turn was sent for it.
+    pub answered_by: Option<Arc<AnsweredBy>>,
+    /// What it took, for one that ran to its end.
+    pub receipt: Option<Receipt>,
+    /// The turn it was. `None` for one that was saved without a note.
+    pub turn: Option<TurnId>,
+}
+
+/// A message the person added to a turn that ran.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Added {
+    /// What they said.
+    pub said: Question,
+    /// How much of the answer's text the model had written when it was
+    /// given the message, in bytes. Always between two characters.
+    pub at: usize,
+}
+
+impl Added {
+    /// `said`, given to the model `at` this many bytes into its answer.
+    #[must_use]
+    pub const fn new(said: Question, at: usize) -> Self {
+        Self { said, at }
+    }
+}
+
+impl Answer {
+    /// An answer that ran to its end and called no tool.
+    #[must_use]
+    pub fn complete(text: impl Into<Arc<str>>) -> Self {
+        Self {
+            text: text.into(),
+            ending: Ending::Complete,
+            ..Self::default()
+        }
+    }
+
+    /// The note to save with the turn that gave this answer.
+    ///
+    /// `answered` are the messages the turn left after its question, as
+    /// they are saved. The answer's text goes into the note only when they
+    /// would not give the same text back. A turn that was stopped leaves
+    /// none of it among them, and an answer that called tools is there in
+    /// pieces, while each call says where in the whole text it was made. A
+    /// turn that did not run to its end keeps its text either way: the
+    /// question can be tried again, and the messages of both tries then
+    /// read back as one answer.
+    ///
+    /// Nothing is cleaned or cut here. Whoever saves the note does both, in
+    /// that order: [`Note::cleaned`], then [`Note::clipped`].
+    #[must_use]
+    pub fn note(&self, answered: &[Message]) -> Note {
+        let reads_back = self.ending == Ending::Complete && *self.text == *text_of(answered);
+        let mut note = Note::ended(self.ending);
+        note.why = self.why.as_deref().map(str::to_string);
+        note.shown = (!self.text.is_empty() && !reads_back).then(|| self.text.to_string());
+        note.shown_clipped = self.clipped.filter(|_| note.shown.is_some());
+        note.answered_by = self.answered_by.as_deref().cloned();
+        note.receipt = self.receipt;
+        note.tools = self.tools.to_vec();
+        note.tools_dropped = self.tools_dropped;
+        note.added_at = self.added.iter().map(|added| added.at).collect();
+        note.sources = (*self.sources).clone();
+        note
+    }
+
+    /// One more piece the model wrote, a blank line after the one before
+    /// it, whatever space each ends or begins with.
+    fn and(&mut self, piece: &str) {
+        self.text = if self.text.is_empty() {
+            Arc::from(piece)
+        } else {
+            Arc::from(format!(
+                "{}\n\n{}",
+                self.text.trim_end(),
+                piece.trim_start()
+            ))
+        };
+        self.ending = Ending::Complete;
+    }
+
+    /// The answer with what its turn's note holds. `self` is what the
+    /// messages give, and `said` what the person added while it ran.
+    fn noted(self, kept: &Kept, said: impl IntoIterator<Item = Question>) -> Self {
+        let note = &kept.note;
+        let (text, clipped) = match (&note.shown, note.shown_clipped) {
+            // Only its start was kept. What the messages hold is whole, so
+            // that is taken where there is any.
+            (Some(_), Some(_)) if !self.text.is_empty() => (self.text, None),
+            (Some(shown), clipped) => (Arc::from(shown.as_str()), clipped),
+            (None, _) => (self.text, None),
+        };
+        let tools: Arc<[Tool]> = note
+            .tools
+            .iter()
+            .cloned()
+            .map(|mut tool| {
+                tool.at = within(&text, tool.at);
+                tool
+            })
+            .collect();
+        let added = said
+            .into_iter()
+            .zip(&note.added_at)
+            .map(|(said, at)| Added::new(said, within(&text, *at)))
+            .collect();
+        // A turn that was saved before the pages were listed has no list.
+        // Its calls give one, as long as all of them are there.
+        let sources = if note.sources.is_empty() && note.tools_dropped.is_none() {
+            sources(&tools)
+        } else {
+            note.sources.clone()
+        };
+        // The note may not say how it ended, and then the messages do: an
+        // answer that is there ran to its end.
+        let ending = match note.ending {
+            Ending::Unanswered => self.ending,
+            known => known,
+        };
+        Self {
+            text,
+            clipped,
+            ending,
+            why: note.why.as_deref().map(Arc::from),
+            tools,
+            tools_dropped: note.tools_dropped,
+            added,
+            sources: Arc::new(sources),
+            answered_by: note.answered_by.clone().map(Arc::new),
+            receipt: note.receipt,
+            turn: Some(kept.turn_id.clone()),
+        }
+    }
+}
+
+/// A command the person ran, once it is over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Command {
+    /// The command, without the mark it was sent with.
+    pub command: Arc<str>,
+    /// What it printed. In a chat that was opened again this is what the
+    /// model was given of it, without colors.
+    pub printed: Printed,
+    /// How it ended. `None` when the saved chat does not say.
+    pub ending: Option<shell::Ending>,
+    /// How many lines of the output the model is not given. In a chat that
+    /// was opened again this is 0, and a line of the output says it.
+    pub left_out: usize,
+    /// How long it took. A saved chat does not say.
+    pub took: Option<Duration>,
+}
+
+impl Command {
+    /// A command that ended this way, having printed this.
+    #[must_use]
+    pub fn new(command: impl Into<Arc<str>>, printed: Printed, ending: shell::Ending) -> Self {
+        Self {
+            command: command.into(),
+            printed,
+            ending: Some(ending),
+            left_out: 0,
+            took: None,
+        }
+    }
+}
+
+impl From<&RanCommand> for Command {
+    fn from(ran: &RanCommand) -> Self {
+        Self {
+            command: Arc::from(ran.command.as_str()),
+            printed: Printed::default().followed_by(ran.printed.lines().map(OutputLine::plain)),
+            ending: ran.ending.clone(),
+            left_out: 0,
+            took: None,
+        }
+    }
+}
+
+/// The web pages these calls drew on.
+///
+/// Nothing when only the start of one of them was kept: what a page's call
+/// returned says how far it was read, and a list that is wrong about that
+/// is worse than none.
+#[must_use]
+pub fn sources(tools: &[Tool]) -> TurnSources {
+    let cut = |tool: &Tool| {
+        let returned = tool.result.as_ref();
+        tool.arguments_clipped.is_some()
+            || returned.is_some_and(|returned| returned.output_clipped.is_some())
+    };
+    if tools.iter().any(cut) {
+        return TurnSources::default();
+    }
+    let returned: Vec<_> = tools.iter().filter_map(executed).collect();
+    TurnSources::of(&returned)
+}
+
+/// A call as a turn records one that returned. `None` for one that did not,
+/// and for one of which nobody kept what it returned.
+fn executed(tool: &Tool) -> Option<ExecutedToolCall> {
+    let returned = tool.result.as_ref()?;
+    Some(ExecutedToolCall {
+        id: tool.call.clone(),
+        name: tool.name.clone(),
+        arguments: tool.arguments.clone(),
+        result: if returned.success {
+            Ok(returned.output.clone()?)
+        } else {
+            Err(returned.summary.clone())
+        },
+    })
+}
+
+/// The rows of a saved chat.
+///
+/// `said` is everything the store holds of the chat and `notes` are the
+/// notes it holds, in the order they were saved. Every question is followed
+/// by an answer, and one that got none by an answer that says so. A turn
+/// with a note is what the person saw of it: its calls, how it ended and
+/// what it took. A turn with none is what its messages hold.
+///
+/// A question that was tried more than once has a note for each try, and
+/// gets a row for each. What its messages hold is the last try's: what an
+/// earlier one showed is in its note.
+///
+/// What a person added while a turn ran is part of that turn's answer, as
+/// its note says. Without the note it reads as a question of its own.
+///
+/// What the engine writes for the model gets no row: the system message,
+/// what tools returned, and a summary of older messages.
+#[must_use]
+pub fn rows(said: &[Message], notes: &[Kept]) -> Arc<[Row]> {
+    let placed = note::by_question(notes.iter().cloned(), note::questions(said));
+    let own = asked_on_their_own(&placed);
+    let mut asked = 0;
+    let mut rows = Vec::new();
+    for message in said {
+        let question = note::is_question(message).then(|| {
+            asked += 1;
+            asked - 1
+        });
+        join(&mut rows, message, question.map(|question| own[question]));
+    }
+
+    let mut tries = placed.iter().zip(own).filter(|(_, own)| *own);
+    let mut due: &[Kept] = &[];
+    rows.into_iter()
+        .flat_map(|what| match what {
+            What::Question(_) => {
+                due = tries.next().map_or(&[], |(tries, _)| tries.as_slice());
+                vec![what]
+            }
+            What::Answer(answer) => tried(&answer, std::mem::take(&mut due)),
+            other => vec![other],
+        })
+        .map(Row::new)
+        .collect()
+}
+
+/// For each question, whether it began a turn. One that did not was added
+/// while the turn before it ran, and counts among that turn's tries.
+fn asked_on_their_own(placed: &[Vec<Kept>]) -> Vec<bool> {
+    let mut part_of_a_turn = 0;
+    placed
+        .iter()
+        .map(|tries| {
+            if part_of_a_turn > 0 {
+                part_of_a_turn -= 1;
+                return false;
+            }
+            part_of_a_turn = tries.iter().map(|kept| kept.note.added_at.len()).sum();
+            true
+        })
+        .collect()
+}
+
+/// An answer row for each try, where `answer` is what the messages of all
+/// of them give and `tries` are their notes.
+fn tried(answer: &Arc<Answer>, tries: &[Kept]) -> Vec<What> {
+    let Some(last) = tries.len().checked_sub(1) else {
+        return vec![What::Answer(Arc::clone(answer))];
+    };
+    let mut said = answer.added.iter().cloned().map(|added| added.said);
+    tries
+        .iter()
+        .enumerate()
+        .map(|(place, kept)| {
+            let base = if place == last {
+                Answer::clone(answer)
+            } else {
+                Answer::default()
+            };
+            base.noted(kept, said.by_ref().take(kept.note.added_at.len()))
+        })
+        .map(|answer| What::Answer(Arc::new(answer)))
+        .collect()
+}
+
+/// Adds what one more message holds to the rows so far. `question` says of
+/// a question whether it began a turn.
+fn join(rows: &mut Vec<What>, message: &Message, question: Option<bool>) {
+    if message.role == MessageRole::Assistant {
+        let piece = message.text();
+        if piece.trim().is_empty() {
+            return;
+        }
+        // A turn that called tools has an answer in several pieces, one for
+        // each round.
+        if let Some(What::Answer(answer)) = rows.last_mut() {
+            Arc::make_mut(answer).and(&piece);
+        } else {
+            rows.push(What::Answer(Arc::new(Answer::complete(&*piece))));
+        }
+        return;
+    }
+    let Some(read) = said_note::read(message) else {
+        return;
+    };
+    rows.extend(read.notes.into_iter().map(|noted| match noted {
+        Noted::Command(ran) => What::Command(Command::from(&ran)),
+        Noted::MemoryChanged(changes) => What::MemoryChanged(Arc::from(changes)),
+        Noted::Other(note) => What::Noted(Arc::from(note)),
+    }));
+    let Some(began_a_turn) = question else {
+        return;
+    };
+    let asked = Question {
+        text: Arc::from(read.words),
+        images: message.content.images().cloned().collect(),
+    };
+    if !began_a_turn {
+        let its_turn = rows.iter_mut().rev().find_map(|what| match what {
+            What::Answer(answer) => Some(Arc::make_mut(answer)),
+            _ => None,
+        });
+        if let Some(answer) = its_turn {
+            let added = Added::new(asked, answer.text.len());
+            answer.added = answer.added.iter().cloned().chain([added]).collect();
+            return;
+        }
+    }
+    // The answer stands there from the start, so that a question is never
+    // left alone, and fills with what the messages hold of it.
+    rows.extend([What::Question(asked), What::Answer(Arc::default())]);
+}
+
+/// The answer the messages of one turn give when they are read again.
+fn text_of(answered: &[Message]) -> Arc<str> {
+    let mut answer = Answer::default();
+    answered
+        .iter()
+        .filter(|message| message.role == MessageRole::Assistant)
+        .map(Message::text)
+        .filter(|piece| !piece.trim().is_empty())
+        .for_each(|piece| answer.and(&piece));
+    answer.text
+}
+
+/// A place in `text` that is no further than `at` and lies between two
+/// characters.
+fn within(text: &str, at: usize) -> usize {
+    (0..=at.min(text.len()))
+        .rev()
+        .find(|at| text.is_char_boundary(*at))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests;

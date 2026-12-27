@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crate::messages::Image;
 use crate::types::MessageId;
 
 /// When a message that waits may go.
@@ -26,6 +27,8 @@ pub struct Waiting<I = MessageId> {
     pub id: I,
     /// What the person wrote.
     pub text: Arc<str>,
+    /// The images that go with it.
+    pub images: Arc<[Image]>,
     /// When it may go.
     pub goes: Goes,
 }
@@ -38,8 +41,16 @@ impl<I> Waiting<I> {
         Self {
             id,
             text: text.into(),
+            images: Arc::default(),
             goes: Goes::default(),
         }
+    }
+
+    /// The same message with these images.
+    #[must_use]
+    pub fn with_images(mut self, images: impl Into<Arc<[Image]>>) -> Self {
+        self.images = images.into();
+        self
     }
 
     /// The same message, going when `goes` says.

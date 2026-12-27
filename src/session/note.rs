@@ -60,9 +60,10 @@ pub use sources::TurnSources;
 
 use crate::memory::{note as said_note, TurnNote, COMPACTION_NOTICE, MAX_TURN_NOTE_BYTES};
 use crate::messages::Message;
+use crate::policy::Refused;
 use crate::secrets::clean_value;
 use crate::types::TurnId;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 /// Whose notes these are, as they are written.
@@ -357,6 +358,17 @@ pub struct Tool {
     pub at: usize,
     /// Who let it run.
     pub consent: Consent,
+    /// Why it did not run, when it was refused: the words the person gave
+    /// with their no, or that they were not asked again. [`Consent`] is
+    /// what a version without this field shows, so a call that was refused
+    /// because the person had declined it before is
+    /// [`Declined`](Consent::Declined) too.
+    #[serde(
+        default,
+        deserialize_with = "known",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub refused: Option<Refused>,
     /// How it ended. Absent for a call whose turn ended first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<Returned>,
@@ -378,9 +390,28 @@ impl Tool {
             arguments_clipped: None,
             at: 0,
             consent,
+            refused: None,
             result: None,
         }
     }
+
+    /// The call, refused for this reason. A call the person said no to, now
+    /// or earlier in the turn, is one they declined.
+    #[must_use]
+    pub fn refused(mut self, why: Refused) -> Self {
+        if matches!(why, Refused::Declined { .. } | Refused::DeclinedAlready) {
+            self.consent = Consent::Declined;
+        }
+        self.refused = Some(why);
+        self
+    }
+}
+
+/// Reads why a call was refused. A reason a later version wrote, which this
+/// one does not know, reads as none, and costs the note nothing else.
+fn known<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Refused>, D::Error> {
+    let why = Value::deserialize(from)?;
+    Ok(serde_json::from_value(why).ok())
 }
 
 /// What is kept of one turn besides its messages.
@@ -420,6 +451,12 @@ pub struct Note {
     /// when there were any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools_dropped: Option<usize>,
+    /// Where in the answer's text each message was given to the model that
+    /// the person added while the turn ran, in bytes and in order. The
+    /// messages themselves are the questions saved right after the turn's
+    /// own, which count as questions like any other.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_at: Vec<usize>,
     /// The web pages those calls drew on. What a long page returned is cut
     /// above, so the list is kept apart from the calls.
     #[serde(default, skip_serializing_if = "TurnSources::is_empty")]
@@ -698,6 +735,9 @@ impl Note {
             if let Some(cut) = &mut tool.arguments_clipped {
                 clean_text(&mut cut.head, clean);
             }
+            if let Some(Refused::Declined { words: Some(words) }) = &mut tool.refused {
+                clean_text(words, clean);
+            }
             if let Some(result) = &mut tool.result {
                 clean_text(&mut result.summary, clean);
                 if let Some(output) = &mut result.output {
@@ -886,6 +926,7 @@ mod tests {
             arguments_clipped: None,
             at: 12,
             consent: Consent::Allowed,
+            refused: None,
             result: output.map(|output| Returned {
                 success: true,
                 summary: "read 14 lines".to_owned(),
@@ -924,6 +965,7 @@ mod tests {
                 tool("call_b", json!({ "path": "more.txt" }), None),
             ],
             tools_dropped: None,
+            added_at: vec![12],
             sources: TurnSources::default(),
         }
     }
@@ -1461,5 +1503,48 @@ mod tests {
         assert_eq!(stored.turn_id, turn);
         assert_eq!(read(&stored), Some(Kept::new(4, turn.clone(), whole())));
         assert_eq!(read(&TurnNote::new(turn, "the tools ran fine")), None);
+    }
+
+    #[test]
+    fn what_the_person_said_with_a_no_is_cleaned_and_reads_back() {
+        let declined = |words: &str| Refused::Declined {
+            words: Some(words.to_owned()),
+        };
+        let call = || tool("call_a", json!({}), None);
+        let mut note = whole();
+        note.tools = vec![
+            call().refused(declined("not with sk-made-up-key")),
+            call().refused(Refused::DeclinedAlready),
+        ];
+
+        let clean = |text: &str| {
+            let cleaned = text.replace("sk-made-up-key", "[redacted]");
+            (cleaned != text).then_some(cleaned)
+        };
+        let note = note.cleaned(&clean).clipped();
+        let text = note.written_for(0).expect("it fits");
+
+        let (_, again) = read_text(&text).expect("it is read");
+        assert_eq!(
+            again.tools[0].refused,
+            Some(declined("not with [redacted]"))
+        );
+        assert_eq!(again.tools[1].refused, Some(Refused::DeclinedAlready));
+        // What a version that knows no words for a no goes by.
+        assert_eq!(text.matches(r#""consent":"declined""#).count(), 2);
+    }
+
+    #[test]
+    fn a_reason_this_version_does_not_know_costs_the_note_nothing_else() {
+        let mut note = whole();
+        note.tools = vec![tool("call_a", json!({}), None).refused(Refused::DeclinedAlready)];
+        let text = note.written_for(0).expect("it fits");
+        let later = text.replace(r#""declined_already""#, r#"{"asleep":{"for":3}}"#);
+        assert_ne!(later, text);
+
+        let (_, again) = read_text(&later).expect("it is read");
+
+        assert_eq!(again.tools[0].refused, None);
+        assert_eq!(again.tools[0].consent, Consent::Declined);
     }
 }
