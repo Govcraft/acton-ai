@@ -3,24 +3,21 @@
 //! Jobs are defined in the config file and support autonomous tool use
 //! until the agent decides the work is complete.
 
+use super::job::{self, JobFlags};
 use super::sampling::SamplingArgs;
 use crate::cli::chat_session;
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
-use crate::cli::run_record::{
-    ConfigMeta, EvalRef, Input, Platform, ProviderMeta, Recording, RunMeta, Settings, Written,
-};
-use crate::cli::runtime::CliRuntime;
+use crate::cli::run_record::RecordTo;
 use crate::cli::ConfigSource;
 use crate::error::ActonAIError;
-pub(crate) use crate::job::once::Structured;
-use crate::job::once::{self, Answer, Ending, Once, Standing};
-use crate::job::rules::{AnswerFile, LaidOver, Rules};
-use crate::memory::{MemoryTold, ProjectMemoryConfig};
-use crate::prompt::PromptBuilder;
-use crate::record::MemoryUse;
+use crate::facade::ActonAI;
+use crate::job::once::Answer;
+use crate::job::{Job, JobAnswer, JobEnding, JobFiles, JobFinished, JobInput};
+use crate::memory::persistence::{self, PersistenceConfig};
+use crate::messages::Content;
 use crate::stream::CollectedResponse;
-use acton_reactive::prelude::runtime::sync::CancellationToken;
+use crate::types::TurnId;
 use serde::Serialize;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
@@ -132,285 +129,6 @@ struct JobResponse<'a> {
     session_error: Option<&'a str>,
 }
 
-/// What a command asks of a job, beyond its name: the flags that shape the
-/// request. `run-job` and `eval` both fill one in.
-pub(crate) struct JobSetup<'a> {
-    /// The job's name in the config.
-    pub(crate) name: &'a str,
-    /// Sampling flags, laid over the job's and the provider's settings.
-    pub(crate) sampling: &'a SamplingArgs,
-    /// Extra request fields from the command line.
-    pub(crate) extra_body: Option<&'a crate::llm::ExtraBody>,
-    /// A tool round limit from the command line.
-    pub(crate) max_rounds: Option<usize>,
-    /// A schema file that replaces the job's answer mode.
-    pub(crate) schema: Option<&'a Path>,
-    /// A proposal tools file that replaces the job's answer mode.
-    pub(crate) tools: Option<&'a Path>,
-    /// Whether the job is told the facts saved about its project.
-    pub(crate) memory: bool,
-    /// Whether the job, and any agent it hands work to, is told the date.
-    pub(crate) date: bool,
-}
-
-impl JobSetup<'_> {
-    /// The file that replaces the job's whole answer mode, if a flag named
-    /// one.
-    fn answer_file(&self) -> Option<AnswerFile> {
-        let proposals = self
-            .tools
-            .map(|path| AnswerFile::Proposals(path.to_path_buf()));
-        proposals.or_else(|| {
-            self.schema
-                .map(|path| AnswerFile::Schema(path.to_path_buf()))
-        })
-    }
-}
-
-/// A job that is set up and ready to be given input.
-///
-/// Everything that is the same for every input is decided once here: the
-/// config, the provider, the tools and what approves them, the system
-/// prompt, the sampling settings and the shape of the answer. `run-job`
-/// makes one and runs it once. `eval` makes one and runs it for every case,
-/// so each trial is the run `run-job` would have made.
-pub(crate) struct JobPlan {
-    /// The runtime the job runs on.
-    pub(crate) rt: CliRuntime,
-    /// What every input is run with.
-    pub(crate) rules: Rules,
-    /// What the run may do.
-    pub(crate) trust: crate::cli::trust::Trust,
-    /// The directory relative paths in the config are read from.
-    pub(crate) config_dir: PathBuf,
-    /// The config file that was loaded, when one was.
-    pub(crate) config_file: Option<PathBuf>,
-    /// The project's facts as this job is told them, when it asked to be.
-    memory: Option<MemoryTold>,
-}
-
-impl JobPlan {
-    /// Whether the job named `tool`, one of the [tools whose answers
-    /// change from day to day](crate::tools::builtins::CHANGES_BY_THE_DAY),
-    /// and so has it.
-    pub(crate) fn names_live(&self, tool: &str) -> bool {
-        self.rules.names_live.contains(&tool)
-    }
-
-    /// Every tool a run of this job is offered.
-    pub(crate) fn tool_names(&self) -> Vec<String> {
-        let mut names = self.rt.ai.injected_tool_names();
-        if let Some(only) = &self.rules.tools {
-            names.retain(|name| only.contains(name));
-        }
-        names
-    }
-
-    /// Reads the config, finds the job and launches the runtime it needs.
-    pub(crate) async fn prepare(
-        setup: &JobSetup<'_>,
-        source: ConfigSource<'_>,
-        provider_override: Option<&str>,
-        trust: &crate::cli::trust::TrustArgs,
-    ) -> Result<Self, CliError> {
-        let (mut loaded_config, config_dir, config_file) = CliRuntime::load_config(source)?;
-
-        let laid_over = LaidOver {
-            provider: provider_override.map(str::to_string),
-            sampling: setup.sampling.params(setup.extra_body),
-            max_tokens: setup.sampling.max_tokens,
-            max_rounds: setup.max_rounds,
-            answer: setup.answer_file(),
-            date: setup.date,
-        };
-        let rules = Rules::settle(&mut loaded_config, &config_dir, setup.name, laid_over).await?;
-        let tools: Option<Vec<&str>> = rules
-            .tools
-            .as_ref()
-            .map(|names| names.iter().map(String::as_str).collect());
-        // A job runs with nobody to ask. The tools its definition names are the
-        // operator's approval in writing; anything else that can change
-        // something is refused unless the run or the config says otherwise.
-        let trust = crate::cli::trust::Trust::resolve(trust, loaded_config.cli.as_ref(), false)?;
-        let trust = match &tools {
-            Some(names) => trust.with_only(names.iter().copied()),
-            None => trust,
-        };
-        let rt = CliRuntime::from_config_with(
-            loaded_config,
-            source.explicit,
-            rules.provider.as_deref(),
-            &[],
-            tools.as_deref(),
-            &trust,
-            |builder| builder,
-        )
-        .await?;
-        rt.warn_of_instructions_left_out();
-        // Before any input is read or sent: an eval with a setting its
-        // provider cannot be sent ends here and not after its first case.
-        rt.ai.check_sampling(
-            rules
-                .provider
-                .as_deref()
-                .unwrap_or_else(|| rt.ai.default_provider_name()),
-            &rules.sampling,
-        )?;
-
-        // A job is told what earlier chats saved only when the run asks for
-        // it, and is told once: every trial of an eval gets the same facts.
-        // The store is needed for that one question and stopped after it.
-        let memory = if setup.memory {
-            use acton_reactive::prelude::ActorHandleInterface as _;
-
-            let store = rt.open_facts().await?;
-            let window = rt.ai.context_window_for(
-                rules
-                    .provider
-                    .as_deref()
-                    .unwrap_or(rt.ai.default_provider_name()),
-            );
-            let project = crate::cli::project::Project::containing(&trust.workspace);
-            let config = ProjectMemoryConfig::new(store.clone(), project.key())
-                .within(window)
-                .read_only();
-            let opened = rt.open_memory(config).await;
-            if let Ok((memory, _)) = &opened {
-                // It has said all this run asks of it. Should it not stop
-                // now, it stops with the runtime.
-                let _stopped = memory.stop().await;
-            }
-            let stopped = store.stop().await;
-            let (_, loaded) = opened?;
-            stopped.map_err(|error| {
-                CliError::request(format!("the fact store did not stop: {error}"))
-            })?;
-            Some(loaded)
-        } else {
-            None
-        };
-
-        Ok(Self {
-            rt,
-            rules,
-            trust,
-            config_dir,
-            config_file,
-            memory,
-        })
-    }
-
-    /// The message one input becomes: the job's template filled in, or the
-    /// input itself when the job has no template.
-    pub(crate) fn message(
-        &self,
-        input: Option<&str>,
-        params: &[(String, String)],
-    ) -> Result<String, CliError> {
-        self.rules
-            .message(input, params)
-            .ok_or_else(CliError::no_input)
-    }
-
-    /// The sampling settings every request of this job is sent with, before
-    /// the provider's own defaults.
-    pub(crate) fn sampling(&self) -> &crate::llm::SamplingParams {
-        &self.rules.sampling
-    }
-
-    /// The system prompt the model is sent: the job's, with what the CLI
-    /// adds to every prompt, and the project's facts when the run asked for
-    /// them.
-    pub(crate) fn system_prompt_sent(&self) -> String {
-        let instructed = self.rt.system_prompt(&self.rules.system_prompt);
-        match &self.memory {
-            Some(memory) => memory.after(&instructed),
-            None => instructed,
-        }
-    }
-
-    /// One request for one message, set up as the job asks.
-    pub(crate) fn prompt(&self, message: impl Into<crate::messages::Content>) -> PromptBuilder {
-        let mut prompt = self
-            .rt
-            .ai
-            .prompt(message)
-            .context_sources(self.rt.context_sources())
-            .system(self.system_prompt_sent());
-        if !self.rules.sampling.is_empty() {
-            prompt = prompt.sampling(self.rules.sampling.clone());
-        }
-        if let Some(names) = &self.rules.tools {
-            let names: Vec<&str> = names.iter().map(String::as_str).collect();
-            prompt = prompt.only_tools(&names);
-        }
-        if let Some(max) = self.rules.max_rounds {
-            prompt = prompt.max_tool_rounds(max);
-        }
-        prompt
-    }
-
-    /// What the record says about one run of this job: how it ended, and
-    /// the provider, settings and configuration it ran under.
-    pub(in crate::cli) fn meta<'a>(&'a self, ran: Ran<'a>) -> RunMeta<'a> {
-        let standing = match ran.outcome {
-            None => Standing::running(),
-            Some(Ok((response, structured))) => Standing::answered(response, structured.as_ref()),
-            Some(Err(error)) => Standing::failed(error),
-        };
-        self.described(Described {
-            id: ran.id,
-            command: ran.command,
-            standing,
-            input: ran.input,
-            max_tool_rounds: ran.max_tool_rounds,
-            eval: ran.eval,
-        })
-    }
-
-    /// The record's account of a run, from how it stands.
-    fn described<'a>(&'a self, run: Described<'a>) -> RunMeta<'a> {
-        let Standing {
-            status,
-            error,
-            stop_reason,
-            answer,
-        } = run.standing;
-        RunMeta {
-            id: run.id,
-            acton_ai_version: env!("CARGO_PKG_VERSION"),
-            command: run.command,
-            job: &self.rules.name,
-            session: None,
-            status,
-            error,
-            stop_reason,
-            answer,
-            provider: ProviderMeta::of(&self.rt, self.rules.provider.as_deref()),
-            settings: Settings::of(
-                &self.rt,
-                &self.trust,
-                run.max_tool_rounds,
-                // A job is only told the facts. It has no tool to change
-                // them.
-                self.memory.as_ref().map(MemoryUse::of),
-            ),
-            input: run.input,
-            eval: run.eval,
-            config: ConfigMeta::of(&self.rt, self.config_file.as_deref()),
-            platform: Platform::current(),
-        }
-    }
-
-    /// Runs one prompt to its answer, checked if the job asks for that.
-    pub(crate) async fn run(
-        &self,
-        prompt: PromptBuilder,
-    ) -> Result<(CollectedResponse, Option<Structured>), CliError> {
-        Ok(once::answered(prompt, self.rules.answer.clone()).await?)
-    }
-}
-
 /// Execute the run-job command.
 pub async fn execute<'a>(
     args: &RunJobArgs,
@@ -420,11 +138,13 @@ pub async fn execute<'a>(
     trust: &crate::cli::trust::TrustArgs,
 ) -> Result<(), CliError> {
     // Read before anything is launched: a mistyped path should cost nothing.
-    let mut user_content = super::attached(&args.images)?;
+    let images = super::attached(&args.images)?;
 
-    let plan = JobPlan::prepare(
-        &JobSetup {
+    let started = job::start(
+        &JobFlags {
             name: &args.name,
+            command: "run-job",
+            provider: provider_override,
             sampling: &args.sampling,
             extra_body: args.extra_body.as_ref(),
             max_rounds: args.max_rounds,
@@ -432,173 +152,126 @@ pub async fn execute<'a>(
             tools: args.tools.as_deref(),
             memory: args.memory,
             date: args.date,
+            at_once: 1,
         },
         config_path.into(),
-        provider_override,
         trust,
     )
     .await?;
+    let result = run(args, images, output, &started).await;
+    // A failed run still needs to drain the runtime. Its own failure is the
+    // one to report if the shutdown fails as well.
+    result.and(started.stop().await)
+}
 
-    // Only consume stdin when piped or redirected.
-    let stdin_input = if !OutputWriter::stdin_is_tty() {
-        let mut input = String::new();
-        io::stdin().read_to_string(&mut input)?;
-        let trimmed = input.trim().to_string();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
-        }
-    } else {
-        None
-    };
-    let message = match plan.message(stdin_input.as_deref(), &args.params) {
-        Ok(message) => message,
-        Err(error) => {
-            // The runtime is up by now, so it is taken down before leaving.
-            let _ = plan.rt.shutdown().await;
-            return Err(error);
-        }
-    };
-    user_content.push_text(&message);
-    let rt = &plan.rt;
+/// Gives the started job its input, and reports what came of it.
+async fn run(
+    args: &RunJobArgs,
+    images: Vec<crate::messages::Image>,
+    output: &OutputWriter,
+    started: &job::Started,
+) -> Result<(), CliError> {
+    let job = &started.job;
+    let id = TurnId::new();
+    let mut input = piped()?
+        .map_or_else(JobInput::new, JobInput::text)
+        .named(id.clone());
+    for (key, value) in &args.params {
+        input = input.param(key, value);
+    }
+    for image in images {
+        input = input.image(image);
+    }
+    // Said before the session is opened: a run with no input makes none.
+    let message = job.message(&input)?;
 
     // A session's database is opened before the model is called, so one
     // that will not open fails the run before anything is paid for, and
     // before there is an answer on stdout for the failure to follow.
     let session = match &args.session {
         None => None,
-        Some(name) => match Session::open(name, rt).await {
-            Ok(session) => Some(session),
-            Err(error) => {
-                // The failure to report is the database's.
-                let _ = plan.rt.shutdown().await;
-                return Err(error);
-            }
-        },
+        Some(name) => Some(Session::open(name, &started.db_path, job.engine()).await?),
     };
 
-    let system_prompt = plan.system_prompt_sent();
-
-    let recording = Recording::plan(
-        args.record.as_deref(),
+    let to = RecordTo::decide(
+        args.record.as_deref().or(started.record.as_deref()),
         args.trajectory.as_deref(),
-        rt.effective_config().cli.as_ref(),
-        &plan.config_dir,
         &args.name,
-        rt,
-    )
-    .await;
-    let once = Once {
-        ai: &rt.ai,
-        prompt: plan.prompt(user_content.clone()),
-        answer: plan.rules.answer.clone(),
-        recording,
-        // Nobody stops a run of this command but by ending the process.
-        stop: CancellationToken::new(),
-    };
-    let ended = once::run(once, |moment| {
-        plan.described(Described {
-            id: moment.id.to_string(),
-            command: "run-job",
-            standing: moment.standing,
-            input: Input {
-                params: args
-                    .params
-                    .iter()
-                    .map(|(key, value)| (key.as_str(), value.as_str()))
-                    .collect(),
-                stdin: stdin_input.as_deref(),
-            },
-            max_tool_rounds: moment.max_tool_rounds,
-            eval: None,
-        })
-    })
-    .await;
-    let ran = match ended.ending {
-        Ending::Answered(response, structured) => Ok((*response, structured)),
-        Ending::Failed(error) => Err(error.into()),
-        Ending::Stopped => Err(ActonAIError::turn_cancelled().into()),
-    };
-    // Written before anything is reported, and whether or not the run
-    // worked: a failed run is the one whose record gets read.
-    let recorded = ended.kept.map(|kept| kept.map(|(written, _)| written));
+        &id,
+    );
+    let ran = job.run(to.laid_on(input)).await?;
 
-    let result = match (ran, recorded) {
-        (Err(error), written) => {
+    let JobFinished {
+        ending,
+        response,
+        files,
+        record_error,
+        ..
+    } = ran;
+    // A run keeps a record of itself either way. That it could not matters
+    // here only when somebody asked for one.
+    let record_error = record_error.filter(|_| to.asked());
+    let answered = match (ending, response) {
+        (JobEnding::Answered(answer), Some(response)) => Ok((answer, response)),
+        (JobEnding::Failed(error), _) => Err(error.into()),
+        (JobEnding::Stopped | JobEnding::Answered(_), _) => {
+            Err(CliError::from(ActonAIError::turn_cancelled()))
+        }
+    };
+    let (answer, response) = match answered {
+        Ok(answered) => answered,
+        Err(error) => {
             // The run's own failure is the one to exit with. Say where its
             // record went, or that there is none.
-            match written {
-                Some(Ok(written)) => {
-                    for line in written.lines() {
-                        let _ = output.status(&line);
-                    }
-                }
-                Some(Err(unwritten)) => {
-                    let _ = output.error(&unwritten.to_string());
-                }
-                None => {}
+            for line in lines(&files) {
+                let _ = output.status(&line);
             }
-            Err(error)
-        }
-        (Ok((response, structured)), written) => {
-            // The answer was paid for, so it is printed whatever became of
-            // the record. A record that could not be written still fails
-            // the command, after the answer is out.
-            let (written, unwritten) = match written {
-                Some(Ok(written)) => (written, None),
-                Some(Err(unwritten)) => (Written::default(), Some(unwritten)),
-                None => (Written::default(), None),
-            };
-            let record_error = unwritten.as_ref().map(ToString::to_string);
-            let reported = report(Finished {
-                session: session.as_ref(),
-                response: &response,
-                structured: structured.as_ref(),
-                job: &args.name,
-                output,
-                message: &user_content,
-                system_prompt: &system_prompt,
-                written: &written,
-                record_error: record_error.as_deref(),
-            })
-            .await;
-            match (reported, unwritten) {
-                (Ok(()), Some(unwritten)) => Err(CliError::after_answer(unwritten.into())),
-                (reported, _) => reported,
+            if let Some(unwritten) = record_error {
+                let _ = output.error(&unwritten);
             }
+            return Err(error);
         }
     };
-    // A failed extraction still needs to drain the runtime. Keep the
-    // original diagnostic if shutdown also fails.
-    result.and(plan.rt.shutdown().await)
+    // The answer was paid for, so it is printed whatever became of the
+    // record. A record that could not be written still fails the command,
+    // after the answer is out.
+    report(Finished {
+        session: session.as_ref(),
+        response: &response,
+        answer: &answer,
+        job,
+        output,
+        message: &message,
+        files: &files,
+        record_error: record_error.as_deref(),
+    })
+    .await?;
+    match record_error {
+        Some(unwritten) => Err(CliError::after_answer(CliError::request(unwritten))),
+        None => Ok(()),
+    }
 }
 
-/// What the record of one run says besides what happened in it.
-struct Described<'a> {
-    id: String,
-    command: &'static str,
-    standing: Standing,
-    input: Input<'a>,
-    max_tool_rounds: usize,
-    eval: Option<EvalRef<'a>>,
+/// What was piped or redirected to the command, if anything was.
+fn piped() -> Result<Option<String>, CliError> {
+    if OutputWriter::stdin_is_tty() {
+        return Ok(None);
+    }
+    let mut input = String::new();
+    io::stdin().read_to_string(&mut input)?;
+    let trimmed = input.trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
 }
 
-/// One run of a job, as its record describes it.
-pub(in crate::cli) struct Ran<'a> {
-    /// The run's id, which is also its turn's.
-    pub(in crate::cli) id: String,
-    /// The command that made the run.
-    pub(in crate::cli) command: &'static str,
-    /// How the run ended, or `None` while it is still going.
-    pub(in crate::cli) outcome:
-        Option<&'a Result<(CollectedResponse, Option<Structured>), CliError>>,
-    /// What the run was given.
-    pub(in crate::cli) input: Input<'a>,
-    /// The tool round limit the run was held to.
-    pub(in crate::cli) max_tool_rounds: usize,
-    /// The evaluation trial this run was, when it was one.
-    pub(in crate::cli) eval: Option<EvalRef<'a>>,
+/// One line per file the run left, for the terminal.
+fn lines(files: &JobFiles) -> Vec<String> {
+    [("record", &files.record), ("trajectory", &files.trajectory)]
+        .into_iter()
+        .filter_map(|(what, path)| {
+            path.as_ref()
+                .map(|path| format!("{what}: {}", path.display()))
+        })
+        .collect()
 }
 
 /// The session a run's exchange is kept in, open since before the run.
@@ -606,7 +279,7 @@ struct Session<'a> {
     name: &'a str,
     connection: libsql::Connection,
     /// Where the time a session was last used is read from.
-    clock: &'a CliRuntime,
+    clock: &'a ActonAI,
 }
 
 impl<'a> Session<'a> {
@@ -615,8 +288,10 @@ impl<'a> Session<'a> {
     /// A session that a chat or another run has open is refused: two
     /// writers would mix their turns in one history. The store that has
     /// the claim stops with the runtime, after this run has saved.
-    async fn open(name: &'a str, rt: &'a CliRuntime) -> Result<Self, CliError> {
-        let store = rt.open_store().await?;
+    async fn open(name: &'a str, db_path: &str, ai: &'a ActonAI) -> Result<Self, CliError> {
+        let mut runtime = ai.runtime().clone();
+        let time = ai.time_source().clone();
+        let store = chat_session::start_store(&mut runtime, time, db_path).await?;
         let Some(claimed) = chat_session::claim(&store, name).await? else {
             return Err(chat_session::open_elsewhere(
                 name,
@@ -629,10 +304,11 @@ impl<'a> Session<'a> {
                 "the session is not kept to one process: {why}"
             );
         }
+        let (_db, connection) = persistence::connect(&PersistenceConfig::new(db_path)).await?;
         Ok(Self {
             name,
-            connection: rt.connection().await?,
-            clock: rt,
+            connection,
+            clock: ai,
         })
     }
 }
@@ -642,11 +318,9 @@ impl Session<'_> {
     async fn keep(
         &self,
         system_prompt: &str,
-        message: &crate::messages::Content,
+        message: &Content,
         response: &CollectedResponse,
     ) -> Result<(), CliError> {
-        use crate::memory::persistence;
-
         let conn = &self.connection;
         let conversation_id =
             if let Some(info) = persistence::resolve_session(conn, self.name).await? {
@@ -666,7 +340,7 @@ impl Session<'_> {
             persistence::save_message(conn, &conversation_id, &record.as_message()).await?;
         }
         persistence::save_message(conn, &conversation_id, &assistant_msg).await?;
-        persistence::touch_session(conn, self.name, self.clock.ai.now()).await?;
+        persistence::touch_session(conn, self.name, self.clock.now()).await?;
         Ok(())
     }
 }
@@ -676,14 +350,13 @@ struct Finished<'a> {
     /// The session the exchange is kept in, when the run named one.
     session: Option<&'a Session<'a>>,
     response: &'a CollectedResponse,
-    structured: Option<&'a Structured>,
-    job: &'a str,
+    answer: &'a JobAnswer,
+    job: &'a Job,
     output: &'a OutputWriter,
     /// The rendered prompt and any images sent with it, kept for the session.
-    message: &'a crate::messages::Content,
-    system_prompt: &'a str,
+    message: &'a Content,
     /// The files the run left behind, when it kept a record.
-    written: &'a Written,
+    files: &'a JobFiles,
     /// Why the record that was asked for could not be written.
     record_error: Option<&'a str>,
 }
@@ -697,16 +370,18 @@ async fn report(finished: Finished<'_>) -> Result<(), CliError> {
     let Finished {
         session,
         response,
-        structured,
+        answer,
         job,
         output,
         message,
-        system_prompt,
-        written,
+        files,
         record_error,
     } = finished;
     let unkept = match session {
-        Some(session) => session.keep(system_prompt, message, response).await.err(),
+        Some(session) => {
+            let system_prompt = job.system_prompt();
+            session.keep(&system_prompt, message, response).await.err()
+        }
         None => None,
     };
     let session_error = unkept.as_ref().map(ToString::to_string);
@@ -715,11 +390,11 @@ async fn report(finished: Finished<'_>) -> Result<(), CliError> {
         OutputMode::Json => {
             output.write_json(&JobResponse {
                 metadata: ResponseMetadata::from(response),
-                job,
-                answer: Answer::of(response, structured),
+                job: &job.facts().job,
+                answer: answer.into(),
                 token_count: response.token_count,
-                record: written.record.as_deref(),
-                trajectory: written.trajectory.as_deref(),
+                record: files.record.as_deref(),
+                trajectory: files.trajectory.as_deref(),
                 record_error,
                 session_error: session_error.as_deref(),
             })?;
@@ -727,7 +402,7 @@ async fn report(finished: Finished<'_>) -> Result<(), CliError> {
         OutputMode::Plain => {
             output.write_line(&response.text)?;
             if !output.is_quiet() {
-                for line in written.lines() {
+                for line in lines(files) {
                     output.status(&line)?;
                 }
             }

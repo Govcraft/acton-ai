@@ -7,13 +7,11 @@
 use super::results::{Scored, TrialError, TrialResult};
 use crate::again::bench::{Trial, Trials};
 use crate::case::{Case, Observed, Said};
-use crate::cli::commands::run_job::{JobPlan, Ran, Structured};
 use crate::cli::error::CliError;
 use crate::cli::output::OutputWriter;
-use crate::cli::run_record::{EvalRef, Input, Recording};
-use crate::messages::Message;
+use crate::error::ActonAIError;
+use crate::job::{Job, JobAnswer, JobEnding, JobInput};
 use crate::record::RunRecord;
-use crate::stream::CollectedResponse;
 use futures::future::BoxFuture;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -27,7 +25,7 @@ pub(super) const RECORDS_DIR: &str = "records";
 /// Everything the trials of one evaluation share.
 pub(super) struct Work {
     /// The job, set up once.
-    pub(super) plan: JobPlan,
+    pub(super) job: Job,
     /// The dataset.
     pub(super) cases: Vec<Case>,
     /// The `--out` directory, when records are kept.
@@ -76,6 +74,20 @@ impl Trials for Work {
     }
 }
 
+/// What a run of `case` is given.
+pub(super) fn input_of(case: &Case) -> JobInput {
+    let mut input = case
+        .input
+        .as_ref()
+        .map_or_else(JobInput::new, JobInput::text);
+    for (name, value) in &case.params {
+        input = input.param(name, value);
+    }
+    // A case made from a turn of a chat goes on from what was said before
+    // it. The system prompt is still the job's.
+    input.said_before(case.history.iter().map(Said::to_message))
+}
+
 impl Work {
     /// Where one trial's record goes, relative to `--out`. Numbered by the
     /// case's place in the dataset, so a listing reads in dataset order and
@@ -112,56 +124,17 @@ impl Work {
             .zip(record_name.as_ref())
             .map(|(out, name)| out.join(name));
 
-        let message = match self.plan.message(case.input.as_deref(), &case.params) {
-            Ok(message) => message,
-            Err(error) => return unfinished(trial, &error, started),
-        };
-        let recording = Recording::of_one(record_path.clone(), &self.plan.rt).await;
-        // The trial takes its turn's id, as a `run-job` run does, so the
-        // record, the audit trail and the lifecycle events name it alike.
-        let mut prompt = self
-            .plan
-            .prompt(&message)
-            .record(&recording.recorder)
-            .turn_id(recording.id.clone());
-        if !case.history.is_empty() {
-            // A case made from a turn of a chat goes on from what was said
-            // before it. The system prompt is still the plan's.
-            let said = case.history.iter().map(Said::to_message);
-            prompt = prompt.messages(said.chain([Message::user(message.clone())]));
-        }
-        let max_tool_rounds = prompt.current_max_tool_rounds();
-        // What the trial's record says of it, at whatever point it is written.
-        let id = recording.id.to_string();
-        let meta = |outcome| {
-            self.plan.meta(Ran {
-                id: id.clone(),
-                command: "eval",
-                outcome,
-                input: Input {
-                    params: case
-                        .params
-                        .iter()
-                        .map(|(name, value)| (name.as_str(), value.as_str()))
-                        .collect(),
-                    stdin: case.input.as_deref(),
-                },
-                max_tool_rounds,
-                eval: Some(EvalRef {
-                    case: &case.id,
-                    trial: trial.number,
-                }),
-            })
-        };
-        if record_path.is_some() {
+        let mut input = input_of(case).trial(&case.id, trial.number);
+        if let Some(path) = &record_path {
             // Written as the trial goes, as a `run-job` record is: an
             // evaluation that is stopped leaves the trials it was in.
-            recording.keep_as_it_goes(&meta(None)).await;
+            input = input.record_to(path);
         }
-        let outcome = self.plan.run(prompt).await;
+        let ran = match self.job.run(input).await {
+            Ok(ran) => ran,
+            Err(error) => return unfinished(trial, &error.into(), started),
+        };
         let duration_ms = millis(started);
-
-        let kept = recording.finish_and_keep(&meta(Some(&outcome))).await;
 
         let mut result = TrialResult {
             trial: trial.number,
@@ -179,47 +152,35 @@ impl Work {
             tool_calls: Vec::new(),
             history_shortened: false,
         };
-        let record = match kept {
-            Ok((written, record)) => {
-                result.record = written.record.and(record_name);
-                result.input_tokens = record.usage.input_tokens;
-                result.cache_read_tokens = record.usage.cache_read_tokens;
-                result.cache_creation_tokens = record.usage.cache_creation_tokens;
-                result.output_tokens = record.usage.output_tokens;
-                result.cost_microusd = record.cost.as_ref().map(|cost| cost.total_microusd);
-                result.tool_calls = record
-                    .tool_calls
-                    .iter()
-                    .map(|call| call.name.clone())
-                    .collect();
-                result.history_shortened = !case.history.is_empty()
-                    && record.rounds.iter().any(|round| {
-                        round.context.is_some_and(|context| {
-                            context.left_out.is_some() || context.summarized.is_some()
-                        })
-                    });
-                Ok(record)
-            }
-            Err(error) => Err(error),
-        };
+        if let Some(record) = &ran.record {
+            result.record = ran.files.record.and(record_name);
+            result.input_tokens = record.usage.input_tokens;
+            result.cache_read_tokens = record.usage.cache_read_tokens;
+            result.cache_creation_tokens = record.usage.cache_creation_tokens;
+            result.output_tokens = record.usage.output_tokens;
+            result.cost_microusd = ran.cost_microusd;
+            result.tool_calls = ran.tool_calls;
+            result.history_shortened = ran.history_shortened;
+        }
 
-        match (outcome, record) {
-            (Err(error), _) => result.error = Some(describe(&error)),
-            // Without its record a run cannot be checked for the tools it
-            // called, and a trial nobody can read back is not a pass.
-            (Ok(_), Err(error)) => result.error = Some(describe(&error.into())),
-            (Ok((response, structured)), Ok(record)) => {
+        // Without its record a run cannot be checked for the tools it
+        // called, and a trial nobody can read back is not a pass.
+        let unread = ran.record_error.map(CliError::request);
+        match (ran.ending, ran.record, unread) {
+            (JobEnding::Failed(error), ..) => result.error = Some(describe(&error.into())),
+            (JobEnding::Stopped, ..) => {
+                result.error = Some(describe(&ActonAIError::turn_cancelled().into()));
+            }
+            (JobEnding::Answered(answer), Some(record), None) => {
                 result.failures = self
-                    .judge(
-                        trial,
-                        &response,
-                        structured.as_ref(),
-                        &record,
-                        record_path.as_deref(),
-                    )
+                    .judge(trial, &answer, &record, record_path.as_deref())
                     .await;
                 result.passed = result.failures.is_empty();
-                result.answer = Some(response.text);
+                result.answer = Some(answer.text().into_owned());
+            }
+            (JobEnding::Answered(_), _, unread) => {
+                let unread = unread.unwrap_or_else(|| CliError::request("the run left no record"));
+                result.error = Some(describe(&unread));
             }
         }
         Scored {
@@ -232,14 +193,14 @@ impl Work {
     async fn judge(
         &self,
         trial: Trial,
-        response: &CollectedResponse,
-        structured: Option<&Structured>,
+        answer: &JobAnswer,
         record: &RunRecord,
         record_path: Option<&Path>,
     ) -> Vec<String> {
         let case = &self.cases[trial.case];
-        let seen = Observed::new(&response.text)
-            .with_value(structured.map(Structured::value))
+        let text = answer.text();
+        let seen = Observed::new(&text)
+            .with_value(answer.value())
             .with_tool_calls(&record.tool_calls);
         let mut failures: Vec<String> = case
             .expect
@@ -253,7 +214,7 @@ impl Work {
                 &Graded {
                     case,
                     trial: trial.number,
-                    answer: &response.text,
+                    answer: &text,
                     record: record_path,
                 },
             )

@@ -582,13 +582,35 @@ impl From<std::io::Error> for CliError {
     }
 }
 
-impl From<crate::job::rules::RulesError> for CliError {
-    fn from(error: crate::job::rules::RulesError) -> Self {
-        use crate::job::rules::RulesErrorKind;
+impl From<crate::job::JobError> for CliError {
+    fn from(error: crate::job::JobError) -> Self {
+        error.kind.into()
+    }
+}
 
-        match error.kind {
-            RulesErrorKind::NoSuchJob { name, available } => Self::job_not_found(name, available),
-            _ => Self::configuration(error.to_string()),
+impl From<crate::job::JobErrorKind> for CliError {
+    fn from(kind: crate::job::JobErrorKind) -> Self {
+        use crate::job::JobErrorKind;
+
+        match kind {
+            JobErrorKind::NoSuchJob { name, available } => Self::job_not_found(name, available),
+            JobErrorKind::NoInput => Self::no_input(),
+            JobErrorKind::Engine(error) => error.into(),
+            JobErrorKind::SignInRequired { provider, why } => Self::sign_in_required(format!(
+                "provider '{provider}' uses your ChatGPT plan, and {why}"
+            )),
+            JobErrorKind::NoWorkspace { path, why } => Self::request(format!(
+                "cannot use '{}' as the workspace: {why}",
+                path.display()
+            )),
+            JobErrorKind::PromptNotRead { .. }
+            | JobErrorKind::AnswerFileNotRead { .. }
+            | JobErrorKind::AnswerFileInvalid { .. }
+            | JobErrorKind::UnknownTool { .. } => Self::configuration(kind.to_string()),
+            JobErrorKind::FactsNotRead { .. }
+            | JobErrorKind::Busy { .. }
+            | JobErrorKind::SameRun
+            | JobErrorKind::Stopping => Self::request(kind.to_string()),
         }
     }
 }

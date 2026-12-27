@@ -7,6 +7,7 @@ pub mod eval;
 pub mod heartbeat;
 pub mod init;
 pub mod introspect;
+mod job;
 pub mod login;
 pub mod memory;
 pub mod run_job;
@@ -34,7 +35,10 @@ fn message_with_images(
     text: &str,
     images: &[std::path::PathBuf],
 ) -> Result<crate::messages::Content, crate::cli::error::CliError> {
-    let mut content = attached(images)?;
+    let mut content = crate::messages::Content::new();
+    for image in attached(images)? {
+        content.push_image(image);
+    }
     content.push_text(text);
     Ok(content)
 }
@@ -47,10 +51,9 @@ fn message_with_images(
 /// is not a JPEG, PNG, GIF or WebP image.
 fn attached(
     images: &[std::path::PathBuf],
-) -> Result<crate::messages::Content, crate::cli::error::CliError> {
-    let mut content = crate::messages::Content::new();
-    for path in images {
-        let image = picture_at(path).map_err(|why| {
+) -> Result<Vec<crate::messages::Image>, crate::cli::error::CliError> {
+    let read = images.iter().map(|path| {
+        picture_at(path).map_err(|why| {
             let shown = Attached::file(path).shown();
             crate::cli::error::CliError::request(match why {
                 WhyLeftOut::Unreadable { reason } => {
@@ -62,10 +65,9 @@ fn attached(
                 ),
                 _ => format!("--image: '{shown}' is not a JPEG, PNG, GIF or WebP image"),
             })
-        })?;
-        content.push_image(image);
-    }
-    Ok(content)
+        })
+    });
+    read.collect()
 }
 
 /// Reads the picture at `path`, which may be a pipe, as in

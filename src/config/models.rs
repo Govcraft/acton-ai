@@ -261,6 +261,21 @@ impl NamedProviderConfig {
 }
 
 impl ActonAIConfig {
+    /// Takes out the prices of every provider and model that `other` has no
+    /// price for, for a runtime that counts on `other`'s books.
+    pub(crate) fn priced_as_in(&mut self, other: &crate::facade::ActonAI) {
+        for (name, provider) in &mut self.providers {
+            if !other.is_priced(name) {
+                provider.pricing = None;
+            }
+            for (model, own) in &mut provider.models {
+                if !other.is_priced(&model_name(name, model)) {
+                    own.pricing = None;
+                }
+            }
+        }
+    }
+
     /// This configuration with each further model as a provider of its own,
     /// and no `models` tables: the providers a runtime has.
     ///

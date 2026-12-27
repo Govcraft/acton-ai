@@ -808,6 +808,15 @@ impl RunRecord {
             .map_or("", |round| round.text.as_str())
     }
 
+    /// Whether what was said did not fit the model's window at some point,
+    /// so that messages were left out or summarized.
+    pub(crate) fn history_was_shortened(&self) -> bool {
+        let contexts = self.rounds.iter().filter_map(|round| round.context);
+        contexts
+            .into_iter()
+            .any(|context| context.left_out.is_some() || context.summarized.is_some())
+    }
+
     /// The messages the request at `index` carried, rebuilt from the rounds
     /// before it. `None` when there is no such round.
     #[must_use]

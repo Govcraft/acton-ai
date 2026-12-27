@@ -247,7 +247,6 @@ pub async fn execute<'a>(
         source.explicit,
         provider_override,
         &args.skill_dirs,
-        None,
         &trust,
         |mut builder| {
             if let Some(file) = read_from {

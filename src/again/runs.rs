@@ -17,7 +17,7 @@ use super::{PassRate, Run, RunEnding, RunFinished, RunsFinished, ToolsRun};
 use crate::case::{Observed, Said};
 use crate::config::ApprovalMode;
 use crate::error::ActonAIError;
-use crate::job::once::{self, Ending, Moment, Once, Standing};
+use crate::job::once::{self, Ending, Kept, Moment, Once, Standing};
 use crate::messages::Message;
 use crate::prompt::PromptBuilder;
 use crate::record::meta::{ConfigMeta, EvalRef, Input, Platform, ProviderMeta, RunMeta, Settings};
@@ -168,15 +168,26 @@ impl Runs {
         };
         let ended = once::run(once, |moment| self.meta(number, launched, moment)).await;
         let (written, record) = match ended.kept {
-            Some(Ok(kept)) => kept,
-            Some(Err(error)) if matches!(ended.ending, Ending::Stopped) => {
+            Some(Kept {
+                record: Some(record),
+                written: Ok(written),
+            }) => (written, record),
+            Some(Kept {
+                written: Err(error),
+                ..
+            }) if matches!(ended.ending, Ending::Stopped) => {
                 tracing::debug!(%error, "a stopped run's record could not be kept");
                 return Run::new(number, RunEnding::Stopped);
             }
             // Without its record a run cannot be checked for the tools it
             // called, and one that nobody can read back is not a pass.
-            Some(Err(error)) => return broke(number, error.to_string()),
-            None => return broke(number, "the run kept no record"),
+            Some(Kept {
+                written: Err(error),
+                ..
+            }) => return broke(number, error.to_string()),
+            Some(Kept { record: None, .. }) | None => {
+                return broke(number, "the run kept no record")
+            }
         };
         let mut run = Run::new(number, RunEnding::Stopped);
         run.record = written.record;

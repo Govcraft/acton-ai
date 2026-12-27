@@ -18,7 +18,7 @@ use crate::types::TurnId;
 
 /// How long the final write may take before the caller gives up on it.
 /// A record of a long run with large tool results is a large file.
-const LONGEST_FINAL_WRITE: Duration = Duration::from_secs(300);
+pub(crate) const LONGEST_FINAL_WRITE: Duration = Duration::from_secs(300);
 
 /// Why a record could not be read or written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,20 +168,6 @@ impl Recording {
         // keeper that has stopped.
         let _record = self.recorder.finish().await;
         stop(&self.keeper).await;
-    }
-
-    /// Takes the record, complete or not, and writes the files that were
-    /// asked for. Returns where they went, and the record.
-    ///
-    /// A run that never reached a model has a record and no trajectory.
-    pub(crate) async fn finish_and_keep(
-        self,
-        meta: &impl Serialize,
-    ) -> Result<(Written, RunRecord), RecordError> {
-        let taken = self.take(meta).await?;
-        let record = taken.record.clone();
-        let written = taken.keep(LONGEST_FINAL_WRITE).await?;
-        Ok((written, record))
     }
 
     /// Takes the record, complete or not, without writing it yet.

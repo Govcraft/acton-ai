@@ -912,6 +912,14 @@ impl ActonAI {
             .is_some_and(|one| one.facts.chatgpt_plan)
     }
 
+    /// Why no request can be made on the ChatGPT plan right now. `None`
+    /// when one can, when the runtime has no sign-in, and when that does not
+    /// say.
+    #[cfg(any(feature = "tls-ring", feature = "fips"))]
+    pub(crate) async fn plan_unavailable(&self) -> Option<crate::chatgpt::PlanUnavailable> {
+        self.chatgpt()?.status().await.ok()?.plan_unavailable()
+    }
+
     /// The sampling settings a request to `name` is sent with.
     ///
     /// The provider's configured defaults with `request` laid over them, which
@@ -3307,6 +3315,18 @@ impl ActonAIBuilder {
                 budget: other.inner.budget.clone(),
                 asks_before_requests: other.inner.asks_before_requests,
             });
+        self
+    }
+
+    /// Takes the prices in force in `other`, so that a record made on this
+    /// runtime says what its run was counted at there.
+    pub(crate) fn with_prices_of(mut self, other: &ActonAI) -> Self {
+        let prices = other.pricing();
+        for name in other.provider_names() {
+            if let Some(price) = prices.get(&name) {
+                self = self.pricing(name, *price);
+            }
+        }
         self
     }
 

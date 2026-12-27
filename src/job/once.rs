@@ -5,18 +5,21 @@
 //! What is sent is the caller's, and so is what the record says of the
 //! setup.
 
+use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
 use acton_reactive::prelude::runtime::sync::CancellationToken;
+use futures::FutureExt as _;
 use serde::Serialize;
 
 use crate::error::ActonAIError;
 use crate::extract::AnswerSpec;
 use crate::facade::ActonAI;
+use crate::job::JobAnswer;
 use crate::messages::StopReason;
-use crate::prompt::PromptBuilder;
+use crate::prompt::{panic_message, PromptBuilder};
 use crate::record::meta::RunStatus;
-use crate::record::writer::{RecordError, Recording, Written};
+use crate::record::writer::{RecordError, Recording, Written, LONGEST_FINAL_WRITE};
 use crate::record::RunRecord;
 use crate::stream::CollectedResponse;
 use crate::types::TurnId;
@@ -48,15 +51,6 @@ pub(crate) enum Structured {
     ToolCall(serde_json::Value),
 }
 
-impl Structured {
-    /// The checked JSON, whichever kind of answer it is.
-    pub(crate) fn value(&self) -> &serde_json::Value {
-        match self {
-            Self::Value(value) | Self::ToolCall(value) => value,
-        }
-    }
-}
-
 /// An answer as a record and `--json` hold it, under the name of its kind.
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -76,6 +70,16 @@ impl<'a> Answer<'a> {
     }
 }
 
+impl<'a> From<&'a JobAnswer> for Answer<'a> {
+    fn from(answer: &'a JobAnswer) -> Self {
+        match answer {
+            JobAnswer::Text(text) => Self::Text(text),
+            JobAnswer::Value(value) => Self::Value(value),
+            JobAnswer::ToolCall(value) => Self::ToolCall(value),
+        }
+    }
+}
+
 /// How a run ended.
 #[derive(Debug)]
 pub(crate) enum Ending {
@@ -90,9 +94,17 @@ pub(crate) enum Ending {
 /// A run that is over.
 pub(crate) struct Ended {
     pub(crate) ending: Ending,
-    /// The files it left and its record, or why they could not be written.
-    /// `None` when no record was kept.
-    pub(crate) kept: Option<Result<(Written, RunRecord), RecordError>>,
+    /// What was kept of it. `None` when no record was.
+    pub(crate) kept: Option<Kept>,
+}
+
+/// What is left of a run that kept a record.
+#[derive(Debug)]
+pub(crate) struct Kept {
+    /// The record. `None` when it could not be read.
+    pub(crate) record: Option<RunRecord>,
+    /// The files it left, or why they could not be written.
+    pub(crate) written: Result<Written, RecordError>,
 }
 
 /// A run at the moment its record is written, for whoever says the rest.
@@ -197,9 +209,15 @@ pub(crate) async fn run<M: Serialize>(once: Once<'_>, describe: impl Fn(Moment<'
         // A run that was stopped before it began sends nothing.
         biased;
         () = stop.cancelled() => Ending::Stopped,
-        answered = answered(prompt, answer) => match answered {
-            Ok((response, structured)) => Ending::Answered(Box::new(response), structured),
-            Err(error) => Ending::Failed(error),
+        // A panic in a tool comes out here. The run still has a record to
+        // finish, and somebody who waits for its end.
+        answered = AssertUnwindSafe(answered(prompt, answer)).catch_unwind() => match answered {
+            Ok(Ok((response, structured))) => Ending::Answered(Box::new(response), structured),
+            Ok(Err(error)) => Ending::Failed(error),
+            Err(payload) => Ending::Failed(ActonAIError::prompt_failed(format!(
+                "the turn panicked: {}",
+                panic_message(&payload)
+            ))),
         },
     };
     if matches!(ending, Ending::Stopped) {
@@ -211,7 +229,19 @@ pub(crate) async fn run<M: Serialize>(once: Once<'_>, describe: impl Fn(Moment<'
 
     let kept = match recording {
         None => None,
-        Some(recording) => Some(recording.finish_and_keep(&moment((&ending).into())).await),
+        Some(recording) => {
+            let taken = recording.take(&moment((&ending).into())).await;
+            Some(match taken {
+                Ok(taken) => Kept {
+                    record: Some(taken.record.clone()),
+                    written: taken.keep(LONGEST_FINAL_WRITE).await,
+                },
+                Err(error) => Kept {
+                    record: None,
+                    written: Err(error),
+                },
+            })
+        }
     };
     Ended { ending, kept }
 }
@@ -348,7 +378,8 @@ mod tests {
 
         assert!(let_go.load(Ordering::SeqCst), "the tool still held on");
         assert!(matches!(ended.ending, Ending::Stopped));
-        let (written, record) = ended.kept.expect("recorded").expect("written");
+        let kept = ended.kept.expect("recorded");
+        let (written, record) = (kept.written.expect("written"), kept.record.expect("read"));
         assert_eq!(written.record.as_deref(), Some(&*file));
         assert_eq!(record.meta["id"], *id);
         assert_eq!(record.meta["status"], "stopped");

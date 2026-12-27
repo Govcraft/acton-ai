@@ -19,14 +19,15 @@ mod trial;
 
 pub(crate) use results::doubted;
 
-use super::run_job::{JobPlan, JobSetup};
+use super::job::{self, JobFlags};
 use super::sampling::SamplingArgs;
 use crate::again::bench;
 use crate::case::{Case, Dataset};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
-use crate::cli::run_record::{write_whole, ProviderMeta};
 use crate::cli::ConfigSource;
+use crate::job::Job;
+use crate::record::writer::write_whole;
 use results::{Bar, Baseline, Comparison, DatasetInfo, Results, Summary, Verdict};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -186,9 +187,11 @@ pub async fn execute<'a>(
         })?;
     }
 
-    let plan = JobPlan::prepare(
-        &JobSetup {
+    let job = job::start(
+        &JobFlags {
             name: &args.name,
+            command: "eval",
+            provider: provider_override,
             sampling: &args.sampling,
             extra_body: args.extra_body.as_ref(),
             max_rounds: args.max_rounds,
@@ -196,45 +199,46 @@ pub async fn execute<'a>(
             tools: args.tools.as_deref(),
             memory: args.memory,
             date: args.date,
+            // The bench gives out no more than this many trials.
+            at_once: args.concurrency,
         },
         config_path.into(),
-        provider_override,
         trust,
     )
-    .await?;
-    let unusable = cases.iter().find_map(|case| {
-        plan.message(case.input.as_deref(), &case.params)
-            .err()
-            .map(|_| &case.id)
-    });
+    .await?
+    .job;
+    let unusable = cases
+        .iter()
+        .find_map(|case| job.message(&trial::input_of(case)).err().map(|_| &case.id));
     if let Some(id) = unusable {
         let problem = CliError::configuration(format!(
             "case '{id}' has no input, and the job '{}' has no message_template to make \
              one from its params",
             args.name
         ));
-        let _ = plan.rt.shutdown().await;
+        let _ = job::stop(job).await;
         return Err(problem);
     }
 
     if !output.is_quiet() {
-        if let Some(said) = runs_without(&cases, &args.name, |tool| plan.names_live(tool)) {
+        let facts = job.facts();
+        let names_live = |tool: &str| facts.live_tools.iter().any(|named| named == tool);
+        if let Some(said) = runs_without(&cases, &args.name, names_live) {
             let _ = output.status(&said);
         }
-        let has = plan.tool_names();
-        if let Some(said) = goes_on_without(&cases, &args.name, &has) {
+        if let Some(said) = goes_on_without(&cases, &args.name, &facts.tools) {
             let _ = output.status(&said);
         }
     }
 
-    let provider = serde_json::to_value(ProviderMeta::of(&plan.rt, plan.rules.provider.as_deref()))
-        .unwrap_or_default();
-    let sampling = sampling_asked_for(&plan);
+    let provider = serde_json::to_value(job.provider_meta()).unwrap_or_default();
+    let sampling = sampling_asked_for(&job);
     let ids: Vec<String> = cases.iter().map(|case| case.id.clone()).collect();
     let trials = bench::schedule(cases.len(), args.trials);
-    let secrets_at_start = plan.rt.record_secrets().await;
+    let engine = job.engine().clone();
+    let secrets_at_start = engine.secrets().await.to_vec();
     let work = Arc::new(Work {
-        plan,
+        job,
         cases,
         out: args.out.clone(),
         grader: args.grader.clone().map(|command| trial::Grader {
@@ -248,7 +252,7 @@ pub async fn execute<'a>(
     let started_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let clock = Instant::now();
     let scored = bench::run(
-        work.plan.rt.ai.runtime(),
+        engine.runtime(),
         Arc::clone(&work),
         trials,
         args.concurrency,
@@ -257,7 +261,7 @@ pub async fn execute<'a>(
     let duration_ms = u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
     // The trials are over either way, so the runtime comes down before
     // anything is reported.
-    let stopped = work.plan.rt.shutdown_shared().await;
+    let stopped = engine.clone().shutdown().await.map_err(CliError::from);
     let scored = scored
         .map_err(|error| CliError::request(format!("the evaluation did not finish: {error}")))?;
 
@@ -313,7 +317,7 @@ pub async fn execute<'a>(
     // The tokens as they were when the runs began and as they are now: a
     // long evaluation renews its sign-in on the way.
     let mut secrets = secrets_at_start;
-    secrets.extend(work.plan.rt.record_secrets().await);
+    secrets.extend(engine.secrets().await.to_vec());
     let written = results_file
         .as_deref()
         .map(|path| write_whole(path, "results", &results, &secrets))
@@ -476,8 +480,8 @@ fn read_baseline(path: &Path, cases: &[Case]) -> Result<Baseline, CliError> {
 
 /// The sampling settings the job and the command line asked for, with any
 /// credentials in the provider's own request fields taken out.
-fn sampling_asked_for(plan: &JobPlan) -> serde_json::Value {
-    let mut sampling = plan.sampling().clone();
+fn sampling_asked_for(job: &Job) -> serde_json::Value {
+    let mut sampling = job.facts().sampling;
     if sampling.is_empty() {
         return serde_json::Value::Null;
     }

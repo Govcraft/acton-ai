@@ -111,6 +111,15 @@ impl AuditConfig {
         self
     }
 
+    /// The same settings for another trail, written to `path`.
+    #[must_use]
+    pub(crate) fn moved_to(&self, path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            ..self.clone()
+        }
+    }
+
     /// Where the trail is written.
     #[must_use]
     pub fn path(&self) -> &Path {
