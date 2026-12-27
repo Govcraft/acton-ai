@@ -566,7 +566,7 @@ The plan stands above the question whether to go ahead:
 
 A yes to a plan is no yes to its calls: those that need your OK are still asked about.
 
-Some models write the plan as an ordinary answer. Then Tab writes `/go` into the empty box, and Enter sends it: the model goes ahead. Tab again makes it `/go ask`, which does so and has you asked before each change, and Esc takes it back. You can type both too, as you do at the line prompt. Anything else you write is taken as what should be different. An empty Enter agrees to nothing.
+Some models write the plan as an ordinary answer. Nothing changes then until `/go`, and the row under the answer says so. Tab writes `/go` into the empty box, and Enter sends it: the model goes ahead. Tab again makes it `/go ask`, which does so and has you asked before each change, and Esc takes it back. You can type both too, as you do at the line prompt. Anything else you write is sent as your answer, for a question the model asked or for what should be different, and still nothing changes. Under such an answer a typed `yes` does not go ahead either. The chat tells you so the first time you press Enter, and sends it as your answer the second time. An empty Enter agrees to nothing, and before there is an answer `/go` does nothing.
 
 You can turn it on while the model works, and its next call is held to it. It stays on when you go back with `/back`. It ends with the chat: the next start does not remember it. Both commands work at the line prompt, which asks about the plan as it does about any call.
 

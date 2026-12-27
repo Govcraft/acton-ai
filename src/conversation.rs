@@ -35,6 +35,7 @@
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::llm::{ExtraBody, SamplingParams};
+use crate::memory::note::{FOR_THE_NEXT, NOTE_SAYS};
 use crate::messages::{Content, Message, ToolDefinition};
 use crate::prompt::SharedToolSpec;
 use crate::record::RunRecorder;
@@ -1004,7 +1005,16 @@ impl Conversation {
     /// let response = conv.send("Why would they fail?").await?;
     /// ```
     pub async fn note(&self, text: impl Into<String>) {
-        self.handle.send(Operation::Note(text.into())).await;
+        self.note_saying(NOTE_SAYS, text.into()).await;
+    }
+
+    /// Tells the model how the user wants the next message handled.
+    pub(crate) async fn note_for_the_next(&self, text: &str) {
+        self.note_saying(FOR_THE_NEXT, text.to_string()).await;
+    }
+
+    async fn note_saying(&self, says: &'static str, text: String) {
+        self.handle.send(Operation::Note { text, says }).await;
     }
 
     /// Adds what an answer that broke off had written, as the answer it was.

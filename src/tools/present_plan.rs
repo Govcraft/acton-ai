@@ -29,16 +29,34 @@ pub const PRESENT_PLAN_TOOL: &str = "present_plan";
 ///
 /// A [chat session](crate::session) adds it to the conversation by itself.
 pub const PLAN_NOTE: &str =
-    "For the next message the user wants to read a plan before anything is \
-     changed. Look around with the tools that only read, as much as you need. Then call \
-     `present_plan` with the whole plan: which files and what in them, step by step, and what \
-     you are unsure of. Change nothing before they agree. If the message asks for no change, \
-     answer it without a plan.";
+    "For the next message the user wants to read a plan before anything is changed. Look around \
+     with the tools that only read, as much as you need. Then call `present_plan` with the whole \
+     plan: which files and what in them, step by step, and what you are unsure of. The plan \
+     reaches them only through `present_plan`: do not write it as your answer, and do not ask \
+     whether they approve, because the call asks them. Change nothing before they agree. If the \
+     message asks for no change, answer it without a plan.";
 
 /// What the model hears once the person agreed. It is as true of a plan that
 /// nobody waited for.
-const BEGIN: &str = "Begin with the work now and follow the plan. A call that needs the user's \
-                     yes is asked about as usual.";
+const BEGIN: &str = "The user has read the plan and said yes. Do not write it again. Your next \
+                     step is the first call of the work itself. A call that needs the user's yes \
+                     is asked about as usual.";
+
+/// What people type to agree to something, in small letters.
+const YES: [&str; 9] = [
+    "yes", "y", "yep", "yeah", "ok", "okay", "sure", "go", "go ahead",
+];
+
+/// Whether `text` is nothing but a yes.
+///
+/// A plan that the model wrote as its answer isn't agreed to with a typed
+/// yes: the model may have asked something else. A front end can say so, once,
+/// before it sends one.
+#[must_use]
+pub fn is_bare_yes(text: &str) -> bool {
+    let text = text.trim().trim_end_matches(['.', '!']).to_lowercase();
+    YES.contains(&text.as_str())
+}
 
 /// The tool, to give to a conversation.
 #[derive(Clone, Copy, Debug, Default)]

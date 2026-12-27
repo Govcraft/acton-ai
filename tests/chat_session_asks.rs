@@ -474,7 +474,7 @@ async fn a_plan_comes_first_and_the_work_goes_on_in_the_same_turn() {
     let work = |view: &View| view.asked_calls.iter().any(|asked| asked.tool == "change");
     let view = once(&session, work).await;
     assert_eq!(view.guard, Guard::EachChange);
-    assert!(app.last_request().contains("Begin with the work now"));
+    assert!(app.last_request().contains("first call of the work itself"));
     let yes = AnswerCall::new(view.asked_calls[0].ticket, Answer::Yes);
     chat.ask(yes).await.expect("it answers");
     let view = once(&session, |view| view.turn.is_none()).await;

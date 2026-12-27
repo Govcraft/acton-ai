@@ -459,6 +459,9 @@ impl<'a> Turns<'a> {
             self.say_how_it_ended(&last).await;
         }
         self.saved(&mut views, before.unsaved.why.is_some()).await;
+        if view.plan_in_answer() {
+            self.dim("(nothing changes until /go · /go ask has each change asked about)");
+        }
         if last.said_goodbye && last.result.is_ok() {
             return Next::Exit;
         }

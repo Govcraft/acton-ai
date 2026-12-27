@@ -105,20 +105,27 @@ impl View {
     /// Whether the last answer is where the plan is: it was asked for under
     /// [`Guard::PlanFirst`], and the model wrote what it had to say instead
     /// of calling [`present_plan`](crate::tools::present_plan). It can also
-    /// be a plain answer to a question that needs no plan. `false` while
-    /// something runs.
+    /// be a plain answer, or a question of the model's: nobody guesses which,
+    /// so say what is true of each, that nothing changes until the person
+    /// agrees. `false` while something runs, and before there is an answer.
     #[must_use]
     pub fn plan_in_answer(&self) -> bool {
         if self.guard != Guard::PlanFirst || self.turn.is_some() || self.command.is_some() {
             return false;
         }
-        let mut rows = self.rows.iter().rev().map(|row| &row.what);
-        let answered = matches!(
-            rows.next(),
-            Some(What::Answer(answer)) if answer.ending == Ending::Complete
-        );
-        answered
-            && rows
+        let mut rows = self.rows.iter().rev();
+        let Some(Row { id, what }) = rows.next() else {
+            return false;
+        };
+        if !matches!(what, What::Answer(answer) if answer.ending == Ending::Complete) {
+            return false;
+        }
+        // The person can ask for a plan while the model works, and the model
+        // hears of it from the first call that is refused.
+        let last = self.last_turn.as_ref().filter(|last| last.row == *id);
+        last.is_some_and(|last| last.guard == Guard::PlanFirst)
+            || rows
+                .map(|row| &row.what)
                 .skip_while(|what| !matches!(what, What::Question(_)))
                 .skip(1)
                 .take_while(|what| {
@@ -224,6 +231,8 @@ pub struct EndedTurn {
     /// [exit tool](crate::conversation::ConversationBuilder::with_exit_tool).
     /// Whether that closes anything is for the front end to say.
     pub said_goodbye: bool,
+    /// How the chat's calls were held back when it ended.
+    pub guard: Guard,
 }
 
 /// The turn that runs.

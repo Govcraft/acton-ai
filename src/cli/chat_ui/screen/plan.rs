@@ -21,6 +21,10 @@ pub(in crate::cli::chat_ui) const GO_AHEAD: &str = "Go ahead with the plan.";
 /// What Tab writes under an answer that is a plan, one after the other.
 const GO: [&str; 2] = ["/go", "/go ask"];
 
+/// Said where a plan was asked for and is not there yet.
+pub(in crate::cli::chat_ui) const NO_PLAN_YET: &str =
+    "There is no plan yet. The model makes one for your next message.";
+
 /// Said where there is no plan to say yes to.
 pub(in crate::cli::chat_ui) const NO_PLAN: &str =
     "There is no plan to go ahead with. Shift+Tab or /plan asks for one.";
@@ -35,6 +39,8 @@ pub(super) struct PlanFirst {
     guard: Guard,
     /// Whether the last answer is where the plan is.
     in_answer: bool,
+    /// The person typed yes under it, and was told what goes ahead.
+    told: bool,
 }
 
 impl PlanFirst {
@@ -56,7 +62,7 @@ impl PlanFirst {
         } else if typed == GO[1] {
             "  enter: go ahead, and ask before each change · tab: don't ask"
         } else {
-            "  tab: go ahead · tab twice: ask before each change · or say what to change"
+            "  nothing changes until /go · tab writes it · or answer, or say what to change"
         };
         self.in_answer.then(|| Line::dim(truncate(said, room)))
     }
@@ -130,9 +136,15 @@ pub(super) const fn outcome(answer: Answer) -> &'static str {
 }
 
 impl Screen {
+    /// Whether the model is to show a plan before it changes anything.
+    pub(super) fn plan_comes_first(&self) -> bool {
+        self.plan_first.guard == Guard::PlanFirst
+    }
+
     pub(super) fn seen_plan(&mut self, view: &View) {
         self.plan_first.guard = view.guard;
         self.plan_first.in_answer = view.plan_in_answer();
+        self.plan_first.told &= self.plan_first.in_answer;
     }
 
     /// Shift+Tab: a plan first, or no longer.
@@ -180,8 +192,12 @@ impl Screen {
                         return Some(None);
                     }
                 };
-                if self.busy || self.plan_first.guard != Guard::PlanFirst {
-                    self.notice = Some((NO_PLAN.to_string(), at + NOTICE));
+                if self.busy || !self.plan_first.in_answer {
+                    let why = match self.plan_first.guard {
+                        Guard::PlanFirst => NO_PLAN_YET,
+                        _ => NO_PLAN,
+                    };
+                    self.notice = Some((why.to_string(), at + NOTICE));
                     return Some(None);
                 }
                 self.guard(guard);
@@ -189,6 +205,20 @@ impl Screen {
             }
             _ => None,
         }
+    }
+
+    /// Whether what is typed is a yes under an answer that can be a plan. It
+    /// does not go ahead, and the person may think that it does, so it is
+    /// sent the second time.
+    pub(super) fn waits_for_go(&mut self, at: Instant) -> bool {
+        let yes = self.plan_first.in_answer && present_plan::is_bare_yes(self.composer.text());
+        if !yes || std::mem::replace(&mut self.plan_first.told, true) {
+            self.plan_first.told = false;
+            return false;
+        }
+        let said = "Only /go goes ahead with a plan. Enter again sends this as your answer.";
+        self.notice = Some((said.to_string(), at + NOTICE));
+        true
     }
 
     /// The call that shows the plan is over. Returns whether there is
@@ -246,8 +276,10 @@ mod tests {
     use std::time::Duration;
 
     use super::super::tests::{asked_call, press, printed, screen, shown, status, type_text};
+    use super::super::Ended;
     use super::*;
     use crate::approval::refusal;
+    use crate::tools::plan::{Plan, PlanStep, PlanStepStatus};
     use crate::tools::present_plan::PRESENT_PLAN_TOOL;
     use crate::types::TurnId;
 
@@ -296,6 +328,14 @@ mod tests {
             said,
             (vec![Guard::PlanFirst], vec!["add a cache".to_string()])
         );
+        // Nobody has answered yet: there is nothing to agree to, and the
+        // hold stays.
+        assert_eq!(enter(&mut screen, "/go"), (vec![], vec![]));
+        assert!(shown(&screen, Instant::now())
+            .join("\n")
+            .contains("There is no plan yet."));
+        assert!(status(&screen, Instant::now()).contains("plan first"));
+        screen.plan_first.in_answer = true;
         let said = enter(&mut screen, "/go ask");
         assert_eq!(said, (vec![Guard::EachChange], vec![GO_AHEAD.to_string()]));
         assert!(status(&screen, Instant::now()).contains("asks before each change"));
@@ -313,9 +353,10 @@ mod tests {
         screen.plan_first = PlanFirst {
             guard: Guard::PlanFirst,
             in_answer: true,
+            told: false,
         };
         let row = |screen: &Screen| shown(screen, now).join("\n");
-        assert!(row(&screen).contains("tab: go ahead"));
+        assert!(row(&screen).contains("nothing changes until /go · tab writes it"));
         for (written, said) in [
             ("/go", "enter: go ahead · tab"),
             ("/go ask", "enter: go ahead, and ask"),
@@ -342,6 +383,46 @@ mod tests {
         type_text(&mut screen, "use a map", now);
         screen.key(press(KeyCode::Tab), now);
         assert_eq!(screen.composer.text(), "use a map");
+    }
+
+    #[test]
+    fn a_typed_yes_is_held_back_once_and_agrees_to_nothing() {
+        let mut screen = screen();
+        assert_eq!(enter(&mut screen, "yes").1, ["yes"], "there is no plan");
+        screen.plan_first.guard = Guard::PlanFirst;
+        screen.plan_first.in_answer = true;
+        assert_eq!(enter(&mut screen, "Yes!"), (vec![], vec![]));
+        assert_eq!(screen.composer.text(), "Yes!");
+        let said = shown(&screen, Instant::now()).join("\n");
+        assert!(said.contains("Only /go goes ahead"), "{said}");
+        // It can be the answer to something the model asked.
+        assert_eq!(enter(&mut screen, ""), (vec![], vec!["Yes!".to_string()]));
+        // What is more than a yes is sent at once.
+        let more = "yes, and the tests too";
+        assert_eq!(enter(&mut screen, more).1, [more]);
+    }
+
+    #[test]
+    fn steps_listed_before_the_plan_are_not_shown_beside_it() {
+        let now = Instant::now();
+        let step = |title| PlanStep::parse(title, PlanStepStatus::Pending).expect("a step");
+        let steps = vec![step("look around"), step("write it")];
+        let listed = Plan::new(steps, None).expect("a list");
+        for (plan_comes, times) in [(true, 0), (false, 1)] {
+            let mut screen = screen();
+            screen.turn_began(None, now);
+            screen.plan_first.guard = Guard::PlanFirst;
+            screen.plan_updated(&listed);
+            assert!(printed(&screen.take_effects()).is_empty(), "it waits");
+            if plan_comes {
+                let mut plan = asked_call(7, PRESENT_PLAN_TOOL, TurnId::new());
+                plan.arguments = serde_json::json!({ "plan": "- one" }).into();
+                screen.asked(&plan, now);
+            }
+            screen.turn_over(Ended::Completed, now);
+            let said = printed(&screen.take_effects()).join("\n");
+            assert_eq!(said.matches("look around").count(), times, "{said}");
+        }
     }
 
     #[test]
