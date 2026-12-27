@@ -216,7 +216,6 @@ pub(super) async fn ask(tool: &str, arguments: &Value, leash: watch::Receiver<()
         whole,
         called: "whole call",
         always: Some("always"),
-        takes_words: true,
     };
     put.on_the_terminal(leash).await
 }
@@ -226,7 +225,7 @@ pub(super) async fn ask(tool: &str, arguments: &Value, leash: watch::Receiver<()
 pub(super) async fn ask_about_setting(
     proposal: &ProposeSetting,
     leash: watch::Receiver<()>,
-) -> SettingAnswer {
+) -> (SettingAnswer, Option<String>) {
     // A row of the window, near enough: what is longer is shown by its ends.
     let shown = proposal_rows(proposal, 72);
     let text = |rows: &[Line]| {
@@ -242,9 +241,9 @@ pub(super) async fn ask_about_setting(
         whole,
         called: "whole request",
         always: proposal.can_save.then_some("yes, saved as the default"),
-        takes_words: false,
     };
-    setting_answer(put.on_the_terminal(leash).await.0)
+    let (answer, words) = put.on_the_terminal(leash).await;
+    (setting_answer(answer), words)
 }
 
 /// A question as it is put on the terminal.
@@ -257,8 +256,6 @@ struct Put {
     called: &'static str,
     /// What the third answer is called, where there is one.
     always: Option<&'static str>,
-    /// Whether the person may say why with a no.
-    takes_words: bool,
 }
 
 impl Put {
@@ -387,13 +384,18 @@ fn choices(shortened: bool) -> &'static str {
 /// The same for a change the model proposes to a setting.
 const fn setting_choices(can_save: bool, shortened: bool) -> &'static str {
     match (can_save, shortened) {
-        (true, false) => "  [y] for this chat   [a] save as the default   [n] no  ",
+        (true, false) => {
+            "  [y] for this chat   [a] save as the default   [n] no   [tab] no, and say why  "
+        }
         (true, true) => {
-            "  [y] for this chat   [a] save as the default   [n] no   \
+            "  [y] for this chat   [a] save as the default   [n] no   [tab] no, and say why   \
              [w] show the whole request  "
         }
-        (false, false) => "  [y] for this chat   [n] no  ",
-        (false, true) => "  [y] for this chat   [n] no   [w] show the whole request  ",
+        (false, false) => "  [y] for this chat   [n] no   [tab] no, and say why  ",
+        (false, true) => {
+            "  [y] for this chat   [n] no   [tab] no, and say why   \
+             [w] show the whole request  "
+        }
     }
 }
 
@@ -423,7 +425,7 @@ fn read_answer(put: &Put, stop: &AtomicBool) -> WithWords {
             KeyCode::Char('y' | 'Y') => break Answer::Yes,
             KeyCode::Char('a' | 'A') if put.always.is_some() => break Answer::Always,
             KeyCode::Char('n' | 'N') | KeyCode::Esc => break Answer::No,
-            KeyCode::Tab if put.takes_words => {
+            KeyCode::Tab => {
                 let _ = write!(stderr, "no\r\n  What should the model do instead?  ");
                 let _ = stderr.flush();
                 let words = read_words(&mut stderr, stop);

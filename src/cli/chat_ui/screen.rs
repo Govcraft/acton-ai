@@ -191,6 +191,8 @@ pub(crate) enum Effect {
         ticket: u64,
         id: ProposalId,
         answer: Answer,
+        /// What they wrote with a no.
+        words: Option<String>,
     },
     /// What the person said about an instruction file.
     SaidOfFile { ticket: u64, said: Said },
@@ -1582,7 +1584,12 @@ impl Screen {
             (Answer::No, _) => ("✗", Tone::Bad, "not allowed"),
         };
         let mut line = Line::plain("      ").with(tone, mark);
-        match &words {
+        // Words with a no to a setting go into the turn as the person's next
+        // message, and are printed as that.
+        let quoted = words
+            .as_deref()
+            .filter(|_| !matches!(asking.about, About::Setting { .. }));
+        match quoted {
             Some(words) => {
                 line.push(
                     Tone::Dim,
@@ -1632,6 +1639,7 @@ impl Screen {
                 ticket,
                 id: self.proposals.remove(at).1,
                 answer,
+                words,
             },
             None => Effect::Answer {
                 ticket,
@@ -1802,9 +1810,9 @@ impl Screen {
             if self.burst || !asking.counts(at, previous) {
                 return;
             }
-            // A no with words, for a call. It is sent with Enter, so it needs
-            // no wait of its own.
-            if key.code == KeyCode::Tab && matches!(asking.about, About::Call | About::Plan) {
+            // A no with words. It is sent with Enter, so it needs no wait of
+            // its own.
+            if key.code == KeyCode::Tab && !matches!(asking.about, About::File { .. }) {
                 asking.turn_over(&mut self.composer);
                 return;
             }
@@ -2501,6 +2509,7 @@ impl Screen {
                 .with(Tone::Strong, truncate(&asking.tool, 20))
                 .with(Tone::Plain, "?   ");
             match asking.chosen {
+                _ if asking.saying => row = saying_row(&asking.tool, 20),
                 Some((choice, _)) => {
                     let said = match choice {
                         Choice::Answer(Answer::Yes) => "for this chat",
@@ -2523,6 +2532,7 @@ impl Screen {
                     }
                     row.push(Tone::Accent, "n");
                     row.push(Tone::Plain, " no");
+                    push_say_why(&mut row, room);
                 }
             }
             rows.push(row);
@@ -2537,17 +2547,7 @@ impl Screen {
             };
             let name_room = room.saturating_sub(10 + 8 + always.len() + 14).max(8);
             if asking.saying {
-                rows.push(
-                    Line::plain("  ")
-                        .with(Tone::Bad, "✗")
-                        .with(Tone::Plain, " Not ")
-                        .with(Tone::Strong, truncate(&asking.tool, name_room))
-                        .with(Tone::Plain, "   ")
-                        .with(Tone::Accent, "enter")
-                        .with(Tone::Plain, " tells the model   ")
-                        .with(Tone::Accent, "esc")
-                        .with(Tone::Plain, " back"),
-                );
+                rows.push(saying_row(&asking.tool, name_room));
             } else if let Some((choice, _)) = asking.chosen {
                 let said = match choice {
                     Choice::Answer(Answer::Yes) => "yes",
@@ -2574,15 +2574,7 @@ impl Screen {
                     .with(Tone::Plain, always)
                     .with(Tone::Accent, "n")
                     .with(Tone::Plain, " no");
-                // The longest wording there is room for.
-                if let Some(why) = [" no, and say why", " say why"]
-                    .into_iter()
-                    .find(|why| row.width() + 6 + why.len() <= room)
-                {
-                    row.push(Tone::Plain, "   ");
-                    row.push(Tone::Accent, "tab");
-                    row.push(Tone::Plain, why);
-                }
+                push_say_why(&mut row, room);
                 rows.push(row);
             }
         }
@@ -3180,6 +3172,33 @@ fn hang_of(line: &Line) -> usize {
         (Some(mark), Some(' ')) if !mark.is_alphanumeric()
     );
     (indent + if marked { 2 } else { 0 }).max(2)
+}
+
+/// The row over the box while the person writes what goes with their no to
+/// `name`.
+fn saying_row(name: &str, name_room: usize) -> Line {
+    Line::plain("  ")
+        .with(Tone::Bad, "✗")
+        .with(Tone::Plain, " Not ")
+        .with(Tone::Strong, truncate(name, name_room))
+        .with(Tone::Plain, "   ")
+        .with(Tone::Accent, "enter")
+        .with(Tone::Plain, " tells the model   ")
+        .with(Tone::Accent, "esc")
+        .with(Tone::Plain, " back")
+}
+
+/// Adds the key for a no with words, in the longest wording there is room
+/// for.
+fn push_say_why(row: &mut Line, room: usize) {
+    if let Some(why) = [" no, and say why", " say why"]
+        .into_iter()
+        .find(|why| row.width() + 6 + why.len() <= room)
+    {
+        row.push(Tone::Plain, "   ");
+        row.push(Tone::Accent, "tab");
+        row.push(Tone::Plain, why);
+    }
 }
 
 /// The row that asks about a project's instruction file, with its keys.
@@ -4848,7 +4867,7 @@ mod tests {
             .find(|row| row.contains("Change temperature?"))
             .expect("the question's row");
         assert!(
-            row.ends_with("y this chat   a save as the default   n no"),
+            row.ends_with("y this chat   a save as the default   n no   tab no, and say why"),
             "{row}"
         );
 
@@ -4860,6 +4879,7 @@ mod tests {
             ticket: u64::MAX - 1,
             id: question.id,
             answer: Answer::Always,
+            words: None,
         }));
         assert_eq!(printed(&effects), ["      ✓ yes, saved as the default"]);
         // A proposal is not a call the person approved.
@@ -4879,7 +4899,7 @@ mod tests {
             .into_iter()
             .find(|row| row.contains("Change temperature?"))
             .expect("the question's row");
-        assert!(row.ends_with("y this chat   n no"), "{row}");
+        assert!(row.ends_with("y this chat   n no   tab say why"), "{row}");
         // A narrow terminal keeps every key and shortens the words.
         let mut narrow = wide(60);
         narrow.asked_setting(&proposal(true), start);
@@ -4900,6 +4920,7 @@ mod tests {
             ticket: u64::MAX - 1,
             id: question.id,
             answer: Answer::No,
+            words: None,
         }));
         assert_eq!(printed(&effects), ["      ✗ no, nothing changes"]);
     }
@@ -4959,6 +4980,7 @@ mod tests {
             ticket,
             id: question.id,
             answer: Answer::No,
+            words: None,
         }));
         assert!(screen.kept.is_empty());
     }
@@ -5159,17 +5181,42 @@ mod tests {
     }
 
     #[test]
-    fn a_proposed_setting_and_a_quick_tab_have_no_words() {
+    fn a_quick_tab_has_no_words() {
         let start = Instant::now();
         let mut screen = asked_with_a_draft("", start);
         // Pressed for something else, as the question came up.
         screen.key(press(KeyCode::Tab), start + Duration::from_millis(20));
         assert!(!screen.is_saying());
+    }
 
+    /// The words go into the turn as the person's message, which prints
+    /// them. The answer's own line leaves them out.
+    #[test]
+    fn a_no_to_a_proposed_setting_takes_words_too() {
+        let start = Instant::now();
         let mut screen = super::tests::screen();
-        screen.asked_setting(&proposal(true), start);
-        screen.key(press(KeyCode::Tab), start + Duration::from_secs(5));
-        assert!(!screen.is_saying());
+        let question = proposal(true);
+        let ticket = screen.asked_setting(&question, start);
+        screen.take_effects();
+        let later = start + Duration::from_secs(5);
+        screen.key(press(KeyCode::Tab), later);
+        let rows = shown(&screen, later);
+        assert!(rows.iter().any(|row| row.contains("✗ Not temperature")));
+        assert!(rows
+            .iter()
+            .any(|row| row.contains("What should the model do instead?")));
+
+        type_text(&mut screen, "0.3 is enough", later);
+        screen.key(press(KeyCode::Enter), later);
+        let effects = screen.take_effects();
+        assert!(effects.contains(&Effect::AnswerSetting {
+            ticket,
+            id: question.id,
+            answer: Answer::No,
+            words: Some("0.3 is enough".to_string()),
+        }));
+        assert_eq!(printed(&effects), ["      ✗ no, nothing changes"]);
+        assert!(!screen.is_asking() && screen.composer.is_empty());
     }
 
     #[test]

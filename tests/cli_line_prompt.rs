@@ -9,7 +9,7 @@ use serde_json::json;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
-use terminal::{at_a_prompt, fill_the_disk, words, Then};
+use terminal::{at_a_prompt, fill_the_disk, on_a_terminal, words, Then};
 
 /// What a read line is asked for with.
 const PROMPT: &str = "You";
@@ -288,6 +288,56 @@ async fn a_setting_the_model_proposes_is_changed_by_the_persons_key() {
     assert_eq!(effort(4), Some("medium"), "{drawn}");
     let after = std::fs::read_to_string(dir.path().join("acton-ai.toml"));
     assert_eq!(after.expect("a file"), before, "only this chat");
+}
+
+/// Tab says no with words, at both prompts. The model reads them as the
+/// person's next message, in the turn that asked.
+#[tokio::test]
+async fn a_no_to_a_proposed_setting_can_say_what_to_do_instead() {
+    let medium = json!({ "setting": "effort", "value": "medium", "reason": "As you said." });
+    for screen in ["classic", "pinned"] {
+        let server = MockServer::start(vec![
+            proposes("call_1", "high"),
+            Round::tool_call("call_2", "acton_settings", json!({ "propose": medium })),
+            Round::text("Medium it is."),
+        ])
+        .await;
+        let dir = project(&server);
+        let mut command = chat(dir.path());
+        command.env("ACTON_AI_CHAT_UI", screen);
+        let drawn = if screen == "classic" {
+            let steps: &[(&[&str], Then)] = &[
+                (&[PROMPT], Then::Enter("think")),
+                (&["change reasoning effort", "say why"], Then::Press(b"\t")),
+                (&["do instead?"], Then::Enter("medium is enough")),
+                (&["change reasoning effort", "medium"], Then::Press(b"y")),
+                (&["Medium it is.", PROMPT], LEAVE),
+            ];
+            at_a_prompt(command, steps).await
+        } else {
+            let steps: &[(&[&str], Then)] = &[
+                (&["Message the model"], Then::Enter("think")),
+                (&["It is hard.", " 1s"], Then::Press(b"\t")),
+                (&["do instead?"], Then::Enter("medium is enough")),
+                (&["As you said."], Then::Answer(b"y")),
+                (&["Medium it is.", "recorded"], LEAVE),
+            ];
+            on_a_terminal(command, steps).await
+        };
+        let shown = words(&drawn);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 3, "{shown}");
+        let sent = requests[1]["messages"].as_array().expect("messages");
+        let last = sent.last().expect("one was sent");
+        assert_eq!(last["role"], "user", "{last}");
+        assert!(last.to_string().contains("medium is enough"), "{last}");
+        let said = serde_json::to_string(sent).expect("it is JSON");
+        assert_eq!(said.matches("medium is enough").count(), 1, "{said}");
+        if screen == "pinned" {
+            assert!(shown.contains("✗ no, nothing changes"), "{shown}");
+            assert!(shown.contains("› medium is enough"), "{shown}");
+        }
+    }
 }
 
 /// A message typed ahead of the answer to `/model` was meant for the model

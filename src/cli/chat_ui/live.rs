@@ -565,9 +565,17 @@ impl LiveScreen {
                     }
                     self.for_chat.push(ForChat::Answer(answer));
                 }
-                Effect::AnswerSetting { ticket, id, answer } => {
+                Effect::AnswerSetting {
+                    ticket,
+                    id,
+                    answer,
+                    words,
+                } => {
                     self.happened.push(Happened::Answered(ticket));
-                    let answer = AnswerSetting::new(id, question::setting_answer(answer));
+                    let mut answer = AnswerSetting::new(id, question::setting_answer(answer));
+                    if let Some(words) = words {
+                        answer = answer.saying(words);
+                    }
                     self.for_chat.push(ForChat::AnswerSetting(answer));
                 }
                 Effect::SaidOfFile { ticket, said } => {
