@@ -32,9 +32,9 @@
 //!
 //! The keeper is the runtime's only writer of its configuration file.
 //! Changes are taken in the order they arrive and the next waits while one
-//! is being written or taken up by the runtime, so two saves are applied in the order they were
-//! written in. The file is written by the writer that keeps comments and
-//! layout. When the write fails, nothing changes: not the file, not what
+//! is being written or taken up by the runtime, so two saves are applied in
+//! the order they were written in. The file is written by the writer that
+//! keeps comments and layout. When the write fails, nothing changes: not the file, not what
 //! the keeper holds, and no announcement is made. The asker hears why.
 //!
 //! # Who may change what
@@ -74,7 +74,8 @@
 //! the tool calls that come after it. In a chat, the provider changes at
 //! once, through `/settings` and `/model`. The chat also applies a changed
 //! effort or temperature itself, as values of its conversation. The cost
-//! accountant takes the prices and the `[budget]` section, unless the program set the caps itself:
+//! accountant takes the prices and the `[budget]` section, unless the
+//! program set the caps itself:
 //! see [`ActonAI::caps_follow_configuration`](crate::facade::ActonAI::caps_follow_configuration).
 //! The limits keeper takes the context windows, the summaries policy, the
 //! round limits, and each provider's reasoning effort and temperature:
