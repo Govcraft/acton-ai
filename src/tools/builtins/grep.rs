@@ -316,6 +316,10 @@ impl FileFilter {
 }
 
 impl ToolExecutorTrait for GrepTool {
+    fn may_change(&self, _args: &serde_json::Value) -> crate::tools::MayChange {
+        crate::tools::MayChange::Nothing
+    }
+
     fn execute(&self, args: Value) -> ToolExecutionFuture {
         // Built here, not inside the future: the block is `move` and
         // does not capture `self`.

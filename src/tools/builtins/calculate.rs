@@ -68,6 +68,10 @@ impl CalculateTool {
 }
 
 impl ToolExecutorTrait for CalculateTool {
+    fn may_change(&self, _args: &serde_json::Value) -> crate::tools::MayChange {
+        crate::tools::MayChange::Nothing
+    }
+
     fn execute(&self, args: Value) -> ToolExecutionFuture {
         Box::pin(async move {
             let args: CalculateArgs = serde_json::from_value(args).map_err(|e| {

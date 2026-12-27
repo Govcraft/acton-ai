@@ -3,7 +3,7 @@
 //! Writes content to a file, creating parent directories if needed.
 
 use crate::tools::security::PathValidator;
-use crate::tools::{ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
+use crate::tools::{MayChange, ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -115,6 +115,22 @@ impl WriteFileTool {
 }
 
 impl ToolExecutorTrait for WriteFileTool {
+    fn may_change(&self, args: &Value) -> MayChange {
+        // A call that is refused changes nothing.
+        serde_json::from_value::<WriteFileArgs>(args.clone())
+            .ok()
+            .and_then(|args| {
+                super::file_to_write(
+                    "write_file",
+                    self.root.as_deref(),
+                    &self.validator(),
+                    &args.path,
+                )
+                .ok()
+            })
+            .map_or(MayChange::Nothing, MayChange::File)
+    }
+
     fn execute(&self, args: Value) -> ToolExecutionFuture {
         // Built here, not inside the future: the block is `move` and
         // does not capture `self`.
@@ -141,21 +157,8 @@ impl ToolExecutorTrait for WriteFileTool {
                 }
             }
 
-            // Relative to the root for a confined tool; absolute otherwise.
-            let path = super::named_path("write_file", root.as_deref(), &args.path)?;
-            let path = path.as_path();
-
-            let validated_path = if path.exists() {
-                // File exists - validate the file path directly
-                validator
-                    .validate_file(path)
-                    .map_err(|e| ToolError::validation_failed("write_file", e.to_string()))?
-            } else {
-                // File doesn't exist - validate the parent directory
-                validator
-                    .validate_parent(path)
-                    .map_err(|e| ToolError::validation_failed("write_file", e.to_string()))?
-            };
+            let validated_path =
+                super::file_to_write("write_file", root.as_deref(), &validator, &args.path)?;
 
             // Create parent directories if they don't exist
             if let Some(parent) = validated_path.parent() {

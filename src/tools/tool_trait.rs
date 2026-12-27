@@ -42,7 +42,7 @@
 //! Writing that by hand is exactly what the [`#[tool]`](macro@crate::tool)
 //! attribute exists to avoid.
 
-use crate::tools::ToolError;
+use crate::tools::{MayChange, ToolError};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -98,6 +98,14 @@ pub trait Tool: Send + Sync + 'static {
     /// other's way. With `#[tool]`, write `#[tool(parallel)]`.
     fn parallel(&self) -> bool {
         false
+    }
+
+    /// What a call with these arguments may change on the person's disk,
+    /// for a front end that lets them go back. See
+    /// [`ToolExecutorTrait::may_change`](crate::tools::ToolExecutorTrait::may_change).
+    fn may_change(&self, args: &serde_json::Value) -> MayChange {
+        let _ = args;
+        MayChange::Anything
     }
 
     /// Runs the tool against the model-supplied `args`.

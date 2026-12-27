@@ -140,6 +140,34 @@ pub trait ToolExecutorTrait: Send + Sync + Debug {
     fn waits_for_person(&self, _args: &Value) -> bool {
         false
     }
+
+    /// What a call with these arguments may change on the person's disk.
+    ///
+    /// [`KeptFiles`](crate::kept_files::KeptFiles) keeps the file a tool
+    /// names here as it was, so that the person can go back. The default is
+    /// [`MayChange::Anything`]: nothing can be kept then, and the person is
+    /// told that such a tool ran. A tool that only reads, or that changes
+    /// something other than files, says [`MayChange::Nothing`].
+    ///
+    /// A tool declared [`idempotent`](ToolDefinition::idempotent) that says
+    /// `Anything` is taken to change nothing, because most such tools only
+    /// read. One that writes a file has to name it here.
+    fn may_change(&self, _args: &Value) -> MayChange {
+        MayChange::Anything
+    }
+}
+
+/// What a tool call may change on the person's disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MayChange {
+    /// No file.
+    Nothing,
+    /// This file and no other, with links resolved. It need not be there
+    /// yet.
+    File(std::path::PathBuf),
+    /// Files nobody can name beforehand, as a shell command does.
+    Anything,
 }
 
 /// A boxed tool executor for dynamic dispatch.

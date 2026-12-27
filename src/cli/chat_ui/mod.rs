@@ -55,7 +55,7 @@ use crate::messages::{
 };
 use crate::secrets::Secrets;
 use crate::session::turn::{Attempt, Saved};
-use crate::types::ConversationId;
+use crate::types::{ConversationId, TurnId};
 
 pub use self::screen::Facts;
 use self::style::Theme;
@@ -164,6 +164,8 @@ pub struct RunOptions<'a> {
     pub(crate) agents: Option<AgentsDesk>,
     /// What keeps a record of each turn. `None` records nothing.
     pub(in crate::cli) records: Option<crate::cli::chat_records::ChatRecords>,
+    /// What keeps the files each turn changes. `None` keeps none.
+    pub(in crate::cli) changes: Option<crate::cli::chat_changes::ChatChanges>,
     /// What `/case` needs to keep a turn as a test case.
     pub cases: CaseDesk,
     /// The chat's [`ProjectMemory`](crate::memory::ProjectMemory), when it
@@ -368,6 +370,7 @@ pub async fn run(
         // The line prompt has nowhere to show a receipt, and records
         // nothing it could not show.
         records: _,
+        changes,
         cases: _,
         memory,
         // It cannot tell when the person leaves.
@@ -601,6 +604,7 @@ pub async fn run(
             theme: &theme,
             render_markdown,
             memory: memory.as_ref(),
+            changes: changes.as_ref(),
         };
 
         // Running a command of the person's own needs the screen that
@@ -1042,6 +1046,8 @@ struct TurnContext<'a> {
     render_markdown: bool,
     /// Whom to ask what changed in the project's memory.
     memory: Option<&'a ActorHandle>,
+    /// What keeps the files the turn changes.
+    changes: Option<&'a crate::cli::chat_changes::ChatChanges>,
 }
 
 async fn send_turn(
@@ -1060,7 +1066,10 @@ async fn send_turn(
     // In render mode we use the non-streaming `send` path so tokens never
     // reach the actor (nothing to display live). Tool-call events still
     // broadcast and render inline via the existing subscriber.
-    let options = sent.options().context_sources(files);
+    let mut options = sent.options().context_sources(files);
+    if let Some(changes) = ctx.changes {
+        options = changes.keep(&TurnId::new(), options).await;
+    }
     let outcome = if ctx.render_markdown {
         tokio::select! {
             res = ctx.conv.send_with(sent.content.clone(), options) => TurnSelectResult::Done(Box::new(res)),

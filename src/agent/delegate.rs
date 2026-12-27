@@ -274,6 +274,8 @@ pub(crate) struct RunTask {
     pub(crate) delegation: Delegation,
     /// The caller's record of its run, which the task's work joins.
     pub(crate) recorder: Option<RunRecorder>,
+    /// What keeps the files the caller's turn changes, the task's included.
+    pub(crate) files: Option<crate::kept_files::TurnFiles>,
 }
 
 /// How a [`RunTask`] ended.

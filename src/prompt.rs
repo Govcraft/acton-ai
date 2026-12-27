@@ -53,7 +53,7 @@ use crate::messages::{
     ToolCall, ToolDefinition, Usage,
 };
 use crate::stream::{CollectedResponse, StreamContext};
-use crate::tools::ToolError;
+use crate::tools::{MayChange, ToolError};
 use crate::types::{AgentId, CorrelationId, TurnId};
 use acton_reactive::prelude::*;
 use caller::Listener;
@@ -284,6 +284,13 @@ pub trait ToolExecutorFn: Send + Sync {
         let _ = sent_before;
         self.call(args)
     }
+
+    /// What a call with these arguments may change on the person's disk.
+    /// See [`ToolExecutorTrait::may_change`](crate::tools::ToolExecutorTrait::may_change).
+    fn may_change(&self, args: &serde_json::Value) -> MayChange {
+        let _ = args;
+        MayChange::Anything
+    }
 }
 
 /// Adapter to wrap async closures as `ToolExecutorFn`.
@@ -320,6 +327,10 @@ where
     fn call(&self, args: serde_json::Value) -> ToolFuture {
         self.tool.call(args)
     }
+
+    fn may_change(&self, args: &serde_json::Value) -> MayChange {
+        self.tool.may_change(args)
+    }
 }
 
 /// Lets the public builtin execution path stand in as a `ToolExecutorFn`.
@@ -337,6 +348,10 @@ impl ToolExecutorFn for crate::tools::builtins::BuiltinExecutor {
 
     fn call_again(&self, args: serde_json::Value, sent_before: usize) -> ToolFuture {
         crate::tools::builtins::BuiltinExecutor::call_again(self, args, sent_before)
+    }
+
+    fn may_change(&self, args: &serde_json::Value) -> MayChange {
+        crate::tools::builtins::BuiltinExecutor::may_change(self, args)
     }
 }
 
@@ -493,6 +508,10 @@ impl ToolExecutorFn for ExecutorTraitAdapter {
     fn waits_for_person(&self, args: &serde_json::Value) -> bool {
         self.executor.waits_for_person(args)
     }
+
+    fn may_change(&self, args: &serde_json::Value) -> MayChange {
+        self.executor.may_change(args)
+    }
 }
 
 /// The caller's callbacks. Only the caller's own future runs them, so a slow
@@ -617,6 +636,8 @@ pub struct PromptBuilder {
     context_sources: Vec<crate::audit::ContextSource>,
     /// Where the turn writes its full record, when the caller asked for one.
     recorder: Option<crate::record::RunRecorder>,
+    /// What keeps the files its tools change.
+    files: Option<crate::kept_files::TurnFiles>,
     /// Where the turn says what its tool work leaves for a history, when
     /// the caller keeps one.
     kept: Option<kept::Keeper>,
@@ -663,6 +684,7 @@ impl PromptBuilder {
             turn_id: None,
             context_sources: Vec::new(),
             recorder: None,
+            files: None,
             kept: None,
             keeps_rounds: false,
             add_from: None,
@@ -1566,6 +1588,15 @@ impl PromptBuilder {
         self
     }
 
+    /// Keeps each file a tool of this turn is about to change, so that the
+    /// person can go back. Agents the turn delegates to are included. See
+    /// [`KeptFiles`](crate::kept_files::KeptFiles).
+    #[must_use]
+    pub fn keep_files(mut self, files: &crate::kept_files::TurnFiles) -> Self {
+        self.files = Some(files.clone());
+        self
+    }
+
     /// Enables the built-in tools configured on the runtime.
     ///
     /// This method adds all tools that were configured via
@@ -1941,6 +1972,7 @@ impl PromptBuilder {
             turn_id: _,
             context_sources: _,
             recorder,
+            files,
             kept,
             keeps_rounds,
             add_from,
@@ -2275,6 +2307,7 @@ impl PromptBuilder {
                 .unwrap_or_default(),
             resumed,
             recorder,
+            files,
             limits: round_limits,
             kept,
             keeps_rounds,

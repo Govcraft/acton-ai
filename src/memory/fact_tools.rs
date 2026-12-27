@@ -204,6 +204,10 @@ struct SaveArgs {
 struct SaveTool(MemoryTools);
 
 impl ToolExecutorTrait for SaveTool {
+    fn may_change(&self, _args: &serde_json::Value) -> crate::tools::MayChange {
+        crate::tools::MayChange::Nothing
+    }
+
     fn execute(&self, args: Value) -> ToolExecutionFuture {
         let tools = self.0.clone();
         Box::pin(async move {
@@ -284,6 +288,10 @@ struct SearchArgs {
 struct SearchTool(MemoryTools);
 
 impl ToolExecutorTrait for SearchTool {
+    fn may_change(&self, _args: &serde_json::Value) -> crate::tools::MayChange {
+        crate::tools::MayChange::Nothing
+    }
+
     fn execute(&self, args: Value) -> ToolExecutionFuture {
         let tools = self.0.clone();
         Box::pin(async move {
@@ -363,6 +371,10 @@ struct UpdateArgs {
 struct UpdateTool(MemoryTools);
 
 impl ToolExecutorTrait for UpdateTool {
+    fn may_change(&self, _args: &serde_json::Value) -> crate::tools::MayChange {
+        crate::tools::MayChange::Nothing
+    }
+
     fn execute(&self, args: Value) -> ToolExecutionFuture {
         let tools = self.0.clone();
         Box::pin(async move {
@@ -434,6 +446,10 @@ struct ForgetArgs {
 struct ForgetTool(MemoryTools);
 
 impl ToolExecutorTrait for ForgetTool {
+    fn may_change(&self, _args: &serde_json::Value) -> crate::tools::MayChange {
+        crate::tools::MayChange::Nothing
+    }
+
     fn execute(&self, args: Value) -> ToolExecutionFuture {
         let tools = self.0.clone();
         Box::pin(async move {

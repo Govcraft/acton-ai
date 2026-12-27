@@ -54,6 +54,10 @@ pub struct RecordsConfig {
     /// conversation. The limit does not count them: see
     /// [`RunsConfig::with_limit_mb`](crate::again::RunsConfig::with_limit_mb).
     pub runs: Option<PathBuf>,
+    /// The folder that holds the [files kept](crate::kept_files) for the
+    /// conversations, when there is one that nobody else looks after. They
+    /// go with their conversation.
+    pub kept_files: Option<PathBuf>,
 }
 
 impl RecordsConfig {
@@ -64,6 +68,7 @@ impl RecordsConfig {
             folder: folder.into(),
             limit_mb: None,
             runs: None,
+            kept_files: None,
         }
     }
 
@@ -81,6 +86,18 @@ impl RecordsConfig {
     #[must_use]
     pub fn with_runs(mut self, folder: impl Into<PathBuf>) -> Self {
         self.runs = Some(folder.into());
+        self
+    }
+
+    /// Names the folder of a
+    /// [`KeptFilesConfig`](crate::kept_files::KeptFilesConfig), so that what
+    /// is kept for a conversation goes when its session is deleted.
+    ///
+    /// Leave it out where a [`KeptFiles`](crate::kept_files::KeptFiles) runs
+    /// in the same runtime: that removes them itself.
+    #[must_use]
+    pub fn with_kept_files(mut self, folder: impl Into<PathBuf>) -> Self {
+        self.kept_files = Some(folder.into());
         self
     }
 }
@@ -434,8 +451,11 @@ pub struct RecordsRemoved {
     pub conversation: ConversationId,
     /// How many records of [runs](RecordsConfig::with_runs) are gone.
     pub runs: usize,
+    /// How many turns had [files kept](RecordsConfig::with_kept_files) that
+    /// are gone.
+    pub kept_files: usize,
     /// How many records of turns there were, or why something is left, of
-    /// the turns or of the runs.
+    /// the turns, of the runs or of the kept files.
     pub result: Result<usize, RecordsError>,
 }
 

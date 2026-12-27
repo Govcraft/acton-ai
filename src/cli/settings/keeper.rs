@@ -820,13 +820,16 @@ impl Keeper {
                 row.next = (later.shown != row.shown).then(|| later.shown.clone());
             }
         }
-        for key in &told.next_start {
+        // An edit is told once, where it was made. What still waits from an
+        // earlier one is on the list.
+        let new = |key: &Vec<String>| read.edited.contains(key);
+        for key in told.next_start.iter().filter(|key| new(key)) {
             settings.push(FromTheFile::NextChat {
                 name: named(sheet.row(key), key),
                 value: next.row(key).map(|row| row.shown.clone()),
             });
         }
-        for held in &told.held {
+        for held in told.held.iter().filter(|held| new(&held.key)) {
             let row = sheet.row(&held.key).zip(next.row(&held.key));
             settings.push(FromTheFile::Held {
                 name: named(row.map(|(row, _)| row), &held.key),
@@ -2293,8 +2296,11 @@ pub(crate) mod tests {
         assert!(listed(&sheet, "approval").1.is_some());
 
         // The model is put back and the cap goes up: the first says
-        // nothing, and its row no longer waits.
-        put(&text.replace("total_usd = 5.0", "total_usd = 9.0"));
+        // nothing, and its row no longer waits. Nor is the approval told
+        // again, which waits as it did.
+        put(&text
+            .replace("total_usd = 5.0", "total_usd = 9.0")
+            .replace("approval = \"ask\"", "approval = \"auto\""));
         let news = hears.recv().await.expect("the edit is told");
         let [FromTheFile::Held {
             values, command, ..
@@ -2306,6 +2312,7 @@ pub(crate) mod tests {
         assert_eq!(command.as_deref(), Some("/settings cap 9"));
         let sheet = keeper.ask(Look).await.expect("the keeper answers");
         assert_eq!(listed(&sheet, "model").1, None);
+        assert!(listed(&sheet, "approval").1.is_some());
         let outcome = ask(&keeper, change("cap", "9", Keep::Saved)).await;
         let Outcome::Pending(pending) = outcome else {
             panic!("it loosens this chat: {outcome:?}");

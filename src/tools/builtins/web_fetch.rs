@@ -681,6 +681,10 @@ impl WebFetchTool {
 }
 
 impl ToolExecutorTrait for WebFetchTool {
+    fn may_change(&self, _args: &serde_json::Value) -> crate::tools::MayChange {
+        crate::tools::MayChange::Nothing
+    }
+
     fn execute(&self, args: Value) -> ToolExecutionFuture {
         let tool = self.clone();
         let client = self.client.clone();

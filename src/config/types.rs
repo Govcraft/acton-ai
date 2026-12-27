@@ -2166,6 +2166,23 @@ pub struct CliFileConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_chat_max_mb: Option<u64>,
 
+    /// Whether `chat` keeps the files its tools change as they were, so
+    /// that going back in the chat can undo the changes. They are copied to
+    /// a directory beside the session database, keys in them included, and
+    /// only their owner can read them.
+    ///
+    /// Default: true
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_changes: Option<bool>,
+
+    /// The most the kept files of every chat may take together, in
+    /// mebibytes. Past it those of the oldest turns are removed. `0` means
+    /// no limit.
+    ///
+    /// Default: 200
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_changes_max_mb: Option<u64>,
+
     /// Whether the chat asks the model for suggestions, such as the check
     /// `/case` proposes for a turn. Each suggestion is a model request of
     /// its own and counts toward spend. Turned off, `/case` takes the check

@@ -175,4 +175,8 @@ impl ToolExecutorFn for Approved {
         }
         self.executor.call(arguments)
     }
+
+    fn may_change(&self, arguments: &Value) -> crate::tools::MayChange {
+        self.executor.may_change(arguments)
+    }
 }

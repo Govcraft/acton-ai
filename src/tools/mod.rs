@@ -72,7 +72,9 @@ pub mod tool_trait;
 // Re-exports
 pub use crate::messages::ToolDefinition;
 pub use builtins::BuiltinExecutor;
-pub use definition::{BoxedToolExecutor, ToolConfig, ToolExecutionFuture, ToolExecutorTrait};
+pub use definition::{
+    BoxedToolExecutor, MayChange, ToolConfig, ToolExecutionFuture, ToolExecutorTrait,
+};
 pub use error::{ToolError, ToolErrorKind};
 pub use output::ToolOutput;
 pub use plan::{

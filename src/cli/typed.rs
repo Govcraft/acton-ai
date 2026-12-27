@@ -26,14 +26,17 @@ pub(crate) struct Typed {
     earlier: Option<PathBuf>,
 }
 
+/// The folder of the typed messages of the database at `db_path`.
+pub(super) fn directory(db_path: impl AsRef<Path>) -> PathBuf {
+    super::chat_records::beside(db_path).join("typed")
+}
+
 impl Typed {
     /// The files of the session `name`, whose conversation is `id`, in the
     /// database at `db_path`.
     pub(crate) fn of(db_path: impl AsRef<Path>, id: &ConversationId, name: &str) -> Self {
         Self {
-            file: super::chat_records::beside(db_path)
-                .join("typed")
-                .join(format!("{id}.txt")),
+            file: directory(db_path).join(format!("{id}.txt")),
             earlier: dirs::data_dir().map(|data| {
                 data.join("acton-ai")
                     .join("history")
