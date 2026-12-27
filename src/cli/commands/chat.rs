@@ -554,9 +554,7 @@ pub async fn execute<'a>(
                     facts: crate::cli::chat_ui::Facts {
                         session: open.opened.session.name.clone(),
                         provider: open.provider.clone(),
-                        model: rt
-                            .ai
-                            .provider_model(&open.provider)
+                        model: crate::cli::chat_ui::who_answers(&rt.ai, &open.provider)
                             .unwrap_or_else(|| open.provider.clone()),
                         safety: crate::cli::chat_ui::safety_summary(
                             rt.ai.sandbox_config().is_some(),

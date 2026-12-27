@@ -203,7 +203,11 @@ impl AtLaunch {
             folder.is_some_and(|folder| folder != skills && folder.starts_with(&skills))
         };
         let works_on = |skill: &Path| {
-            let skill = acton_sandbox::resolved(skill);
+            let mut skill = acton_sandbox::resolved(skill);
+            // Where a skill's own file lies is its folder.
+            if skill.ends_with("SKILL.md") {
+                skill.pop();
+            }
             folder.is_some_and(|folder| folder.starts_with(&skill))
         };
         let mut places = Vec::new();

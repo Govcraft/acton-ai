@@ -58,6 +58,7 @@ use crate::conversation::Conversation;
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::messages::Message;
+use crate::providers::ProviderInfo;
 use crate::session::back::WentBack;
 use crate::session::chat::{Clear, CLOSE_LIMIT};
 use crate::session::note::NewPlace;
@@ -810,6 +811,18 @@ fn print_last(last: &LastExchange, theme: &Theme) {
     }
 }
 
+/// The model that `provider` serves, for the bottom row. The provider is
+/// named too when another one serves a model of that name.
+pub(crate) fn who_answers(ai: &ActonAI, provider: &str) -> Option<String> {
+    let model = ai.provider_model(provider)?;
+    let same = |one: &ProviderInfo| one.model == model && one.name != provider;
+    Some(if ai.providers().iter().any(same) {
+        format!("{model} from {provider}")
+    } else {
+        model
+    })
+}
+
 fn print_history(messages: &[Message], theme: &Theme) {
     if messages.is_empty() {
         println!("{}(no messages yet){}", theme.dim_open, theme.dim_close);
@@ -821,7 +834,7 @@ fn print_history(messages: &[Message], theme: &Theme) {
             dim = theme.dim_open,
             reset = theme.dim_close,
             role = msg.role,
-            text = preview(&msg.content.to_transcript(), 400),
+            text = preview(live::typed_in(&msg.content.to_transcript()), 400),
         );
     }
 }

@@ -73,11 +73,15 @@ pub(crate) fn own_folder() -> Option<PathBuf> {
     Some(dirs::home_dir()?.join(".agents").join("skills"))
 }
 
-/// The skills in `folder` that are only linked there and lie somewhere else.
+/// The skills in `folder` that are only linked there and lie somewhere else:
+/// the link to a skill's folder, or to its `SKILL.md` alone.
 pub(crate) fn linked_in(folder: &Path) -> Vec<PathBuf> {
     let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
-    let linked = entries.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_symlink()));
-    linked.map(|entry| entry.path()).collect()
+    let paths = entries.map(|entry| match entry.file_type() {
+        Ok(kind) if kind.is_dir() => entry.path().join(SKILL_FILE),
+        _ => entry.path(),
+    });
+    paths.filter(|path| path.is_symlink()).collect()
 }
 
 /// Which folders to read skills from, besides the paths an application is

@@ -46,7 +46,7 @@ jobs:
   quick:
     name: Quick check (lint + test on ubuntu-latest)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:

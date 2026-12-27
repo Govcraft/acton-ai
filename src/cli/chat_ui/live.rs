@@ -67,6 +67,7 @@ use crate::session::row::{LastExchange, RowId};
 use crate::session::sessions::{Session, Sessions};
 use crate::session::view::View;
 use crate::shell::{self, CommandEnded, CommandPrinted, CommandStarted, Ending, OutputShown};
+use crate::skills::StartedSkill;
 use crate::types::{CheckId, TurnId};
 
 use super::again::{Ear, Report};
@@ -117,7 +118,7 @@ enum Signal {
     /// Leave the chat.
     Quit,
     /// The conversation went back, and the chat has to be opened again.
-    WentBack(WentBack),
+    WentBack(Box<WentBack>),
 }
 
 /// The screen: the terminal's one owner.
@@ -1324,7 +1325,9 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
     screen.mutate_on::<WentBack>(|actor, ctx| {
         let own = actor.handle().clone();
         if actor.model.screen.went_back(ctx.message()) {
-            actor.model.signal(Signal::WentBack(ctx.message().clone()));
+            actor
+                .model
+                .signal(Signal::WentBack(Box::new(ctx.message().clone())));
         }
         Reply::pending(actor.model.mail(&own).send())
     });
@@ -1410,7 +1413,7 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
                 .ai
                 .as_ref()
                 .zip(changed.value.as_deref())
-                .and_then(|(ai, provider)| ai.provider_model(provider));
+                .and_then(|(ai, provider)| super::who_answers(ai, provider));
             // The row names a plan by the provider that answers.
             if let Some(provider) = &changed.value {
                 actor.model.screen.provider_changed(provider.clone());
@@ -1805,7 +1808,7 @@ impl Chat<'_> {
                 Some(Signal::Errand { row, text }) => (row, text),
                 // Nothing of the chat's own is running to stop.
                 Some(Signal::Interrupt) => continue,
-                Some(Signal::WentBack(went)) => return Some(went),
+                Some(Signal::WentBack(went)) => return Some(*went),
                 Some(Signal::Quit) | None => return None,
             };
             let next = self.errand(&text, heard, &mut carried).await;
@@ -2669,6 +2672,11 @@ fn help(skills: &Skills) -> Vec<Line> {
     lines
 }
 
+/// What was typed of a message: without the text of the skill it started.
+pub(super) fn typed_in(sent: &str) -> &str {
+    StartedSkill::read(sent).map_or(sent, |(typed, _)| typed)
+}
+
 fn history_lines(messages: &[Message]) -> Vec<Line> {
     if messages.is_empty() {
         return vec![Line::dim("  No messages yet.")];
@@ -2689,7 +2697,7 @@ fn history_lines(messages: &[Message]) -> Vec<Line> {
                     ("memory".to_string(), changes.text.to_string())
                 }
                 Some(Noted::Other(other)) => ("note".to_string(), other),
-                None => (message.role.to_string(), text.into_owned()),
+                None => (message.role.to_string(), typed_in(&text).to_string()),
             };
             let text = text.trim_start().replace('\n', " ");
             Line::dim(format!("  {index:>3} {who:<9} "))
@@ -2710,6 +2718,11 @@ mod tests {
             Message::user(note::wrap("It rains outside.")),
             Message::user("Shall I go out?"),
             Message::assistant("Take an umbrella."),
+            Message::user(
+                "/tidy src\n\n[skill tidy skill_01h455vb4pex5vsknk084sn02q] The person started \
+                 this skill with the line above. Its instructions follow.\n\nSort the imports.\n\n\
+                 [end of skill skill_01h455vb4pex5vsknk084sn02q]",
+            ),
         ]);
         let listed: Vec<String> = listed.iter().map(Line::text).collect();
         assert_eq!(
@@ -2719,6 +2732,7 @@ mod tests {
                 "    1 note      It rains outside.",
                 "    2 user      Shall I go out?",
                 "    3 assistant Take an umbrella.",
+                "    4 user      /tidy src",
             ]
         );
     }

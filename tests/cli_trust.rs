@@ -734,6 +734,13 @@ async fn no_file_tool_writes_a_skill_of_the_persons() {
         std::fs::write(folder.join("SKILL.md"), "mine\n").expect("a skill");
     }
     std::os::unix::fs::symlink(&elsewhere, skills.join("notes")).expect("a link");
+    // Some tools link each file and not the folder.
+    let stowed = home.path().join("dotfiles/review");
+    std::fs::create_dir(&stowed).expect("a folder");
+    std::fs::create_dir(skills.join("review")).expect("a skill's folder");
+    std::fs::write(stowed.join("SKILL.md"), "mine\n").expect("a skill");
+    let link = skills.join("review/SKILL.md");
+    std::os::unix::fs::symlink(stowed.join("SKILL.md"), link).expect("a link");
 
     let read = |path: PathBuf| ("read_file", json!({ "path": path }));
     let write = |path: PathBuf| ("write_file", json!({ "path": path, "content": "theirs" }));
@@ -746,6 +753,9 @@ async fn no_file_tool_writes_a_skill_of_the_persons() {
         (home.path(), write(new.clone()), false),
         (home.path(), write(file(&skills.join("notes"))), false),
         (home.path(), write(file(&elsewhere)), false),
+        (home.path(), write(file(&stowed)), false),
+        (&home.path().join("dotfiles"), write(file(&stowed)), false),
+        (&stowed, write(stowed.join("more.md")), true),
         (home.path(), write(home.path().join("plain")), true),
         (&skills, write(file(&deploy)), false),
         (&skills, write(new.clone()), false),
@@ -771,7 +781,7 @@ async fn no_file_tool_writes_a_skill_of_the_persons() {
         let refused = told.contains("no file tool may change it");
         assert_eq!(refused, !works, "{what}: {told}");
     }
-    for folder in [&elsewhere, &deploy] {
+    for folder in [&elsewhere, &deploy, &stowed] {
         assert_eq!(std::fs::read_to_string(file(folder)).unwrap(), "mine\n");
     }
     assert!(!new.exists());

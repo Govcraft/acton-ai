@@ -2724,7 +2724,8 @@ impl Screen {
     }
 
     fn status_row(&self, room: usize, now: Instant) -> Line {
-        if let Some(row) = self.chats.status_row(self.spin) {
+        let chats = self.chats.status_row(self.spin);
+        if let Some(row) = chats.filter(|_| self.asking.is_empty()) {
             return row;
         }
         if let Some(command) = &self.command {

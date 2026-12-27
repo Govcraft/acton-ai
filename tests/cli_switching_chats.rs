@@ -528,3 +528,20 @@ async fn a_message_of_another_chat_is_found_by_its_letters_and_sent_on_a_second_
     assert!(sent(&server, 1).contains("ship the blue boat"));
     assert!(!sent(&server, 1).contains("First answer."));
 }
+
+#[tokio::test]
+async fn the_bottom_row_names_the_provider_when_two_serve_the_same_model() {
+    let server = MockServer::start(Vec::new()).await;
+    let (_scratch, dir) = project(&server);
+    let twin = format!("\n{}", server.provider_toml("twin", "scripted"));
+    configure(&server, &dir, "local", &twin);
+    let drawn = on_a_terminal(
+        chat(&dir, "pinned", "saved"),
+        &[
+            (&["scripted from local"], Then::Enter("/model twin")),
+            (&["scripted from twin"], CTRL_D),
+        ],
+    )
+    .await;
+    assert!(words(&drawn).contains("from twin"));
+}
