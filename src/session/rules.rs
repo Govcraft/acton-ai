@@ -22,6 +22,7 @@ use crate::policy::Refused;
 use crate::shell::command_in;
 use crate::types::TurnId;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Something that happened.
@@ -364,6 +365,9 @@ struct LiveTurn {
     turn: TurnId,
     text: String,
     tools: Vec<Arc<Tool>>,
+    /// Who let calls run that are not known to have started: the desk's
+    /// news and the engine's come by different ways.
+    early: HashMap<String, Consent>,
     added: Vec<Added>,
     step: Step,
     since: EventTime,
@@ -383,9 +387,23 @@ impl LiveTurn {
     /// Notes who let the newest call of this name run, or did not.
     fn consented(&mut self, call: &str, consent: impl FnOnce(Consent) -> Consent) {
         let named = self.tools.iter_mut().rev().find(|tool| tool.call == call);
-        if let Some(tool) = named.map(Arc::make_mut) {
-            tool.consent = consent(tool.consent);
+        let so_far = match named.map(Arc::make_mut) {
+            Some(tool) => &mut tool.consent,
+            None => self
+                .early
+                .entry(call.to_string())
+                .or_insert(Consent::NotAsked),
+        };
+        *so_far = consent(*so_far);
+    }
+
+    /// Adds a call the engine started.
+    fn started(&mut self, mut tool: Tool) {
+        tool.at = self.text.len();
+        if let Some(consent) = self.early.remove(&tool.call) {
+            tool.consent = consent;
         }
+        self.tools.push(Arc::new(tool));
     }
 
     fn wrote(&mut self, text: &str) {
@@ -489,6 +507,7 @@ impl Rules {
                 turn: turn.turn,
                 text: turn.text.to_string(),
                 tools: turn.tools.to_vec(),
+                early: HashMap::new(),
                 added: turn.added.to_vec(),
                 step: Step::Stopping,
                 since: turn.since,
@@ -627,9 +646,7 @@ impl Rules {
                 arguments,
             } => {
                 if let Some(live) = self.live(&turn) {
-                    let mut tool = Tool::new(call, name, arguments, Consent::NotAsked);
-                    tool.at = live.text.len();
-                    live.tools.push(Arc::new(tool));
+                    live.started(Tool::new(call, name, arguments, Consent::NotAsked));
                 }
             }
             Event::ToolEnded {
@@ -801,6 +818,7 @@ impl Rules {
             turn: turn.clone(),
             text: String::new(),
             tools: Vec::new(),
+            early: HashMap::new(),
             added: Vec::new(),
             step: Step::Sending,
             since: at,

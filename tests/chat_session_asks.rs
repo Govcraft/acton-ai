@@ -160,7 +160,14 @@ async fn a_call_waits_for_a_yes_and_the_first_answer_counts() {
 
     let open = asked(&session).await;
     // It is one of the calls the running answer shows.
-    let shown = session.view().turn.expect("it runs").tools[0].call.clone();
+    let started = |view: &View| {
+        view.turn
+            .as_ref()
+            .is_some_and(|turn| !turn.tools.is_empty())
+    };
+    let shown = once(&session, started).await.turn.expect("it runs").tools[0]
+        .call
+        .clone();
     assert_eq!((open.tool.as_str(), &open.call), ("change", &shown));
     assert_eq!(*open.arguments, json!({"to": "blue"}));
     assert_eq!(open.agent, None);

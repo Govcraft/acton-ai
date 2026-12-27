@@ -641,6 +641,23 @@ fn an_answer_says_who_let_each_of_its_calls_run() {
 }
 
 #[test]
+fn who_let_a_call_run_may_be_heard_before_that_it_started() {
+    let mut rules = Rules::default();
+    let (_, effects) = submit(&mut rules, "one");
+    let (turn, ..) = asked(&effects);
+    decided(&mut rules, &turn, "a", DecidedBy::PersonAlways);
+    call_asked(&mut rules, &turn, 1, "b");
+    answers(&mut rules, 1, Answers::No);
+    for call in ["a", "b", "c"] {
+        started(&mut rules, &turn, call);
+    }
+    let live = rules.view().turn.expect("it runs");
+    let consents: Vec<_> = live.tools.iter().map(|tool| tool.consent).collect();
+    let expected = [Consent::AlwaysAllowed, Consent::Declined, Consent::NotAsked];
+    assert_eq!(consents, expected);
+}
+
+#[test]
 fn a_turn_that_is_being_stopped_asks_nothing() {
     let mut rules = Rules::default();
     let (_, effects) = submit(&mut rules, "one");
