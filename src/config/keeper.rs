@@ -974,6 +974,10 @@ impl ConfigKeeper {
                 (None, None) => true,
                 _ => false,
             };
+            if is_so && self.awaits_start(&key) && outstanding.contains(&key) {
+                next_start.push(key);
+                continue;
+            }
             if is_so {
                 // Saved elsewhere at the value this run has already.
                 self.this_run.retain(|one| !one.starts_with(&key));
@@ -1073,6 +1077,20 @@ impl ConfigKeeper {
             .and_then(|text| crate::config::from_str(&text).ok())
             .or_else(|| crate::config::from_str(&self.launched).ok())
             .unwrap_or_default()
+    }
+
+    /// Whether what is held of `key` is no more than saved for the next
+    /// start: no actor takes it while this runtime runs, and it started
+    /// with another value.
+    fn awaits_start(&self, key: &[String]) -> bool {
+        let table = |text: &str| text.parse::<toml::Table>().unwrap_or_default();
+        let (launched, held) = (table(&self.launched), table(&self.text));
+        !self.follows(key)
+            && match (list::lookup(&launched, key), list::lookup(&held, key)) {
+                (Some(was), Some(is)) => !list::same(was, is),
+                (None, None) => false,
+                _ => true,
+            }
     }
 
     /// Whether an actor of this runtime takes a new value of `key` while
@@ -1398,6 +1416,13 @@ impl ConfigKeeper {
     /// Lets go of what waited from an edit to the file and is in force by
     /// now, and says what is left when there was any.
     fn settle(&mut self) -> Option<ConfigReloaded> {
+        let still: BTreeSet<Vec<String>> = self
+            .following
+            .iter()
+            .flat_map(|following| &following.next_start)
+            .filter(|key| self.awaits_start(key))
+            .cloned()
+            .collect();
         let following = self.following.as_mut()?;
         let table = |text: &str| text.parse::<toml::Table>().unwrap_or_default();
         let (file, run) = (table(&following.known), table(&self.text));
@@ -1407,7 +1432,9 @@ impl ConfigKeeper {
             _ => true,
         };
         let before = following.next_start.len() + following.held.len();
-        following.next_start.retain(waits);
+        following
+            .next_start
+            .retain(|key| still.contains(key) || waits(key));
         following.held.retain(|one| waits(&one.key));
         (following.next_start.len() + following.held.len() < before).then(|| ConfigReloaded {
             revision: self.revision,
@@ -3341,6 +3368,16 @@ plan = 1000
         assert_eq!(left.taken, Vec::<Vec<String>>::new());
         assert_eq!(left.next_start, told.next_start);
         assert_eq!(left.held, told.held[1..]);
+
+        // A model still waits for the next start once the person saves it
+        // here too. Nothing in the run uses it before.
+        let model = SettingChange::set(["providers", "local", "model"], "gemma-next");
+        save(&keeper, [model]).await;
+        assert!(matches!(hears.recv().await, Some(Said::Changed(_))));
+        put(&file, &edited.replace("plan = 9000", "plan = 1000"));
+        assert!(matches!(hears.recv().await, Some(Said::Changed(_))));
+        let left = reloaded(&mut hears).await;
+        assert_eq!(left.next_start, told.next_start);
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
