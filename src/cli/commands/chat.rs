@@ -386,6 +386,11 @@ pub async fn execute<'a>(
     } else {
         Source::Because("this project".to_string())
     };
+    let last = if interactive && !output.is_quiet() {
+        chat_session::last_exchange(&opened, &store).await
+    } else {
+        None
+    };
     // Each turn is saved for its own place behind these.
     let rows_before = opened.session.message_count;
     let saved = opened.saved();
@@ -907,6 +912,7 @@ pub async fn execute<'a>(
                 },
                 memory: project_memory.clone(),
                 notify: defaults.notify.unwrap_or(true),
+                last,
                 agents,
                 records,
                 changes,

@@ -439,6 +439,7 @@ for row in chat.rows(&store).await?.iter() {
 - What the person added while the turn ran is in `answer.added`, with its place in the text.
 - A tool call that was refused says why in `tool.refused`, with the words the person gave.
 - The rows are data. How a stopped answer or a missing one is worded is up to you.
+- A front end that does not draw the whole chat again can show where it stopped: `session::row::last_exchange(&rows)` gives the last question with all that came after it, and how many questions and answers come before.
 
 ### What a turn's tools returned
 
