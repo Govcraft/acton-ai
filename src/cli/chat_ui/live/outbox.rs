@@ -16,6 +16,7 @@ use super::super::slash::{self, SlashAction};
 use super::super::text::Line;
 use super::{refused, room_for_output, word_about, AboutPictures, Arrived, LiveScreen, Refused};
 use crate::input::Goes;
+use crate::messages::Image;
 use crate::session::chat::{Submit, Submitted};
 use crate::session::errand::Errand;
 use crate::session::row::{Question, RowId};
@@ -27,6 +28,8 @@ use crate::shell;
 #[acton_message]
 pub(super) struct Entered {
     pub(super) text: String,
+    /// The copied pictures that go with it.
+    pub(super) copied: Vec<Image>,
     /// The columns and rows there are for what a command prints.
     pub(super) room: (u16, u16),
 }
@@ -77,7 +80,7 @@ impl Outbox {
 
 impl Way {
     async fn send(&self, entered: Entered) {
-        let Entered { text, room } = entered;
+        let Entered { text, copied, room } = entered;
         // What reaches this point was entered in the input box, by keys or
         // by a paste. Nothing the model or a tool wrote, and nothing read
         // back from a stored session, is ever looked at for a command to
@@ -85,7 +88,7 @@ impl Way {
         let command = shell::command_in(&text);
         if command.is_some_and(str::is_empty) {
             let why = "  Type the command after the !, as in !git status.";
-            return self.say_why(None, Line::dim(why)).await;
+            return self.say_why(None, Line::dim(why), copied).await;
         }
         // One may have been added or changed since the last look.
         if text.trim_start().starts_with('/') {
@@ -97,11 +100,11 @@ impl Way {
             let said = word_about(&self.screen, question).await;
             if let Some(note) = self.skills.answered(shown, said).await {
                 let why = Line::dim(format!("  Not sent: {note}"));
-                return self.say_why(None, why).await;
+                return self.say_why(None, why, copied).await;
             }
             if said != Said::Use {
                 let why = Line::dim(format!("  Not sent, because {called} is not used."));
-                return self.say_why(None, why).await;
+                return self.say_why(None, why, copied).await;
             }
         }
         let started = self.skills.started(text.trim());
@@ -113,13 +116,13 @@ impl Way {
                 Some(chat) => chat.ask(errand).await.ok(),
                 None => None,
             };
-            return self.heard(row, answer).await;
+            return self.heard(row, answer, copied).await;
         }
         let (mut said, mut about) = if command.is_some() {
-            (Question::new(text.as_str()), Vec::new())
+            let asked = Question::new(text.as_str());
+            (asked.with_images(copied.clone()), Vec::new())
         } else {
-            let (content, about) = pictures::prepared(Some(&self.files), text.trim()).await;
-            (Question::from(&content), about)
+            pictures::prepared(Some(&self.files), text.trim(), &copied).await
         };
         if started.is_some() {
             let caution = self.skills.caution(text.trim());
@@ -149,12 +152,12 @@ impl Way {
             Some(chat) => chat.ask(submit).await.ok(),
             None => None,
         };
-        self.heard(row, answer).await;
+        self.heard(row, answer, copied).await;
     }
 
     /// Says why the chat did not take it. It is among what was typed, one
     /// key away.
-    async fn heard(&self, row: RowId, answer: Option<Submitted>) {
+    async fn heard(&self, row: RowId, answer: Option<Submitted>, copied: Vec<Image>) {
         let why = match answer.map(|answer| answer.refused) {
             Some(None | Some(Refusal::Empty)) => return,
             Some(Some(Refusal::Image(why))) => why.to_string(),
@@ -162,20 +165,21 @@ impl Way {
             Some(Some(_)) => "the chat is closing".to_string(),
             None => "the chat did not answer".to_string(),
         };
-        self.say_why(Some(row), refused(format!("Not sent: {why}.")))
+        self.say_why(Some(row), refused(format!("Not sent: {why}.")), copied)
             .await;
     }
 
-    async fn say_why(&self, row: Option<RowId>, why: Line) {
+    /// The copied pictures go back beside the box: they are nowhere else.
+    async fn say_why(&self, row: Option<RowId>, why: Line, copied: Vec<Image>) {
         let lines = vec![why];
-        self.screen.send(Refused { row, lines }).await;
+        self.screen.send(Refused { row, lines, copied }).await;
     }
 }
 
 impl LiveScreen {
     /// Where a command's output is laid out for: the window as it is now.
-    pub(super) fn entered(text: String) -> Entered {
+    pub(super) fn entered(text: String, copied: Vec<Image>) -> Entered {
         let room = room_for_output();
-        Entered { text, room }
+        Entered { text, copied, room }
     }
 }

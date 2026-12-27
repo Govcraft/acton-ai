@@ -14,6 +14,7 @@ pub mod banner;
 mod calling;
 pub(crate) mod chats;
 pub(crate) mod chats_view;
+mod clipboard;
 pub(crate) mod composer;
 mod context;
 mod editor;
@@ -42,23 +43,26 @@ mod viewer;
 
 pub(crate) use agents_md::{left_out, AgentsDesk};
 pub(crate) use back_view::outcome_lines;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 pub(crate) use text::printable;
 
 use acton_reactive::prelude::*;
+use futures::FutureExt as _;
 use reedline::{DefaultPrompt, DefaultPromptSegment, Signal};
 
 use crate::approval::desk::Guard;
 use crate::cli::settings::keeper::{AttachChat, Confirm, Look, Outcome, Pending, Withdraw};
 use crate::cli::settings::Id;
+use crate::cli::stopping::{chat_is_ended, CHAT_SAVES_WITHIN};
 use crate::cli::typed::ChatTyped;
 use crate::config::conversation::ConversationSettings;
 use crate::conversation::Conversation;
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
-use crate::messages::Message;
+use crate::messages::{Image, Message};
 use crate::providers::ProviderInfo;
 use crate::session::back::WentBack;
 use crate::session::broke_off::Unfinished;
@@ -70,6 +74,7 @@ use crate::session::sessions::{OpenSession, Sessions};
 use crate::session::view::View;
 
 use self::chats::{Another, TakeAnother};
+use self::clipboard::{Clipboard, CopiedRead, NoPicture, ReadCopied, ANSWERS};
 use self::line::{Ask, LineChats, Next, Turns};
 pub use self::screen::Facts;
 use self::screen::{GO_AHEAD, NO_PLAN};
@@ -122,6 +127,9 @@ pub struct RunOptions {
 pub(crate) enum Left {
     /// It is over.
     Over,
+    /// They did not: a signal ended the program, or the terminal is gone.
+    /// Nothing can be printed.
+    CutOff,
     /// The conversation went back, and the chat goes on as another one under
     /// the same name. Open that again.
     WentBack {
@@ -359,7 +367,18 @@ pub(crate) async fn run(
 
     let theme = Theme::resolve();
     let mut runtime = ai.runtime().clone();
-    let turns = Turns::start(&mut runtime, &session, &theme, render_markdown, &agents).await;
+    // A signal ends the chat also while it waits for the person or the model.
+    let signal = chat_is_ended().boxed().shared();
+    let ends = signal.clone();
+    let turns = Turns::start(
+        &mut runtime,
+        &session,
+        &theme,
+        render_markdown,
+        &agents,
+        ends,
+    )
+    .await;
 
     let (typed, earlier) = typed.unzip();
     let earlier = earlier.unwrap_or_default();
@@ -378,9 +397,13 @@ pub(crate) async fn run(
     }
     let mut others = LineChats::start(&mut runtime, others).await;
 
+    let clipboard = Clipboard::start(&mut runtime).await;
+    // The copied pictures that go with the next message.
+    let mut copied: Vec<Image> = Vec::new();
+
     // Asked before anything is written, so that the first message goes out
     // with what the person decided.
-    turns.settle_files().await;
+    unless(signal.clone(), turns.settle_files()).await;
 
     // A change to a setting that waits for the person to type its word.
     let mut awaiting_word: Option<Pending> = None;
@@ -397,8 +420,12 @@ pub(crate) async fn run(
             let typed_ahead = stayed && crossterm::event::poll(Duration::ZERO).unwrap_or(false);
             let sig = editor.read_line(&prompt);
             (editor, sig, typed_ahead)
-        })
-        .await;
+        });
+        let Some(read) = unless(signal.clone(), read).await else {
+            // The editor still reads, so it does not put this back.
+            let _ = crossterm::terminal::disable_raw_mode();
+            break Ok(());
+        };
 
         let (returned, sig) = match read {
             Ok((editor, sig, typed_ahead)) => {
@@ -454,10 +481,11 @@ pub(crate) async fn run(
             }
             continue;
         }
-        if trimmed.is_empty() {
+        // Copied pictures can go without a word.
+        if trimmed.is_empty() && copied.is_empty() {
             continue;
         }
-        if let Some(typed) = &typed {
+        if let Some(typed) = typed.as_ref().filter(|_| !trimmed.is_empty()) {
             typed.keep(trimmed).await;
         }
 
@@ -515,7 +543,8 @@ pub(crate) async fn run(
                 );
             }
             slash::SlashAction::NotSlash => {
-                if turns.take(Ask::New(Question::new(trimmed))).await == Next::Exit {
+                let asked = Question::new(trimmed).with_images(std::mem::take(&mut copied));
+                if turns.take(Ask::New(asked)).await == Next::Exit {
                     break Ok(());
                 }
             }
@@ -570,7 +599,8 @@ pub(crate) async fn run(
                     continue;
                 }
                 if !message.is_empty() {
-                    if turns.take(Ask::New(Question::new(message))).await == Next::Exit {
+                    let asked = Question::new(message).with_images(std::mem::take(&mut copied));
+                    if turns.take(Ask::New(asked)).await == Next::Exit {
                         break Ok(());
                     }
                 } else if on {
@@ -590,12 +620,32 @@ pub(crate) async fn run(
                 };
                 if session.view().guard != Guard::PlanFirst {
                     println!("({NO_PLAN})");
-                } else if turns.guard(guard).await
-                    && turns.take(Ask::New(Question::new(GO_AHEAD))).await == Next::Exit
-                {
-                    break Ok(());
+                } else if turns.guard(guard).await {
+                    let asked = Question::new(GO_AHEAD).with_images(std::mem::take(&mut copied));
+                    if turns.take(Ask::New(asked)).await == Next::Exit {
+                        break Ok(());
+                    }
                 }
             }
+            slash::SlashAction::Paste("") => {
+                let read = clipboard.ask_with_timeout(ReadCopied, ANSWERS).await;
+                match read.map_or(Err(NoPicture::TookTooLong), |CopiedRead(found)| found) {
+                    Ok(picture) => {
+                        let said = picture.line().text();
+                        println!(
+                            "{}{said} · goes with your next message{}",
+                            theme.dim_open, theme.dim_close
+                        );
+                        copied.push(picture.image);
+                    }
+                    Err(why) => println!("({})", why.said().trim_end_matches('.')),
+                }
+            }
+            slash::SlashAction::Paste("none") => {
+                copied.clear();
+                println!("(no picture goes with your next message)");
+            }
+            slash::SlashAction::Paste(_) => println!("{}", slash::PASTE_USAGE),
             slash::SlashAction::Sessions("") => others.list().await,
             action @ (slash::SlashAction::Sessions(_) | slash::SlashAction::New) => {
                 let which = match action {
@@ -649,7 +699,7 @@ pub(crate) async fn run(
                 if let Some(caution) = skills.caution(trimmed) {
                     println!("{}{caution}{}", theme.dim_open, theme.dim_close);
                 }
-                let mut asked = Question::new(trimmed);
+                let mut asked = Question::new(trimmed).with_images(std::mem::take(&mut copied));
                 asked.skill = started.map(Arc::new);
                 if turns.take(Ask::New(asked)).await == Next::Exit {
                     break Ok(());
@@ -665,14 +715,45 @@ pub(crate) async fn run(
         }
     };
 
+    let is_cut_off = signal.now_or_never().is_some();
     turns.stop().await;
+    let _ = clipboard.stop().await;
     if let Some(typed) = typed {
         typed.stop().await;
     }
-    let last = session.close(CLOSE_LIMIT).await;
+    let last = if is_cut_off {
+        session.cut_off(CHAT_SAVES_WITHIN).await
+    } else {
+        session.close(CLOSE_LIMIT).await
+    };
     drop(presence);
+    if is_cut_off {
+        return Ok(was_cut_off(others.handle(), &last).await);
+    }
     result?;
     left(others.handle(), &last).await
+}
+
+/// What `work` comes to, or `None` when `signal` comes first.
+async fn unless<T>(signal: impl Future<Output = ()>, work: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = signal => None,
+        done = work => Some(done),
+    }
+}
+
+/// The end of a chat that a signal or a lost terminal ended and that closed
+/// as `last`. Stops `others`.
+///
+/// Nothing is printed, because there may be no terminal to print on. What
+/// was not saved is in the log.
+async fn was_cut_off(others: &ActorHandle, last: &View) -> Left {
+    let _ = others.stop().await;
+    if let Some(why) = not_saved(last) {
+        tracing::error!(%why, "the chat was cut off");
+    }
+    Left::CutOff
 }
 
 /// How the chat was left that closed as `last`: for the one that `others`

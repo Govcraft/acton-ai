@@ -512,6 +512,8 @@ pub async fn execute<'a>(
             } else {
                 crate::session::row::last_exchange(&open.rows)
             };
+            // A signal ended the chat, and there may be no terminal any more.
+            let mut is_cut_off = false;
             let run_result = loop {
                 let approval = approval_now().await;
                 let chat = {
@@ -601,6 +603,10 @@ pub async fn execute<'a>(
                 let (went, settings) = match left {
                     Ok(Left::WentBack { went, settings }) => (went, settings),
                     Ok(Left::Over) => break Ok(()),
+                    Ok(Left::CutOff) => {
+                        is_cut_off = true;
+                        break Ok(());
+                    }
                     Ok(Left::ForAnother { chat, place, lost }) => {
                         let left = &open.opened.session.name;
                         if let Err(error) = chat_session::touch(&store, left).await {
@@ -661,6 +667,8 @@ pub async fn execute<'a>(
                 // Every turn is saved as it completes. The session's
                 // last-used time is that of the clean exit.
                 chat_session::touch(&store, &open.opened.session.name).await?;
+            }
+            if run_result.is_ok() && !is_cut_off {
                 crate::cli::chat_ui::banner::print_exit_summary(
                     &open.opened.session.name,
                     history_len,
@@ -671,7 +679,7 @@ pub async fn execute<'a>(
             // Warnings logged while the chat owned the terminal were kept
             // out of it. Say where they went.
             let logged = crate::cli::runtime::diverted_log_lines();
-            if logged > 0 && !output.is_quiet() {
+            if logged > 0 && !output.is_quiet() && !is_cut_off {
                 if let Some(path) = crate::cli::runtime::diverted_log_path() {
                     eprintln!(
                         "{}{logged} log {} written to {}{}",

@@ -1,32 +1,43 @@
-//! The pictures a message names with `@`: they go along with it, and the
-//! person is told of any that did not or that the model was not shown.
+//! The pictures of a message, copied ones and those it names with `@`: they
+//! go along with it, and the person is told of any that did not or that the
+//! model was not shown.
 
 use acton_reactive::prelude::*;
 use std::time::Duration;
 
 use super::text::Line;
-use crate::mention::{LeftOut, MessagePrepared, PrepareMessage, WhyLeftOut};
-use crate::messages::Content;
+use crate::mention::{Attached, LeftOut, MessagePrepared, PrepareMessage, WhyLeftOut};
+use crate::messages::Image;
 use crate::prompt::ImagesLeftOut;
+use crate::session::row::Question;
 
 /// How long reading the pictures may take. Past it the message goes out as
 /// text, so a disk that does not answer does not hold the chat.
 const READING: Duration = Duration::from_secs(10);
 
 /// `text` as it is sent, with what to say about it.
-pub(super) async fn prepared(files: Option<&ActorHandle>, text: &str) -> (Content, Vec<Line>) {
+pub(super) async fn prepared(
+    files: Option<&ActorHandle>,
+    text: &str,
+    copied: &[Image],
+) -> (Question, Vec<Line>) {
+    let as_it_is = Question::new(text).with_images(copied.to_vec());
     // Most messages name nothing, and nobody is asked about those.
     let Some(files) = files.filter(|_| text.contains('@')) else {
-        return (text.into(), Vec::new());
+        return (as_it_is, Vec::new());
     };
-    let question = PrepareMessage::new(text);
+    let copied = copied.iter().cloned().map(Attached::Image);
+    let question = copied.fold(PrepareMessage::new(text), PrepareMessage::attach);
     match files.ask_with_timeout(question, READING).await {
         Ok(MessagePrepared {
             content, left_out, ..
-        }) => (content, left_out.iter().map(not_sent).collect()),
+        }) => (
+            Question::from(&content),
+            left_out.iter().map(not_sent).collect(),
+        ),
         Err(error) => {
             let said = format!("  Any pictures it names were not sent: {error}");
-            (text.into(), vec![Line::dim(said)])
+            (as_it_is, vec![Line::dim(said)])
         }
     }
 }
@@ -78,8 +89,8 @@ pub(super) fn answered_without(left_out: &ImagesLeftOut) -> Option<Line> {
 mod tests {
     use super::*;
     use crate::actor_host::ActorHost;
+    use crate::cli::chat_ui::clipboard::tests::copied;
     use crate::mention::{ProjectFiles, ProjectFilesConfig};
-    use crate::messages::Image;
 
     const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
@@ -101,10 +112,17 @@ mod tests {
         let files = ProjectFiles::start(&mut runtime, config).await;
 
         let text = "compare @shot.png with @fake.png";
-        let (content, said) = prepared(Some(&files), text).await;
-        assert_eq!(content.to_text(), text);
-        let names: Vec<_> = content.images().map(|image| image.name.clone()).collect();
-        assert_eq!(names, [Some("shot.png".to_string())]);
+        let copied = [copied("copied picture").image];
+        let (asked, said) = prepared(Some(&files), text, &copied).await;
+        assert_eq!(&*asked.text, text);
+        let names: Vec<_> = asked
+            .images
+            .iter()
+            .map(|image| image.name.clone())
+            .collect();
+        let expected = ["copied picture", "shot.png"].map(|name| Some(name.to_string()));
+        assert_eq!(names, expected);
+        assert_eq!(asked.attached(), copied);
         let said: Vec<String> = said.iter().map(Line::text).collect();
         assert_eq!(
             said,

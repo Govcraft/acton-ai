@@ -29,6 +29,9 @@ pub enum SlashAction<'a> {
     /// `/go` — yes to a plan that the model wrote as its answer. Carries
     /// what follows the command: nothing, or `ask`.
     Go(&'a str),
+    /// `/paste` — send the picture on the clipboard with the next message.
+    /// Carries what follows the command: nothing, or `none`.
+    Paste(&'a str),
     /// `/retry` — resend the previous user message.
     Retry,
     /// `/settings`, `/config` or `/options` — show or change settings.
@@ -90,6 +93,7 @@ pub fn parse(input: &str) -> SlashAction<'_> {
         "/sessions" => SlashAction::Sessions(rest),
         "/plan" => SlashAction::Plan(rest),
         "/go" => SlashAction::Go(rest),
+        "/paste" => SlashAction::Paste(rest),
         "/new" if rest.is_empty() => SlashAction::New,
         "/new" => SlashAction::TakesNothing(NEW_USAGE),
         "/back" if rest.is_empty() => SlashAction::Back,
@@ -136,6 +140,10 @@ pub const NEW_USAGE: &str = "/new starts another chat. It takes nothing after it
 
 /// What `/go` is told when it is given anything else.
 pub const GO_USAGE: &str = "/go says yes to the plan, and /go ask has each change asked about.";
+
+/// What `/paste` is told when it is given anything else.
+pub const PASTE_USAGE: &str = "/paste takes the picture on the clipboard, and /paste none takes \
+     them all out again.";
 
 /// What `/retry` is told when it is given anything.
 pub const RETRY_USAGE: &str = "/retry sends your previous message again. It takes nothing after \
@@ -184,6 +192,8 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      \x20                 or no longer. /plan MESSAGE sends the message with it\n  \
      /go               yes to a plan it wrote as its answer. /go ask has each\n  \
      \x20                 change asked about\n  \
+     /paste            send the picture on the clipboard with your next\n  \
+     \x20                 message. /paste none leaves it out again\n  \
      /sessions         change to another chat, or see which there are\n  \
      /sessions NAME    change to that one\n  \
      /new              start another chat\n  \
@@ -219,8 +229,9 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      Tab               complete a command. At a question about a call: say\n  \
      \x20                 no, and what to do instead\n  \
      Alt+Enter, Ctrl+J start a new line in the message\n  \
-     Ctrl+Z            put back the path of a picture that was dropped on\n  \
-     \x20                 the window, so that it is only text\n  \
+     Ctrl+V            send the picture on the clipboard with your message\n  \
+     Ctrl+Z            take that picture out, or put back the path of one\n  \
+     \x20                 that was dropped on the window\n  \
      Ctrl+C            stop the answer in progress\n  \
      Ctrl+O            open the whole output of a command, or all of\n  \
      \x20                 what a question is about, and close it\n  \
@@ -237,6 +248,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/back", "go back to before an earlier message"),
     ("/plan", "see a plan before anything is changed"),
     ("/go", "go ahead with the plan"),
+    ("/paste", "send the picture on the clipboard"),
     ("/sessions", "change to another chat"),
     ("/new", "start another chat"),
     ("/settings", "show the settings and change one"),

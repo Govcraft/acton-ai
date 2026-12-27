@@ -189,6 +189,8 @@ Without `--session`, `chat` opens the chat of the project it is started in and c
 
 **A turn that fails stays in the chat**, with the tool work it had done. Send the same message again, with `chat -m` as well, and the model takes it up where it stopped; the chat holds the message once. Another message follows the unanswered one, and the model reads both.
 
+**Closing the terminal keeps the answer so far.** When the window of an interactive chat is closed, its connection drops, or the system stops the program with `SIGTERM`, the chat stops its turn and saves your message, the calls that ran and the text written so far. It takes at most five seconds, and the exit code is 128 plus the signal's number. The next time you open the chat, it says that the answer was cut off. `/retry` asks again, and with your next message the model reads what happened.
+
 A chat that is opened again shows where it stopped: your last message and its answer, and how many messages came before them. Of a long message you see the start and of a long answer the end; Ctrl+O opens all of it. With `--quiet` nothing is shown.
 
 A chat that ends prints the command that resumes it, named as the program was started. A launcher script that runs the binary under another name sets `ACTON_AI_PROGRAM_NAME` to the name its user types, so the line names the launcher.
@@ -489,6 +491,23 @@ A picture goes along as a picture: a PNG, JPEG, GIF or WebP file of up to 20 MB 
 They stay in the conversation, so a model that takes pictures sees them after you change to it in `/settings`. `/retry` sends a message with the pictures it had. The line prompt, `chat -m` and `run-job` send only the path.
 
 An `@` in a `!` or `/` command, in an earlier message you brought back or in a paste opens no list until you type at it.
+
+### Paste a copied picture
+
+Copy a picture or a part of the screen, then press Ctrl+V. It stands above the box and goes with your next message:
+
+```text
+  + copied picture · 1280×800 · 340.0 kB   ctrl+z takes it out
+```
+
+- **Several pictures** can go with one message, and one can go without a word.
+- **Ctrl+Z** takes the last one out, `/paste none` all of them, and Ctrl+C empties the box with them.
+- **It stays with its message.** Take a waiting message back with the up arrow, or go back to an earlier one with `/back`, and its pictures are above the box again. Pictures that you have not sent don't come along to another chat.
+- **`/paste`** does the same as Ctrl+V. Use it where the terminal keeps Ctrl+V for itself, as Windows Terminal does, and at the line prompt.
+
+Text is pasted by the terminal, often with Ctrl+Shift+V, or Cmd+V on a Mac. The chat reads the clipboard only when you press the key or enter the command, and only for a picture. The model can't ask for it.
+
+A picture may have up to 20 MB as it is sent. Over SSH the chat runs on the other machine and can't see your clipboard, unless you forward X11 (`ssh -X`). Copy the file to that machine and name it with `@`. A build without the feature `pictures` can't read the clipboard either.
 
 ### Start a skill by its name
 
