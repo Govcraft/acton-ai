@@ -23,23 +23,34 @@
 //! }
 //! ```
 //!
-//! A person starts one by its name, with [`called`] and [`StartedSkill`]:
+//! A person starts one by its name. [`SkillRegistry::offered`] has those
+//! that complete what they are typing, and [`SkillRegistry::starts`] says
+//! what their line does:
 //!
 //! ```rust,ignore
 //! let typed = "/release-notes since v0.43";
-//! if let Some((call, skill)) = called(typed).and_then(|call| Some((call, registry.get(call.name)?))) {
-//!     let started = StartedSkill::new(skill, call.arguments);
-//!     chat.ask(Submit::new(Question::new(typed).with_skill(started))).await?;
+//! // Whether the application has a command of its own by this name.
+//! let is_command = |name: &str| name == "clear";
+//! match registry.starts(typed, is_command) {
+//!     Some(Starts::Skill(started)) => {
+//!         let question = Question::new(typed).with_skill(started);
+//!         chat.ask(Submit::new(question)).await?;
+//!     }
+//!     // A skill of the project, which the person is shown first.
+//!     Some(Starts::Asks(theirs)) => ask_about(theirs),
+//!     _ => {}
 //! }
 //! ```
 
 mod folders;
+mod offered;
 mod registry;
 mod started;
 mod types;
 
 pub(crate) use folders::{linked_in, own_folder, Skills};
 pub use folders::{ProjectSkill, SkillFolders, SkillSource};
+pub use offered::{OfferedSkill, Starts};
 pub use registry::SkillRegistry;
 pub use started::{called, Called, StartedSkill};
 pub use types::{LoadedSkill, SkillInfo, SkillsError, SkippedSkill};
