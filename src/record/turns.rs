@@ -21,7 +21,7 @@ use crate::record::meta::{
 };
 use crate::record::shelf::{self, OpenMark, Tidied};
 use crate::record::writer::{Files, LiveSecrets, Recording, Taken};
-use crate::record::{receipt, setup, RunRecord, RunRecorder, Setup, TurnReceipt};
+use crate::record::{receipt, remover, setup, RunRecord, RunRecorder, Setup, TurnReceipt};
 use crate::types::{ConversationId, TurnId};
 
 /// How long the last write of a record may take before it is given up on.
@@ -34,6 +34,12 @@ const RECORDS_READ_FOR_A_SETUP: usize = 4;
 
 // -- What is asked ---------------------------------------------------------
 
+/// What the records of every chat's turns may take together when a program's
+/// person says nothing, in MiB: what the `acton-ai` command uses, and what
+/// the [list of settings](crate::config::list) shows. A [`RecordsConfig`]
+/// has no limit until it is [given](RecordsConfig::with_limit_mb) one.
+pub const DEFAULT_RECORDS_LIMIT_MB: u64 = 1024;
+
 /// Where records go, and how much room they may take.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -43,6 +49,11 @@ pub struct RecordsConfig {
     /// The most the records may take together, in MiB. `None` for no
     /// limit.
     pub limit_mb: Option<u64>,
+    /// The folder that holds the [runs](crate::again) made of the
+    /// conversations' turns, when there is one. They go with their
+    /// conversation. The limit does not count them: see
+    /// [`RunsConfig::with_limit_mb`](crate::again::RunsConfig::with_limit_mb).
+    pub runs: Option<PathBuf>,
 }
 
 impl RecordsConfig {
@@ -52,6 +63,7 @@ impl RecordsConfig {
         Self {
             folder: folder.into(),
             limit_mb: None,
+            runs: None,
         }
     }
 
@@ -60,6 +72,15 @@ impl RecordsConfig {
     #[must_use]
     pub const fn with_limit_mb(mut self, limit_mb: u64) -> Self {
         self.limit_mb = if limit_mb == 0 { None } else { Some(limit_mb) };
+        self
+    }
+
+    /// Names the folder a [`RunsConfig`](crate::again::RunsConfig) was made
+    /// with, so that the runs of a conversation's turns go when its session
+    /// is deleted. They hold what was said as much as the turns do.
+    #[must_use]
+    pub fn with_runs(mut self, folder: impl Into<PathBuf>) -> Self {
+        self.runs = Some(folder.into());
         self
     }
 }
@@ -411,7 +432,10 @@ impl RecordKept {
 pub struct RecordsRemoved {
     /// The conversation.
     pub conversation: ConversationId,
-    /// How many there were, or why they are not all gone.
+    /// How many records of [runs](RecordsConfig::with_runs) are gone.
+    pub runs: usize,
+    /// How many records of turns there were, or why something is left, of
+    /// the turns or of the runs.
     pub result: Result<usize, RecordsError>,
 }
 
@@ -557,7 +581,7 @@ pub enum RecordsErrorKind {
 }
 
 impl RecordsError {
-    const fn new(kind: RecordsErrorKind) -> Self {
+    pub(super) const fn new(kind: RecordsErrorKind) -> Self {
         Self { kind }
     }
 }
@@ -699,6 +723,8 @@ enum Stage {
 /// The state of [`TurnRecords`].
 #[acton_actor]
 struct Keeping {
+    /// Set before the actor starts.
+    config: Option<RecordsConfig>,
     runtime: Option<Runtime>,
     folder: PathBuf,
     /// What removes the oldest records, when there is a limit.
@@ -792,11 +818,14 @@ impl TurnRecords {
     pub async fn start(ai: &ActonAI, config: RecordsConfig) -> ActorHandle {
         let mut runtime = ai.runtime().clone();
         let shelf = match config.limit_mb {
-            Some(limit) => Some(shelf::shelf(&mut runtime, config.folder.clone(), limit).await),
+            Some(limit) => {
+                Some(shelf::shelf(&mut runtime, config.folder.clone(), limit, shelf::sweep).await)
+            }
             None => None,
         };
         let mut records = runtime.new_actor::<Keeping>();
         records.model.runtime = Some(Runtime { ai: ai.clone() });
+        records.model.config = Some(config.clone());
         records.model.folder = config.folder;
         records.model.shelf = shelf;
         // Before it starts, so that no answer is missed.
@@ -973,8 +1002,9 @@ struct Left {
     /// Turns that did not end first.
     turns: Vec<Turn>,
     asked: Vec<OutboundEnvelope>,
-    /// Whom to tell what became of the records, when they are to go.
-    remove: Option<BrokerRef>,
+    /// Where the records are and whom to tell what became of them, when
+    /// they are to go.
+    remove: Option<(RecordsConfig, BrokerRef)>,
 }
 
 impl Left {
@@ -1000,23 +1030,8 @@ impl Left {
                 recording.abandon().await;
             }
         }
-        if let Some(broker) = remove {
-            let at = folder.clone();
-            let removed = off_thread(move || shelf::remove(&at, mark.as_deref())).await;
-            let result = match removed {
-                Ok(Ok(removed)) => Ok(removed),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(why) => Err(why),
-            };
-            let result = result
-                .map_err(|why| RecordsError::new(RecordsErrorKind::NotRemoved { folder, why }));
-            let conversation = conversation.clone();
-            broker
-                .broadcast(RecordsRemoved {
-                    conversation,
-                    result,
-                })
-                .await;
+        if let Some((config, broker)) = remove {
+            remover::remove_and_tell(&config, &broker, conversation.clone(), mark).await;
         } else if let Some(mark) = mark {
             let _ = off_thread(move || shelf::leave(&folder, &mark)).await;
         }
@@ -1220,14 +1235,13 @@ impl Keeping {
             mark: None,
             turns: Vec::new(),
             asked: Vec::new(),
-            remove: self.broker(),
+            remove: self.removal(),
         })
     }
 
-    fn broker(&self) -> Option<BrokerRef> {
-        self.runtime
-            .as_ref()
-            .map(|runtime| runtime.ai.runtime().broker())
+    fn removal(&self) -> Option<(RecordsConfig, BrokerRef)> {
+        let broker = self.runtime.as_ref()?.ai.runtime().broker();
+        Some((self.config.clone()?, broker))
     }
 
     /// Takes out a conversation that is to be let go of and has no record
@@ -1247,7 +1261,7 @@ impl Keeping {
             mark: kept.mark,
             turns: kept.turns.into_values().collect(),
             asked: kept.leaving,
-            remove: kept.deleted.then(|| self.broker()).flatten(),
+            remove: kept.deleted.then(|| self.removal()).flatten(),
         })
     }
 }

@@ -3,7 +3,7 @@
 //! Subcommands for listing, inspecting, and deleting sessions.
 
 use crate::actor_host::ActorHost;
-use crate::cli::chat_records;
+use crate::cli::chat_records::{self, Gone};
 use crate::cli::chat_session;
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
@@ -64,6 +64,8 @@ struct SessionDeletedResponse<'a> {
     deleted: &'a str,
     conversation_id: &'a ConversationId,
     records_deleted: usize,
+    /// The records of the runs that `/again` made of its turns.
+    runs_deleted: usize,
     /// The file an earlier version kept for every session of this name. It
     /// is left, and can hold messages typed in this one.
     typed_messages_left: Option<&'a std::path::Path>,
@@ -242,21 +244,18 @@ async fn delete(
     // Each is tried whatever became of the other, so that as little as can
     // be is left behind.
     let typed = Typed::of(db_path, &conversation, name).remove().await;
-    let records = chat_records::remove(db_path, &conversation).await?;
+    let gone = chat_records::remove(db_path, &conversation).await?;
     let left = typed?;
     match output.mode() {
         OutputMode::Json => output.write_json(&SessionDeletedResponse {
             deleted: name,
             conversation_id: &conversation,
-            records_deleted: records,
+            records_deleted: gone.turns,
+            runs_deleted: gone.runs,
             typed_messages_left: left.as_deref(),
         })?,
         OutputMode::Plain => {
-            let and_records = match records {
-                0 => String::new(),
-                1 => " The record of its turn is deleted too.".to_string(),
-                n => format!(" The records of its {n} turns are deleted too."),
-            };
+            let and_records = also_gone(gone);
             output.status(&format!("Deleted session '{name}'.{and_records}"))?;
             if let Some(left) = &left {
                 output.status(&format!(
@@ -274,6 +273,21 @@ async fn delete(
             "the session is deleted, but the session store did not stop cleanly: {error}"
         ))
     })
+}
+
+/// What to say of the records that went with a session.
+fn also_gone(Gone { turns, runs }: Gone) -> String {
+    let of_turns = match turns {
+        0 => String::new(),
+        1 => " The record of its turn is deleted too.".to_string(),
+        n => format!(" The records of its {n} turns are deleted too."),
+    };
+    let of_runs = match runs {
+        0 => String::new(),
+        1 => " So is the record of 1 run made with /again.".to_string(),
+        n => format!(" So are the records of {n} runs made with /again."),
+    };
+    format!("{of_turns}{of_runs}")
 }
 
 /// Has the store delete `name`, once it is known to exist and `force` says

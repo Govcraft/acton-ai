@@ -604,7 +604,7 @@ impl Sheet {
             }
             (Id::RecordsLimit, Wanted::Whole(limit)) => crate::config::list::mebibytes(*limit),
             (Id::RecordsLimit, Wanted::Default) => {
-                crate::config::list::mebibytes(crate::config::list::DEFAULT_RECORDS_LIMIT_MB)
+                crate::config::list::mebibytes(crate::record::DEFAULT_RECORDS_LIMIT_MB)
             }
             (Id::Suggestions | Id::Notify | Id::DateLine | Id::Releases, Wanted::Default) => {
                 "on".to_string()
