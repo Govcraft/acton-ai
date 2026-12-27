@@ -55,6 +55,7 @@ use crate::messages::{
     PlanUpdated, TurnLifecycle,
 };
 use crate::record::{ContextFigures, StoredRecord, TurnEnding, TurnReceipt};
+use crate::session::row::LastExchange;
 use crate::session::turn::Saved;
 use crate::shell::{
     self, CommandEnded, CommandPrinted, CommandStarted, Ending, OutputShown, RunCommand, Shell,
@@ -446,6 +447,12 @@ struct Say {
     lines: Vec<Line>,
 }
 
+/// The chat was opened again, and stopped here the last time.
+#[acton_message]
+struct Reopened {
+    last: LastExchange,
+}
+
 /// The pictures of a message that waits for a pause of the turn are read.
 #[acton_message]
 struct ReadAhead {
@@ -611,6 +618,7 @@ pub(super) async fn run(
         cases,
         memory,
         notify,
+        last,
     } = options;
 
     // A terminal that reports no size is taken to be the usual one.
@@ -686,6 +694,9 @@ pub(super) async fn run(
             .send_code(&calling.title(Standing::Quiet));
     }
     let screen = screen.start().await;
+    if let Some(last) = last {
+        screen.send(Reopened { last }).await;
+    }
     let mut commands = ShellOptions::new();
     if let Some(workspace) = workspace {
         commands = commands.dir(workspace);
@@ -946,6 +957,10 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         let Spent { spend, plans } = ctx.message().clone();
         actor.model.screen.spent(spend);
         actor.model.screen.plans(plans);
+        actor.model.settle();
+    });
+    screen.mutate_on_sync::<Reopened>(|actor, ctx| {
+        actor.model.screen.reopened(&ctx.message().last);
         actor.model.settle();
     });
     screen.mutate_on_sync::<Say>(|actor, ctx| {
