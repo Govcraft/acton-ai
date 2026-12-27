@@ -798,17 +798,15 @@ struct Slow {
     let_it: Arc<Notify>,
 }
 
-#[tokio::test]
-async fn a_turn_can_be_stopped_before_its_files_are_kept() {
-    let place = Place::new(vec![write_a(), Round::text("Done.")]).await;
+/// Keeps files as `kept` does, and lets a turn go only when told to.
+async fn slow_to_keep(place: &Place, let_it: &Arc<Notify>) -> (ActorHandle, tempfile::TempDir) {
     let folder = tempfile::tempdir().expect("a folder");
     let config = KeptFilesConfig::new(folder.path());
     let kept = KeptFiles::start(place.ai.runtime(), config).await;
-    let let_it = Arc::new(Notify::new());
     let mut slow = place.ai.runtime().clone().new_actor::<Slow>();
     slow.model = Slow {
         kept: Some(kept),
-        let_it: Arc::clone(&let_it),
+        let_it: Arc::clone(let_it),
     };
     slow.act_on::<KeepFilesOf>(|actor, ctx| {
         let kept = actor.model.kept.clone().expect("somebody keeps them");
@@ -824,7 +822,14 @@ async fn a_turn_can_be_stopped_before_its_files_are_kept() {
             reply.send(kept.ask(asked).await.expect("an answer")).await;
         })
     });
-    let slow = slow.start().await;
+    (slow.start().await, folder)
+}
+
+#[tokio::test]
+async fn a_turn_can_be_stopped_before_its_files_are_kept() {
+    let place = Place::new(vec![write_a(), Round::text("Done.")]).await;
+    let let_it = Arc::new(Notify::new());
+    let (slow, _folder) = slow_to_keep(&place, &let_it).await;
     let writes = Writes::new(&place, &slow).await;
 
     say(&writes.session, "one").await;
@@ -844,4 +849,35 @@ async fn a_turn_can_be_stopped_before_its_files_are_kept() {
     assert_eq!(read(&view.rows), ["> one", "Stopped: "]);
     assert_eq!(writes.a(), "old");
     close(&writes.session).await;
+}
+
+#[tokio::test]
+async fn a_question_that_never_reached_the_model_is_asked_again_and_saved_once() {
+    let place = Place::new(vec![Round::text("Here.")]).await;
+    let let_it = Arc::new(Notify::new());
+    let (slow, _folder) = slow_to_keep(&place, &let_it).await;
+    let writes = Writes::new(&place, &slow).await;
+    say(&writes.session, "one").await;
+
+    // It still waits for its files.
+    chat(&writes.session).await.stop().await.expect("it stops");
+    let stopped = |view: &View| at_rest(view) && view.rows.len() == 2;
+    let view = once(&writes.session, stopped).await;
+    assert_eq!(read(&view.rows), ["> one", "Stopped: "]);
+    assert_eq!(view.retry(), Some(Retry::TryAgain));
+
+    // Once for the turn that nobody waits for any more, and once for this.
+    let_it.notify_one();
+    chat(&writes.session).await.send(TryAgain).await;
+    let_it.notify_one();
+    let answered = |view: &View| at_rest(view) && view.rows.len() == 3;
+    let view = once(&writes.session, answered).await;
+    assert_eq!(read(&view.rows)[2], "Complete: Here.");
+    assert_eq!(place.last_request().matches("one").count(), 1);
+    close(&writes.session).await;
+
+    let said = read(&place.open().await.view().rows);
+    let asked = said.iter().filter(|row| *row == "> one").count();
+    assert_eq!(asked, 1, "{said:?}");
+    assert_eq!(said.last().map(String::as_str), Some("Complete: Here."));
 }

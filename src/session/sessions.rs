@@ -25,6 +25,7 @@
 //! A second front end asks for the same chat with [`FindSession`] and gets
 //! the session that runs.
 
+use super::asked::{Attend, Presence};
 use super::chat::{configure, Carried, ChatSession, Close, Setup};
 use super::ledger::{Ledger, Place};
 use super::open::OpenedChat;
@@ -72,6 +73,8 @@ pub struct Session {
     name: Option<String>,
     chat: SupervisedChild,
     view: watch::Receiver<View>,
+    /// Each [`Presence`] listens to it, which is how they are counted.
+    people: tokio::sync::watch::Sender<()>,
     shell: Option<ActorHandle>,
 }
 
@@ -107,6 +110,23 @@ impl Session {
     #[must_use]
     pub fn view(&self) -> View {
         self.view.borrow().clone()
+    }
+
+    /// Says that a person is there who can answer what the chat asks, until
+    /// the [`Presence`] is dropped. The questions are in the view:
+    /// [`View::asked_calls`].
+    ///
+    /// They reach the chat from the moment this returns.
+    pub async fn attend(&self) -> Presence {
+        let presence = Presence::of(&self.people);
+        if let Some(chat) = self.running().await {
+            // An actor that starts again instead of answering counts the
+            // people itself.
+            if let Err(error) = chat.ask(Attend).await {
+                tracing::debug!(%error, "a session did not answer that somebody is there");
+            }
+        }
+        presence
     }
 
     /// Closes the chat: stops what runs, saves what is not saved, and lets go
@@ -271,6 +291,7 @@ impl OpenSession {
             shell,
             place,
             files,
+            people: tokio::sync::watch::Sender::new(()),
             sessions: sessions.clone(),
             carried,
             view: watch::Sender::new(View {
@@ -472,6 +493,7 @@ impl Sessions {
             }
             let name = setup.place.as_ref().map(|place| place.session.clone());
             let (view, shell) = (setup.view.subscribe(), setup.shell.clone());
+            let people = setup.people.clone();
             actor.model.started += 1;
             let number = actor.model.started;
             let config = ActorConfig::for_supervised_child(
@@ -504,6 +526,7 @@ impl Sessions {
                 name: name.clone(),
                 chat,
                 view,
+                people,
                 shell,
             };
             actor

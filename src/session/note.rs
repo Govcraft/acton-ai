@@ -614,6 +614,37 @@ pub fn began_a_turn(said: &[Message], notes: &[Kept]) -> Vec<bool> {
     began
 }
 
+/// The questions at the end of `history` that no answer follows. Tool work
+/// is none.
+pub(super) fn asked_since_an_answer(history: &[Message]) -> Vec<&Message> {
+    let is_answer = |message: &&Message| {
+        let calls = message.tool_calls.as_ref();
+        message.role == MessageRole::Assistant && calls.is_none_or(Vec::is_empty)
+    };
+    let mut asked: Vec<_> = history
+        .iter()
+        .rev()
+        .take_while(|message| !is_answer(message))
+        .filter(|message| is_question(message))
+        .collect();
+    asked.reverse();
+    asked
+}
+
+/// What the person added to a chat's last question while the model worked,
+/// when that question got no answer. Another try at it says all of this
+/// again.
+///
+/// `history` is what the model is sent, or everything the store holds of the
+/// chat, and `began` is what [`began_a_turn`] says of the chat.
+#[must_use]
+pub fn added_last(history: &[Message], began: &[bool]) -> Vec<Message> {
+    let asked = asked_since_an_answer(history);
+    let added = began.iter().rev().take_while(|began| !**began).count();
+    let before = asked.len().saturating_sub(added);
+    asked.into_iter().skip(before).cloned().collect()
+}
+
 /// Whether a message of a saved chat is a question the person asked.
 ///
 /// A summary of older messages is kept among the messages, worded as a
@@ -1340,6 +1371,8 @@ mod tests {
         for notes in [[counted.clone()], [kept_note(0, away.clone())]] {
             assert_eq!(began_a_turn(&said, &notes), [true, false, false]);
             assert_eq!(latest(&said, &notes), Some(away.clone()));
+            let again = added_last(&said, &began_a_turn(&said, &notes));
+            assert_eq!(again, said[3..]);
         }
 
         // Without any note nothing is known.

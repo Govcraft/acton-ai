@@ -11,9 +11,11 @@
 //! fails never ends the chat: what is not saved is named in the view, and
 //! goes with the next save.
 
+use super::asked::AskedCall;
 use super::note::{AnsweredBy, Consent, Ending, Receipt, Returned, Tool};
 use super::row::{sources, Added, Answer, Command, Question, Row, RowId, What};
 use super::view::{Retry, RunningCommand, RunningTurn, Step, Unsaved, View};
+use crate::approval::desk::{Answer as Answers, DecidedBy};
 use crate::clock::EventTime;
 use crate::input::{Goes, MessageQueue, Waiting};
 use crate::policy::Refused;
@@ -115,6 +117,32 @@ pub enum Event {
         returned: Returned,
         /// Why it did not run, for one that was refused.
         refused: Option<Refused>,
+    },
+    /// A tool call waits for the person's yes.
+    CallAsked(AskedCall),
+    /// The call does not wait any more: its turn was stopped, or nobody was
+    /// there to answer.
+    CallLetGo {
+        /// The ticket of the question.
+        ticket: u64,
+    },
+    /// The person answered.
+    CallAnswered {
+        /// The ticket of the question.
+        ticket: u64,
+        /// What they said.
+        answer: Answers,
+        /// What they wrote with it.
+        words: Option<String>,
+    },
+    /// The approval desk ruled on a call, with or without the person.
+    CallDecided {
+        /// The turn.
+        turn: TurnId,
+        /// The engine's name for the call.
+        call: String,
+        /// What decided it.
+        by: DecidedBy,
     },
     /// The turn is over.
     TurnEnded {
@@ -261,6 +289,20 @@ pub enum Effect {
         /// Why.
         because: Refusal,
     },
+    /// Give the person's answer to a tool call to whoever waits for it.
+    AnswerCall {
+        /// The ticket of the question.
+        ticket: u64,
+        /// What they said.
+        answer: Answers,
+        /// What they wrote with it.
+        words: Option<String>,
+    },
+    /// The question that was answered is not open any more.
+    NotOpen {
+        /// The ticket that was named.
+        ticket: u64,
+    },
     /// The chat is not cleared: something runs, waits or is being saved.
     NotCleared,
     /// Nothing runs any more and the last save is answered, so the session
@@ -288,6 +330,7 @@ pub struct Rules {
     unstored: bool,
     /// Whether nothing the person sends is a command.
     questions_only: bool,
+    asked: Vec<AskedCall>,
     unsaved: Unsaved,
     /// The first of the unsaved, while the store is asked to keep it.
     saving: Option<RowId>,
@@ -335,6 +378,14 @@ impl LiveTurn {
             .rev()
             .find(|tool| tool.call == call && tool.result.is_none())
             .map(Arc::make_mut)
+    }
+
+    /// Notes who let the newest call of this name run, or did not.
+    fn consented(&mut self, call: &str, consent: impl FnOnce(Consent) -> Consent) {
+        let named = self.tools.iter_mut().rev().find(|tool| tool.call == call);
+        if let Some(tool) = named.map(Arc::make_mut) {
+            tool.consent = consent(tool.consent);
+        }
     }
 
     fn wrote(&mut self, text: &str) {
@@ -427,7 +478,8 @@ impl Rules {
 
     /// A chat as `view` last showed it, for whoever carries on with it.
     ///
-    /// What ran is shown as stopping: whoever carries on has to stop it, and
+    /// What the person was asked is not open any more: nobody waits for
+    /// the answer. What ran is shown as stopping: whoever carries on has to stop it, and
     /// say so with [`Event::TurnEnded`] or [`Event::CommandEnded`].
     #[must_use]
     pub fn resumed(view: View) -> Self {
@@ -493,6 +545,7 @@ impl Rules {
             turn,
             command,
             queue: self.queue.clone(),
+            asked_calls: Arc::from(self.asked.as_slice()),
             unsaved: self.unsaved.clone(),
             closing: self.closing != Closing::Open,
         }
@@ -590,6 +643,18 @@ impl Rules {
                     if let Some(why) = refused {
                         *tool = tool.clone().refused(why);
                     }
+                }
+            }
+            Event::CallAsked(asked) => self.call_asked(asked),
+            Event::CallLetGo { ticket } => self.asked.retain(|asked| asked.ticket != ticket),
+            Event::CallAnswered {
+                ticket,
+                answer,
+                words,
+            } => return vec![self.call_answered(ticket, answer, words)],
+            Event::CallDecided { turn, call, by } => {
+                if let Some(live) = self.live(&turn) {
+                    live.consented(&call, |before| consent(by, before));
                 }
             }
             Event::TurnEnded { turn, outcome, at } => return self.turn_ended(&turn, outcome, at),
@@ -777,6 +842,8 @@ impl Rules {
         match &mut self.running {
             Some(Running::Turn(live)) if meant(&live.row) && live.step != Step::Stopping => {
                 live.step = Step::Stopping;
+                // Nobody waits for an answer now.
+                self.asked.clear();
                 vec![Effect::CancelTurn {
                     turn: live.turn.clone(),
                 }]
@@ -788,6 +855,37 @@ impl Rules {
                 }]
             }
             _ => Vec::new(),
+        }
+    }
+
+    fn call_asked(&mut self, asked: AskedCall) {
+        self.asked.retain(|open| open.ticket != asked.ticket);
+        if self.step() == Some(Step::Stopping) {
+            return;
+        }
+        // What it stays, should the turn end first.
+        if let Some(live) = self.live(&asked.turn) {
+            live.consented(&asked.call, |_| Consent::Unanswered);
+        }
+        self.asked.push(asked);
+    }
+
+    fn call_answered(&mut self, ticket: u64, answer: Answers, words: Option<String>) -> Effect {
+        let Some(at) = self.asked.iter().position(|open| open.ticket == ticket) else {
+            return Effect::NotOpen { ticket };
+        };
+        let asked = self.asked.remove(at);
+        if let Some(live) = self.live(&asked.turn) {
+            live.consented(&asked.call, |_| match answer {
+                Answers::Yes => Consent::Allowed,
+                Answers::Always => Consent::AlwaysAllowed,
+                Answers::No => Consent::Declined,
+            });
+        }
+        Effect::AnswerCall {
+            ticket,
+            answer,
+            words,
         }
     }
 
@@ -862,6 +960,21 @@ impl Rules {
 
     fn push(&mut self, row: Row) {
         self.rows = self.rows.iter().cloned().chain([row]).collect();
+    }
+}
+
+/// Who let a call run, as an answer keeps it. `before` is what it says so
+/// far.
+const fn consent(by: DecidedBy, before: Consent) -> Consent {
+    match (by, before) {
+        // The desk calls an "always" a yes to the call it was said to.
+        (DecidedBy::Person, Consent::AlwaysAllowed) | (DecidedBy::PersonAlways, _) => {
+            Consent::AlwaysAllowed
+        }
+        (DecidedBy::Person, _) => Consent::Allowed,
+        (DecidedBy::Declined, _) => Consent::Declined,
+        (DecidedBy::Unanswered, _) => Consent::Unanswered,
+        _ => Consent::NotAsked,
     }
 }
 

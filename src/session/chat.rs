@@ -14,12 +14,14 @@
 //! turn that ran is stopped and kept with what it had written, and what was
 //! not saved is saved.
 
+use super::asked;
 use super::ledger::{Entry, Ledger, NotKept, Place};
 use super::note::Returned;
 use super::row::{Command, Printed, Question, RowId, What};
 use super::rules::{Effect, Event, Outcome, Refusal, Rules};
 use super::sessions::SessionOver;
 use super::view::{Step, View};
+use crate::approval::desk::{Answered, CallAnswered};
 use crate::conversation::{
     Added, Addition, AnythingToAdd, Conversation, RoundStarted, StreamToken, ToolEnded,
     ToolStarted, TurnEnded, TurnOptions, TurnSettled,
@@ -52,6 +54,10 @@ pub const CLOSE_LIMIT: Duration =
 /// holds the whole answer so far, so one for every piece of a long answer
 /// would copy it over and over. Everything else is shown at once.
 const PACE: Duration = Duration::from_millis(40);
+
+/// How long a turn that has ended waits for the last of what was decided in
+/// it. It is over then in any case.
+const HEARING: Duration = Duration::from_secs(5);
 
 /// To the session: the person sent something.
 ///
@@ -253,6 +259,10 @@ struct Interrupted {
     turn: TurnId,
 }
 
+/// The session has heard of everything the desk decided in a turn.
+#[acton_message]
+struct AnswersHeard;
+
 /// The files the next turn changes are kept from here on, or not: a turn
 /// can do without.
 #[acton_message]
@@ -295,6 +305,8 @@ pub(super) struct Setup {
     /// The [`KeptFiles`](crate::kept_files::KeptFiles) that keeps the files
     /// the chat's turns change. `None` when nobody does.
     pub(super) files: Option<ActorHandle>,
+    /// Everybody who is there to answer listens to it.
+    pub(super) people: tokio::sync::watch::Sender<()>,
     pub(super) sessions: ActorHandle,
     /// The chat as it is shown, which is also where a new run of the actor
     /// takes it up.
@@ -334,6 +346,18 @@ struct Asking {
     options: TurnOptions,
 }
 
+/// A turn that is over.
+#[derive(Debug)]
+struct Ended {
+    turn: TurnId,
+    outcome: Outcome,
+    /// What it took in.
+    added: Vec<MessageId>,
+    compactions: Vec<CompactionRecord>,
+    /// Whether nothing of it runs any more either.
+    settled: bool,
+}
+
 /// What a new run of the actor has to know besides the view.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Carried {
@@ -368,6 +392,9 @@ pub struct ChatSession {
     working: Option<BackgroundTurn>,
     /// The question that goes once the turn's files are kept.
     asking: Option<Asking>,
+    /// The end of the turn, until everything decided in it is heard.
+    ended: Option<Ended>,
+    pub(super) asking_person: asked::Asking,
     closing: Vec<OutboundEnvelope>,
     overdue: Option<ScheduledSend>,
     writing: Writing,
@@ -383,19 +410,19 @@ struct Writing {
     behind: bool,
 }
 
-type Chat = ManagedActor<Started, ChatSession>;
+pub(super) type Chat = ManagedActor<Started, ChatSession>;
 type Told = BoxFuture<'static, ()>;
 
 /// What a handler still has to send, in order.
 #[derive(Default)]
-struct Doing(Vec<Told>);
+pub(super) struct Doing(Vec<Told>);
 
 impl Doing {
-    fn then(&mut self, next: impl std::future::Future<Output = ()> + Send + 'static) {
+    pub(super) fn then(&mut self, next: impl std::future::Future<Output = ()> + Send + 'static) {
         self.0.push(Box::pin(next));
     }
 
-    fn all(self) -> Told {
+    pub(super) fn all(self) -> Told {
         if self.0.is_empty() {
             return Reply::ready();
         }
@@ -409,9 +436,10 @@ impl Doing {
 
 /// What the person hears of what they sent.
 #[derive(Default)]
-struct Answer {
+pub(super) struct Answer {
     refused: Option<Refusal>,
     not_cleared: bool,
+    pub(super) not_open: bool,
 }
 
 /// `number` is what [`Sessions`](super::sessions::Sessions) tells the session
@@ -436,10 +464,14 @@ pub(super) fn configure(
     from_a_front_end(chat);
     from_the_turn(chat);
     from_the_rest(chat);
+    asked::handlers(chat);
 
     chat.after_start(|actor| {
         let me = actor.handle().clone();
-        Reply::pending(async move { me.send(Begin).await })
+        Reply::pending(async move {
+            me.subscribe::<CallAnswered>().await;
+            me.send(Begin).await;
+        })
     });
     // The next run of the actor goes on from the view.
     chat.before_stop(|actor| {
@@ -590,20 +622,50 @@ fn from_the_turn(chat: &mut ManagedActor<Idle, ChatSession>) {
         let (outcome, compactions) = match &ended.result {
             Ok(response) => (
                 Outcome::answered(response.text.as_str()),
-                response.compactions.as_slice(),
+                response.compactions.clone(),
             ),
-            Err(error) if error.is_turn_cancelled() => (Outcome::stopped(), &[][..]),
-            Err(error) => (Outcome::failed(error.to_string()), &[][..]),
+            Err(error) if error.is_turn_cancelled() => (Outcome::stopped(), Vec::new()),
+            Err(error) => (Outcome::failed(error.to_string()), Vec::new()),
         };
-        let mut doing = Doing::default();
-        // What an earlier message has said already does no harm.
-        went_in(actor, &ended.turn_id, &ended.added);
-        turn_over(actor, &ended.turn_id, outcome, compactions, &mut doing);
-        publish(&mut actor.model);
-        doing.all()
+        let ended = Ended {
+            turn: ended.turn_id.clone(),
+            outcome,
+            added: ended.added.clone(),
+            compactions,
+            settled: false,
+        };
+        let running = actor.model.rules.view().turn;
+        let called = running.is_some_and(|turn| turn.turn == ended.turn && !turn.tools.is_empty());
+        if !called || actor.model.setup().ai.approvals().is_none() {
+            return turn_ended(actor, ended).all();
+        }
+        // The desk says who decided a call to everybody at once, on another
+        // way than the turn's own messages. The broker answers once all of
+        // that is in this mailbox.
+        actor.model.ended = Some(ended);
+        let broker = actor.broker().clone();
+        let heard = async move {
+            let flushed = broker.ask_with_timeout(FlushBroadcasts, HEARING).await;
+            if let Err(error) = flushed {
+                tracing::warn!(%error, "who decided the last calls of a turn may be missing");
+            }
+            AnswersHeard
+        };
+        actor.model.working = Some(BackgroundTurn::start(actor.handle(), heard));
+        Reply::ready()
+    });
+    chat.mutate_on::<AnswersHeard>(|actor, _| match actor.model.ended.take() {
+        Some(ended) => turn_ended(actor, ended).all(),
+        None => Reply::ready(),
     });
     chat.mutate_on::<TurnSettled>(|actor, ctx| {
         let turn = ctx.message().turn_id.clone();
+        if let Some(ended) = &mut actor.model.ended {
+            if ended.turn == turn {
+                ended.settled = true;
+                return Reply::ready();
+            }
+        }
         apply(actor, |_| Event::TurnSettled { turn }).0.all()
     });
 }
@@ -675,7 +737,7 @@ fn from_the_rest(chat: &mut ManagedActor<Idle, ChatSession>) {
 impl ChatSession {
     /// What the actor was started with. It is there from the first message
     /// on, because [`configure`] sets it.
-    fn setup(&self) -> Arc<Setup> {
+    pub(super) fn setup(&self) -> Arc<Setup> {
         self.setup.clone().expect("configure gives it its setup")
     }
 
@@ -720,13 +782,14 @@ fn take_up(actor: &mut Chat) -> Doing {
         return Doing::default();
     }
     let mut doing = interrupt(actor);
+    asked::staff(actor, &mut doing);
     doing.0.extend(apply(actor, |_| Event::Started).0 .0);
     doing
 }
 
 /// Lets the rules decide about what happened at this moment, and begins what
 /// has to be done about it.
-fn apply(
+pub(super) fn apply(
     actor: &mut Chat,
     event: impl FnOnce(crate::clock::EventTime) -> Event,
 ) -> (Doing, Answer) {
@@ -757,6 +820,19 @@ fn carry_out(actor: &mut Chat, effects: Vec<Effect>, doing: &mut Doing) -> Answe
                 doing.then(async move { conversation.clear().await });
             }
             Effect::Refused { because, .. } => answer.refused = Some(because),
+            Effect::AnswerCall {
+                ticket,
+                answer,
+                words,
+            } => {
+                let answered = Answered::new(ticket, answer);
+                let answered = match words {
+                    Some(words) => answered.saying(words),
+                    None => answered,
+                };
+                actor.model.asking_person.answer(answered, doing);
+            }
+            Effect::NotOpen { .. } => answer.not_open = true,
             Effect::NotCleared => answer.not_cleared = true,
             Effect::Close => close(actor, doing),
         }
@@ -831,6 +907,27 @@ fn begin(setup: &Setup, asking: Asking, doing: &mut Doing) {
             tracing::error!(%error, "a question that was checked was not taken");
         }
     });
+}
+
+/// The turn has ended, and the session has heard everything about it.
+fn turn_ended(actor: &mut Chat, ended: Ended) -> Doing {
+    let Ended {
+        turn,
+        outcome,
+        added,
+        compactions,
+        settled,
+    } = ended;
+    let mut doing = Doing::default();
+    // What an earlier message has said already does no harm.
+    went_in(actor, &turn, &added);
+    turn_over(actor, &turn, outcome, &compactions, &mut doing);
+    if settled {
+        let effects = actor.model.rules.apply(Event::TurnSettled { turn });
+        carry_out(actor, effects, &mut doing);
+    }
+    publish(&mut actor.model);
+    doing
 }
 
 /// The turn is over and has joined the history.
@@ -1014,6 +1111,7 @@ fn close(actor: &mut Chat, doing: &mut Doing) {
     }
     actor.model.saving = None;
     actor.model.working = None;
+    actor.model.asking_person = asked::Asking::default();
     let view = actor.model.rules.view();
     let askers = std::mem::take(&mut actor.model.closing);
     let conversation = setup.conversation.id().clone();
