@@ -19,6 +19,43 @@ pub struct ListedChat {
     pub open: OpenIn,
 }
 
+/// Whether a chat can be found by its name. See [`ListedChat::is_found`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FindByName {
+    /// It can: the list shows the name.
+    Yes,
+    /// It cannot. For an application that names its chats itself and shows
+    /// something else: nobody could see why a part of an ID found one.
+    No,
+}
+
+impl ListedChat {
+    /// Whether a person who types `words` to find a chat means this one:
+    /// each of the words is in its title, in the start of its first or its
+    /// last question, or in its name, in any order. Upper and lower case
+    /// count the same, and no words find every chat.
+    #[must_use]
+    pub fn is_found(&self, words: &str, by_name: FindByName) -> bool {
+        let session = &self.session;
+        let name = (by_name == FindByName::Yes).then_some(&session.name);
+        let texts = [
+            session.title.as_ref(),
+            session.latest.as_ref(),
+            session.opening.as_ref(),
+            name,
+        ];
+        let texts: Vec<_> = texts
+            .into_iter()
+            .flatten()
+            .map(|text| text.to_lowercase())
+            .collect();
+        words
+            .to_lowercase()
+            .split_whitespace()
+            .all(|word| texts.iter().any(|text| text.contains(word)))
+    }
+}
+
 /// The chats of `project` and those of no project among `sessions`, or all
 /// of them, each with who has it open.
 pub(super) async fn listed(
@@ -53,4 +90,37 @@ pub(super) async fn listed(
             open,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::ConversationId;
+
+    #[test]
+    fn a_chat_is_found_by_any_words_of_it_and_by_its_name_only_where_that_is_shown() {
+        let session = serde_json::json!({
+            "name": "01h455vb4pex",
+            "conversation_id": ConversationId::new().to_string(),
+            "created_at": "2026-12-20 10:00:00",
+            "last_active": "2026-12-26 20:32:00",
+            "message_count": 4,
+            "title": "Release Notes",
+            "opening": "What changed since v0.43?",
+            "latest": "Now in Spanish",
+        });
+        let chat = ListedChat {
+            session: serde_json::from_value(session).expect("a session"),
+            under: None,
+            open: OpenIn::Nowhere,
+        };
+        for words in ["", "notes RELEASE", "v0.43 spanish", "  changed "] {
+            assert!(chat.is_found(words, FindByName::No), "{words}");
+        }
+        assert!(!chat.is_found("release french", FindByName::Yes));
+        // The end of one text and the start of the next are not one word.
+        assert!(!chat.is_found("notesnow", FindByName::Yes));
+        assert!(chat.is_found("455 notes", FindByName::Yes));
+        assert!(!chat.is_found("455", FindByName::No));
+    }
 }
