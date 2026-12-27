@@ -38,6 +38,7 @@ use crate::config::{
     WithdrawChange,
 };
 use crate::conversation::Conversation;
+use crate::facade::{AddModel, ModelAdded};
 use crate::memory::{OperationCompleted, SaveSessionSettings};
 use crate::types::SettingsTicket;
 
@@ -373,7 +374,33 @@ struct Keeper {
     declined: Noes<Id>,
     /// Whether the change being saved is one a model proposed.
     saving_for_model: bool,
+    /// The model the runtime is adding, for a move that waits for it.
+    adding: Option<Adding>,
+    /// How many models the runtime was asked to add, which tells a late
+    /// [`NotAdded`] from the one for the model that is waited for.
+    added: u64,
 }
+
+/// A move to a model the runtime does not have yet. The person picked it
+/// from what a provider's service has, or typed its name.
+#[derive(Debug)]
+struct Adding {
+    entry: String,
+    model: String,
+    /// The change that was asked for, which goes on once the model runs.
+    change: Change,
+    reply: OutboundEnvelope,
+}
+
+/// The runtime has had its time to add the model numbered `added`.
+#[acton_message]
+struct NotAdded {
+    added: u64,
+}
+
+/// How long a model has to be added. Its server may be asked what the
+/// model takes, and a local one may load it first.
+const ADD_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Someone signed in with ChatGPT in the chat, or out. The chat says so
 /// once it knows, and the list then says the same.
@@ -431,13 +458,64 @@ impl Step {
 }
 
 impl Keeper {
+    /// Why no change can be taken now, when an earlier one is not done.
+    fn busy(&self) -> Option<&'static str> {
+        if self.adding.is_some() {
+            return Some(STILL_ADDING);
+        }
+        (self.saving.is_some() || self.remembering.is_some()).then_some(STILL_SAVING)
+    }
+
+    /// The entry and the model `change` moves the chat to, when that is a
+    /// model the runtime does not have yet.
+    fn not_running(&self, change: &Change) -> Option<(String, String)> {
+        let sheet = self.sheet.as_ref()?;
+        let is_provider = sheet.find(&change.named)?.id == Id::Provider;
+        let keep = change.keep.unwrap_or(Keep::ThisChat);
+        let unknown = matches!(
+            sheet.propose(&change.named, &change.value, keep),
+            Err(super::propose::Refusal::NotAValue { .. })
+        );
+        self.reach.runtime.as_ref()?;
+        let relist = self.reach.relist.as_ref()?;
+        (is_provider && unknown)
+            .then(|| relist.further_model(change.value.trim()))
+            .flatten()
+    }
+
+    /// The runtime has the model it was asked to add. The list has it from
+    /// now on, and the move that waited for it goes ahead like any other.
+    fn model_runs(&mut self, adding: &Adding, name: &str, notices: &[String]) -> Step {
+        if let Some(relist) = self.reach.relist.as_mut() {
+            relist.take(&adding.entry, &adding.model);
+        }
+        self.limits_changed();
+        if let (Some(sheet), Some(relist)) = (self.sheet.as_mut(), self.reach.relist.as_ref()) {
+            match relist.sheet(&sheet.context.provider) {
+                Ok(fresh) => sheet.learn_providers(fresh),
+                Err(error) => tracing::warn!("the added model could not be listed: {error}"),
+            }
+        }
+        let change = Change {
+            value: name.to_string(),
+            ..adding.change.clone()
+        };
+        self.change_noting(&change, notices.to_vec())
+    }
+
     /// Takes a request for a change: refuses it, holds it for its word, or
     /// carries it out.
     fn change(&mut self, change: &Change) -> Step {
+        self.change_noting(change, Vec::new())
+    }
+
+    /// As [`change`](Self::change), with what there is to say once it is
+    /// made.
+    fn change_noting(&mut self, change: &Change, notices: Vec<String>) -> Step {
         // A new request replaces one that was waiting: the person moved on.
         self.waiting = None;
-        if self.saving.is_some() || self.remembering.is_some() {
-            return Step::refused(STILL_SAVING);
+        if let Some(busy) = self.busy() {
+            return Step::refused(busy);
         }
         let Some(sheet) = self.sheet.as_ref() else {
             return Step::refused("The settings are not available.");
@@ -452,7 +530,7 @@ impl Keeper {
                 Keep::ThisChat
             }
         });
-        let proposal = match sheet.propose(&change.named, &change.value, keep) {
+        let mut proposal = match sheet.propose(&change.named, &change.value, keep) {
             Ok(proposal) => proposal,
             // Kept to the chat because it loosens something, and the chat
             // cannot take it: saving it is for the person to ask for.
@@ -466,8 +544,29 @@ impl Keeper {
             Err(super::propose::Refusal::NeedsSaving { name }) if change.keep.is_none() => {
                 return Step::refused(super::propose::Refusal::AskedToSave { name }.said())
             }
+            Err(refusal @ super::propose::Refusal::NotAValue { .. })
+                if self.reach.runtime.is_some()
+                    && sheet.find(&change.named).map(|entry| entry.id) == Some(Id::Provider) =>
+            {
+                return Step::refused(format!(
+                    "{} For another model of a provider, name both: PROVIDER/MODEL.",
+                    refusal.said()
+                ))
+            }
             Err(refusal) => return Step::refused(refusal.said()),
         };
+        // A model the file does not name goes into it with the move, unless
+        // the person keeps the move to this session.
+        let missing = match (&proposal.live, &self.reach.relist, &self.reach.config) {
+            (Some(Live::Provider(name)), Some(relist), Some(_)) => relist.missing_table(name),
+            _ => None,
+        };
+        match (missing, keep) {
+            (Some(table), Keep::Saved) => proposal.edits.insert(0, table),
+            (Some(table), Keep::ThisChat) if change.keep.is_none() => proposal.adds = Some(table),
+            _ => {}
+        }
+        proposal.notices = notices;
         if let Some(loosening) = proposal.loosens.clone() {
             let ticket = ChangeId::new();
             let pending = Pending {
@@ -506,8 +605,8 @@ impl Keeper {
                     .to_string(),
             );
         }
-        if self.saving.is_some() || self.remembering.is_some() {
-            return Err(STILL_SAVING.to_string());
+        if let Some(busy) = self.busy() {
+            return Err(busy.to_string());
         }
         let (Some(sheet), Some(_)) = (self.sheet.as_ref(), self.person.as_ref()) else {
             return Err(self.for_the_person(None, &ask.named, &ask.value));
@@ -591,8 +690,8 @@ impl Keeper {
 
     /// Carries out the waiting change, if `ticket` names it.
     fn confirm(&mut self, ticket: &ChangeId) -> Step {
-        if self.saving.is_some() || self.remembering.is_some() {
-            return Step::refused(STILL_SAVING);
+        if let Some(busy) = self.busy() {
+            return Step::refused(busy);
         }
         match self.waiting.take() {
             Some((waiting, proposal, keep, Some((held, word)))) if waiting == *ticket => Step {
@@ -638,7 +737,9 @@ impl Keeper {
         // the desk takes it from the configuration keeper.
         let the_runtimes = matches!(proposal.live, Some(Live::Approval(_)));
         match keep {
-            Keep::ThisChat if !(the_runtimes && self.reach.config.is_some()) => {
+            Keep::ThisChat
+                if proposal.adds.is_none() && !(the_runtimes && self.reach.config.is_some()) =>
+            {
                 self.carry_out(&proposal, keep, None)
             }
             Keep::ThisChat | Keep::Saved => Step {
@@ -651,6 +752,31 @@ impl Keeper {
     /// The runtime's configuration keeper has answered for the change
     /// it was given.
     fn wrote(&mut self, proposal: &Proposal, keep: Keep, outcome: &SettingsOutcome) -> Step {
+        if let Some(table) = proposal.adds.clone() {
+            // The move is the session's and is made either way. What was to
+            // be written is the model it goes to.
+            let note = match outcome {
+                SettingsOutcome::Changed { .. } => {
+                    if let Some(relist) = self.reach.relist.as_mut() {
+                        relist.origins.wrote(&[table]);
+                    }
+                    let file = self.sheet.as_ref().map(|sheet| super::tilde(&sheet.file));
+                    format!("The model was added to {}.", file.unwrap_or_default())
+                }
+                SettingsOutcome::Refused { why } => format!(
+                    "The model could not be added to your configuration, so it is only in this \
+                     chat. {why}"
+                ),
+                SettingsOutcome::Held { .. } => format!(
+                    "The model is only in this chat. /model {} --save also adds it to your \
+                     configuration.",
+                    proposal.to
+                ),
+            };
+            let mut noted = proposal.clone();
+            noted.notices.insert(0, note);
+            return self.carry_out(&noted, keep, None);
+        }
         match outcome {
             SettingsOutcome::Changed { note, .. } => self.carry_out(proposal, keep, note.clone()),
             SettingsOutcome::Refused { why } => Step::refused(why.clone()),
@@ -701,6 +827,15 @@ impl Keeper {
             Some(format!(
                 "From your next message this conversation is sent to {host}."
             ))
+        });
+        let note = (!proposal.notices.is_empty() || note.is_some()).then(|| {
+            let sentences: Vec<&str> = proposal
+                .notices
+                .iter()
+                .map(String::as_str)
+                .chain(note.as_deref())
+                .collect();
+            sentences.join(" ")
         });
         // An approval mode is the runtime's. It is never kept with a
         // session, and neither is anything else here.
@@ -931,6 +1066,9 @@ fn named(row: Option<&super::Entry>, key: &[String]) -> String {
 /// What a request is told while an earlier change is still being written.
 const STILL_SAVING: &str = "An earlier change is still being saved. Try again in a moment.";
 
+/// The same, while a model is being added.
+const STILL_ADDING: &str = "A model is still being added. Try again in a moment.";
+
 /// Hands the change a step decided to save to the runtime's configuration
 /// keeper, the one writer of the file. The request carries this keeper's
 /// own address, so the answer arrives as a message and nothing is waited
@@ -952,8 +1090,13 @@ fn save(
                 .await;
         });
     };
-    let changes: Vec<SettingChange> = proposal
-        .edits
+    // A move that stays with the session may still add the model it goes
+    // to, and that alone, to the file.
+    let (edits, writes) = match &proposal.adds {
+        Some(table) => (std::slice::from_ref(table), Keep::Saved),
+        None => (proposal.edits.as_slice(), keep),
+    };
+    let changes: Vec<SettingChange> = edits
         .iter()
         .map(|edit| SettingChange {
             key: edit.key.clone(),
@@ -976,11 +1119,42 @@ fn save(
     });
     actor.model.saving_for_model = by == Caller::Model;
     let request = actor.handle().create_envelope(Some(config.reply_address()));
-    let change = match keep {
+    let change = match writes {
         Keep::Saved => ChangeSettings::saved(changes, by),
         Keep::ThisChat => ChangeSettings::for_this_run(changes, by),
     };
     Reply::pending(async move { request.send(change).await })
+}
+
+/// Asks the runtime for a model it does not have yet, for the move that
+/// `change` is. The answer comes back as a message, and the move goes on
+/// from there.
+fn add(
+    actor: &mut ManagedActor<Started, Keeper>,
+    (entry, model): (String, String),
+    change: Change,
+    reply: OutboundEnvelope,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+    // A new request replaces one that was waiting: the person moved on.
+    actor.model.waiting = None;
+    let Some(ai) = actor.model.reach.runtime.as_ref() else {
+        return Reply::ready();
+    };
+    let own = actor.handle().clone();
+    let request = own.create_envelope(Some(ai.provider_registry().reply_address()));
+    let wanted = AddModel::new(&entry, &model, Caller::Person);
+    actor.model.added += 1;
+    // Fires whether or not the model runs by then. One that does finds
+    // nothing waiting, or a later request.
+    let added = actor.model.added;
+    let _overdue = own.send_after(NotAdded { added }, ADD_WAIT);
+    actor.model.adding = Some(Adding {
+        entry,
+        model,
+        change,
+        reply,
+    });
+    Reply::pending(async move { request.send(wanted).await })
 }
 
 /// Sends the configuration keeper the word a person typed for the change
@@ -1168,8 +1342,37 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
         })
     });
     keeper.mutate_on::<Change>(|actor, ctx| {
+        let change = ctx.message();
+        if actor.model.busy().is_none() {
+            if let Some(to_add) = actor.model.not_running(change) {
+                return add(actor, to_add, change.clone(), ctx.reply_envelope());
+            }
+        }
         let step = actor.model.change(ctx.message());
         settle(actor, step, ctx.reply_envelope())
+    });
+    keeper.mutate_on::<ModelAdded>(|actor, ctx| {
+        let Some(adding) = actor.model.adding.take() else {
+            return Reply::ready();
+        };
+        let step = match ctx.message() {
+            ModelAdded::Added { name, notices } => actor.model.model_runs(&adding, name, notices),
+            ModelAdded::Refused { why } => Step::refused(why.clone()),
+        };
+        settle(actor, step, adding.reply)
+    });
+    keeper.mutate_on::<NotAdded>(|actor, ctx| {
+        if ctx.message().added != actor.model.added {
+            return Reply::ready();
+        }
+        let Some(adding) = actor.model.adding.take() else {
+            return Reply::ready();
+        };
+        let why = format!(
+            "'{}' has not answered for the model '{}'. Try again in a moment.",
+            adding.entry, adding.model
+        );
+        settle(actor, Step::refused(why), adding.reply)
     });
     keeper.mutate_on::<Confirm>(|actor, ctx| {
         let step = actor.model.confirm(&ctx.message().ticket);
@@ -1200,6 +1403,20 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
                     config.send(WithdrawChange { ticket }).await;
                 }
                 reply.send(Outcome::Refused(why)).await;
+            });
+        }
+        if let (Some(_), SettingsOutcome::Held { ticket, .. }) = (&proposal.adds, ctx.message()) {
+            // The word would be for the file only, and the move does not
+            // wait for that. The answer says how to have both.
+            let config = actor.model.reach.config.clone();
+            let ticket = ticket.clone();
+            let step = actor.model.wrote(&proposal, keep, ctx.message());
+            let moved = settle(actor, step, reply);
+            return Reply::pending(async move {
+                if let Some(config) = config {
+                    config.send(WithdrawChange { ticket }).await;
+                }
+                moved.await;
             });
         }
         if let SettingsOutcome::Held {
@@ -2856,5 +3073,247 @@ pub(crate) mod tests {
             ]
         );
         runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// Two providers, neither of which has to be asked for anything when a
+    /// model is added.
+    const PICKING: &str = r#"# Mine.
+default_provider = "local"
+
+[providers.local]
+type = "openai-compatible"
+model = "gemma"
+base_url = "http://127.0.0.1:1/v1"
+
+[providers.claude]
+type = "anthropic"
+model = "claude-opus-5-6"
+api_key = "sk-ant-not-a-real-key"
+"#;
+
+    /// A keeper on a runtime launched from `text` in a file, as a chat
+    /// starts it.
+    async fn keeper_of_a_runtime(
+        folder: &std::path::Path,
+        text: &str,
+    ) -> (ActorHandle, crate::facade::ActonAI, PathBuf) {
+        let file = folder.join("config.toml");
+        std::fs::write(&file, text).expect("the person's file");
+        let config = crate::config::from_str(text).expect("a configuration");
+        let ai = crate::facade::ActonAI::builder()
+            .app_name("picking")
+            .apply_config(config.clone())
+            .expect("it applies")
+            .config_file(&file)
+            .launch()
+            .await
+            .expect("it launches");
+        let relist = crate::cli::settings::Relist {
+            config,
+            origins: super::super::catalog::tests::origins(text, &[]),
+            ready: Vec::new(),
+            ..super::super::catalog::tests::relist()
+        };
+        let mut sheet = sheet_of(text, Some(&relist.on("local")));
+        sheet.file.clone_from(&file);
+        let reach = Reach {
+            config: Some(ai.config_keeper().clone()),
+            relist: Some(relist),
+            runtime: Some(ai.clone()),
+            ..Reach::default()
+        };
+        let mut runtime = ai.runtime().clone();
+        (start(&mut runtime, sheet, reach).await, ai, file)
+    }
+
+    fn pick(value: &str, keep: Option<Keep>) -> Change {
+        Change {
+            named: "provider".to_string(),
+            value: value.to_string(),
+            keep,
+        }
+    }
+
+    fn written(file: &std::path::Path) -> String {
+        std::fs::read_to_string(file).expect("the file is there")
+    }
+
+    /// A model nobody configured runs, the chat moves to it, and the file
+    /// names it from then on. The default stays what it was.
+    #[tokio::test]
+    async fn a_model_that_is_not_configured_is_added_with_the_move() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, ai, file) = keeper_of_a_runtime(folder.path(), PICKING).await;
+
+        let outcome = ask(&keeper, pick("local/org/qwen:8b", None)).await;
+        let Outcome::Changed(changed) = outcome else {
+            panic!("nothing to confirm: {outcome:?}");
+        };
+        assert_eq!(changed.to, "local/org/qwen:8b");
+        assert!(changed.in_effect);
+        assert_eq!(changed.saved_to, None, "the move is the session's");
+        let note = changed.note.expect("it says what was written");
+        assert!(note.starts_with("The model was added to "), "{note}");
+        assert!(ai.has_provider("local/org/qwen:8b"));
+
+        let after = written(&file);
+        assert!(
+            after.starts_with("# Mine.\ndefault_provider = \"local\""),
+            "{after}"
+        );
+        let config = crate::config::from_str(&after).expect("it can be read");
+        assert!(
+            config.providers["local"].models.contains_key("org/qwen:8b"),
+            "{after}"
+        );
+
+        let sheet = keeper.ask(Look).await.expect("the keeper answers");
+        let model = sheet.find("model").expect("listed");
+        assert_eq!(
+            (model.shown.as_str(), model.source.clone()),
+            ("org/qwen:8b", Source::File)
+        );
+        // It can be left and come back to by its name.
+        for to in ["local", "local/org/qwen:8b"] {
+            let outcome = ask(&keeper, pick(to, None)).await;
+            let Outcome::Changed(changed) = outcome else {
+                panic!("{outcome:?}");
+            };
+            assert_eq!(changed.note, None, "nothing is added twice");
+        }
+        assert_eq!(written(&file), after);
+        ai.shutdown().await.expect("a clean shutdown");
+    }
+
+    /// `--session` writes nothing, and the list says so. A later setting of
+    /// the model can still be saved.
+    #[tokio::test]
+    async fn a_pick_kept_to_the_session_leaves_the_file_alone() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, ai, file) = keeper_of_a_runtime(folder.path(), PICKING).await;
+
+        let outcome = ask(&keeper, pick("local/qwen", Some(Keep::ThisChat))).await;
+        let Outcome::Changed(changed) = outcome else {
+            panic!("nothing to confirm: {outcome:?}");
+        };
+        let note = changed.note.unwrap_or_default();
+        assert!(!note.contains("added"), "{note}");
+        assert_eq!(written(&file), PICKING);
+        let sheet = keeper.ask(Look).await.expect("the keeper answers");
+        let model = sheet.find("model").expect("listed");
+        assert_eq!(model.source.shown(), "picked here, not saved");
+        assert!(sheet.find("effort").expect("listed").changes());
+
+        let outcome = ask(&keeper, change("temperature", "0.3", Keep::Saved)).await;
+        assert!(matches!(outcome, Outcome::Changed(_)), "{outcome:?}");
+        let config = crate::config::from_str(&written(&file)).expect("it can be read");
+        let own = &config.providers["local"].models["qwen"];
+        assert_eq!(own.temperature, Some(0.3));
+        ai.shutdown().await.expect("a clean shutdown");
+    }
+
+    /// `--save` makes the model the default, and one write holds both.
+    #[tokio::test]
+    async fn a_saved_pick_is_the_default_of_the_next_chat() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, ai, file) = keeper_of_a_runtime(folder.path(), PICKING).await;
+
+        let outcome = ask(&keeper, pick("local/qwen", Some(Keep::Saved))).await;
+        let Outcome::Changed(changed) = outcome else {
+            panic!("nothing to confirm: {outcome:?}");
+        };
+        assert_eq!(changed.saved_to.as_deref(), Some(file.as_path()));
+        let config = crate::config::from_str(&written(&file)).expect("it can be read");
+        assert_eq!(config.effective_default(), Some("local/qwen"));
+        assert!(config.expanded().providers.contains_key("local/qwen"));
+        ai.shutdown().await.expect("a clean shutdown");
+    }
+
+    /// A conversation that would leave the machine is asked about first,
+    /// also when the model has just been added.
+    #[tokio::test]
+    async fn a_pick_that_leaves_the_machine_waits_for_its_word() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, ai, file) = keeper_of_a_runtime(folder.path(), PICKING).await;
+
+        let outcome = ask(&keeper, pick("claude/claude-haiku-5-5", None)).await;
+        let Outcome::Pending(pending) = outcome else {
+            panic!("it leaves the machine: {outcome:?}");
+        };
+        assert_eq!(
+            written(&file),
+            PICKING,
+            "nothing is written before the word"
+        );
+        let ticket = pending.ticket;
+        let outcome = keeper.ask(Confirm { ticket }).await.expect("an answer");
+        let Outcome::Changed(changed) = outcome else {
+            panic!("confirmed: {outcome:?}");
+        };
+        let note = changed.note.expect("it says both");
+        assert!(note.starts_with("The model was added to "), "{note}");
+        assert!(
+            note.contains("this conversation is sent to the anthropic service"),
+            "{note}"
+        );
+        let config = crate::config::from_str(&written(&file)).expect("it can be read");
+        assert!(config.providers["claude"]
+            .models
+            .contains_key("claude-haiku-5-5"));
+        ai.shutdown().await.expect("a clean shutdown");
+    }
+
+    /// What the runtime refuses is refused here, in its words, and a name
+    /// that is no model of a provider says how one is named.
+    #[tokio::test]
+    async fn a_pick_no_cap_could_count_is_refused() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let capped = format!(
+            "{PICKING}pricing = {{ input_per_mtok = 4.0, output_per_mtok = 20.0 }}\n\n\
+             [budget.providers]\nclaude = 5.0\n\n[budget.provider_tokens]\nlocal = 1000000\n"
+        );
+        let (keeper, ai, file) = keeper_of_a_runtime(folder.path(), &capped).await;
+
+        let outcome = ask(&keeper, pick("claude/unpriced", None)).await;
+        let Outcome::Refused(why) = outcome else {
+            panic!("nothing says what it costs: {outcome:?}");
+        };
+        assert!(why.contains("price"), "{why}");
+        let outcome = ask(&keeper, pick("nowhere", None)).await;
+        let Outcome::Refused(why) = outcome else {
+            panic!("there is no such provider: {outcome:?}");
+        };
+        assert!(why.contains("PROVIDER/MODEL"), "{why}");
+        assert_eq!(written(&file), capped);
+        ai.shutdown().await.expect("a clean shutdown");
+    }
+
+    /// The model behind the chat cannot have one added: its proposals are
+    /// for what is configured.
+    #[tokio::test]
+    async fn a_models_proposal_adds_no_model() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, ai, file) = keeper_of_a_runtime(folder.path(), PICKING).await;
+        let (_open, leash) = watch::channel(());
+        // Its person would be asked if it got that far. This handle is
+        // enough for the keeper to think there is one.
+        keeper
+            .send(Staffed {
+                person: keeper.clone(),
+            })
+            .await;
+        let outcome = keeper
+            .ask(Propose {
+                named: "provider".to_string(),
+                value: "local/qwen".to_string(),
+                reason: "it is faster".to_string(),
+                leash,
+            })
+            .await
+            .expect("an answer");
+        assert!(matches!(outcome, Outcome::Refused(_)), "{outcome:?}");
+        assert!(!ai.has_provider("local/qwen"));
+        assert_eq!(written(&file), PICKING);
+        ai.shutdown().await.expect("a clean shutdown");
     }
 }

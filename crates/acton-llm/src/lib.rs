@@ -10,6 +10,7 @@ mod error;
 mod extra_body;
 pub mod limits;
 mod messages;
+mod models;
 mod openai_api;
 pub mod sanitize;
 
@@ -33,6 +34,7 @@ pub use messages::{
     Message, MessageRole, ReasoningKept, ReasoningPlace, ReasoningSize, ReasoningState, ReplyPart,
     StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
+pub use models::{models_in, ListedModel};
 pub use openai_api::{OpenAiApi, SettingRules};
 pub use sanitize::sanitize_history;
 

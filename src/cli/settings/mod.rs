@@ -238,6 +238,17 @@ impl Sheet {
             .find(|entry| entry.key.as_deref() == Some(key))
     }
 
+    /// Takes over from `fresh` which providers there are to move to.
+    fn learn_providers(&mut self, fresh: Self) {
+        self.learn(&fresh.context);
+        self.context.providers = fresh.context.providers;
+        let row = self.entries.iter_mut().find(|row| row.id == Id::Provider);
+        let now = fresh.entries.into_iter().find(|row| row.id == Id::Provider);
+        if let (Some(row), Some(now)) = (row, now) {
+            row.kind = now.kind;
+        }
+    }
+
     /// Takes over from `fresh` what the file and the run say of prices
     /// and caps, which later changes are checked against.
     fn learn(&mut self, fresh: &propose::Context) {

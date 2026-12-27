@@ -187,8 +187,9 @@ pub mod prelude {
     pub use crate::error::{ActonAIError, ActonAIErrorKind, ProviderAttempt};
     pub use crate::extract::STRUCTURED_OUTPUT_TOOL;
     pub use crate::facade::{
-        ActonAI, ActonAIBuilder, AddModel, FinalUsage, LimitsChanged, ModelAdded, ProvidersChanged,
-        WindowKept, DEFAULT_PROVIDER_NAME,
+        ActonAI, ActonAIBuilder, AddModel, FinalUsage, LimitsChanged, ListProviderModels,
+        ModelAdded, ModelList, NotListed, ProviderModels, ProvidersChanged, WindowKept,
+        DEFAULT_PROVIDER_NAME,
     };
     pub use crate::fips::{install_crypto_provider, is_fips_build};
     pub use crate::instructions::{
@@ -218,9 +219,10 @@ pub mod prelude {
         async_trait, AnthropicClient, CheckHealth, CircuitBreakerConfig, ClientRequest,
         DescribeModel, ExtraBody, FailoverEvent, HoldWindow, InitLLMProvider, JsonSchemaFormat,
         LLMClient, LLMClientResponse, LLMError, LLMErrorKind, LLMEventStream, LLMProvider,
-        LLMStreamEvent, ModelDescription, ModelLimits, OpenAIClient, OpenAiApi, ProviderConfig,
-        ProviderHealth, ProviderType, RateLimitConfig, ReasoningEffort, ReasoningField,
-        ResponseFormat, RetryConfig, SamplingParams, DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
+        LLMStreamEvent, ListedModel, ModelDescription, ModelLimits, OpenAIClient, OpenAiApi,
+        ProviderConfig, ProviderHealth, ProviderType, RateLimitConfig, ReasoningEffort,
+        ReasoningField, ResponseFormat, RetryConfig, SamplingParams, DEFAULT_COOLDOWN,
+        DEFAULT_FAILURE_THRESHOLD,
     };
     pub use crate::logging::{
         init_and_store_logging, init_journald_logging, journald_layer, mark_subscriber_installed,

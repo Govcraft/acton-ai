@@ -874,7 +874,20 @@ async fn an_added_plan_model_without_a_sign_in_names_its_provider() {
         .await
         .expect("launch");
     ai.add_model("plan", "gpt-other").await.expect("it joins");
+
+    // The plan says what it has, without what it hides, and asking for a
+    // further model of it is asking for the plan's.
+    let answer = ai.list_models("plan/gpt-other").await.expect("an answer");
+    assert_eq!(answer.provider, "plan");
+    let list = answer.listed.expect("somebody is signed in");
+    let names: Vec<&str> = list.models.iter().map(|one| one.name.as_str()).collect();
+    assert_eq!(names, ["gpt-stand-in"]);
+
     chatgpt.sign_out().await.expect("signed out");
+    let answer = ai.list_models("plan").await.expect("an answer");
+    let none = answer.listed.expect_err("nobody is signed in");
+    assert!(none.remedy.is_some(), "{none:?}");
+    assert_eq!(none.last, Some(list));
     let error = ai
         .prompt("Hello")
         .provider("plan/gpt-other")

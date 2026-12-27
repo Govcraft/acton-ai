@@ -3,6 +3,7 @@
 //! The LLM Provider actor manages API calls to language models with
 //! rate limiting, retry logic, and streaming support.
 
+use crate::facade::listing::{AskService, ServiceAnswered, Unanswered};
 use crate::llm::describe::{DescribeModel, HoldWindow, ModelDescription, TakeSampling};
 use crate::llm::failover::{CheckHealth, FailoverEvent, ProviderHealth};
 use crate::messages::{
@@ -1070,6 +1071,31 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                     reply_to,
                 })
                 .await;
+        });
+    });
+
+    // Which models its service has. On the tracker, as the question about
+    // its own model is: requests go on meanwhile.
+    builder.act_on_sync::<AskService>(|actor, envelope| {
+        let entry = envelope.message().entry.clone();
+        let reply_to = envelope.reply_envelope();
+        let client = actor.model.client.clone();
+        let model = configured_model(actor);
+        actor.handle().tracker().spawn(async move {
+            let answer = match client {
+                Some(client) => client.available_models().await,
+                None => Err(LLMError::shutting_down()),
+            };
+            let outcome = answer.map_err(|error| {
+                tracing::warn!(provider = %entry, %error, "the service gave no list of models");
+                let why = failure_reason(&error, &model)
+                    .unwrap_or_else(|| "its answer could not be read".to_string());
+                Unanswered {
+                    why: format!("'{entry}' gave no list of models: {why}."),
+                    remedy: remedy(&error, &entry, &model),
+                }
+            });
+            reply_to.send(ServiceAnswered { entry, outcome }).await;
         });
     });
 

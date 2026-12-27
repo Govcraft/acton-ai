@@ -16,14 +16,18 @@
 //! Nothing is written to a file here. Whether to save the model is a second
 //! step, and the front end's to take: a change of settings like any other.
 
+use super::listing::{
+    AskService, ListProviderModels, Lists, NotListed, ProviderModels, ServiceAnswered,
+};
 use super::roster::{Roster, Running};
 use super::{limits, setting_refused, CheckedEffort, WindowSeed};
 use crate::accounting::actor::{CountModel, ModelCounted};
+use crate::clock::TimeSource;
 use crate::config::keeper::{ModelSettings, ModelSettingsAre, ModelTaken};
 use crate::config::redact::Unprinted;
 use crate::config::{model_name, Caller, ModelFileConfig};
 use crate::llm::{InitLLMProvider, LLMProvider, ProviderConfig, ReasoningEffort};
-use crate::providers::{check_effort, ProviderFacts};
+use crate::providers::{check_effort, ProviderFacts, ProviderLocation};
 use acton_reactive::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -119,6 +123,8 @@ pub(crate) struct Founding {
     pub(crate) limits: watch::Receiver<Arc<limits::Limits>>,
     pub(crate) config_keeper: ActorHandle,
     pub(crate) accountant: Option<ActorHandle>,
+    /// Dates the lists of models.
+    pub(crate) time: TimeSource,
 }
 
 /// A model on its way in.
@@ -164,6 +170,9 @@ pub(crate) struct ProviderRegistry {
     runtime: Option<ActorRuntime>,
     /// By the name each will have.
     coming: BTreeMap<String, Coming>,
+    /// What the services said they have.
+    lists: Lists,
+    time: TimeSource,
 }
 
 /// The actor of a model on its way in runs.
@@ -202,6 +211,8 @@ impl ProviderRegistry {
             limits: Some(founding.limits),
             runtime: Some(runtime.clone()),
             coming: BTreeMap::new(),
+            lists: Lists::default(),
+            time: founding.time,
         };
 
         builder.mutate_on::<AddModel>(|actor, ctx| {
@@ -271,6 +282,42 @@ impl ProviderRegistry {
                         added: vec![sized.name],
                     })
                     .await;
+                for asker in askers {
+                    asker.send(answer.clone()).await;
+                }
+            })
+        });
+
+        builder.mutate_on::<ListProviderModels>(|actor, ctx| {
+            let asker = ctx.reply_envelope();
+            let name = ctx.message().provider.clone();
+            let roster = actor.model.roster();
+            let Some(running) = roster.get(&name) else {
+                let listed = Err(NotListed {
+                    why: format!("There is no provider '{name}'."),
+                    remedy: None,
+                    last: None,
+                });
+                let provider = name;
+                return Reply::pending(async move {
+                    asker.send(ProviderModels { provider, listed }).await;
+                });
+            };
+            let entry = running.service.clone();
+            if !actor.model.lists.wait(&entry, asker) {
+                return Reply::ready();
+            }
+            let to = ctx.new_envelope(&running.handle.reply_address());
+            Reply::pending(async move { to.send(AskService { entry }).await })
+        });
+
+        builder.mutate_on::<ServiceAnswered>(|actor, ctx| {
+            let said = ctx.message().clone();
+            let at = actor.model.time.now();
+            let from = (actor.model.roster().get(&said.entry))
+                .map_or(ProviderLocation::Unknown, |one| one.facts.location.clone());
+            let (answer, askers) = actor.model.lists.answered(said, at, from);
+            Reply::pending(async move {
                 for asker in askers {
                     asker.send(answer.clone()).await;
                 }

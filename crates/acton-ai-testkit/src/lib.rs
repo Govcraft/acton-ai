@@ -8,7 +8,7 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -536,7 +536,28 @@ impl MockServer {
         Self::serve(script, true).await
     }
 
+    /// Starts a server as [`start`](Self::start) does that also says which
+    /// models it has, at `GET /v1/models`.
+    ///
+    /// A server started any other way answers that request with HTTP 404, as
+    /// one without a list does. Neither counts it in
+    /// [`requests`](Self::requests).
+    ///
+    /// # Panics
+    ///
+    /// Panics if no local port can be bound, or outside a Tokio runtime.
+    pub async fn start_with_models(script: Vec<Round>, models: &[&str]) -> Self {
+        let models: Vec<Value> = models.iter().map(|id| json!({ "id": id })).collect();
+        let list = json!({ "object": "list", "data": models });
+        let listing = Router::new().route("/v1/models", get(|| async move { Json(list) }));
+        Self::serve_with(script, false, listing).await
+    }
+
     async fn serve(script: Vec<Round>, looping: bool) -> Self {
+        Self::serve_with(script, looping, Router::new()).await
+    }
+
+    async fn serve_with(script: Vec<Round>, looping: bool, more: Router) -> Self {
         let state = MockState {
             script: script.into(),
             looping,
@@ -546,7 +567,8 @@ impl MockServer {
         let app = Router::new()
             .route("/v1/chat/completions", post(chat_completions))
             .route("/v1/responses", post(responses))
-            .with_state(state.clone());
+            .with_state(state.clone())
+            .merge(more);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await

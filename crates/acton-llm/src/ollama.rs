@@ -39,6 +39,7 @@ use crate::content::ImageSource;
 use crate::error::LLMError;
 use crate::limits::{self, ModelLimits};
 use crate::messages::{Message, MessageRole, StopReason, ToolCall, ToolChoice, Usage};
+use crate::models::{not_listed, read_models, ListedModel, LIST_TIMEOUT};
 use crate::ExtraBody;
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -360,6 +361,20 @@ impl OllamaClient {
         Ok(status.is_success()
             && serde_json::from_str::<Value>(&body)
                 .is_ok_and(|answer| answer["version"].is_string()))
+    }
+
+    /// Asks the server for the models that were pulled.
+    async fn fetch_models(&self) -> Result<Vec<ListedModel>, LLMError> {
+        let response = self
+            .authorized(self.client.get(self.endpoint("/api/tags")))
+            .timeout(LIST_TIMEOUT)
+            .send()
+            .await
+            .map_err(not_listed)?;
+        if !response.status().is_success() {
+            return Err(self.refusal(response).await);
+        }
+        read_models(response, "models", "name").await
     }
 
     /// How the model is loaded now, if it is.
@@ -1061,6 +1076,10 @@ impl LLMClient for OllamaClient {
         self.running()
             .await
             .map(|loaded| ModelLimits::new(loaded.context))
+    }
+
+    async fn available_models(&self) -> Result<Option<Vec<ListedModel>>, LLMError> {
+        self.fetch_models().await.map(Some)
     }
 
     async fn settle_window(

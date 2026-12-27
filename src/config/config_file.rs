@@ -329,13 +329,28 @@ fn change(root: &mut dyn TableLike, edit: &Edit) -> Result<(), String> {
                     if inline {
                         Item::Value(InlineTable::new().into())
                     } else {
-                        Item::Table(Table::new())
+                        // One that only holds tables needs no line of its own.
+                        let mut parent = Table::new();
+                        parent.set_implicit(true);
+                        Item::Table(parent)
                     }
                 });
                 inline |= item.is_inline_table();
                 table = item
                     .as_table_like_mut()
                     .ok_or_else(|| format!("`{parent}` in `{name}` is not a table"))?;
+            }
+            let empty = value.as_table().is_some_and(toml::Table::is_empty);
+            // A section to write settings under, as a person starts one.
+            if empty && !inline {
+                match table.get(field) {
+                    None => {
+                        table.insert(field, Item::Table(Table::new()));
+                        return Ok(());
+                    }
+                    Some(Item::Table(there)) if there.is_empty() => return Ok(()),
+                    Some(_) => {}
+                }
             }
             let mut new = edit_value(value)?;
             match table.get_mut(field) {
@@ -815,5 +830,23 @@ approval = "ask"   # changed my mind twice
         assert!(std::fs::read_to_string(&real)
             .expect("written")
             .contains("approval = \"auto\""));
+    }
+
+    /// A model of a provider starts as a section with nothing in it, which
+    /// later settings are written under.
+    #[test]
+    fn an_empty_table_is_a_section() {
+        let before = "[providers.local]\ntype = \"ollama\"\nmodel = \"a\"\n";
+        let table = ["providers", "local", "models", "b:8b"];
+        let added = edited(before, &[Edit::set(table, toml::Table::new())]).expect("it fits");
+        assert_eq!(
+            added,
+            format!("{before}\n[providers.local.models.\"b:8b\"]\n")
+        );
+        let again = edited(&added, &[Edit::set(table, toml::Table::new())]);
+        assert_eq!(again.as_ref(), Ok(&added));
+        let key = ["providers", "local", "models", "b:8b", "temperature"];
+        let warmer = edited(&added, &[Edit::set(key, 0.3)]).expect("it fits");
+        assert_eq!(warmer, format!("{added}temperature = 0.3\n"));
     }
 }

@@ -151,8 +151,9 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      /settings NAME VALUE [--session]\n  \
      \x20                 change one and save it, or keep it to this session.\n  \
      \x20                 What loosens safety is saved only with --save\n  \
-     /model            choose another of your configured models\n  \
-     /model NAME       move this session to it, from your next message\n  \
+     /model            choose another model of your providers\n  \
+     /model NAME       move this session to it, from your next message.\n  \
+     \x20                 PROVIDER/MODEL adds one you haven't configured\n  \
      /receipt          show what the last turn took and where its record is.\n  \
      \x20                 The oldest records are removed past a size limit.\n  \
      /agents           read this project's AGENTS.md files again, and use them\n  \

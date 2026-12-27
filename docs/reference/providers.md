@@ -340,6 +340,8 @@ max_tokens = 4096
 
 A further model is called by the provider's name, a slash and its own: `claude/claude-opus-5-6`. That name works wherever a provider's name does: `--provider`, `default_provider`, `failover`, `/model`, `[budget.providers]` and `PromptBuilder::provider`. `runtime.providers()` lists it after the main model, and its `service` is `claude`.
 
+In a chat, `/model` shows which models a provider has and [adds the one you choose](cli.md#a-model-that-is-not-in-your-configuration) to the file.
+
 | A further model | Fields |
 |---|---|
 | May set | `max_tokens`, `timeout_secs`, `temperature`, `top_k`, `top_p`, `frequency_penalty`, `presence_penalty`, `seed`, `stop_sequences`, `reasoning_effort`, `extra_body`, `context_window_tokens`, `pricing` |
