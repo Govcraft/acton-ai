@@ -42,6 +42,15 @@ struct App {
 
 impl App {
     async fn new(config: &str, folder: &tempfile::TempDir) -> Self {
+        Self::with(config, folder, |ai| ai).await
+    }
+
+    /// The same, with what `code` adds to the configuration.
+    async fn with(
+        config: &str,
+        folder: &tempfile::TempDir,
+        code: impl FnOnce(ActonAIBuilder) -> ActonAIBuilder,
+    ) -> Self {
         let file = folder.path().join("config.toml");
         std::fs::write(&file, config).expect("a file");
         let ai = ActonAI::builder()
@@ -49,7 +58,8 @@ impl App {
             .config_file(&file)
             .config_records_in(folder.path().join("records"));
         let ai = ai.apply_config(from_str(config).expect("a configuration"));
-        let ai = ai.expect("it applies").launch().await.expect("it launches");
+        let ai = code(ai.expect("it applies"));
+        let ai = ai.launch().await.expect("it launches");
         let store = MemoryStore::spawn(&mut ai.runtime().clone()).await;
         let path = folder.path().join("sessions.db");
         let config = PersistenceConfig::new(path.to_string_lossy());
@@ -355,6 +365,33 @@ async fn a_running_turn_takes_in_nothing_that_was_sent_after_a_move() {
     let sent = one.requests();
     assert_eq!(sent.len(), 2);
     assert!(sent.iter().all(|sent| !sent.to_string().contains("alone")));
+}
+
+#[tokio::test]
+async fn a_chat_moves_to_a_provider_that_is_only_in_the_code() {
+    let one = MockServer::start(Vec::new()).await;
+    let mine = MockServer::start(vec![Round::text("I am yours.")]).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let address = mine.base_url().to_string();
+    let config = ProviderConfig::openai_compatible(address, "own");
+    let one = provider_toml("one", &one, "small");
+    let in_the_file = format!("default_provider = \"one\"\n{one}");
+    let app = App::with(&in_the_file, &folder, |ai| {
+        ai.provider_named("mine", config)
+    })
+    .await;
+    let session = app.open().await;
+
+    let moved = choose(&session, provider(&app.ai, "mine")).await;
+    assert_eq!(moved, ChoiceMade::Kept);
+    say(&session, "who are you?").await;
+    let by = answered(&session, 2).await.answered_by.expect("it says so");
+    assert_eq!((by.provider.as_str(), by.model.as_str()), ("mine", "own"));
+
+    // It is there again with the chat.
+    session.close(CLOSE_LIMIT).await;
+    let settings = app.open().await.view().settings;
+    assert_eq!(settings.provider, OpensOn::Chosen("mine".to_string()));
 }
 
 #[tokio::test]

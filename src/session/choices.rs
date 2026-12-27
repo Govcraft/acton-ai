@@ -489,7 +489,18 @@ fn chosen(
     if choose.follows {
         own.follow(choose.choice);
     } else {
-        own.choose(choose.choice, list)?;
+        match &choose.choice {
+            // The list has the file's providers, and the runtime can have
+            // one that the application added in code.
+            ConversationChoice::Provider(Some(to))
+                if providers.iter().any(|provider| provider.name == to.name) =>
+            {
+                own.keep(choose.choice);
+            }
+            _ => {
+                own.choose(choose.choice, list)?;
+            }
+        }
     }
     let on = match own.provider() {
         Some(name) => providers.iter().find(|provider| provider.name == name),

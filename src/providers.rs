@@ -152,8 +152,9 @@ pub enum ProviderLocation {
         /// The host, without scheme, port, path or anything before an `@`.
         host: String,
     },
-    /// A client the application supplied itself. Only the application
-    /// knows where it sends a conversation.
+    /// A client the application supplied itself, without saying where it
+    /// sends a conversation. To say it, give its configuration the address,
+    /// with [`ProviderConfig::with_base_url`].
     Unknown,
 }
 
@@ -161,7 +162,7 @@ impl ProviderLocation {
     /// Where the provider configured as `config` sends a conversation.
     #[must_use]
     pub fn of(config: &ProviderConfig) -> Self {
-        if matches!(config.provider_type, ProviderType::Custom) {
+        if matches!(config.provider_type, ProviderType::Custom) && config.base_url.is_empty() {
             return Self::Unknown;
         }
         Self::at(&config.base_url)
@@ -399,6 +400,19 @@ mod tests {
         let config = ProviderConfig::custom("anything");
         assert_eq!(ProviderLocation::of(&config), ProviderLocation::Unknown);
         assert!(config.reasoning_efforts().is_empty());
+    }
+
+    #[test]
+    fn a_supplied_client_can_say_where_it_sends_to() {
+        let at = |address| {
+            let config = ProviderConfig::custom("anything").with_base_url(address);
+            ProviderLocation::of(&config)
+        };
+        assert_eq!(at("http://localhost:9000"), ProviderLocation::ThisMachine);
+        assert_eq!(
+            at("https://models.example.com/v1").hosted_host(),
+            Some("models.example.com")
+        );
     }
 
     #[test]

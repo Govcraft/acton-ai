@@ -15,7 +15,7 @@ use acton_ai::memory::{
 use acton_ai::messages::{Content, ContentPart, Image, Message, MessageRole};
 use acton_ai::prelude::*;
 use acton_ai::session::chat::{
-    Clear, Hold, Pause, Resume, SendNext, Stop, Submit, TryAgain, CLOSE_LIMIT,
+    Clear, Hold, NoteSaved, Pause, Resume, SendNext, Stop, Submit, TryAgain, TurnSaved, CLOSE_LIMIT,
 };
 use acton_ai::session::note::Ending;
 use acton_ai::session::open::OpenChat;
@@ -346,6 +346,37 @@ async fn a_command_runs_and_the_model_reads_it_with_the_next_question() {
 
     close(&session).await;
     assert_eq!(read(&place.open().await.view().rows), said);
+}
+
+/// What a list of chats beside the window hears.
+#[acton_actor]
+struct Listing {
+    heard: Option<mpsc::UnboundedSender<&'static str>>,
+}
+
+#[tokio::test]
+async fn a_saved_command_is_told_of_as_a_saved_turn_is() {
+    let place = Place::new(vec![Round::text("Hello.")]).await;
+    let mut list = place.ai.runtime().clone().new_actor::<Listing>();
+    let (heard, mut said) = mpsc::unbounded_channel();
+    list.model.heard = Some(heard);
+    list.mutate_on_sync::<NoteSaved>(|actor, _| {
+        let _ = actor.model.heard.as_ref().map(|heard| heard.send("a note"));
+    });
+    list.mutate_on_sync::<TurnSaved>(|actor, _| {
+        let _ = actor.model.heard.as_ref().map(|heard| heard.send("a turn"));
+    });
+    list.handle().subscribe::<NoteSaved>().await;
+    list.handle().subscribe::<TurnSaved>().await;
+    list.start().await;
+    let session = place.open().await;
+
+    say(&session, "!echo hello").await;
+    let first = timeout(PATIENCE, said.recv()).await.expect("it is told");
+    assert_eq!(first, Some("a note"));
+    say(&session, "hello").await;
+    let next = timeout(PATIENCE, said.recv()).await.expect("it is told");
+    assert_eq!(next, Some("a turn"));
 }
 
 #[tokio::test]
