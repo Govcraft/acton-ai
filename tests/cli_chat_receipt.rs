@@ -156,6 +156,8 @@ fn chat_on(terminal: &OwnedFd, dir: &Path) -> tokio::process::Child {
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("OPENAI_API_KEY")
         .env_remove("NO_COLOR")
+        // Its config is the person's own.
+        .env("ACTON_AI_TRUST_PROJECT_CONFIG", "1")
         .env("HOME", dir)
         .env("XDG_CONFIG_HOME", dir.join(".config"))
         .env("XDG_DATA_HOME", dir.join(".data"))
@@ -446,6 +448,8 @@ async fn one_shot(dir: &Path, message: &str) -> std::process::Output {
         .env_remove("ACTON_PROVIDER")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("OPENAI_API_KEY")
+        // Its config is the person's own.
+        .env("ACTON_AI_TRUST_PROJECT_CONFIG", "1")
         .env("HOME", dir)
         .env("XDG_CONFIG_HOME", dir.join(".config"))
         .env("XDG_DATA_HOME", dir.join(".data"))

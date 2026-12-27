@@ -148,6 +148,10 @@ pub trait ToolExecutorTrait: Send + Sync + Debug {
     /// [`MayChange::Anything`]: nothing can be kept then, and the person is
     /// told that such a tool ran. A tool that only reads, or that changes
     /// something other than files, says [`MayChange::Nothing`].
+    ///
+    /// A tool declared [`idempotent`](ToolDefinition::idempotent) that says
+    /// `Anything` is taken to change nothing, because most such tools only
+    /// read. One that writes a file has to name it here.
     fn may_change(&self, _args: &Value) -> MayChange {
         MayChange::Anything
     }

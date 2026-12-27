@@ -92,6 +92,8 @@ These are held back:
 | `[telemetry] otlp_endpoint` that isn't this machine | Send a record of each run to the address |
 | A path that leaves the folder, links followed: `[audit] path`, `[cli] record`, `[persistence] db_path`, `[checkpoint] db_path`, `[budget] ledger`, `[introspection] socket_path`, `[skills] paths`, and a job's `system_prompt_file`, `output_schema` and `proposal_tools` | Write there, or read from there and send it to the model |
 | `[persistence] memory_path`, wherever it points | Tell the model facts you never saved |
+| `[cli] keep_changes = false` | Keep no copy of the files a chat changes |
+| `[cli] keep_changes_max_mb` or `record_chat_max_mb` | Set one limit for the chats of all your projects, and so delete old copies or records of the others |
 | `[introspection] socket_mode` with bits for anyone but you | Let other accounts on the machine pause and resume your runs |
 | A key this version doesn't know | Nothing yet, so it is held until you have seen it |
 

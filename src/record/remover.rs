@@ -132,8 +132,8 @@ pub(crate) struct Removed {
 
 /// Removes what is stored of `conversation` in the folders of `config`: the
 /// records of its turns, those of the runs made of them, and the files kept
-/// for it. Each is tried
-/// whatever became of the other, so that as little as can be is left.
+/// for it. Each is tried whatever became of the others, so that as little
+/// as can be is left.
 ///
 /// `mark` is this program's own on the conversation's folder.
 pub(crate) async fn remove(
