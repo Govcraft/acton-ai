@@ -1,10 +1,11 @@
 //! Puts files back to how they were before a turn.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use super::folder::{turns_of, Folder, Found, Line};
+use super::folder::{turns_of, Folder, Found, LeftBy, Line};
 use super::state::{since, ways, Way};
 use super::{
     Digest, FileNow, KeptFilesError, KeptFilesErrorKind, Named, NotKept, PutBack, PutBackFile,
@@ -27,9 +28,12 @@ pub(super) fn put_back(folder: &Folder, back: &PutBack) -> Result<Restored, Kept
         began: false,
     };
     let mut restored = Restored::default();
+    // From the first line on: what an earlier going back wrote can be what
+    // somebody else had put there.
+    let whole: HashMap<PathBuf, Way> = ways(&lines).into_iter().collect();
     for (path, way) in ways(since(&lines, &back.before)) {
         let named = back.also.iter().find(|named| named.path == path);
-        match going.one(&path, &way, named) {
+        match going.one(&path, &way, whole.get(&path), named) {
             Ok(None) => {}
             Ok(Some(found)) => restored.put_back.push(PutBackFile { path, found }),
             Err(why) => restored.left.push((path, why)),
@@ -54,6 +58,7 @@ impl GoingBack<'_> {
         &mut self,
         path: &Path,
         way: &Way,
+        whole: Option<&Way>,
         named: Option<&Named>,
     ) -> Result<Option<FileNow>, WhyLeft> {
         let there = self.folder.look(path);
@@ -79,7 +84,8 @@ impl GoingBack<'_> {
         if !kept.same_as(&there) {
             return Err(WhyLeft::ChangedAgain);
         }
-        self.note(path, &there)
+        let left_by = whole.and_then(|whole| whole.left_by(&there));
+        self.note(path, &there, left_by)
             .map_err(|error| WhyLeft::NowNotKept(NotKept::from_write(&error)))?;
         let done = self.replace(path, &way.was, &there);
         // Also when it failed: then it is what it was.
@@ -95,7 +101,7 @@ impl GoingBack<'_> {
     }
 
     /// Says on the list that `path` is about to be changed.
-    fn note(&mut self, path: &Path, there: &Found) -> io::Result<()> {
+    fn note(&mut self, path: &Path, there: &Found, left_by: Option<LeftBy>) -> io::Result<()> {
         let mut lines = Vec::new();
         if !self.began {
             lines.push(Line::Began {
@@ -107,6 +113,7 @@ impl GoingBack<'_> {
             turn: self.this.clone(),
             path: path.to_path_buf(),
             was: there.clone(),
+            left_by,
         });
         self.folder.add(&lines)?;
         self.began = true;

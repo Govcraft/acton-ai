@@ -70,6 +70,16 @@ impl Found {
     }
 }
 
+/// Who left a file as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum LeftBy {
+    /// A tool that names the file it writes.
+    Model,
+    /// A command that ran after such a tool.
+    Command,
+}
+
 /// A line of the list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "what", rename_all = "snake_case")]
@@ -86,6 +96,10 @@ pub(super) enum Line {
         turn: TurnId,
         path: PathBuf,
         was: Found,
+        /// Who had left it like this, when a going back changes it and the
+        /// list knew. Another chat's list can lack the turn that did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        left_by: Option<LeftBy>,
     },
     /// The tool is done, and `path` is like this.
     Changed {

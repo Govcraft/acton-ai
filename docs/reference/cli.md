@@ -297,7 +297,7 @@ keep_changes_max_mb = 1000  # or more; 0 means no limit
 - **The files** that the model changed since. A file that you or a command changed after the model is left as it is, unless you mark it. The list says of each file what will happen to it.
 - **Both.**
 
-`/back` can also undo the last going back on files. What a shell command changed is not kept, so it does not go back. The settings you chose in the chat stay.
+`/back` can also undo the last going back on files, from the chat that goes on and from the one that was set aside. The undo is gone from a chat once you send another message in it. What a shell command changed is not kept, so it does not go back. The settings you chose in the chat stay.
 
 It works while nothing runs and no message waits, and it needs the input box, so the line prompt has no `/back`.
 
