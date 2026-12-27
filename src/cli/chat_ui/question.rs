@@ -534,7 +534,7 @@ fn read_word(file: &FileQuestion, stop: &AtomicBool) -> Said {
     } else {
         "  Use it? [y] yes   [n] leave it out   [esc] later  "
     };
-    let _ = write!(stderr, "\n  AGENTS.md {}\n", file.why);
+    let _ = write!(stderr, "\n  {} {}\n", file.called, file.why);
     for place in &file.places {
         let _ = writeln!(stderr, "    {place}");
     }
@@ -584,7 +584,11 @@ fn read_word(file: &FileQuestion, stop: &AtomicBool) -> Said {
         }
     };
     let _ = crossterm::terminal::disable_raw_mode();
-    let _ = writeln!(stderr, "\n  {}", outcome(said, file.answered));
+    let _ = writeln!(
+        stderr,
+        "\n  {}",
+        outcome(said, file.answered, file.is_skill)
+    );
     said
 }
 

@@ -456,6 +456,12 @@ fn write_plain(output: &OutputWriter, report: &ConfigReport) -> Result<(), CliEr
         }
     }
 
+    if let Some(folders) = report.config.skills.as_ref().and_then(|s| s.folders) {
+        let said = if folders { "on" } else { "off" };
+        output.write_line("")?;
+        output.write_line(&format!("Skill folders in chats (.agents/skills): {said}"))?;
+    }
+
     if let Some(jobs) = &report.config.jobs {
         if !jobs.is_empty() {
             output.write_line("")?;

@@ -5,7 +5,7 @@ mod mock_llm;
 mod terminal;
 
 use mock_llm::{MockServer, Round};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tempfile::TempDir;
 use terminal::{at_a_prompt, on_a_terminal, words, Then};
@@ -37,6 +37,35 @@ fn project(server: &MockServer) -> TempDir {
     );
     std::fs::write(dir.path().join("acton-ai.toml"), config).expect("config is written");
     dir
+}
+
+/// A home with a skill of the person's, and a project with one of its own.
+fn home_and_project(server: &MockServer, more: &str) -> (TempDir, PathBuf) {
+    let home = tempfile::tempdir().expect("a temp dir");
+    let shop = home.path().join("shop");
+    let skills = [
+        (home.path(), "notes", "Take notes of $ARGUMENTS."),
+        (shop.as_path(), "deploy", "Ship $ARGUMENTS to the shelf."),
+        (shop.as_path(), "notes", "Take the project's notes."),
+    ];
+    for (whose, name, text) in skills {
+        let folder = whose.join(".agents/skills").join(name);
+        std::fs::create_dir_all(&folder).expect("the folder is made");
+        let file = format!("---\nname: {name}\ndescription: About {name}\n---\n{text}\n");
+        std::fs::write(folder.join("SKILL.md"), file).expect("the skill is written");
+    }
+    let config = format!(
+        "default_provider = \"local\"\n{}\n{more}\n[persistence]\ndb_path = \"chats.db\"\n",
+        server.provider_toml("local", "scripted")
+    );
+    std::fs::write(shop.join("acton-ai.toml"), config).expect("config is written");
+    (home, shop)
+}
+
+/// The names of the tools the model was offered in the request sent `at`
+/// that place.
+fn offered(server: &MockServer, at: usize) -> String {
+    server.requests()[at]["tools"].to_string()
 }
 
 fn chat(dir: &Path, args: &[&str]) -> tokio::process::Command {
@@ -143,4 +172,99 @@ async fn one_message_starts_a_skill_and_leaves_any_other_path_alone() {
     }
     assert!(asked(&server, 0).contains("Write the notes of v3."));
     assert_eq!(asked(&server, 1), "/etc/hosts holds what?");
+}
+
+#[tokio::test]
+async fn a_projects_skill_starts_once_the_person_has_read_it_and_said_yes() {
+    let server = MockServer::start(vec![
+        Round::text("Shipped."),
+        Round::text("Noted."),
+        Round::text("Shipped again."),
+    ])
+    .await;
+    let (home, shop) = home_and_project(&server, "");
+    let at_home = |screen: &str, args: &[&str]| {
+        let mut command = chat(&shop, args);
+        command
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join(".config"))
+            .env("XDG_DATA_HOME", home.path().join(".data"))
+            .env("ACTON_AI_CHAT_UI", screen);
+        command
+    };
+
+    // With nobody to ask, it is refused and nothing is sent.
+    let early = at_home("", &["-m", "/deploy v1"]).output().await;
+    let early = early.expect("the program runs");
+    let said = String::from_utf8_lossy(&early.stderr).into_owned();
+    assert!(!early.status.success(), "{early:?}");
+    assert!(said.contains("you have not agreed to use it"), "{said}");
+    assert_eq!(server.requests().len(), 0);
+
+    let drawn = on_a_terminal(
+        at_home("pinned", &[]),
+        &[
+            (&["Message the model"], Then::Press(b"/de")),
+            (&["project, asks first"], Then::Press(b"\t v1\r")),
+            (
+                &["Ship $ARGUMENTS to the shelf.", "leave it out"],
+                Then::Answer(b"n"),
+            ),
+            (
+                &["Not sent, because the skill deploy"],
+                Then::Enter("/deploy v2"),
+            ),
+            (&["is left out, as you said"], Then::Answer(b"y")),
+            (&["Shipped.", "recorded"], Then::Enter("/help")),
+            (&["has the same name"], Then::Enter("/notes milk")),
+            (&["Noted."], CTRL_D),
+        ],
+    )
+    .await;
+    let shown = words(&drawn);
+    assert_eq!(server.requests().len(), 2, "{shown}");
+    assert!(asked(&server, 0).contains("Ship v2 to the shelf."));
+    assert!(asked(&server, 1).contains("Take notes of milk."), "{shown}");
+    assert!(shown.contains("yours · About notes"), "{shown}");
+
+    // The answer holds for the next start, with nobody at the terminal.
+    let later = at_home("", &["-m", "/deploy v3"]).output().await;
+    let later = later.expect("the program runs");
+    assert!(later.status.success(), "{later:?}");
+    assert!(asked(&server, 2).contains("Ship v3 to the shelf."));
+    assert!(offered(&server, 2).contains("list_skills"));
+}
+
+#[tokio::test]
+async fn one_key_keeps_the_two_folders_out() {
+    let server = MockServer::start(vec![Round::text("One.")]).await;
+    let (home, shop) = home_and_project(&server, "[skills]\nfolders = false");
+    let mut command = chat(&shop, &["-m", "/deploy v1"]);
+    let done = command.env("HOME", home.path()).output().await;
+    let done = done.expect("the program runs");
+    assert!(done.status.success(), "{done:?}");
+    // It names no skill, so it is a message like any other.
+    assert_eq!(asked(&server, 0), "/deploy v1");
+    assert!(!offered(&server, 0).contains("list_skills"));
+}
+
+#[tokio::test]
+async fn the_line_prompt_asks_about_a_projects_skill_too() {
+    let server = MockServer::start(vec![Round::text("Shipped.")]).await;
+    let (home, shop) = home_and_project(&server, "");
+    let mut command = on(&shop, "classic");
+    command.env("HOME", home.path());
+    let drawn = at_a_prompt(
+        command,
+        &[
+            (&["You"], Then::Enter("/deploy v1")),
+            (&["the skill deploy", "[esc] later"], Then::Answer(b"n")),
+            (&["not sent", "You"], Then::Enter("/deploy v2")),
+            (&["as you said", "[esc] later"], Then::Answer(b"y")),
+            (&["Shipped.", "You"], Then::Enter("/exit")),
+        ],
+    )
+    .await;
+    assert_eq!(server.requests().len(), 1, "{}", words(&drawn));
+    assert!(asked(&server, 0).contains("Ship v2 to the shelf."));
 }

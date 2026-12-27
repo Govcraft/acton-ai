@@ -305,6 +305,9 @@ pub(crate) const CLASSES: &[(&str, Class, Looser)] = &[
     ("sandbox.limits.max_memory_mb", Judged, Raised),
     ("sandbox.paths.read_exec", Judged, Grown),
     ("sandbox.paths.read_write", Judged, Grown),
+    // Off is a project's to say. On is not, where the person's own file
+    // turned it off.
+    ("skills.folders", Judged, On),
     ("skills.paths", Inside("reads skills for the model"), Never),
     // Held with the address they would be sent to.
     ("telemetry.headers.*", Judged, Given),
@@ -531,6 +534,8 @@ fn judged_alone(path: &[String], value: &Value) -> Option<String> {
         // of each call.
         "cli.approval" => (!matches!(value.as_str(), Some("ask" | "deny")))
             .then(|| "lets every tool run without asking you".to_string()),
+        "skills.folders" => (value.as_bool() != Some(false))
+            .then(|| "reads the skill folders ~/.agents/skills and .agents/skills".to_string()),
         "cli.keep_changes" => (value.as_bool() != Some(true))
             .then(|| "keeps no copy of the files a chat changes".to_string()),
         // One limit for the chats of every project.

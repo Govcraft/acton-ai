@@ -11,14 +11,15 @@ use std::sync::Arc;
 use acton_reactive::prelude::*;
 use futures::future::BoxFuture;
 use futures::FutureExt as _;
-use tokio::sync::{mpsc, watch, Mutex};
+use tokio::sync::{watch, Mutex};
 
-use super::super::agents_md::{AgentsDesk, FileQuestion, Said};
+use super::super::agents_md::{AgentsDesk, FileQuestion};
 use super::super::receipt::{Plans, Receipt, Spends};
 use super::super::screen::{Latest, Over};
+use super::super::skills::Skills;
 use super::super::text::Line;
 use super::super::{pictures, sources};
-use super::{failure_lines, AskAboutFile, Say, Seen};
+use super::{failure_lines, word_about, Say, Seen};
 use crate::agreements::FileShown;
 use crate::cli::chat_records::ChatRecords;
 use crate::cli::setup;
@@ -252,19 +253,26 @@ impl Sources {
         }
     }
 
+    /// Puts the project's skills to the person again, those they answered
+    /// about included.
+    pub(super) async fn ask_about_skills(
+        &self,
+        skills: &Skills,
+        theirs: Vec<(FileShown, FileQuestion)>,
+    ) {
+        let _one = self.asking.lock().await;
+        for (shown, question) in theirs {
+            let said = word_about(&self.screen, question).await;
+            if let Some(note) = skills.answered(shown, said).await {
+                self.say(vec![Line::dim(format!("  {note}"))]).await;
+            }
+        }
+    }
+
     /// Puts one file to the person and passes their word on. The question
     /// leaves the screen when this is given up.
     async fn ask_about(&self, desk: &AgentsDesk, shown: FileShown, question: FileQuestion) {
-        let (over, mut said) = mpsc::channel(1);
-        let (_held, leash) = watch::channel(());
-        let ask = AskAboutFile {
-            question,
-            over,
-            leash,
-        };
-        self.screen.send(ask).await;
-        // Closed without a word: the terminal is gone.
-        let said = said.recv().await.unwrap_or(Said::Later);
+        let said = word_about(&self.screen, question).await;
         if let Some(note) = desk.answered(shown, said).await {
             self.say(vec![Line::dim(format!("  {note}"))]).await;
         }

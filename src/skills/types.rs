@@ -5,6 +5,8 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use crate::instructions::LeftOutReason;
+
 /// Information about a skill (without full content).
 ///
 /// Used for listing and querying skills without loading full content.
@@ -133,6 +135,20 @@ pub enum SkillsError {
         /// Path that was not found
         path: PathBuf,
     },
+    /// The file is there and is not read
+    LeftOut {
+        /// The skill's file
+        path: PathBuf,
+        /// Why it is not read
+        reason: LeftOutReason,
+    },
+    /// Another skill has the name
+    NameTaken {
+        /// The name of both
+        name: String,
+        /// The file of the skill that has it
+        by: PathBuf,
+    },
 }
 
 impl fmt::Display for SkillsError {
@@ -154,6 +170,12 @@ impl fmt::Display for SkillsError {
             }
             Self::PathNotFound { path } => {
                 write!(f, "skill path not found: {}", path.display())
+            }
+            Self::LeftOut { path, reason } => {
+                write!(f, "skill in {} left out: {reason}", path.display())
+            }
+            Self::NameTaken { name, by } => {
+                write!(f, "the skill in {} is called '{name}' too", by.display())
             }
         }
     }

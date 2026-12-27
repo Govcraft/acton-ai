@@ -37,6 +37,17 @@ pub enum Standing {
 }
 
 impl Standing {
+    /// Where a file of the project stands by the answers about it, or by
+    /// none when they could not be read.
+    pub(crate) const fn by(said: Option<&AgreementState>) -> Self {
+        match said {
+            Some(AgreementState::Answered(answer)) => Self::Answered(*answer),
+            Some(AgreementState::ChangedSince { answer, .. }) => Self::Changed { was: *answer },
+            Some(AgreementState::NeverAsked) => Self::New,
+            None => Self::Unread,
+        }
+    }
+
     /// Whether the person is to be asked about the file.
     #[must_use]
     pub const fn asks(self) -> bool {
@@ -186,14 +197,7 @@ impl Found {
         }
         let shown = FileShown::from(layer);
         let said = self.said.iter().find(|(file, _)| *file == shown);
-        match said.map(|(_, said)| said) {
-            Some(Ok(AgreementState::Answered(answer))) => Standing::Answered(*answer),
-            Some(Ok(AgreementState::ChangedSince { answer, .. })) => {
-                Standing::Changed { was: *answer }
-            }
-            Some(Ok(AgreementState::NeverAsked)) => Standing::New,
-            Some(Err(_)) | None => Standing::Unread,
-        }
+        Standing::by(said.and_then(|(_, said)| said.as_ref().ok()))
     }
 }
 

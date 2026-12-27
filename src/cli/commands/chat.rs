@@ -12,6 +12,7 @@ mod place;
 pub(crate) use self::making::Going;
 use self::making::{Before, Making, Open, Word};
 use super::sampling::SamplingArgs;
+use crate::approval::make_safe;
 use crate::cli::chat_session::{self, SessionChoice};
 use crate::cli::chat_ui::skills::Skills;
 use crate::cli::chat_ui::{outcome_lines, Left};
@@ -29,6 +30,7 @@ use crate::session::open::OpenedChat;
 use crate::session::row::Question;
 use crate::session::sessions::OpenSession;
 use crate::shell::ShellOptions;
+use crate::skills::SkillFolders;
 use acton_reactive::prelude::ActorHandleInterface as _;
 use serde::Serialize;
 use std::io::{self, Read as _};
@@ -254,6 +256,11 @@ pub async fn execute<'a>(
         None,
         &trust,
         |mut builder| {
+            let mut folders = SkillFolders::new().with_own();
+            if let Some(answers) = crate::agreements::shared_file() {
+                folders = folders.with_project(&trust.workspace, answers);
+            }
+            builder = builder.skill_folders(folders);
             if let Some(file) = read_from {
                 builder = builder.config_file(file);
             }
@@ -433,7 +440,15 @@ pub async fn execute<'a>(
             let mut asked = Question::from(&content);
             // `-m "/name"` starts a skill, as it does at the input box. Any
             // other text is sent as it is.
-            asked.skill = Skills::of(&rt.ai).started(&asked.text).map(Arc::new);
+            let skills = Skills::of(&rt.ai);
+            if let Some((shown, _)) = skills.waits(&asked.text) {
+                return Err(CliError::request(format!(
+                    "this skill comes from the project, and you have not agreed to use it: {}. \
+                     Start it once in the interactive chat, which shows it to you and asks",
+                    make_safe(&shown.path.display().to_string())
+                )));
+            }
+            asked.skill = skills.started(&asked.text).map(Arc::new);
             chat.answer(asked, output).await?;
         }
         None => {

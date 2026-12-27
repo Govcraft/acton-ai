@@ -20,6 +20,7 @@ use crate::instructions::{
     AnswerAbout, AnswerError, DecideLater, InstructionFile, InstructionFiles,
     InstructionFilesConfig, InstructionsView, LeftOutInstructions, LeftOutTold, LookNow, Standing,
 };
+use crate::skills::ProjectSkill;
 
 /// How long a look at the files gets. They are small and on this machine.
 const LOOK_WAIT: Duration = Duration::from_secs(5);
@@ -48,6 +49,11 @@ pub(crate) enum Said {
 /// A file as the person is asked about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FileQuestion {
+    /// What the file is called in the question.
+    pub called: String,
+    /// Whether it is a skill the person started. They are asked about it
+    /// again when they start it again.
+    pub is_skill: bool,
     /// Why it is asked.
     pub why: &'static str,
     /// Where the file is, and where that leads when it is a link.
@@ -62,10 +68,24 @@ pub(crate) struct FileQuestion {
 }
 
 impl FileQuestion {
-    /// The question about `file`. Everything in it was written by whoever
-    /// wrote the project, so it is made safe to draw.
+    /// The question about an instruction file.
     fn about(file: &InstructionFile) -> Self {
-        let why = match file.standing {
+        Self::of("AGENTS.md", &file.shown, &file.text, file.standing)
+    }
+
+    /// The question about a skill of the project.
+    pub(super) fn about_skill(theirs: &ProjectSkill) -> Self {
+        let called = format!("the skill {}", make_safe(theirs.skill.name()));
+        Self {
+            is_skill: true,
+            ..Self::of(&called, &theirs.shown, &theirs.text, theirs.standing)
+        }
+    }
+
+    /// Everything in the file was written by whoever wrote the project, so
+    /// it is made safe to draw.
+    fn of(called: &str, shown: &FileShown, text: &str, standing: Standing) -> Self {
+        let why = match standing {
             Standing::Changed { was: Answer::Use } => "has changed since you agreed to it",
             Standing::Changed {
                 was: Answer::LeaveOut,
@@ -76,19 +96,21 @@ impl FileQuestion {
             _ => "from this project has instructions for the model",
         };
         let place = |path: &Path| super::printable(&tilde(path));
-        let mut places = vec![place(&file.shown.path)];
-        if let Some(target) = &file.shown.leads_to {
+        let mut places = vec![place(&shown.path)];
+        if let Some(target) = &shown.leads_to {
             places.push(format!("a link to {}", place(target)));
         }
-        let all: Vec<String> = make_safe(&file.text).lines().map(String::from).collect();
+        let all: Vec<String> = make_safe(text).lines().map(String::from).collect();
         let text = start_of(&all);
         let whole = (text != all).then_some(all);
         Self {
+            called: called.to_string(),
+            is_skill: false,
             why,
             places,
             text,
             whole,
-            answered: matches!(file.standing, Standing::Answered(_)),
+            answered: matches!(standing, Standing::Answered(_)),
         }
     }
 }
@@ -255,8 +277,10 @@ pub(super) const NOT_USED: &str =
     "This chat uses no AGENTS.md files: agents_md is off under [cli] in your config.";
 
 /// What the question says happened, for the line under it.
-pub(super) const fn outcome(said: Said, answered: bool) -> &'static str {
+pub(super) const fn outcome(said: Said, answered: bool, is_skill: bool) -> &'static str {
     match said {
+        Said::LeaveOut if is_skill => "left out. Type its name and it asks again",
+        Said::Later if is_skill => "not used now. Type its name and it asks again",
         Said::Later if answered => "left as it was",
         Said::Use => "used in chats here, until it changes",
         Said::LeaveOut => "left out, until it changes. /agents asks again",

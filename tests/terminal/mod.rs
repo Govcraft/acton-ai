@@ -15,6 +15,10 @@ use std::time::Duration;
 /// pasted command is not run.
 const PAUSE: Duration = Duration::from_millis(300);
 
+/// How long the person reads before answering a question that came as they
+/// typed. A key pressed sooner counts as more typing.
+const READING: Duration = Duration::from_millis(1_500);
+
 pub fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
@@ -27,6 +31,8 @@ pub enum Then {
     Enter(&'static str),
     /// Press one key.
     Press(&'static [u8]),
+    /// These keys, after a moment to read the question.
+    Answer(&'static [u8]),
     /// Press Ctrl+C where the terminal turns it into a signal, as it does
     /// outside raw mode.
     Interrupt,
@@ -98,6 +104,10 @@ fn person(
             }
             Some((_, Then::Press(key))) => {
                 std::thread::sleep(PAUSE);
+                send(key);
+            }
+            Some((_, Then::Answer(key))) => {
+                std::thread::sleep(READING);
                 send(key);
             }
             Some((_, Then::Interrupt)) => {

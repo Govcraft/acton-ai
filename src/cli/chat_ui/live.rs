@@ -697,6 +697,21 @@ struct AskAboutFile {
     leash: watch::Receiver<()>,
 }
 
+/// Puts a file to the person and waits for their word. The question leaves
+/// the screen when this is given up.
+async fn word_about(screen: &ActorHandle, question: FileQuestion) -> Said {
+    let (over, mut said) = mpsc::channel(1);
+    let (_held, leash) = watch::channel(());
+    let ask = AskAboutFile {
+        question,
+        over,
+        leash,
+    };
+    screen.send(ask).await;
+    // Closed without a word: the terminal is gone.
+    said.recv().await.unwrap_or(Said::Later)
+}
+
 /// How the chat stands now.
 #[acton_message]
 struct Seen(Latest);
@@ -1916,17 +1931,23 @@ impl Chat<'_> {
     /// `/agents`: asks about the project's instruction files again, those
     /// the person has answered about included.
     async fn agents(&self) -> Vec<Line> {
-        let Some(desk) = &self.sources.agents else {
-            return vec![Line::dim(format!("  {NOT_USED}"))];
+        let skills = Skills::of(self.ai);
+        let theirs = skills.of_project();
+        let said = match &self.sources.agents {
+            None => vec![Line::dim(format!("  {NOT_USED}"))],
+            Some(desk) => match desk.all().await {
+                Ok(files) if files.is_empty() && theirs.is_empty() => {
+                    vec![Line::dim(format!("  {NO_FILES}"))]
+                }
+                Ok(files) => {
+                    self.sources.ask_again(desk, files).await;
+                    Vec::new()
+                }
+                Err(why) => vec![refused(why)],
+            },
         };
-        match desk.all().await {
-            Ok(files) if files.is_empty() => vec![Line::dim(format!("  {NO_FILES}"))],
-            Ok(files) => {
-                self.sources.ask_again(desk, files).await;
-                Vec::new()
-            }
-            Err(why) => vec![refused(why)],
-        }
+        self.sources.ask_about_skills(&skills, theirs).await;
+        said
     }
 
     async fn say(&self, lines: Vec<Line>) {
@@ -2830,6 +2851,8 @@ mod tests {
             .await;
         let (over, _said) = mpsc::channel(1);
         let question = FileQuestion {
+            called: "AGENTS.md".to_string(),
+            is_skill: false,
             why: "The project has instructions.",
             places: vec!["AGENTS.md".to_string()],
             text: vec!["Use tabs.".to_string()],
@@ -2946,6 +2969,8 @@ mod tests {
         let (over, said) = mpsc::channel(1);
         let (hold, leash) = watch::channel(());
         let question = FileQuestion {
+            called: "AGENTS.md".to_string(),
+            is_skill: false,
             why: "The project has instructions.",
             places: vec!["AGENTS.md".to_string()],
             text: vec!["Use tabs.".to_string()],

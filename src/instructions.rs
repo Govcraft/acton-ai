@@ -131,6 +131,20 @@ pub enum LeftOutReason {
     },
 }
 
+impl fmt::Display for LeftOutReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OutsideWorkspace { target } => {
+                write!(f, "it leads out of the project, to {}", target.display())
+            }
+            Self::NotAFile => f.write_str("it is not a regular file"),
+            Self::TooLarge { limit } => write!(f, "it is larger than {limit} bytes"),
+            Self::NotText => f.write_str("it is not UTF-8 text"),
+            Self::Unreadable { error } => write!(f, "it could not be read: {error}"),
+        }
+    }
+}
+
 impl From<io::Error> for LeftOutReason {
     fn from(error: io::Error) -> Self {
         Self::Unreadable {
@@ -212,7 +226,7 @@ impl AgentInstructions {
             workspace_root,
             working_directory,
         };
-        for directory in directories_from_root(&found.workspace_root, &found.working_directory) {
+        for directory in folders_up_to(&found.workspace_root, &found.working_directory) {
             let path = directory.join(INSTRUCTIONS_FILE);
             let read = read_if_present(&path, |path| open_inside(&found.workspace_root, path));
             found.take(path, InstructionScope::Project, read);
@@ -444,7 +458,8 @@ pub(crate) fn find_workspace_root(working_directory: &Path) -> PathBuf {
         .to_path_buf()
 }
 
-fn directories_from_root(root: &Path, working_directory: &Path) -> Vec<PathBuf> {
+/// The folders from `root` down to `working_directory`, both included.
+pub(crate) fn folders_up_to(root: &Path, working_directory: &Path) -> Vec<PathBuf> {
     let mut directories = working_directory
         .ancestors()
         .take_while(|directory| directory.starts_with(root))
@@ -452,6 +467,37 @@ fn directories_from_root(root: &Path, working_directory: &Path) -> Vec<PathBuf> 
         .collect::<Vec<_>>();
     directories.reverse();
     directories
+}
+
+/// A small text file as it was read.
+#[derive(Debug)]
+pub(crate) struct ReadFile {
+    pub(crate) text: String,
+    /// The file its path leads to, when that is another.
+    pub(crate) leads_to: Option<PathBuf>,
+}
+
+impl ReadFile {
+    fn at(path: &Path, opened: Opened<String>) -> Self {
+        Self {
+            text: opened.what,
+            leads_to: opened.at.filter(|at| at != path),
+        }
+    }
+}
+
+/// Reads a project's file under the rules for its instruction files: it is
+/// inside `root`, links followed, and it is a text of a limited size.
+/// `None` when it is not there. `root` has its links resolved already.
+pub(crate) fn read_inside(root: &Path, path: &Path) -> Result<Option<ReadFile>, LeftOutReason> {
+    let read = read_if_present(path, |path| open_inside(root, path))?;
+    Ok(read.map(|read| ReadFile::at(path, read)))
+}
+
+/// Reads a file of the person's own, wherever a link leads.
+pub(crate) fn read_wherever(path: &Path) -> Result<Option<ReadFile>, LeftOutReason> {
+    let read = read_if_present(path, open_anywhere)?;
+    Ok(read.map(|read| ReadFile::at(path, read)))
 }
 
 /// Something read by way of a path, and the file that path led to.

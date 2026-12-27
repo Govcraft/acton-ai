@@ -73,6 +73,13 @@ pub struct StartedSkill {
     id: StartId,
 }
 
+/// A name as the line that opens the skill's text can hold it. A skill's file
+/// cannot have another: this is for one that an application made itself.
+fn one_word(name: &str) -> Arc<str> {
+    let odd = |c: char| c.is_whitespace() || c.is_control();
+    name.replace(odd, "-").into()
+}
+
 impl PartialEq for StartedSkill {
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name && self.text == other.text
@@ -105,7 +112,7 @@ impl StartedSkill {
             format!("{filled}\n\nARGUMENTS: {arguments}")
         };
         Self {
-            name: Arc::from(skill.name()),
+            name: one_word(skill.name()),
             // A line that begins a note would be read as one.
             text: Arc::from(note::none_begun_in(&text).trim()),
             id: StartId::new(),
@@ -404,6 +411,19 @@ mod tests {
         }
         for text in ["Wow!`x`", "use `!`", "!`", "a !`` b", "```sh\nls\n```"] {
             assert!(!has_commands(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_name_an_application_made_up_does_not_split_the_message() {
+        let mut odd = skill("Write.");
+        for name in ["two\nlines", "two words"] {
+            odd.info.name = name.to_string();
+            let started = StartedSkill::new(&odd, "");
+            let message = started.message("/skill:odd");
+            let (typed, read) = StartedSkill::read(&message).expect("a skill was started");
+            assert_eq!((typed, &*read.text), ("/skill:odd", "Write."));
+            assert!(!read.name.contains([' ', '\n']), "{}", read.name);
         }
     }
 }
