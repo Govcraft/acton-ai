@@ -17,13 +17,11 @@ use super::{PassRate, Run, RunEnding, RunFinished, RunsFinished, ToolsRun};
 use crate::case::{Observed, Speaker};
 use crate::config::ApprovalMode;
 use crate::error::ActonAIError;
+use crate::job::once::{self, Ending, Moment, Once, Standing};
 use crate::messages::Message;
 use crate::prompt::PromptBuilder;
-use crate::record::meta::{
-    ConfigMeta, EvalRef, Input, Platform, ProviderMeta, RunMeta, RunStatus, Settings,
-};
+use crate::record::meta::{ConfigMeta, EvalRef, Input, Platform, ProviderMeta, RunMeta, Settings};
 use crate::record::writer::{Files, LiveSecrets, Recording};
-use crate::stream::CollectedResponse;
 use crate::types::TurnId;
 
 /// Makes every run of `ready`, reporting each to `report_to` as it ends.
@@ -161,34 +159,24 @@ impl Runs {
             secrets: launched.ai.secrets().await.to_vec(),
             live: LiveSecrets::of(&launched.ai),
         };
-        let recording = Recording::start(&launched.ai, id.clone(), files).await;
-        let prompt = self
-            .prompt(launched)
-            .turn_id(id.clone())
-            .record(&recording.recorder);
-        let rounds = prompt.current_max_tool_rounds();
-        let meta = |outcome| self.meta(number, launched, id.to_string(), rounds, outcome);
-        // Written as the run goes, so one that is killed leaves its record.
-        recording.keep_as_it_goes(&meta(Outcome::Running)).await;
-
-        let answered = tokio::select! {
-            answered = prompt.collect() => Some(answered),
-            () = self.stop.cancelled() => None,
+        let once = Once {
+            ai: &launched.ai,
+            prompt: self.prompt(launched),
+            answer: None,
+            recording: Some(Recording::start(&launched.ai, id, files).await),
+            stop: self.stop.clone(),
         };
-        let outcome = match &answered {
-            Some(Ok(response)) => Outcome::Answered(response),
-            Some(Err(error)) => Outcome::Failed(error),
-            None => Outcome::Stopped,
-        };
-        let (written, record) = match recording.finish_and_keep(&meta(outcome)).await {
-            Ok(kept) => kept,
-            // Without its record a run cannot be checked for the tools it
-            // called, and one that nobody can read back is not a pass.
-            Err(error) if answered.is_some() => return broke(number, error.to_string()),
-            Err(error) => {
+        let ended = once::run(once, |moment| self.meta(number, launched, moment)).await;
+        let (written, record) = match ended.kept {
+            Some(Ok(kept)) => kept,
+            Some(Err(error)) if matches!(ended.ending, Ending::Stopped) => {
                 tracing::debug!(%error, "a stopped run's record could not be kept");
                 return Run::new(number, RunEnding::Stopped);
             }
+            // Without its record a run cannot be checked for the tools it
+            // called, and one that nobody can read back is not a pass.
+            Some(Err(error)) => return broke(number, error.to_string()),
+            None => return broke(number, "the run kept no record"),
         };
         let mut run = Run::new(number, RunEnding::Stopped);
         run.record = written.record;
@@ -199,8 +187,8 @@ impl Runs {
             .iter()
             .map(|call| call.name.clone())
             .collect();
-        match answered {
-            Some(Ok(response)) => {
+        match ended.ending {
+            Ending::Answered(response, _) => {
                 let seen = Observed::new(&response.text).with_tool_calls(&record.tool_calls);
                 let failures = self.ready.case.expect.failures(&seen);
                 run.ending = if self.ready.case.expect.is_empty() {
@@ -212,12 +200,12 @@ impl Runs {
                 };
                 run.answer = Some(response.text);
             }
-            Some(Err(error)) => {
+            Ending::Failed(error) => {
                 run.ending = RunEnding::Broke {
                     why: error.to_string(),
                 };
             }
-            None => {}
+            Ending::Stopped => {}
         }
         run
     }
@@ -265,28 +253,16 @@ impl Runs {
     }
 
     /// What a run's record says of it: how it ended, and what it ran under.
-    fn meta<'a>(
-        &'a self,
-        number: usize,
-        launched: &Launched,
-        id: String,
-        max_tool_rounds: usize,
-        outcome: Outcome<'_>,
-    ) -> RunMeta<'a> {
+    fn meta<'a>(&'a self, number: usize, launched: &Launched, moment: Moment<'_>) -> RunMeta<'a> {
         let Ready { case, launch, .. } = &*self.ready;
-        let (status, error, stop_reason, answer) = match outcome {
-            Outcome::Running => (RunStatus::Running, None, None, None),
-            Outcome::Stopped => (RunStatus::Stopped, None, None, None),
-            Outcome::Failed(error) => (RunStatus::Failed, Some(error.to_string()), None, None),
-            Outcome::Answered(response) => (
-                RunStatus::Completed,
-                None,
-                Some(response.stop_reason),
-                Some(serde_json::json!({ "text": response.text })),
-            ),
-        };
+        let Standing {
+            status,
+            error,
+            stop_reason,
+            answer,
+        } = moment.standing;
         RunMeta {
-            id,
+            id: moment.id.to_string(),
             acton_ai_version: env!("CARGO_PKG_VERSION"),
             command: "eval",
             job: "chat",
@@ -301,7 +277,7 @@ impl Runs {
                 launched.ai.default_provider_name(),
             ),
             settings: Settings {
-                max_tool_rounds,
+                max_tool_rounds: moment.max_tool_rounds,
                 workspace: launched.workspace.clone(),
                 approval: match launch.tools {
                     ToolsRun::Unasked | ToolsRun::Allowlist => ApprovalMode::Auto,
@@ -331,13 +307,4 @@ impl Runs {
             platform: Platform::current(),
         }
     }
-}
-
-/// How a run stands, for its record.
-#[derive(Clone, Copy)]
-enum Outcome<'a> {
-    Running,
-    Answered(&'a CollectedResponse),
-    Failed(&'a ActonAIError),
-    Stopped,
 }
