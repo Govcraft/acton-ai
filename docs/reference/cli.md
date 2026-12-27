@@ -524,7 +524,7 @@ Press Ctrl+R in the input box and type some letters of a message you sent before
 - Enter takes the message into the box and sends nothing. Change it if you like, and press Enter again to send it.
 - Esc brings back what you were writing. After Enter, Up brings it back.
 
-This chat's messages come first. Those of the other chats that `/sessions` lists follow, with the chat's name under the box: the project's and the ones that belong to no project, the 50 you used last. The last 1,000 messages of each are searched, commands included. At the line prompt Ctrl+R is the editor's own and searches this chat.
+This chat's messages come first. Those of the other chats that `/sessions` lists follow, with the chat's name under the box: the project's and the ones that belong to no project, the 50 you used last. The last 1,000 messages of each are searched, commands included. What you sent in this chat before typed messages were kept, or with `chat -m`, is found too when the chat has no typed messages yet. At the line prompt Ctrl+R is the editor's own and searches this chat.
 
 ### See a plan first
 

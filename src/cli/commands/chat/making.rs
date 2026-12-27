@@ -378,7 +378,7 @@ impl Making<'_> {
             .recorded(session, &conv, memory.as_ref(), recorded_by)
             .await;
         let typed = if self.listed.is_some() {
-            ChatTyped::open(self.rt, conv.id(), session, None).await
+            ChatTyped::open(self.rt, conv.id(), session, None, &rows).await
         } else {
             None
         };
@@ -502,7 +502,7 @@ impl Making<'_> {
             }
             None => None,
         };
-        open.typed = ChatTyped::open(self.rt, id, &session, Some(&went_on_from)).await;
+        open.typed = ChatTyped::open(self.rt, id, &session, Some(&went_on_from), &open.rows).await;
         Ok(())
     }
 

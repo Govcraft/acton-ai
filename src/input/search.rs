@@ -4,6 +4,9 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::memory::ListedChat;
+use crate::types::ConversationId;
+
 /// Where a person is as they search what they sent before.
 ///
 /// It is the search a shell has behind Ctrl+R: they type some letters, and
@@ -176,6 +179,57 @@ fn letters_in(text: &str, words: &str) -> Option<Range<usize>> {
         })
 }
 
+/// The most other chats that a search looks through.
+pub const CHATS_SEARCHED: usize = 50;
+
+/// What has to be known of a saved chat to say whether a search looks
+/// through it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Searchable<'a> {
+    /// Its conversation.
+    pub conversation: &'a ConversationId,
+    /// The project it belongs to, when it belongs to one.
+    pub project: Option<&'a str>,
+    /// When it was used last, as the store says it.
+    pub last_active: &'a str,
+}
+
+impl<'a> From<&'a ListedChat> for Searchable<'a> {
+    fn from(chat: &'a ListedChat) -> Self {
+        Self {
+            conversation: &chat.session.conversation_id,
+            project: chat.session.project.as_deref(),
+            last_active: &chat.session.last_active,
+        }
+    }
+}
+
+/// The chats a search looks through beside the open one, the one used last
+/// first: those of `project`, and those that belong to none. At most
+/// [`CHATS_SEARCHED`].
+///
+/// `chats` can be any list of them, in any order, and `about` says what one
+/// of its entries is. For the store's own [`ListedChat`] that is
+/// `|chat| chat.into()`. Ask [`TypedMessages`](super::TypedMessages) with
+/// [`ReadTyped`](super::ReadTyped) for what was typed in them, and hand it
+/// to [`Search::add_from`] in this order.
+#[must_use]
+pub fn chats_searched<C>(
+    chats: impl IntoIterator<Item = C>,
+    open: Option<&ConversationId>,
+    project: Option<&str>,
+    about: impl for<'a> Fn(&'a C) -> Searchable<'a>,
+) -> Vec<C> {
+    let looks_through = |chat: &C| {
+        let chat = about(chat);
+        open != Some(chat.conversation) && (chat.project.is_none() || chat.project == project)
+    };
+    let mut searched: Vec<C> = chats.into_iter().filter(looks_through).collect();
+    searched.sort_by(|one, other| about(other).last_active.cmp(about(one).last_active));
+    searched.truncate(CHATS_SEARCHED);
+    searched
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,5 +295,43 @@ mod tests {
         ] {
             assert_eq!(letters_in(text, words), at, "{words} in {text}");
         }
+    }
+
+    type Chat = (ConversationId, Option<&'static str>, String);
+
+    fn about(chat: &Chat) -> Searchable<'_> {
+        Searchable {
+            conversation: &chat.0,
+            project: chat.1,
+            last_active: &chat.2,
+        }
+    }
+
+    fn chat(project: Option<&'static str>, minute: usize) -> Chat {
+        let used = format!("2026-12-25 10:{minute:02}:00");
+        (ConversationId::new(), project, used)
+    }
+
+    #[test]
+    fn a_search_looks_through_the_projects_chats_and_those_of_none_the_last_used_first() {
+        let chats = [
+            chat(Some("/one"), 1),
+            chat(Some("/two"), 5),
+            chat(None, 4),
+            chat(Some("/one"), 2),
+            chat(Some("/one"), 3),
+        ];
+        let [older, _, none, open, newer] = chats.clone();
+        let here = chats_searched(chats.clone(), Some(&open.0), Some("/one"), about);
+        assert_eq!(here, [none.clone(), newer, older]);
+        assert_eq!(chats_searched(chats, None, None, about), [none]);
+    }
+
+    #[test]
+    fn a_search_looks_through_the_chats_used_last() {
+        let chats: Vec<_> = (0..CHATS_SEARCHED + 2).map(|at| chat(None, at)).collect();
+        let last = chats.last().cloned().expect("a chat");
+        let found = chats_searched(chats, None, None, about);
+        assert_eq!((found.len(), &found[0]), (CHATS_SEARCHED, &last));
     }
 }

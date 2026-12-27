@@ -840,6 +840,8 @@ typed.send(KeepTyped::new(id, "Why does the build fail?")).await;
 - **What was sent before a stop is written.** Send the last message before you stop the actor or the runtime.
 - **Deleting a session** with a `MemoryStore` of the same runtime removes the file, and `TypedRemoved` is broadcast. Nothing else does. A message that comes later is refused, so it does not bring the file back. Where the sessions are kept in another runtime, start a [`RecordsRemover`](/docs/conversation-management#recording-every-turn) there.
 - **A program that kept them elsewhere** passes that file to `starting_with`. A conversation without messages of its own begins with a copy, and the file is left as it is.
+- **A chat that went on under a new ID**, as after going back, says so with `went_on_from`, and one from before anything typed was kept passes `sent_before(sent_in(&rows))`. A conversation without messages begins with the first of the three that has any: the conversation it went on from, the file, what was sent.
+- **To search in other chats**, take them from `chats_searched`, ask with `ReadTyped`, and hand the answer to `Search::add_from`.
 
 `ChatFiles` names the folders beside a session database that hold what is kept of its conversations: `turns`, `runs`, `kept_files` and `typed`. The CLI has them there too, so two programs that open the same database find the same files. Close them to the model's file tools with `ActonAIBuilder::shield_from_tools`; `ChatFiles::all` lists them.
 

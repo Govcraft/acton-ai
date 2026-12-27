@@ -529,6 +529,41 @@ async fn a_message_of_another_chat_is_found_by_its_letters_and_sent_on_a_second_
     assert!(!sent(&server, 1).contains("First answer."));
 }
 
+/// A chat from before anything typed was kept, or one that was only used
+/// with `chat -m`: what was sent in it is found all the same.
+#[tokio::test]
+async fn a_message_of_a_chat_with_nothing_typed_in_it_is_found() {
+    let server = MockServer::start(vec![
+        Round::text("First answer."),
+        Round::text("Answer again."),
+    ])
+    .await;
+    let (_scratch, dir) = project(&server);
+    let args = [
+        "chat",
+        "-m",
+        "ship the blue boat",
+        "--create",
+        "--session",
+        "saved",
+    ];
+    let said = acton(&dir, &args).output().await.expect("it runs");
+    assert!(said.status.success(), "{said:?}");
+    let drawn = on_a_terminal(
+        chat(&dir, "pinned", "saved"),
+        &[
+            (&["Message the model"], Then::Press(b"\x12")),
+            (&["Type some letters"], Then::Press(b"BLUE")),
+            (&["enter takes it"], ENTER),
+            (&["boat"], ENTER),
+            (&["Answer again."], CTRL_D),
+        ],
+    )
+    .await;
+    assert_eq!(server.requests().len(), 2, "{}", words(&drawn));
+    assert_eq!(sent(&server, 1).matches("ship the blue boat").count(), 2);
+}
+
 #[tokio::test]
 async fn the_bottom_row_names_the_provider_when_two_serve_the_same_model() {
     let server = MockServer::start(Vec::new()).await;
