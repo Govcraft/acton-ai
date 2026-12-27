@@ -26,6 +26,8 @@ use crate::memory::{MemoryTools, ProjectMemoryConfig};
 use crate::record::MemoryUse;
 use crate::secrets::Secrets;
 use crate::session::row::Question;
+use crate::session::sessions::OpenSession;
+use crate::shell::ShellOptions;
 use acton_reactive::prelude::ActorHandleInterface as _;
 use serde::Serialize;
 use std::io::{self, Read as _};
@@ -387,10 +389,20 @@ pub async fn execute<'a>(
     } else {
         Source::Because("this project".to_string())
     };
-    let last = if interactive && !output.is_quiet() {
-        chat_session::last_exchange(&opened, &store).await
+    // Whether the chat runs on the pinned screen, whose session saves it,
+    // records it and writes its prompt. The line prompt does that itself.
+    let pinned = interactive && crate::cli::chat_ui::pinned();
+    let rows = if pinned {
+        chat_session::rows(&opened, &store).await?
     } else {
+        Default::default()
+    };
+    let last = if !interactive || output.is_quiet() || opened.created {
         None
+    } else if pinned {
+        crate::session::row::last_exchange(&rows)
+    } else {
+        chat_session::last_exchange(&opened, &store).await
     };
     // Each turn is saved for its own place behind these.
     let saved = opened.saved();
@@ -548,6 +560,7 @@ pub async fn execute<'a>(
                 // The conversation is built below, with a tool that asks
                 // this keeper, and is handed over once it exists.
                 conversation: None,
+                chat: None,
                 own: own.clone(),
                 config: Some(rt.ai.config_keeper().clone()),
                 session: Some(keeper::Session {
@@ -571,7 +584,7 @@ pub async fn execute<'a>(
     let agents = match crate::agreements::shared_file().filter(|_| ask_about_files) {
         Some(answers) => {
             let around = crate::cli::chat_ui::Around {
-                prompt: system,
+                prompt: system.clone(),
                 memory: memory.clone(),
             };
             let mut runtime = rt.ai.runtime().clone();
@@ -591,12 +604,15 @@ pub async fn execute<'a>(
         "AGENTS.md files are left out: there is no configuration folder to keep your answers in."
             .to_string()
     });
-    let one_message = message.is_some();
+    // The session puts what the model is told of the project after the
+    // chat's own prompt.
+    let by_the_session = message.is_some() || pinned;
     let mut conv = opened
         .conversation(&rt.ai)
-        .system(if one_message {
-            // The session puts what the model is told of memory after it.
-            instructed.clone()
+        .system(if pinned && agents.is_some() {
+            system
+        } else if by_the_session {
+            instructed
         } else {
             system_prompt
         })
@@ -615,7 +631,7 @@ pub async fn execute<'a>(
         conv = MemoryTools::new(memory.clone()).install(conv)?;
         // A question about forgetting or correcting a fact shows what
         // the fact says, which the id the model gives does not.
-        if let Some(approvals) = rt.approvals().filter(|_| !one_message) {
+        if let Some(approvals) = rt.approvals().filter(|_| !by_the_session) {
             approvals.show_facts_of(memory);
         }
     }
@@ -793,7 +809,30 @@ pub async fn execute<'a>(
             // allowlist in force nobody is asked, whatever the mode says.
             let allowlist =
                 rt.ai.approval_in_force() == crate::safe_defaults::ApprovalInForce::Allowlist;
+            let open = pinned.then(|| {
+                let commands = ShellOptions::new().dir(&trust.workspace);
+                let mut open = OpenSession::new(&rt.ai, &conv)
+                    .saved_as(&opened, &store)
+                    .with_rows(rows)
+                    .with_settings(own)
+                    .with_commands(commands);
+                open = match &agents {
+                    Some(agents) => open.with_instructions(agents.files()),
+                    None => open.with_sources(rt.context_sources()),
+                };
+                if let Some((memory, told)) = project_memory.as_ref().zip(memory) {
+                    open = open.with_memory(memory, told);
+                }
+                if let Some(changes) = &changes {
+                    open = open.keeping_files(changes.handle());
+                }
+                if let Some(records) = &records {
+                    open = open.with_records(records.handle());
+                }
+                open
+            });
             let run_options = crate::cli::chat_ui::RunOptions {
+                open,
                 typed,
                 persist: Some(persist),
                 render_markdown: args.render,
@@ -850,14 +889,14 @@ pub async fn execute<'a>(
                 let _stopped = keeper.stop().await;
             }
 
-            // The REPL saves every turn as it completes, so by the time we
-            // land here the DB is already up to date. Marking the session
-            // active is idempotent and cheap — do it once more to bump the
-            // last-used timestamp on clean exit.
-            chat_session::touch(&store, &session_name).await?;
             let history_len = conv.history().len();
 
+            // What a chat ends with goes before anything that may fail after
+            // it: it can be that something is not saved.
             if run_result.is_ok() {
+                // Every turn is saved as it completes. The session's
+                // last-used time is that of the clean exit.
+                chat_session::touch(&store, &session_name).await?;
                 crate::cli::chat_ui::banner::print_exit_summary(
                     &session_name,
                     history_len,

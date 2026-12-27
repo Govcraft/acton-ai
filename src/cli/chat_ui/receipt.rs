@@ -176,11 +176,6 @@ impl Receipt {
         }
     }
 
-    /// Why the turn has no record, when it has none.
-    pub(crate) fn not_recorded(&self) -> Option<&str> {
-        self.record.as_ref().err().map(String::as_str)
-    }
-
     /// The record could not be written after all, and why.
     #[must_use]
     pub(crate) fn not_kept(mut self, why: String) -> Self {
@@ -608,7 +603,7 @@ mod tests {
         let mut lost = receipt(&[]);
         lost.record = Err("disk full".to_string());
         assert_eq!(lost.brief().parts(None), ["$0.04"]);
-        assert_eq!(lost.not_recorded(), Some("disk full"));
+        assert_eq!(lost.record, Err("disk full".to_string()));
     }
 
     #[test]

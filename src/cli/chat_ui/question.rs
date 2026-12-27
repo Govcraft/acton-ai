@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde_json::Value;
 use tokio::sync::watch;
 
 use super::agents_md::{outcome, FileQuestion, Said};
@@ -48,10 +49,10 @@ pub(super) struct Shown {
 /// make drawn as a diff: a mark and a colour for what goes, comes and
 /// stays.
 #[must_use]
-pub(super) fn rows(invocation: &ToolInvocation) -> Shown {
-    let parts = parts(invocation, Extent::Short);
+pub(super) fn rows(tool: &str, arguments: &Value) -> Shown {
+    let parts = parts(tool, arguments, Extent::Short);
     let mut rows = drawn_parts(&parts);
-    let whole = whole(invocation);
+    let whole = whole(tool, arguments);
     if whole.is_some() {
         rows.push(shortened(WHOLE_CALL));
     }
@@ -146,19 +147,14 @@ fn push_part(line: &mut Line, tone: Tone, part: &ProposalPart) {
     }
 }
 
-fn parts(invocation: &ToolInvocation, extent: Extent) -> QuestionParts {
-    call_parts(
-        &invocation.tool_name,
-        &invocation.arguments,
-        extent,
-        &Limits::default(),
-    )
+fn parts(tool: &str, arguments: &Value, extent: Extent) -> QuestionParts {
+    call_parts(tool, arguments, extent, &Limits::default())
 }
 
 /// Every line of a call that has more than a question shows. `None` for a
 /// call the question shows whole.
-fn whole(invocation: &ToolInvocation) -> Option<Vec<Line>> {
-    let parts = parts(invocation, Extent::Whole);
+fn whole(tool: &str, arguments: &Value) -> Option<Vec<Line>> {
+    let parts = parts(tool, arguments, Extent::Whole);
     (parts.long && parts.showing == Showing::All).then(|| drawn_parts(&parts))
 }
 
@@ -317,7 +313,7 @@ fn whole_text(invocation: &ToolInvocation) -> Option<String> {
     let cut = question_fields(invocation)
         .iter()
         .any(|field| field.cut.is_some());
-    let parts = parts(invocation, Extent::Whole);
+    let parts = parts(&invocation.tool_name, &invocation.arguments, Extent::Whole);
     (cut && parts.showing == Showing::All).then(|| {
         let rows: Vec<String> = drawn_parts(&parts).iter().map(Line::text).collect();
         rows.join("\n")
@@ -551,11 +547,15 @@ mod tests {
         rows.iter().map(Line::text).collect()
     }
 
+    fn drawn(call: &ToolInvocation) -> Shown {
+        rows(&call.tool_name, &call.arguments)
+    }
+
     #[test]
     fn an_edit_is_asked_about_as_the_lines_that_go_and_come() {
         let Shown {
             rows, whole_edit, ..
-        } = rows(&call(
+        } = drawn(&call(
             "edit_file",
             json!({
                 "path": "src/calc.py",
@@ -584,11 +584,11 @@ mod tests {
         use crate::memory::facts::MAX_FACT_CHARS;
         // The longest fact there can be fits a row.
         let longest = "f".repeat(MAX_FACT_CHARS);
-        let save = rows(&call("memory_save", json!({ "content": longest })));
+        let save = drawn(&call("memory_save", json!({ "content": longest })));
         assert_eq!(texts(&save.rows), [format!("+ {longest}")]);
 
         // What the desk adds to a call that names a fact by its id.
-        let forget = rows(&call(
+        let forget = drawn(&call(
             "memory_forget",
             json!({ "id": "k3x9qd", "fact": longest }),
         ));
@@ -596,7 +596,7 @@ mod tests {
             texts(&forget.rows),
             [format!("fact: {longest}"), "id: k3x9qd".to_string()]
         );
-        let update = rows(&call(
+        let update = drawn(&call(
             "memory_update",
             json!({
                 "id": "k3x9qd",
@@ -617,7 +617,7 @@ mod tests {
     #[test]
     fn a_row_too_long_to_read_keeps_its_ends_and_says_what_is_missing() {
         let minified = format!("start{}end", "x".repeat(5_000));
-        let shown = rows(&call(
+        let shown = drawn(&call(
             "write_file",
             json!({ "path": "app.min.js", "content": minified }),
         ));
@@ -634,24 +634,24 @@ mod tests {
     #[test]
     fn an_edit_shown_in_part_does_not_count_as_read() {
         let long: String = (1..=200).map(|n| format!("line {n}\n")).collect();
-        let many_rows = rows(&call(
+        let many_rows = drawn(&call(
             "edit_file",
             json!({ "path": "a", "old_string": long, "new_string": "x" }),
         ));
         assert!(!many_rows.whole_edit);
-        let long_row = rows(&call(
+        let long_row = drawn(&call(
             "edit_file",
             json!({ "path": "a", "old_string": "y".repeat(3_000), "new_string": "x" }),
         ));
         assert!(!long_row.whole_edit);
         // A new file is not an edit: its result has no diff to leave out.
-        let written = rows(&call("write_file", json!({ "path": "a", "content": "x" })));
+        let written = drawn(&call("write_file", json!({ "path": "a", "content": "x" })));
         assert!(!written.whole_edit);
     }
 
     #[test]
     fn a_file_write_is_asked_about_as_the_lines_it_writes() {
-        let shown = rows(&call(
+        let shown = drawn(&call(
             "write_file",
             json!({ "path": "notes.txt", "content": "one\ntwo\n" }),
         ));
@@ -662,7 +662,7 @@ mod tests {
     fn a_long_change_keeps_its_start_and_end_and_says_what_is_missing() {
         let content: String = (1..=200).map(|n| format!("line {n}\n")).collect();
         let rows = texts(
-            &rows(&call(
+            &drawn(&call(
                 "write_file",
                 json!({ "path": "big.txt", "content": content }),
             ))
@@ -683,7 +683,7 @@ mod tests {
     #[test]
     fn a_change_cannot_draw_over_the_question() {
         let rows = texts(
-            &rows(&call(
+            &drawn(&call(
                 "edit_file",
                 json!({ "path": "a", "old_string": "x\u{1b}[2Ay", "new_string": "z\rw" }),
             ))
@@ -697,7 +697,7 @@ mod tests {
 
     #[test]
     fn any_other_call_is_asked_about_by_its_arguments() {
-        let shown = rows(&call("bash", json!({ "command": "ls", "cwd": "/tmp" })));
+        let shown = drawn(&call("bash", json!({ "command": "ls", "cwd": "/tmp" })));
         assert_eq!(texts(&shown.rows), ["command: ls", "cwd: /tmp"]);
         assert!(!shown.whole_edit);
     }

@@ -1,0 +1,144 @@
+//! What the chat does with a turn that was stopped, or that cannot be
+//! saved, through the real binary on a real terminal.
+#![cfg(target_os = "linux")]
+mod mock_llm;
+mod terminal;
+
+use mock_llm::{MockServer, Round};
+use std::path::Path;
+use std::time::Duration;
+use tempfile::TempDir;
+use terminal::{on_a_terminal, Then};
+
+const CTRL_D: Then = Then::Press(b"\x04");
+
+fn project(server: &MockServer) -> TempDir {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let config =
+        server.provider_toml("local", "scripted") + "\n[persistence]\ndb_path = \"chats.db\"\n";
+    std::fs::write(dir.path().join("acton-ai.toml"), config).expect("config is written");
+    dir
+}
+
+fn chat(dir: &Path) -> tokio::process::Command {
+    let mut chat = tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"));
+    chat.current_dir(dir)
+        .arg("--config")
+        .arg(dir.join("acton-ai.toml"))
+        .args(["chat", "--session", "saved"])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join(".config"))
+        .env("XDG_DATA_HOME", dir.join(".data"))
+        .env("TERM", "xterm")
+        .env("ACTON_AI_CHAT_UI", "pinned")
+        .kill_on_drop(true);
+    chat
+}
+
+/// The words of `text`, without the codes that place and colour them.
+fn words(drawn: &str) -> String {
+    let mut words = String::new();
+    let mut rest = drawn.chars();
+    while let Some(one) = rest.next() {
+        if one != '\u{1b}' {
+            words.push(one);
+            continue;
+        }
+        if rest.next() == Some('[') {
+            let _ = rest.find(|end| ('@'..='~').contains(end));
+        }
+    }
+    words
+}
+
+#[tokio::test]
+async fn a_stopped_answer_is_there_when_the_chat_is_opened_again_and_can_be_retried() {
+    let long = "alpha beta gamma delta epsilon zeta eta theta iota kappa";
+    let server = MockServer::start(vec![
+        Round::text_by_word(long).paced(Duration::from_millis(400)),
+        Round::text("The whole answer."),
+    ])
+    .await;
+    let dir = project(&server);
+    let mut first = chat(dir.path());
+    first.arg("--create");
+    on_a_terminal(
+        first,
+        &[
+            (&["Message the model"], Then::Enter("count for me")),
+            (&["gamma"], Then::Press(b"\x1b")),
+            (&["stopped"], CTRL_D),
+        ],
+    )
+    .await;
+
+    let drawn = on_a_terminal(
+        chat(dir.path()),
+        &[
+            (
+                &["Message the model", "count for me"],
+                Then::Enter("/retry"),
+            ),
+            (&["The whole answer.", "tokens"], CTRL_D),
+        ],
+    )
+    .await;
+    // What there was of the answer stays on one row, as it was written.
+    let shown = words(&drawn);
+    assert!(shown.contains("alpha beta gamma"), "{shown}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "opening the chat sends nothing");
+    let sent = requests[1]["messages"].to_string();
+    assert_eq!(sent.matches("count for me").count(), 1, "{sent}");
+}
+
+/// Has the chat's database refuse every message from here on.
+async fn fill_the_disk(dir: &Path) {
+    let database = libsql::Builder::new_local(dir.join("chats.db")).build();
+    let database = database.await.expect("the database is there");
+    let writes = database.connect().expect("it opens");
+    let refuse = "CREATE TRIGGER full BEFORE INSERT ON messages \
+                  BEGIN SELECT RAISE(ABORT, 'the disk is full'); END";
+    writes.execute(refuse, ()).await.expect("it is refused");
+}
+
+#[tokio::test]
+async fn a_chat_that_cannot_be_saved_stays_open_and_says_what_is_lost_on_leaving() {
+    let server = MockServer::start(vec![
+        Round::text("One."),
+        Round::text("Two."),
+        Round::text("Three."),
+    ])
+    .await;
+    let dir = project(&server);
+    let mut first = chat(dir.path());
+    first.arg("--create");
+    on_a_terminal(
+        first,
+        &[
+            (&["Message the model"], Then::Enter("first question")),
+            (&["One.", "tokens"], CTRL_D),
+        ],
+    )
+    .await;
+    fill_the_disk(dir.path()).await;
+
+    let drawn = on_a_terminal(
+        chat(dir.path()),
+        &[
+            (&["Message the model"], Then::Enter("second question")),
+            (&["Two.", "Not saved yet"], Then::Enter("third question")),
+            (&["Three."], CTRL_D),
+        ],
+    )
+    .await;
+    let shown = words(&drawn);
+    let left = shown.rsplit("failed to save the turn").next().unwrap();
+    assert!(shown.contains("failed to save the turn"), "{shown}");
+    assert!(left.contains("the disk is full"), "{left}");
+    for question in ["second question", "third question"] {
+        assert!(left.contains(question), "{left}");
+    }
+}
