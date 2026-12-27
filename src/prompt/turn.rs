@@ -62,6 +62,12 @@ use tracing::Instrument;
 /// busy or was not made to answer.
 const ANSWER_WAIT: Duration = Duration::from_secs(1);
 
+/// How long a turn that is over waits for its tool calls to stop by
+/// themselves. This runs out for a tool that blocks its thread, which nothing
+/// can stop. The turn then stops with the call still there, and the framework
+/// gives the call its own time to stop before it leaves it behind.
+const CALLS_WAIT: Duration = Duration::from_secs(2);
+
 /// Something a message hands over rather than shares.
 ///
 /// Messages are shared between their recipients, so a handler sees only a
@@ -634,6 +640,10 @@ struct Reported {
     report: Parcel<Report>,
 }
 
+/// The turn has waited long enough for its tool calls to stop.
+#[acton_message]
+struct WaitedForCalls;
+
 /// Nobody answered the question of step `step` in time, or could.
 #[acton_message]
 struct NothingAdded {
@@ -767,6 +777,9 @@ struct Run {
     closing: AtomicBool,
     /// Everything the turn owed is settled, and its caller has been told.
     closed: bool,
+    /// The actor has been told to stop. Once only: a second word could find
+    /// its mailbox closed.
+    leaving: bool,
 }
 
 impl Run {
@@ -909,10 +922,24 @@ fn configure(turn: &mut ManagedActor<Idle, Turn, Supervising>, assignment: Optio
         stop_when_done(actor)
     });
     turn.mutate_on::<Closed>(|actor, _| {
+        let turn = actor.handle().clone();
         if let Some(run) = actor.model.run.as_mut() {
             run.closed = true;
+            if run.running > 0 {
+                let timer = turn.send_after(WaitedForCalls, CALLS_WAIT);
+                run.pending = Some(Pending::Pause(timer));
+            }
         }
         stop_when_done(actor)
+    });
+    turn.mutate_on::<WaitedForCalls>(|actor, _| {
+        if let Some(run) = actor.model.run.as_ref() {
+            tracing::warn!(
+                calls = run.running,
+                "a turn is over and its tool calls have not stopped"
+            );
+        }
+        leave(actor)
     });
     #[cfg(test)]
     turn.mutate_on::<tests::Crash>(|actor, _| {
@@ -955,12 +982,30 @@ fn stop(actor: &ManagedActor<Started, Turn, Supervising>) -> BoxFuture<'static, 
 /// A call answers the turn first and then stops itself. A turn that stopped in
 /// between would take the call down with it, and the call's own word to stop
 /// would find its mailbox closed.
-fn stop_when_done(actor: &ManagedActor<Started, Turn, Supervising>) -> BoxFuture<'static, ()> {
+///
+/// The wait has an end, [`CALLS_WAIT`]. Whoever asked to hear that the turn
+/// has settled, or that no turn is open, would otherwise wait for good on a
+/// tool that never returns.
+fn stop_when_done(actor: &mut ManagedActor<Started, Turn, Supervising>) -> BoxFuture<'static, ()> {
     let run = actor.model.run.as_ref();
     if run.is_some_and(|run| run.closed && run.running == 0) {
-        return stop(actor);
+        return leave(actor);
     }
     Reply::ready()
+}
+
+/// Stops a turn that is over, unless it has been told to already.
+fn leave(actor: &mut ManagedActor<Started, Turn, Supervising>) -> BoxFuture<'static, ()> {
+    let Some(run) = actor.model.run.as_mut() else {
+        return Reply::ready();
+    };
+    if std::mem::replace(&mut run.leaving, true) {
+        return Reply::ready();
+    }
+    if let Some(pending) = run.pending.take() {
+        pending.stop();
+    }
+    stop(actor)
 }
 
 /// Admits the turn and announces it, or refuses it.
@@ -1019,6 +1064,7 @@ fn begin(
         caller,
         closing: AtomicBool::new(false),
         closed: false,
+        leaving: false,
     });
 
     // The claim is the turn's exclusivity: a checkpoint ID has exactly one
