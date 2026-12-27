@@ -16,7 +16,9 @@ use super::back::NotBack;
 use super::choices::ChatSettings;
 use super::note::{AnsweredBy, Consent, Ending, Receipt, Returned, Tool};
 use super::row::{sources, Added, Answer, Command, Question, Row, RowId, What};
-use super::view::{Retry, RunningCommand, RunningTurn, Step, Unsaved, View, Without};
+use super::view::{
+    Retry, RunningCommand, RunningErrand, RunningTurn, Step, Unsaved, View, Without,
+};
 use crate::agreements::FileShown;
 use crate::approval::desk::{Answer as Answers, DecidedBy};
 use crate::clock::EventTime;
@@ -119,6 +121,22 @@ pub enum Event {
         name: String,
         /// What it was called with.
         arguments: Value,
+    },
+    /// A front end wants to do this itself when its turn comes.
+    ErrandSent {
+        /// The errand.
+        row: RowId,
+        /// What the queue shows.
+        text: Arc<str>,
+        /// When.
+        at: EventTime,
+    },
+    /// The front end is done with it, or gone.
+    ErrandOver {
+        /// The errand.
+        row: RowId,
+        /// When.
+        at: EventTime,
     },
     /// The turn's question waits until the person has answered about these
     /// instruction files.
@@ -331,6 +349,14 @@ pub enum Effect {
         /// The command.
         command: Arc<str>,
     },
+    /// Tell the front end that its errand's turn has come. Its end follows
+    /// as [`Event::ErrandOver`].
+    BeginErrand {
+        /// The errand.
+        row: RowId,
+        /// Its text.
+        text: Arc<str>,
+    },
     /// Stop that command. Its end follows as [`Event::CommandEnded`].
     StopCommand {
         /// The row it will be.
@@ -431,6 +457,7 @@ pub struct Rules {
 enum Running {
     Turn(LiveTurn),
     Command(RunningCommand),
+    Errand(RunningErrand),
 }
 
 /// How far a chat is with going back.
@@ -596,6 +623,8 @@ impl Rules {
     /// What the person was asked is not open any more: nobody waits for
     /// the answer. What ran is shown as stopping: whoever carries on has to
     /// stop it, and say so with [`Event::TurnEnded`] or [`Event::CommandEnded`].
+    /// So does an errand, with [`Event::ErrandOver`]: nobody knows whether
+    /// its front end is done.
     #[must_use]
     pub fn resumed(view: View) -> Self {
         let turn = view.turn.map(|turn| {
@@ -618,7 +647,7 @@ impl Rules {
         });
         Self {
             rows: view.rows,
-            running: turn.or(command),
+            running: turn.or(command).or(view.errand.map(Running::Errand)),
             queue: view.queue,
             unsaved: view.unsaved,
             going_back: if view.going_back {
@@ -658,6 +687,7 @@ impl Rules {
     #[must_use]
     pub fn view(&self) -> View {
         let (turn, command) = match &self.running {
+            Some(Running::Errand(_)) => (None, None),
             Some(Running::Turn(live)) => (Some(live.view()), None),
             Some(Running::Command(command)) => (None, Some(command.clone())),
             None => (None, None),
@@ -666,6 +696,10 @@ impl Rules {
             rows: Arc::clone(&self.rows),
             turn,
             command,
+            errand: match &self.running {
+                Some(Running::Errand(errand)) => Some(errand.clone()),
+                _ => None,
+            },
             queue: self.queue.clone(),
             asked_calls: Arc::from(self.asked.as_slice()),
             asked_settings: Arc::from(self.proposed.as_slice()),
@@ -725,8 +759,15 @@ impl Rules {
             Event::TakenBack { row } => {
                 self.queue.take_back(&row);
             }
+            Event::ErrandSent { row, text, at } => return self.errand_sent(row, text, at),
+            Event::ErrandOver { row, at } => {
+                let ours = |running: &mut Running| matches!(running, Running::Errand(errand) if errand.row == row);
+                if self.running.take_if(ours).is_some() {
+                    return self.go_on(at);
+                }
+            }
             Event::NextSent { at } => {
-                if !self.is_busy() && !self.asks_nobody {
+                if !self.is_busy() && self.may_begin_next() {
                     let next = self.queue.send_next();
                     return self.send_waiting(next, at);
                 }
@@ -865,6 +906,9 @@ impl Rules {
             Event::CloseRequested => {
                 if self.closing == Closing::Open {
                     self.closing = Closing::Asked;
+                    // Whoever does it may be who closes the chat.
+                    self.running
+                        .take_if(|running| matches!(running, Running::Errand(_)));
                     let mut effects = self.stop(None);
                     if self.going_back == GoingBack::Asked {
                         self.going_back = GoingBack::No;
@@ -951,6 +995,46 @@ impl Rules {
         vec![Effect::Refused { row, because }]
     }
 
+    /// Takes what a front end wants to do when its turn comes.
+    fn errand_sent(&mut self, row: RowId, text: Arc<str>, at: EventTime) -> Vec<Effect> {
+        let stands = |waiting: &Waiting<RowId>| waiting.errand && waiting.id == row;
+        let because = if self.closing != Closing::Open {
+            Refusal::Closing
+        } else if self.going_back != GoingBack::No {
+            Refusal::GoingBack
+        } else if self.queue.waiting().iter().any(stands) {
+            return Vec::new();
+        } else {
+            let behind = self.asks_nobody && !self.queue.is_empty();
+            if self.is_busy() || self.queue.is_paused() || behind {
+                self.queue.push(Waiting::new(row, text).as_errand());
+                return Vec::new();
+            }
+            return self.begin_errand(row, text, at);
+        };
+        vec![Effect::Refused { row, because }]
+    }
+
+    fn begin_errand(&mut self, row: RowId, text: Arc<str>, at: EventTime) -> Vec<Effect> {
+        self.running = Some(Running::Errand(RunningErrand {
+            row: row.clone(),
+            text: Arc::clone(&text),
+            since: at,
+        }));
+        vec![Effect::BeginErrand { row, text }]
+    }
+
+    /// Whether there is a model for what waits first, or it needs none.
+    fn may_begin_next(&self) -> bool {
+        !self.asks_nobody || self.queue.waiting().first().is_some_and(|next| next.errand)
+    }
+
+    /// Whether nothing runs but an errand, which may do more than the person
+    /// can at any time.
+    const fn is_on_an_errand(&self) -> bool {
+        matches!(self.running, Some(Running::Errand(_))) && self.saving.is_none()
+    }
+
     /// The command in what the person wrote, when it is one.
     fn command_in<'a>(&self, entered: &'a str) -> Option<&'a str> {
         command_in(entered).filter(|_| !self.questions_only)
@@ -1004,7 +1088,8 @@ impl Rules {
     /// is written, whatever this one does. Only a row that says no answer is
     /// on record makes way.
     fn retried(&mut self, row: RowId, at: EventTime) -> Vec<Effect> {
-        if self.is_busy() || self.asks_nobody || self.closing != Closing::Open {
+        let busy = self.is_busy() && !self.is_on_an_errand();
+        if busy || self.asks_nobody || self.closing != Closing::Open {
             return Vec::new();
         }
         let asked = self.rows.iter().rev().find_map(|row| match &row.what {
@@ -1114,7 +1199,7 @@ impl Rules {
 
     /// Sends the next message that waits, if nothing runs and it may go.
     fn go_on(&mut self, at: EventTime) -> Vec<Effect> {
-        if self.is_busy() || self.asks_nobody || self.closing != Closing::Open {
+        if self.is_busy() || !self.may_begin_next() || self.closing != Closing::Open {
             return Vec::new();
         }
         let next = self.queue.pop();
@@ -1123,14 +1208,17 @@ impl Rules {
 
     fn send_waiting(&mut self, next: Option<Waiting<RowId>>, at: EventTime) -> Vec<Effect> {
         next.map_or_else(Vec::new, |next| {
+            if next.errand {
+                return self.begin_errand(next.id, next.text, at);
+            }
             let said = Question::new(next.text).with_images(next.images);
             self.send(next.id, said, at)
         })
     }
 
     fn cleared(&mut self) -> Vec<Effect> {
-        let at_rest = !self.is_busy() && self.queue.is_empty() && self.closing == Closing::Open;
-        if !at_rest {
+        let at_rest = !self.is_busy() && self.queue.is_empty();
+        if !(at_rest || self.is_on_an_errand()) || self.closing != Closing::Open {
             return vec![Effect::NotCleared];
         }
         // What is not saved yet still is to be: the store keeps what was said

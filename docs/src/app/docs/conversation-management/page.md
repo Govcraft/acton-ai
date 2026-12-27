@@ -482,6 +482,7 @@ let left = session.close(CLOSE_LIMIT).await;
 
 - **What is sent while a turn runs** goes into that turn at its next pause, as described under [adding to a turn](#add-to-a-turn-while-it-runs), or after it. `Submit::going(Goes::AfterTheTurn)` always waits. `TakeBack` returns a message that waits.
 - **Commands** run only when you allow them with `with_commands`. Then what begins with `!` runs as the person, outside the sandbox. Use it only where a person types. `Submit::printing_to` names the actor that shows the output.
+- **What your front end does itself**, such as showing a receipt or clearing the chat, can wait in the same queue. Send an `Errand::new("/receipt", &front_end)`. When its turn comes, that actor is sent `YourTurn`, and the session goes on at `ErrandOver`, or when the actor stops. `view.errand` shows it meanwhile, and `TakeBack` returns one that waits.
 - **A save that fails** does not end the chat. `view.unsaved` names what is not saved and why, and it goes with the next save.
 - **Several front ends** can show one chat. `FindSession::named("work")` gives the session that runs, and every copy of a `Session` sees the same view.
 - **Closing** stops what runs, saves, and lets go of the store's claim. `close` gives the last view, whose `unsaved` names what the store does not have. A runtime that shuts down does not close its sessions for you.
