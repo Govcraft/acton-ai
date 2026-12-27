@@ -1,12 +1,12 @@
-//! `/context`: what the model was sent in the last request, led by what it
-//! no longer has.
+//! `/context`: what the model was sent in a turn's last request, led by what
+//! it no longer has.
 //!
 //! The figures are the library's, read from the turn's record: see
 //! [`ContextFigures`]. The rows and the words are here. Only the request's
 //! total is counted by the provider. The parts are estimates, and the
 //! screen says so.
 
-use crate::record::{ContextFigures, ContextLost, HistoryRoom};
+use crate::record::{ContextAt, ContextFigures, ContextLost, ContextSent, HistoryRoom};
 
 use super::text::{count, Line, Tone};
 
@@ -16,8 +16,52 @@ const TABLE: usize = 56;
 /// How many characters of the turn's id are shown, as on its receipt.
 const SHORT_ID: usize = 6;
 
+/// How many characters of the person's message a turn is told by.
+const MESSAGE: usize = 60;
+
+/// The request there is something to say of, or why there is none.
+fn request(at: &ContextAt) -> Result<&ContextFigures, Line> {
+    let why = match &at.sent {
+        ContextSent::Request(figures) => return Ok(figures),
+        ContextSent::Nothing => "asked no model, so nothing was sent".to_string(),
+        ContextSent::NotOnRecord => "is not on record any more".to_string(),
+        ContextSent::NotRead { why } => format!("cannot be read: {why}"),
+        _ => "still runs".to_string(),
+    };
+    Err(Line::dim(format!("  Turn …{} {why}.", short(at))))
+}
+
+/// The end of the turn's id, as on its receipt.
+fn short(at: &ContextAt) -> String {
+    let turn = at.turn.to_string();
+    turn[turn.len().saturating_sub(SHORT_ID)..].to_string()
+}
+
+/// How to go to the turns beside this one.
+fn beside(at: &ContextAt) -> Option<Line> {
+    let mut line = Line::dim("  ");
+    let ways = [
+        (at.earlier.is_some(), "/context earlier", "the turn before"),
+        (at.later.is_some(), "/context later", "the one after"),
+    ];
+    let mut any = false;
+    for (_, command, what) in ways.into_iter().filter(|(there, ..)| *there) {
+        if any {
+            line.push(Tone::Dim, " · ");
+        }
+        line.push(Tone::Accent, command);
+        line.push(Tone::Dim, format!(" {what}"));
+        any = true;
+    }
+    any.then_some(line)
+}
+
 /// The summary the model reads, for `/context summary`.
-pub(crate) fn summary_lines(context: &ContextFigures) -> Vec<Line> {
+pub(crate) fn summary_lines(at: &ContextAt) -> Vec<Line> {
+    let context = match request(at) {
+        Ok(context) => context,
+        Err(why) => return vec![why],
+    };
     match &context.summary {
         Some(summary) => std::iter::once(Line::plain(
             "  The model reads this in place of the older messages:",
@@ -30,14 +74,35 @@ pub(crate) fn summary_lines(context: &ContextFigures) -> Vec<Line> {
         )
         .collect(),
         None => vec![Line::dim(
-            "  The last request held no summary: no older messages were replaced by one.",
+            "  The request held no summary: no older messages were replaced by one.",
         )],
     }
 }
 
 /// The screen `/context` prints.
-pub(crate) fn lines(context: &ContextFigures) -> Vec<Line> {
-    let mut lines = vec![Line::plain("  What the model no longer has")];
+pub(crate) fn lines(at: &ContextAt) -> Vec<Line> {
+    let mut lines = Vec::new();
+    let context = match request(at) {
+        Ok(context) => context,
+        Err(why) => {
+            lines.push(why);
+            lines.extend(beside(at));
+            return lines;
+        }
+    };
+    // An earlier turn is told by what the person wrote in it.
+    if at.later.is_some() {
+        let said = at.message.as_deref().unwrap_or_default();
+        let first = said.lines().find(|line| !line.trim().is_empty());
+        let mut head = Line::dim(format!("  Turn …{}", short(at)));
+        if let Some(first) = first {
+            let first = super::text::truncate(first.trim(), MESSAGE);
+            head.push(Tone::Plain, format!("  › {first}"));
+        }
+        lines.push(head);
+        lines.push(Line::new());
+    }
+    lines.push(Line::plain("  What the model no longer has"));
     lines.extend(lost(&context.lost));
     if context.summary.is_some() {
         lines.push(
@@ -100,11 +165,7 @@ pub(crate) fn lines(context: &ContextFigures) -> Vec<Line> {
     });
     lines.push(Line::new());
 
-    let which = {
-        let turn = context.turn.to_string();
-        let end = &turn[turn.len().saturating_sub(SHORT_ID)..];
-        format!("  request {} of turn …{end}", context.request)
-    };
+    let which = format!("  request {} of turn …{}", context.request, short(at));
     lines.push(Line::dim(match context.room {
         Some(HistoryRoom {
             used,
@@ -129,6 +190,7 @@ pub(crate) fn lines(context: &ContextFigures) -> Vec<Line> {
     lines.push(Line::dim(
         "  only the total is counted by the provider; the parts are estimates",
     ));
+    lines.extend(beside(at));
     lines
 }
 
@@ -317,6 +379,13 @@ mod tests {
         lines.iter().map(Line::text).collect()
     }
 
+    fn at(context: &ContextFigures) -> ContextAt {
+        ContextAt {
+            sent: ContextSent::Request(Box::new(context.clone())),
+            ..ContextAt::of(&context.turn, &record(Vec::new()))
+        }
+    }
+
     fn turn() -> TurnId {
         TurnId::new()
     }
@@ -339,7 +408,7 @@ mod tests {
 
         let context =
             ContextFigures::of(&turn(), &record(vec![first])).expect("a request was made");
-        let shown = text(&lines(&context));
+        let shown = text(&lines(&at(&context)));
 
         assert!(shown
             .iter()
@@ -408,9 +477,7 @@ mod tests {
         let mut record = record(vec![first, second]);
         record.meta = serde_json::json!({"settings": {"tool_history": true}});
 
-        let shown = text(&lines(
-            &ContextFigures::of(&turn(), &record).expect("a request"),
-        ));
+        let shown = text(&lines(&ContextAt::of(&turn(), &record)));
         assert!(
             shown
                 .iter()
@@ -453,9 +520,7 @@ mod tests {
         let shown = |tool_history: bool| {
             let mut record = began();
             record.meta = serde_json::json!({"settings": {"tool_history": tool_history}});
-            text(&lines(
-                &ContextFigures::of(&turn(), &record).expect("a request"),
-            ))
+            text(&lines(&ContextAt::of(&turn(), &record)))
         };
         assert!(shown(false)
             .iter()
@@ -499,7 +564,7 @@ mod tests {
 
         let context =
             ContextFigures::of(&turn(), &record(vec![first, second])).expect("a request was made");
-        let shown = text(&lines(&context));
+        let shown = text(&lines(&at(&context)));
 
         assert_eq!(shown[0].trim(), "What the model no longer has");
         assert!(shown[1].contains("14 messages"), "{shown:#?}");
@@ -519,7 +584,7 @@ mod tests {
             .iter()
             .any(|l| l.contains("not reported by the provider")));
 
-        let read = text(&summary_lines(&context));
+        let read = text(&summary_lines(&at(&context)));
         assert!(read.iter().any(|l| l.contains("a CSV of 45 logs")));
     }
 
@@ -527,18 +592,44 @@ mod tests {
     fn a_record_without_the_loops_notes_says_what_is_not_known() {
         let only = round(0, 0, vec![Message::user("hello")]);
         let context = ContextFigures::of(&turn(), &record(vec![only])).expect("a request was made");
-        let shown = text(&lines(&context));
+        let shown = text(&lines(&at(&context)));
 
         assert!(shown
             .iter()
             .any(|l| l.contains("is not known for this turn")));
         assert!(!shown.iter().any(|l| l.contains("nothing")));
         assert!(shown.iter().any(|l| l.contains("window is not known")));
-        assert!(text(&summary_lines(&context))[0].contains("held no summary"));
+        assert!(text(&summary_lines(&at(&context)))[0].contains("held no summary"));
     }
 
     #[test]
     fn a_turn_that_asked_no_model_has_no_context_to_show() {
-        assert_eq!(ContextFigures::of(&turn(), &record(Vec::new())), None);
+        let nothing = ContextAt::of(&turn(), &record(Vec::new()));
+        assert_eq!(nothing.sent, ContextSent::Nothing);
+        for said in [lines(&nothing), summary_lines(&nothing)] {
+            assert!(text(&said)[0].contains("asked no model"), "{said:?}");
+        }
+    }
+
+    /// The person can go on from every turn, whatever became of its record.
+    #[test]
+    fn a_turn_says_which_ones_are_beside_it() {
+        let round = round(0, 1, vec![Message::user("hi")]);
+        let last = ContextAt::of(&turn(), &record(vec![round]));
+        let said = text(&lines(&last)).join("\n");
+        assert!(!said.contains("/context earlier") && !said.contains("later"));
+
+        let mut between = last.clone();
+        between.message = Some("\n  how many lines?\nand words".to_string());
+        (between.earlier, between.later) = (Some(turn()), Some(turn()));
+        let said = text(&lines(&between));
+        assert!(said[0].ends_with("› how many lines?"), "{said:?}");
+        let ways = "/context earlier the turn before · /context later the one after";
+        assert_eq!(said.last().map(|line| line.trim()), Some(ways));
+
+        between.sent = ContextSent::NotOnRecord;
+        let said = text(&lines(&between));
+        assert!(said[0].contains("not on record any more"), "{said:?}");
+        assert_eq!(said.last().map(|line| line.trim()), Some(ways));
     }
 }

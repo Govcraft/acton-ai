@@ -167,7 +167,8 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      /case {\"contains\": \"…\"}\n  \
      \x20                 keep it with a check you write\n  \
      /context          show what the model no longer has, and what the last\n  \
-     \x20                 request carried. /context summary shows the summary\n  \
+     \x20                 request carried. /context earlier and later go\n  \
+     \x20                 from turn to turn, /context summary shows the summary\n  \
      \x20                 that stands in for older messages\n  \
      /again [N]        run the last turn N more times, 3 unless you say, each\n  \
      \x20                 on its own copy of the files, and say how often it\n  \

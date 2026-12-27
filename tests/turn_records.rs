@@ -25,9 +25,10 @@ use acton_ai::messages::LLMStreamToolResult;
 use acton_ai::policy::{Refused, ToolPolicy};
 use acton_ai::prelude::*;
 use acton_ai::record::{
-    HistoryWindow, KeepConversation, LetGo, ListRecords, ReadRecord, RecordKept, Recorded,
-    RecordsConfig, RecordsErrorKind, RecordsRemoved, RecordsRemover, RunRecord, SetupPart,
-    TurnBegan, TurnEnding, TurnOver, TurnRecorded, TurnRecords, WhenKept,
+    ContextFigures, ContextSent, HistoryWindow, KeepConversation, LetGo, ListRecords, ReadContext,
+    ReadRecord, RecordKept, Recorded, RecordsConfig, RecordsErrorKind, RecordsRemoved,
+    RecordsRemover, RunRecord, SetupPart, TurnBegan, TurnEnding, TurnOver, TurnRecorded,
+    TurnRecords, WhenKept,
 };
 use acton_ai::safe_defaults::SafeDefaults;
 use mock_llm::{MockServer, Round};
@@ -323,6 +324,119 @@ async fn a_turn_whose_program_ended_does_not_still_run() {
     let read = read.expect("it reads").expect("it is there");
     assert_eq!(read.record.meta["status"], "running");
     assert!(!read.running);
+    ai.shutdown().await.expect("a clean shutdown");
+}
+
+/// What a turn sent is told with the turns beside it, so that a person can
+/// go through them. The turn that runs is none of them.
+#[tokio::test]
+async fn what_earlier_turns_sent_is_told_turn_by_turn() {
+    let (gate, mut begins) = Gate::new();
+    let ai = builder("records-context", &gate)
+        .launch()
+        .await
+        .expect("up");
+    let folder = tempfile::tempdir().expect("a folder");
+    let records = TurnRecords::start(&ai, RecordsConfig::new(folder.path())).await;
+    let chat = ai.conversation().build().await;
+    let id = chat.id().clone();
+    let look = |asked: ReadContext| async { records.ask(asked).await.expect("answered").at };
+    assert_eq!(look(ReadContext::last(id.clone())).await, None);
+
+    keep(&records, &chat).await;
+    let (one, _) = turn(&records, &chat, "quick").await;
+    let (two, recorded) = turn(&records, &chat, "quick").await;
+    let slow = tokio::spawn({
+        let (records, chat) = (records.clone(), chat.clone());
+        async move { turn(&records, &chat, "slow").await }
+    });
+    begins.recv().await.expect("the slow tool began");
+
+    let last = look(ReadContext::last(id.clone())).await.expect("a turn");
+    assert_eq!((&last.turn, &last.later), (&two, &None));
+    assert_eq!(last.earlier, Some(one.clone()));
+    assert_eq!(last.message.as_deref(), Some("quick"));
+    let figures = ContextFigures::of(&two, &recorded.record).expect("it asked a model");
+    assert_eq!(last.sent, ContextSent::Request(Box::new(figures)));
+
+    let first = look(ReadContext::before(id.clone(), two.clone())).await;
+    let first = first.expect("a turn");
+    assert_eq!((&first.turn, &first.earlier), (&one, &None));
+    assert_eq!(first.later, Some(two.clone()));
+    assert_eq!(
+        look(ReadContext::before(id.clone(), one.clone())).await,
+        None
+    );
+    let after = look(ReadContext::after(id.clone(), one.clone())).await;
+    assert_eq!(after, Some(last));
+    assert_eq!(
+        look(ReadContext::after(id.clone(), two.clone())).await,
+        None
+    );
+
+    let running = records.ask(ListRecords::new(id.clone())).await;
+    let running = running.expect("answered").records.pop().expect("a record");
+    assert!(running.running);
+    let asked = ReadContext::of(id.clone(), running.turn);
+    let still = look(asked).await.expect("it is there");
+    assert_eq!(still.sent, ContextSent::StillRuns);
+    gate.open();
+    let (three, _) = slow.await.expect("no panic");
+
+    // A record that is gone or cannot be read stops nobody on the way.
+    std::fs::write(&recorded.file, "{").expect("written");
+    let spoiled = look(ReadContext::of(id.clone(), two.clone())).await;
+    let spoiled = spoiled.expect("it is there");
+    assert!(matches!(spoiled.sent, ContextSent::NotRead { .. }));
+    assert_eq!(spoiled.earlier, Some(one.clone()));
+    std::fs::remove_file(&recorded.file).expect("removed");
+    let gone = look(ReadContext::of(id.clone(), two)).await.expect("named");
+    assert_eq!(gone.sent, ContextSent::NotOnRecord);
+    assert_eq!((gone.earlier, gone.later), (Some(one), Some(three)));
+    ai.shutdown().await.expect("a clean shutdown");
+}
+
+/// Reading a record asks the actor a question of its own. An actor that is
+/// stopped in the middle of that does not wait for an answer.
+#[tokio::test]
+async fn an_actor_that_stops_while_records_are_read_stops_at_once() {
+    let (gate, _begins) = Gate::new();
+    let ai = builder("records-stop", &gate).launch().await.expect("up");
+    let folder = tempfile::tempdir().expect("a folder");
+    for delay in [0, 50, 100, 200, 400, 800, 1_600] {
+        let records = TurnRecords::start(&ai, RecordsConfig::new(folder.path())).await;
+        let chat = ai.conversation().build().await;
+        keep(&records, &chat).await;
+        let (turn, recorded) = turn(&records, &chat, "quick").await;
+        kept(&records, &chat, &turn).await;
+        // As a program leaves it that ended in the middle of the turn.
+        let mut cut_off = stored(&recorded.file);
+        cut_off.meta["status"] = json!("running");
+        let text = serde_json::to_vec(&cut_off).expect("it is JSON");
+        std::fs::write(&recorded.file, text).expect("written");
+
+        let id = chat.id().clone();
+        let asked: Vec<_> = (0..60)
+            .map(|each| {
+                let (records, id) = (records.clone(), id.clone());
+                tokio::spawn(async move {
+                    match each % 3 {
+                        0 => drop(records.ask(ReadRecord::last(id)).await),
+                        1 => drop(records.ask(ListRecords::new(id)).await),
+                        _ => drop(records.ask(ReadContext::last(id)).await),
+                    }
+                })
+            })
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_micros(delay)).await;
+        let limit = std::time::Duration::from_secs(10);
+        let stopped = tokio::time::timeout(limit, records.stop()).await;
+        stopped.expect("it waits for no answer").expect("it stops");
+        for asked in asked {
+            let over = tokio::time::timeout(limit, asked).await;
+            over.expect("nobody is left waiting").expect("no panic");
+        }
+    }
     ai.shutdown().await.expect("a clean shutdown");
 }
 
