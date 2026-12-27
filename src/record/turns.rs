@@ -498,10 +498,16 @@ pub struct RecordFile {
     pub turn: TurnId,
     /// Where its record is.
     pub file: PathBuf,
+    /// Whether the turn still runs, so that the file holds what it did so
+    /// far. `false` for a turn that was cut off when its program ended,
+    /// though its record says `running` too.
+    pub running: bool,
 }
 
 /// Asks for one record of a conversation, kept or not. Answered with
-/// [`RecordRead`].
+/// [`RecordRead`]. A turn that just ended is waited for until its record is
+/// written, and one that still runs is given as far as it is, and
+/// [says so](StoredRecord::running).
 #[acton_message]
 #[non_exhaustive]
 pub struct ReadRecord {
@@ -555,6 +561,18 @@ pub struct StoredRecord {
     pub record: Arc<RunRecord>,
     /// Where the record is.
     pub file: PathBuf,
+    /// Whether the turn still runs, so that this is what it did so far.
+    /// `false` for a turn that was cut off when its program ended, though
+    /// its record says `running` too.
+    pub running: bool,
+}
+
+impl StoredRecord {
+    /// Whether the record was written while the turn ran and never after:
+    /// the turn still runs, or it was cut off.
+    fn is_unfinished(&self) -> bool {
+        self.record.meta["status"] == serde_json::json!(RunStatus::Running)
+    }
 }
 
 /// Why a record cannot be made, read or kept.
@@ -799,6 +817,26 @@ struct Decided {
     calls: HashMap<String, Ruled>,
 }
 
+/// Asks which turns of a conversation have no finished record yet.
+#[acton_message]
+struct Unfinished {
+    conversation: ConversationId,
+}
+
+impl Request for Unfinished {
+    type Response = Going;
+}
+
+/// The turns of a conversation whose record is not finished.
+#[acton_message]
+#[derive(Default)]
+struct Going {
+    /// Those that run.
+    running: Vec<TurnId>,
+    /// Those that are over and are being written.
+    ending: Vec<TurnId>,
+}
+
 /// Leaves the setup of a turn that is over, and asks for the one before.
 #[acton_message]
 struct MadeWith {
@@ -924,6 +962,11 @@ impl TurnRecords {
             let asked = ctx.reply_envelope();
             Reply::pending(async move { asked.send(Decided { calls }).await })
         });
+        records.act_on::<Unfinished>(|actor, ctx| {
+            let going = actor.model.going(&ctx.message().conversation);
+            let asked = ctx.reply_envelope();
+            Reply::pending(async move { asked.send(going).await })
+        });
         records.mutate_on::<MadeWith>(|actor, ctx| {
             let setup = actor.model.made_with(ctx.message());
             let asked = ctx.reply_envelope();
@@ -965,10 +1008,17 @@ impl TurnRecords {
             let conversation = ctx.message().conversation.clone();
             let folder = actor.model.folder_of(&conversation);
             let asked = ctx.reply_envelope();
+            let me = actor.handle().clone();
             actor.handle().tracker().spawn(async move {
-                let records = off_thread(move || records_in(&folder))
+                let mut records = off_thread(move || records_in(&folder))
                     .await
                     .unwrap_or_default();
+                // Asked after the files were listed: a turn that ended in
+                // the meantime is no longer running.
+                let going = still_going(&me, &conversation).await;
+                for record in &mut records {
+                    record.running = going.running.contains(&record.turn);
+                }
                 let listed = RecordsListed {
                     conversation,
                     records,
@@ -980,12 +1030,9 @@ impl TurnRecords {
             let ReadRecord { conversation, turn } = ctx.message().clone();
             let folder = actor.model.folder_of(&conversation);
             let asked = ctx.reply_envelope();
+            let me = actor.handle().clone();
             actor.handle().tracker().spawn(async move {
-                let result = off_thread(move || read_record(&folder, turn))
-                    .await
-                    .unwrap_or_else(|why| {
-                        Err(RecordsError::new(RecordsErrorKind::NotTaken { why }))
-                    });
+                let result = read_whole(&me, &conversation, folder, turn).await;
                 asked
                     .send(RecordRead {
                         conversation,
@@ -1179,6 +1226,18 @@ impl Keeping {
             }),
             Stage::Preparing | Stage::Ending => Err(RecordsError::new(RecordsErrorKind::NotBegun)),
         }
+    }
+
+    fn going(&self, conversation: &ConversationId) -> Going {
+        let turns = self.kept.get(conversation).map(|kept| &kept.turns);
+        let mut going = Going::default();
+        for (id, turn) in turns.into_iter().flatten() {
+            match turn.stage {
+                Stage::Preparing | Stage::Running(..) => going.running.push(id.clone()),
+                Stage::Ending => going.ending.push(id.clone()),
+            }
+        }
+        going
     }
 
     fn who_decided(&mut self, about: &WhoDecided) -> HashMap<String, Ruled> {
@@ -1605,7 +1664,11 @@ fn records_in(folder: &Path) -> Vec<RecordFile> {
         .filter(|path| path.extension().is_some_and(|kind| kind == "json"))
         .filter_map(|file| {
             let turn: TurnId = file.file_stem()?.to_str()?.parse().ok()?;
-            Some(RecordFile { turn, file })
+            Some(RecordFile {
+                turn,
+                file,
+                running: false,
+            })
         })
         .collect();
     records.sort_by(|a, b| a.file.cmp(&b.file));
@@ -1617,11 +1680,12 @@ fn read_record(folder: &Path, turn: Option<TurnId>) -> Result<Option<StoredRecor
         Some(turn) => Some(RecordFile {
             file: file_of(folder, &turn),
             turn,
+            running: false,
         })
         .filter(|record| record.file.exists()),
         None => records_in(folder).pop(),
     };
-    let Some(RecordFile { turn, file }) = wanted else {
+    let Some(RecordFile { turn, file, .. }) = wanted else {
         return Ok(None);
     };
     let unread = |why: String| {
@@ -1636,7 +1700,55 @@ fn read_record(folder: &Path, turn: Option<TurnId>) -> Result<Option<StoredRecor
         turn,
         record: Arc::new(record),
         file,
+        running: false,
     }))
+}
+
+async fn still_going(records: &ActorHandle, conversation: &ConversationId) -> Going {
+    let conversation = conversation.clone();
+    // An actor that is stopping answers nothing, and its turns are over.
+    let going = records.ask(Unfinished { conversation }).await;
+    going.unwrap_or_default()
+}
+
+/// Reads a record, and says whether its turn still runs.
+///
+/// A file that says `running` can be of a turn that runs, of one that ended
+/// a moment ago, and of one whose program ended in the middle of it. Only
+/// the actor can tell the first from the others. The second is read again
+/// once it is written.
+async fn read_whole(
+    records: &ActorHandle,
+    conversation: &ConversationId,
+    folder: PathBuf,
+    turn: Option<TurnId>,
+) -> Result<Option<StoredRecord>, RecordsError> {
+    let read = |turn: Option<TurnId>| {
+        let folder = folder.clone();
+        async move {
+            off_thread(move || read_record(&folder, turn))
+                .await
+                .unwrap_or_else(|why| Err(RecordsError::new(RecordsErrorKind::NotTaken { why })))
+        }
+    };
+    let Some(mut stored) = read(turn).await? else {
+        return Ok(None);
+    };
+    if !stored.is_unfinished() {
+        return Ok(Some(stored));
+    }
+    let turn = stored.turn.clone();
+    let going = still_going(records, conversation).await;
+    if going.running.contains(&turn) {
+        stored.running = true;
+        return Ok(Some(stored));
+    }
+    if going.ending.contains(&turn) {
+        let written = WhenKept::new(conversation.clone(), turn.clone());
+        // However the write went, what is on disk is all there is.
+        let _ = records.ask(written).await;
+    }
+    read(Some(turn)).await
 }
 
 /// The setup the conversation's last recorded turn was made with.

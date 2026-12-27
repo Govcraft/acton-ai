@@ -46,6 +46,8 @@ pub enum AgainErrorKind {
     NothingToRead,
     /// There is no record of the turn, or of any turn of the conversation.
     NotOnRecord,
+    /// The turn still runs, and only a turn that is over can run again.
+    StillRuns,
     /// The turn's record cannot be read.
     RecordNotRead {
         /// Why.
@@ -101,6 +103,7 @@ impl fmt::Display for AgainErrorKind {
             Self::CheckChanged => f.write_str("its check changed since the runs were planned"),
             Self::NothingToRead => f.write_str("nothing says where the turns are recorded"),
             Self::NotOnRecord => f.write_str("the turn is not on record"),
+            Self::StillRuns => f.write_str("the turn still runs"),
             Self::RecordNotRead { why } => write!(f, "the turn's record cannot be read: {why}"),
             Self::NoWorkspace => {
                 f.write_str("its record does not say in which folder its tools worked")

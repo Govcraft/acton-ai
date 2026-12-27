@@ -13,7 +13,9 @@ mod mock_llm;
 use std::path::Path;
 use std::sync::Arc;
 
+use acton_ai::again::{AgainErrorKind, PlanTurn, RunsAgain, RunsConfig};
 use acton_ai::approval::desk::{Answer, Answered, Approvals, DecidedBy, Question};
+use acton_ai::case::{Cases, CasesConfig, CasesErrorKind, KeepWritten};
 use acton_ai::config::{ActonAIConfig, Caller, ChangeSettings, SettingChange, SettingsOutcome};
 use acton_ai::memory::{
     ContextWindow, ContextWindowConfig, CreateSession, DeleteSession, InitMemoryStore, MemoryStore,
@@ -230,6 +232,26 @@ async fn two_conversations_at_once_are_recorded_apart() {
         .expect("answered");
     let running = running.result.expect("it reads").expect("it is there");
     assert_eq!(running.record.meta["status"], "running");
+    assert!(running.running);
+    let listed = records.ask(ListRecords::new(one.id().clone())).await;
+    let listed = listed.expect("answered").records;
+    assert!(
+        matches!(&listed[..], [record] if record.running),
+        "{listed:?}"
+    );
+    // Nor is it made a case of or run again while it does.
+    let dataset = folder.path().join("cases.jsonl");
+    let cases = Cases::start(&ai, &records, CasesConfig::new(&dataset)).await;
+    let ask = KeepWritten::for_last(one.id().clone(), json!({ "contains": "done" }));
+    let refused = cases.ask(ask).await.expect("answered").result;
+    let refused = refused.expect_err("it still runs").kind;
+    assert_eq!(refused, CasesErrorKind::StillRuns);
+    let how = RunsConfig::new(folder.path().join("again"), ActonAIConfig::default());
+    let again = RunsAgain::start(&ai, how.reading(&records, &cases)).await;
+    let plan = again.ask(PlanTurn::last(one.id().clone())).await;
+    let refused = plan.expect("answered").result;
+    let refused = refused.expect_err("it still runs").kind;
+    assert!(matches!(refused, AgainErrorKind::StillRuns), "{refused:?}");
 
     gate.open();
     let (first, first_recorded) = slow.await.expect("no panic");
@@ -254,6 +276,7 @@ async fn two_conversations_at_once_are_recorded_apart() {
         let turns: Vec<_> = listed.expect("answered").records;
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].turn, *turn);
+        assert!(!turns[0].running);
     }
 
     // The front end heard of both without asking.
@@ -266,6 +289,40 @@ async fn two_conversations_at_once_are_recorded_apart() {
             .collect();
         assert_eq!(own, ["recorded", "kept"]);
     }
+    ai.shutdown().await.expect("a clean shutdown");
+}
+
+/// A record that was being written when its program ended says that the
+/// turn runs for good. Nothing runs it, and a front end is told so.
+#[tokio::test]
+async fn a_turn_whose_program_ended_does_not_still_run() {
+    let (gate, _begins) = Gate::new();
+    let ai = builder("records-cut-off", &gate)
+        .launch()
+        .await
+        .expect("up");
+    let folder = tempfile::tempdir().expect("a folder");
+    let records = TurnRecords::start(&ai, RecordsConfig::new(folder.path())).await;
+    let chat = ai.conversation().build().await;
+    keep(&records, &chat).await;
+    let (turn, recorded) = turn(&records, &chat, "quick").await;
+
+    // Asked for as it ended: the answer is what was written last.
+    let last = || ReadRecord::last(chat.id().clone());
+    let read = records.ask(last()).await.expect("answered").result;
+    let read = read.expect("it reads").expect("it is there");
+    assert_eq!(read.record.meta["status"], "completed");
+    assert!(!read.running);
+    kept(&records, &chat, &turn).await;
+
+    let mut cut_off = stored(&recorded.file);
+    cut_off.meta["status"] = json!("running");
+    let text = serde_json::to_vec(&cut_off).expect("it is JSON");
+    std::fs::write(&recorded.file, text).expect("written");
+    let read = records.ask(last()).await.expect("answered").result;
+    let read = read.expect("it reads").expect("it is there");
+    assert_eq!(read.record.meta["status"], "running");
+    assert!(!read.running);
     ai.shutdown().await.expect("a clean shutdown");
 }
 

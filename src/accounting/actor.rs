@@ -252,23 +252,28 @@ impl UsageSnapshot {
     /// process-wide one. The figures are then of that cap.
     #[must_use]
     pub fn spend_on(&self, name: &str) -> Option<SpendSoFar> {
-        let nearest = self
-            .budget
-            .as_ref()
-            .and_then(|budget| budget.nearest_dollar_cap(name))
-            .filter(|cap| cap.provider.is_some());
-        let Some(cap) = nearest else {
+        let nearest = self.budget.as_ref().and_then(|budget| {
+            let cap = budget.nearest_dollar_cap(name)?;
+            Some((budget, cap, cap.provider?))
+        });
+        let Some((budget, cap, capped)) = nearest else {
             return self.spend();
+        };
+        // The figure is that of everything the cap counts, and so is what
+        // there is to say about it.
+        let counts = |other: &String| {
+            let service = budget.services.get(other);
+            other == capped || service.is_some_and(|service| service == capped)
         };
         let estimated = self
             .providers
-            .get(name)
-            .is_some_and(|provider| provider.estimated_requests > 0);
+            .iter()
+            .any(|(other, provider)| provider.estimated_requests > 0 && counts(other));
         Some(SpendSoFar {
             spent_microusd: cap.status.spent_microusd,
             cap_microusd: Some(cap.status.limit_microusd),
             estimated: estimated || self.carried.estimated,
-            unpriced: self.unpriced.iter().any(|unpriced| unpriced == name),
+            unpriced: self.unpriced.iter().any(counts),
             one_provider: true,
         })
     }
@@ -1768,6 +1773,43 @@ mod tests {
             accountant.snapshot().budget.is_none(),
             "no budget must read as absent, not as a budget with room left"
         );
+    }
+
+    /// The figure is that of every model the cap counts. When one of them
+    /// was only estimated, or has no price, it is said on all of them.
+    #[test]
+    fn a_providers_figure_is_marked_by_any_model_its_cap_counts() {
+        let caps = crate::accounting::Budget::for_provider("claude", 5.00);
+        let mut accountant = budgeted(claude_pricing(), caps);
+        accountant.record(&report("claude", "sonnet", 100_000, 0));
+        accountant.record(&report("other", "gemma", 100_000, 0));
+        let mut snapshot = accountant.snapshot();
+        let budget = snapshot.budget.as_mut().expect("capped");
+        for model in ["claude/opus", "claude/haiku"] {
+            let service = "claude".to_string();
+            budget.services.insert(model.to_string(), service);
+        }
+        snapshot.unpriced.clear();
+        let marks = |snapshot: &UsageSnapshot, name| {
+            let spend = snapshot.spend_on(name).expect("capped");
+            assert!(spend.one_provider);
+            (spend.estimated, spend.unpriced)
+        };
+        assert_eq!(marks(&snapshot, "claude/haiku"), (false, false));
+
+        // Another provider's requests are not in the figure.
+        let others = snapshot.providers.get_mut("other").expect("it answered");
+        others.estimated_requests = 1;
+        snapshot.unpriced.push("other".to_string());
+        assert_eq!(marks(&snapshot, "claude/haiku"), (false, false));
+
+        let mut opus = snapshot.providers["claude"].clone();
+        opus.estimated_requests = 1;
+        snapshot.providers.insert("claude/opus".to_string(), opus);
+        snapshot.unpriced.push("claude/opus".to_string());
+        for name in ["claude", "claude/opus", "claude/haiku"] {
+            assert_eq!(marks(&snapshot, name), (true, true), "{name}");
+        }
     }
 
     #[test]

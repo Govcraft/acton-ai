@@ -16,10 +16,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::approval::desk::DecidedBy;
 use crate::messages::Usage;
-use crate::policy::Decider;
-use crate::record::{DecidedCall, TurnReceipt};
+use crate::record::{DecidedAlike, TurnReceipt, Verdict};
 use crate::types::TurnId;
 
 use super::text::{count, elapsed, Line, Tone};
@@ -323,28 +321,11 @@ impl Receipt {
         lines
     }
 
-    /// Who let each call run or stopped it: the words for the decider, and
-    /// the tools it decided on, in the order each decider first decided.
+    /// Who let each call run or stopped it, and the tools it was about.
     fn decisions(&self) -> Vec<(&'static str, String)> {
-        let mut groups: Vec<(&'static str, Vec<(String, usize)>)> = Vec::new();
-        for call in &self.took.calls {
-            let who = decider(call);
-            let at = match groups.iter().position(|(known, _)| *known == who) {
-                Some(at) => at,
-                None => {
-                    groups.push((who, Vec::new()));
-                    groups.len() - 1
-                }
-            };
-            let tools = &mut groups[at].1;
-            match tools.iter_mut().find(|(name, _)| *name == call.name) {
-                Some((_, times)) => *times += 1,
-                None => tools.push((call.name.clone(), 1)),
-            }
-        }
+        let groups = self.took.decisions().into_iter();
         groups
-            .into_iter()
-            .map(|(who, tools)| {
+            .map(|DecidedAlike { verdict, tools }| {
                 let tools: Vec<String> = tools
                     .into_iter()
                     .map(|(name, times)| match times {
@@ -352,42 +333,33 @@ impl Receipt {
                         n => format!("{name} ×{n}"),
                     })
                     .collect();
-                (who, tools.join(", "))
+                (decided(verdict), tools.join(", "))
             })
             .collect()
     }
 }
 
-/// Who decided one call, in the person's words.
-fn decider(call: &DecidedCall) -> &'static str {
-    use DecidedBy::{Declined, Listed, Mode, Person, PersonAlways, Program, ReadOnly, Unanswered};
-    match (call.decided_by, call.ran) {
-        (Some(Person), true) => "allowed by you",
-        (Some(PersonAlways), true) => "allowed by your \"always\"",
-        (Some(Listed), true) => "allowed by your allowlist",
-        (Some(ReadOnly | Mode | Program), true) => "allowed without asking",
-        (Some(Declined), false) => "refused by you",
-        (Some(Unanswered), false) => "refused, nobody answered",
-        (Some(Mode), false) => "refused by the approval mode",
-        _ => by_the_policy(call),
-    }
-}
-
-/// The same, from the step of the tool policy that decided.
-const fn by_the_policy(call: &DecidedCall) -> &'static str {
-    match (call.decider, call.ran) {
-        (Some(Decider::Rules), true) => "allowed by your rules",
-        (Some(Decider::Allowlist), true) => "allowed by your allowlist",
-        (Some(Decider::NoPolicy), true) => "ran with no policy set",
-        (Some(Decider::Callback), true) => "allowed without asking",
-        (Some(Decider::Settlement), true) => "settled after a restart",
-        (_, true) => "allowed",
-        (Some(Decider::Rules), false) => "refused by your rules",
-        (Some(Decider::Allowlist), false) => "refused, not on your allowlist",
-        (Some(Decider::Denylist), false) => "refused by your denylist",
-        (Some(Decider::PerTurnCap), false) => "refused by the limit on calls in a turn",
-        (Some(Decider::AuditGuard), false) => "refused, the audit log could not be written",
-        (_, false) => "refused",
+/// Who decided a call, in the person's words.
+const fn decided(verdict: Verdict) -> &'static str {
+    match verdict {
+        Verdict::AllowedByPerson => "allowed by you",
+        Verdict::AllowedAlways => "allowed by your \"always\"",
+        Verdict::AllowedByAllowlist => "allowed by your allowlist",
+        Verdict::AllowedByRules => "allowed by your rules",
+        Verdict::AllowedUnasked => "allowed without asking",
+        Verdict::AllowedWithoutPolicy => "ran with no policy set",
+        Verdict::SettledAfterRestart => "settled after a restart",
+        Verdict::Allowed => "allowed",
+        Verdict::RefusedByPerson => "refused by you",
+        Verdict::RefusedUnanswered => "refused, nobody answered",
+        Verdict::RefusedByMode => "refused by the approval mode",
+        Verdict::RefusedTooLong => "refused, too long to read before a yes",
+        Verdict::RefusedByRules => "refused by your rules",
+        Verdict::RefusedNotListed => "refused, not on your allowlist",
+        Verdict::RefusedByDenylist => "refused by your denylist",
+        Verdict::RefusedOverLimit => "refused by the limit on calls in a turn",
+        Verdict::RefusedUnaudited => "refused, the audit log could not be written",
+        Verdict::Refused => "refused",
     }
 }
 
@@ -414,10 +386,7 @@ pub(super) fn tokens(usage: &Usage) -> String {
     // "In" is everything the model was sent. A provider counts what it
     // read from its cache apart, and left out, the figure would read as a
     // prompt a fraction of its size.
-    let sent = usage
-        .input_tokens
-        .saturating_add(usage.cache_read_tokens)
-        .saturating_add(usage.cache_creation_tokens);
+    let sent = usage.sent_tokens();
     let mut cached = Vec::new();
     if usage.cache_read_tokens > 0 {
         cached.push(format!("{} from cache", grouped(usage.cache_read_tokens)));
@@ -482,7 +451,9 @@ fn round_usd(microusd: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::record::{AnsweredBy, Setup};
+    use crate::approval::desk::DecidedBy;
+    use crate::policy::Decider;
+    use crate::record::{AnsweredBy, DecidedCall, Setup};
 
     fn receipt(calls: &[(&str, bool, Option<DecidedBy>, Decider)]) -> Receipt {
         let turn = TurnId::parse("turn_01maqgm5z0e9nv59tdwh9edd1r").expect("a turn's id");

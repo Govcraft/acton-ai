@@ -1280,14 +1280,15 @@ let recorded = records.ask(TurnOver::new(id, turn, ending)).await?;
 - **Nothing is recorded** for a conversation you did not name with `KeepConversation`. A record holds every tool result in full, so tell the person where the files are.
 - **The settings in a record** are those in force when its turn began, read with `TurnBegan`: the configuration with every change a running program follows, and the approval mode. A change made while the turn runs is in the next record. `RoundRecord::limits` has the window and the round limits each request was held to, and where the window came from. When the program gave the conversation a window of its own, or none, `limits.history` says so, because that decides which earlier messages are sent. A price changed in the middle of a turn counts for the whole run at once, while the turn keeps the price it began with, so the turn's cost and the run's total can differ.
 - **The provider** in `meta.provider` is the one the conversation was on. `RoundRecord::provider` is the one that served the request, and `instead_of` names the conversation's when another stood in for it.
-- **`TurnRecorded`** has the record and its `TurnReceipt`. It does not wait for the disk. **`RecordKept`** follows when the file is written, and says how many older records were removed to stay within the limit. Both also go to the actor named in `report_to`.
+- **`TurnRecorded`** has the record and its `TurnReceipt`. `TurnReceipt::decisions` groups the turn's tools by whether they ran and on whose word, as a `Verdict` to put into your own words. It does not wait for the disk. **`RecordKept`** follows when the file is written, and says how many older records were removed to stay within the limit. Both also go to the actor named in `report_to`.
 - **Files** are `<folder>/<conversation>/<turn>.json`, readable by their owner only. The keys of your providers and of the search service are replaced with `[redacted]`. Any other secret that a tool returned is stored as it came.
 - **A turn that is killed** leaves its record as far as it got, with the status `running`.
 - **The limit** counts all records in the folder. The oldest go first, and never those of a conversation that this program or another one has open.
 - **`LetGo`** ends the recording of a conversation and is answered once its last record is written. Send it before you shut the runtime down.
 - **Deleting a session** with a `MemoryStore` of the same runtime removes the records of its conversation too, and those of the [runs](#running-a-turn-again) made of its turns when `RecordsConfig::with_runs` names their folder. `RecordsRemoved` is broadcast, and says which folder is left when that fails. Keep a saved conversation under the ID of its session for this to work.
 - **Sessions kept in another runtime,** such as a desktop app's that outlives each engine, need a `RecordsRemover` there. `RecordsRemover::start(&store_runtime, config)` needs no `ActonAI`: it hears each deleted session and removes and tells as `TurnRecords` does. Let go of the conversation before you delete its session, and send `StopRuns` for each batch of runs of it that is still out: `RunsAgain` hears of the deletion only in its own runtime, and runs that go on for ten seconds after it are left behind.
-- **`ListRecords`** and **`ReadRecord`** read the records of any conversation in the folder, open or not.
+- **`ListRecords`** and **`ReadRecord`** read the records of any conversation in the folder, open or not. A turn that still runs is among them, marked `running`, with what it did so far. One that was cut off when its program ended is not marked, though its record says `running` too. Reading the record of a turn that just ended waits until it is written.
+- **What changed since the turn before:** `Setup::change_from` gives a `SetupChange` with each part that differs, and for the model, the provider and the version what they were and are. `Recorded::earlier_setup` is the setup to hold a turn's first one against.
 
 ## Making a test case of a turn
 
@@ -1359,7 +1360,7 @@ let kept = cases.ask(KeepWritten::for_last(conversation, expect)).await?.result?
 - **A proposal has an ID,** `proposal.check`, and names its turn. It stays open while the conversation goes on, until it is kept, a newer one is asked for in the same conversation, or the session is deleted. When the dataset cannot be written it stays open too.
 - **Tool calls before the turn** would go into the case, so show `proposal.carries`: each has the tool, what the call did and its size. Then say what the person chose with `KeepCheck::earlier_calls`. Without that nothing is kept, and the answer is `CasesErrorKind::CarriesCalls` with the proposal. `KeepWritten` answers the same way and leaves a proposal open for `KeepCheck`. A program that has its own rule gives it at once with `KeepWritten::earlier_calls`.
 - **`SkipCheck`** stops asking the model. Whoever waits is answered with `CasesErrorKind::Skipped`.
-- **A turn that makes no case** is refused before a model is asked. `CasesConfig::without_suggestions` asks none at all.
+- **A turn that makes no case,** or that still runs, is refused before a model is asked. `CasesConfig::without_suggestions` asks none at all.
 - **One dataset or several:** `KeepCheck::in_dataset` and `KeepWritten::in_dataset` name another file than the one it was started with. Cases are added one after the other, so two at once don't take the same name.
 - **Keys** the runtime knows are looked for just before the case is written, and never reach the file.
 - **`ReadCheck`** gives the check proposed or kept last for a turn, to hold more runs of it to.
@@ -1387,7 +1388,7 @@ again
     .result?;
 ```
 
-`screen` is an actor of yours. It hears a `RunFinished` for each run, in the order they end, then one `RunsFinished` with all of them and, when there is a check, the pass rate and how far it can be trusted.
+`screen` is an actor of yours. It hears a `RunFinished` for each run, in the order they end, then one `RunsFinished` with all of them and, when there is a check, the pass rate and how far it can be trusted. `RunsFinished::tally` adds them up: how many answered, broke or were stopped, how many answers began alike, the tokens and the cost.
 
 - **`PlanTurn` names a turn,** with `last` or `of`, and the rest is read: its record, the folder its tools worked in, and the check proposed or kept for it last. When the check is another one by the time you start the plan, `StartRuns` answers `AgainErrorKind::CheckChanged` and the plan is dropped. Plan again and show that, so that what runs is what the person saw.
 - **`PlanRuns`** takes a record, a workspace and a check of your own instead. Such a plan is not compared with anything.
