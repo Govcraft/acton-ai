@@ -18,9 +18,9 @@ pub(crate) struct Context {
     pub(crate) unpriced: Vec<String>,
     /// Whether spending that cannot be priced is let through.
     pub(crate) allow_unpriced: bool,
-    /// Whether the configuration file holds a spending cap, whatever
-    /// this run was started with.
-    pub(crate) capped: bool,
+    /// Whether the configuration file has a cap in dollars on a provider
+    /// other than the one in use.
+    pub(crate) capped_elsewhere: bool,
     /// The approval mode the configuration file holds, which every chat
     /// without a flag starts with. A chat that is running may be on
     /// another.
@@ -34,8 +34,8 @@ pub(crate) struct Context {
     /// The cap the configuration file holds, which the next chat starts
     /// with. A chat that is running may still have another.
     pub(crate) saved_cap: Option<f64>,
-    /// Whether the file has a cap in dollars for the provider in use.
-    pub(crate) capped_here: bool,
+    /// The cap in dollars the file holds for the provider in use.
+    pub(crate) saved_provider_cap: Option<f64>,
     /// The price the file gives the provider in use, input and output.
     pub(crate) saved_price: Option<(f64, f64)>,
     /// The token cap the configuration file holds for the provider in
@@ -50,6 +50,14 @@ pub(crate) struct Context {
     /// What a chat needs to know of each provider to say what moving to
     /// it means. Empty outside a chat.
     pub(crate) providers: Vec<ProviderFacts>,
+}
+
+impl Context {
+    /// Whether the configuration file holds a cap in dollars, whatever
+    /// this run was started with.
+    fn capped(&self) -> bool {
+        self.saved_cap.is_some() || self.saved_provider_cap.is_some() || self.capped_elsewhere
+    }
 }
 
 /// A configured provider, as a chat that may move to it sees it.
@@ -210,7 +218,10 @@ fn parse(entry: &Entry, raw: &str) -> Result<Wanted, Refusal> {
     let text = raw.trim();
     let lowered = text.to_ascii_lowercase();
     let reset = lowered == "default"
-        || (matches!(entry.id, Id::SpendCap | Id::TokenCap | Id::Price) && lowered == "none");
+        || (matches!(
+            entry.id,
+            Id::SpendCap | Id::ProviderCap | Id::TokenCap | Id::Price
+        ) && lowered == "none");
     if reset && entry.resets {
         return Ok(Wanted::Default);
     }
@@ -344,7 +355,10 @@ impl Sheet {
         // A chat cannot take a value that is read when it starts. Outside a
         // chat every change is a saved one.
         // Nor one the runtime takes from the saved configuration only.
-        let cap = matches!(entry.id, Id::SpendCap | Id::TokenCap | Id::Price);
+        let cap = matches!(
+            entry.id,
+            Id::SpendCap | Id::ProviderCap | Id::TokenCap | Id::Price
+        );
         // What the runtime follows from the saved configuration by itself.
         let limit = matches!(entry.id, Id::Window | Id::Summaries | Id::ToolRounds);
         if self.in_chat && keep == Keep::ThisChat && (entry.when == When::NextChat || cap || limit)
@@ -479,8 +493,8 @@ impl Sheet {
             });
         }
         let first = match entry.id {
-            Id::SpendCap => !self.context.capped,
-            Id::TokenCap => !self.context.capped && self.context.saved_token_cap.is_none(),
+            Id::SpendCap | Id::ProviderCap => !self.context.capped(),
+            Id::TokenCap => !self.context.capped() && self.context.saved_token_cap.is_none(),
             _ => false,
         };
         (first && self.in_chat && entry.when == When::AtOnce).then(|| {
@@ -587,7 +601,7 @@ impl Sheet {
             Wanted::Word(word) => Some(word.clone()),
             Wanted::Whole(count) => Some(count.to_string()),
             // A cap is kept as it was typed, however small.
-            Wanted::Decimal(amount) if entry.id == Id::SpendCap => Some(amount.to_string()),
+            Wanted::Decimal(amount) if entry.kind == Kind::Dollars => Some(amount.to_string()),
             Wanted::Decimal(amount) => Some(number(*amount)),
             Wanted::Price(input, output) => Some(price_typed(*input, *output)),
         };
@@ -600,9 +614,11 @@ impl Sheet {
                 if word == "on" { "read" } else { "ignored" }.to_string()
             }
             (Id::AgentsMd, Wanted::Default) => "read".to_string(),
-            (Id::SpendCap, Wanted::Decimal(amount)) => exact_dollars(*amount),
+            (Id::SpendCap | Id::ProviderCap, Wanted::Decimal(amount)) => exact_dollars(*amount),
             (_, Wanted::Price(input, output)) => price_shown(*input, *output),
-            (Id::SpendCap | Id::TokenCap | Id::Price, Wanted::Default) => "none".to_string(),
+            (Id::SpendCap | Id::ProviderCap | Id::TokenCap | Id::Price, Wanted::Default) => {
+                "none".to_string()
+            }
             (Id::Window | Id::AnswerLimit | Id::TokenCap, Wanted::Whole(count)) => {
                 format!("{} tokens", grouped(*count))
             }
@@ -631,7 +647,7 @@ impl Sheet {
     /// What a launch would refuse, found now instead of at the next start.
     fn would_break(&self, entry: &Entry, value: Option<&str>) -> Result<(), Refusal> {
         let context = &self.context;
-        if entry.id == Id::SpendCap
+        if matches!(entry.id, Id::SpendCap | Id::ProviderCap)
             && value.is_some()
             && !context.allow_unpriced
             && !context.unpriced.is_empty()
@@ -669,7 +685,7 @@ impl Sheet {
         // count the cap with.
         if entry.id == Id::Price
             && value.is_none()
-            && context.capped
+            && context.capped()
             && context.saved_token_cap.is_none()
             && !context.allow_unpriced
         {
@@ -687,7 +703,7 @@ impl Sheet {
         if entry.id == Id::TokenCap
             && value.is_none()
             // A cap on the whole run or on any one provider.
-            && context.capped
+            && context.capped()
             && !context.priced
             && !context.allow_unpriced
         {
@@ -782,7 +798,7 @@ impl Sheet {
                     .to_string(),
             ],
             (Id::Price, _) => {
-                let capped = context.saved_cap.is_some() || context.capped_here;
+                let capped = context.saved_cap.is_some() || context.saved_provider_cap.is_some();
                 let old = context.saved_price.filter(|_| capped)?;
                 let price = value.and_then(price_from);
                 if price.is_some_and(|new| new.0 >= old.0 && new.1 >= old.1) {
@@ -790,8 +806,25 @@ impl Sheet {
                 }
                 vec![price_down(&context.provider, old, price).1]
             }
-            (Id::SpendCap, None) if context.capped => {
+            (Id::SpendCap, None) if context.saved_cap.is_some() => {
                 vec!["Nothing will stop a run on what it has spent.".to_string()]
+            }
+            (Id::ProviderCap, None) if context.saved_provider_cap.is_some() => {
+                vec![format!(
+                    "Nothing will stop a run on what it has spent on {}.",
+                    context.provider
+                )]
+            }
+            (Id::ProviderCap, Some(new)) => {
+                let before = context.saved_provider_cap?;
+                let after: f64 = new.parse().ok()?;
+                if after <= before {
+                    return None;
+                }
+                vec![format!(
+                    "A run may spend up to {to} on {} before it is stopped.",
+                    context.provider
+                )]
             }
             (Id::TokenCap, None) if context.saved_token_cap.is_some() => {
                 vec![format!(
@@ -1652,6 +1685,34 @@ total_usd = 5.0
     /// A plan paid for by the month has no prices: a cap in tokens holds
     /// it. The cap is a setting like the others, raising it loosens, and
     /// it cannot be taken away from under a dollar cap that needs it.
+    #[test]
+    fn a_cap_on_the_provider_is_changed_like_the_spend_cap() {
+        let text = format!("{PRICED}providers = {{ local = 2.0 }}\n");
+        let mut sheet = sheet_of(&text, None);
+        let entry = sheet.entry(Id::ProviderCap).expect("listed");
+        assert_eq!(entry.shown, "$2.00");
+        assert_eq!(entry.key_shown().as_deref(), Some("budget.providers.local"));
+        let propose = |sheet: &Sheet, raw: &str| sheet.propose("provider-cap", raw, Keep::Saved);
+        let higher = propose(&sheet, "3").expect("an amount");
+        let means = higher.loosens.expect("it loosens").means;
+        assert_eq!(
+            means[0],
+            "A run may spend up to $3.00 on local before it is stopped."
+        );
+        assert!(propose(&sheet, "none").expect("fits").loosens.is_some());
+        let lower = propose(&sheet, "1").expect("an amount");
+        assert_eq!(lower.loosens, None);
+        sheet.accept(&lower, Keep::Saved);
+        assert!(propose(&sheet, "1.5").expect("fits").loosens.is_some());
+
+        // Without the cap on the run, the provider's still needs prices.
+        let only_here = sheet_of(&text.replace("total_usd = 5.0\n", ""), None);
+        assert!(only_here.propose("price", "none", Keep::Saved).is_err());
+        assert!(sheet_of(FILE, None)
+            .propose("provider-cap", "1", Keep::Saved)
+            .is_err());
+    }
+
     #[test]
     fn a_token_cap_is_changed_like_the_spend_cap() {
         let plan = format!("{FILE}\n[budget.provider_tokens]\nlocal = 1000\n");

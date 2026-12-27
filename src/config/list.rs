@@ -595,12 +595,19 @@ fn count(value: &toml::Value) -> Option<u64> {
 enum What {
     Provider,
     Model,
-    Effort { used: bool },
+    Effort {
+        used: bool,
+    },
     Temperature,
     AnswerLimit,
     Price,
-    Approval { by_list: bool },
-    Sandbox { own_profile: bool },
+    Approval {
+        by_list: bool,
+    },
+    Sandbox {
+        own_profile: bool,
+    },
+    /// A cap in dollars, on the run or on one provider.
     SpendCap,
     TokenCap,
     Window,
@@ -1101,6 +1108,23 @@ impl Facts<'_> {
         entry
     }
 
+    fn provider_cap(&self, mark: &SettingProvider) -> SettingEntry {
+        self.entry(
+            key(["budget", "providers", &mark.name]),
+            Described {
+                what: What::SpendCap,
+                name: "provider cap",
+                group: SettingGroup::Safety,
+                about: "The most a run may spend on this provider, in dollars, beside the spend \
+                        cap on the whole run. What it spent before the cap was set counts too.",
+                kind: SettingKind::Dollars,
+                when: self.caps_when(),
+                resets: true,
+            },
+            Some(mark),
+        )
+    }
+
     fn token_cap(&self, mark: &SettingProvider) -> SettingEntry {
         self.entry(
             key(["budget", "provider_tokens", &mark.name]),
@@ -1187,6 +1211,7 @@ pub(crate) fn listed(facts: &Facts<'_>) -> Vec<SettingEntry> {
         },
         None,
     ));
+    entries.extend(marked.iter().map(|(mark, _)| facts.provider_cap(mark)));
     entries.extend(marked.iter().map(|(mark, _)| facts.token_cap(mark)));
     entries.extend(
         marked
@@ -1339,6 +1364,7 @@ pub(crate) fn for_provider(facts: &Facts<'_>, name: &str) -> Vec<SettingEntry> {
         in_force: true,
     };
     let mut entries = facts.of_provider(held, &mark);
+    entries.push(facts.provider_cap(&mark));
     entries.push(facts.token_cap(&mark));
     entries.push(facts.window(held, &mark));
     entries
