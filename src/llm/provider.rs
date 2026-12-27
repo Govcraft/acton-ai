@@ -6,6 +6,10 @@
 use crate::facade::listing::{AskService, ServiceAnswered, Unanswered};
 use crate::llm::describe::{DescribeModel, HoldWindow, ModelDescription, TakeSampling};
 use crate::llm::failover::{CheckHealth, FailoverEvent, ProviderHealth};
+use crate::llm::pacer::{
+    AskPermit, ModelGone, PermitBack, PermitId, PermitSaid, SentAnyway, SentBefore, Wait,
+    RATE_LIMIT_WINDOW,
+};
 use crate::messages::{
     CancelRequest, LLMRequest, LLMResponse, LLMStreamEnd, LLMStreamStart, LLMStreamToken,
     LLMStreamToolCall, RequestSent, RoundOutcome, RoundSettled, StopReason, SystemEvent, Usage,
@@ -21,6 +25,7 @@ use acton_llm::{
 };
 use acton_llm::{ReasoningEffort, ReasoningField};
 use acton_reactive::prelude::*;
+use futures::future::BoxFuture;
 use futures::{FutureExt, TryStreamExt};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -51,6 +56,9 @@ pub struct InitLLMProvider {
     /// on: there is no registry of clients to look one up in, and nothing
     /// else holds it unless the application kept its own clone of the `Arc`.
     pub client: Option<Arc<dyn LLMClient>>,
+    /// Who counts its requests, when it shares its rate limit with other
+    /// models. `None` lets it count its own.
+    pacer: Option<ActorHandle>,
 }
 
 impl InitLLMProvider {
@@ -64,7 +72,15 @@ impl InitLLMProvider {
             name,
             config,
             client: None,
+            pacer: None,
         }
+    }
+
+    /// Has it ask this [`RequestPacer`](crate::llm::pacer::RequestPacer)
+    /// before each request.
+    pub(crate) fn with_pacer(mut self, pacer: ActorHandle) -> Self {
+        self.pacer = Some(pacer);
+        self
     }
 
     /// Says which entry of the configuration this is a further model of.
@@ -80,6 +96,20 @@ impl InitLLMProvider {
         self.client = Some(client);
         self
     }
+}
+
+/// Tells a provider that it shares its rate limit from here on, because
+/// another model was added beside it. What it sent so far counts.
+#[acton_message]
+pub(crate) struct ShareLimit(pub(crate) ActorHandle);
+
+/// What the provider sent so far is with the pacer, ahead of anything a
+/// model asks it for after this.
+#[acton_message]
+pub(crate) struct LimitShared;
+
+impl Request for ShareLimit {
+    type Response = LimitShared;
 }
 
 /// Internal message for processing queued requests.
@@ -219,10 +249,10 @@ struct RateLimiterState {
     window_start: Option<Instant>,
     /// If rate limited, when we can retry
     rate_limited_until: Option<Instant>,
+    /// Whether the requests of the window are counted by a pacer, for all
+    /// models of the provider. Only what the API reports holds here then.
+    shared: bool,
 }
-
-/// Length of the rolling rate-limit window.
-const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 
 impl RateLimiterState {
     /// Returns the instant at which the next request may be made, or `None`
@@ -244,7 +274,7 @@ impl RateLimiterState {
         }
 
         let budget = config.rate_limit.requests_per_minute;
-        if budget == 0 || self.requests_in_window < budget {
+        if self.shared || budget == 0 || self.requests_in_window < budget {
             return None;
         }
 
@@ -356,6 +386,11 @@ pub struct LLMProvider {
     queue: VecDeque<PendingRequest>,
     /// Rate limiter state
     rate_limiter: RateLimiterState,
+    /// Who gives the permits to send, when the limit is shared.
+    pacer: Option<ActorHandle>,
+    /// The requests that wait for a permit. They are not in `queue`, which
+    /// holds those that wait for the end of a limit the API reported.
+    asking: HashMap<PermitId, PendingRequest>,
     /// The requests on the wire.
     in_flight: HashMap<DispatchId, InFlight>,
     /// Everyone waiting to hear that nothing is queued or in flight. Each
@@ -474,7 +509,13 @@ impl LLMProvider {
                     requests_failed = actor.model.metrics.requests_failed,
                     "LLM Provider shutting down"
                 );
-                Reply::ready()
+                let gone = ModelGone(actor.model.name.clone());
+                let pacer = actor.model.pacer.clone();
+                Reply::pending(async move {
+                    if let Some(pacer) = pacer {
+                        pacer.send(gone).await;
+                    }
+                })
             });
 
         // Configure message handlers
@@ -494,7 +535,8 @@ impl LLMProvider {
 fn answer_when_idle(
     actor: &mut ManagedActor<Started, LLMProvider>,
 ) -> futures::future::BoxFuture<'static, ()> {
-    if !(actor.model.in_flight.is_empty() && actor.model.queue.is_empty()) {
+    let waiting = !(actor.model.queue.is_empty() && actor.model.asking.is_empty());
+    if waiting || !actor.model.in_flight.is_empty() {
         return Reply::ready();
     }
     let waiting = std::mem::take(&mut actor.model.waiting_for_idle);
@@ -525,6 +567,79 @@ fn answer_when_closed(
     })
 }
 
+/// Tells the caller of a request that it is not sent, and why.
+fn refuse(
+    actor: &mut ManagedActor<Started, LLMProvider>,
+    correlation_id: CorrelationId,
+    error: &LLMError,
+) -> BoxFuture<'static, ()> {
+    tracing::error!(
+        correlation_id = %correlation_id,
+        error = %error,
+        "LLM request failed"
+    );
+
+    // Update metrics
+    actor.model.metrics.requests_failed += 1;
+
+    let broker = actor.broker().clone();
+    let model = actor
+        .model
+        .config
+        .as_ref()
+        .map(|config| config.model.clone())
+        .unwrap_or_default();
+    // An open circuit or a full queue: the caller is told which.
+    let told = failure_reason(error, &model);
+    let remedy = remedy(error, &actor.model.service, &model);
+    let rate_limit = error.retry_after().map(|retry_after| {
+        (
+            actor
+                .model
+                .client
+                .as_ref()
+                .map(|c| c.provider_name().to_string())
+                .unwrap_or_else(|| "unknown".to_string()),
+            retry_after,
+        )
+    });
+
+    Box::pin(async move {
+        if let Some((provider_name, retry_after)) = rate_limit {
+            broker
+                .broadcast(SystemEvent::RateLimitHit {
+                    provider: provider_name,
+                    retry_after_secs: retry_after.as_secs(),
+                })
+                .await;
+        }
+
+        // Nothing was dispatched, so nothing else will ever close
+        // this round — and its caller is blocked on the terminal
+        // event. Refusing a request is only fail-fast if the caller
+        // finds out fast.
+        settle_round(&broker, &correlation_id, RoundOutcome::NotServed).await;
+        broker
+            .broadcast(LLMStreamEnd {
+                correlation_id,
+                stop_reason: StopReason::Error,
+                usage: Usage::default(),
+                model,
+                // A refusal is deliberate — an open circuit or a
+                // full queue — so an immediate re-dispatch would be
+                // refused identically.
+                transient_error: None,
+                failure_reason: told,
+                remedy,
+                sign_in_required: false,
+                user_after_tools_refused: false,
+                request_refused: None,
+                reasoning_state: None,
+            })
+            .await;
+    })
+}
+
 /// Configures message handlers for the LLM Provider actor.
 fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
     // Handle initialization
@@ -532,6 +647,8 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         let config = envelope.message().config.clone();
         let name = envelope.message().name.clone();
         actor.model.service.clone_from(&envelope.message().service);
+        actor.model.pacer.clone_from(&envelope.message().pacer);
+        actor.model.rate_limiter.shared = actor.model.pacer.is_some();
 
         let supplied = envelope.message().client.clone();
 
@@ -666,7 +783,13 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
 
                     dispatch_request(actor, request, sampling, 0, Some(retry_after));
 
-                    return Reply::try_ok(());
+                    return match actor.model.pacer.clone() {
+                        Some(pacer) => Reply::try_pending(async move {
+                            pacer.send(SentAnyway(PermitId::new())).await;
+                            Ok(())
+                        }),
+                        None => Reply::try_ok(()),
+                    };
                 }
 
                 if !config.rate_limit.queue_when_limited {
@@ -681,11 +804,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                         queue_size = actor.model.queue.len(),
                         "Request queue full, rejecting request"
                     );
-                    return Reply::try_err(LLMError::api_error(
-                        429,
-                        "Request queue full",
-                        Some("queue_full".to_string()),
-                    ));
+                    return Reply::try_err(queue_full());
                 }
 
                 actor.model.queue.push_back(PendingRequest {
@@ -707,85 +826,30 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                 return Reply::try_ok(());
             }
 
-            let sampling = merge_sampling(&config.sampling, request.sampling.as_ref());
-            let estimated = estimate_tokens(&request);
-
-            actor.model.rate_limiter.record_request(estimated);
-            actor.model.metrics.requests_total += 1;
-            actor.model.metrics.tokens_estimated += u64::from(estimated);
-
-            dispatch_request(actor, request, sampling, 0, None);
+            let pending = PendingRequest {
+                request,
+                attempts: 0,
+                queued_at: now,
+            };
+            if actor.model.pacer.is_some() {
+                let limit = &config.rate_limit;
+                let wait = match (limit.queue_when_limited, limit.max_queue_size) {
+                    (false, _) => Wait::Never,
+                    (true, 0) => Wait::Always,
+                    (true, room) => Wait::Behind(room),
+                };
+                let asked = ask_permit(actor, pending, wait);
+                return Reply::try_pending(async move {
+                    asked.await;
+                    Ok(())
+                });
+            }
+            send_now(actor, &config, pending);
 
             Reply::try_ok(())
         })
         .on_error::<LLMRequest, LLMError>(|actor, envelope, error| {
-            let correlation_id = envelope.message().correlation_id.clone();
-
-            tracing::error!(
-                correlation_id = %correlation_id,
-                error = %error,
-                "LLM request failed"
-            );
-
-            // Update metrics
-            actor.model.metrics.requests_failed += 1;
-
-            let broker = actor.broker().clone();
-            let model = actor
-                .model
-                .config
-                .as_ref()
-                .map(|config| config.model.clone())
-                .unwrap_or_default();
-            // An open circuit or a full queue: the caller is told which.
-            let told = failure_reason(error, &model);
-            let remedy = remedy(error, &actor.model.service, &model);
-            let rate_limit = error.retry_after().map(|retry_after| {
-                (
-                    actor
-                        .model
-                        .client
-                        .as_ref()
-                        .map(|c| c.provider_name().to_string())
-                        .unwrap_or_else(|| "unknown".to_string()),
-                    retry_after,
-                )
-            });
-
-            Box::pin(async move {
-                if let Some((provider_name, retry_after)) = rate_limit {
-                    broker
-                        .broadcast(SystemEvent::RateLimitHit {
-                            provider: provider_name,
-                            retry_after_secs: retry_after.as_secs(),
-                        })
-                        .await;
-                }
-
-                // Nothing was dispatched, so nothing else will ever close
-                // this round — and its caller is blocked on the terminal
-                // event. Refusing a request is only fail-fast if the caller
-                // finds out fast.
-                settle_round(&broker, &correlation_id, RoundOutcome::NotServed).await;
-                broker
-                    .broadcast(LLMStreamEnd {
-                        correlation_id,
-                        stop_reason: StopReason::Error,
-                        usage: Usage::default(),
-                        model,
-                        // A refusal is deliberate — an open circuit or a
-                        // full queue — so an immediate re-dispatch would be
-                        // refused identically.
-                        transient_error: None,
-                        failure_reason: told,
-                        remedy,
-                        sign_in_required: false,
-                        user_after_tools_refused: false,
-                        request_refused: None,
-                        reasoning_state: None,
-                    })
-                    .await;
-            })
+            refuse(actor, envelope.message().correlation_id.clone(), error)
         });
 
     // Stop working on a request nobody is waiting for any more
@@ -807,9 +871,20 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
             .model
             .queue
             .retain(|pending| pending.request.correlation_id != *correlation_id);
-        if actor.model.queue.len() == queued {
+        let unneeded: Vec<PermitId> = actor
+            .model
+            .asking
+            .iter()
+            .filter(|(_, pending)| pending.request.correlation_id == *correlation_id)
+            .map(|(permit, _)| permit.clone())
+            .collect();
+        for permit in &unneeded {
+            actor.model.asking.remove(permit);
+        }
+        if actor.model.queue.len() == queued && unneeded.is_empty() {
             return Reply::ready();
         }
+        let pacer = actor.model.pacer.clone();
         // The queue may have just emptied with nothing in flight.
         let idle = answer_when_idle(actor);
 
@@ -820,6 +895,11 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         Reply::pending(async move {
             settle_round(&broker, &end.correlation_id, RoundOutcome::NotServed).await;
             broker.broadcast(end).await;
+            if let Some(pacer) = pacer {
+                for permit in unneeded {
+                    pacer.send(PermitBack(permit)).await;
+                }
+            }
             idle.await;
         })
     });
@@ -840,7 +920,9 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
 
     builder.mutate_on::<SendNothingMore>(|actor, envelope| {
         actor.model.shutting_down = true;
-        let never_sent = std::mem::take(&mut actor.model.queue);
+        let mut never_sent = std::mem::take(&mut actor.model.queue);
+        // A permit that comes for one of these is handed back.
+        never_sent.extend(actor.model.asking.drain().map(|(_, waiting)| waiting));
         let model = configured_model(actor);
         actor.model.closing_queue.push(envelope.reply_envelope());
         let (closed, idle) = (answer_when_closed(actor), answer_when_idle(actor));
@@ -863,9 +945,30 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         actor.model.drain_timer = None;
         actor.model.rate_limiter.clear_expired_rate_limit();
 
-        drain_queue(actor);
+        drain_queue(actor)
+    });
 
-        Reply::ready()
+    builder.mutate_on::<PermitSaid>(|actor, envelope| heard(actor, envelope.message()));
+
+    builder.mutate_on::<ShareLimit>(|actor, envelope| {
+        let pacer = envelope.message().0.clone();
+        let limiter = &mut actor.model.rate_limiter;
+        limiter.shared = true;
+        let sent = limiter.window_start.map(|since| SentBefore {
+            requests: limiter.requests_in_window,
+            since,
+        });
+        actor.model.pacer = Some(pacer.clone());
+        // Those that wait for the limit it had alone ask with the others.
+        let asked = drain_queue(actor);
+        let reply = envelope.reply_envelope();
+        Reply::pending(async move {
+            if let Some(sent) = sent {
+                pacer.send(sent).await;
+            }
+            asked.await;
+            reply.send(LimitShared).await;
+        })
     });
 
     // Handle a rate limit reported by the provider API
@@ -885,6 +988,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
             .is_some_and(|request| request.cancel.is_none());
 
         let now = Instant::now();
+        let mut asked: BoxFuture<'static, ()> = Reply::ready();
         let drop_reason = match actor.model.config.clone() {
             _ if cancelled => Some("cancelled"),
             _ if actor.model.shutting_down => Some("the runtime is stopping"),
@@ -925,7 +1029,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
 
                     match actor.model.rate_limiter.next_available_at(&config, now) {
                         Some(available_at) => arm_drain_timer(actor, available_at),
-                        None => drain_queue(actor),
+                        None => asked = drain_queue(actor),
                     }
 
                     None
@@ -934,7 +1038,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         };
 
         let Some(reason) = drop_reason else {
-            return Reply::ready();
+            return asked;
         };
 
         tracing::warn!(
@@ -1228,10 +1332,11 @@ fn window_settled(
 ///
 /// Re-arms the drain timer if requests remain, so a partially drained queue
 /// still makes progress.
-fn drain_queue(actor: &mut ManagedActor<Started, LLMProvider>) {
+fn drain_queue(actor: &mut ManagedActor<Started, LLMProvider>) -> BoxFuture<'static, ()> {
     let Some(config) = actor.model.config.clone() else {
-        return;
+        return Reply::ready();
     };
+    let mut asked = Vec::new();
 
     while actor
         .model
@@ -1240,15 +1345,14 @@ fn drain_queue(actor: &mut ManagedActor<Started, LLMProvider>) {
         .is_none()
     {
         let Some(pending) = actor.model.queue.pop_front() else {
-            return; // Queue drained completely; no timer needed.
+            break; // Queue drained completely; no timer needed.
         };
 
-        let sampling = merge_sampling(&config.sampling, pending.request.sampling.as_ref());
-        let estimated = estimate_tokens(&pending.request);
-
-        actor.model.rate_limiter.record_request(estimated);
-        actor.model.metrics.requests_total += 1;
-        actor.model.metrics.tokens_estimated += u64::from(estimated);
+        if actor.model.pacer.is_some() {
+            // It was let in before, so it is not refused now.
+            asked.push(ask_permit(actor, pending, Wait::Always));
+            continue;
+        }
 
         tracing::debug!(
             correlation_id = %pending.request.correlation_id,
@@ -1257,7 +1361,7 @@ fn drain_queue(actor: &mut ManagedActor<Started, LLMProvider>) {
             "Dispatching queued request"
         );
 
-        dispatch_request(actor, pending.request, sampling, pending.attempts, None);
+        send_now(actor, &config, pending);
     }
 
     // Still rate limited with work outstanding: come back when it clears.
@@ -1270,6 +1374,127 @@ fn drain_queue(actor: &mut ManagedActor<Started, LLMProvider>) {
             arm_drain_timer(actor, available_at);
         }
     }
+
+    Reply::pending(async move {
+        for ask in asked {
+            ask.await;
+        }
+    })
+}
+
+/// Sends a request that nothing holds back, and counts it.
+fn send_now(
+    actor: &mut ManagedActor<Started, LLMProvider>,
+    config: &ProviderConfig,
+    pending: PendingRequest,
+) {
+    let sampling = merge_sampling(&config.sampling, pending.request.sampling.as_ref());
+    let estimated = estimate_tokens(&pending.request);
+
+    actor.model.rate_limiter.record_request(estimated);
+    actor.model.metrics.requests_total += 1;
+    actor.model.metrics.tokens_estimated += u64::from(estimated);
+
+    dispatch_request(actor, pending.request, sampling, pending.attempts, None);
+}
+
+/// Asks for a permit to send `pending`, which waits here for the answer.
+fn ask_permit(
+    actor: &mut ManagedActor<Started, LLMProvider>,
+    pending: PendingRequest,
+    wait: Wait,
+) -> BoxFuture<'static, ()> {
+    let Some(pacer) = &actor.model.pacer else {
+        return Reply::ready();
+    };
+    let to = actor.handle().create_envelope(Some(pacer.reply_address()));
+    let ask = AskPermit {
+        permit: PermitId::new(),
+        model: actor.model.name.clone(),
+        wait,
+    };
+    actor.model.asking.insert(ask.permit.clone(), pending);
+    Reply::pending(async move { to.send(ask).await })
+}
+
+/// Takes what became of a permit.
+fn heard(
+    actor: &mut ManagedActor<Started, LLMProvider>,
+    said: &PermitSaid,
+) -> BoxFuture<'static, ()> {
+    let (permit, refusal) = match said {
+        PermitSaid::Go(permit) => (permit, None),
+        PermitSaid::NotNow(permit, left) => (permit, Some(LLMError::rate_limited(*left))),
+        PermitSaid::Full(permit) => (permit, Some(queue_full())),
+    };
+    let pending = actor.model.asking.remove(permit);
+    if let (Some(pending), Some(error)) = (&pending, &refusal) {
+        let refused = refuse(actor, pending.request.correlation_id.clone(), error);
+        let idle = answer_when_idle(actor);
+        return Reply::pending(async move {
+            refused.await;
+            idle.await;
+        });
+    }
+    let Some(config) = actor.model.config.clone() else {
+        return Reply::ready();
+    };
+    let now = Instant::now();
+    let limited = actor.model.rate_limiter.next_available_at(&config, now);
+    let mut refused: BoxFuture<'static, ()> = Reply::ready();
+    match (pending, limited) {
+        (Some(pending), None) => {
+            send_now(actor, &config, pending);
+            return Reply::ready();
+        }
+        // The API reported a limit while this one waited. What is done about
+        // it is what a request that comes now would meet.
+        (Some(pending), Some(available_at)) => {
+            if let Some(retry_after) = degradation_window(
+                actor.model.rate_limiter.rate_limited_until,
+                actor.model.fallback_client.as_ref(),
+                now,
+            ) {
+                let sampling = merge_sampling(&config.sampling, pending.request.sampling.as_ref());
+                actor.model.metrics.requests_total += 1;
+                let attempts = pending.attempts;
+                dispatch_request(
+                    actor,
+                    pending.request,
+                    sampling,
+                    attempts,
+                    Some(retry_after),
+                );
+                return Reply::ready();
+            }
+            if config.rate_limit.queue_when_limited || pending.attempts > 0 {
+                // With a new permit, when that is over.
+                actor.model.queue.push_back(pending);
+                arm_drain_timer(actor, available_at);
+            } else {
+                let left = available_at.saturating_duration_since(now);
+                let id = pending.request.correlation_id;
+                refused = refuse(actor, id, &LLMError::rate_limited(left));
+            }
+        }
+        // It was cancelled meanwhile.
+        (None, _) => {}
+    }
+    let idle = answer_when_idle(actor);
+    let pacer = actor.model.pacer.clone().filter(|_| refusal.is_none());
+    let back = PermitBack(permit.clone());
+    Reply::pending(async move {
+        refused.await;
+        if let Some(pacer) = pacer {
+            pacer.send(back).await;
+        }
+        idle.await;
+    })
+}
+
+/// What a request is refused with when as many wait as may.
+fn queue_full() -> LLMError {
+    LLMError::api_error(429, "Request queue full", Some("queue_full".to_string()))
 }
 
 /// Arms a one-shot scheduled send of `ProcessQueue` once `at` has passed.
@@ -3638,6 +3863,212 @@ mod tests {
             .shutdown_all()
             .await
             .expect("runtime should shut down cleanly");
+    }
+
+    /// A client that says which model it was asked for.
+    #[derive(Debug)]
+    struct Named(
+        &'static str,
+        tokio::sync::mpsc::UnboundedSender<&'static str>,
+    );
+
+    #[async_trait::async_trait]
+    impl LLMClient for Named {
+        async fn send_request(
+            &self,
+            _: ClientRequest<'_>,
+        ) -> Result<acton_llm::LLMClientResponse, LLMError> {
+            let _ = self.1.send(self.0);
+            Ok(acton_llm::LLMClientResponse::new(
+                "fine",
+                StopReason::EndTurn,
+            ))
+        }
+
+        fn provider_name(&self) -> &'static str {
+            "named"
+        }
+    }
+
+    /// Two models that share one request a minute, by a clock of the test's.
+    struct Siblings {
+        clock: ManualClock,
+        opus: ActorHandle,
+        haiku: ActorHandle,
+        /// Who was asked, in order.
+        asked: tokio::sync::mpsc::UnboundedReceiver<&'static str>,
+        ends: tokio::sync::mpsc::UnboundedReceiver<LLMStreamEnd>,
+    }
+
+    impl Siblings {
+        async fn start(runtime: &mut ActorRuntime, limit: RateLimitConfig) -> Self {
+            use crate::llm::pacer::RequestPacer;
+            let ends = watch_ends(runtime).await;
+            let clock = ManualClock::new();
+            let per_minute = limit.requests_per_minute;
+            let pacer = RequestPacer::spawn(runtime, per_minute, Arc::new(clock.clone())).await;
+            let (tell, asked) = tokio::sync::mpsc::unbounded_channel();
+            let mut started = Vec::new();
+            for name in ["opus", "haiku"] {
+                let config = ProviderConfig::custom(name).with_rate_limit(limit);
+                let init = InitLLMProvider::new(name, config)
+                    .with_client(Arc::new(Named(name, tell.clone())))
+                    .with_pacer(pacer.clone());
+                started.push(LLMProvider::spawn_as(runtime, init).await);
+            }
+            let [opus, haiku] = <[ActorHandle; 2]>::try_from(started).expect("two");
+            Self {
+                clock,
+                opus,
+                haiku,
+                asked,
+                ends,
+            }
+        }
+
+        async fn next(&mut self) -> &'static str {
+            tokio::time::timeout(Duration::from_secs(5), self.asked.recv())
+                .await
+                .expect("a model is asked")
+                .expect("the clients are there")
+        }
+
+        /// Everything sent to `provider` so far was handled, and what it
+        /// asked of the pacer too.
+        async fn settled(provider: &ActorHandle) {
+            provider.ask(CheckHealth).await.expect("it answers");
+        }
+
+        async fn end_of(&mut self, id: &CorrelationId) -> LLMStreamEnd {
+            loop {
+                let end = tokio::time::timeout(Duration::from_secs(5), self.ends.recv())
+                    .await
+                    .expect("the round ends")
+                    .expect("the probe runs");
+                if end.correlation_id == *id {
+                    return end;
+                }
+            }
+        }
+    }
+
+    fn one_a_minute() -> RateLimitConfig {
+        RateLimitConfig::new(1, 0)
+    }
+
+    /// The number a person wrote is for the provider. Who asked first goes
+    /// first, and a request that was cancelled leaves its turn to the next.
+    #[tokio::test]
+    async fn models_of_one_provider_take_turns_under_one_limit() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let mut both = Siblings::start(&mut runtime, one_a_minute()).await;
+
+        both.opus.send(LLMRequest::simple("one")).await;
+        assert_eq!(both.next().await, "opus");
+        let cancelled = LLMRequest::simple("two");
+        let id = cancelled.correlation_id.clone();
+        both.opus.send(cancelled).await;
+        Siblings::settled(&both.opus).await;
+        both.haiku.send(LLMRequest::simple("three")).await;
+        Siblings::settled(&both.haiku).await;
+        both.opus.send(LLMRequest::simple("four")).await;
+        Siblings::settled(&both.opus).await;
+        both.opus
+            .send(CancelRequest {
+                correlation_id: id.clone(),
+            })
+            .await;
+        assert_eq!(both.end_of(&id).await.stop_reason, StopReason::Error);
+        assert!(both.asked.try_recv().is_err(), "the minute is not over");
+
+        both.clock.advance(RATE_LIMIT_WINDOW);
+        assert_eq!(both.next().await, "haiku");
+        // Its window is armed once the pacer has served the one before.
+        let idle = async |provider: &ActorHandle| {
+            provider.ask(WhenIdle).await.expect("it answers");
+        };
+        idle(&both.haiku).await;
+        assert!(both.asked.try_recv().is_err(), "one a minute");
+        both.clock.advance(RATE_LIMIT_WINDOW);
+        assert_eq!(both.next().await, "opus");
+        idle(&both.opus).await;
+        runtime.shutdown_all().await.expect("clean shutdown");
+    }
+
+    /// Without a queue, a request over the shared limit is refused at once,
+    /// with the reason.
+    #[tokio::test]
+    async fn a_request_over_a_shared_limit_can_be_refused() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let limit = one_a_minute().without_queueing();
+        let mut both = Siblings::start(&mut runtime, limit).await;
+        both.opus.send(LLMRequest::simple("one")).await;
+        assert_eq!(both.next().await, "opus");
+
+        let request = LLMRequest::simple("two");
+        let id = request.correlation_id.clone();
+        both.haiku.send(request).await;
+        let end = both.end_of(&id).await;
+        assert_eq!(end.stop_reason, StopReason::Error);
+        let why = end.failure_reason.expect("a reason");
+        assert!(why.contains("rate limit"), "{why}");
+        both.haiku.ask(WhenIdle).await.expect("nothing waits");
+        runtime.shutdown_all().await.expect("clean shutdown");
+    }
+
+    /// Services limit each model on its own, so a limit one of them reports
+    /// holds that model and no other. Stopping leaves nothing behind.
+    #[tokio::test]
+    async fn a_limit_the_service_reports_holds_one_model_only() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let limit = RateLimitConfig::new(100, 0);
+        let mut both = Siblings::start(&mut runtime, limit).await;
+        let refused = LLMRequest::simple("one");
+        let id = refused.correlation_id.clone();
+        both.opus
+            .send(RateLimitReported {
+                retry_after: Duration::from_secs(3_600),
+                request: refused,
+                attempts: 0,
+                dispatch: 0,
+            })
+            .await;
+        both.haiku.send(LLMRequest::simple("two")).await;
+        assert_eq!(both.next().await, "haiku");
+        both.opus.ask(SendNothingMore).await.expect("it closes");
+        assert_eq!(both.end_of(&id).await.stop_reason, StopReason::Error);
+        assert!(both.asked.try_recv().is_err());
+        runtime.shutdown_all().await.expect("clean shutdown");
+    }
+
+    /// A turn that comes to a model the service has limited meanwhile goes
+    /// to the next in line, in the same minute.
+    #[tokio::test]
+    async fn a_limited_model_gives_its_turn_to_the_next() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let mut both = Siblings::start(&mut runtime, one_a_minute()).await;
+        both.haiku.send(LLMRequest::simple("one")).await;
+        assert_eq!(both.next().await, "haiku");
+        both.opus.send(LLMRequest::simple("two")).await;
+        Siblings::settled(&both.opus).await;
+        both.haiku.send(LLMRequest::simple("three")).await;
+        Siblings::settled(&both.haiku).await;
+        both.opus
+            .send(RateLimitReported {
+                retry_after: Duration::from_secs(3_600),
+                request: LLMRequest::simple("four"),
+                attempts: 0,
+                dispatch: 0,
+            })
+            .await;
+        Siblings::settled(&both.opus).await;
+
+        both.clock.advance(RATE_LIMIT_WINDOW);
+        assert_eq!(both.next().await, "haiku");
+        both.haiku.ask(WhenIdle).await.expect("it answers");
+        assert!(both.asked.try_recv().is_err(), "opus is limited");
+        both.opus.ask(SendNothingMore).await.expect("it closes");
+        runtime.shutdown_all().await.expect("clean shutdown");
     }
 
     #[test]

@@ -79,6 +79,7 @@ use crate::config::{self, ActonAIConfig, SandboxFileConfig};
 use crate::conversation::ConversationBuilder;
 use crate::error::{ActonAIError, ActonAIErrorKind};
 use crate::launch::Announcer;
+use crate::llm::RequestPacer;
 use crate::llm::{
     DescribeModel, FailoverEvent, HoldWindow, LLMClient, LLMProvider, ModelDescription,
     ModelLimits, ProviderConfig,
@@ -5265,6 +5266,26 @@ impl ActonAIBuilder {
             .filter(|(name, _)| !supplied.contains(*name))
             .map(|(name, config)| (name.clone(), config.clone()))
             .collect();
+        // A provider that can have several models shares its rate limit among
+        // them. One with a single model counts its own until there is another.
+        let mut pacers = HashMap::new();
+        let mut shared = std::collections::BTreeSet::new();
+        for (name, config) in &entries {
+            let per_minute = config.rate_limit.requests_per_minute;
+            if self.services.get(name).is_some_and(|entry| entry != name) || per_minute == 0 {
+                continue;
+            }
+            let clock = Arc::new(SystemClock);
+            let pacer = RequestPacer::spawn(&mut runtime, per_minute, clock).await;
+            pacers.insert(name.clone(), pacer);
+            if self
+                .services
+                .iter()
+                .any(|(one, entry)| entry == name && one != name)
+            {
+                shared.insert(name.clone());
+            }
+        }
         for (name, config) in std::mem::take(&mut self.providers) {
             provider_models.insert(name.clone(), config.model.clone());
             let mut facts = crate::providers::ProviderFacts::of(&config);
@@ -5295,6 +5316,10 @@ impl ActonAIBuilder {
             // A supplied client moves into its actor here; the builder keeps
             // nothing, so the actor is the client's only owner on this side.
             let mut init = crate::llm::InitLLMProvider::new(name.clone(), config);
+            let entry = self.services.get(&name).unwrap_or(&name);
+            if let (Some(pacer), true) = (pacers.get(entry), shared.contains(entry)) {
+                init = init.with_pacer(pacer.clone());
+            }
             if let Some(service) = self.services.get(&name) {
                 init = init.with_service(service);
             }
@@ -5981,6 +6006,8 @@ impl ActonAIBuilder {
             registry::Founding {
                 publish: publish_roster,
                 entries,
+                pacers,
+                shared,
                 #[cfg(any(feature = "tls-ring", feature = "fips"))]
                 chatgpt: chatgpt.clone(),
                 limits_keeper,

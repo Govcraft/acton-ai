@@ -351,7 +351,8 @@ In a chat, `/model` shows which models a provider has and [adds the one you choo
 
 - **Reasoning effort:** a provider's effort that a further model doesn't take is left out for that model, with a warning at the start. An effort written in the model's own table must be one it takes.
 - **Failover:** a further model uses its provider's `failover` list, without itself. The list may name another model of the same provider, such as `failover = ["claude/claude-haiku-5-5"]`.
-- **Rate limits and the circuit breaker:** each model has its own, with the provider's numbers. A `rate_limit` of 100 requests a minute lets every model of the provider send 100.
+- **Rate limit:** the models share the provider's `rate_limit`. With 100 requests a minute, all of them together send 100, and a request that has to wait is sent in the order it was asked for, whichever model it is for. When the service itself refuses a request with a rate limit (HTTP 429), only the model that got the refusal waits, because most services limit each model on its own.
+- **Circuit breaker:** each model has its own.
 - **Caps:** a cap on the provider covers all its models together, as described under [Capping a provider](#capping-a-provider-and-its-models). Under a cap in dollars each model needs its own `pricing`.
 - **Names:** two providers with the same name are refused, so an entry called `claude/claude-opus-5-6` can't stand beside this one.
 

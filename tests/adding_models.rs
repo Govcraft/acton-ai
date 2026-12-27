@@ -11,6 +11,7 @@
 mod mock_llm;
 
 use acton_ai::config::{Caller, ChangeSettings, SettingChange, SettingsOutcome};
+use acton_ai::llm::{ProviderConfig, RateLimitConfig};
 use acton_ai::prelude::*;
 use mock_llm::{provider_toml, MockServer, Round};
 use std::sync::Arc;
@@ -501,4 +502,43 @@ async fn an_added_model_stays_when_the_file_is_edited_from_outside() {
 
     listener.stop().await.expect("the listener stops");
     ai.shutdown().await.expect("clean shutdown");
+}
+
+/// The limit a person wrote is the provider's. A model that was there from
+/// the start shares it, and so does one that is added, for which what the
+/// main model sent before counts.
+#[tokio::test]
+async fn the_models_of_a_provider_share_its_rate_limit() {
+    for written in [true, false] {
+        let server = MockServer::start(vec![Round::text("one"), Round::text("no")]).await;
+        let table = if written {
+            "[providers.claude.models.opus]\n"
+        } else {
+            ""
+        };
+        let toml = format!("{}{table}", provider_toml("claude", &server, "sonnet"));
+        let limited = |model: &str| {
+            let mut config = ProviderConfig::openai_compatible(server.base_url(), model);
+            config.rate_limit = RateLimitConfig::new(1, 0).without_queueing();
+            config
+        };
+        // A file can't say that nothing is to wait, which a test needs.
+        let mut builder = ActonAI::builder()
+            .app_name("one-limit")
+            .apply_config(acton_ai::config::from_str(&toml).expect("the config must parse"))
+            .expect("the config must apply")
+            .provider_named("claude", limited("sonnet"));
+        if written {
+            builder = builder.provider_named("claude/opus", limited("opus"));
+        }
+        let ai = builder.launch().await.expect("the runtime starts");
+
+        ai.prompt("one").collect().await.expect("the first goes");
+        ai.add_model("claude", "opus").await.expect("it is there");
+        let refused = ai.prompt("two").provider("claude/opus").collect().await;
+        let why = refused.expect_err("the minute is used up").to_string();
+        assert!(why.contains("rate limit"), "written {written}: {why}");
+        assert_eq!(server.requests().len(), 1);
+        ai.shutdown().await.expect("clean shutdown");
+    }
 }
