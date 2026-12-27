@@ -204,7 +204,7 @@ A chat that ends prints the command that resumes it, named as the program was st
 - **A chat that is open in another terminal** is in the list and cannot be opened here. For one of another project, `/sessions NAME` says which folder it belongs to.
 - **When a chat cannot be opened**, you stay in the one you are in and read why.
 
-**A chat goes to nobody new unasked.** A chat that names no provider goes to your default, and the default can be another one than when you last wrote in it. When its next message would take the whole conversation to a service that did not answer it last, you are told where it was and where it would go, and it opens on your yes. This is asked when you change to a chat and when you start `acton-ai chat`. `chat -m` has nobody to ask: it is refused when the chat is known to have been somewhere else, with exit code 4 and nothing sent. `--provider NAME` counts as your yes, and so does a `/model` in that chat.
+**A chat goes to nobody new unasked.** A chat that names no provider goes to your default, and the default can be another one than when you last wrote in it. When its next message would take the whole conversation to a service that did not answer it last, you are told where it was and where it would go, and it opens on your yes. This is asked when you change to a chat and when you start `acton-ai chat`. `chat -m` has nobody to ask: it is refused when the chat is known to have been somewhere else, with exit code 4 and nothing sent. What `run-job --session` keeps in a chat does not say where it went, so the last place that is known counts. `--provider NAME` counts as your yes, and so does a `/model` in that chat.
 
 ### Being called back
 
@@ -1339,6 +1339,8 @@ acton-ai heartbeat
 # Run entries for a specific session only
 acton-ai heartbeat --session main
 ```
+
+An entry's prompt holds the latest messages of its session and goes to your default provider. When that is not where the chat is known to have been answered until now, the entry is not run and nothing is sent. Its `error` in the report says so, the other entries go on, and it stays due. The same holds under `serve`. To agree, name the provider for the run, as in `acton-ai --provider NAME heartbeat`, or [open the chat](#change-to-another-chat), say yes there and send a message.
 
 ## Serve and tick
 

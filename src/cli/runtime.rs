@@ -53,6 +53,8 @@ pub struct CliRuntime {
     /// The configuration the runtime was launched from, credentials
     /// removed. What a run record stores as the run's exact settings.
     effective: config::ActonAIConfig,
+    /// The provider the person named for this run.
+    named_provider: Option<String>,
 }
 
 impl CliRuntime {
@@ -365,7 +367,15 @@ impl CliRuntime {
             fact_store,
             instructions: discover_instructions(trust),
             effective,
+            named_provider: provider_override.map(ToString::to_string),
         })
+    }
+
+    /// The provider the person named for this run, with `--provider` or in
+    /// the environment. `None` when the configuration's default answers.
+    #[must_use]
+    pub(crate) fn named_provider(&self) -> Option<&str> {
+        self.named_provider.as_deref()
     }
 
     /// The run's approvals, for whoever can put a question to a person.

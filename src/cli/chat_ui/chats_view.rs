@@ -14,7 +14,7 @@ use super::back_view::{first_line, marked};
 use super::chats::Another;
 use super::text::{count, truncate, width, Line, Tone};
 use crate::approval::make_safe;
-use crate::memory::{ListedChat, OpenIn, SessionSummary};
+use crate::memory::{FindByName, ListedChat, OpenIn, SessionSummary};
 use crate::session::note::{NewPlace, Sent};
 use crate::session::view::Leaving;
 
@@ -71,9 +71,13 @@ impl Panel {
 
     fn choices(&self) -> Vec<Choice<'_>> {
         if !self.typed.is_empty() {
-            let wanted = self.typed.to_lowercase();
-            let found = self.chats.iter().filter(|chat| is_found(chat, &wanted));
-            return found.map(Choice::Chat).collect();
+            let is_found = |chat: &&ListedChat| chat.is_found(&self.typed, FindByName::Yes);
+            return self
+                .chats
+                .iter()
+                .filter(is_found)
+                .map(Choice::Chat)
+                .collect();
         }
         let mut choices = vec![Choice::New];
         for chat in self.chats.iter().filter(|chat| chat.under.is_none()) {
@@ -271,16 +275,6 @@ fn noted(chat: &ListedChat) -> String {
     }
 }
 
-/// Whether every word of `wanted` is in what the list shows of `chat`.
-fn is_found(chat: &ListedChat, wanted: &str) -> bool {
-    let session = &chat.session;
-    let texts = [&session.title, &session.latest, &session.opening];
-    let texts = texts.into_iter().flatten().map(String::as_str);
-    let all: Vec<&str> = texts.chain([session.name.as_str()]).collect();
-    let all = all.join("\n").to_lowercase();
-    wanted.split_whitespace().all(|word| all.contains(word))
-}
-
 /// When a chat was used, short. The store writes the time in UTC, with or
 /// without saying so.
 fn used(at: &str, now: &DateTime<FixedOffset>) -> String {
@@ -392,10 +386,14 @@ pub(crate) fn place_rows(name: &str, place: &NewPlace, room: usize) -> Vec<Line>
 /// The same in two sentences: where the chat was, and where it would go.
 pub(crate) fn place_said(name: &str, place: &NewPlace) -> [String; 2] {
     let name = make_safe(name);
-    let was = match &place.last {
-        Some(Sent::Here | Sent::BuiltIn) => format!("{name} was last answered on this machine."),
-        Some(Sent::Unknown) | None => format!("{name} does not say where it was answered last."),
-        Some(last) => format!("{name} was last answered by {}.", place_in_words(last)),
+    let was = match (&place.last, &place.known) {
+        (Some(last), _) => format!("{name} was last answered {}.", place_by(last)),
+        // Something was kept in it since that does not say where it went.
+        (None, Some(known)) => format!(
+            "{name} was answered {}, as far as it says.",
+            place_by(known)
+        ),
+        (None, None) => format!("{name} does not say where it was answered last."),
     };
     let goes = format!(
         "It would now go to {}, all of it, with your next message.",
@@ -408,6 +406,14 @@ pub(crate) fn place_said(name: &str, place: &NewPlace) -> [String; 2] {
 pub(crate) fn who_answers(place: &NewPlace) -> String {
     let to = &place.answering;
     format!("{} ({})", place_in_words(&to.place), make_safe(&to.model))
+}
+
+/// By whom, or where, something was answered.
+fn place_by(place: &Sent) -> String {
+    match place {
+        Sent::Here | Sent::BuiltIn => "on this machine".to_string(),
+        other => format!("by {}", place_in_words(other)),
+    }
 }
 
 fn place_in_words(place: &Sent) -> String {
@@ -582,5 +588,13 @@ mod tests {
         let [was, goes] = place_said("release", &place);
         assert_eq!(was, "release was last answered on this machine.");
         assert!(goes.contains("api.example.com (a-model)"), "{goes}");
+
+        let mut place = place;
+        place.last = None;
+        let [was, _] = place_said("release", &place);
+        assert_eq!(
+            was,
+            "release was answered on this machine, as far as it says."
+        );
     }
 }

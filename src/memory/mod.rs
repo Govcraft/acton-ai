@@ -133,7 +133,7 @@ pub use persistence::{
 };
 
 pub use branch::{Branched, SessionBranch, SetAside};
-pub use chats::ListedChat;
+pub use chats::{FindByName, ListedChat};
 pub use entries::{session_entries, SessionEntry};
 pub use session_claims::{OpenIn, SessionClaim};
 // Re-export session store messages
