@@ -3,7 +3,9 @@
 //! HTTP client for communicating with OpenAI-compatible APIs including
 //! OpenAI, Ollama, vLLM, LocalAI, and other compatible endpoints.
 
-use crate::client::{ClientRequest, LLMClient, LLMClientResponse, LLMEventStream, LLMStreamEvent};
+use crate::client::{
+    ClientRequest, LLMClient, LLMClientResponse, LLMEventStream, LLMStreamEvent, WindowSettlement,
+};
 use crate::config::{ProviderConfig, ReasoningField};
 use crate::content::{Content, ContentPart, Image, ImageDetail};
 use crate::error::LLMError;
@@ -20,6 +22,13 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
+
+/// What the server says of the configured model.
+struct Described {
+    limits: ModelLimits,
+    /// What the model does when no effort is named.
+    thinking: Option<crate::ThinkingDefault>,
+}
 
 /// Client for OpenAI-compatible APIs (OpenAI, Ollama, vLLM, LocalAI, etc.).
 #[derive(Debug, Clone)]
@@ -773,7 +782,7 @@ impl OpenAIClient {
     /// at `/props`, Ollama at `/api/ps` and LM Studio at `/api/v1/models`,
     /// all beside the `/v1` this client sends requests to. Each of those
     /// answers with the window the model is loaded with.
-    async fn fetch_model_limits(&self) -> Option<ModelLimits> {
+    async fn fetch_model(&self) -> Option<Described> {
         // OpenAI's own model list states no sizes and it runs none of the
         // local servers, so there is nothing there to ask.
         if limits::host_of(&self.base_url).is_some_and(|host| limits::is_openai_host(&host)) {
@@ -785,12 +794,16 @@ impl OpenAIClient {
             .reach(self.client.get(format!("{}/models", self.base_url)), probe)
             .await
             .ok()?;
-        if let Some(found) = list
+        let thinking = list
+            .as_ref()
+            .and_then(|body| crate::thinking_from_model_list(body, &self.model));
+        if let Some(limits) = list
             .as_ref()
             .and_then(|body| limits::limits_from_model_list(body, &self.model))
         {
-            return Some(found);
+            return Some(Described { limits, thinking });
         }
+        let sized = |limits| Described { limits, thinking };
 
         let root = limits::server_root(&self.base_url);
         let (props, running, lm_studio) = futures::join!(
@@ -807,19 +820,25 @@ impl OpenAIClient {
         );
 
         if let Some(found) = props.as_ref().and_then(limits::limits_from_llamacpp_props) {
-            return Some(found);
+            return Some(sized(found));
         }
         if let Some(found) = lm_studio
             .as_ref()
             .and_then(|body| limits::limits_from_lmstudio_models(body, &self.model))
         {
-            return Some(found);
+            let thinking = lm_studio
+                .as_ref()
+                .and_then(|body| crate::thinking_from_lmstudio_models(body, &self.model));
+            return Some(Described {
+                limits: found,
+                thinking,
+            });
         }
         // Only Ollama answers `/api/ps` with a list of running models.
         let running = running.filter(|body| body["models"].is_array())?;
         match limits::limits_from_ollama_ps(&running, &self.model) {
-            Some(found) => Some(found),
-            None => self.ollama_limits_once_loaded(root).await,
+            Some(found) => Some(sized(found)),
+            None => self.ollama_limits_once_loaded(root).await.map(sized),
         }
     }
 
@@ -1477,7 +1496,17 @@ impl LLMClient for OpenAIClient {
     }
 
     async fn model_limits(&self) -> Option<ModelLimits> {
-        self.fetch_model_limits().await
+        self.fetch_model().await.map(|described| described.limits)
+    }
+
+    async fn settle_window(
+        &self,
+        _wanted: Option<usize>,
+    ) -> Result<Option<WindowSettlement>, LLMError> {
+        Ok(self.fetch_model().await.map(|described| WindowSettlement {
+            thinking: described.thinking,
+            ..WindowSettlement::fixed(described.limits)
+        }))
     }
 
     async fn available_models(&self) -> Result<Option<Vec<ListedModel>>, LLMError> {

@@ -22,6 +22,112 @@ use crate::error::LLMError;
 use crate::limits::{host_of, is_openai_host, without_snapshot_date};
 use serde_json::Value;
 
+/// What a server says its model does when a request names no effort.
+///
+/// It is the server's answer about the model as it runs it: the same model
+/// can think unasked on one server and not on another. Read with
+/// [`thinking_from_ollama_show`], [`thinking_from_model_list`] and
+/// [`thinking_from_lmstudio_models`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ThinkingDefault {
+    /// What a request that names no effort gets. `None` when the server
+    /// does not say.
+    pub unset: Option<Unset>,
+    /// Whether [`ReasoningEffort::None`] turns the thinking off. `false`
+    /// for a model that always thinks, which may refuse such a request.
+    pub can_turn_off: bool,
+}
+
+/// What a request that names no effort gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Unset {
+    /// The model does not think.
+    Off,
+    /// The model thinks, and has no levels to choose from.
+    On,
+    /// The model thinks at this level.
+    At(ReasoningEffort),
+}
+
+impl ThinkingDefault {
+    /// Reads a list of what a model can be asked for and the one it does
+    /// unasked, where `off` and `on` stand for thinking without a level.
+    fn read(values: &Value, default: &Value) -> Option<Self> {
+        let is_off = |value: &Value| *value == Value::Bool(false) || value.as_str() == Some("off");
+        let is_on = |value: &Value| *value == Value::Bool(true) || value.as_str() == Some("on");
+        let values = values.as_array()?;
+        let on_or_off = values.iter().all(|value| is_on(value) || is_off(value));
+        Some(Self {
+            unset: match default {
+                default if is_off(default) => Some(Unset::Off),
+                default if is_on(default) => on_or_off.then_some(Unset::On),
+                default => level(default).map(|level| match level {
+                    Off => Unset::Off,
+                    level => Unset::At(level),
+                }),
+            },
+            can_turn_off: values.iter().any(is_off),
+        })
+    }
+}
+
+fn level(value: &Value) -> Option<ReasoningEffort> {
+    let name = value.as_str()?;
+    ReasoningEffort::ALL
+        .into_iter()
+        .find(|level| level.as_str() == name)
+}
+
+/// Reads what a model does unasked from Ollama's `POST /api/show` reply:
+/// `thinking.values` and `thinking.default`.
+#[must_use]
+pub fn thinking_from_ollama_show(body: &Value) -> Option<ThinkingDefault> {
+    let thinking = &body["thinking"];
+    ThinkingDefault::read(&thinking["values"], &thinking["default"])
+}
+
+/// Reads the same for `model` from LM Studio's `GET /api/v1/models` reply:
+/// `capabilities.reasoning`.
+#[must_use]
+pub fn thinking_from_lmstudio_models(body: &Value, model: &str) -> Option<ThinkingDefault> {
+    let entry = body["models"].as_array()?.iter().find(|entry| {
+        let instances = entry["loaded_instances"].as_array().into_iter().flatten();
+        entry["key"].as_str() == Some(model)
+            || instances
+                .into_iter()
+                .any(|instance| instance["id"].as_str() == Some(model))
+    })?;
+    let reasoning = &entry["capabilities"]["reasoning"];
+    ThinkingDefault::read(&reasoning["allowed_options"], &reasoning["default"])
+}
+
+/// Reads the same for `model` from the model list of a gateway that states
+/// it, as OpenRouter does: `reasoning.default_enabled`, `default_effort`
+/// and `mandatory`.
+#[must_use]
+pub fn thinking_from_model_list(body: &Value, model: &str) -> Option<ThinkingDefault> {
+    let entry = crate::limits::listed(body, model)?;
+    let reasoning = entry["reasoning"].as_object()?;
+    let says = |field: &str| reasoning.get(field).and_then(Value::as_bool);
+    let always = says("mandatory") == Some(true);
+    let thinks = if always {
+        Some(true)
+    } else {
+        says("default_enabled")
+    };
+    let at = reasoning.get("default_effort").and_then(level);
+    Some(ThinkingDefault {
+        unset: match thinks {
+            Some(false) => Some(Unset::Off),
+            Some(true) => at.filter(|level| *level != Off).map(Unset::At),
+            None => None,
+        },
+        can_turn_off: !always,
+    })
+}
+
 /// What a Claude model takes, by its name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ClaudeEffort {
@@ -397,5 +503,73 @@ mod tests {
         assert_eq!(read(json!([true, false])), None);
         assert_eq!(read(json!([false])), Some(vec![Off]));
         assert_eq!(efforts_from_ollama_show(&json!({})), None);
+    }
+
+    fn says(unset: Option<Unset>, can_turn_off: bool) -> Option<ThinkingDefault> {
+        Some(ThinkingDefault {
+            unset,
+            can_turn_off,
+        })
+    }
+
+    #[test]
+    fn ollama_says_what_a_model_does_unasked() {
+        let shown = |values: Value, default: Value| {
+            thinking_from_ollama_show(&json!({"thinking": {"values": values, "default": default}}))
+        };
+        assert_eq!(
+            shown(json!([false, true]), json!(true)),
+            says(Some(Unset::On), true)
+        );
+        assert_eq!(
+            shown(json!([false, true]), json!(false)),
+            says(Some(Unset::Off), true)
+        );
+        assert_eq!(
+            shown(json!(["low", "medium", "high"]), json!("medium")),
+            says(Some(Unset::At(Medium)), false)
+        );
+        // On, at a level it does not name.
+        assert_eq!(
+            shown(json!([false, "low", "high"]), json!(true)),
+            says(None, true)
+        );
+        assert_eq!(thinking_from_ollama_show(&json!({})), None);
+    }
+
+    #[test]
+    fn lm_studio_says_it_for_a_model_by_its_key_or_its_instance() {
+        let body = json!({"models": [
+            {"key": "deepseek-r1", "loaded_instances": [],
+             "capabilities": {"reasoning": {"allowed_options": ["on"], "default": "on"}}},
+            {"key": "google/gemma-4-26b-a4b", "loaded_instances": [{"id": "gemma"}],
+             "capabilities": {"reasoning": {"allowed_options": ["off", "on"], "default": "off"}}},
+            {"key": "plain", "loaded_instances": [], "capabilities": {"vision": false}},
+        ]});
+        let read = |model| thinking_from_lmstudio_models(&body, model);
+        assert_eq!(read("deepseek-r1"), says(Some(Unset::On), false));
+        assert_eq!(read("gemma"), says(Some(Unset::Off), true));
+        assert_eq!(read("google/gemma-4-26b-a4b"), read("gemma"));
+        assert_eq!(read("plain"), None);
+        assert_eq!(read("absent"), None);
+    }
+
+    #[test]
+    fn a_gateways_model_list_says_it_too() {
+        let read = |reasoning: Value| {
+            let body = json!({"data": [{"id": "a/b", "reasoning": reasoning}]});
+            thinking_from_model_list(&body, "a/b")
+        };
+        assert_eq!(
+            read(json!({"default_enabled": false, "default_effort": "medium"})),
+            says(Some(Unset::Off), true)
+        );
+        assert_eq!(
+            read(json!({"mandatory": true, "default_effort": "high"})),
+            says(Some(Unset::At(High)), false)
+        );
+        assert_eq!(read(json!({"default_enabled": true})), says(None, true));
+        assert_eq!(read(json!({})), says(None, true));
+        assert_eq!(read(Value::Null), None);
     }
 }

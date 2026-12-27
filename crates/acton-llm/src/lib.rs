@@ -25,7 +25,8 @@ pub use content::{
 };
 pub use effort::{
     check_configured_effort, check_effort, efforts_from_ollama_show, fallback_effort,
-    takes_no_effort, ModelEfforts,
+    takes_no_effort, thinking_from_lmstudio_models, thinking_from_model_list,
+    thinking_from_ollama_show, ModelEfforts, ThinkingDefault, Unset,
 };
 pub use error::{describes_model_tool_fault, LLMError, LLMErrorKind};
 pub use extra_body::ExtraBody;

@@ -481,6 +481,7 @@ impl OllamaClient {
         let settled = self.settle_shown(wanted, &shown, trained, started).await?;
         Ok(settled.map(|settled| WindowSettlement {
             reasoning_efforts: crate::efforts_from_ollama_show(&shown),
+            thinking: crate::thinking_from_ollama_show(&shown),
             ..settled
         }))
     }

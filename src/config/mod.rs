@@ -85,6 +85,7 @@
 
 pub(crate) mod config_file;
 pub mod conversation;
+pub(crate) mod effort_proposal;
 mod file;
 pub(crate) mod keeper;
 pub(crate) mod list;

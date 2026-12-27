@@ -517,10 +517,7 @@ impl ProviderRegistry {
         let coming = self.coming.remove(name)?;
         let (made, handle) = (coming.made?, coming.handle?);
         let mut facts = made.facts;
-        if let Some(levels) = settled.efforts {
-            facts.leaves_effort_out = crate::providers::takes_no_effort(&levels);
-            facts.reasoning_efforts = levels;
-        }
+        facts.learn(settled.efforts, settled.thinking);
         let on_sign_in = facts.chatgpt_plan;
         let roster = self.roster().with(
             name.to_string(),

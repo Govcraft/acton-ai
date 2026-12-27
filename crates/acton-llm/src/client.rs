@@ -1,6 +1,7 @@
 //! One request or stream per call, shared across provider implementations.
 
 use crate::config::{ReasoningEffort, SamplingParams};
+use crate::effort::ThinkingDefault;
 use crate::error::LLMError;
 use crate::limits::ModelLimits;
 use crate::messages::{
@@ -141,6 +142,9 @@ pub struct WindowSettlement {
     /// to hand back as [`ClientRequest::reasoning_efforts`]. `None` when it
     /// does not say.
     pub reasoning_efforts: Option<Vec<ReasoningEffort>>,
+    /// What the server says the model does when a request names no
+    /// reasoning effort. `None` when it says nothing about thinking.
+    pub thinking: Option<ThinkingDefault>,
 }
 
 impl WindowSettlement {
@@ -152,6 +156,7 @@ impl WindowSettlement {
             per_request: None,
             notices: Vec::new(),
             reasoning_efforts: None,
+            thinking: None,
         }
     }
 
@@ -163,6 +168,7 @@ impl WindowSettlement {
             per_request: Some(tokens),
             notices: Vec::new(),
             reasoning_efforts: None,
+            thinking: None,
         }
     }
 

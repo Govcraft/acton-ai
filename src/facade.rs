@@ -904,6 +904,7 @@ impl ActonAI {
                 .get(name)
                 .map(|(window, source)| (window.config().max_tokens, *source)),
             reasoning_efforts: facts.reasoning_efforts.clone(),
+            thinking: facts.thinking,
             uses_chatgpt_plan: facts.chatgpt_plan,
         }
     }
@@ -6069,13 +6070,8 @@ impl ActonAIBuilder {
         } = context_windows;
         // A server that names its model's levels knows better than any list.
         for (name, asked) in &windows_asked {
-            let levels = asked
-                .answer
-                .as_ref()
-                .and_then(|answer| answer.reasoning_efforts.clone());
-            if let (Some(facts), Some(levels)) = (provider_facts.get_mut(name), levels) {
-                facts.leaves_effort_out = acton_llm::takes_no_effort(&levels);
-                facts.reasoning_efforts = levels;
+            if let (Some(facts), Some(answer)) = (provider_facts.get_mut(name), &asked.answer) {
+                facts.learn(answer.reasoning_efforts.clone(), answer.thinking);
             }
         }
         publish_roster.send_replace(Arc::new(roster_of(&provider_facts)));

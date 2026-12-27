@@ -15,7 +15,7 @@ pub use acton_llm::{
     LLMClient, LLMClientResponse, LLMError, LLMErrorKind, LLMEventStream, LLMStreamEvent,
     ListedModel, ModelLimits, OllamaClient, OpenAIClient, OpenAiApi, ProviderConfig, ProviderType,
     RateLimitConfig, ReasoningEffort, ReasoningField, ResponseFormat, RetryConfig, SamplingParams,
-    WindowSettlement, DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
+    ThinkingDefault, Unset, WindowSettlement, DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
 };
 pub(crate) use acton_llm::{describes_model_tool_fault, sanitize};
 pub(crate) use describe::TakeSampling;

@@ -1355,19 +1355,21 @@ fn window_settled(
                 Some(settlement.limits),
                 settlement.per_request,
                 settlement.reasoning_efforts,
+                settlement.thinking,
             )
         }
-        Ok(None) => (None, wanted, None),
+        Ok(None) => (None, wanted, None, None),
         Err(refusal) => {
             description.refusal.get_or_insert(refusal.to_string());
-            (None, None, None)
+            (None, None, None, None)
         }
     };
-    let (limits, window, efforts) = window_of(settled);
-    let (fallback_limits, fallback_window, fallback_efforts) = window_of(fallback_settled);
+    let (limits, window, efforts, thinking) = window_of(settled);
+    let (fallback_limits, fallback_window, fallback_efforts, _) = window_of(fallback_settled);
     description.limits = limits;
     description.fallback_limits = fallback_limits;
     description.reasoning_efforts = efforts;
+    description.thinking = thinking;
     description.fallback_reasoning_efforts = fallback_efforts;
     (window, fallback_window, description)
 }

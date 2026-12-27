@@ -1,6 +1,6 @@
 //! Asking a provider actor what its model can take.
 
-use acton_llm::{ModelLimits, ReasoningEffort};
+use acton_llm::{ModelLimits, ReasoningEffort, ThinkingDefault};
 use acton_reactive::prelude::*;
 
 /// Asks a provider actor to settle how much its model takes.
@@ -54,7 +54,10 @@ pub struct ModelDescription {
     /// The reasoning levels the server says the model takes. `None` when it
     /// does not say.
     pub reasoning_efforts: Option<Vec<ReasoningEffort>>,
-    /// The same for the fallback model.
+    /// What the server says the model does when a request names no reasoning
+    /// effort. `None` when it does not say.
+    pub thinking: Option<ThinkingDefault>,
+    /// The reasoning levels of the fallback model, when the server says.
     pub fallback_reasoning_efforts: Option<Vec<ReasoningEffort>>,
     /// What the person running the model should know about the window that
     /// was settled: that a smaller one was loaded because the larger did not

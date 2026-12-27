@@ -19,6 +19,7 @@ use acton_ai::config::{Caller, ChangeSettings, KeepSetting, SettingChange, Setti
 use acton_ai::prelude::*;
 use acton_ai::record::ToolDecision;
 use acton_ai::tools::ToolExecutorTrait;
+use axum::routing::get;
 use mock_llm::{MockServer, Round};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -529,6 +530,76 @@ async fn the_record_of_a_turn_holds_the_persons_answer() {
         ]
     );
     drop(conversation);
+    desk.close().await;
+}
+
+/// A server that runs one model without letting it think unasked, and says
+/// so the way LM Studio does.
+async fn a_server_that_keeps_its_model_from_thinking() -> String {
+    let models = json!({"object": "list", "data": [{"id": "small", "object": "model"}]});
+    let described = json!({"models": [{
+        "key": "small",
+        "loaded_instances": [{"id": "small", "config": {"context_length": 8192}}],
+        "capabilities": {"reasoning": {"allowed_options": ["off", "on"], "default": "off"}},
+    }]});
+    let app = axum::Router::new()
+        .route("/v1/models", get(|| async { axum::Json(models) }))
+        .route("/api/v1/models", get(|| async { axum::Json(described) }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let address = listener.local_addr().expect("an address");
+    // Ends with the test's runtime.
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    format!("http://{address}/v1")
+}
+
+/// "Keep it quick" makes a model propose a low effort. Where it does not
+/// think as it is, that would slow it down, so nobody is asked.
+#[tokio::test]
+async fn a_model_that_does_not_think_is_not_made_to_for_speed() {
+    let server = a_server_that_keeps_its_model_from_thinking().await;
+    let config = CONFIG
+        .replacen("http://127.0.0.1:9/v1", &server, 1)
+        .replacen("context_window_tokens = 8192\n", "", 1);
+    let every = [
+        Proposable::Effort,
+        Proposable::Temperature,
+        Proposable::Provider,
+    ];
+    let mut desk = desk_on(&config, |tool| tool.may_propose(every)).await;
+
+    let read = desk.tool.executor().execute(json!({})).await.expect("read");
+    let rows = read["settings"].as_array().expect("rows");
+    let effort = rows.iter().find(|row| row["name"] == "reasoning effort");
+    let unset = &effort.expect("listed")["when_not_set"];
+    assert_eq!(unset, "the model does not think");
+
+    for level in ["none", "minimal", "low"] {
+        let answer = desk.propose("effort", level).await.unwrap();
+        let (changed, told) = said(&answer);
+        assert!(!changed && told.contains("does not think"), "{told}");
+        assert!(told.contains("No setting makes"), "{told}");
+        // What is left to propose, without a word on how fast it is. The
+        // provider that sends the chat elsewhere is not named.
+        assert!(
+            told.contains("`other`") && told.contains("not known"),
+            "{told}"
+        );
+        assert!(!told.contains("cloud"), "{told}");
+    }
+    assert!(desk.asked.try_recv().is_err(), "nobody is asked");
+
+    let call = desk.propose("effort", "high");
+    let question = desk.question().await;
+    desk.answer(&question, ProposalAnswer::Keep(KeepSetting::ThisRun))
+        .await;
+    assert!(said(&call.await.unwrap()).0);
+    // From a level that is set, a lower one is quicker.
+    let call = desk.propose("effort", "low");
+    let question = desk.question().await;
+    desk.answer(&question, ProposalAnswer::Declined).await;
+    call.await.unwrap();
     desk.close().await;
 }
 

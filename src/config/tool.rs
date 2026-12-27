@@ -45,6 +45,7 @@ use acton_reactive::prelude::*;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
+use super::effort_proposal;
 use super::keeper::{model_may_propose, Caller, ChangeIfStill, WithdrawChange};
 use super::list::{
     number, same, ListSettings, SettingEntry, SettingKind, SettingsList, Untaken, TEMPERATURE,
@@ -54,6 +55,7 @@ use crate::approval::desk::said;
 use crate::approval::{cannot_be_seen, SETTINGS_TOOL};
 use crate::conversation::ConversationBuilder;
 use crate::error::ActonAIError;
+use crate::facade::roster::RosterView;
 use crate::facade::ActonAI;
 use crate::llm::ReasoningEffort;
 use crate::messages::ToolDefinition;
@@ -101,6 +103,9 @@ pub(crate) const DECLINED_ALREADY: &str = "The person said no to this change a m
 pub(crate) const DECLINED_TWICE: &str = "The person said no to two values for this setting, \
                                          so they were not asked again. Nothing changed. Leave \
                                          it as it is unless they ask for a change.";
+
+/// What the list calls the reasoning effort.
+const EFFORT_ROW: &str = "reasoning effort";
 
 /// How many times the person says no to one setting before every value
 /// for it is turned away, until they have spoken.
@@ -730,6 +735,7 @@ impl SettingsTool {
             asker: self.asker,
             may: may.clone(),
             local,
+            roster: Some(self.runtime.inner.roster.clone()),
             on: ConversationOn::provider(self.runtime.default_provider_name()),
             words: self.words,
             how: self.how,
@@ -1209,6 +1215,8 @@ struct SettingProposals {
     /// The providers a conversation may be moved to: those on this
     /// machine or the person's own network.
     local: HashSet<String>,
+    /// The providers that run, for what their servers say of their models.
+    roster: Option<RosterView>,
     /// The provider the conversation is on, and what it holds itself.
     on: ConversationOn,
     words: Words,
@@ -1328,6 +1336,10 @@ impl SettingProposals {
         if let Some(why) = self.declined.why_not(setting, &shown) {
             return Err(Unjudged::Say(why.to_string()));
         }
+        if setting == Proposable::Effort {
+            self.check_effort(&value, value_now.is_some())
+                .map_err(Unjudged::Say)?;
+        }
         Ok(Judged {
             setting,
             name: setting.name(),
@@ -1347,6 +1359,55 @@ impl SettingProposals {
         })
     }
 
+    /// Whether another effort would do what the model means by it. The
+    /// error is what the model is told.
+    fn check_effort(&self, value: &toml::Value, is_set: bool) -> Result<(), String> {
+        let running = self
+            .roster
+            .as_ref()
+            .and_then(|roster| roster.get(&self.on.provider));
+        let (Some(running), Ok(asked)) = (running, value.clone().try_into::<ReasoningEffort>())
+        else {
+            return Ok(());
+        };
+        let known = effort_proposal::Thinking {
+            levels: &running.facts.reasoning_efforts,
+            default: running.facts.thinking,
+            is_set,
+        };
+        effort_proposal::check(asked, known).map_err(|unhelpful| {
+            let mut told = format!("{} Nothing changed.", unhelpful.why);
+            if unhelpful.least_already {
+                told.push_str(" No setting makes its thinking quicker.");
+                told.push_str(&self.other_models());
+            }
+            told
+        })
+    }
+
+    /// The providers the model could propose in place of a quicker setting.
+    /// How fast one is nobody has measured, and the sentence says so.
+    fn other_models(&self) -> String {
+        if !self.may.contains(&Proposable::Provider) {
+            return String::new();
+        }
+        let mut others: Vec<String> = self
+            .local
+            .iter()
+            .filter(|name| **name != self.on.provider)
+            .map(|name| format!("`{name}`"))
+            .collect();
+        if others.is_empty() {
+            return String::new();
+        }
+        others.sort();
+        format!(
+            " Another provider may answer sooner, but how fast they are is not known: {}. You \
+             can propose one as `default_provider`.",
+            others.join(", ")
+        )
+    }
+
     /// One setting as the model reads it: the conversation's own value
     /// where it holds one, since that is the one in force.
     fn told_of(&self, entry: &SettingEntry) -> Value {
@@ -1355,6 +1416,17 @@ impl SettingProposals {
         if let (Value::Object(map), Some((_, shown))) = (&mut told, own) {
             map.insert("value".to_string(), json!(shown));
             map.insert("from".to_string(), json!("this conversation"));
+        } else if entry.name == EFFORT_ROW && entry.value.is_none() {
+            let roster = self.roster.as_ref();
+            let default = roster
+                .and_then(|roster| roster.get(&self.on.provider))
+                .and_then(|running| running.facts.thinking?.unset);
+            if let (Value::Object(map), Some(unset)) = (&mut told, default) {
+                map.insert(
+                    "when_not_set".to_string(),
+                    json!(effort_proposal::told(unset)),
+                );
+            }
         }
         told
     }
