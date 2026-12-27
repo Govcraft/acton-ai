@@ -331,3 +331,80 @@ async fn the_line_prompt_lists_the_chats_and_changes_to_one() {
     assert!(back.contains("First answer."), "{back}");
     assert!(!back.contains("something else"), "{back}");
 }
+
+/// Has the chat "saved" answered on this machine, and then another provider
+/// take the place of the one that did.
+async fn moved_away(server: &MockServer) -> (TempDir, PathBuf) {
+    let (scratch, dir) = project(server);
+    on_a_terminal(
+        chat(&dir, "pinned", "saved"),
+        &[
+            (&["Message the model"], Then::Enter("a secret")),
+            (&["Near answer.", "recorded"], CTRL_D),
+        ],
+    )
+    .await;
+    configure(server, &dir, "far", FAR);
+    (scratch, dir)
+}
+
+#[tokio::test]
+async fn at_the_start_the_person_says_whether_a_chat_may_go_to_somebody_new() {
+    let server = MockServer::start(vec![Round::text("Near answer.")]).await;
+    let (_scratch, dir) = moved_away(&server).await;
+    let drawn = on_a_terminal(
+        chat(&dir, "pinned", "saved"),
+        &[(
+            &["far.example.com (far-model)", "Open it? [y/N]"],
+            Then::Enter(""),
+        )],
+    )
+    .await;
+    let shown = words(&drawn);
+    assert!(
+        shown.contains("saved was last answered on this machine."),
+        "{shown}"
+    );
+    assert!(shown.contains("Nothing was sent."), "{shown}");
+    assert!(!shown.contains("Message the model"), "{shown}");
+
+    let drawn = on_a_terminal(
+        chat(&dir, "pinned", "saved"),
+        &[
+            (&["Open it? [y/N]"], Then::Enter("y")),
+            (&["resumed", "Message the model"], CTRL_D),
+        ],
+    )
+    .await;
+    assert!(words(&drawn).contains("Near answer."));
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_single_message_does_not_take_a_chat_to_somebody_new() {
+    let server = MockServer::start(vec![
+        Round::text("Near answer."),
+        Round::text("Near again."),
+    ])
+    .await;
+    let (_scratch, dir) = moved_away(&server).await;
+    let send = |more: &[&str]| {
+        let mut command = chat(&dir, "pinned", "saved");
+        command.args(["-m", "and more"]).args(more);
+        command.stdin(std::process::Stdio::null());
+        command
+    };
+    let refused = send(&[]).output().await.expect("it runs");
+    assert_eq!(refused.status.code(), Some(4));
+    let why = String::from_utf8_lossy(&refused.stderr);
+    for wanted in ["this machine", "far.example.com", "--provider NAME"] {
+        assert!(why.contains(wanted), "{wanted}: {why}");
+    }
+    assert_eq!(server.requests().len(), 1);
+
+    // Naming a provider is a yes.
+    let sent = send(&["--provider", "local"]).output().await;
+    let sent = sent.expect("it runs");
+    assert!(sent.status.success(), "{sent:?}");
+    assert_eq!(server.requests().len(), 2);
+}

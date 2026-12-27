@@ -7,9 +7,10 @@
 
 mod making;
 mod one_message;
+mod place;
 
 pub(crate) use self::making::Going;
-use self::making::{Before, Making, Open};
+use self::making::{Before, Making, Open, Word};
 use super::sampling::SamplingArgs;
 use crate::cli::chat_session::{self, SessionChoice};
 use crate::cli::chat_ui::{outcome_lines, Left};
@@ -371,7 +372,22 @@ pub async fn execute<'a>(
         // nowhere to show a receipt, and records nothing it could not show.
         records: defaults.record_chat.unwrap_or(true) && (pinned || !interactive),
     };
-    let mut open = making.open(opened, session_source, None).await?;
+    // The conversation goes to nobody new without the person's word.
+    let word = if interactive {
+        let standing = making.going.standing().await;
+        let place = making.going.new_place(&opened, &store, &standing).await;
+        let place = place.map_err(chat_session::not_opened)?;
+        if let Some(place) = &place {
+            if !place::ask(&opened.session.name, place).await {
+                rt.shutdown().await?;
+                return Ok(());
+            }
+        }
+        Word::Person(place)
+    } else {
+        Word::Nobody
+    };
+    let mut open = making.open(opened, session_source, word, None).await?;
 
     match message {
         Some(msg) => {
@@ -566,9 +582,9 @@ pub async fn execute<'a>(
                 let (went, settings) = match left {
                     Ok(Left::WentBack { went, settings }) => (went, settings),
                     Ok(Left::Over) => break Ok(()),
-                    Ok(Left::ForAnother { chat, lost }) => {
-                        let left = open.opened.session.name.clone();
-                        if let Err(error) = chat_session::touch(&store, &left).await {
+                    Ok(Left::ForAnother { chat, place, lost }) => {
+                        let left = &open.opened.session.name;
+                        if let Err(error) = chat_session::touch(&store, left).await {
                             tracing::warn!(%error, "when the chat was used last is not saved");
                         }
                         trouble.extend(lost);
@@ -576,7 +592,7 @@ pub async fn execute<'a>(
                             keeper: open.keeper.clone(),
                             recorded_by,
                         };
-                        let changed = making.change_to(*chat, &left, before).await;
+                        let changed = making.change_to(*chat, place, &open, before).await;
                         let (next, origin, why) = match changed {
                             Ok(changed) => changed,
                             Err(error) => break Err(error),

@@ -113,10 +113,10 @@ pub(crate) struct LetGoOfAnother;
 #[acton_message]
 pub(crate) struct TakeAnother;
 
-/// Reply to [`TakeAnother`].
+/// Reply to [`TakeAnother`]: the chat, and the new place they agreed to.
 #[acton_message]
 pub(crate) struct AnotherTaken {
-    pub(crate) chat: Option<OpenedChat>,
+    pub(crate) chat: Option<(OpenedChat, Option<NewPlace>)>,
 }
 
 impl Request for TakeAnother {
@@ -255,7 +255,7 @@ impl OtherChats {
             let finding = actor.model.finding.clone();
             Reply::pending(async move {
                 let chat = match held {
-                    Some(held) if held.agreed => Some(held.chat),
+                    Some(held) if held.agreed => Some((held.chat, held.ready.new_place)),
                     // They left the program with a question unanswered.
                     held => {
                         if let Some(finding) = finding {

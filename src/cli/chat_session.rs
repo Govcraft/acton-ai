@@ -263,7 +263,7 @@ pub(crate) async fn open(
 }
 
 /// Why no chat was opened, with what the person can do about it here.
-fn not_opened(error: OpenError) -> CliError {
+pub(crate) fn not_opened(error: OpenError) -> CliError {
     match *error.kind {
         OpenErrorKind::NotFound { name, sessions } => CliError::session_not_found(&name, sessions),
         // A command has a store of its own and opens one session in it, so

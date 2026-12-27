@@ -13,7 +13,7 @@ mod back_view;
 pub mod banner;
 mod calling;
 pub(crate) mod chats;
-mod chats_view;
+pub(crate) mod chats_view;
 pub(crate) mod composer;
 mod context;
 mod editor;
@@ -59,6 +59,7 @@ use crate::facade::ActonAI;
 use crate::messages::Message;
 use crate::session::back::WentBack;
 use crate::session::chat::{Clear, CLOSE_LIMIT};
+use crate::session::note::NewPlace;
 use crate::session::open::OpenedChat;
 use crate::session::row::{LastExchange, What};
 use crate::session::sessions::{OpenSession, Sessions};
@@ -125,6 +126,8 @@ pub(crate) enum Left {
     /// They changed to another chat, which is open and stays claimed.
     ForAnother {
         chat: Box<OpenedChat>,
+        /// Where it goes that is new to it, which they agreed to.
+        place: Option<NewPlace>,
         /// What of the one they left was not saved, as a sentence.
         lost: Option<String>,
     },
@@ -590,8 +593,9 @@ async fn left(others: &ActorHandle, last: &View) -> Result<Left, ActonAIError> {
     let _ = others.stop().await;
     let lost = not_saved(last);
     match (taken.ok().and_then(|taken| taken.chat), lost) {
-        (Some(chat), lost) => Ok(Left::ForAnother {
+        (Some((chat, place)), lost) => Ok(Left::ForAnother {
             chat: Box::new(chat),
+            place,
             lost,
         }),
         (None, Some(why)) => Err(ActonAIError::prompt_failed(why)),
