@@ -10,7 +10,7 @@
 
 mod mock_llm;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use acton_ai::again::{AgainErrorKind, PlanTurn, RunsAgain, RunsConfig};
@@ -26,9 +26,9 @@ use acton_ai::policy::{Refused, ToolPolicy};
 use acton_ai::prelude::*;
 use acton_ai::record::{
     ContextAt, ContextFigures, ContextSent, HistoryWindow, KeepConversation, LetGo, ListRecords,
-    ReadContext, ReadRecord, RecordKept, Recorded, RecordsConfig, RecordsErrorKind, RecordsRemoved,
-    RecordsRemover, RunRecord, SetupPart, TurnBegan, TurnEnding, TurnOver, TurnRecorded,
-    TurnRecords, WhenKept,
+    ReadContext, ReadRecord, RecordKept, Recorded, RecordsConfig, RecordsError, RecordsErrorKind,
+    RecordsRemoved, RecordsRemover, RunRecord, SetupPart, TurnBegan, TurnEnding, TurnOver,
+    TurnRecorded, TurnRecords, WhenKept,
 };
 use acton_ai::safe_defaults::SafeDefaults;
 use mock_llm::{MockServer, Round};
@@ -162,6 +162,16 @@ async fn kept(records: &ActorHandle, chat: &Conversation, turn: &TurnId) -> Reco
         .expect("answered")
 }
 
+fn file_of(recorded: &Recorded) -> &Path {
+    recorded.file.as_deref().expect("it is written to a file")
+}
+
+/// The file a kept record is in.
+fn file_in(result: Result<Option<PathBuf>, RecordsError>) -> PathBuf {
+    let written = result.expect("it was written");
+    written.expect("it is written to a file")
+}
+
 fn stored(file: &Path) -> RunRecord {
     let text = std::fs::read(file).expect("the record is on disk");
     serde_json::from_slice(&text).expect("and reads back")
@@ -223,7 +233,7 @@ async fn two_conversations_at_once_are_recorded_apart() {
     for chat in [&one, &two] {
         let about = KeepConversation::new(chat.id().clone(), "work").report_to(&screen);
         let kept = records.ask(about).await.expect("answered");
-        assert_eq!(kept.folder, folder.path().join(chat.id().to_string()));
+        assert_eq!(kept.folder, Some(folder.path().join(chat.id().to_string())));
         assert_eq!(kept.last_setup, None);
     }
 
@@ -274,7 +284,7 @@ async fn two_conversations_at_once_are_recorded_apart() {
     ] {
         assert_eq!(recorded.receipt.requests, 2);
         assert_eq!(recorded.earlier_setup, None);
-        let on_disk = stored(&recorded.file);
+        let on_disk = stored(file_of(recorded));
         assert_eq!(on_disk, *recorded.record);
         assert_eq!(on_disk.meta["status"], "completed");
         assert_eq!(on_disk.meta["id"], turn.to_string());
@@ -303,6 +313,66 @@ async fn two_conversations_at_once_are_recorded_apart() {
     ai.shutdown().await.expect("a clean shutdown");
 }
 
+/// The person wants no records. What a turn sent is told all the same.
+#[tokio::test]
+async fn a_conversation_in_memory_leaves_nothing_on_disk() {
+    let (gate, _begins) = Gate::new();
+    let ai = builder("records-in-memory", &gate).launch().await;
+    let ai = ai.expect("it launches");
+    let folder = tempfile::tempdir().expect("a folder");
+    let turns = folder.path().join("turns");
+    let config = RecordsConfig::new(&turns).with_limit_mb(1);
+    let records = TurnRecords::start(&ai, config).await;
+    let chat = ai.conversation().build().await;
+    let keep = KeepConversation::new(chat.id().clone(), "/work").in_memory();
+    let answer = records.ask(keep).await.expect("answered");
+    assert_eq!(answer.folder, None);
+
+    let (first, recorded) = turn(&records, &chat, "quick").await;
+    assert_eq!(recorded.file, None);
+    assert_eq!(recorded.record.meta["input"]["stdin"], "quick");
+    assert_eq!(recorded.receipt.requests, 2);
+    let written = kept(&records, &chat, &first).await.result;
+    assert_eq!(written.expect("nothing went wrong"), None);
+    // A turn is still held against the one before.
+    let (_, next) = turn(&records, &chat, "quick").await;
+    assert!(next.earlier_setup.is_some());
+
+    let listed = records.ask(ListRecords::new(chat.id().clone())).await;
+    assert!(listed.expect("answered").records.is_empty());
+    let read = ReadContext::last(chat.id().clone());
+    assert_eq!(records.ask(read).await.expect("answered").at, None);
+    let shown = ContextAt::of(&first, &recorded.record);
+    assert!(matches!(shown.sent, ContextSent::Request(_)));
+    let how = RunsConfig::new(folder.path().join("again"), ActonAIConfig::default());
+    let cases = Cases::start(&ai, &records, CasesConfig::new(folder.path().join("cases"))).await;
+    let again = RunsAgain::start(&ai, how.reading(&records, &cases)).await;
+    let plan = again.ask(PlanTurn::last(chat.id().clone())).await;
+    let refused = plan.expect("answered").result.expect_err("no record");
+    assert!(matches!(refused.kind, AgainErrorKind::NotOnRecord));
+
+    // While a turn runs it is told that it does.
+    let began = TurnBegan::new(chat.id().clone(), TurnId::new(), "quick");
+    let ready = records.ask(began).await.expect("answered");
+    let _recorder = ready.recorder.expect("it is recorded");
+    let last = records.ask(ReadRecord::last(chat.id().clone())).await;
+    let read = last.expect("answered").result.expect_err("it still runs");
+    assert_eq!(read.kind, RecordsErrorKind::JustBegan);
+    let plan = again.ask(PlanTurn::last(chat.id().clone())).await;
+    let refused = plan.expect("answered").result.expect_err("it still runs");
+    assert!(matches!(refused.kind, AgainErrorKind::StillRuns));
+    let case = KeepWritten::for_last(chat.id().clone(), json!({ "contains": "done" }));
+    let refused = cases.ask(case).await.expect("answered").result;
+    let refused = refused.expect_err("it still runs").kind;
+    assert_eq!(refused, CasesErrorKind::StillRuns);
+    records
+        .ask(LetGo::new(chat.id().clone()))
+        .await
+        .expect("answered");
+    assert!(!turns.join(chat.id().to_string()).exists());
+    ai.shutdown().await.expect("a clean shutdown");
+}
+
 /// A record that was being written when its program ended says that the
 /// turn runs for good. Nothing runs it, and a front end is told so.
 #[tokio::test]
@@ -326,10 +396,10 @@ async fn a_turn_whose_program_ended_does_not_still_run() {
     assert!(!read.running);
     kept(&records, &chat, &turn).await;
 
-    let mut cut_off = stored(&recorded.file);
+    let mut cut_off = stored(file_of(&recorded));
     cut_off.meta["status"] = json!("running");
     let text = serde_json::to_vec(&cut_off).expect("it is JSON");
-    std::fs::write(&recorded.file, text).expect("written");
+    std::fs::write(file_of(&recorded), text).expect("written");
     let read = records.ask(last()).await.expect("answered").result;
     let read = read.expect("it reads").expect("it is there");
     assert_eq!(read.record.meta["status"], "running");
@@ -427,12 +497,12 @@ async fn what_earlier_turns_sent_is_told_turn_by_turn() {
     let (three, _) = runs.await.expect("no panic");
 
     // A record that is gone or cannot be read stops nobody on the way.
-    std::fs::write(&recorded.file, "{").expect("written");
+    std::fs::write(file_of(&recorded), "{").expect("written");
     let spoiled = look(ReadContext::of(id.clone(), two.clone())).await;
     let spoiled = spoiled.expect("it is there");
     assert!(matches!(spoiled.sent, ContextSent::NotRead { .. }));
     assert_eq!(spoiled.earlier, Some(one.clone()));
-    std::fs::remove_file(&recorded.file).expect("removed");
+    std::fs::remove_file(file_of(&recorded)).expect("removed");
     let gone = look(ReadContext::of(id.clone(), two)).await.expect("named");
     assert_eq!(gone.sent, ContextSent::NotOnRecord);
     assert_eq!((gone.earlier, gone.later), (Some(one), Some(three)));
@@ -453,10 +523,10 @@ async fn an_actor_that_stops_while_records_are_read_stops_at_once() {
         let (turn, recorded) = turn(&records, &chat, "quick").await;
         kept(&records, &chat, &turn).await;
         // As a program leaves it that ended in the middle of the turn.
-        let mut cut_off = stored(&recorded.file);
+        let mut cut_off = stored(file_of(&recorded));
         cut_off.meta["status"] = json!("running");
         let text = serde_json::to_vec(&cut_off).expect("it is JSON");
-        std::fs::write(&recorded.file, text).expect("written");
+        std::fs::write(file_of(&recorded), text).expect("written");
 
         let id = chat.id().clone();
         let asked: Vec<_> = (0..60)
@@ -598,10 +668,10 @@ async fn older_records_make_room_but_not_those_of_a_kept_conversation() {
 
     // Padding stands in for a long turn's results.
     let pad = |recorded: &Recorded| {
-        let mut record = stored(&recorded.file);
+        let mut record = stored(file_of(recorded));
         record.meta["padding"] = json!("x".repeat(700 * 1024));
         std::fs::write(
-            &recorded.file,
+            file_of(recorded),
             serde_json::to_vec(&record).expect("it is JSON"),
         )
         .expect("written");
@@ -617,7 +687,7 @@ async fn older_records_make_room_but_not_those_of_a_kept_conversation() {
         let (turn, recorded) = turn(&records, chat, "quick").await;
         assert_eq!(kept(&records, chat, &turn).await.removed, 0);
         pad(&recorded);
-        files.push(recorded.file);
+        files.push(file_of(&recorded).to_path_buf());
     }
 
     // Both are kept, so nothing goes though they are over the limit.
@@ -730,7 +800,7 @@ async fn a_deleted_session_takes_its_records_with_it() {
         let (turn, _) = turn_of(&records, &chat, &id, "quick").await;
         let when = WhenKept::new(id.clone(), turn);
         let written = records.ask(when).await.expect("answered");
-        let file = written.result.expect("written");
+        let file = file_in(written.result);
         folders.push((id, file.parent().expect("a folder").to_path_buf()));
     }
     // Not a record but named like one, and a folder cannot be removed as a
@@ -882,10 +952,7 @@ async fn a_record_says_what_the_person_answered_and_holds_no_key() {
         for (call, (by, ran)) in said.iter().zip(calls) {
             assert_eq!((call.decided_by, call.ran), (Some(*by), *ran));
         }
-        let file = kept(&records, &chat, &turn)
-            .await
-            .result
-            .expect("it was written");
+        let file = file_in(kept(&records, &chat, &turn).await.result);
         assert_eq!(stored(&file).tool_calls[0].answered, Some(calls[0].0));
         let ran_under = &stored(&file).meta["config"]["effective"];
         let provider = &ran_under["providers"]["mock"];
@@ -990,10 +1057,7 @@ async fn what_goes_with_a_no_reaches_the_model_the_screen_and_the_record() {
     assert!(!told(2).contains("Follow it now"), "{}", told(2));
     assert!(told(3).contains("a moment ago"), "{}", told(3));
 
-    let file = kept(&records, &chat, &turn)
-        .await
-        .result
-        .expect("it was written");
+    let file = file_in(kept(&records, &chat, &turn).await.result);
     let calls = stored(&file).tool_calls;
     assert_eq!(calls[0].words.as_deref(), Some(words));
     assert_eq!(
@@ -1071,7 +1135,7 @@ async fn a_change_in_the_middle_of_a_turn_is_in_the_next_ones_record() {
     let second = kept(&records, &chat, &second).await;
 
     for (kept, window) in [(first, 32_768), (second, 16_384)] {
-        let record = stored(&kept.result.expect("written"));
+        let record = stored(&file_in(kept.result));
         let effective = &record.meta["config"]["effective"];
         assert_eq!(
             effective["providers"]["near"]["context_window_tokens"],
@@ -1103,7 +1167,7 @@ async fn a_record_names_the_conversations_provider_and_each_requests_own() {
 
     let (stood_in, _) = turn(&records, &chat, "who is there?").await;
     // Asked now: only the conversation's last record is remembered.
-    let record = stored(&kept(&records, &chat, &stood_in).await.result.expect("kept"));
+    let record = stored(&file_in(kept(&records, &chat, &stood_in).await.result));
     chat.set_provider("far").await.expect("it is known");
     let (moved, _) = turn(&records, &chat, "and now?").await;
 
@@ -1115,7 +1179,7 @@ async fn a_record_names_the_conversations_provider_and_each_requests_own() {
     let limits = last.limits.expect("a request says its limits");
     assert_eq!(limits.context_window_tokens, Some(65_536));
 
-    let record = stored(&kept(&records, &chat, &moved).await.result.expect("kept"));
+    let record = stored(&file_in(kept(&records, &chat, &moved).await.result));
     assert_eq!(record.meta["provider"]["name"], "far");
     assert_eq!(record.meta["provider"]["model"], "far-model");
     let last = record.rounds.last().expect("a request");
@@ -1175,7 +1239,7 @@ async fn a_conversations_own_window_is_in_its_records() {
         let chat = chat.build().await;
         keep(&records, &chat).await;
         let (id, recorded) = turn(&records, &chat, "please").await;
-        let record = stored(&kept(&records, &chat, &id).await.result.expect("written"));
+        let record = stored(&file_in(kept(&records, &chat, &id).await.result));
         let limits = record.rounds[0].limits.expect("a request says its limits");
         assert_eq!(limits.history, expected);
         // Its requests are held to the provider's window all the same.
