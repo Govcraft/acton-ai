@@ -406,7 +406,7 @@ impl Request for CopyKept {
 // -- The actor -------------------------------------------------------------
 
 /// Keeps the files that conversations' tools change. See the
-/// [module](self) for how to use it.
+/// [module](super) for how to use it.
 ///
 /// One actor for one folder. Each conversation has an actor of its own
 /// beneath it, so a slow disk in one does not hold up another.

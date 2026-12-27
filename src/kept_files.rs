@@ -206,7 +206,7 @@ impl NotKept {
 #[non_exhaustive]
 pub enum WhyLeft {
     /// Somebody else changed it, and the person did not
-    /// [name](PutBack::also) it.
+    /// [name](PutBack::and) it.
     ChangedSince,
     /// It is gone, and the person did not name it.
     Gone,
