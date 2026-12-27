@@ -44,6 +44,17 @@
 //!   ([`spend_on`](crate::facade::ActonAIBuilder::spend_on)), so one cap
 //!   holds for the conversation and every run together.
 //!
+//! A turn can also be run as a chat is set now, to see whether another
+//! model, prompt or effort does better: [`PlanTurn::compared_with`] takes
+//! what an open chat [says](crate::session::next::NextIsSentWith) its next
+//! question is sent with. There are then as many runs of each set, one of
+//! the one after one of the other. [`RunPlan::compared`] says how the second
+//! set differs, a yes covers both, and [`RunsFinished::change`] says how far
+//! the pass rates are apart and whether so few runs show a difference at
+//! all. What a run can't have, such as a skill or an MCP server, neither set
+//! has. Facts are those in the chat's prompt: a change to the project's
+//! memory that the model was told of since is not in it.
+//!
 //! ```rust,ignore
 //! use acton_ai::again::{PlanTurn, RunsAgain, RunsConfig, StartRuns};
 //!
@@ -61,6 +72,7 @@
 //! ```
 
 pub(crate) mod bench;
+mod compared;
 mod error;
 pub(crate) mod files;
 pub(crate) mod kept;
@@ -90,8 +102,9 @@ use crate::record::shelf::{self, OpenMark};
 use crate::record::{ReadRecord, RecordsErrorKind, RunRecord, StoredRecord};
 use crate::types::{BatchId, ConversationId, TurnId};
 
+pub use compared::{Compared, Difference, PromptChange};
 pub use error::{AgainError, AgainErrorKind};
-pub use rate::{Doubt, PassRate};
+pub use rate::{Doubt, PassRate, RateChange};
 pub use sent::{PromptFrom, PromptPart, SentWith};
 pub use whom::TurnAsked;
 
@@ -215,6 +228,8 @@ pub struct PlanRuns {
     pub expect: Option<Expect>,
     /// The system prompt to send when the turn's record holds none.
     pub system: Option<String>,
+    /// What a second set of runs is sent the turn with.
+    pub compared: Option<SentWith>,
 }
 
 impl PlanRuns {
@@ -235,6 +250,7 @@ impl PlanRuns {
             times,
             expect: None,
             system: None,
+            compared: None,
         }
     }
 
@@ -249,6 +265,15 @@ impl PlanRuns {
     #[must_use]
     pub fn system_if_missing(mut self, system: impl Into<String>) -> Self {
         self.system = Some(system.into());
+        self
+    }
+
+    /// Runs the turn as often again as a chat is set now, which `now` says,
+    /// beside the runs as recorded. Each set then has at most half of
+    /// [`MOST_RUNS`]. See [`RunPlan::compared`].
+    #[must_use]
+    pub fn compared_with(mut self, now: SentWith) -> Self {
+        self.compared = Some(now);
         self
     }
 }
@@ -276,6 +301,8 @@ pub struct PlanTurn {
     pub times: usize,
     /// The system prompt to send when the turn's record holds none.
     pub system: Option<String>,
+    /// What a second set of runs is sent the turn with.
+    pub compared: Option<SentWith>,
 }
 
 impl PlanTurn {
@@ -287,6 +314,7 @@ impl PlanTurn {
             turn: None,
             times: USUAL_RUNS,
             system: None,
+            compared: None,
         }
     }
 
@@ -298,6 +326,7 @@ impl PlanTurn {
             turn: Some(turn),
             times: USUAL_RUNS,
             system: None,
+            compared: None,
         }
     }
 
@@ -312,6 +341,15 @@ impl PlanTurn {
     #[must_use]
     pub fn system_if_missing(mut self, system: impl Into<String>) -> Self {
         self.system = Some(system.into());
+        self
+    }
+
+    /// Runs the turn as often again as a chat is set now, which `now` says,
+    /// beside the runs as recorded. Each set then has at most half of
+    /// [`MOST_RUNS`]. See [`RunPlan::compared`].
+    #[must_use]
+    pub fn compared_with(mut self, now: SentWith) -> Self {
+        self.compared = Some(now);
         self
     }
 }
@@ -339,7 +377,8 @@ pub struct RunPlan {
     pub batch: BatchId,
     /// The turn.
     pub turn: TurnId,
-    /// How many runs there will be.
+    /// How many runs there will be, of each set when the plan
+    /// [compares](Self::compared) two.
     pub times: usize,
     /// How many are out at once. A model that is not priced may be on this
     /// machine, where it answers one request at a time.
@@ -372,6 +411,9 @@ pub struct RunPlan {
     pub live_tools: Vec<String>,
     /// The other tools the turn called that the runs do not have, each once.
     pub left_out: Vec<String>,
+    /// The skills the model read for the turn, by name. The runs cannot read
+    /// one, neither as recorded nor as set now.
+    pub skills: Vec<String>,
     /// How many images the turn was sent, which the runs are not.
     pub images: usize,
     /// What the turn was sent that its record does not hold, so that the
@@ -388,8 +430,29 @@ pub struct RunPlan {
     /// What is left of the cap on spending, in millionths of a dollar, when
     /// there is one.
     pub left_of_cap_microusd: Option<u64>,
-    /// The folder the runs write to: their records are in `records`.
+    /// The folder the runs write to: their records are in `records`, and
+    /// those of a second set in `now/records`.
     pub folder: PathBuf,
+    /// The second set of runs, which are sent the turn as a chat is set now.
+    /// `None` unless [they were asked for](PlanTurn::compared_with).
+    pub compared: Option<Compared>,
+}
+
+impl RunPlan {
+    /// How many sets of runs there are.
+    const fn sets(&self) -> usize {
+        if self.compared.is_some() {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// How many runs there will be in all.
+    #[must_use]
+    pub const fn runs(&self) -> usize {
+        self.times * self.sets()
+    }
 }
 
 /// How a run's tools are ruled on, with nobody there to ask.
@@ -456,6 +519,16 @@ pub enum NotOnRecord {
     ToolRounds,
 }
 
+impl fmt::Display for NotOnRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::SystemPrompt => "what its system prompt was",
+            Self::ModelSettings => "which model settings it had",
+            Self::ToolRounds => "how many tool rounds it could take",
+        })
+    }
+}
+
 /// Starts the runs of a plan. Answered with [`RunsStarted`].
 #[acton_message]
 #[non_exhaustive]
@@ -466,6 +539,9 @@ pub struct StartRuns {
     /// [`needs_yes`](RunPlan::needs_yes), and whatever came to need a yes
     /// since the plan was made.
     pub agreed: Vec<NeedsYes>,
+    /// What the chat's next question would be sent with at this moment, for
+    /// a plan that [compares](RunPlan::compared) with that.
+    pub set_as: Option<SentWith>,
     /// Who hears each [`RunFinished`], then one [`RunsFinished`].
     pub report_to: ActorHandle,
 }
@@ -478,6 +554,7 @@ impl StartRuns {
         Self {
             batch,
             agreed: Vec::new(),
+            set_as: None,
             report_to: report_to.clone(),
         }
     }
@@ -486,6 +563,15 @@ impl StartRuns {
     #[must_use]
     pub fn agreeing_to(mut self, agreed: impl IntoIterator<Item = NeedsYes>) -> Self {
         self.agreed.extend(agreed);
+        self
+    }
+
+    /// Says how the chat is set now. When that isn't what a compared plan
+    /// was made with, nothing starts
+    /// ([`AgainErrorKind::SetupChanged`]).
+    #[must_use]
+    pub fn set_as(mut self, now: SentWith) -> Self {
+        self.set_as = Some(now);
         self
     }
 }
@@ -539,12 +625,16 @@ pub struct RunFinished {
 pub struct RunsFinished {
     /// The batch.
     pub batch: BatchId,
-    /// Every run, in the order of its number. Empty when the runtime went
+    /// Every run, in the order of its set and its number. Empty when the runtime went
     /// down under them.
     pub runs: Vec<Run>,
-    /// How many of the runs that answered passed the check. `None` without
-    /// a check, and when no run answered.
+    /// How many of the runs as recorded that answered passed the check.
+    /// `None` without a check, and when no run answered.
     pub rate: Option<PassRate>,
+    /// The same of the runs as set now.
+    pub rate_now: Option<PassRate>,
+    /// From the one rate to the other, when there are both.
+    pub change: Option<RateChange>,
     /// The folder the runs wrote to.
     pub folder: PathBuf,
     /// How many records of older runs were removed to keep to the
@@ -555,15 +645,25 @@ pub struct RunsFinished {
 }
 
 impl RunsFinished {
-    /// What the runs add up to.
+    /// What the runs add up to, of both sets together where there are two.
     #[must_use]
     pub fn tally(&self) -> Tally {
+        Self::tally_of(self.runs.iter())
+    }
+
+    /// What the runs of `set` add up to.
+    #[must_use]
+    pub fn tally_in(&self, set: RunSet) -> Tally {
+        Self::tally_of(self.runs.iter().filter(|run| run.set == set))
+    }
+
+    fn tally_of<'a>(runs: impl Iterator<Item = &'a Run>) -> Tally {
         let mut tally = Tally {
             cost_microusd: Some(0),
             ..Tally::default()
         };
         let mut starts: HashMap<&str, usize> = HashMap::new();
-        for run in &self.runs {
+        for run in runs {
             match run.ending {
                 RunEnding::Answered | RunEnding::Passed | RunEnding::Failed(_) => {}
                 RunEnding::Broke { .. } => {
@@ -615,11 +715,24 @@ pub struct Tally {
     pub cost_microusd: Option<u64>,
 }
 
+/// Which set a run is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[non_exhaustive]
+pub enum RunSet {
+    /// It was sent the turn as it is recorded.
+    #[default]
+    Recorded,
+    /// It was sent the turn as the chat is set now.
+    Now,
+}
+
 /// How one run went.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Run {
-    /// Which run it was, counted from 1.
+    /// Which set it is of.
+    pub set: RunSet,
+    /// Which run of its set it was, counted from 1.
     pub number: usize,
     /// How it ended.
     pub ending: RunEnding,
@@ -639,10 +752,11 @@ pub struct Run {
 }
 
 impl Run {
-    /// Run `number`, which ended in `ending` and did nothing.
+    /// Run `number` as recorded, which ended in `ending` and did nothing.
     #[must_use]
     pub fn new(number: usize, ending: RunEnding) -> Self {
         Self {
+            set: RunSet::default(),
             number,
             ending,
             answer: None,
@@ -765,6 +879,8 @@ struct Begin {
     start: StartRuns,
     /// Whether the turn has another check than the plan.
     check_changed: bool,
+    /// Whether the chat is set otherwise than the plan compares with.
+    setup_changed: bool,
     needs_yes: Vec<NeedsYes>,
     asker: OutboundEnvelope,
 }
@@ -785,7 +901,7 @@ fn handlers(actor: &mut ManagedActor<Idle, Batches>) {
 
     actor.mutate_on_sync::<PlanTurn>(|actor, ctx| {
         let conversation = ctx.message().conversation.clone();
-        let asked = Asked::Named(ctx.message().clone());
+        let asked = Asked::Named(Box::new(ctx.message().clone()));
         plan(actor, conversation, asked, ctx.reply_envelope());
     });
 
@@ -837,16 +953,18 @@ fn handlers(actor: &mut ManagedActor<Idle, Batches>) {
         // the conversation rules on its calls since the plan was made, or
         // what the turn is held to.
         actor.handle().tracker().spawn(async move {
-            let (needs_yes, check_changed) = match ready {
+            let (needs_yes, check_changed, setup_changed) = match ready {
                 Some(ready) => (
                     ready.needs_yes_now().await,
                     ready.check_changed(reads.as_ref()).await,
+                    ready.setup_changed(start.set_as.as_ref()),
                 ),
-                None => (Vec::new(), false),
+                None => (Vec::new(), false, false),
             };
             me.send(Begin {
                 start,
                 check_changed,
+                setup_changed,
                 needs_yes,
                 asker,
             })
@@ -859,6 +977,7 @@ fn handlers(actor: &mut ManagedActor<Idle, Batches>) {
         let Begin {
             start,
             check_changed,
+            setup_changed,
             needs_yes,
             asker,
         } = ctx.message().clone();
@@ -866,12 +985,17 @@ fn handlers(actor: &mut ManagedActor<Idle, Batches>) {
             batch,
             agreed,
             report_to,
+            ..
         } = start;
         let planned = &mut actor.model.planned;
-        let ready = if check_changed && planned.remove(&batch).is_some() {
-            Err(AgainErrorKind::CheckChanged)
-        } else {
-            to_start(planned, &batch, &needs_yes, &agreed)
+        let stale = match (check_changed, setup_changed) {
+            (true, _) => Some(AgainErrorKind::CheckChanged),
+            (false, true) => Some(AgainErrorKind::SetupChanged),
+            (false, false) => None,
+        };
+        let ready = match stale {
+            Some(why) if planned.remove(&batch).is_some() => Err(why),
+            _ => to_start(planned, &batch, &needs_yes, &agreed),
         };
         let ready = match ready {
             Ok(ready) => ready,
@@ -958,7 +1082,7 @@ enum Asked {
     /// The turn's record, its workspace and a check.
     With(Box<PlanRuns>),
     /// The turn's name. The rest is read.
-    Named(PlanTurn),
+    Named(Box<PlanTurn>),
 }
 
 /// Makes the plan that was `asked` for, and hears of it as [`Planned`].
@@ -983,7 +1107,7 @@ fn plan(
         let making = async {
             let (asked, named) = match asked {
                 Asked::With(asked) => (*asked, false),
-                Asked::Named(asked) => (read(how.reads.as_ref(), asked).await?, true),
+                Asked::Named(asked) => (read(how.reads.as_ref(), *asked).await?, true),
             };
             plan::make(&ai, &how, asked, named).await
         };
@@ -1012,6 +1136,7 @@ async fn read(reads: Option<&Reads>, asked: PlanTurn) -> Result<PlanRuns, AgainE
         turn,
         times,
         system,
+        compared,
     } = asked;
     let reads = reads.ok_or(AgainErrorKind::NothingToRead)?;
     let unread = |why: String| AgainErrorKind::RecordNotRead { why };
@@ -1050,6 +1175,7 @@ async fn read(reads: Option<&Reads>, asked: PlanTurn) -> Result<PlanRuns, AgainE
         .expect;
     let mut plan = PlanRuns::new(conversation, turn, record, workspace, times).checking(expect);
     plan.system = system;
+    plan.compared = compared;
     Ok(plan)
 }
 
@@ -1117,6 +1243,8 @@ mod tests {
             batch: BatchId::new(),
             runs,
             rate: None,
+            rate_now: None,
+            change: None,
             folder: PathBuf::new(),
             removed: 0,
             removed_bytes: 0,

@@ -8,7 +8,7 @@ use mti::prelude::*;
 use serde_json::Value;
 
 use super::files::FilesCopy;
-use super::{RunsConfig, ToolsRun};
+use super::{RunSet, RunsConfig, SentWith, ToolsRun};
 use crate::case::text_of;
 use crate::config::{redact, ActonAIConfig, ApprovalMode, ToolPolicyFileConfig};
 use crate::facade::ActonAI;
@@ -87,14 +87,25 @@ impl Sent {
     }
 }
 
+/// What the runs of one set ask, what they send, and where they write.
+#[derive(Debug, Clone)]
+pub(super) struct Side {
+    /// The provider the runs ask, as the plan shows it.
+    pub(super) provider: ProviderInfo,
+    pub(super) sent: Sent,
+    /// The folder the runs write to.
+    pub(super) folder: PathBuf,
+}
+
 /// What every run of a plan is launched from.
 pub(super) struct Launch {
     /// The runtime the runs are made beside.
     pub(super) ai: ActonAI,
     pub(super) how: Arc<RunsConfig>,
-    /// The provider the runs ask, as the plan shows it.
-    pub(super) provider: ProviderInfo,
-    pub(super) sent: Sent,
+    /// The runs that are sent the turn as it is recorded.
+    pub(super) recorded: Side,
+    /// The runs that are sent it as a chat is set now, in a compared plan.
+    pub(super) now: Option<Side>,
     /// The system prompt when the record holds none.
     pub(super) system: Option<String>,
     /// The built-in tools the conversation is offered.
@@ -104,8 +115,16 @@ pub(super) struct Launch {
     /// Whether each run gets a copy of the workspace.
     pub(super) copies: bool,
     pub(super) tools: ToolsRun,
-    /// The folder the runs write to.
-    pub(super) folder: PathBuf,
+}
+
+impl Side {
+    /// Whether `ai` asks what the person was shown in the plan.
+    fn is_asked_by(&self, ai: &ActonAI) -> bool {
+        let asks = ai.provider_info(&self.provider.name);
+        asks.is_some_and(|asks| {
+            asks.model == self.provider.model && asks.location == self.provider.location
+        })
+    }
 }
 
 /// One run's runtime, on its own copy of the files.
@@ -129,7 +148,26 @@ impl Launched {
     }
 }
 
+impl From<&SentWith> for Sent {
+    /// All of it is known, so none of it is `None`.
+    fn from(next: &SentWith) -> Self {
+        Self {
+            system: Some(next.system.clone().unwrap_or_default()),
+            sampling: Some(next.sampling.clone()),
+            max_rounds: Some(next.max_tool_rounds),
+        }
+    }
+}
+
 impl Launch {
+    /// The side of the runs in `set`.
+    pub(super) fn side(&self, set: RunSet) -> &Side {
+        match (set, &self.now) {
+            (RunSet::Now, Some(now)) => now,
+            _ => &self.recorded,
+        }
+    }
+
     /// How the runs' tools will be ruled on. Makes one copy and one runtime
     /// to find out, where running unasked is possible at all.
     pub(super) async fn how_tools_run(&self) -> ToolsRun {
@@ -169,7 +207,7 @@ impl Launch {
     /// afterwards. A probe that could not start, timed out or said anything
     /// else proves nothing.
     async fn keeps_commands_to_a_copy(&self) -> bool {
-        let probe = match self.launch(None).await {
+        let probe = match self.launch(RunSet::Recorded, None).await {
             Ok(probe) => probe,
             Err(why) => {
                 tracing::debug!(why, "the sandbox could not be tried");
@@ -196,10 +234,15 @@ impl Launch {
         refused && !written
     }
 
-    /// A runtime for one run, and its copy of the files when it has one.
+    /// A runtime for one run of `set`, and its copy of the files when it has one.
     /// `number` is `None` for the probe, which calls no model. Fails with
     /// why, in the words of what failed.
-    pub(super) async fn launch(&self, number: Option<usize>) -> Result<Launched, String> {
+    pub(super) async fn launch(
+        &self,
+        set: RunSet,
+        number: Option<usize>,
+    ) -> Result<Launched, String> {
+        let side = self.side(set);
         let copy = if self.copies {
             let copy = FilesCopy::of(&self.workspace)
                 .await
@@ -215,7 +258,7 @@ impl Launch {
         // Asked again for each run: the person can have the conversation
         // refuse changes while its runs are out.
         let refuses = self.changes_are_refused().await;
-        let config = self.config(refuses);
+        let config = self.config(side, refuses);
         // Only a copy that was shown to hold its commands has any.
         let unasked = copy.is_some() && self.tools == ToolsRun::Unasked && !refuses;
 
@@ -239,7 +282,7 @@ impl Launch {
         builder = builder
             .with_safe_defaults(config.clone(), defaults)
             .map_err(|error| error.to_string())?
-            .default_provider(&self.provider.name)
+            .default_provider(&side.provider.name)
             // What the turn was sent is laid over what the provider was
             // started with.
             .sampling_stays()
@@ -273,15 +316,15 @@ impl Launch {
         // A trail has one writer, and the conversation's runtime is it. A
         // run's calls go in a trail of its own, beside its record.
         if let (Some(trail), Some(number)) = (parent.audit_config(), number) {
-            let file = self.folder.join("audit").join(format!("t{number}.jsonl"));
+            let file = side.folder.join("audit").join(format!("t{number}.jsonl"));
             builder = builder.audit(trail.moved_to(file));
         }
         let ai = builder.launch().await.map_err(|error| error.to_string())?;
-        if !self.asks_as_planned(&ai) {
+        if !side.is_asked_by(&ai) {
             let _ = ai.shutdown().await;
             return Err(format!(
                 "the provider {} is not the one in the plan any more",
-                self.provider.name
+                side.provider.name
             ));
         }
         Ok(Launched {
@@ -292,17 +335,9 @@ impl Launch {
         })
     }
 
-    /// Whether `ai` asks what the person was shown in the plan.
-    fn asks_as_planned(&self, ai: &ActonAI) -> bool {
-        let asks = ai.provider_info(&self.provider.name);
-        asks.is_some_and(|asks| {
-            asks.model == self.provider.model && asks.location == self.provider.location
-        })
-    }
-
     /// The configuration of one run: the conversation's, without what acts
     /// outside the copy and what one process can have only once.
-    fn config(&self, refuses: bool) -> ActonAIConfig {
+    fn config(&self, side: &Side, refuses: bool) -> ActonAIConfig {
         let mut config = self.how.config.clone();
         config.mcp_servers.clear();
         config.skills = None;
@@ -326,7 +361,7 @@ impl Launch {
         config.cli.get_or_insert_with(Default::default).approval =
             refuses.then_some(ApprovalMode::Deny);
         config.priced_as_in(&self.ai);
-        if self.sent.sampling.is_some() {
+        if side.sent.sampling.is_some() {
             // The record's settings are all the turn was sent with. A
             // default the provider has got since, or that the person had
             // taken out, would be laid under them.

@@ -459,6 +459,8 @@ mod tests {
             batch: BatchId::new(),
             runs: runs.to_vec(),
             rate: PassRate::of(passed, passed + failed),
+            rate_now: None,
+            change: None,
             folder: folder.to_path_buf(),
             removed: 0,
             removed_bytes: 0,
@@ -536,6 +538,7 @@ mod tests {
             turn_asked: asked("local", "qwen3:8b", Some(ProviderLocation::ThisMachine)),
             live_tools: Vec::new(),
             left_out: Vec::new(),
+            skills: Vec::new(),
             images: 0,
             not_on_record: Vec::new(),
             credential_replaced: false,
@@ -543,6 +546,7 @@ mod tests {
             turn_cost_microusd: None,
             left_of_cap_microusd: None,
             folder: PathBuf::from("/data/again"),
+            compared: None,
         }
     }
 

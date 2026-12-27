@@ -3,17 +3,19 @@
 use std::fmt;
 use std::sync::Arc;
 
-use super::launch::{Launch, Sent};
+use super::compared::differences;
+use super::launch::{Launch, Sent, Side};
 use super::whom::Whom;
 use super::{
-    files, AgainError, AgainErrorKind, NeedsYes, NotOnRecord, PlanRuns, Reads, RunPlan, RunsConfig,
-    ToolsRun, MOST_RUNS,
+    files, kept, AgainError, AgainErrorKind, Compared, NeedsYes, NotOnRecord, PlanRuns, Reads,
+    RunPlan, RunsConfig, SentWith, ToolsRun, MOST_RUNS,
 };
 use crate::case::{Case, CaseOptions, ReadCheck};
 use crate::config::ApprovalMode;
 use crate::facade::ActonAI;
+use crate::record::RunRecord;
 use crate::safe_defaults::ApprovalInForce;
-use crate::tools::builtins::BuiltinTools;
+use crate::tools::builtins::{BuiltinTools, ACTIVATE_SKILL_TOOL};
 use crate::types::{BatchId, ConversationId};
 use acton_reactive::prelude::*;
 
@@ -27,6 +29,8 @@ pub(super) struct Ready {
     pub(super) case: Case,
     pub(super) launch: Launch,
     whom: Whom,
+    /// What the second set of a compared plan is sent.
+    next: Option<SentWith>,
     /// Whether the check is the turn's own, read when the plan was made.
     checked_as_kept: bool,
 }
@@ -57,13 +61,11 @@ pub(super) async fn make(
         times,
         expect,
         system,
+        compared: next,
     } = asked;
-    if !(1..=MOST_RUNS).contains(&times) {
-        return Err(AgainErrorKind::HowMany {
-            asked: times,
-            most: MOST_RUNS,
-        }
-        .into());
+    let most = MOST_RUNS / if next.is_some() { 2 } else { 1 };
+    if !(1..=most).contains(&times) {
+        return Err(AgainErrorKind::HowMany { asked: times, most }.into());
     }
     // As recorded: the case is run at once and written nowhere but in the
     // runs' own records, whose writer takes the keys out.
@@ -85,10 +87,24 @@ pub(super) async fn make(
             .map_err(|error| AgainErrorKind::SettingRefused(error.to_string()))?;
     }
     let not_on_record = sent.missing();
+    if next.is_some() {
+        can_be_compared(&whom, &not_on_record)?;
+    }
     let credential_replaced = sent
         .system
         .as_ref()
         .is_some_and(|system| system.contains(crate::config::redact::REDACTED));
+    // An answer's calls are named by a tool; the skill is in what it was
+    // asked for.
+    let mut skills: Vec<String> = record
+        .tool_calls
+        .iter()
+        .filter(|call| call.name == ACTIVATE_SKILL_TOOL)
+        .filter_map(|call| call.arguments["name"].as_str())
+        .map(str::to_string)
+        .collect();
+    skills.sort();
+    skills.dedup();
     // What the conversation's own turns are offered, of the built-in tools.
     let offered: Vec<&'static str> = ai.builtins().map_or_else(Vec::new, |builtins| {
         BuiltinTools::available()
@@ -111,28 +127,41 @@ pub(super) async fn make(
         .join(conversation.to_string())
         .join(turn.to_string())
         .join(batch.to_string());
+    let recorded = Side {
+        provider: whom.asks.clone(),
+        sent,
+        folder: folder.clone(),
+    };
+    let (now, compared) = match &next {
+        Some(next) => {
+            let (now, compared) = compare(ai, &record, &recorded, next).await?;
+            (Some(now), Some(compared))
+        }
+        None => (None, None),
+    };
     let copies = files::can_copy(&workspace).await;
     let mut launch = Launch {
         ai: ai.clone(),
         how: Arc::clone(how),
-        provider: whom.asks.clone(),
-        sent,
+        recorded,
+        now,
         system,
         offered,
         workspace: workspace.clone(),
         copies,
         tools: ToolsRun::default(),
-        folder: folder.clone(),
     };
     launch.tools = launch.how_tools_run().await;
 
     let priced = ai.is_priced(&provider);
-    let needs_yes = needs_yes(ai, &whom, launch.tools).await;
+    let needs_yes = needs_yes(ai, &whom, launch.now.as_ref(), launch.tools).await;
+    let all_priced = priced && compared.as_ref().is_none_or(|now| now.priced);
+    let runs = times * if compared.is_some() { 2 } else { 1 };
     let plan = RunPlan {
         batch,
         turn,
         times,
-        at_once: if priced { times.min(AT_ONCE) } else { 1 },
+        at_once: if all_priced { runs.min(AT_ONCE) } else { 1 },
         workspace,
         copies,
         tools: launch.tools,
@@ -144,6 +173,7 @@ pub(super) async fn make(
         turn_asked: whom.turn.clone(),
         live_tools: made.origin.live_tools,
         left_out,
+        skills,
         images: made.images,
         not_on_record,
         credential_replaced,
@@ -151,6 +181,7 @@ pub(super) async fn make(
         turn_cost_microusd: record.cost.as_ref().map(|cost| cost.total_microusd),
         left_of_cap_microusd: left_of_cap(ai).await,
         folder,
+        compared,
     };
     Ok(Ready {
         conversation,
@@ -158,14 +189,72 @@ pub(super) async fn make(
         case: made.case,
         launch,
         whom,
+        next,
         checked_as_kept,
     })
+}
+
+/// Whether runs as recorded say anything of the turn. They have to ask its
+/// model, and be sent all that it was sent.
+fn can_be_compared(whom: &Whom, missing: &[NotOnRecord]) -> Result<(), AgainErrorKind> {
+    if !missing.is_empty() {
+        let missing = missing.to_vec();
+        return Err(AgainErrorKind::NotComparable { missing });
+    }
+    if whom.is_another_model() {
+        let model = whom.turn.model.clone().unwrap_or_default();
+        return Err(AgainErrorKind::ModelGone { model });
+    }
+    Ok(())
+}
+
+/// The second set of runs, which is sent the turn with `next`, and what the
+/// plan says of it.
+async fn compare(
+    ai: &ActonAI,
+    record: &RunRecord,
+    recorded: &Side,
+    next: &SentWith,
+) -> Result<(Side, Compared), AgainError> {
+    let provider = ai
+        .provider_info(&next.provider)
+        .ok_or(AgainErrorKind::NoProvider)?;
+    ai.check_sampling(&provider.name, &next.sampling)
+        .map_err(|error| AgainErrorKind::SettingRefused(error.to_string()))?;
+    let now = Side {
+        provider,
+        sent: Sent::from(next),
+        folder: recorded.folder.join(kept::NOW),
+    };
+    let differs = differences(recorded, &now, next, &ai.secrets().await);
+    if differs.is_empty() {
+        return Err(AgainErrorKind::NothingDiffers.into());
+    }
+    let (name, asks) = (&now.provider.name, &now.provider);
+    let cost = ai.pricing().cost_for(name, &record.usage);
+    let compared = Compared {
+        differs,
+        provider: name.clone(),
+        model: asks.model.clone(),
+        location: asks.location.clone(),
+        priced: ai.is_priced(name),
+        cost_microusd: cost.map(|cost| cost.total_microusd),
+        waiting: next.waiting.clone(),
+    };
+    Ok((now, compared))
 }
 
 impl Ready {
     /// What needs a yes at this moment.
     pub(super) async fn needs_yes_now(&self) -> Vec<NeedsYes> {
-        needs_yes(&self.launch.ai, &self.whom, self.plan.tools).await
+        let Launch { ai, now, .. } = &self.launch;
+        needs_yes(ai, &self.whom, now.as_ref(), self.plan.tools).await
+    }
+
+    /// Whether a chat that is set as `now` is not set as this plan says. A
+    /// plan that compares nothing says nothing of it.
+    pub(super) fn setup_changed(&self, now: Option<&SentWith>) -> bool {
+        self.next.as_ref().is_some_and(|next| now != Some(next))
     }
 
     /// Whether the turn has another check by now. A plan that brought its
@@ -181,11 +270,17 @@ impl Ready {
     }
 }
 
-/// What the person has to agree to before runs that ask `whom`, with tools
-/// ruled on as `tools` says, may start.
-async fn needs_yes(ai: &ActonAI, whom: &Whom, tools: ToolsRun) -> Vec<NeedsYes> {
-    let mut reasons: Vec<NeedsYes> = whom.needs_yes().collect();
-    if ai.is_priced(&whom.asks.name) {
+/// What the person has to agree to before runs that ask `whom`, and those of
+/// a second set `now`, with tools ruled on as `tools` says, may start.
+async fn needs_yes(
+    ai: &ActonAI,
+    whom: &Whom,
+    now: Option<&Side>,
+    tools: ToolsRun,
+) -> Vec<NeedsYes> {
+    let now = now.map(|now| &now.provider);
+    let mut reasons: Vec<NeedsYes> = whom.needs_yes(now).collect();
+    if ai.is_priced(&whom.asks.name) || now.is_some_and(|now| ai.is_priced(&now.name)) {
         reasons.push(NeedsYes::Cost);
     }
     if tools == ToolsRun::Unasked && asks_its_person(ai).await {
@@ -229,7 +324,6 @@ mod tests {
     use super::*;
     use crate::approval::desk::{ApprovalRules, Approvals};
     use crate::config::ActonAIConfig;
-    use crate::record::RunRecord;
     use crate::safe_defaults::SafeDefaults;
 
     /// The record of a turn that reached no model.
@@ -272,7 +366,7 @@ mod tests {
             .expect("the runtime launches");
         // Its model is on this machine, so asking it needs no yes.
         let whom = Whom::of(&ai, &never_asked()).expect("it has a provider");
-        let reasons = || needs_yes(&ai, &whom, ToolsRun::Unasked);
+        let reasons = || needs_yes(&ai, &whom, None, ToolsRun::Unasked);
         assert_eq!(reasons().await, []);
 
         let desk = ai.approvals().expect("it has a desk");
@@ -280,6 +374,6 @@ mod tests {
 
         assert_eq!(reasons().await, [NeedsYes::UnaskedCommands]);
         // Runs that refuse every change need none for it.
-        assert_eq!(needs_yes(&ai, &whom, ToolsRun::Unproven).await, []);
+        assert_eq!(needs_yes(&ai, &whom, None, ToolsRun::Unproven).await, []);
     }
 }
