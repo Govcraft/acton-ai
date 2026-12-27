@@ -450,6 +450,8 @@ mod tests {
             runs: runs.to_vec(),
             rate: PassRate::of(passed, passed + failed),
             folder: folder.to_path_buf(),
+            removed: 0,
+            removed_bytes: 0,
         }
     }
 

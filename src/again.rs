@@ -56,6 +56,7 @@
 pub(crate) mod bench;
 mod error;
 pub(crate) mod files;
+pub(crate) mod kept;
 mod launch;
 mod plan;
 pub(crate) mod rate;
@@ -73,7 +74,9 @@ use acton_reactive::prelude::*;
 use crate::case::{CheckFailure, Expect};
 use crate::config::ActonAIConfig;
 use crate::facade::{ActonAI, ActonAIBuilder};
+use crate::memory::SessionDeleted;
 use crate::messages::Usage;
+use crate::record::shelf::{self, OpenMark};
 use crate::record::RunRecord;
 use crate::types::{BatchId, ConversationId, TurnId};
 
@@ -94,6 +97,7 @@ pub struct RunsConfig {
     config: ActonAIConfig,
     file: Option<PathBuf>,
     adds: Option<Arc<Adds>>,
+    limit_mb: Option<u64>,
 }
 
 impl RunsConfig {
@@ -106,7 +110,17 @@ impl RunsConfig {
             config,
             file: None,
             adds: None,
+            limit_mb: None,
         }
+    }
+
+    /// Removes the oldest batches once the records of all runs together take
+    /// more than this, in MiB. 0 is no limit, which is what there is without
+    /// this. It is looked at as each batch ends, and neither that batch nor
+    /// one that still runs is removed.
+    pub const fn with_limit_mb(mut self, limit_mb: u64) -> Self {
+        self.limit_mb = if limit_mb == 0 { None } else { Some(limit_mb) };
+        self
     }
 
     /// Names the file the configuration was read from. The runs' records
@@ -411,6 +425,11 @@ pub struct RunsFinished {
     pub rate: Option<PassRate>,
     /// The folder the runs wrote to.
     pub folder: PathBuf,
+    /// How many records of older runs were removed to keep to the
+    /// [limit](RunsConfig::with_limit_mb).
+    pub removed: usize,
+    /// How many bytes they took.
+    pub removed_bytes: u64,
 }
 
 /// How one run went.
@@ -489,10 +508,22 @@ struct Batches {
     /// each conversation.
     asked: u64,
     last_asked: HashMap<ConversationId, u64>,
-    /// What stops each batch that runs.
-    running: HashMap<BatchId, CancellationToken>,
+    /// The batches that run, or are about to.
+    running: HashMap<BatchId, Out>,
+    /// Keeps the records of runs within their limit, when there is one.
+    shelf: Option<ActorHandle>,
     /// Told when the actor stops, for a plan that is being made.
     stopping: CancellationToken,
+}
+
+/// A batch from the moment its start is asked for.
+#[derive(Debug)]
+struct Out {
+    conversation: ConversationId,
+    /// Stops its runs.
+    stop: CancellationToken,
+    /// Whether it was let start.
+    started: bool,
 }
 
 impl RunsAgain {
@@ -500,16 +531,30 @@ impl RunsAgain {
     /// the returned handle [`PlanRuns`], [`StartRuns`] and [`StopRuns`].
     ///
     /// One serves every conversation of the runtime, and it stops with the
-    /// runtime. Stopped sooner, it stops every run that is out.
+    /// runtime. Stopped sooner, it stops every run that is out. Deleting a
+    /// session in its runtime stops the runs of that conversation. A
+    /// [`TurnRecords`](crate::record::TurnRecords) or a
+    /// [`RecordsRemover`](crate::record::RecordsRemover) then removes their
+    /// records, when it was told of
+    /// [their folder](crate::record::RecordsConfig::with_runs).
     ///
     /// The runs use a process sandbox where the runtime does, so `main` has
     /// to begin as [`safe_defaults`](crate::safe_defaults) says.
     pub async fn start(ai: &ActonAI, how: RunsConfig) -> ActorHandle {
         let mut runtime = ai.runtime().clone();
+        let shelf = match how.limit_mb {
+            Some(limit) => {
+                Some(shelf::shelf(&mut runtime, how.folder.clone(), limit, kept::sweep).await)
+            }
+            None => None,
+        };
         let mut actor = runtime.new_actor::<Batches>();
+        actor.model.shelf = shelf;
         actor.model.ai = Some(ai.clone());
         actor.model.how = Some(Arc::new(how));
         handlers(&mut actor);
+        // Before it starts, so that no deletion is missed.
+        actor.handle().subscribe::<SessionDeleted>().await;
         actor.start().await
     }
 }
@@ -609,10 +654,14 @@ fn handlers(actor: &mut ManagedActor<Idle, Batches>) {
         let asker = ctx.reply_envelope();
         let me = actor.handle().clone();
         let ready = actor.model.planned.get(&start.batch).cloned();
-        if ready.is_some() {
+        if let Some(ready) = &ready {
             // From here on, so that a stop sent right after is heard.
             let batch = start.batch.clone();
-            actor.model.running.entry(batch).or_default();
+            actor.model.running.entry(batch).or_insert_with(|| Out {
+                conversation: ready.conversation.clone(),
+                stop: CancellationToken::new(),
+                started: false,
+            });
         }
         // What needs a yes is asked again. The person can have changed how
         // the conversation rules on its calls since the plan was made.
@@ -645,22 +694,24 @@ fn handlers(actor: &mut ManagedActor<Idle, Batches>) {
         let ready = match to_start(&mut actor.model.planned, &batch, &needs_yes, &agreed) {
             Ok(ready) => ready,
             Err(kind) => {
-                // One that has no plan any more may be running.
-                if actor.model.planned.contains_key(&batch) {
-                    actor.model.running.remove(&batch);
-                }
+                // A second start of one that runs is refused, and it runs on.
+                let running = &mut actor.model.running;
+                running.retain(|id, out| *id != batch || out.started);
                 let result = Err(kind.into());
                 return Reply::pending(async move {
                     asker.send(RunsStarted { batch, result }).await;
                 });
             }
         };
-        let stop = actor
-            .model
-            .running
-            .entry(batch.clone())
-            .or_default()
-            .clone();
+        let out = actor.model.running.entry(batch.clone());
+        let out = out.or_insert_with(|| Out {
+            conversation: ready.conversation.clone(),
+            stop: CancellationToken::new(),
+            started: true,
+        });
+        out.started = true;
+        let stop = out.stop.clone();
+        let shelf = actor.model.shelf.clone();
         let me = actor.handle().clone();
         actor.handle().tracker().spawn(async move {
             // Before the first run can be reported.
@@ -669,7 +720,17 @@ fn handlers(actor: &mut ManagedActor<Idle, Batches>) {
                 result: Ok(()),
             };
             asker.send(started).await;
-            let finished = runs::all(&ready, stop, &report_to).await;
+            let folder = &ready.plan.folder;
+            let mark = marked(folder.clone()).await;
+            let mut finished = runs::all(&ready, stop, &report_to).await;
+            if let Some(mark) = mark {
+                unmarked(folder.clone(), mark).await;
+            }
+            if let Some(shelf) = shelf {
+                let tidied = shelf::tidy(&shelf, vec![folder.clone()]).await;
+                finished.removed = tidied.removed;
+                finished.removed_bytes = tidied.bytes;
+            }
             me.send(Over { batch }).await;
             report_to.send(finished).await;
         });
@@ -677,8 +738,22 @@ fn handlers(actor: &mut ManagedActor<Idle, Batches>) {
     });
 
     actor.act_on_sync::<StopRuns>(|actor, ctx| {
-        if let Some(stop) = actor.model.running.get(&ctx.message().batch) {
-            stop.cancel();
+        if let Some(out) = actor.model.running.get(&ctx.message().batch) {
+            out.stop.cancel();
+        }
+    });
+
+    actor.mutate_on_sync::<SessionDeleted>(|actor, ctx| {
+        let gone = &ctx.message().conversation;
+        let batches = &mut actor.model;
+        // A plan that is still being made is not the last one any more, so
+        // it is not kept when it comes in.
+        batches.last_asked.remove(gone);
+        batches.planned.retain(|_, plan| plan.conversation != *gone);
+        for out in batches.running.values() {
+            if out.conversation == *gone {
+                out.stop.cancel();
+            }
         }
     });
 
@@ -688,11 +763,25 @@ fn handlers(actor: &mut ManagedActor<Idle, Batches>) {
 
     actor.before_stop(|actor| {
         actor.model.stopping.cancel();
-        for stop in actor.model.running.values() {
-            stop.cancel();
+        for out in actor.model.running.values() {
+            out.stop.cancel();
         }
         Reply::ready()
     });
+}
+
+/// Marks the folder of a batch as in use, so that nothing removes what its
+/// runs write, here or in another program.
+async fn marked(folder: PathBuf) -> Option<OpenMark> {
+    tokio::task::spawn_blocking(move || OpenMark::take(&folder))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Takes the mark off again.
+async fn unmarked(folder: PathBuf, mark: OpenMark) {
+    let _ = tokio::task::spawn_blocking(move || shelf::unmark(&folder, mark)).await;
 }
 
 /// Takes the plan `batch` out of `planned` to start it, or says why it
