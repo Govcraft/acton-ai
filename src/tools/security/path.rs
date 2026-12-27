@@ -5,7 +5,7 @@
 
 use std::ffi::OsStr;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 /// The way up, refused as a whole part of a path.
 const PARENT: &str = "..";
@@ -367,6 +367,7 @@ impl PathValidator {
     /// - The path cannot be canonicalized (doesn't exist, permission denied)
     /// - The canonical path is outside all allowed roots
     pub fn validate(&self, path: &Path) -> Result<PathBuf, PathValidationError> {
+        self.refuse_to_reach_out(path)?;
         let roots = self.roots();
 
         // 1. Check denied patterns in the path as written FIRST. This
@@ -399,6 +400,30 @@ impl PathValidator {
         self.refuse_denied(&roots, &canonical, path)?;
 
         Ok(canonical)
+    }
+
+    /// Fails when only looking whether `path` is there would contact another
+    /// computer or a device, and no allowed root is there. Goes by how the
+    /// path is written, so it comes before anything that looks.
+    ///
+    /// This concerns Windows, where `\\host\share\file` is a path: opening
+    /// it contacts the host and may offer it the sign-in of the person.
+    pub(crate) fn refuse_to_reach_out(&self, path: &Path) -> Result<(), PathValidationError> {
+        let Some(place) = place_beyond_the_disks(path) else {
+            return Ok(());
+        };
+        let allowed = |root: &PathBuf| {
+            let there = |root: &Path| place_beyond_the_disks(root).as_ref() == Some(&place);
+            // A drive letter can stand for a share.
+            there(root) || root.canonicalize().is_ok_and(|root| there(&root))
+        };
+        if self.allowed_roots.iter().any(allowed) {
+            return Ok(());
+        }
+        Err(PathValidationError::OutsideAllowedRoots {
+            path: path.to_path_buf(),
+            allowed_roots: self.allowed_roots.clone(),
+        })
     }
 
     /// The allowed roots, as given and as they resolve.
@@ -514,6 +539,7 @@ impl PathValidator {
     /// - The parent directory cannot be resolved
     /// - The parent is outside allowed roots
     pub fn validate_parent(&self, path: &Path) -> Result<PathBuf, PathValidationError> {
+        self.refuse_to_reach_out(path)?;
         let roots = self.roots();
 
         // Check denied patterns first
@@ -582,6 +608,22 @@ impl PathValidator {
                 reason: "no existing ancestor directory found".to_string(),
             })
         }
+    }
+}
+
+/// The host and share, or the device, that `path` begins with. `None` for a
+/// path on a disk, which every path is but on Windows.
+fn place_beyond_the_disks(path: &Path) -> Option<(String, String)> {
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return None;
+    };
+    let name = |name: &OsStr| name.to_string_lossy().to_lowercase();
+    match prefix.kind() {
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => None,
+        Prefix::UNC(host, share) | Prefix::VerbatimUNC(host, share) => {
+            Some((name(host), name(share)))
+        }
+        Prefix::DeviceNS(device) | Prefix::Verbatim(device) => Some((String::new(), name(device))),
     }
 }
 
@@ -682,6 +724,39 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_to_another_computer_is_refused_before_it_is_looked_at() {
+        let refused = |validator: &PathValidator, path: &str| {
+            validator.refuse_to_reach_out(Path::new(path)).is_err()
+        };
+        let on_a_disk = PathValidator::scoped(r"C:\project".into());
+        for path in [
+            r"\\host\share\a.png",
+            "//host/share/a.png",
+            r"/\host\share/a.png",
+            r"\/host/share\a.png",
+            r"\\?\UNC\host\share\a.png",
+            r"\\.\pipe\a",
+        ] {
+            assert!(refused(&on_a_disk, path), "{path}");
+        }
+        for path in [
+            r"C:\a.png",
+            r"\\?\C:\a.png",
+            r"D:\a.png",
+            r"src\a.png",
+            "/a.png",
+        ] {
+            assert!(!refused(&on_a_disk, path), "{path}");
+        }
+        // A project on a share is worked on as one on a disk is.
+        let on_a_share = PathValidator::scoped(r"\\Host\share\project".into());
+        assert!(!refused(&on_a_share, "//host/share/project/a.png"));
+        assert!(!refused(&on_a_share, r"\\?\UNC\host\Share\project\a.png"));
+        assert!(refused(&on_a_share, r"\\other\share\project\a.png"));
+    }
 
     #[test]
     fn new_uses_current_dir_as_allowed_root() {

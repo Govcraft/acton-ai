@@ -332,6 +332,10 @@ let result = validator.validate(Path::new("/home/user/project/link.txt"));
 // Returns Err(OutsideAllowedRoots { ... })
 ```
 
+### Paths of other computers on Windows
+
+On Windows, looking whether `\\host\share\file` exists contacts that host. `PathValidator` refuses such a path by how it is written, before anything looks, unless an allowed directory is on the same share. The limit: a link on your own disk that leads to a share is followed before it is refused, so it does contact the host.
+
 ### Error types
 
 Path validation returns `PathValidationError` with three variants:
