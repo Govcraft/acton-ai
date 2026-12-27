@@ -69,6 +69,7 @@ pub mod actor_host;
 pub mod agent;
 pub mod agreements;
 pub mod approval;
+pub mod attention;
 pub mod audit;
 pub mod case;
 #[cfg(any(feature = "tls-ring", feature = "fips"))]
@@ -104,6 +105,7 @@ pub mod prompt;
 pub mod providers;
 pub mod record;
 pub mod safe_defaults;
+pub mod secrets;
 pub mod session;
 pub mod shell;
 pub use prompt::portable;

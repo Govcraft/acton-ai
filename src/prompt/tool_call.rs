@@ -80,8 +80,7 @@ pub(super) struct Claimed {
 #[acton_message]
 pub(super) struct Release {
     pub(super) tool: String,
-    /// Set when the person declined the call (the hook answered with
-    /// [`refusal::declined`](crate::approval::refusal::declined)): what the
+    /// Set when the person declined the call and said nothing more: what the
     /// model proposed and what it was told. The turn keeps it until it ends,
     /// and refuses the same call again without asking.
     pub(super) refused: Option<(serde_json::Value, String)>,
@@ -789,16 +788,20 @@ fn refuse(
     let held = actor.model.held.take();
     // A person's no to this call is the turn's to remember. Another reason
     // may depend on something that changes within the turn ("run the tests
-    // first"), so such a hook is asked every time. A call refused from
-    // memory is already there.
+    // first"), so such a hook is asked every time, and so is the person when
+    // they said something with their no: the model may have done it. A call
+    // refused from memory is already there.
     let refused = match (&reason, decided_by) {
-        (DenialReason::Callback { reason }, Decider::Callback)
-            if panic.is_none()
-                && step.refused_before.is_none()
-                && crate::approval::refusal::is_declined(reason) =>
-        {
-            Some((step.call.arguments.clone(), reason.clone()))
-        }
+        (
+            DenialReason::Declined {
+                tool_name,
+                words: None,
+            },
+            Decider::Callback,
+        ) => Some((
+            step.call.arguments.clone(),
+            crate::approval::refusal::declined(tool_name),
+        )),
         _ => None,
     };
     settle(actor, panic, async move {
@@ -1062,7 +1065,13 @@ impl ToolStep {
     /// watching only one of them reaches the same conclusion. Callers settle
     /// `success` and `summary` before calling this, which is what makes that
     /// possible.
-    async fn finish_tool(&self, success: bool, summary: String, output: Option<serde_json::Value>) {
+    async fn finish_tool(
+        &self,
+        success: bool,
+        summary: String,
+        output: Option<serde_json::Value>,
+        refused: Option<crate::policy::Refused>,
+    ) {
         if self.line.reports_tools() {
             self.line.tool_ended(crate::conversation::ToolEnded {
                 turn_id: self.turn_id.clone(),
@@ -1071,6 +1080,7 @@ impl ToolStep {
                 success,
                 summary: summary.clone(),
                 output: output.clone(),
+                refused: refused.clone(),
             });
         }
         self.broadcaster
@@ -1091,6 +1101,7 @@ impl ToolStep {
                 success,
                 summary,
                 output,
+                refused,
             })
             .await;
     }
@@ -1156,9 +1167,10 @@ impl ToolStep {
         // still have asked. A call the rules now refuse themselves,
         // over a cap for one, gets the rules' own reason below.
         if self.refused_before.is_some() && self.needs_approval() {
-            let reason = crate::approval::refusal::declined_already(&self.call.name);
             return GateOutcome::Deny {
-                reason: DenialReason::Callback { reason },
+                reason: DenialReason::DeclinedAlready {
+                    tool_name: self.call.name.clone(),
+                },
                 decided_by: Decider::Callback,
             };
         }
@@ -1195,7 +1207,8 @@ impl ToolStep {
         // see, and `success: false` is exactly what the REPL already renders
         // as a failed call.
         let summary = summarize_error(&reason.to_string(), SUMMARY_LIMIT);
-        self.finish_tool(false, summary, None).await;
+        self.finish_tool(false, summary, None, Some(reason.into()))
+            .await;
 
         self.record(
             &self.call.arguments,
@@ -1285,7 +1298,7 @@ impl ToolStep {
             Ok(value) => value.clone(),
             Err(e) => serde_json::Value::String(e.to_string()),
         };
-        self.finish_tool(success, summary.clone(), Some(output))
+        self.finish_tool(success, summary.clone(), Some(output), None)
             .await;
 
         let tool_outcome = if result.is_ok() {

@@ -97,12 +97,13 @@ pub struct RunRecorder {
 impl ActonAI {
     /// Starts recording a run. The run's clock starts now.
     ///
-    /// Requests are priced with the runtime's own pricing, so a provider
+    /// Requests are priced with what [`pricing`](ActonAI::pricing) says now,
+    /// so a provider
     /// without a price yields no cost rather than a zero one.
     pub async fn record_run(&self) -> RunRecorder {
         let mut runtime = self.runtime().clone();
         let mut recording = runtime.new_actor::<Recording>();
-        recording.model.pricing = self.pricing().clone();
+        recording.model.pricing = self.pricing();
 
         // Each change is passed on to the watcher from inside its handler,
         // so the watcher receives the changes in the order they were made.
@@ -548,6 +549,7 @@ impl Recording {
             decision: finished.decision,
             decided_by: finished.decided_by.clone(),
             answered: None,
+            words: None,
             started_at: timestamp(started_at),
             duration_ms: millis(finished.elapsed),
             result: finished.result.clone(),
@@ -871,6 +873,10 @@ pub struct ToolCallRecord {
     /// [`TurnRecords`], and absent from a record made without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered: Option<DecidedBy>,
+    /// What the person said with their no, in their own words. Kept by
+    /// [`TurnRecords`], and only with a no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
     /// When the call was taken up, approval included.
     pub started_at: String,
     /// How long it took from then until its result was known.

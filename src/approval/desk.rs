@@ -89,6 +89,7 @@ use crate::config::{ActonAIConfig, ApprovalMode};
 use crate::memory::persistence::BUSY_WAIT;
 use crate::memory::{LookUpCall, MEMORY_FORGET_TOOL, MEMORY_UPDATE_TOOL};
 use crate::policy::{name_matches, ApprovalDecision, ToolInvocation};
+use crate::secrets::Secrets;
 use crate::types::{ConversationId, TurnId};
 
 /// How long the hook waits on the desk: as long as a person takes.
@@ -205,6 +206,9 @@ pub struct CallAnswered {
     pub by: DecidedBy,
     /// Whether the call may run.
     pub ran: bool,
+    /// What the person said with their no, in their own words. Only ever
+    /// there when `by` is [`DecidedBy::Declined`].
+    pub words: Option<String>,
 }
 
 /// One call, put in front of whoever staffs the desk.
@@ -224,12 +228,72 @@ pub struct Question {
 }
 
 /// The person's answer to a [`Question`].
+///
+/// ```
+/// use acton_ai::approval::desk::{Answer, Answered};
+///
+/// let no = Answered::new(7, Answer::No).saying("use spaces, not tabs");
+/// assert_eq!(no.words.as_deref(), Some("use spaces, not tabs"));
+/// ```
 #[acton_message]
+#[non_exhaustive]
 pub struct Answered {
     /// The ticket of the question this answers.
     pub ticket: u64,
     /// What they said.
     pub answer: Answer,
+    /// What they wrote with a no, for the model to act on. The desk leaves
+    /// it out with any other answer.
+    pub words: Option<String>,
+}
+
+impl Answered {
+    /// This answer to the question `ticket`, with nothing more said.
+    #[must_use]
+    pub const fn new(ticket: u64, answer: Answer) -> Self {
+        Self {
+            ticket,
+            answer,
+            words: None,
+        }
+    }
+
+    /// Adds what the person wrote: why not, or what to do instead.
+    ///
+    /// It counts with [`Answer::No`] alone. The desk takes the space around
+    /// it away, cuts it past [`WORDS_MAX_CHARS`] with a note that says so,
+    /// and takes the runtime's own provider keys out of it. The model then
+    /// reads it, the turn's record keeps it, and [`CallAnswered`] says it.
+    #[must_use]
+    pub fn saying(mut self, words: impl Into<String>) -> Self {
+        self.words = Some(words.into());
+        self
+    }
+}
+
+/// The most of what a person writes with a no that is passed on, in
+/// characters.
+pub const WORDS_MAX_CHARS: usize = 4_000;
+
+/// What the person wrote with a no, as everybody else gets it. `None` when
+/// they wrote nothing.
+fn said(words: &str, keys: &Secrets) -> Option<String> {
+    let words = words.trim();
+    if words.is_empty() {
+        return None;
+    }
+    // Before the cut, which could otherwise leave half of a key.
+    let cleaned = keys.taken_out_of(words);
+    let words = cleaned.as_deref().unwrap_or(words);
+    let total = words.chars().count();
+    if total <= WORDS_MAX_CHARS {
+        return Some(words.to_string());
+    }
+    let kept: String = words.chars().take(WORDS_MAX_CHARS).collect();
+    Some(format!(
+        "{kept} [... cut here: {} of {total} characters are not passed on]",
+        total - WORDS_MAX_CHARS
+    ))
 }
 
 /// A run's approvals: the rules, and the way to reach the desk that applies
@@ -409,7 +473,8 @@ impl Approvals {
 
     /// Starts the desk under the mode `named`, or the one these stand for
     /// where nobody named one. `listed` is the `allow` list of the tool
-    /// policy in force, when it has one. Until someone
+    /// policy in force, when it has one, and `keys` are taken out of what
+    /// a person writes with a no. Until someone
     /// [staffs](Self::staff) the desk, a call that would need asking about
     /// is refused.
     pub(crate) async fn open(
@@ -417,6 +482,7 @@ impl Approvals {
         runtime: &mut ActorRuntime,
         named: Option<ApprovalMode>,
         listed: Option<Vec<String>>,
+        keys: Secrets,
     ) {
         if self.desk.get().is_some() {
             return;
@@ -426,6 +492,7 @@ impl Approvals {
         desk.model.named = named;
         desk.model.listed = listed;
         desk.model.never_unasked = self.never_unasked;
+        desk.model.keys = keys;
 
         desk.mutate_on::<Decide>(|actor, ctx| {
             let Decide { invocation, leash } = ctx.message().clone();
@@ -433,8 +500,7 @@ impl Approvals {
             Reply::pending(deliver(actor.handle(), actor.broker(), effects))
         });
         desk.mutate_on::<Answered>(|actor, ctx| {
-            let Answered { ticket, answer } = *ctx.message();
-            let effects = actor.model.answered(ticket, answer);
+            let effects = actor.model.answered(ctx.message().clone());
             Reply::pending(deliver(actor.handle(), actor.broker(), effects))
         });
         desk.mutate_on::<Staffed>(|actor, ctx| {
@@ -704,23 +770,28 @@ enum Effect {
     Ask(Box<Asking>),
 }
 
-/// A ruling on `invocation` by `by`, which lets it run when `refusal` is
+/// A ruling on `invocation` by `by`, which lets it run when `refused` is
 /// `None`.
 fn decided(
     invocation: ToolInvocation,
     by: DecidedBy,
-    refusal: Option<String>,
+    refused: Option<ApprovalDecision>,
     reply: OutboundEnvelope,
 ) -> Effect {
+    let words = match &refused {
+        Some(ApprovalDecision::Declined { words }) => words.clone(),
+        _ => None,
+    };
     let answered = CallAnswered {
         conversation: invocation.conversation,
         turn: invocation.turn_id,
         call: invocation.tool_call_id,
         tool: invocation.tool_name,
         by,
-        ran: refusal.is_none(),
+        ran: refused.is_none(),
+        words,
     };
-    let decision = refusal.map_or(ApprovalDecision::Approve, ApprovalDecision::deny);
+    let decision = refused.unwrap_or(ApprovalDecision::Approve);
     Effect::Decided(reply, decision, Box::new(answered))
 }
 
@@ -823,6 +894,8 @@ struct Desk {
     /// Tools already reported as refused, so the hint appears once each.
     warned: BTreeSet<String>,
     tickets: u64,
+    /// The keys the runtime calls its services with.
+    keys: Secrets,
 }
 
 impl Desk {
@@ -1004,14 +1077,15 @@ impl Desk {
             }
             Ruling::Refuse => {
                 let refusal = self.refuse(&invocation.tool_name);
-                effects.push(decided(invocation, DecidedBy::Mode, Some(refusal), reply));
+                let refused = Some(ApprovalDecision::deny(refusal));
+                effects.push(decided(invocation, DecidedBy::Mode, refused, reply));
             }
             Ruling::Nobody => {
                 let refusal = self.nobody(&invocation.tool_name);
                 effects.push(decided(
                     invocation,
                     DecidedBy::Unanswered,
-                    Some(refusal),
+                    Some(ApprovalDecision::deny(refusal)),
                     reply,
                 ));
             }
@@ -1023,7 +1097,8 @@ impl Desk {
                     ..
                 } = &invocation;
                 if let Some(reason) = too_long_to_ask(tool_name, arguments, &Limits::default()) {
-                    effects.push(decided(invocation, DecidedBy::TooLong, Some(reason), reply));
+                    let refused = Some(ApprovalDecision::deny(reason));
+                    effects.push(decided(invocation, DecidedBy::TooLong, refused, reply));
                     return effects;
                 }
                 self.tickets += 1;
@@ -1042,7 +1117,12 @@ impl Desk {
     }
 
     /// Applies the person's answer to the open question, then moves on.
-    fn answered(&mut self, ticket: u64, answer: Answer) -> Vec<Effect> {
+    fn answered(&mut self, answered: Answered) -> Vec<Effect> {
+        let Answered {
+            ticket,
+            answer,
+            words,
+        } = answered;
         let mut effects = Vec::new();
         // An answer to anything but an open question is one that arrived
         // after its question came down.
@@ -1054,7 +1134,7 @@ impl Desk {
         };
         let conversation = open.invocation.conversation.clone();
         let tool = open.invocation.tool_name.clone();
-        let (by, refusal) = match answer {
+        let (by, refused) = match answer {
             Answer::Yes => (DecidedBy::Person, None),
             Answer::Always => {
                 // "Always" for a tool that is asked about every time is
@@ -1067,9 +1147,15 @@ impl Desk {
                 }
                 (DecidedBy::Person, None)
             }
-            Answer::No => (DecidedBy::Declined, Some(refusal::declined(&tool))),
+            Answer::No => {
+                let words = words.and_then(|words| said(&words, &self.keys));
+                (
+                    DecidedBy::Declined,
+                    Some(ApprovalDecision::Declined { words }),
+                )
+            }
         };
-        effects.push(decided(open.invocation, by, refusal, open.reply));
+        effects.push(decided(open.invocation, by, refused, open.reply));
         let at = self.post_of(conversation.as_ref());
         self.advance(at.as_ref(), &mut effects);
         effects
@@ -1099,7 +1185,7 @@ impl Desk {
                 effects.push(decided(
                     open.invocation,
                     DecidedBy::Unanswered,
-                    Some(refusal),
+                    Some(ApprovalDecision::deny(refusal)),
                     open.reply,
                 ));
                 continue;
@@ -1210,10 +1296,10 @@ mod tests {
         person.mutate_on::<Question>(|actor, ctx| {
             actor.model.asked += 1;
             actor.model.shown = Some(ctx.message().invocation.arguments.clone());
-            let answered = Answered {
-                ticket: ctx.message().ticket,
-                answer: actor.model.answer.unwrap_or(Answer::No),
-            };
+            let answered = Answered::new(
+                ctx.message().ticket,
+                actor.model.answer.unwrap_or(Answer::No),
+            );
             let reply = ctx.reply_envelope();
             Reply::pending(async move { reply.send(answered).await })
         });
@@ -1244,6 +1330,7 @@ mod tests {
                 runtime,
                 approvals.named_under(&crate::config::ActonAIConfig::default()),
                 None,
+                Secrets::default(),
             )
             .await;
         approvals
@@ -1252,7 +1339,9 @@ mod tests {
     /// Approvals of a run with nobody to ask, where nobody named a mode.
     async fn open_unattended(runtime: &mut ActorRuntime, named: &[&str]) -> Approvals {
         let approvals = Approvals::refusing_by_default(named.iter().copied());
-        approvals.open(runtime, None, None).await;
+        approvals
+            .open(runtime, None, None, Secrets::default())
+            .await;
         approvals
     }
 
@@ -1349,7 +1438,7 @@ mod tests {
         let forget = call(MEMORY_FORGET_TOOL, json!({ "id": id }));
         assert!(matches!(
             approvals.decide(forget).await,
-            ApprovalDecision::Deny { .. }
+            ApprovalDecision::Declined { .. }
         ));
         assert_eq!(
             shown_to(&person).await,
@@ -1647,12 +1736,11 @@ mod tests {
         let person = person(&mut runtime, Answer::No).await;
         approvals.staff(&person).await;
 
-        let ApprovalDecision::Deny { reason } = approvals
+        let decision = approvals
             .decide(call("bash", json!({"command": "ls"})))
-            .await
-        else {
-            panic!("a declined call must not run");
-        };
+            .await;
+        assert_eq!(decision, ApprovalDecision::Declined { words: None });
+        let reason = refusal::declined("bash");
         assert!(reason.contains("declined"), "{reason}");
         // A model that announced the change before the question is told
         // to take it back.
@@ -1674,6 +1762,28 @@ mod tests {
              and wait for their next message."
         );
         runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[test]
+    fn what_goes_with_a_no_is_trimmed_cleaned_and_cut_in_the_open() {
+        let key = "sk-0123456789abcdef";
+        let keys = Secrets::new([key]);
+        assert_eq!(said(" \n ", &keys), None);
+        assert_eq!(
+            said("  use spaces\nnot tabs ", &keys).as_deref(),
+            Some("use spaces\nnot tabs")
+        );
+        let cleaned = said(&format!("not with {key}, please"), &keys).expect("words");
+        assert_eq!(cleaned, "not with [redacted], please");
+
+        // The key straddles the cut, and no part of it is left.
+        let long = format!("{}{key} end", "é".repeat(WORDS_MAX_CHARS - 5));
+        let cut = said(&long, &keys).expect("words");
+        assert!(!cut.contains("sk-"), "{cut}");
+        assert!(
+            cut.ends_with("[... cut here: 9 of 4009 characters are not passed on]"),
+            "{cut}"
+        );
     }
 
     #[tokio::test]
@@ -1744,6 +1854,7 @@ mod tests {
                 &mut runtime,
                 approvals.named_under(&crate::config::ActonAIConfig::default()),
                 None,
+                Secrets::default(),
             )
             .await;
         assert_eq!(approvals.mode().await, Some(ApprovalMode::Ask));
@@ -1811,12 +1922,12 @@ mod tests {
         // Three calls came in; only the first is in front of the person.
         assert_eq!(questions(&taken), [1]);
 
-        let next = desk.answered(1, Answer::Yes);
+        let next = desk.answered(Answered::new(1, Answer::Yes));
         assert_eq!(approvals_in(&next), 1);
         assert_eq!(questions(&next), [2]);
 
         // An answer for a question that is no longer open changes nothing.
-        assert!(desk.answered(1, Answer::Yes).is_empty());
+        assert!(desk.answered(Answered::new(1, Answer::Yes)).is_empty());
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
@@ -1827,7 +1938,7 @@ mod tests {
         let (mut desk, _held, _taken) =
             desk_with_three_calls(&somebody, ["bash", "bash", "write_file"]);
 
-        let next = desk.answered(1, Answer::Always);
+        let next = desk.answered(Answered::new(1, Answer::Always));
         // The call that was asked about and the bash call behind it.
         assert_eq!(approvals_in(&next), 2);
         // A different tool still gets its own question.
@@ -1845,7 +1956,7 @@ mod tests {
         // The turn behind the second call was cancelled.
         drop(held.remove(1));
 
-        let next = desk.answered(1, Answer::Yes);
+        let next = desk.answered(Answered::new(1, Answer::Yes));
         assert_eq!(questions(&next), [3]);
         runtime.shutdown_all().await.expect("a clean shutdown");
     }

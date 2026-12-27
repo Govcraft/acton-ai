@@ -12,7 +12,10 @@
 //! module compares a configuration before and after a change and reads
 //! that table for each key the change touched.
 
-use crate::config::loosening_words::{told, Words};
+use std::collections::BTreeSet;
+
+use crate::config::list::{INPUT_PRICE, OUTPUT_PRICE};
+use crate::config::loosening_words::{price_down, told, Words};
 use crate::config::project_config::{is_section, looser_of, Looser};
 use crate::config::ActonAIConfig;
 use crate::providers::ProviderLocation;
@@ -75,6 +78,7 @@ pub(crate) fn of(before: &str, after: &str, keys: &[Vec<String>]) -> Option<Loos
     let is: toml::Table = after.parse().unwrap_or_default();
     let mut found: Vec<(String, String)> = Vec::new();
     let mut sent = false;
+    let mut cheaper = BTreeSet::new();
     for key in keys {
         // A section's own name is judged by the keys under it.
         if is_section(key) {
@@ -89,6 +93,10 @@ pub(crate) fn of(before: &str, after: &str, keys: &[Vec<String>]) -> Option<Loos
         match looser_of(key) {
             Looser::Never => {}
             Looser::Sent => sent = true,
+            // A price is four keys, and is told once.
+            Looser::Cheaper => {
+                cheaper.extend(key.get(1).cloned());
+            }
             Looser::Any => found.push((last, words.changed())),
             Looser::Given => {
                 if new.is_some() {
@@ -150,11 +158,55 @@ pub(crate) fn of(before: &str, after: &str, keys: &[Vec<String>]) -> Option<Loos
     if sent {
         found.extend(sent_elsewhere(before, after));
     }
+    found.extend(
+        cheaper
+            .iter()
+            .filter_map(|name| counts_for_less(&was, &is, name)),
+    );
     let word = found.first()?.0.clone();
     Some(Loosens {
         word,
         means: found.into_iter().map(|(_, sentence)| sentence).collect(),
     })
+}
+
+/// Whether a cap in dollars counts what the provider `name` uses.
+pub(crate) fn capped_in_dollars(config: &toml::Table, name: &str) -> bool {
+    let cap = |key: &[&str]| {
+        let key: Vec<String> = key.iter().map(ToString::to_string).collect();
+        at(config, &key).is_some()
+    };
+    cap(&["budget", "total_usd"]) || cap(&["budget", "providers", name])
+}
+
+/// The word and the sentence for a provider whose price goes down or is
+/// taken away while a cap in dollars counts what it uses.
+fn counts_for_less(was: &toml::Table, is: &toml::Table, name: &str) -> Option<(String, String)> {
+    let provider = ["providers", name].map(String::from);
+    if !capped_in_dollars(was, name) || at(is, &provider).is_none() {
+        return None;
+    }
+    // Input that is cached has the price of input when it has none itself.
+    let price = |config: &toml::Table| -> Option<[f64; 4]> {
+        let of = |field: &str| {
+            let key = ["providers", name, "pricing", field].map(String::from);
+            at(config, &key).and_then(number)
+        };
+        let input = of(INPUT_PRICE)?;
+        Some([
+            input,
+            of(OUTPUT_PRICE)?,
+            of("cache_read_per_mtok").unwrap_or(input),
+            of("cache_creation_per_mtok").unwrap_or(input),
+        ])
+    };
+    let old = price(was)?;
+    let new = price(is);
+    if new.is_some_and(|new| new.iter().zip(&old).all(|(new, old)| new >= old)) {
+        return None;
+    }
+    let both = |price: [f64; 4]| (price[0], price[1]);
+    Some(price_down(name, both(old), new.map(both)))
 }
 
 /// How little an approval mode lets through: the higher, the more.
@@ -377,6 +429,62 @@ inherit_env = ["PATH"]
         let strict = FILE.replace("approval = \"deny\"", "approval = \"auto\"");
         let asks = edited(&strict, &[Edit::set(["cli", "approval"], "ask")]).expect("fits");
         assert_eq!(of(&strict, &asks, &[key(["cli", "approval"])]), None);
+    }
+
+    /// A lower price empties a cap in dollars of its meaning, so it counts
+    /// as loosening while there is one. A higher one, a first one and one
+    /// that no such cap counts do not.
+    #[test]
+    fn a_price_loosens_when_it_goes_down_under_a_cap_in_dollars() {
+        let priced = format!(
+            "{FILE}\n[providers.local.pricing]\ninput_per_mtok = 3.0\noutput_per_mtok = 15.0\n"
+        );
+        let judged = |text: &str, edits: &[Edit]| {
+            let after = edited(text, edits).expect("the change fits");
+            let keys: Vec<Vec<String>> = edits.iter().map(|edit| edit.key.clone()).collect();
+            of(text, &after, &keys)
+        };
+        let to = |field: &str, rate: f64| Edit::set(["providers", "local", "pricing", field], rate);
+
+        let free = judged(
+            &priced,
+            &[to("input_per_mtok", 0.0), to("output_per_mtok", 0.0)],
+        )
+        .expect("it loosens");
+        assert_eq!(free.word, "0/0");
+        assert_eq!(free.means.len(), 1, "one price, said once: {free:?}");
+        assert!(free.means[0].contains("from $3.00 in, $15.00 out"));
+        // One amount up does not make up for the other going down.
+        let mixed = [to("input_per_mtok", 9.0), to("output_per_mtok", 14.0)];
+        assert_eq!(judged(&priced, &mixed).expect("it loosens").word, "9/14");
+        // Cached input had the price of input until now.
+        let cached = judged(&priced, &[to("cache_read_per_mtok", 0.3)]).expect("it loosens");
+        assert!(cached.means[0].contains("cached input"), "{cached:?}");
+        let none = judged(
+            &priced,
+            &[
+                Edit::remove(["providers", "local", "pricing", "input_per_mtok"]),
+                Edit::remove(["providers", "local", "pricing", "output_per_mtok"]),
+            ],
+        );
+        assert_eq!(none.expect("it loosens").word, "none");
+
+        assert_eq!(judged(&priced, &[to("input_per_mtok", 4.0)]), None);
+        assert_eq!(judged(&priced, &[to("cache_read_per_mtok", 4.0)]), None);
+        assert_eq!(
+            judged(
+                FILE,
+                &[to("input_per_mtok", 0.0), to("output_per_mtok", 0.0)]
+            ),
+            None,
+            "a first price"
+        );
+        let uncapped = priced.replace("total_usd = 5.0\n", "");
+        assert_eq!(judged(&uncapped, &[to("input_per_mtok", 1.0)]), None);
+        let elsewhere = uncapped.replace("[budget]\n", "[budget]\nproviders = { claude = 1.0 }\n");
+        assert_eq!(judged(&elsewhere, &[to("input_per_mtok", 1.0)]), None);
+        let here = elsewhere.replace("claude = 1.0", "local = 1.0");
+        assert!(judged(&here, &[to("input_per_mtok", 1.0)]).is_some());
     }
 
     fn key<const N: usize>(parts: [&str; N]) -> Vec<String> {

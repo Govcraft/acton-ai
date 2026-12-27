@@ -21,7 +21,7 @@ use crate::conversation::EXIT_CONVERSATION_TOOL;
 use crate::input::MessageQueue;
 use crate::messages::TurnLifecycle;
 use crate::messages::{LLMStreamToolResult, ToolCall};
-use crate::policy::ToolInvocation;
+use crate::policy::{Refused, ToolInvocation};
 use crate::shell::{self, Ending, Shared};
 use crate::tools::builtins::{setup_hint, SetupHint, WEB_SEARCH_TOOL};
 use crate::tools::plan::{Plan, PlanStepStatus};
@@ -144,7 +144,12 @@ pub(crate) enum Effect {
     /// Leave the chat.
     Quit,
     /// The person's answer to an approval question.
-    Answer { ticket: u64, answer: Answer },
+    Answer {
+        ticket: u64,
+        answer: Answer,
+        /// What they wrote with a no.
+        words: Option<String>,
+    },
     /// What the person said about an instruction file.
     SaidOfFile { ticket: u64, said: Said },
     /// Something for the settings keeper.
@@ -290,9 +295,21 @@ struct Asking {
     /// about. All of it is among the kept outputs then, for as long as the
     /// question is up.
     opens: Option<&'static str>,
+    /// Whether the person is writing what goes with their no. The input box
+    /// is for that then.
+    saying: bool,
+    /// What the box does not hold now: what they have written so far, or,
+    /// while they write it, the message they had begun.
+    aside: Composer,
 }
 
 impl Asking {
+    /// Turns the box over: to what goes with a no, or back to the message.
+    fn turn_over(&mut self, composer: &mut Composer) {
+        self.saying = !self.saying;
+        std::mem::swap(&mut self.aside, composer);
+    }
+
     /// Whether a key read at `at` answers this question. `previous` is when
     /// the key before it was read.
     fn counts(&self, at: Instant, previous: Option<Instant>) -> bool {
@@ -510,6 +527,11 @@ impl Screen {
     /// stops. It is over when the loop is ready again.
     pub(crate) fn work_began(&mut self) {
         self.working = Some(false);
+    }
+
+    /// Whether the person asked for that work to stop.
+    pub(crate) fn work_was_stopped(&self) -> bool {
+        self.working == Some(true)
     }
 
     /// The loop has something to say: the outcome of a command, or why a
@@ -799,9 +821,11 @@ impl Screen {
     /// Whether what is in the input box is a command for the person's own
     /// shell.
     fn writing_command(&self) -> bool {
-        // While a change to a setting waits for its word, what is typed is
-        // an answer to that and nothing else, whatever it starts with.
-        !self.settings.holds_the_box() && self.composer.text().starts_with(shell::MARK)
+        // While a change to a setting waits for its word, or a question for
+        // what goes with a no, what is typed is an answer to that and nothing else, whatever it starts with.
+        !self.settings.holds_the_box()
+            && !self.is_saying()
+            && self.composer.text().starts_with(shell::MARK)
     }
 
     // ---------------------------------------------------------------------
@@ -1001,7 +1025,9 @@ impl Screen {
             &result.summary,
             result.output.as_ref(),
         );
-        let view = searched_without_setup(result).unwrap_or(view);
+        let view = searched_without_setup(result)
+            .or_else(|| said_no(result))
+            .unwrap_or(view);
         let (mark, tone) = if view.failed {
             ("✗", Tone::Bad)
         } else {
@@ -1132,6 +1158,8 @@ impl Screen {
             chosen: None,
             about: About::Call,
             opens,
+            saying: false,
+            aside: Composer::default(),
         });
     }
 
@@ -1169,6 +1197,8 @@ impl Screen {
                 can_save: question.can_save,
             },
             opens,
+            saying: false,
+            aside: Composer::default(),
         });
     }
 
@@ -1214,6 +1244,8 @@ impl Screen {
                 answered: question.answered,
             },
             opens,
+            saying: false,
+            aside: Composer::default(),
         });
     }
 
@@ -1226,11 +1258,20 @@ impl Screen {
         else {
             return;
         };
-        self.asking.remove(at);
+        let gone = self.asking.remove(at);
+        if let Some(mut gone) = gone.filter(|gone| gone.saying) {
+            gone.turn_over(&mut self.composer);
+            // Words nobody waits for any more are still the person's. They
+            // stay in the box, unless a message was already in it.
+            if self.composer.is_empty() {
+                self.composer.set(gone.aside.text());
+            }
+        }
         self.let_go_of_whole(ticket);
         self.effects.push(Effect::Answer {
             ticket,
             answer: Answer::No,
+            words: None,
         });
         if at == 0 {
             // The question changed under the person's hand. A key on its
@@ -1251,11 +1292,15 @@ impl Screen {
         }
     }
 
-    /// Answers the question on top.
-    fn answer(&mut self, choice: Choice, now: Instant) {
-        let Some(asking) = self.asking.pop_front() else {
+    /// Answers the question on top, with a no in the words the person wrote
+    /// when there are any.
+    fn answer(&mut self, choice: Choice, words: Option<String>, now: Instant) {
+        let Some(mut asking) = self.asking.pop_front() else {
             return;
         };
+        if asking.saying {
+            asking.turn_over(&mut self.composer);
+        }
         self.let_go_of_whole(asking.ticket);
         let answer = match (choice, asking.about) {
             (choice, About::File { answered }) => {
@@ -1276,13 +1321,19 @@ impl Screen {
             (Answer::Always, _) => ("✓", Tone::Good, "allowed for the rest of this session"),
             (Answer::No, _) => ("✗", Tone::Bad, "not allowed"),
         };
-        let line = Line::plain("      ")
-            .with(tone, mark)
-            .with(Tone::Dim, format!(" {said}"));
-        self.print(Block::Tool, line, 6);
+        let mut line = Line::plain("      ").with(tone, mark);
+        match &words {
+            Some(words) => {
+                line.push(Tone::Dim, " you said no: ");
+                line.push(Tone::Plain, on_one_line(words));
+            }
+            None => line.push(Tone::Dim, format!(" {said}")),
+        }
+        self.print(Block::Tool, line, 8);
         self.effects.push(Effect::Answer {
             ticket: asking.ticket,
             answer,
+            words,
         });
         // A proposal is not a call, and is not counted as one approved.
         if asking.about == About::Call && answer != Answer::No {
@@ -1323,6 +1374,11 @@ impl Screen {
     // The keyboard
     // ---------------------------------------------------------------------
 
+    /// Whether the box holds what goes with a no.
+    fn is_saying(&self) -> bool {
+        self.asking.front().is_some_and(|asking| asking.saying)
+    }
+
     /// Whether a question is waiting for its answer.
     pub(crate) fn is_asking(&self) -> bool {
         !self.asking.is_empty()
@@ -1356,7 +1412,8 @@ impl Screen {
         self.last_key = Some(at);
         // A paste is never an answer to a question, and it is not typed
         // into a box that is not taking input.
-        if self.asking.is_empty() && self.viewer.is_none() && !self.settings.panel_is_open() {
+        let taking = self.asking.front().is_none_or(|asking| asking.saying);
+        if taking && self.viewer.is_none() && !self.settings.panel_is_open() {
             self.composer.insert_str(text);
         }
     }
@@ -1401,6 +1458,10 @@ impl Screen {
             return;
         }
 
+        if self.asking.front().is_some_and(|asking| asking.saying) {
+            self.saying_key(key, at);
+            return;
+        }
         if let Some(asking) = self.asking.front_mut() {
             if let Some((choice, _)) = asking.chosen.take() {
                 // Enter after the choice confirms it, as it would at most
@@ -1408,7 +1469,7 @@ impl Screen {
                 // that is pasted text, not a person confirming.
                 let plain = !(control || alt || shift);
                 if key.code == KeyCode::Enter && plain && !self.burst {
-                    self.answer(choice, at);
+                    self.answer(choice, None, at);
                     return;
                 }
                 // Any other key right behind the answer: they were typing,
@@ -1419,6 +1480,12 @@ impl Screen {
                 return;
             }
             if self.burst || !asking.counts(at, previous) {
+                return;
+            }
+            // A no with words, for a call. It is sent with Enter, so it needs
+            // no wait of its own.
+            if key.code == KeyCode::Tab && asking.about == About::Call {
+                asking.turn_over(&mut self.composer);
                 return;
             }
             let answer = match key.code {
@@ -1480,6 +1547,53 @@ impl Screen {
             KeyCode::Char('j') if control => self.composer.insert('\n'),
             KeyCode::Enter => self.enter(),
             KeyCode::Tab => self.complete(),
+            KeyCode::Up => self.up(),
+            KeyCode::Char('p') if control => self.up(),
+            _ => self.edit(key),
+        }
+    }
+
+    /// A key pressed while the person writes what goes with their no.
+    fn saying_key(&mut self, key: KeyEvent, at: Instant) {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Char('c') if control => self.say_nothing(at),
+            KeyCode::Esc => self.say_nothing(at),
+            // Pasted line breaks do not send it, as they do not send a
+            // message that is a command.
+            KeyCode::Enter if alt || shift || control || self.burst => self.composer.insert('\n'),
+            KeyCode::Char('j') if control => self.composer.insert('\n'),
+            KeyCode::Enter if self.composer.ends_with_continuation() => {
+                self.composer.backspace();
+                self.composer.insert('\n');
+            }
+            KeyCode::Enter => {
+                let words = self.composer.take().map(|words| words.trim().to_string());
+                self.answer(Choice::Answer(Answer::No), words, at);
+            }
+            KeyCode::Up => self.composer.up(),
+            _ => self.edit(key),
+        }
+    }
+
+    /// Goes back to the question. What was written is kept, for the next
+    /// time the person asks to write it.
+    fn say_nothing(&mut self, at: Instant) {
+        if let Some(asking) = self.asking.front_mut() {
+            asking.turn_over(&mut self.composer);
+            // They were typing a moment ago.
+            asking.typing = true;
+            asking.asked = at;
+        }
+    }
+
+    /// A key that changes the text in the box, or moves in it.
+    fn edit(&mut self, key: KeyEvent) {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
             KeyCode::Backspace if alt || control => self.composer.kill_word_back(),
             KeyCode::Backspace => self.composer.backspace(),
             KeyCode::Char('h') if control => self.composer.backspace(),
@@ -1500,9 +1614,7 @@ impl Screen {
             KeyCode::Char('u') if control => self.composer.kill_to_line_start(),
             KeyCode::Char('k') if control => self.composer.kill_to_line_end(),
             KeyCode::Char('y') if control => self.composer.yank(),
-            KeyCode::Up => self.up(),
             KeyCode::Down => self.composer.down(),
-            KeyCode::Char('p') if control => self.up(),
             KeyCode::Char('n') if control => self.composer.down(),
             KeyCode::Char(c) if !control && !alt => self.composer.insert(c),
             _ => {}
@@ -1634,7 +1746,7 @@ impl Screen {
             (*ticks >= enough).then_some(*choice)
         });
         if let Some(choice) = settled {
-            self.answer(choice, now);
+            self.answer(choice, None, now);
         }
         expired || self.turn.is_some() || self.command.is_some() || settled.is_some()
     }
@@ -1995,14 +2107,26 @@ impl Screen {
         } else if let Some(asking) = front {
             // The keys matter more than the name, which is also in the
             // lines above: a narrow terminal shortens the name first.
-            let keys_wide = "?   y yes   a always this session   n no".len();
+            let keys_wide = "?   y yes   a always this session   n no   tab say why".len();
             let always = if room >= 10 + 8 + keys_wide {
                 " always this session   "
             } else {
                 " always   "
             };
             let name_room = room.saturating_sub(10 + 8 + always.len() + 14).max(8);
-            if let Some((choice, _)) = asking.chosen {
+            if asking.saying {
+                rows.push(
+                    Line::plain("  ")
+                        .with(Tone::Bad, "✗")
+                        .with(Tone::Plain, " Not ")
+                        .with(Tone::Strong, truncate(&asking.tool, name_room))
+                        .with(Tone::Plain, "   ")
+                        .with(Tone::Accent, "enter")
+                        .with(Tone::Plain, " tells the model   ")
+                        .with(Tone::Accent, "esc")
+                        .with(Tone::Plain, " back"),
+                );
+            } else if let Some((choice, _)) = asking.chosen {
                 let said = match choice {
                     Choice::Answer(Answer::Yes) => "yes",
                     Choice::Answer(Answer::Always) => "always this session",
@@ -2017,19 +2141,27 @@ impl Screen {
                         .with(Tone::Accent, said),
                 );
             } else {
-                rows.push(
-                    Line::plain("  ")
-                        .with(Tone::Busy, "?")
-                        .with(Tone::Plain, " Allow ")
-                        .with(Tone::Strong, truncate(&asking.tool, name_room))
-                        .with(Tone::Plain, "?   ")
-                        .with(Tone::Accent, "y")
-                        .with(Tone::Plain, " yes   ")
-                        .with(Tone::Accent, "a")
-                        .with(Tone::Plain, always)
-                        .with(Tone::Accent, "n")
-                        .with(Tone::Plain, " no"),
-                );
+                let mut row = Line::plain("  ")
+                    .with(Tone::Busy, "?")
+                    .with(Tone::Plain, " Allow ")
+                    .with(Tone::Strong, truncate(&asking.tool, name_room))
+                    .with(Tone::Plain, "?   ")
+                    .with(Tone::Accent, "y")
+                    .with(Tone::Plain, " yes   ")
+                    .with(Tone::Accent, "a")
+                    .with(Tone::Plain, always)
+                    .with(Tone::Accent, "n")
+                    .with(Tone::Plain, " no");
+                // The longest wording there is room for.
+                if let Some(why) = [" no, and say why", " say why"]
+                    .into_iter()
+                    .find(|why| row.width() + 6 + why.len() <= room)
+                {
+                    row.push(Tone::Plain, "   ");
+                    row.push(Tone::Accent, "tab");
+                    row.push(Tone::Plain, why);
+                }
+                rows.push(row);
             }
         }
         if let Some((notice, _)) = &self.notice {
@@ -2055,7 +2187,12 @@ impl Screen {
         let input_at = rows.len();
         rows.extend(input);
         rows.push(rule);
-        for (name, what) in slash::completions(self.composer.text()) {
+        let typed = if self.is_saying() {
+            ""
+        } else {
+            self.composer.text()
+        };
+        for (name, what) in slash::completions(typed) {
             rows.push(
                 Line::plain("  ")
                     .with(Tone::Accent, format!("{name:<10}"))
@@ -2079,7 +2216,8 @@ impl Screen {
         let rows = rows.into_iter().map(|row| row.fit(room)).collect();
         Frame {
             rows,
-            caret: (self.asking.is_empty() && !self.settings.panel_is_open()).then_some(caret),
+            caret: ((self.asking.is_empty() || self.is_saying()) && !self.settings.panel_is_open())
+                .then_some(caret),
         }
     }
 
@@ -2090,7 +2228,9 @@ impl Screen {
             return (vec![row], (0, 2));
         }
         if self.composer.is_empty() {
-            let hint = if let Some(asking) = self.asking.front() {
+            let hint = if self.is_saying() {
+                "What should the model do instead?".to_string()
+            } else if let Some(asking) = self.asking.front() {
                 let keys = match asking.about {
                     About::File { .. } | About::Setting { can_save: false } => "y or n",
                     About::Call | About::Setting { can_save: true } => "y, a or n",
@@ -2395,6 +2535,8 @@ impl Screen {
         // With a question up, Esc answers it and the turn goes on.
         let esc = if self.asking.is_empty() {
             " · esc to stop"
+        } else if self.is_saying() {
+            " · esc goes back"
         } else {
             " · esc says no"
         };
@@ -2463,6 +2605,27 @@ fn summarize(turn: &Turn, took: &str, approved: usize, brief: Option<&Brief>) ->
         None => parts.extend(tokens),
     }
     parts.join(" · ")
+}
+
+/// How the line of a call the person declined ends. What they said with it
+/// is on the line above, under the question.
+fn said_no(result: &LLMStreamToolResult) -> Option<tool_view::View> {
+    let note = match result.refused.as_ref()? {
+        Refused::Declined { .. } => "you said no",
+        Refused::DeclinedAlready => "you had said no",
+        _ => return None,
+    };
+    Some(tool_view::View {
+        note: note.to_string(),
+        failed: true,
+        ..tool_view::View::default()
+    })
+}
+
+/// What a person wrote, as one line that is safe to draw.
+fn on_one_line(words: &str) -> String {
+    let safe = make_safe(words);
+    safe.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// What to show under a web search that only the person can make work: a
@@ -2631,6 +2794,7 @@ mod tests {
             success: true,
             summary: "2 passed".to_string(),
             output,
+            refused: None,
         }
     }
 
@@ -4151,7 +4315,8 @@ mod tests {
         let effects = screen.take_effects();
         assert!(effects.contains(&Effect::Answer {
             ticket: 7,
-            answer: Answer::Yes
+            answer: Answer::Yes,
+            words: None,
         }));
         assert_eq!(printed(&effects), ["      ✓ allowed"]);
     }
@@ -4203,7 +4368,8 @@ mod tests {
         let effects = screen.take_effects();
         assert!(effects.contains(&Effect::Answer {
             ticket: u64::MAX - 1,
-            answer: Answer::Always
+            answer: Answer::Always,
+            words: None,
         }));
         assert_eq!(printed(&effects), ["      ✓ yes, saved as the default"]);
         // A proposal is not a call the person approved.
@@ -4242,7 +4408,8 @@ mod tests {
         let effects = screen.take_effects();
         assert!(effects.contains(&Effect::Answer {
             ticket: u64::MAX - 1,
-            answer: Answer::No
+            answer: Answer::No,
+            words: None,
         }));
         assert_eq!(printed(&effects), ["      ✗ no, nothing changes"]);
     }
@@ -4300,7 +4467,8 @@ mod tests {
         settle(&mut screen, at(8));
         assert!(screen.take_effects().contains(&Effect::Answer {
             ticket: question.ticket,
-            answer: Answer::No
+            answer: Answer::No,
+            words: None,
         }));
         assert!(screen.kept.is_empty());
     }
@@ -4330,7 +4498,8 @@ mod tests {
         settle(&mut screen, start + Duration::from_millis(1100));
         assert!(screen.take_effects().contains(&Effect::Answer {
             ticket: 7,
-            answer: Answer::No
+            answer: Answer::No,
+            words: None,
         }));
     }
 
@@ -4358,7 +4527,8 @@ mod tests {
         settle(&mut screen, late + Duration::from_secs(3));
         assert!(screen.take_effects().contains(&Effect::Answer {
             ticket: 7,
-            answer: Answer::No
+            answer: Answer::No,
+            words: None,
         }));
     }
 
@@ -4387,8 +4557,129 @@ mod tests {
         settle(&mut screen, began + Duration::from_secs(13));
         assert!(screen.take_effects().contains(&Effect::Answer {
             ticket: 7,
-            answer: Answer::No
+            answer: Answer::No,
+            words: None,
         }));
+    }
+
+    fn asked_with_a_draft(draft: &str, start: Instant) -> Screen {
+        let mut screen = screen();
+        screen.turn_began(start);
+        type_text(&mut screen, draft, start);
+        screen.tool_called(&call("call_1", "bash"), start);
+        screen.asked(7, &invocation("bash"), start);
+        screen.take_effects();
+        screen
+    }
+
+    #[test]
+    fn tab_says_no_with_the_words_written_and_gives_the_message_back() {
+        let start = Instant::now();
+        let mut screen = asked_with_a_draft("/he", start);
+        let later = start + Duration::from_secs(5);
+        assert!(shown(&screen, later)
+            .iter()
+            .any(|row| row.ends_with("n no   tab say why")));
+        screen.resized(100, 24);
+        assert!(shown(&screen, later)
+            .iter()
+            .any(|row| row.ends_with("n no   tab no, and say why")));
+
+        screen.key(press(KeyCode::Tab), later);
+        let rows = shown(&screen, later);
+        assert!(rows
+            .iter()
+            .any(|row| row.contains("What should the model do instead?")));
+        assert!(rows.iter().any(|row| row.contains("✗ Not bash")));
+        assert!(status(&screen, later).contains("esc goes back"));
+        assert!(!rows.iter().any(|row| row.contains("/help")), "{rows:?}");
+        assert!(screen.frame(later).caret.is_some());
+
+        // Neither a command, nor an answer: every key is text here.
+        type_text(&mut screen, "!yan use ", later);
+        screen.pasted("spaces\n", later);
+        settle(&mut screen, later + Duration::from_secs(3));
+        assert!(screen.take_effects().is_empty());
+        screen.key(press(KeyCode::Enter), later + Duration::from_secs(4));
+
+        let effects = screen.take_effects();
+        assert!(effects.contains(&Effect::Answer {
+            ticket: 7,
+            answer: Answer::No,
+            words: Some("!yan use spaces".to_string()),
+        }));
+        assert_eq!(printed(&effects), ["      ✗ you said no: !yan use spaces"]);
+        assert_eq!(screen.composer.text(), "/he");
+
+        // The call's own line says who refused it and nothing meant for
+        // the model.
+        let mut result = finished("call_1", "bash", None);
+        result.success = false;
+        result.summary = "the person declined this 'bash' call and said: …".to_string();
+        result.refused = Some(Refused::Declined {
+            words: Some("!yan use spaces".to_string()),
+        });
+        screen.tool_finished(&result, later + Duration::from_secs(4));
+        let said = printed(&screen.take_effects());
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("  ✗ bash  cargo test"), "{said:?}");
+        assert!(said[0].contains("you said no"), "{said:?}");
+    }
+
+    #[test]
+    fn escape_goes_back_to_the_question_and_keeps_what_was_written() {
+        let start = Instant::now();
+        let mut screen = asked_with_a_draft("mine", start);
+        let later = start + Duration::from_secs(5);
+        screen.key(press(KeyCode::Tab), later);
+        type_text(&mut screen, "use sp", later);
+        screen.key(press(KeyCode::Esc), later);
+        assert!(screen.is_asking());
+        assert_eq!(screen.composer.text(), "mine");
+        assert!(screen.take_effects().is_empty());
+
+        // The words are there the next time, and with none it is a plain no.
+        let later = later + Duration::from_secs(5);
+        screen.key(press(KeyCode::Tab), later);
+        assert_eq!(screen.composer.text(), "use sp");
+        screen.key(control('u'), later);
+        screen.key(press(KeyCode::Enter), later);
+        let effects = screen.take_effects();
+        assert!(effects.contains(&Effect::Answer {
+            ticket: 7,
+            answer: Answer::No,
+            words: None,
+        }));
+        assert_eq!(printed(&effects), ["      ✗ not allowed"]);
+        assert_eq!(screen.composer.text(), "mine");
+    }
+
+    #[test]
+    fn words_for_a_call_that_went_away_stay_in_an_empty_box() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(5);
+        for (draft, left) in [("", "use spaces"), ("mine", "mine")] {
+            let mut screen = asked_with_a_draft(draft, start);
+            screen.key(press(KeyCode::Tab), later);
+            type_text(&mut screen, "use spaces", later);
+            screen.withdrawn(7, later);
+            assert!(!screen.is_asking());
+            assert_eq!(screen.composer.text(), left);
+        }
+    }
+
+    #[test]
+    fn a_proposed_setting_and_a_quick_tab_have_no_words() {
+        let start = Instant::now();
+        let mut screen = asked_with_a_draft("", start);
+        // Pressed for something else, as the question came up.
+        screen.key(press(KeyCode::Tab), start + Duration::from_millis(20));
+        assert!(!screen.is_saying());
+
+        let mut screen = super::tests::screen();
+        screen.asked_setting(&proposal(true).0, start);
+        screen.key(press(KeyCode::Tab), start + Duration::from_secs(5));
+        assert!(!screen.is_saying());
     }
 
     #[test]
@@ -4408,7 +4699,8 @@ mod tests {
         }
         assert!(screen.take_effects().contains(&Effect::Answer {
             ticket: 7,
-            answer: Answer::Always
+            answer: Answer::Always,
+            words: None,
         }));
     }
 
@@ -4451,7 +4743,8 @@ mod tests {
         settle(&mut screen, start + Duration::from_secs(4));
         assert!(screen.take_effects().contains(&Effect::Answer {
             ticket: 7,
-            answer: Answer::Yes
+            answer: Answer::Yes,
+            words: None,
         }));
         assert!(
             shown(&screen, start)
@@ -4482,7 +4775,8 @@ mod tests {
             screen.take_effects(),
             [Effect::Answer {
                 ticket: 7,
-                answer: Answer::No
+                answer: Answer::No,
+                words: None,
             }]
         );
         assert!(screen.frame(start).caret.is_some());
@@ -4514,7 +4808,8 @@ mod tests {
         settle(&mut screen, gone + Duration::from_secs(5));
         assert!(screen.take_effects().contains(&Effect::Answer {
             ticket: 8,
-            answer: Answer::Yes
+            answer: Answer::Yes,
+            words: None,
         }));
     }
 
@@ -4546,7 +4841,8 @@ mod tests {
         screen.key(press(KeyCode::Enter), pressed + Duration::from_millis(120));
         assert!(screen.take_effects().contains(&Effect::Answer {
             ticket: 7,
-            answer: Answer::Yes
+            answer: Answer::Yes,
+            words: None,
         }));
         assert!(!screen.is_asking());
     }
@@ -5010,7 +5306,8 @@ mod tests {
         settle(&mut screen, at(10));
         assert!(screen.take_effects().contains(&Effect::Answer {
             ticket: 7,
-            answer: Answer::Yes
+            answer: Answer::Yes,
+            words: None,
         }));
         // With the question gone, the key opens the last output again.
         screen.key(control('o'), at(11));
@@ -5141,7 +5438,8 @@ mod tests {
         settle(&mut screen, pressed + Duration::from_secs(9));
         assert!(screen.take_effects().contains(&Effect::Answer {
             ticket: 7,
-            answer: Answer::Yes
+            answer: Answer::Yes,
+            words: None,
         }));
     }
 

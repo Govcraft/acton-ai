@@ -24,9 +24,9 @@ pub mod runtime;
 pub(crate) mod settings;
 mod setup;
 pub mod stopping;
-mod suggestions;
 pub mod trust;
 mod turn_shelf;
+mod typed;
 
 use clap::{Parser, Subcommand};
 use error::exit_code;

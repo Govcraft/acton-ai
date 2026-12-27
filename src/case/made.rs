@@ -12,9 +12,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::{Case, CaseError, CaseErrorKind, Expect, Said, Speaker};
-use crate::config::redact::{self, Keys};
-use crate::facade::ActonAI;
+use crate::config::redact;
 use crate::record::RunRecord;
+use crate::secrets::Secrets;
 
 /// How a case is made from a record.
 ///
@@ -23,7 +23,7 @@ use crate::record::RunRecord;
 pub struct CaseOptions {
     id: Option<String>,
     expect: Option<Expect>,
-    keys: Keys,
+    secrets: Secrets,
     as_recorded: bool,
 }
 
@@ -48,20 +48,15 @@ impl CaseOptions {
         self
     }
 
-    /// Takes the keys `ai` calls its services with out of the case,
-    /// wherever they stand in it.
+    /// Takes `secrets` out of the case, wherever they stand in it. The ones
+    /// a runtime knows come from
+    /// [`ActonAI::secrets`](crate::facade::ActonAI::secrets).
     ///
     /// A record that [`TurnRecords`](crate::record::TurnRecords) made no
     /// longer holds them. One that comes from elsewhere can.
     #[must_use]
-    pub fn without_keys_of(self, ai: &ActonAI) -> Self {
-        self.without_keys(ai.keys().clone())
-    }
-
-    /// Takes `keys` out of the case.
-    #[must_use]
-    pub(crate) fn without_keys(mut self, keys: Keys) -> Self {
-        self.keys = keys;
+    pub fn without_secrets(mut self, secrets: Secrets) -> Self {
+        self.secrets = secrets;
         self
     }
 
@@ -264,7 +259,7 @@ fn make(record: &Value, options: CaseOptions) -> Result<MadeCase, CaseError> {
     };
 
     let mut cleaning = Cleaning {
-        keys: (!options.as_recorded).then(|| options.keys.to_vec()),
+        keys: (!options.as_recorded).then(|| options.secrets.to_vec()),
         removed: 0,
         generated: 0,
     };
@@ -353,19 +348,9 @@ fn make(record: &Value, options: CaseOptions) -> Result<MadeCase, CaseError> {
 /// said, then the turn's message. A turn that reached no model has no
 /// request, and its record's messages hold the same up to that message.
 pub(crate) fn said_before(record: &Value) -> Result<Vec<Said>, CaseError> {
-    let first = &record["rounds"][0];
-    let sent = match first["messages_added"].as_array() {
-        Some(sent) if first["messages_carried"].as_u64() == Some(0) => sent,
-        _ => record["messages"]
-            .as_array()
-            .ok_or_else(|| CaseError::new(CaseErrorKind::NoMessages))?,
-    };
-    let ours = sent
-        .iter()
-        .rposition(|message| message["role"].as_str() == Some("user"))
-        .ok_or_else(|| CaseError::new(CaseErrorKind::NoMessageOfThePerson))?;
+    let (before, _) = sent_first(record)?;
     let mut earlier = Vec::new();
-    for message in &sent[..ours] {
+    for message in before {
         let role = match message["role"].as_str() {
             Some("system") => continue,
             Some("user") => Speaker::User,
@@ -382,6 +367,22 @@ pub(crate) fn said_before(record: &Value) -> Result<Vec<Said>, CaseError> {
         }
     }
     Ok(earlier)
+}
+
+/// The turn's message as it was sent, and the messages before it.
+pub(super) fn sent_first(record: &Value) -> Result<(&[Value], &Value), CaseError> {
+    let first = &record["rounds"][0];
+    let sent = match first["messages_added"].as_array() {
+        Some(sent) if first["messages_carried"].as_u64() == Some(0) => sent,
+        _ => record["messages"]
+            .as_array()
+            .ok_or_else(|| CaseError::new(CaseErrorKind::NoMessages))?,
+    };
+    let ours = sent
+        .iter()
+        .rposition(|message| message["role"].as_str() == Some("user"))
+        .ok_or_else(|| CaseError::new(CaseErrorKind::NoMessageOfThePerson))?;
+    Ok((&sent[..ours], &sent[ours]))
 }
 
 /// The text of a recorded message: its content when that is text, or its
@@ -496,9 +497,9 @@ mod tests {
                       3f2c9a7e-51b4-4c8d-9e2a-7b6d5c4f3a21, key plainlookingsecret.",
             "params": { "api_key": "hunter2", "tier": "Gold" }
         });
-        let known = Keys::of(["plainlookingsecret".to_string()], None);
+        let known = Secrets::new(["plainlookingsecret"]);
 
-        let made = made(&record, CaseOptions::new().without_keys(known));
+        let made = made(&record, CaseOptions::new().without_secrets(known));
 
         assert_eq!(
             made.case.input.as_deref(),

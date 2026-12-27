@@ -194,6 +194,8 @@ pub(crate) fn sheet(
         limits_live: running
             .map(|running| running.limits_live)
             .unwrap_or_default(),
+        // The command gives a runtime no price that the file does not.
+        priced_by_program: &std::collections::BTreeSet::new(),
         refuses_by_default: false,
         is_set: &is_set,
     };
@@ -219,6 +221,7 @@ pub(crate) fn sheet(
         book.effort(),
         book.temperature(),
         book.answer_limit(),
+        book.price(),
         book.api_key(),
         book.approval(),
         book.sandbox(),
@@ -231,17 +234,18 @@ pub(crate) fn sheet(
         book.tool_rounds(),
         book.plain(["cli", "record_chat_max_mb"], Id::RecordsLimit, "records"),
         book.plain(["cli", "suggestions"], Id::Suggestions, "suggestions"),
+        book.plain(["cli", "notify"], Id::Notify, "notify"),
         book.plain(["web_search", "latest_release"], Id::Releases, "releases"),
     ];
     if let Some(running) = running {
         // The workspace closes the rows on safety, and the session opens
         // those on the chat, after the date line that closes the context.
-        entries.insert(10, book.workspace(running));
-        entries.insert(14, book.session(running));
+        entries.insert(11, book.workspace(running));
+        entries.insert(15, book.session(running));
         // After the API key, which it stands in for on a plan. Placed
         // last, so that the two positions above are still what they say.
         if let Some(signed_in) = running.signed_in {
-            entries.insert(6, book.sign_in(signed_in));
+            entries.insert(7, book.sign_in(signed_in));
         }
     }
 
@@ -257,6 +261,12 @@ pub(crate) fn sheet(
         .in_file(&["budget", "provider_tokens", provider.as_str()])
         .and_then(toml::Value::as_integer)
         .and_then(|cap| u64::try_from(cap).ok());
+    let file_caps_this_one = origins
+        .in_file(&["budget", "providers", provider.as_str()])
+        .is_some();
+    let file_price = origins
+        .in_file(&["providers", provider.as_str(), "pricing"])
+        .and_then(list::price_in);
     let file_caps_a_provider = origins
         .in_file(&["budget", "providers"])
         .and_then(toml::Value::as_table)
@@ -295,6 +305,8 @@ pub(crate) fn sheet(
             sandbox_saved,
             workspace: running.map(|running| tilde(&running.workspace)),
             saved_cap: file_cap,
+            saved_price: file_price,
+            capped_here: file_caps_this_one,
             saved_token_cap: file_token_cap,
             priced: chosen.is_some_and(|provider| provider.pricing.is_some()),
             providers: running.map_or_else(Vec::new, |running| {
@@ -454,6 +466,7 @@ impl Book<'_> {
                     most: *most,
                 },
                 SettingKind::Dollars => Kind::Dollars,
+                SettingKind::Price => Kind::Price,
                 SettingKind::Text => Kind::Text,
                 SettingKind::Fixed { why } => Kind::Fixed(why.clone()),
                 // A count of tokens, as large as the file can hold.
@@ -589,6 +602,17 @@ impl Book<'_> {
             } else {
                 self.source(&key)
             },
+            kind: self.provider_kind(base.kind.clone()),
+            ..base
+        }
+    }
+
+    /// What the tokens of the provider in use cost.
+    fn price(&self) -> Entry {
+        let key = self.of_provider("pricing");
+        let base = self.base(&key, Id::Price, "price");
+        Entry {
+            source: self.source(&key),
             kind: self.provider_kind(base.kind.clone()),
             ..base
         }
@@ -882,6 +906,10 @@ fn typed(value: &toml::Value) -> String {
         toml::Value::String(text) => text.clone(),
         toml::Value::Boolean(on) => if *on { "on" } else { "off" }.to_string(),
         toml::Value::Float(amount) => number(*amount),
+        toml::Value::Table(_) => list::price_in(value)
+            .map_or_else(String::new, |(input, output)| {
+                list::price_typed(input, output)
+            }),
         other => other.to_string(),
     }
 }
@@ -1125,6 +1153,7 @@ approval = "ask"
         assert_eq!(said(Id::ToolRounds), pair("50 a turn", "default"));
         assert_eq!(said(Id::RecordsLimit), pair("1,024 MB", "default"));
         assert_eq!(said(Id::Suggestions), pair("on", "default"));
+        assert_eq!(said(Id::Notify), pair("on", "default"));
         // The library leaves the date line off when nothing sets it; this
         // command turns it on, and the list says what the chat does.
         assert_eq!(said(Id::DateLine), pair("on", "default"));
@@ -1132,13 +1161,14 @@ approval = "ask"
 
         // `FILE` ends in its `[cli]` table.
         let set = format!(
-            "{FILE}record_chat_max_mb = 0\nsuggestions = false\n\
+            "{FILE}record_chat_max_mb = 0\nsuggestions = false\nnotify = false\n\
              [defaults]\ndate_in_prompt = false\n[web_search]\nlatest_release = false\n"
         );
         let sheet = sheet_of(&set, None);
         let said = |id| shown(&sheet, id);
         assert_eq!(said(Id::RecordsLimit), pair("no limit", "config file"));
         assert_eq!(said(Id::Suggestions), pair("off", "config file"));
+        assert_eq!(said(Id::Notify), pair("off", "config file"));
         assert_eq!(said(Id::DateLine), pair("off", "config file"));
         assert_eq!(said(Id::Releases), pair("off", "config file"));
     }

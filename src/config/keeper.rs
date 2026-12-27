@@ -51,7 +51,8 @@
 //! the project-file rule judges by its value or does not know (a
 //! provider's address and key source, MCP servers, telemetry and search
 //! addresses); and a path that leaves the project's folder. What is left
-//! is theirs: a temperature, a context size, a price.
+//! is theirs: a temperature, a context size. A program may also set a
+//! price, but not a lower one while a cap in dollars counts with it.
 //!
 //! A change that carries a table is checked key by key, as if each had
 //! come alone. No caller sends a credential: a change that sets a key
@@ -69,7 +70,7 @@
 //! the tool calls that come after it. In a chat, the provider changes at
 //! once, through `/settings` and `/model`. The chat also applies a changed
 //! effort or temperature itself, as values of its conversation. The cost
-//! accountant takes the `[budget]` section when the runtime started with caps from the configuration:
+//! accountant takes the prices and the `[budget]` section, unless the program set the caps itself:
 //! see [`ActonAI::caps_follow_configuration`](crate::facade::ActonAI::caps_follow_configuration).
 //! The limits keeper takes the context windows, the summaries policy, the
 //! round limits, and each provider's reasoning effort and temperature:
@@ -99,7 +100,7 @@
 //! inside an address, an MCP server's environment and telemetry headers are
 //! treated the same way. A key therefore cannot leave in a message.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -108,6 +109,7 @@ use acton_reactive::prelude::*;
 
 use super::list::{self, CompareWithFile, Facts, FileDifferences, ListSettings, SettingsList};
 use super::loosening::{self, Loosens};
+use super::project_config::is_section;
 use super::{ActonAIConfig, ApprovalMode};
 use crate::config::config_file::{self, Edit, Saved, Turns};
 use crate::config::redact::{is_secret_name, Unprinted};
@@ -283,10 +285,19 @@ impl SettingChange {
         }
     }
 
-    fn edit(&self) -> Edit {
+    /// What it does to the text. A table given to a section sets the keys
+    /// it names, and leaves the others in the section as they are.
+    fn edits(&self) -> Vec<Edit> {
         match &self.value {
-            Some(value) => Edit::set(self.key.iter().cloned(), value.clone()),
-            None => Edit::remove(self.key.iter().cloned()),
+            Some(toml::Value::Table(table)) if !table.is_empty() && is_section(&self.key) => table
+                .iter()
+                .flat_map(|(name, value)| {
+                    let key = self.key.iter().chain([name]).cloned();
+                    Self::set(key, value.clone()).edits()
+                })
+                .collect(),
+            Some(value) => vec![Edit::set(self.key.iter().cloned(), value.clone())],
+            None => vec![Edit::remove(self.key.iter().cloned())],
         }
     }
 }
@@ -394,9 +405,10 @@ pub(crate) struct Kept {
     /// Whether the runtime's caps follow the configuration while it
     /// runs, which makes a change to one count at once.
     pub(crate) caps_live: bool,
-    /// The runtime's providers that had no price when it started. Prices
-    /// are read then, so a cap in dollars set later cannot count them.
-    pub(crate) unpriced: BTreeSet<String>,
+    /// The runtime's providers, and whether the program gave each one a
+    /// price of its own. The program may have added some that the
+    /// configuration does not name.
+    pub(crate) providers: BTreeMap<String, bool>,
     /// Which of the runtime's limits follow the configuration while it
     /// runs: windows, summaries, round limits.
     pub(crate) limits_live: crate::config::list::LimitsLive,
@@ -413,7 +425,7 @@ impl Kept {
             save_to: None,
             turns: None,
             caps_live: false,
-            unpriced: BTreeSet::new(),
+            providers: BTreeMap::new(),
             limits_live: crate::config::list::LimitsLive::default(),
             refuses_by_default: false,
         }
@@ -453,8 +465,8 @@ pub(crate) struct ConfigKeeper {
     by_program: BTreeSet<Vec<String>>,
     /// Whether a change to a cap counts at once.
     caps_live: bool,
-    /// The runtime's providers that had no price when it started.
-    unpriced: BTreeSet<String>,
+    /// The runtime's providers, and whether the program priced each.
+    providers: BTreeMap<String, bool>,
     /// Which limits follow a change at once.
     limits_live: crate::config::list::LimitsLive,
     /// Whether changes are refused where nobody named an approval mode.
@@ -577,7 +589,7 @@ impl ConfigKeeper {
         keeper.model.file = kept.file;
         keeper.model.turns = kept.turns;
         keeper.model.caps_live = kept.caps_live;
-        keeper.model.unpriced = kept.unpriced;
+        keeper.model.providers = kept.providers;
         keeper.model.limits_live = kept.limits_live;
         keeper.model.refuses_by_default = kept.refuses_by_default;
         // What the program gave that the file does not say is the
@@ -788,20 +800,34 @@ impl ConfigKeeper {
         // that the refusal says what the setting takes and not what a
         // parser expected.
         self.fits_the_list(change, &self.text, false)?;
-        let edits: Vec<Edit> = change.changes.iter().map(SettingChange::edit).collect();
+        price_is_whole(change, &held)?;
+        let edits: Vec<Edit> = change
+            .changes
+            .iter()
+            .flat_map(SettingChange::edits)
+            .collect();
         let after = config_file::edited(&self.text, &edits)
             .map_err(|why| format!("The change does not fit the configuration: {why}."))?;
         if change.by != Caller::Person {
             self.stays_inside(&after, change.by)?;
+            // What is left to a program can still loosen by its value.
+            let keys: Vec<Vec<String>> = change
+                .changes
+                .iter()
+                .flat_map(|one| touched(one, &held))
+                .collect();
+            if let Some(loosens) = loosening::of(&self.text, &after, &keys) {
+                return Err(format!(
+                    "This is for a person to change, not a program. {}",
+                    loosens.means.join(" ")
+                ));
+            }
         }
         // What is held, listed and announced holds no credential, also
         // when the new value does.
         let after = scrubbed(&after)?;
         self.fits_the_list(change, &after, true)?;
-        budget_holds(&self.text, &after)?;
-        if self.caps_live {
-            budget_holds_here(&self.unpriced, &self.text, &after)?;
-        }
+        budget_holds(&self.providers, &self.text, &after)?;
         match change.keep {
             KeepSetting::ThisRun => Ok(Checked::Apply { after }),
             KeepSetting::Saved => match &self.save_to {
@@ -871,12 +897,12 @@ impl ConfigKeeper {
                 continue;
             }
             // The last change to name the key is the one that stands.
-            let Some(value) = change
-                .changes
-                .iter()
-                .rev()
-                .find_map(|one| value_set(one, &entry.key))
-            else {
+            let Some(value) = change.changes.iter().rev().find_map(|one| {
+                let value = value_set(one, &entry.key)?;
+                // Only a price is a table.
+                let price = matches!(entry.kind, list::SettingKind::Price);
+                (price || !value.is_table()).then_some(value)
+            }) else {
                 continue;
             };
             let named = entry.key.join(".");
@@ -933,6 +959,12 @@ impl ConfigKeeper {
             this_run: self.this_run.clone(),
             by_program: self.by_program.clone(),
             caps_live: self.caps_live,
+            priced_by_program: self
+                .providers
+                .iter()
+                .filter(|(_, priced)| **priced)
+                .map(|(name, _)| name.clone())
+                .collect(),
             limits_live: self.limits_live,
             refuses_by_default: self.refuses_by_default,
         }
@@ -995,9 +1027,10 @@ impl ConfigKeeper {
 /// Refuses a change that leaves a `[budget]` section no runtime would
 /// start with: one that sets no cap or a cap that is no amount, or a cap
 /// in dollars over a provider it cannot see, which has no prices and no
-/// cap in tokens of its own. A budget that was already so is not held
+/// cap in tokens of its own. The program's part counts: `running` names
+/// the providers it has, with whether it gave each a price. A budget that was already so is not held
 /// against a change to something else.
-fn budget_holds(before: &str, after: &str) -> Result<(), String> {
+fn budget_holds(running: &BTreeMap<String, bool>, before: &str, after: &str) -> Result<(), String> {
     let read = |text: &str| crate::config::from_str(text).unwrap_or_default();
     let (before, after) = (read(before), read(after));
     if let Some(Err(error)) = after
@@ -1018,13 +1051,20 @@ fn budget_holds(before: &str, after: &str) -> Result<(), String> {
         }
         let mut names: Vec<String> = config
             .providers
-            .iter()
-            .filter(|(name, provider)| {
-                provider.pricing.is_none() && !budget.provider_tokens.contains_key(name.as_str())
+            .keys()
+            .chain(running.keys())
+            .filter(|name| {
+                let priced = running.get(*name) == Some(&true)
+                    || config
+                        .providers
+                        .get(*name)
+                        .is_some_and(|provider| provider.pricing.is_some());
+                !priced && !budget.provider_tokens.contains_key(name.as_str())
             })
-            .map(|(name, _)| name.clone())
+            .cloned()
             .collect();
         names.sort_unstable();
+        names.dedup();
         names
     };
     let was = unseen(&before);
@@ -1041,44 +1081,6 @@ fn budget_holds(before: &str, after: &str) -> Result<(), String> {
          tokens, so what is used there would not be counted. Give {them} prices under \
          [providers.NAME.pricing], cap {them} in tokens under [budget.provider_tokens], or \
          set allow_unpriced under [budget].",
-        new.join(" and "),
-    ))
-}
-
-/// Refuses a cap in dollars that would not hold in this run, which has no
-/// price for a provider in `unpriced`: one the program added, or one whose
-/// price was written after the start. The cap would look as if it held.
-fn budget_holds_here(unpriced: &BTreeSet<String>, before: &str, after: &str) -> Result<(), String> {
-    let uncounted = |text: &str| -> Vec<&String> {
-        let config = crate::config::from_str(text).unwrap_or_default();
-        let Some(budget) = config.budget.filter(|budget| {
-            (budget.total_usd.is_some() || !budget.providers.is_empty())
-                && budget.allow_unpriced != Some(true)
-        }) else {
-            return Vec::new();
-        };
-        unpriced
-            .iter()
-            .filter(|name| !budget.provider_tokens.contains_key(name.as_str()))
-            .collect()
-    };
-    let was = uncounted(before);
-    let new: Vec<&str> = uncounted(after)
-        .into_iter()
-        .filter(|name| !was.contains(name))
-        .map(String::as_str)
-        .collect();
-    if new.is_empty() {
-        return Ok(());
-    }
-    let (have, them) = if new.len() == 1 {
-        ("has", "it")
-    } else {
-        ("have", "them")
-    };
-    Err(format!(
-        "A cap in dollars would not hold here: {} {have} no price in this run, and prices are \
-         read when it starts. Give {them} prices and start again, or cap {them} in tokens.",
         new.join(" and "),
     ))
 }
@@ -1128,6 +1130,8 @@ struct View {
     this_run: BTreeSet<Vec<String>>,
     by_program: BTreeSet<Vec<String>>,
     caps_live: bool,
+    /// The providers whose price the program set on the builder.
+    priced_by_program: BTreeSet<String>,
     limits_live: crate::config::list::LimitsLive,
     /// Whether changes are refused where nobody named an approval mode.
     refuses_by_default: bool,
@@ -1180,6 +1184,7 @@ impl View {
                 this_run: &self.this_run,
                 by_program: &self.by_program,
                 caps_live: self.caps_live,
+                priced_by_program: &self.priced_by_program,
                 limits_live: self.limits_live,
                 refuses_by_default: self.refuses_by_default,
                 is_set: &is_set,
@@ -1220,7 +1225,36 @@ fn value_set<'a>(change: &'a SettingChange, key: &[String]) -> Option<&'a toml::
     for name in under {
         at = at.as_table()?.get(name)?;
     }
-    (!at.is_table()).then_some(at)
+    Some(at)
+}
+
+/// Refuses one half of a provider's price where the other is not held: a
+/// provider with only one of them has no price at all, and a zero for the
+/// other would count what it costs as nothing.
+fn price_is_whole(change: &ChangeSettings, held: &toml::Table) -> Result<(), String> {
+    let set: Vec<Vec<String>> = change.changes.iter().flat_map(set_leaves).collect();
+    for key in &set {
+        let [providers, name, pricing, field] = key.as_slice() else {
+            continue;
+        };
+        let other = match field.as_str() {
+            list::INPUT_PRICE => list::OUTPUT_PRICE,
+            list::OUTPUT_PRICE => list::INPUT_PRICE,
+            _ => continue,
+        };
+        let other = [providers, name, pricing, other].map(String::from);
+        if pricing == "pricing"
+            && !set.contains(&other.to_vec())
+            && list::lookup(held, &other).is_none()
+        {
+            return Err(format!(
+                "{} has no price yet, and a price has two parts. Give both at once: what a \
+                 million tokens of input cost, and what a million tokens of output cost.",
+                super::loosening_words::told(name)
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The keys a change gives a value to.
@@ -1234,9 +1268,15 @@ fn set_leaves(change: &SettingChange) -> Vec<Vec<String>> {
 
 /// Every key a change touches: the ones it gives a value to, and the
 /// ones `held` has under its key, which it replaces or takes out. The
-/// key itself is always among them.
+/// key itself is always among them, except for a section that is given a
+/// table: only the keys in that table change.
 fn touched(change: &SettingChange, held: &toml::Table) -> Vec<Vec<String>> {
     let mut found = set_leaves(change);
+    if matches!(&change.value, Some(toml::Value::Table(table)) if !table.is_empty())
+        && is_section(&change.key)
+    {
+        return found;
+    }
     let mut at: Option<&toml::Value> = None;
     let mut table = Some(held);
     for name in &change.key {
@@ -1295,10 +1335,11 @@ fn measures_the_model(key: &[String]) -> bool {
 /// `providers.local`, is not a key the rule lists; it is the person's
 /// only when what is under it is, which the keys under it say.
 fn is_the_persons(key: &[String]) -> bool {
-    use crate::config::project_config::{class_of, is_section, looser_of, Class, Looser};
+    use crate::config::project_config::{class_of, looser_of, Class, Looser};
 
-    // Whatever a person has to give a word for, nobody else changes.
-    if !is_section(key) && looser_of(key) != Looser::Never {
+    // Whatever a person has to give a word for, nobody else changes. A
+    // price is judged by its value: see `ConfigKeeper::check`.
+    if !is_section(key) && !matches!(looser_of(key), Looser::Never | Looser::Cheaper) {
         return true;
     }
 
@@ -1400,7 +1441,11 @@ fn take_next(actor: &mut ManagedActor<Started, ConfigKeeper>) -> Doing {
                 ));
             }
             Ok(Checked::Write { file, after }) => {
-                let edits: Vec<Edit> = change.changes.iter().map(SettingChange::edit).collect();
+                let edits: Vec<Edit> = change
+                    .changes
+                    .iter()
+                    .flat_map(SettingChange::edits)
+                    .collect();
                 let turns = actor.model.turns.clone().unwrap_or_else(Turns::own);
                 let in_force = judge(&after);
                 let person = change.by == Caller::Person;
@@ -2393,6 +2438,255 @@ temperature = 1.0
         assert!(
             matches!(refused, SettingsOutcome::Refused { .. }),
             "{refused:?}"
+        );
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    const PRICED: &str = r#"[providers.local]
+type = "openai-compatible"
+model = "gemma"
+base_url = "http://127.0.0.1:1/v1"
+
+# From the price page.
+[providers.local.pricing]
+input_per_mtok = 1.0 # a million
+output_per_mtok = 2.0
+cache_read_per_mtok = 0.1
+
+[providers.plan]
+type = "openai-compatible"
+model = "other"
+base_url = "http://127.0.0.1:1/v1"
+"#;
+
+    /// Sends the changes for the file, as the person.
+    async fn save(
+        keeper: &ActorHandle,
+        changes: impl IntoIterator<Item = SettingChange>,
+    ) -> SettingsOutcome {
+        keeper
+            .ask(ChangeSettings::saved(changes, Caller::Person))
+            .await
+            .expect("answered")
+    }
+
+    /// A price is one setting with two amounts. Setting it leaves the rest
+    /// of its section alone, and it can be taken away.
+    #[tokio::test]
+    async fn a_price_is_set_as_one_setting_and_keeps_what_is_beside_it() {
+        use list::{SettingKind, SettingSource};
+
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, file) = keeper_on(&mut runtime, folder.path(), PRICED).await;
+        let list = listed(&keeper).await;
+        let price = entry(&list, "providers.local.pricing");
+        assert_eq!(price.kind, SettingKind::Price);
+        assert_eq!(price.source, SettingSource::File);
+        assert_eq!(price.shown, "$1.00 in, $2.00 out per million tokens");
+        assert!(price.about.contains("counts for what a run used before it"));
+        assert!(!price.loosens);
+        assert_eq!(entry(&list, "providers.plan.pricing").shown, "none");
+
+        let dearer = SettingChange::set(price.key.clone(), SettingKind::price(3.0, 0.075));
+        let changed = save(&keeper, [dearer]).await;
+        assert!(
+            matches!(changed, SettingsOutcome::Changed { .. }),
+            "{changed:?}"
+        );
+        let written = std::fs::read_to_string(&file).expect("read");
+        for kept in [
+            "# From the price page.",
+            "input_per_mtok = 3.0 # a million",
+            "output_per_mtok = 0.075",
+            "cache_read_per_mtok = 0.1",
+        ] {
+            assert!(written.contains(kept), "{kept} in {written}");
+        }
+
+        let first = SettingChange::set(
+            ["providers", "plan", "pricing"],
+            SettingKind::price(0.0, 4.0),
+        );
+        let changed = keeper
+            .ask(ChangeSettings::for_this_run([first], Caller::Person))
+            .await
+            .expect("answered");
+        assert!(
+            matches!(changed, SettingsOutcome::Changed { .. }),
+            "{changed:?}"
+        );
+        let list = listed(&keeper).await;
+        assert_eq!(
+            entry(&list, "providers.local.pricing").shown,
+            "$3.00 in, $0.075 out per million tokens"
+        );
+        let other = entry(&list, "providers.plan.pricing");
+        assert_eq!(other.shown, "$0.00 in, $4.00 out per million tokens");
+        assert_eq!(other.source, SettingSource::ThisRun);
+
+        save(
+            &keeper,
+            [SettingChange::unset(["providers", "local", "pricing"])],
+        )
+        .await;
+        let written = std::fs::read_to_string(&file).expect("read");
+        assert!(!written.contains("per_mtok"), "{written}");
+        assert_eq!(
+            entry(&listed(&keeper).await, "providers.local.pricing").shown,
+            "none"
+        );
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// Under a cap in dollars a lower price waits for the person's word,
+    /// and no program lowers it. A higher one is anyone's.
+    #[tokio::test]
+    async fn a_lower_price_under_a_cap_waits_for_the_persons_word() {
+        use list::SettingKind;
+
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let text = format!("{PRICED}\n[budget]\ntotal_usd = 5.0\nallow_unpriced = true\n");
+        let (keeper, file) = keeper_on(&mut runtime, folder.path(), &text).await;
+        let to = |input: f64, output: f64| {
+            SettingChange::set(
+                ["providers", "local", "pricing"],
+                SettingKind::price(input, output),
+            )
+        };
+        let by_program = |change: SettingChange| {
+            keeper.ask(ChangeSettings::for_this_run([change], Caller::Program))
+        };
+        let list = listed(&keeper).await;
+        assert!(entry(&list, "providers.local.pricing").loosens);
+        assert!(!entry(&list, "providers.plan.pricing").loosens);
+
+        let gone = SettingChange::unset(["providers", "local", "pricing"]);
+        for lower in [to(0.0, 0.0), gone] {
+            let outcome = by_program(lower).await.expect("answered");
+            let SettingsOutcome::Refused { why } = outcome else {
+                panic!("a program lowered the price: {outcome:?}");
+            };
+            assert!(why.contains("for a person to change"), "{why}");
+        }
+        let higher = by_program(to(2.0, 2.0)).await.expect("answered");
+        assert!(
+            matches!(higher, SettingsOutcome::Changed { .. }),
+            "{higher:?}"
+        );
+
+        let held = save(&keeper, [to(0.5, 2.0)]).await;
+        let SettingsOutcome::Held {
+            ticket,
+            word,
+            means,
+        } = held
+        else {
+            panic!("a lower price is held: {held:?}");
+        };
+        assert_eq!(word, "0.5/2");
+        assert!(means[0].contains("counts for less"), "{means:?}");
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), text);
+        let confirmed = keeper
+            .ask(ConfirmChange { ticket, word })
+            .await
+            .expect("answered");
+        assert!(
+            matches!(confirmed, SettingsOutcome::Changed { .. }),
+            "{confirmed:?}"
+        );
+        assert!(std::fs::read_to_string(&file)
+            .expect("read")
+            .contains("input_per_mtok = 0.5"));
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// Half a price, one below zero and one that is no number would each
+    /// count something as free. None is taken, however it is sent.
+    #[tokio::test]
+    async fn a_price_that_would_count_as_nothing_is_refused() {
+        use list::SettingKind;
+
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, file) = keeper_on(&mut runtime, folder.path(), PRICED).await;
+        let of = |provider: &str, field: &str, rate: f64| {
+            SettingChange::set(["providers", provider, "pricing", field], rate)
+        };
+        let whole = |provider: &str, input: f64, output: f64| {
+            SettingChange::set(
+                ["providers", provider, "pricing"],
+                SettingKind::price(input, output),
+            )
+        };
+        let refused = [
+            (of("plan", "input_per_mtok", 3.0), "a price has two parts"),
+            (of("plan", "output_per_mtok", 3.0), "a price has two parts"),
+            (of("local", "input_per_mtok", -1.0), "zero or more"),
+            (of("local", "cache_read_per_mtok", -1.0), "zero or more"),
+            (of("local", "input_per_mtok", f64::NAN), "zero or more"),
+            (whole("local", -1.0, 2.0), "zero or more"),
+            (whole("plan", 1.0, f64::INFINITY), "zero or more"),
+        ];
+        for (change, says) in refused {
+            let named = format!("{change:?}");
+            let outcome = save(&keeper, [change]).await;
+            let SettingsOutcome::Refused { why } = outcome else {
+                panic!("{named} was taken: {outcome:?}");
+            };
+            assert!(why.contains(says), "{named}: {why}");
+        }
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), PRICED);
+
+        // Both halves in one message are a price, and one half of a price
+        // that is there can be changed by itself.
+        for changes in [
+            vec![
+                of("plan", "input_per_mtok", 3.0),
+                of("plan", "output_per_mtok", 4.0),
+            ],
+            vec![of("local", "input_per_mtok", 5.0)],
+        ] {
+            let outcome = save(&keeper, changes).await;
+            assert!(
+                matches!(outcome, SettingsOutcome::Changed { .. }),
+                "{outcome:?}"
+            );
+        }
+
+        // Nor is half a price left behind by taking the other half away.
+        let half = SettingChange::unset(["providers", "local", "pricing", "input_per_mtok"]);
+        let outcome = save(&keeper, [half]).await;
+        assert!(
+            matches!(outcome, SettingsOutcome::Refused { .. }),
+            "{outcome:?}"
+        );
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// A section written on one line is changed on that line.
+    #[tokio::test]
+    async fn a_price_on_one_line_stays_on_it() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let text = r#"[providers.local]
+type = "openai-compatible"
+model = "gemma"
+base_url = "http://127.0.0.1:1/v1"
+pricing = { input_per_mtok = 1.0, output_per_mtok = 2.0 }
+"#;
+        let (keeper, file) = keeper_on(&mut runtime, folder.path(), text).await;
+        let key = ["providers", "local", "pricing"];
+        let price = SettingChange::set(key, list::SettingKind::price(3.0, 15.0));
+        let changed = save(&keeper, [price]).await;
+        assert!(
+            matches!(changed, SettingsOutcome::Changed { .. }),
+            "{changed:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read"),
+            text.replace("1.0,", "3.0,").replace("2.0 }", "15.0 }")
         );
         runtime.shutdown_all().await.expect("a clean shutdown");
     }

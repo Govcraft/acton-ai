@@ -680,7 +680,7 @@ struct Turn {
     stage: Stage,
     /// Who decided each of its calls, by the call's ID, as the approval
     /// desk said.
-    answered: HashMap<String, DecidedBy>,
+    answered: HashMap<String, Ruled>,
     /// Who asked to hear when its record is written.
     waiting: Vec<OutboundEnvelope>,
 }
@@ -724,6 +724,14 @@ struct Began {
     asked: OutboundEnvelope,
 }
 
+/// What the approval desk said of one call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ruled {
+    by: DecidedBy,
+    /// What the person said with their no.
+    words: Option<String>,
+}
+
 /// Asks who decided the calls of a turn that is over. Sent by the turn's
 /// own task once everything the desk said has been delivered, so the answer
 /// is complete.
@@ -741,7 +749,7 @@ impl Request for WhoDecided {
 #[acton_message]
 #[derive(Default)]
 struct Decided {
-    calls: HashMap<String, DecidedBy>,
+    calls: HashMap<String, Ruled>,
 }
 
 /// Leaves the setup of a turn that is over, and asks for the one before.
@@ -1102,7 +1110,13 @@ impl Keeping {
             .values_mut()
             .find_map(|kept| kept.turns.get_mut(&answered.turn));
         if let Some(turn) = turn {
-            turn.answered.insert(answered.call.clone(), answered.by);
+            turn.answered.insert(
+                answered.call.clone(),
+                Ruled {
+                    by: answered.by,
+                    words: answered.words.clone(),
+                },
+            );
         }
     }
 
@@ -1127,7 +1141,7 @@ impl Keeping {
         }
     }
 
-    fn who_decided(&mut self, about: &WhoDecided) -> HashMap<String, DecidedBy> {
+    fn who_decided(&mut self, about: &WhoDecided) -> HashMap<String, Ruled> {
         self.turn(&about.conversation, &about.turn)
             .map(|turn| std::mem::take(&mut turn.answered))
             .unwrap_or_default()
@@ -1284,9 +1298,8 @@ fn prepare(
     };
     let me = actor.handle().clone();
     actor.handle().tracker().spawn(async move {
-        let mut secrets = runtime.ai.keys().to_vec();
+        let secrets = runtime.ai.secrets().await.to_vec();
         let live = LiveSecrets::of(&runtime.ai);
-        secrets.extend(live.now().await);
         let files = Files {
             record: Some(file_of(&folder, &began.turn)),
             trajectory: None,
@@ -1518,11 +1531,13 @@ impl Runtime {
 /// a desk, by the application's own hook.
 fn say_who_decided(
     record: &mut RunRecord,
-    answered: &HashMap<String, DecidedBy>,
+    answered: &HashMap<String, Ruled>,
     desk: Option<&Approvals>,
 ) {
     for call in &mut record.tool_calls {
-        call.answered = answered.get(&call.id).copied().or_else(|| {
+        let ruled = answered.get(&call.id);
+        call.words = ruled.and_then(|ruled| ruled.words.clone());
+        call.answered = ruled.map(|ruled| ruled.by).or_else(|| {
             let decider = Decider::named(&call.decided_by)?;
             let program = decider == Decider::Callback && desk.is_none();
             receipt::by_rule(decider).or(program.then_some(DecidedBy::Program))

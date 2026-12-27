@@ -19,9 +19,11 @@ use crate::cli::ConfigSource;
 use crate::config::conversation::OpensOn;
 use crate::conversation::DEFAULT_SYSTEM_PROMPT;
 use crate::memory::facts::window_holds_memory;
-use crate::memory::{MemoryTools, ProjectMemoryConfig, SessionTurn};
+use crate::memory::{MemoryTools, ProjectMemoryConfig};
 use crate::messages::Message;
 use crate::record::{MemoryUse, TurnEnding};
+use crate::secrets::Secrets;
+use crate::session::turn::{Attempt, Saved};
 use acton_reactive::prelude::ActorHandleInterface as _;
 use serde::Serialize;
 use std::io::{self, Read as _};
@@ -155,14 +157,6 @@ pub async fn execute<'a>(
         }
         (config, config_dir, config_file) = CliRuntime::load_config(source)?;
     }
-    // A case made from a turn must not hold a provider's key, wherever the
-    // conversation repeated it.
-    let provider_keys: Vec<String> = config
-        .providers
-        .values()
-        .map(crate::config::NamedProviderConfig::resolve_api_key)
-        .filter(|key| !key.is_empty())
-        .collect();
     apply_completion_limit(&mut config, provider_override, args.sampling.max_tokens);
 
     // What `/settings` lists: the configuration as this chat runs with it,
@@ -686,18 +680,16 @@ pub async fn execute<'a>(
                     // summary rows keeps the session transparent: a stored
                     // conversation records that — and what — the model was
                     // told it forgot.
+                    let mut turn = vec![Message::user(content)];
+                    turn.push(Message::assistant(&response.text));
+                    let added =
+                        Saved::default().added(&turn, Attempt::First, &response.compactions);
                     let saved = chat_session::save_turn(
                         &store,
-                        SessionTurn {
-                            session: session_name.clone(),
-                            conversation_id: conversation_id.clone(),
-                            asked: vec![Message::user(content)],
-                            compactions: response.compactions.clone(),
-                            answered: vec![Message::assistant(&response.text)],
-                            note: None,
-                            position: None,
-                        },
-                        &rt.record_secrets().await,
+                        &session_name,
+                        &conversation_id,
+                        added,
+                        &rt.ai.secrets().await,
                     )
                     .await;
                     match saved {
@@ -744,7 +736,7 @@ pub async fn execute<'a>(
             tracing::info!(mode = "interactive", "entering chat loop");
             // Drive the richer CLI REPL: reedline line editor, persistent
             // per-session history, slash commands, styled labels + spinner.
-            let history_path = crate::cli::chat_ui::history_path_for_session(&session_name);
+            let history_path = rt.typed(&conversation_id, &session_name).ready().await;
             let theme = crate::cli::chat_ui::style::Theme::resolve();
             let provider_name = provider.clone();
             let provider_count = rt.ai.provider_names().count();
@@ -813,8 +805,8 @@ pub async fn execute<'a>(
                 store: &store,
                 conversation_id: &conversation_id,
                 session_name: &session_name,
-                secrets: &provider_keys,
-                live: Some(crate::record::writer::LiveSecrets::of(&rt.ai)),
+                runtime: Some(&rt.ai),
+                secrets: Secrets::default(),
             };
 
             // Each turn is recorded as a run is, unless that is turned
@@ -883,6 +875,7 @@ pub async fn execute<'a>(
                     again: Some(again.clone()),
                 },
                 memory: project_memory.clone(),
+                notify: defaults.notify.unwrap_or(true),
                 agents,
                 records,
             };

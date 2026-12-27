@@ -547,10 +547,12 @@ pub struct UsageReport {
     /// Whether `usage` is the runtime's estimate and not the provider's
     /// figures.
     ///
-    /// Some servers send no usage, most often when streaming. A request
-    /// that was answered still used tokens, so the provider actor counts
-    /// one token for every three bytes of what was sent and of what came
-    /// back, which overstates most text, and says so here.
+    /// Some servers send no usage, most often when streaming, and none
+    /// arrives for a request that was cancelled, timed out or cut off. Such
+    /// a request still used tokens, as far as anybody can tell, so the
+    /// provider actor counts one token for every three bytes of what was
+    /// sent and of what came back, which overstates most text, and says so
+    /// here.
     #[serde(default)]
     pub estimated: bool,
 }
@@ -655,6 +657,10 @@ pub struct LLMStreamToolResult {
     /// screen and not for a log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<serde_json::Value>,
+    /// Why the call did not run, when the gate refused it. `None` for a
+    /// call that ran, whether or not it then failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<crate::policy::Refused>,
 }
 
 impl LLMStreamToolResult {
@@ -680,6 +686,7 @@ impl LLMStreamToolResult {
             success,
             summary: summary.into(),
             output: None,
+            refused: None,
         }
     }
 }

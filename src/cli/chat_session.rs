@@ -13,15 +13,15 @@
 use crate::cli::error::CliError;
 use crate::cli::project::Project;
 use crate::clock::TimeSource;
-use crate::config::redact;
 use crate::memory::persistence::BUSY_WAIT;
 use crate::memory::{
     ClaimSession, CreateSession, DeleteSession, InitMemoryStore, ListSessions,
     LoadConversationHistory, MemoryStore, NewProjectSession, OpenProjectSession, PersistenceConfig,
-    ReleaseSession, ResolveSession, SaveSessionTurn, SessionClaim, SessionInfo, SessionTurn,
-    TouchSession,
+    ReleaseSession, ResolveSession, SaveSessionTurn, SessionClaim, SessionInfo, TouchSession,
 };
 use crate::messages::Message;
+use crate::secrets::Secrets;
+use crate::session::turn::Added;
 use crate::types::{AgentId, ConversationId};
 use acton_reactive::prelude::*;
 use std::time::Duration;
@@ -343,8 +343,8 @@ pub(crate) async fn history(
 /// Saves one turn of a session: what was sent, the summaries the turn made
 /// and what came back, all together, and marks the session active.
 ///
-/// Every text of the turn is saved without the secrets in `known`: the
-/// provider keys and sign-in tokens of the run. What the person's own
+/// Every text of the turn is saved without the provider keys and sign-in
+/// tokens in `secrets`. What the person's own
 /// command printed is in what was sent, and a model can repeat a key it was
 /// shown, so it does not matter whether the turn used a tool.
 ///
@@ -354,14 +354,14 @@ pub(crate) async fn history(
 /// turn is kept then.
 pub(crate) async fn save_turn(
     store: &ActorHandle,
-    mut turn: SessionTurn,
-    known: &[String],
+    session: &str,
+    conversation: &ConversationId,
+    added: Added,
+    secrets: &Secrets,
 ) -> Result<(), CliError> {
-    turn.asked = redact::stored(&turn.asked, known);
-    turn.answered = redact::stored(&turn.answered, known);
-    for record in &mut turn.compactions {
-        record.summary = redact::stored_text(&record.summary, known);
-    }
+    let turn = added
+        .cleaned(secrets)
+        .into_session_turn(session, conversation.clone());
     store
         .ask_with_timeout(SaveSessionTurn { turn }, STORE_REPLY)
         .await
@@ -702,6 +702,7 @@ mod tests {
     async fn a_key_is_taken_out_of_the_summary_that_is_saved_with_a_turn() {
         use crate::actor_host::ActorHost;
         use crate::memory::{CompactionOutcome, CompactionRecord};
+        use crate::session::turn::{Attempt, Saved};
 
         const KEY: &str = "sk-made-up-0123456789abcdef";
 
@@ -719,20 +720,19 @@ mod tests {
             .expect("the store answers")
             .result
             .expect("created");
-        let turn = |asked: &str, answered: &str| {
-            SessionTurn::new(
-                "api",
-                conversation.clone(),
-                vec![Message::user(asked)],
-                vec![Message::assistant(answered)],
+        let turn = |asked: &str, answered: &str, summaries: &[CompactionRecord]| {
+            Saved::default().added(
+                &[Message::user(asked), Message::assistant(answered)],
+                Attempt::First,
+                summaries,
             )
         };
-        let known = [KEY.to_string()];
-        save_turn(&store, turn("one", "First."), &known)
+        let secrets = Secrets::new([KEY]);
+        let first = turn("one", "First.", &[]);
+        save_turn(&store, "api", &conversation, first, &secrets)
             .await
             .expect("saved");
-        let mut second = turn("two", "Second.");
-        second.compactions = vec![CompactionRecord {
+        let summary = CompactionRecord {
             summary: format!("They set the key {KEY}."),
             outcome: CompactionOutcome {
                 messages_before: 3,
@@ -742,8 +742,11 @@ mod tests {
                 messages_elided: 2,
             },
             elided_prefix_len: 2,
-        }];
-        save_turn(&store, second, &known).await.expect("saved");
+        };
+        let second = turn("two", "Second.", &[summary]);
+        save_turn(&store, "api", &conversation, second, &secrets)
+            .await
+            .expect("saved");
 
         let read_back = history(&store, &conversation).await.expect("loads");
         let text: String = read_back.iter().map(Message::text).collect();

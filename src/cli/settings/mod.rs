@@ -46,6 +46,7 @@ pub(crate) enum Id {
     Effort,
     Temperature,
     AnswerLimit,
+    Price,
     ApiKey,
     SignIn,
     Approval,
@@ -60,6 +61,7 @@ pub(crate) enum Id {
     ToolRounds,
     RecordsLimit,
     Suggestions,
+    Notify,
     DateLine,
     Releases,
 }
@@ -159,6 +161,9 @@ pub(crate) enum Kind {
     Decimal { least: f64, most: f64 },
     /// An amount in dollars, above zero.
     Dollars,
+    /// Two amounts in dollars: what a million tokens of input and of output
+    /// cost.
+    Price,
     /// A word or a name.
     Text,
     /// Not changed here, and why.
@@ -324,6 +329,19 @@ impl Sheet {
             Id::TokenCap => {
                 self.context.saved_token_cap =
                     proposal.value.as_deref().and_then(|cap| cap.parse().ok());
+            }
+            Id::Price => {
+                let provider = self.context.provider.clone();
+                self.context.priced = proposal.value.is_some();
+                self.context.saved_price = proposal
+                    .value
+                    .as_deref()
+                    .and_then(crate::config::list::price_from);
+                self.context.unpriced.retain(|name| *name != provider);
+                if !self.context.priced && self.context.saved_token_cap.is_none() {
+                    self.context.unpriced.push(provider);
+                    self.context.unpriced.sort_unstable();
+                }
             }
             Id::Approval if keep == Keep::Saved => {
                 self.context.saved_approval.clone_from(&proposal.value);

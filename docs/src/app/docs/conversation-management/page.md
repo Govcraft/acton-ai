@@ -366,6 +366,38 @@ let conv = runtime.conversation()
 
 `acton-ai chat --no-tool-history` does it for one chat. Agents are not conversations and keep prompts and final answers as before.
 
+### Save what a turn added
+
+`history()` is the whole conversation. To save only what is new, keep a `Saved` beside it: how far the conversation is in the store. When a turn is over, `Saved::added` gives the messages it added, also when a summary left the history shorter than before.
+
+```rust
+use acton_ai::memory::SaveSessionTurn;
+use acton_ai::session::turn::{Attempt, Saved};
+
+// Everything in a chat you just opened, or just created, is saved.
+let mut saved = Saved::all_of(&conv.history());
+
+let response = conv.send("Tell me more about its memory model.").await?;
+
+let added = saved
+    .added(&conv.history(), Attempt::First, &response.compactions)
+    .cleaned(&runtime.secrets().await);
+if !added.is_empty() {
+    let after = added.once_saved();
+    let turn = added.into_session_turn("main", conversation_id.clone());
+    store.ask(SaveSessionTurn { turn }).await?.result?;
+    saved = after;
+}
+```
+
+- After a turn that failed or was stopped, call `conv.sync()` first. The conversation may still be adding the tool work it did.
+- When you send a message again with `TurnOptions::again()`, ask `saved.awaits_answer(..)` first. If it says yes, pass `Attempt::Again`, and the message isn't saved a second time.
+- `Saved::at(rows)` also makes the store refuse a second copy of the same turn. Start with the session's `message_count`.
+
+**Keys.** `ActonAI::secrets` gives the provider keys and sign-in tokens the runtime knows, and `cleaned` replaces them with `[redacted]` in what the person sent, the summaries, the tool work and the answer. Another secret that a command printed or a file held is stored as it is. A key that is only a word made up for a server on this machine isn't a secret and stays. For a server on a private network only a well-known placeholder such as `lm-studio` stays, because a server there can check its key.
+
+`acton-ai chat` saves this way. The file behind the Up key keeps what you typed as you typed it, like a shell's history, so a key you typed into the input box is in there. Only you can read the file.
+
 ### Keep what a turn showed
 
 The messages of a saved turn don't hold everything a person saw of it: how it ended, who allowed a tool call, what it took, and the text of an answer they stopped. The session store keeps one text of your application's own with each turn, and `acton_ai::session::note` is a ready format for it. An application that writes it can show the chats of another one that does.
@@ -378,7 +410,8 @@ use acton_ai::session::note::{self, AnsweredBy, Ending, Note, Sent};
 let mut kept = Note::ended(Ending::Stopped);
 kept.shown = Some(text_so_far);
 kept.answered_by = Some(AnsweredBy::new("local", "gemma3:27b", Sent::Here));
-let kept = kept.cleaned(&without_keys).clipped();
+let secrets = runtime.secrets().await;
+let kept = kept.cleaned(&|text| secrets.taken_out_of(text)).clipped();
 let mut turn = SessionTurn::new(name, conversation_id, asked, answered);
 if let Some(kept) = kept.for_turn(turn_id, question) {
     turn = turn.with_note(kept);
@@ -389,7 +422,7 @@ let notes = stored.iter().filter_map(note::read);
 let tries = note::by_question(notes, note::questions(&said));
 ```
 
-- `cleaned` takes a function that gives a text back without your keys and tokens, or `None` to leave it. Call it before `clipped`: a text that is cut first can end in half a key.
+- `cleaned` takes a function that gives a text back without your keys and tokens, or `None` to leave it. `Secrets` has one. Call it before `clipped`: a text that is cut first can end in half a key.
 - `clipped` keeps the start of what is too long, says how long it was, and stays within what the store takes.
 - `read` gives `None` for a note it can't read, such as one in a newer format. Draw that turn from its messages.
 - A question that was tried again has one note for each try.
@@ -535,6 +568,7 @@ The windows, the summaries policy and the round limits follow the configuration.
 | `[context]` `max_tokens`, `reserved_for_response`, `strategy` | Every provider's window |
 | `[context]` `auto_compact`, `compact_threshold`, `keep_recent_turns` | The summaries policy |
 | `[defaults]` `max_tool_rounds`, `max_repeated_rounds` | The round limits a new prompt starts with |
+| `[providers.NAME.pricing]` | What the runtime's spending is counted with, unless the program set the price or the caps |
 
 A turn reads its limits once, when it starts, and keeps them until it ends. The next turn takes the new ones, and a conversation cuts its history to the window in force when its turn starts.
 
@@ -941,7 +975,7 @@ use acton_ai::case::{Case, CaseOptions, Dataset, Expect, Observed, TakenId};
 let expect = Expect::from_json(&json!({ "contains": "5 days" }))?;
 let missed = expect.failures(&Observed::of(&record));
 
-let options = CaseOptions::new().checking(expect).without_keys_of(&runtime);
+let options = CaseOptions::new().checking(expect).without_secrets(runtime.secrets().await);
 let made = Case::from_record(&record, options)?;
 let kept = tokio::task::spawn_blocking(move || {
     Dataset::keep(Path::new("cases.jsonl"), &made, TakenId::Number)
@@ -954,6 +988,28 @@ let kept = tokio::task::spawn_blocking(move || {
 - **Credentials** are replaced with `[redacted]` as the case is made. `MadeCase` counts them in `removed`, and in `generated` the values that could be an ID, a hash or a key and were kept. Private data is not recognised, so show the person the case before they share it.
 - **What a test cannot repeat** is in `MadeCase` too: `images` the turn was sent, tools in `asks_first` that wait for a yes, and `origin.live_tools` whose answers change from day to day.
 - **`TakenId`** says what happens when the dataset has a case of that name: the new one gets a number after it, or nothing is kept.
+
+### Asking the model for the check
+
+Which fact makes an answer right takes judgment, so a model can propose the check. `Suggestions` is an actor that asks for it in a request of its own: it carries no tools, joins no history, and counts toward your spend and cap like any other turn.
+
+```rust
+use acton_ai::case::suggest::{SkipSuggestion, Suggest, SuggestionOutcome, Suggestions};
+
+let suggestions = Suggestions::start(&runtime).await;
+
+let suggest = Suggest::of(conversation, &record)?;
+let turn = suggest.turn.clone();
+let suggested = suggestions.ask(suggest).await?;
+if let SuggestionOutcome::Check(check) = suggested.outcome {
+    // Show the person `check.expect`, and keep the case when they agree.
+}
+```
+
+- **One actor serves every conversation** of the runtime. Several can wait at once, and each `Suggested` names the conversation it is for.
+- **`Suggest::of`** asks the provider that answered the turn. When the runtime no longer has it, the default provider is asked, and is sent the text of the turn. Clear or set `suggest.provider` to choose.
+- **To stop one,** send `SkipSuggestion::new(turn)`. Its asker is answered with `Skipped`.
+- **A proposal is only that.** Hold it against the turn's own answer with `Expect::failures`, and let the person decide.
 
 ---
 

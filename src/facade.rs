@@ -240,12 +240,6 @@ pub(crate) struct ActonAIInner {
     /// Kept so that shutdown can stop it after the accountant, whose last
     /// writes it has to take.
     pub(crate) spend_journal: Option<ActorHandle>,
-    /// What each provider's tokens cost, as configured.
-    ///
-    /// The accountant holds its own copy for the running totals; this one
-    /// prices a [`RunRecord`](crate::record::RunRecord), which is costed
-    /// whether or not usage tracking is on.
-    pub(crate) pricing: PricingTable,
     /// The caps in force, when a budget was configured.
     ///
     /// Kept beside the accountant handle so the prompt loop can skip the
@@ -299,7 +293,8 @@ pub(crate) struct ActonAIInner {
     pub(crate) config_keeper: ActorHandle,
     /// The keys this runtime calls its services with. They are kept here to
     /// be taken out of whatever is written down, and never sent anywhere.
-    pub(crate) keys: crate::config::redact::Keys,
+    /// See [`ActonAI::secrets`].
+    pub(crate) keys: crate::secrets::Secrets,
     /// The control socket, when introspection was configured.
     ///
     /// `None` means nothing is listening, which is the default. Compiling the
@@ -506,6 +501,22 @@ impl ActonAI {
         }
         builder = self.inject_custom_tools(builder);
         builder
+    }
+
+    /// The keys and tokens this runtime knows now: those of its providers
+    /// and its search service, and of a saved ChatGPT sign-in. Take them
+    /// out of a conversation before you save it.
+    ///
+    /// Sign-in tokens are replaced as they are renewed, so ask each time.
+    /// They are read from the disk.
+    ///
+    /// A key that is only a word somebody made up for a server on this
+    /// machine is not among them, and neither is a well-known placeholder
+    /// such as `lm-studio` for a server on a private network.
+    #[must_use = "the secrets are taken out of nothing by themselves"]
+    pub async fn secrets(&self) -> crate::secrets::Secrets {
+        let live = crate::record::writer::LiveSecrets::of(self).now().await;
+        self.inner.keys.and(live)
     }
 
     /// The ChatGPT sign-in, when a provider is configured to use a
@@ -741,11 +752,6 @@ impl ActonAI {
         &self.inner.config_keeper
     }
 
-    /// The keys that must not be in anything this runtime writes down.
-    pub(crate) fn keys(&self) -> &crate::config::redact::Keys {
-        &self.inner.keys
-    }
-
     /// Every configured provider, as someone choosing between them sees it:
     /// the default first, then the others by name.
     ///
@@ -971,6 +977,9 @@ impl ActonAI {
     /// set, so a cap below it refuses the next request. False for caps set
     /// on the builder with [`budget`](ActonAIBuilder::budget), for a count
     /// shared with another runtime, and with usage tracking off.
+    ///
+    /// The prices in the configuration follow it in the same runtimes. A
+    /// new price counts for everything used since the start.
     #[must_use]
     pub fn caps_follow_configuration(&self) -> bool {
         self.inner.caps_follow_config
@@ -978,18 +987,23 @@ impl ActonAI {
 
     /// What each provider's tokens cost, as configured.
     ///
-    /// Fixed at launch. A provider with no entry has no price: its usage is
-    /// counted in tokens, and no cost can be shown for it.
+    /// The prices in force now. A price from the configuration follows it
+    /// while the runtime runs, wherever the caps do (see
+    /// [`caps_follow_configuration`](Self::caps_follow_configuration)), and
+    /// [`LimitsChanged::prices`] names the provider. One set on the builder
+    /// with [`pricing`](ActonAIBuilder::pricing) stays. A provider with no
+    /// entry has no price: its usage is counted in tokens, and no cost can
+    /// be shown for it.
     #[must_use]
-    pub fn pricing(&self) -> &PricingTable {
-        &self.inner.pricing
+    pub fn pricing(&self) -> PricingTable {
+        self.limits().pricing.clone()
     }
 
     /// Whether the provider `name` has a price, so that what it costs can
     /// be shown and counted against a cap.
     #[must_use]
     pub fn is_priced(&self, name: &str) -> bool {
-        self.inner.pricing.get(name).is_some()
+        self.limits().pricing.get(name).is_some()
     }
 
     /// The accountant to pre-flight against, or `None` when nothing is
@@ -2269,6 +2283,24 @@ impl ActonAI {
         }
     }
 
+    /// Tells every provider to send nothing more, and returns once each has
+    /// dropped what still waited its turn.
+    ///
+    /// A provider that does not answer has stopped or is stuck, and neither
+    /// may hold up a shutdown.
+    async fn stop_sending(&self) {
+        const LIMIT: Duration = Duration::from_secs(5);
+        let providers = self.inner.providers.values().map(|provider| async {
+            if let Err(error) = provider
+                .ask_with_timeout(crate::llm::SendNothingMore, LIMIT)
+                .await
+            {
+                tracing::debug!(%error, "a provider did not say that it sends nothing more");
+            }
+        });
+        futures::future::join_all(providers).await;
+    }
+
     /// Waits, for at most `limit`, until no turn is open and no provider
     /// has a request queued or with its server. Returns whether that came
     /// true in time.
@@ -2311,6 +2343,10 @@ impl ActonAI {
         // Get the runtime clone for shutdown. The Arc may still be shared,
         // so we clone the ActorRuntime (which is itself cheap to clone).
         let mut runtime = self.inner.runtime.clone();
+
+        // What still waits for a rate limit is never sent, and the books hear
+        // so while they are open.
+        self.stop_sending().await;
 
         // The books close before everything else stops, and in order: the
         // accountant, then the journal that writes for it. Stopped side by
@@ -4743,14 +4779,21 @@ impl ActonAIBuilder {
         let caps_follow_config =
             shared_spend.is_none() && self.budget.is_none() && self.usage_tracking.unwrap_or(true);
         self.config_kept.caps_live = caps_follow_config;
-        // Prices are read once, here. A cap in dollars that is set later
-        // is held against the ones this runtime has.
-        self.config_kept.unpriced = self
+        // The prices follow it where the caps do, except the ones the
+        // program gave.
+        let own_prices = crate::accounting::prices::of_program(
+            &self.pricing,
+            &self.config_kept.shown,
+            self.providers.keys(),
+        );
+        // A cap in dollars that is set later is refused over a provider
+        // that neither the program nor the configuration has a price for.
+        self.config_kept.providers = self
             .providers
             .keys()
-            .filter(|name| self.pricing.get(name).is_none())
-            .cloned()
+            .map(|name| (name.clone(), own_prices.get(name).is_some()))
             .collect();
+        let own_prices = caps_follow_config.then_some(own_prices);
         let asks_before_requests = budget.is_some()
             || caps_follow_config
             || shared_spend
@@ -4956,10 +4999,8 @@ impl ActonAIBuilder {
             service
         };
         // Before the providers are handed on, keys and all.
-        let keys = crate::config::redact::Keys::of(
-            self.providers
-                .values()
-                .map(|provider| provider.api_key.clone()),
+        let keys = crate::secrets::Secrets::at_launch(
+            self.providers.values(),
             self.web_search.as_ref().or(self.web_search_file.as_ref()),
         );
         for (name, config) in std::mem::take(&mut self.providers) {
@@ -5366,7 +5407,7 @@ impl ActonAIBuilder {
                 budget.clone(),
                 ledger,
                 spend_carried,
-                caps_follow_config,
+                own_prices.clone(),
             )
             .await;
             tracing::debug!(budget = budget.is_some(), "usage tracking enabled");
@@ -5431,7 +5472,7 @@ impl ActonAIBuilder {
         // anything can change a setting.
         if let Some(approvals) = &approvals {
             approvals
-                .open(&mut runtime, approval_mode, listed_tools)
+                .open(&mut runtime, approval_mode, listed_tools, keys.clone())
                 .await;
         }
         let clock = crate::clock::ClockActor::spawn(
@@ -5527,8 +5568,10 @@ impl ActonAIBuilder {
                     max_tool_rounds: default_max_tool_rounds,
                     max_repeated_rounds: default_max_repeated_rounds,
                     sampling: provider_sampling,
+                    pricing,
                 },
                 follows: limits_follow,
+                own_prices,
                 seeds: window_seeds,
                 asked: windows_asked,
                 providers: providers.clone(),
@@ -5585,7 +5628,6 @@ impl ActonAIBuilder {
                 tool_history_tokens,
                 accountant,
                 spend_journal,
-                pricing,
                 budget,
                 asks_before_requests,
                 caps_follow_config,

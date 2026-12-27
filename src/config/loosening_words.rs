@@ -6,7 +6,7 @@
 //! checks. Whether it does loosen is decided in
 //! [`loosening`](crate::config::loosening).
 
-use crate::config::list::{dollars, grouped, number};
+use crate::config::list::{exact_dollars, grouped, number, price_shown, price_typed};
 
 /// What is said about a change to one key. `{0}` and `{1}` stand for the
 /// names the file chose, such as a provider's.
@@ -335,6 +335,34 @@ impl Words {
     }
 }
 
+/// The word and the sentence for a price of the provider `name` that goes
+/// down, or is taken away, while a cap in dollars counts what it uses.
+/// The amounts are for input and output; where neither is lower, it is
+/// the price of cached input that is.
+pub(crate) fn price_down(name: &str, old: (f64, f64), new: Option<(f64, f64)>) -> (String, String) {
+    let name = told(name);
+    let Some(new) = new else {
+        return (
+            "none".to_string(),
+            format!(
+                "The price of {name} is taken away, so what is used there no longer counts \
+                 toward a cap in dollars."
+            ),
+        );
+    };
+    let less = "so the same use counts for less against a cap in dollars.";
+    let said = if new.0 < old.0 || new.1 < old.1 {
+        format!(
+            "The price of {name} goes from {} to {}, {less}",
+            price_shown(old.0, old.1),
+            price_shown(new.0, new.1)
+        )
+    } else {
+        format!("The price of cached input on {name} goes down, {less}")
+    };
+    (price_typed(new.0, new.1), said)
+}
+
 /// A name from the file as a sentence shows it. One that holds more than
 /// letters, digits and what a path is written with stands in quotation
 /// marks, so that it cannot be read as part of the sentence, and what a
@@ -372,10 +400,7 @@ impl Unit {
         // A limit is a whole number, except in dollars and seconds.
         let whole = || grouped(amount.max(0.0) as u64);
         match self {
-            // An amount finer than a cent is not rounded: two different
-            // caps must not read the same.
-            Self::Dollars if (amount * 100.0).fract().abs() > 1e-6 => format!("${amount}"),
-            Self::Dollars => dollars(amount),
+            Self::Dollars => exact_dollars(amount),
             Self::Tokens => format!("{} tokens", whole()),
             Self::Milliseconds => format!("{} seconds", number(amount / 1000.0)),
             Self::Megabytes => format!("{} MB", whole()),
@@ -400,9 +425,9 @@ mod tests {
         for (pattern, _, looser) in CLASSES {
             let row = WORDS.iter().find(|(name, _)| name == pattern);
             let fits = match looser {
-                // Where a conversation goes, and the approval mode, are
-                // told by what the values are.
-                Looser::Never | Looser::Sent | Looser::Approval => row.is_none(),
+                // Where a conversation goes, the approval mode and a price
+                // are told by what the values are.
+                Looser::Never | Looser::Sent | Looser::Approval | Looser::Cheaper => row.is_none(),
                 Looser::Any | Looser::Given | Looser::Off | Looser::On => {
                     matches!(row, Some((_, This(_))))
                 }

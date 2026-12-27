@@ -28,12 +28,17 @@ const LAST_WRITE_WAIT: Duration = Duration::from_secs(30);
 /// Where the records of chat turns are kept: a folder per conversation,
 /// beside the session database.
 pub(super) fn directory(db_path: impl AsRef<Path>) -> PathBuf {
+    beside(db_path).join("turns")
+}
+
+/// The folder the session database is in.
+pub(super) fn beside(db_path: impl AsRef<Path>) -> PathBuf {
     db_path
         .as_ref()
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
-        .join("turns")
+        .to_path_buf()
 }
 
 /// Removes the records of a conversation whose session was deleted, in a
