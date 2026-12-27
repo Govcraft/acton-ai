@@ -26,7 +26,7 @@
 //! the session that runs.
 
 use super::asked::{Attend, Presence};
-use super::chat::{configure, Carried, ChatSession, Close, Setup};
+use super::chat::{configure, Carried, ChatSession, Close, Setup, Stage};
 use super::choices::ChatSettings;
 use super::companions::Companions;
 use super::ledger::{Ledger, Place};
@@ -79,6 +79,7 @@ pub struct Session {
     name: Option<String>,
     chat: SupervisedChild,
     view: watch::Receiver<View>,
+    stage: watch::Receiver<Stage>,
     /// Each [`Presence`] listens to it, which is how they are counted.
     people: tokio::sync::watch::Sender<()>,
     shell: Option<ActorHandle>,
@@ -101,16 +102,26 @@ impl Session {
 
     /// Where to send what the person does. Ask for it each time: the actor
     /// that runs the chat is another one after it had to start again, and
-    /// this waits while it does. `None` once the chat is closed.
+    /// this waits while it does. `None` once the chat is closed, from before
+    /// anybody hears of it.
     pub async fn running(&self) -> Option<ActorHandle> {
-        self.chat.clone().wait_running().await.ok()
+        if !self.is_open() {
+            return None;
+        }
+        let chat = self.chat.clone().wait_running().await.ok();
+        // It may have closed meanwhile.
+        chat.filter(|_| self.is_open())
+    }
+
+    fn is_open(&self) -> bool {
+        self.stage.borrow().is_open()
     }
 
     /// The same without waiting. `None` also for the moment in which the
     /// chat's actor starts again.
     #[must_use]
     pub fn handle(&self) -> Option<ActorHandle> {
-        self.chat.current()
+        self.chat.current().filter(|_| self.is_open())
     }
 
     /// The chat at this moment.
@@ -143,15 +154,25 @@ impl Session {
     /// Anybody who holds the session can do this, and any number of them at
     /// the same time.
     pub async fn close(&self, limit: Duration) -> View {
-        if let Some(chat) = self.running().await {
-            let closed = chat
-                .ask_with_timeout(Close::within(limit), limit + ANSWERING)
-                .await;
-            match closed {
-                Ok(closed) => return closed.view,
-                // Somebody else closed it a moment before.
-                Err(error) => tracing::debug!(%error, "a session had closed already"),
+        let mut stage = self.stage.clone();
+        let left = stage.wait_for(|stage| *stage == Stage::Left);
+        let left = runtime::time::timeout(limit + ANSWERING, left);
+        let Some(chat) = self.running().await else {
+            // Somebody else closes it, or has. One that could not go on
+            // lets go of nothing.
+            if !self.is_open() && left.await.is_err() {
+                tracing::debug!("a session did not say that it has closed");
             }
+            return self.view();
+        };
+        let closed = chat.ask_with_timeout(Close::within(limit), limit + ANSWERING);
+        tokio::select! {
+            closed = closed => match closed {
+                Ok(closed) => return closed.view,
+                Err(error) => tracing::debug!(%error, "a session had closed already"),
+            },
+            // Somebody else closed it a moment before.
+            _ = left => {}
         }
         self.view()
     }
@@ -421,6 +442,7 @@ impl OpenSession {
             people: tokio::sync::watch::Sender::new(()),
             sessions: sessions.clone(),
             carried,
+            stage: watch::Sender::new(Stage::Open),
             view: watch::Sender::new(View {
                 rows: self.rows,
                 queue: self.queue,
@@ -628,6 +650,7 @@ impl Sessions {
             }
             let name = setup.place.as_ref().map(|place| place.session.clone());
             let (view, shell) = (setup.view.subscribe(), setup.shell.clone());
+            let stage = setup.stage.subscribe();
             let people = setup.people.clone();
             let proposals = setup.proposals.clone();
             actor.model.started += 1;
@@ -663,6 +686,7 @@ impl Sessions {
                 name: name.clone(),
                 chat,
                 view,
+                stage,
                 people,
                 shell,
                 proposals,
