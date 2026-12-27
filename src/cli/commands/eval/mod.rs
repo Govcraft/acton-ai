@@ -221,6 +221,10 @@ pub async fn execute<'a>(
         if let Some(said) = runs_without(&cases, &args.name, |tool| plan.names_live(tool)) {
             let _ = output.status(&said);
         }
+        let has = plan.tool_names();
+        if let Some(said) = goes_on_without(&cases, &args.name, &has) {
+            let _ = output.status(&said);
+        }
     }
 
     let provider = serde_json::to_value(ProviderMeta::of(&plan.rt, plan.provider.as_deref()))
@@ -385,6 +389,38 @@ fn runs_without(cases: &[Case], job: &str, names: impl Fn(&str) -> bool) -> Opti
     ))
 }
 
+/// What to say before the trials when cases go on from earlier calls of
+/// tools that the job does not have. `None` when it has them all.
+fn goes_on_without(cases: &[Case], job: &str, has: &[String]) -> Option<String> {
+    let mut lacks: Vec<&str> = Vec::new();
+    let mut from = 0usize;
+    for case in cases {
+        let mut lacking = false;
+        for call in case.history.iter().flat_map(|said| &said.tool_calls) {
+            if has.contains(&call.name) {
+                continue;
+            }
+            lacking = true;
+            if !lacks.contains(&call.name.as_str()) {
+                lacks.push(&call.name);
+            }
+        }
+        from += usize::from(lacking);
+    }
+    let (cases, them) = match (from, lacks.len()) {
+        (0, _) => return None,
+        (1, 1) => ("1 case has".to_string(), "it"),
+        (1, _) => ("1 case has".to_string(), "them"),
+        (_, 1) => (format!("{from} cases have"), "it"),
+        _ => (format!("{from} cases have"), "them"),
+    };
+    Some(format!(
+        "{cases} earlier calls of {}, which the job '{job}' does not have. The model reads what \
+         those calls returned and cannot call {them} again",
+        lacks.join(" and "),
+    ))
+}
+
 /// Reads the dataset and says which file it was.
 fn read_dataset(path: &Path) -> Result<(Vec<Case>, DatasetInfo), CliError> {
     let bytes = std::fs::read(path).map_err(|error| {
@@ -451,7 +487,7 @@ fn sampling_asked_for(plan: &JobPlan) -> serde_json::Value {
 
 #[cfg(test)]
 mod live_tools {
-    use super::{runs_without, Case, Dataset};
+    use super::{goes_on_without, runs_without, Case, Dataset};
 
     fn cases(lines: &[&str]) -> Vec<Case> {
         Dataset::parse(&lines.join("\n"))
@@ -485,6 +521,45 @@ mod live_tools {
             )
         );
         assert_eq!(runs_without(&cases, "chat", |_| true), None);
+    }
+
+    #[test]
+    fn tools_of_earlier_calls_that_the_job_lacks_are_named_once() {
+        let history = |tools: [&str; 2]| {
+            let calls: Vec<_> = tools
+                .iter()
+                .map(|tool| serde_json::json!({ "id": tool, "name": tool, "arguments": {} }))
+                .collect();
+            let result = |id: &str| serde_json::json!({ "role": "tool", "tool_call_id": id, "content": "ok" });
+            serde_json::json!([
+                { "role": "assistant", "content": "", "tool_calls": calls },
+                result(tools[0]),
+                result(tools[1]),
+            ])
+        };
+        let case = |id: &str, tools| {
+            serde_json::json!({ "id": id, "input": "x", "history": history(tools) }).to_string()
+        };
+        let cases = cases(&[
+            &case("a", ["bash", "glob"]),
+            &case("b", ["glob", "mine"]),
+            r#"{"id":"c","input":"x"}"#,
+        ]);
+        let has = |tools: &[&str]| tools.iter().map(ToString::to_string).collect::<Vec<_>>();
+
+        assert_eq!(
+            goes_on_without(&cases, "chat", &has(&["glob", "bash"])).as_deref(),
+            Some(
+                "1 case has earlier calls of mine, which the job 'chat' does not have. The \
+                 model reads what those calls returned and cannot call it again"
+            )
+        );
+        let said = goes_on_without(&cases, "chat", &[]).expect("something to say");
+        assert!(said.starts_with("2 cases have earlier calls of bash and glob and mine"));
+        assert_eq!(
+            goes_on_without(&cases, "chat", &has(&["bash", "glob", "mine"])),
+            None
+        );
     }
 
     #[test]

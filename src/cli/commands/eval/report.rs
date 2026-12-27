@@ -78,6 +78,14 @@ pub(super) fn render(results: &Results, results_file: Option<&str>) -> String {
             summary.errors
         );
     }
+    if summary.history_shortened > 0 {
+        let _ = writeln!(
+            text,
+            "{} trials were not sent all of their case's history: it did not fit the model's \
+             context window",
+            summary.history_shortened
+        );
+    }
     text.push_str(&tokens(summary));
     if let Some(cost) = summary.cost_usd {
         let _ = write!(text, ", cost {}", Usd::from_dollars(cost));
@@ -205,6 +213,7 @@ mod tests {
             output_tokens: 20,
             cost_microusd: Some(1_500),
             tool_calls: Vec::new(),
+            history_shortened: false,
         }
     }
 
@@ -284,6 +293,16 @@ mod tests {
             verdict,
             cases,
         }
+    }
+
+    #[test]
+    fn trials_that_were_not_sent_their_whole_history_are_counted() {
+        let mut results = results();
+        results.cases[0].trials[1].history_shortened = true;
+        results.summary = Summary::of(&results.cases);
+        let text = render(&results, None);
+        let said = "1 trials were not sent all of their case's history";
+        assert!(text.contains(said), "{text}");
     }
 
     #[test]

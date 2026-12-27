@@ -67,7 +67,7 @@ pub(super) async fn make(
     // runs' own records, whose writer takes the keys out.
     let mut options = CaseOptions::new()
         .named(turn.to_string())
-        .with_credentials();
+        .for_running_at_once();
     if let Some(expect) = expect.clone() {
         options = options.checking(expect);
     }

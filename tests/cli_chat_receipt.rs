@@ -1355,3 +1355,53 @@ async fn runs_whose_check_changed_since_they_were_described_are_described_again(
     assert!(shown.contains("1 of 1 passed"), "{shown}");
     assert_eq!(server.requests().len(), 2, "the turn and one run");
 }
+
+/// The turn after a tool call is sent the call and its result, and so is a
+/// run of that turn. A dataset is not written with them unasked.
+#[tokio::test]
+async fn a_turn_after_a_tool_call_is_run_again_with_the_call_before_it() {
+    let write = json!({ "path": "notes.txt", "content": "new" });
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "write_file", write),
+        Round::text("first answer").with_usage(900, 12),
+        Round::text("second answer").with_usage(900, 12),
+        // The run that `/again` makes.
+        Round::text("another answer").with_usage(900, 12),
+    ])
+    .await;
+    let dir = project(&server, "");
+    std::fs::write(dir.path().join("notes.txt"), "old").expect("a file");
+    let shown = on_a_terminal(dir.path(), |terminal| {
+        typing(
+            terminal,
+            &[
+                ("Message the model", b"write it down\r"),
+                (ALLOW, b"y"),
+                ("recorded ", b"what did you write?\r"),
+                ("recorded ", b"/case {\"contains\": \"answer\"}\r"),
+                ("makes no case", b"/again 1\r"),
+                ("Start with", b"/again go\r"),
+                ("answers began the same way", b"\x04"),
+            ],
+        )
+    })
+    .await
+    .left;
+    assert!(
+        shown.contains("tools were called 1 time before this turn"),
+        "{shown}"
+    );
+    assert!(!dir.path().join("cases.jsonl").exists());
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4, "{shown}");
+    let (turn, run) = (&requests[2]["messages"], &requests[3]["messages"]);
+    let roles: Vec<_> = (run.as_array().into_iter().flatten())
+        .map(|message| message["role"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        roles,
+        ["system", "user", "assistant", "tool", "assistant", "user"]
+    );
+    assert_eq!(turn, run);
+}
