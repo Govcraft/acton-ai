@@ -56,6 +56,7 @@ let conv = runtime.conversation()
 |---|---|
 | `.system("prompt")` | Set the system prompt for all messages |
 | `.restore(messages)` | Restore history from a previous session |
+| `.restore_added(messages)` | Say what of that history was added to its last question while the model worked on it |
 | `.with_exit_tool()` | Enable the built-in exit detection tool |
 | `.without_exit_tool()` | Explicitly disable the exit tool |
 | `.build().await` | Spawn the actor and return a `Conversation` |
@@ -409,9 +410,15 @@ if let Err(error) = &opened {
 }
 
 let mut saved = chat.saved();
-let conv = runtime.conversation().restore(chat.history).build().await;
+let conv = runtime
+    .conversation()
+    .restore(chat.history)
+    .restore_added(chat.added)
+    .build()
+    .await;
 ```
 
+- `chat.added` is what the person added to the last question while the model worked on it, when that question got no answer. With it the conversation knows the question when you send it again. It is read from the notes you [save with each turn](#save-what-a-turn-added), and is empty without them.
 - `chat.settings` holds what was chosen for this chat, `chat.passed_over` the project's chats that are open somewhere else, and `chat.unprotected` why nothing keeps a second program out, when nothing does.
 - `saved` goes on to [Save what a turn added](#save-what-a-turn-added). It knows how many messages the store holds, so a turn that is sent twice is saved once.
 - A chat you started without a session gets one later with `CreateSession::named(name, agent).for_conversation(conversation.id().clone())`. Then a chat in which nothing was said leaves nothing in the store, and turn records kept under the conversation's ID belong to the session. The store refuses an ID it already has.
