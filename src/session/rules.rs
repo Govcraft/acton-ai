@@ -83,9 +83,9 @@ pub enum Event {
     /// What waits stays until it is let go: another model is about to take
     /// over.
     Paused,
-    /// The chat is about to go on behind another runtime. What waits stays,
-    /// and nothing that was sent before this is missing from it.
-    HandedOver,
+    /// What waits stays until the person sends it: it was meant for a model
+    /// that did not take over.
+    Held,
     /// Whether questions may be put to a model at all. They wait while the
     /// person has to say which one.
     MayAsk {
@@ -775,7 +775,7 @@ impl Rules {
             Event::Retried { row, at } => return self.retried(row, at),
             Event::StopRequested { row } => return self.stop(Some(&row)),
             Event::Paused => self.queue.pause(),
-            Event::HandedOver => self.queue.hand_over(),
+            Event::Held => self.queue.hold(),
             Event::MayAsk { may_ask, at } => {
                 let may_go = std::mem::replace(&mut self.asks_nobody, !may_ask) && may_ask;
                 if may_go {
@@ -1089,7 +1089,7 @@ impl Rules {
     /// on record makes way.
     fn retried(&mut self, row: RowId, at: EventTime) -> Vec<Effect> {
         let busy = self.is_busy() && !self.is_on_an_errand();
-        if busy || self.asks_nobody || self.closing != Closing::Open {
+        if busy || self.queue.is_paused() || self.asks_nobody || self.closing != Closing::Open {
             return Vec::new();
         }
         let asked = self.rows.iter().rev().find_map(|row| match &row.what {

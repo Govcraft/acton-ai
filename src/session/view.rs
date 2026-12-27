@@ -72,10 +72,14 @@ pub struct View {
 
 impl View {
     /// How the last question can be put to the model again. `None` while
-    /// something runs, while the chat goes back or closes, and when nothing was asked.
+    /// something runs, while the chat goes back or closes, while [another
+    /// model](super::chat::Pause) is about to take over, and when nothing was
+    /// asked. An [errand](super::errand) does not count as something that
+    /// runs.
     #[must_use]
     pub fn retry(&self) -> Option<Retry> {
-        if self.turn.is_some() || self.command.is_some() || self.going_back || self.closing {
+        let busy = self.turn.is_some() || self.command.is_some() || self.queue.is_paused();
+        if busy || self.going_back || self.closing {
             return None;
         }
         Retry::of(&self.rows)

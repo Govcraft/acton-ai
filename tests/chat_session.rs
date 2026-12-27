@@ -14,7 +14,9 @@ use acton_ai::memory::{
 };
 use acton_ai::messages::{Content, ContentPart, Image, Message, MessageRole};
 use acton_ai::prelude::*;
-use acton_ai::session::chat::{Clear, Pause, Resume, Stop, Submit, TryAgain, CLOSE_LIMIT};
+use acton_ai::session::chat::{
+    Clear, Hold, Pause, Resume, SendNext, Stop, Submit, TryAgain, CLOSE_LIMIT,
+};
 use acton_ai::session::note::Ending;
 use acton_ai::session::open::OpenChat;
 use acton_ai::session::row::{Question, Row, What};
@@ -528,7 +530,12 @@ async fn what_waits_goes_when_it_is_let_go_and_an_unsaved_chat_needs_no_store() 
     // With no commands allowed, this is a question.
     say(&session, "!one").await;
     assert_eq!(session.view().queue.waiting().len(), 1);
+    // The other model did not take over, so the person sends it.
+    chat(&session).await.send(Hold).await;
     chat(&session).await.send(Resume).await;
+    let view = once(&session, |view| !view.queue.is_paused()).await;
+    assert!(view.queue.is_held() && view.turn.is_none());
+    chat(&session).await.send(SendNext).await;
     let view = once(&session, |view| at_rest(view) && view.rows.len() == 2).await;
     assert_eq!(read(&view.rows), ["> !one", "Complete: First."]);
     let What::Answer(answer) = &view.rows[1].what else {

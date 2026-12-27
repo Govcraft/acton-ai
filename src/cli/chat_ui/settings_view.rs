@@ -15,7 +15,6 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::setup::size;
 use super::text::{truncate, width, Line, Tone};
-use crate::approval::cannot_be_seen;
 use crate::cli::settings::keeper::{
     Change, ChangeId, Changed, FileNews, FromTheFile, Outcome, Pending,
 };
@@ -469,12 +468,9 @@ impl Panel {
             return;
         };
         let line = text.lines().map(str::trim).find(|line| !line.is_empty());
-        let seen = line.unwrap_or_default().chars();
+        let seen = crate::input::only_visible(line.unwrap_or_default());
         // No name is as long as what can be on a clipboard.
-        find.extend(
-            seen.filter(|c| !(c.is_control() || cannot_be_seen(*c)))
-                .take(LONGEST_PASTE),
-        );
+        find.extend(seen.chars().take(LONGEST_PASTE));
         choosing.go(|at, _| at);
     }
 

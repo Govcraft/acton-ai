@@ -782,6 +782,8 @@ let runtime = ActonAI::builder()
 
 `acton_ai::input` holds the rules around a text box, with no box in them. The CLI's chat goes by the same ones.
 
+For a box that takes a name, such as a model's, `only_visible` takes out of a paste the characters nobody can see. A model's name copied from a web page can bring some along, and then no provider finds it.
+
 `MessageQueue` keeps what is sent while the model works. Hold one in the actor that owns the conversation:
 
 ```rust
@@ -801,7 +803,7 @@ if let Some(next) = queue.pop() {
 - `take_back` and `take_back_last` return a message to change or drop. `waiting` lists what is there, and the queue is cheap to clone into what a window draws.
 - A turn that runs can [take messages in](/docs/conversation-management#add-to-a-turn-while-it-runs). Answer its `AnythingToAdd` with what `hand_in` gives, and pass the IDs in `Added` to `went_in`, which returns the messages so that you can show them there. They stay in the queue until then, so one the turn never took is sent when it is over. A message made with `going(Goes::AfterTheTurn)` waits for the end, and holds back those behind it.
 - To name the messages yourself, use `push(Waiting::new(id, text))` with an ID type of your own. `write` gives each a `MessageId`.
-- An application that starts another runtime to change the model calls `pause`, or `hand_over` once it moves the conversation. `carried` gives the queue to the new runtime, which calls `resume`.
+- An application that starts another runtime to change the model calls `pause`, or `hand_over` once it moves the conversation. `carried` gives the queue to the new runtime, which calls `resume`. If that runtime does not start, call `hold`: what waits then stays until `send_next`, also when an answer arrives before that.
 
 `Recall` is the way back through the messages sent before. `older` gives the one before, and `newer` leads down again, to what was being written. Call `forget` when the person changes the text. `sent_list` makes the list, with a message sent several times in a row in it once.
 
