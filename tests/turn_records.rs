@@ -118,7 +118,17 @@ async fn turn_of(
     id: &ConversationId,
     text: &str,
 ) -> (TurnId, Recorded) {
-    let turn = TurnId::new();
+    run(records, chat, id, TurnId::new(), text).await
+}
+
+/// The same for a turn whose ID is known before it runs.
+async fn run(
+    records: &ActorHandle,
+    chat: &Conversation,
+    id: &ConversationId,
+    turn: TurnId,
+    text: &str,
+) -> (TurnId, Recorded) {
     let ready = records
         .ask(TurnBegan::new(id.clone(), turn.clone(), text))
         .await
@@ -346,9 +356,10 @@ async fn what_earlier_turns_sent_is_told_turn_by_turn() {
     keep(&records, &chat).await;
     let (one, _) = turn(&records, &chat, "quick").await;
     let (two, recorded) = turn(&records, &chat, "quick").await;
-    let slow = tokio::spawn({
-        let (records, chat) = (records.clone(), chat.clone());
-        async move { turn(&records, &chat, "slow").await }
+    let slow = TurnId::new();
+    let runs = tokio::spawn({
+        let (records, chat, slow) = (records.clone(), chat.clone(), slow.clone());
+        async move { run(&records, &chat, chat.id(), slow, "slow").await }
     });
     begins.recv().await.expect("the slow tool began");
 
@@ -374,14 +385,12 @@ async fn what_earlier_turns_sent_is_told_turn_by_turn() {
         None
     );
 
-    let running = records.ask(ListRecords::new(id.clone())).await;
-    let running = running.expect("answered").records.pop().expect("a record");
-    assert!(running.running);
-    let asked = ReadContext::of(id.clone(), running.turn);
+    // Whether or not its record had time to reach the disk.
+    let asked = ReadContext::of(id.clone(), slow);
     let still = look(asked).await.expect("it is there");
     assert_eq!(still.sent, ContextSent::StillRuns);
     gate.open();
-    let (three, _) = slow.await.expect("no panic");
+    let (three, _) = runs.await.expect("no panic");
 
     // A record that is gone or cannot be read stops nobody on the way.
     std::fs::write(&recorded.file, "{").expect("written");
