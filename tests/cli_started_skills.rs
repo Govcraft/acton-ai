@@ -268,3 +268,47 @@ async fn the_line_prompt_asks_about_a_projects_skill_too() {
     assert_eq!(server.requests().len(), 1, "{}", words(&drawn));
     assert!(asked(&server, 0).contains("Ship v2 to the shelf."));
 }
+
+/// The folders are looked at again as the person types a `/`.
+#[tokio::test]
+async fn a_skill_that_comes_while_the_chat_is_open_can_be_started() {
+    for screen in ["pinned", "classic"] {
+        let server = MockServer::start(vec![Round::text("Hello."), Round::text("Tidied.")]).await;
+        let dir = project(&server);
+        let folder = dir.path().join(".agents/skills/tidy");
+        let written = async {
+            while server.request_count() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            std::fs::create_dir_all(&folder).expect("a folder");
+            let file = "---\nname: tidy\ndescription: Tidies up\n---\nSort the $0.\n";
+            std::fs::write(folder.join("SKILL.md"), file).expect("the skill is written");
+        };
+        // The second answer waits for the first, so the skill is there.
+        let drawn = if screen == "pinned" {
+            let chat = on_a_terminal(
+                on(dir.path(), screen),
+                &[
+                    (&["Message the model"], Then::Enter("hello")),
+                    (&["Hello.", "recorded"], Then::Press(b"/ti")),
+                    (&["yours · Tidies up"], Then::Press(b"\t shelf\r")),
+                    (&["Tidied.", "recorded"], CTRL_D),
+                ],
+            );
+            futures::join!(chat, written).0
+        } else {
+            let chat = at_a_prompt(
+                on(dir.path(), screen),
+                &[
+                    (&["You"], Then::Enter("hello")),
+                    (&["Hello."], Then::Enter("/tidy shelf")),
+                    (&["Tidied."], Then::Enter("/exit")),
+                ],
+            );
+            futures::join!(chat, written).0
+        };
+        assert_eq!(server.requests().len(), 2, "{}", words(&drawn));
+        assert!(!offered(&server, 0).contains("tidy"));
+        assert!(asked(&server, 1).contains("Sort the shelf."), "{screen}");
+    }
+}

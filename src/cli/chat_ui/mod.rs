@@ -473,6 +473,10 @@ pub(crate) async fn run(
             continue;
         }
 
+        // One may have been added or changed since the last look.
+        if trimmed.starts_with('/') {
+            skills.look().await;
+        }
         let waits = skills.waits(trimmed);
         let action = slash::parse(trimmed);
         let asks = waits.is_some()

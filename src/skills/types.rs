@@ -56,6 +56,13 @@ impl LoadedSkill {
         &self.content
     }
 
+    /// Whether a model that knows the one knows the other.
+    pub(super) fn says_the_same_as(&self, other: &Self) -> bool {
+        self.content == other.content
+            && self.info.description == other.info.description
+            && self.info.path == other.info.path
+    }
+
     /// Whether the instructions hold a command that other applications run
     /// while they read the skill, written as `` !`command` ``. This one
     /// never does: the model reads the command and may ask to run it. Say so
@@ -149,6 +156,20 @@ pub enum SkillsError {
         /// The file of the skill that has it
         by: PathBuf,
     },
+    /// The person's skill came while the application ran, by a link to a
+    /// place that the model's tools may be able to change. It counts from
+    /// the next start, which closes that place to them
+    NextStart {
+        /// The skill's file
+        path: PathBuf,
+        /// Where it lies, when that is known
+        leads_to: Option<PathBuf>,
+    },
+    /// Nobody could say in time which skills there are now
+    LookFailed {
+        /// Why
+        reason: String,
+    },
 }
 
 impl fmt::Display for SkillsError {
@@ -176,6 +197,20 @@ impl fmt::Display for SkillsError {
             }
             Self::NameTaken { name, by } => {
                 write!(f, "the skill in {} is called '{name}' too", by.display())
+            }
+            Self::NextStart { path, leads_to } => {
+                write!(
+                    f,
+                    "the skill in {} counts from the next start",
+                    path.display()
+                )?;
+                match leads_to {
+                    Some(at) => write!(f, ", because it is new and lies in {}", at.display()),
+                    None => Ok(()),
+                }
+            }
+            Self::LookFailed { reason } => {
+                write!(f, "the skill folders could not be looked at: {reason}")
             }
         }
     }

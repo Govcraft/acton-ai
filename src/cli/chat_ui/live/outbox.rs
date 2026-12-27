@@ -87,6 +87,10 @@ impl Way {
             let why = "  Type the command after the !, as in !git status.";
             return self.say_why(None, Line::dim(why)).await;
         }
+        // One may have been added or changed since the last look.
+        if text.trim_start().starts_with('/') {
+            self.skills.look().await;
+        }
         // A skill of the project is read by the person before the model.
         if let Some((shown, question)) = self.skills.waits(text.trim()) {
             let called = question.called.clone();

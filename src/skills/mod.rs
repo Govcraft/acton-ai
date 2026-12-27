@@ -43,13 +43,16 @@
 //! ```
 
 mod folders;
+mod keeper;
 mod offered;
 mod registry;
 mod started;
 mod types;
 
-pub(crate) use folders::{linked_in, own_folder, Skills};
+pub(crate) use folders::{linked_in, own_folder};
 pub use folders::{ProjectSkill, SkillFolders, SkillSource};
+pub(crate) use keeper::Skills;
+pub use keeper::{SkillChanges, SkillsChanged};
 pub use offered::{OfferedSkill, Starts};
 pub use registry::SkillRegistry;
 pub use started::{called, Called, StartedSkill};

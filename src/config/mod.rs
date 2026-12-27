@@ -132,8 +132,8 @@ pub use list::{
     SettingGroup, SettingKind, SettingProvider, SettingSource, SettingWhen, SettingsList,
 };
 
-pub(crate) use reload::LOOK_EVERY;
 pub use reload::{ConfigFileInvalid, ConfigReloaded, HeldInFile};
+pub(crate) use reload::{Stamp, LOOK_EVERY};
 
 pub use keeper::{
     Caller, ChangeSettings, ConfigChanged, ConfirmChange, KeepSetting, ReadSettings, Setting,

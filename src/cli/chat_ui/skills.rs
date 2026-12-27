@@ -73,6 +73,15 @@ impl Skills {
         }
     }
 
+    /// Looks at the skill folders again. What was known stays when nobody
+    /// could look in time.
+    pub(crate) async fn look(&self) {
+        let Some(ai) = &self.ai else { return };
+        if let Err(error) = ai.look_at_skills().await {
+            tracing::warn!(%error, "the skills are the ones known so far");
+        }
+    }
+
     fn now(&self) -> Option<Arc<SkillRegistry>> {
         self.now.as_ref().map(|now| Arc::clone(&now.borrow()))
     }
@@ -154,7 +163,8 @@ impl Skills {
         }));
         lines.extend(passed_over);
         lines.push(Line::dim(
-            "    What you type after a name goes with it. A changed skill counts from the next start.",
+            "    What you type after a name goes with it. A skill marked config that you change \
+             counts from the next start.",
         ));
         lines
     }
@@ -172,6 +182,9 @@ impl Skills {
                 }
                 SkillsError::LeftOut { reason, .. } => reason.to_string(),
                 SkillsError::InvalidFormat { reason, .. } => reason.clone(),
+                SkillsError::NextStart { .. } => {
+                    "it is a new link to another place, and counts from the next start".to_string()
+                }
                 other => other.to_string(),
             };
             let said = format!("{}: {why}", tilde(&file.path));
