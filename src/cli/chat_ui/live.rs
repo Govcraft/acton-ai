@@ -46,6 +46,7 @@ use crate::messages::{
     TurnLifecycle,
 };
 use crate::record::{ContextFigures, StoredRecord, TurnEnding, TurnReceipt};
+use crate::session::turn::Saved;
 use crate::shell::{
     self, CommandEnded, CommandPrinted, CommandStarted, Ending, OutputShown, RunCommand, Shell,
     ShellOptions, StopCommand,
@@ -1039,8 +1040,8 @@ struct Carried {
     /// many, and how their tools were found to be ruled on. `/again go`
     /// starts them.
     again: Option<(String, usize, again::ToolsRun)>,
-    /// Index of the next history message to save. Back to 0 on /clear.
-    saved: usize,
+    /// How far the conversation is saved.
+    saved: Saved,
     /// What the last turn took, for `/receipt`.
     receipt: Option<Receipt>,
     /// The project's instruction files, when the chat uses them.
@@ -1058,7 +1059,7 @@ impl Chat<'_> {
             proposed: None,
             check: None,
             again: None,
-            saved: self.conv.len(),
+            saved: Saved::all_of(&self.conv.history()),
             receipt: None,
             agents,
         };
@@ -1107,7 +1108,7 @@ impl Chat<'_> {
                 }
                 slash::SlashAction::Retry => match last_message.clone() {
                     Some(previous) => {
-                        let sent = Sent::again(self.conv, &previous, carried.saved);
+                        let sent = Sent::again(self.conv, &previous, &carried.saved);
                         self.turn(sent, heard, &mut carried).await?
                     }
                     None => {
@@ -1125,7 +1126,7 @@ impl Chat<'_> {
                     last_message = None;
                     // The database keeps the earlier messages; deleting
                     // them would be a surprise. New ones start afresh.
-                    carried.saved = 0;
+                    carried.saved = carried.saved.cleared();
                     self.say(vec![Line::dim(
                         "  The model starts from an empty conversation. Earlier messages stay saved.",
                     )])
@@ -1294,7 +1295,7 @@ impl Chat<'_> {
         &self,
         command: &str,
         heard: &mut mpsc::Receiver<Signal>,
-        saved: &mut usize,
+        saved: &mut Saved,
     ) -> Result<Next, ActonAIError> {
         if command.is_empty() {
             self.say(vec![Line::dim(
@@ -1994,10 +1995,12 @@ impl Chat<'_> {
         id: Option<String>,
         expect: serde_json::Value,
     ) -> (bool, Vec<Line>) {
-        let (dataset, ai) = (self.cases.dataset.clone(), self.ai.clone());
+        let dataset = self.cases.dataset.clone();
+        let secrets = self.ai.secrets().await;
         let id = id.filter(|id| !id.is_empty());
         let kept =
-            on_a_blocking_thread(move || turn.keep(id.as_deref(), &expect, &dataset, &ai)).await;
+            on_a_blocking_thread(move || turn.keep(id.as_deref(), &expect, &dataset, secrets))
+                .await;
         match kept {
             Ok(notes) => (
                 true,

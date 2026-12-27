@@ -1298,9 +1298,8 @@ fn prepare(
     };
     let me = actor.handle().clone();
     actor.handle().tracker().spawn(async move {
-        let mut secrets = runtime.ai.keys().to_vec();
+        let secrets = runtime.ai.secrets().await.to_vec();
         let live = LiveSecrets::of(&runtime.ai);
-        secrets.extend(live.now().await);
         let files = Files {
             record: Some(file_of(&folder, &began.turn)),
             trajectory: None,

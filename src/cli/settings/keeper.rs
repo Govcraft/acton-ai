@@ -1265,7 +1265,7 @@ pub(crate) mod tests {
                 runtime,
                 approvals.named_under(&crate::config::ActonAIConfig::default()),
                 None,
-                crate::config::redact::Keys::default(),
+                crate::secrets::Secrets::default(),
             )
             .await;
         let reach = Reach {
@@ -1321,7 +1321,7 @@ pub(crate) mod tests {
                 runtime,
                 approvals.named_under(&crate::config::ActonAIConfig::default()),
                 None,
-                crate::config::redact::Keys::default(),
+                crate::secrets::Secrets::default(),
             )
             .await;
         let config = crate::config::from_str(&text).expect("a configuration");
@@ -1773,7 +1773,7 @@ pub(crate) mod tests {
                 runtime,
                 approvals.named_under(&crate::config::ActonAIConfig::default()),
                 None,
-                crate::config::redact::Keys::default(),
+                crate::secrets::Secrets::default(),
             )
             .await;
         let reach = Reach {

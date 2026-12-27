@@ -123,7 +123,7 @@ async fn a_turn_of_each_of_two_conversations_becomes_a_case_of_one_dataset() {
         []
     );
 
-    let options = CaseOptions::new().without_keys_of(&ai);
+    let options = CaseOptions::new().without_secrets(ai.secrets().await);
     let first = Case::from_record(&one, options.clone().named("comments").checking(expect))
         .expect("a case of the first chat");
     let second = Case::from_record(&two, options).expect("a case of the second chat");

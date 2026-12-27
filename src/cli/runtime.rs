@@ -32,7 +32,6 @@ use crate::memory::{
     FactStore, FactStoreConfig, MemoryTold, PersistenceConfig, ProjectMemory, ProjectMemoryConfig,
     WhatWasTold,
 };
-use crate::record::writer::LiveSecrets;
 use crate::safe_defaults::SafeDefaults;
 use libsql::Connection;
 use std::io::IsTerminal;
@@ -54,9 +53,6 @@ pub struct CliRuntime {
     /// The configuration the runtime was launched from, credentials
     /// removed. What a run record stores as the run's exact settings.
     effective: config::ActonAIConfig,
-    /// The API keys the providers are called with, so that a file the run
-    /// writes can be checked for them.
-    secrets: Vec<String>,
 }
 
 impl CliRuntime {
@@ -214,22 +210,6 @@ impl CliRuntime {
         // Taken after the first-run provider is in, so it describes the
         // runtime that launches rather than the file that was read.
         let effective = crate::config::scrub::scrub_secrets(config.clone());
-        let mut secrets: Vec<String> = config
-            .providers
-            .values()
-            .map(config::NamedProviderConfig::resolve_api_key)
-            .filter(|key| !key.is_empty())
-            .collect();
-        // The search service's key is kept out of what the run writes down
-        // too. A section that cannot be resolved is the launch's to report.
-        let search = config.web_search.clone().unwrap_or_default();
-        if let Ok(provider) = crate::tools::builtins::SearchProvider::from_config(&search, |name| {
-            std::env::var(name).ok()
-        }) {
-            secrets.extend(provider.api_key().map(str::to_string));
-        }
-        secrets.sort();
-        secrets.dedup();
 
         #[cfg(any(feature = "tls-ring", feature = "fips"))]
         let chatgpt_providers: Vec<String> = config
@@ -397,7 +377,6 @@ impl CliRuntime {
             fact_store,
             instructions: discover_instructions(trust),
             effective,
-            secrets,
         })
     }
 
@@ -464,9 +443,7 @@ impl CliRuntime {
     /// at this moment. Those are replaced about once an hour, so this is
     /// asked for each record and not once for the run.
     pub(crate) async fn record_secrets(&self) -> Vec<String> {
-        let mut secrets = self.secrets.clone();
-        secrets.extend(LiveSecrets::of(&self.ai).now().await);
-        secrets
+        self.ai.secrets().await.to_vec()
     }
 
     /// Where the records of chat turns are kept.

@@ -85,11 +85,11 @@ use tokio::sync::watch;
 
 use crate::approval::{needs_approval, refusal, too_long_to_ask, Limits};
 use crate::config::keeper::ConfigHeld;
-use crate::config::redact::{self, Keys};
 use crate::config::{ActonAIConfig, ApprovalMode};
 use crate::memory::persistence::BUSY_WAIT;
 use crate::memory::{LookUpCall, MEMORY_FORGET_TOOL, MEMORY_UPDATE_TOOL};
 use crate::policy::{name_matches, ApprovalDecision, ToolInvocation};
+use crate::secrets::Secrets;
 use crate::types::{ConversationId, TurnId};
 
 /// How long the hook waits on the desk: as long as a person takes.
@@ -277,16 +277,17 @@ pub const WORDS_MAX_CHARS: usize = 4_000;
 
 /// What the person wrote with a no, as everybody else gets it. `None` when
 /// they wrote nothing.
-fn said(words: &str, keys: &Keys) -> Option<String> {
+fn said(words: &str, keys: &Secrets) -> Option<String> {
     let words = words.trim();
     if words.is_empty() {
         return None;
     }
     // Before the cut, which could otherwise leave half of a key.
-    let words = redact::stored_text(words, &keys.to_vec());
+    let cleaned = keys.taken_out_of(words);
+    let words = cleaned.as_deref().unwrap_or(words);
     let total = words.chars().count();
     if total <= WORDS_MAX_CHARS {
-        return Some(words);
+        return Some(words.to_string());
     }
     let kept: String = words.chars().take(WORDS_MAX_CHARS).collect();
     Some(format!(
@@ -481,7 +482,7 @@ impl Approvals {
         runtime: &mut ActorRuntime,
         named: Option<ApprovalMode>,
         listed: Option<Vec<String>>,
-        keys: Keys,
+        keys: Secrets,
     ) {
         if self.desk.get().is_some() {
             return;
@@ -894,7 +895,7 @@ struct Desk {
     warned: BTreeSet<String>,
     tickets: u64,
     /// The keys the runtime calls its services with.
-    keys: Keys,
+    keys: Secrets,
 }
 
 impl Desk {
@@ -1329,7 +1330,7 @@ mod tests {
                 runtime,
                 approvals.named_under(&crate::config::ActonAIConfig::default()),
                 None,
-                Keys::default(),
+                Secrets::default(),
             )
             .await;
         approvals
@@ -1338,7 +1339,9 @@ mod tests {
     /// Approvals of a run with nobody to ask, where nobody named a mode.
     async fn open_unattended(runtime: &mut ActorRuntime, named: &[&str]) -> Approvals {
         let approvals = Approvals::refusing_by_default(named.iter().copied());
-        approvals.open(runtime, None, None, Keys::default()).await;
+        approvals
+            .open(runtime, None, None, Secrets::default())
+            .await;
         approvals
     }
 
@@ -1764,7 +1767,7 @@ mod tests {
     #[test]
     fn what_goes_with_a_no_is_trimmed_cleaned_and_cut_in_the_open() {
         let key = "sk-0123456789abcdef";
-        let keys = Keys::of([key.to_string()], None);
+        let keys = Secrets::new([key]);
         assert_eq!(said(" \n ", &keys), None);
         assert_eq!(
             said("  use spaces\nnot tabs ", &keys).as_deref(),
@@ -1851,7 +1854,7 @@ mod tests {
                 &mut runtime,
                 approvals.named_under(&crate::config::ActonAIConfig::default()),
                 None,
-                Keys::default(),
+                Secrets::default(),
             )
             .await;
         assert_eq!(approvals.mode().await, Some(ApprovalMode::Ask));
