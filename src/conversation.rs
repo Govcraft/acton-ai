@@ -1143,7 +1143,7 @@ impl Conversation {
             let mut known: Vec<&str> = self.runtime.provider_names().collect();
             known.sort_unstable();
             return Err(ActonAIError::configuration(
-                "provider",
+                crate::remedy::NO_PROVIDER,
                 format!(
                     "no provider is named '{name}'. The runtime has: {}",
                     known.join(", ")

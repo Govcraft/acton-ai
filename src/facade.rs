@@ -4870,7 +4870,7 @@ impl ActonAIBuilder {
         // Validate we have at least one provider
         if self.providers.is_empty() {
             return Err(ActonAIError::new(ActonAIErrorKind::Configuration {
-                field: "provider".to_string(),
+                field: crate::remedy::NO_PROVIDER.to_string(),
                 reason: "no LLM provider configured; use ollama(), anthropic(), openai(), provider(), provider_named(), or from_config()".to_string(),
             }));
         }
@@ -5184,12 +5184,14 @@ impl ActonAIBuilder {
             // it broadcasts are keyed by it rather than by vendor.
             // A supplied client moves into its actor here; the builder keeps
             // nothing, so the actor is the client's only owner on this side.
-            let handle = match self.provider_clients.remove(&name) {
-                Some(client) => {
-                    LLMProvider::spawn_with_client(&mut runtime, name.clone(), config, client).await
-                }
-                None => LLMProvider::spawn(&mut runtime, name.clone(), config).await,
-            };
+            let mut init = crate::llm::InitLLMProvider::new(name.clone(), config);
+            if let Some(service) = self.services.get(&name) {
+                init = init.with_service(service);
+            }
+            if let Some(client) = self.provider_clients.remove(&name) {
+                init = init.with_client(client);
+            }
+            let handle = LLMProvider::spawn_as(&mut runtime, init).await;
             providers.insert(name, handle);
         }
 

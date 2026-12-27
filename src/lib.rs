@@ -106,6 +106,7 @@ pub mod project;
 pub mod prompt;
 pub mod providers;
 pub mod record;
+pub mod remedy;
 pub mod safe_defaults;
 pub mod secrets;
 pub mod session;
@@ -203,6 +204,7 @@ pub mod prelude {
         ApprovalDecision, ApprovalFuture, ApprovalHookFn, Decider, DenialReason,
         ToolClassification, ToolInvocation, ToolPolicy, TurnCounts,
     };
+    pub use crate::remedy::{ModelUnfit, Remedy};
     pub use crate::stream::{CollectedResponse, StreamAction, StreamContext, StreamHandler};
 
     // Low-level API (for advanced use cases)

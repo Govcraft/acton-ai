@@ -50,7 +50,7 @@ match error.kind {
         // Streaming token delivery failed
         eprintln!("Stream error: {}", reason);
     }
-    ActonAIErrorKind::ProviderError { reason } => {
+    ActonAIErrorKind::ProviderError { reason, .. } => {
         // LLM provider returned an error
         eprintln!("Provider error: {}", reason);
     }
@@ -60,6 +60,27 @@ match error.kind {
     }
 }
 ```
+
+### What a person can do about it
+
+`remedies()` gives the steps that put an error right, as data, so that each front end offers them in its own way:
+
+```rust
+use acton_ai::prelude::*;
+
+for remedy in error.remedies() {
+    match remedy {
+        Remedy::SignIn { provider } => { /* offer to sign in with ChatGPT */ }
+        Remedy::AddKey { provider } => { /* its API key is missing or was refused */ }
+        Remedy::RaiseCap { setting } => { /* open the setting, such as budget.total_usd */ }
+        Remedy::PickModel { provider, model, because } => { /* offer the other models */ }
+        Remedy::TryAgain { after } => { /* offer to send it again, after a wait if known */ }
+        _ => { /* the error's own words are enough */ }
+    }
+}
+```
+
+The other steps are `SetUpProvider`, `AddCredit`, `WaitForPlan`, `SayItDifferently`, `Shorten` and `CheckProvider`. A step holds names out of your configuration and nothing the provider said. The list is empty when nothing settles what would help. It holds more than one step only when every provider of a failover chain failed, in the order of the chain.
 
 ### Convenience predicates
 

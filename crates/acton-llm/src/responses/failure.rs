@@ -1,6 +1,7 @@
 //! A request or a reply that failed, as the error a caller can act on.
 
 use crate::error::LLMError;
+use crate::openai::{is_out_of_quota, NAMED_REFUSALS};
 use crate::ExtraBody;
 use serde::Deserialize;
 use serde_json::Value;
@@ -115,8 +116,6 @@ impl Failure {
     /// The kinds are those the Chat Completions client reports, so that a
     /// caller need not know which API was used.
     pub(super) fn into_key_error(self, extra: &ExtraBody) -> LLMError {
-        const OUT_OF_QUOTA: Option<&str> = Some("insufficient_quota");
-
         let (code, kind) = (self.code.as_deref(), self.kind.as_deref());
         let described = self.described();
         if self.status == 401
@@ -124,8 +123,10 @@ impl Failure {
             || matches!(kind, Some("authentication_error" | "invalid_api_key"))
         {
             LLMError::authentication_failed(described)
-        } else if code == OUT_OF_QUOTA || kind == OUT_OF_QUOTA {
+        } else if is_out_of_quota(code) || is_out_of_quota(kind) {
             LLMError::quota_exhausted(described)
+        } else if let Some(code) = code.filter(|code| NAMED_REFUSALS.contains(code)) {
+            LLMError::api_error(self.status, described, Some(code.to_owned()))
         } else if self.status == 429 {
             LLMError::rate_limited(self.retry_after.unwrap_or(Duration::from_secs(60)))
         } else if self.status == 400 || kind == Some("invalid_request_error") {
@@ -172,7 +173,7 @@ impl Failure {
             }
             // An account with nothing left to spend. Waiting does not help,
             // so it is not retried.
-            (Some("insufficient_quota"), _) => LLMError::quota_exhausted(described),
+            (code, _) if is_out_of_quota(code) => LLMError::quota_exhausted(described),
             // Any other 429 is a rate limit, whatever code it carries: the
             // plan limit is matched above. It is waited out and retried.
             (_, 429) => LLMError::rate_limited(self.retry_after.unwrap_or(Duration::from_secs(60))),
@@ -226,11 +227,44 @@ pub(super) fn in_band_failure(error: Option<&Value>) -> LLMError {
             Failure { status, ..failure }.into_plan_error()
         }
         // Waiting does not refill an account, so it is not run again.
-        Some("insufficient_quota") => LLMError::quota_exhausted(failure.described()),
+        code if is_out_of_quota(code) => LLMError::quota_exhausted(failure.described()),
+        // The request itself, as when it is refused before the stream opens:
+        // the same one fails again.
+        Some(code) if NAMED_REFUSALS.contains(&code) => {
+            LLMError::api_error(400, failure.described(), Some(code.to_owned()))
+        }
         Some(code) => LLMError::stream_error(format!(
             "the response failed: {} (code: {code})",
             failure.described()
         )),
         None => LLMError::stream_error(format!("the response failed: {}", failure.described())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::LLMErrorKind;
+    use serde_json::json;
+
+    #[test]
+    fn a_conversation_too_long_is_named_when_the_stream_has_opened_too() {
+        let error = in_band_failure(Some(&json!({
+            "code": "context_length_exceeded",
+            "message": "Your input exceeds the context window of this model.",
+        })));
+        assert!(
+            matches!(
+                error.kind,
+                LLMErrorKind::ApiError { status_code: 400, error_type: Some(ref code), .. }
+                    if code == "context_length_exceeded"
+            ),
+            "{error}"
+        );
+        assert!(!error.is_transient(), "the same request fails again");
+
+        // Anything else that ends a stream may pass.
+        let failed = in_band_failure(Some(&json!({"code": "server_error", "message": "oh"})));
+        assert!(failed.is_transient());
     }
 }
