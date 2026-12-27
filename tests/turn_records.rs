@@ -337,6 +337,40 @@ async fn a_turn_whose_program_ended_does_not_still_run() {
     ai.shutdown().await.expect("a clean shutdown");
 }
 
+/// A turn that has begun and did nothing yet is the last one all the same:
+/// no case is made of the turn before it, nor is that one run again.
+#[tokio::test]
+async fn a_turn_that_has_just_begun_is_not_passed_over_for_the_one_before() {
+    let (gate, _begins) = Gate::new();
+    let ai = builder("records-begun", &gate).launch().await.expect("up");
+    let folder = tempfile::tempdir().expect("a folder");
+    let records = TurnRecords::start(&ai, RecordsConfig::new(folder.path())).await;
+    let chat = ai.conversation().build().await;
+    keep(&records, &chat).await;
+    let (earlier, _) = turn(&records, &chat, "quick").await;
+    kept(&records, &chat, &earlier).await;
+
+    let id = || chat.id().clone();
+    let began = TurnBegan::new(id(), TurnId::new(), "quick");
+    let ready = records.ask(began).await.expect("answered");
+    let _recorder = ready.recorder.expect("it is recorded");
+
+    let dataset = folder.path().join("cases.jsonl");
+    let cases = Cases::start(&ai, &records, CasesConfig::new(&dataset)).await;
+    let ask = KeepWritten::for_last(id(), json!({ "contains": "done" }));
+    let refused = cases.ask(ask).await.expect("answered").result;
+    let refused = refused.expect_err("it still runs").kind;
+    assert_eq!(refused, CasesErrorKind::StillRuns);
+    assert!(!dataset.exists());
+
+    let how = RunsConfig::new(folder.path().join("again"), ActonAIConfig::default());
+    let again = RunsAgain::start(&ai, how.reading(&records, &cases)).await;
+    let plan = again.ask(PlanTurn::last(id())).await.expect("answered");
+    let refused = plan.result.expect_err("it still runs").kind;
+    assert!(matches!(refused, AgainErrorKind::StillRuns), "{refused:?}");
+    ai.shutdown().await.expect("a clean shutdown");
+}
+
 /// What a turn sent is told with the turns beside it, so that a person can
 /// go through them. The turn that runs is none of them.
 #[tokio::test]

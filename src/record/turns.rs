@@ -532,13 +532,14 @@ pub struct RecordFile {
 /// Asks for one record of a conversation, kept or not. Answered with
 /// [`RecordRead`]. A turn that just ended is waited for until its record is
 /// written, and one that still runs is given as far as it is, and
-/// [says so](StoredRecord::running).
+/// [says so](StoredRecord::running). One that has just begun has nothing on
+/// disk yet, which is [`RecordsErrorKind::JustBegan`].
 #[acton_message]
 #[non_exhaustive]
 pub struct ReadRecord {
     /// The conversation.
     pub conversation: ConversationId,
-    /// The turn, or `None` for the last one on record.
+    /// The turn, or `None` for the last one, also when it still runs.
     pub turn: Option<TurnId>,
 }
 
@@ -552,7 +553,7 @@ impl ReadRecord {
         }
     }
 
-    /// The record of the conversation's last recorded turn.
+    /// The record of the conversation's last turn.
     #[must_use]
     pub const fn last(conversation: ConversationId) -> Self {
         Self {
@@ -617,6 +618,8 @@ pub enum RecordsErrorKind {
     AlreadyBegun,
     /// The turn has no recorder: it did not begin, or it is over.
     NotBegun,
+    /// The turn still runs, and nothing of it is on disk yet.
+    JustBegan,
     /// The record could not be taken from the turn.
     NotTaken {
         /// Why.
@@ -649,6 +652,12 @@ impl RecordsError {
     }
 }
 
+impl From<RecordsErrorKind> for RecordsError {
+    fn from(kind: RecordsErrorKind) -> Self {
+        Self::new(kind)
+    }
+}
+
 impl std::fmt::Display for RecordsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.kind {
@@ -657,6 +666,9 @@ impl std::fmt::Display for RecordsError {
             }
             RecordsErrorKind::AlreadyBegun => f.write_str("the turn is already being recorded"),
             RecordsErrorKind::NotBegun => f.write_str("the turn is not being recorded"),
+            RecordsErrorKind::JustBegan => {
+                f.write_str("the turn still runs, and nothing of it is recorded yet")
+            }
             RecordsErrorKind::NotTaken { why } | RecordsErrorKind::NotWritten { why } => {
                 f.write_str(why)
             }
@@ -1794,10 +1806,17 @@ pub(super) async fn read_whole(
 ) -> Result<Option<StoredRecord>, RecordsError> {
     let turn = match turn {
         Some(turn) => turn,
-        None => match on_record(records, conversation, &folder).await.files.pop() {
-            Some(last) => last.turn,
-            None => return Ok(None),
-        },
+        None => {
+            let OnRecord { mut files, running } = on_record(records, conversation, &folder).await;
+            let is_listed = |turn: &TurnId| files.iter().any(|file| file.turn == *turn);
+            if !running.iter().all(is_listed) {
+                return Err(RecordsErrorKind::JustBegan.into());
+            }
+            match files.pop() {
+                Some(last) => last.turn,
+                None => return Ok(None),
+            }
+        }
     };
     let read = || {
         let (folder, turn) = (folder.clone(), turn.clone());
@@ -1813,10 +1832,9 @@ pub(super) async fn read_whole(
     }
     let going = still_going(records, conversation).await;
     if going.running.contains(&turn) {
-        return Ok(found.map(|stored| StoredRecord {
-            running: true,
-            ..stored
-        }));
+        let mut stored = found.ok_or(RecordsErrorKind::JustBegan)?;
+        stored.running = true;
+        return Ok(Some(stored));
     }
     if going.ending.contains(&turn) {
         written(records, conversation, turn.clone()).await;
@@ -1936,12 +1954,17 @@ mod tests {
         let running = running.at.expect("it is known");
         assert_eq!(running.sent, ContextSent::StillRuns);
 
-        for named in [None, Some(two.clone())] {
-            let at = folder();
-            let records = still_writing(&mut app, at.path(), two, three).await;
-            let read = read_whole(&records, &chat, at.path().to_path_buf(), named).await;
-            let read = read.expect("it reads").expect("it is on record");
-            assert_eq!(&read.turn, two);
+        let at = folder();
+        let records = still_writing(&mut app, at.path(), two, three).await;
+        let read = |named| read_whole(&records, &chat, at.path().to_path_buf(), named);
+        let just_ended = read(Some(two.clone())).await;
+        let just_ended = just_ended.expect("it reads").expect("it is on record");
+        assert_eq!(&just_ended.turn, two);
+        // The one after it has begun and has no file: the turn before it is
+        // not given in its place.
+        for named in [None, Some(three.clone())] {
+            let began = read(named).await.expect_err("nothing of it is there");
+            assert_eq!(began.kind, RecordsErrorKind::JustBegan);
         }
 
         let at = folder();

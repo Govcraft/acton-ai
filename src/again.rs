@@ -79,7 +79,7 @@ use crate::facade::{ActonAI, ActonAIBuilder};
 use crate::memory::SessionDeleted;
 use crate::messages::Usage;
 use crate::record::shelf::{self, OpenMark};
-use crate::record::{ReadRecord, RunRecord, StoredRecord};
+use crate::record::{ReadRecord, RecordsErrorKind, RunRecord, StoredRecord};
 use crate::types::{BatchId, ConversationId, TurnId};
 
 pub use error::{AgainError, AgainErrorKind};
@@ -995,7 +995,10 @@ async fn read(reads: Option<&Reads>, asked: PlanTurn) -> Result<PlanRuns, AgainE
         running,
         ..
     } = read
-        .map_err(|error| unread(error.to_string()))?
+        .map_err(|error| match error.kind {
+            RecordsErrorKind::JustBegan => AgainErrorKind::StillRuns,
+            _ => unread(error.to_string()),
+        })?
         .ok_or(AgainErrorKind::NotOnRecord)?;
     if running {
         return Err(AgainErrorKind::StillRuns.into());
