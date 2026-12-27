@@ -263,7 +263,8 @@ use acton_ai::shell::*;
 let shell = Shell::start(&mut runtime, ShellOptions::new().dir(workspace)).await;
 
 if let Some(command) = command_in(&entered) {
-    shell.send(RunCommand::new(command, &window)).await;
+    let run = RunCommand::new(command, &window).secrets(ai.secret_source());
+    shell.send(run).await;
 }
 ```
 
@@ -294,7 +295,7 @@ What you can rely on:
 - **Output is data.** Lines are text with colours. No other instruction the command wrote for a terminal is passed on.
 - **You set the pace.** The next batch is sent when you answer `OutputShown`. A command that prints without end is slowed to that.
 - **It never outlives its front end.** `StopCommand`, the end of the actor you named and the end of the shell each stop the command and everything it started.
-- **The model is asked nothing.** `CommandEnded::note` holds the command, the start and end of its output and how it ended, for `conv.note`. Pass the window's size with `RunCommand::window` to keep the note small for a small model. The note holds a key the command printed too: take the keys out with `ai.secrets().await` before you hand it on. A chat session does that itself.
+- **The model is asked nothing.** `CommandEnded::note` holds the command, the start and end of its output and how it ended, for `conv.note`. Pass the window's size with `RunCommand::window` to keep the note small for a small model. Pass `ai.secret_source()` with `RunCommand::secrets` to keep the keys and sign-in tokens your runtime knows out of the note. `CommandEnded::printed` is the same output with them, for the person. A chat session does all of this itself.
 
 In a saved chat the command is a user message, like a question. `memory::note::read` tells the two apart, so a front end can draw each as what it is:
 
