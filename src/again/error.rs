@@ -26,6 +26,9 @@ pub enum AgainErrorKind {
     },
     /// The turn's record does not hold what a run needs.
     NotARecord(CaseError),
+    /// The provider's API has no field for a setting the turn was sent
+    /// with. Says which, and what to do.
+    SettingRefused(String),
     /// There is no such plan: it was started before, a newer plan for the
     /// conversation took its place, or it was never made.
     NoPlan,
@@ -57,6 +60,7 @@ impl fmt::Display for AgainErrorKind {
                 write!(f, "a turn is run again from 1 to {most} times, not {asked}")
             }
             Self::NotARecord(why) => why.fmt(f),
+            Self::SettingRefused(why) => f.write_str(why),
             Self::NoPlan => f.write_str("there is no such plan to start"),
             Self::NotAgreed { missing } => {
                 f.write_str("the runs wait for a yes: ")?;

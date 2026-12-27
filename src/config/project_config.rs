@@ -131,6 +131,7 @@ pub(crate) const CLASSES: &[(&str, Class, Looser)] = &[
     ("audit.redact_patterns", Free, Shrunk),
     ("audit.user", Free, Never),
     ("budget.allow_unpriced", Free, On),
+    ("budget.chatgpt_tokens", Free, Raised),
     ("budget.ledger", Inside("keeps the spend ledger"), Any),
     ("budget.provider_tokens.*", Free, Raised),
     ("budget.providers.*", Free, Raised),
@@ -229,6 +230,8 @@ pub(crate) const CLASSES: &[(&str, Class, Looser)] = &[
     // Held wherever it points: a file that comes with the project could
     // hold facts nobody here saved, and each is told to the model.
     ("persistence.memory_path", Judged, Never),
+    // Which path of the same server a request goes to.
+    ("providers.*.api", Free, Never),
     // A project's own key, written in its file, is its to give.
     ("providers.*.api_key", Free, Never),
     // The three that decide where a key and the conversation go.

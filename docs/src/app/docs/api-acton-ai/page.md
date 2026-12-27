@@ -207,7 +207,7 @@ Each `SettingEntry` has:
 
 Every provider in the configuration has its own entries: model, reasoning effort, temperature, answer limit, context window, token cap, price, and whether its key is set. A `value`, and the `value` of a choice, is what `SettingChange::set(entry.key.clone(), value)` takes as it is. A price is two amounts in dollars for a million tokens, input and output, which `SettingKind::price(input, output)` puts into one value. An entry of the kind `Price` takes that and leaves the prices for cached input as they are. While a cap in dollars counts what the provider uses, a price that goes down or is taken away is answered with `SettingsOutcome::Held` for a person and refused for a program. Half a price, an amount below zero and one that is not a number are refused. No credential is in the list: a key is only said to be `set` or `not set`, with where it is read from as the source.
 
-`AtOnce` says a running program can take the value. The caps are applied by the library: unless the program set them itself, `caps_follow_configuration()` is true, the spend cap and the token caps are listed `AtOnce`, and the cost accountant replaces its caps as soon as a change to the `[budget]` section is made. That holds for a first cap too, in a runtime that started without one. A cap counts everything since the runtime started, and what was carried into it with `spend_carried`, whenever the cap was set; tell the person so when they set their first. The warning level, `allow_unpriced` and the per-provider dollar caps follow the same way. What was spent stays counted and requests in flight keep what was set aside for them, so a cap lowered below what is spent refuses the next request with the usual budget error. `ActonAIError::cap_setting()` gives the key of the cap that refused it, and its `kind` the amounts. A program that set its caps with `Budget` raises them there. Caps set on the builder with `budget(..)` are the program's and do not follow. Neither do those of a runtime that spends on another's books or has usage tracking off. A change that would leave a budget no runtime starts with is refused: a section with no cap in it, or a cap in dollars over a provider with no prices and no cap in tokens. The prices under `[providers.NAME.pricing]` follow wherever the caps do, except one that the program set with `ActonAIBuilder::pricing(..)`. A new price counts for everything used since the start, so a price that was missing or wrong is put right for the whole run, and a first cap in dollars can follow it, or come in the same change. Say so next to the row where the person sets it; its `about` does. A finished turn's record keeps the cost it was written with, and so does what a ledger file already holds. `LimitsChanged::prices` names the provider, and `ActonAI::pricing()` gives the prices in force. The limits follow the same way: a provider's `context_window_tokens`, the `[context]` section's window and summaries keys, and the round limits under `[defaults]` are listed `AtOnce` where the runtime's limits keeper follows them, which is wherever code did not fix them on the builder. `windows_follow_configuration()`, `summaries_follow_configuration()` and `round_limits_follow_configuration()` say so, a turn that starts after the change takes the new value, and `LimitsChanged` is broadcast. A provider's reasoning effort and temperature follow as well: a changed one goes out with the provider's next request, also in a turn that has already started, and `LimitsChanged::sampling` names the provider. A value that a conversation or a prompt sets for itself still comes first. See [Changing the window while a runtime runs](/docs/conversation-management#changing-the-window-while-a-runtime-runs). Two other entries say `AtOnce`: the provider and approval. The approval desk applies approval; a program with an approval hook of its own applies it when it hears `ConfigChanged`. The provider belongs to a conversation: the `acton-ai` chat applies it itself, and another program does so with `Conversation::set_provider`. A `Host` source means the program started the runtime with that value over the file's, and gives it again at the next start, so such an entry has no `next`.
+`AtOnce` says a running program can take the value. The caps are applied by the library: unless the program set them itself, `caps_follow_configuration()` is true, the spend cap and the token caps, the one on the ChatGPT sign-in among them, are listed `AtOnce`, and the cost accountant replaces its caps as soon as a change to the `[budget]` section is made. That holds for a first cap too, in a runtime that started without one. A cap counts everything since the runtime started, and what was carried into it with `spend_carried`, whenever the cap was set; tell the person so when they set their first. The warning level, `allow_unpriced` and the per-provider dollar caps follow the same way. What was spent stays counted and requests in flight keep what was set aside for them, so a cap lowered below what is spent refuses the next request with the usual budget error. `ActonAIError::cap_setting()` gives the key of the cap that refused it, and its `kind` the amounts. A program that set its caps with `Budget` raises them there. Caps set on the builder with `budget(..)` are the program's and do not follow. Neither do those of a runtime that spends on another's books or has usage tracking off. A change that would leave a budget no runtime starts with is refused: a section with no cap in it, or a cap in dollars over a provider with no prices and no cap in tokens. The prices under `[providers.NAME.pricing]` follow wherever the caps do, except one that the program set with `ActonAIBuilder::pricing(..)`. A new price counts for everything used since the start, so a price that was missing or wrong is put right for the whole run, and a first cap in dollars can follow it, or come in the same change. Say so next to the row where the person sets it; its `about` does. A finished turn's record keeps the cost it was written with, and so does what a ledger file already holds. `LimitsChanged::prices` names the provider, and `ActonAI::pricing()` gives the prices in force. The limits follow the same way: a provider's `context_window_tokens`, the `[context]` section's window and summaries keys, and the round limits under `[defaults]` are listed `AtOnce` where the runtime's limits keeper follows them, which is wherever code did not fix them on the builder. `windows_follow_configuration()`, `summaries_follow_configuration()` and `round_limits_follow_configuration()` say so, a turn that starts after the change takes the new value, and `LimitsChanged` is broadcast. A provider's reasoning effort and temperature follow as well: a changed one goes out with the provider's next request, also in a turn that has already started, and `LimitsChanged::sampling` names the provider. A value that a conversation or a prompt sets for itself still comes first. See [Changing the window while a runtime runs](/docs/conversation-management#changing-the-window-while-a-runtime-runs). Two other entries say `AtOnce`: the provider and approval. The approval desk applies approval; a program with an approval hook of its own applies it when it hears `ConfigChanged`. The provider belongs to a conversation: the `acton-ai` chat applies it itself, and another program does so with `Conversation::set_provider`. A `Host` source means the program started the runtime with that value over the file's, and gives it again at the next start, so such an entry has no `next`.
 
 The list holds the settings that have a control. Any other key the configuration sets is in `settings()` as `key = value`, so the two together are the whole configuration.
 
@@ -759,16 +759,30 @@ if let Some(next) = queue.pop() {
 `acton_ai::mention` lists a project's files while a person types, and sends the pictures they name. `ProjectFiles` is an actor for one folder. It walks and ranks beside its mailbox, so typing never waits for it:
 
 ```rust
-use acton_ai::mention::{mention_at, FindFiles, PrepareMessage, ProjectFiles, StopFinding};
+use acton_ai::mention::{
+    FindFiles, Looking, Pick, Picker, PrepareMessage, ProjectFiles, StopFinding,
+};
 
 // `panel` is your actor that draws the list. It handles `FilesFound`.
 let config = runtime.project_files().showing_to(&panel);
 let files = ProjectFiles::start(&mut actors, config).await;
 
-// After each keystroke. `cursor` is a byte offset into `text`.
-match mention_at(&text, cursor) {
-    Some(mention) => files.send(FindFiles { typed: mention.typed, at_most: 12 }).await,
-    None => files.send(StopFinding).await,
+// After each keystroke. `cursor` is a byte offset into `text`, and
+// `picker` is a `Picker` that lives as long as the box does.
+match picker.typed(&text, cursor) {
+    Looking::For(typed) => files.send(FindFiles { typed, at_most: 12 }).await,
+    Looking::Over => files.send(StopFinding).await,
+    _ => {}
+}
+
+// When a `FilesFound` comes: `picker.found(&text, found)`, then draw
+// `picker.matches()` and mark `picker.chosen()`.
+
+// On Enter, or a click after `picker.choose(at)`.
+if let Pick::Put(put) = picker.pick(&text) {
+    text = put.applied_to(&text);
+    cursor = put.cursor;
+    // Then `picker.typed` again: a folder goes on with what is in it.
 }
 
 // Before sending.
@@ -776,6 +790,7 @@ let ready = files.ask(PrepareMessage { text }).await?;
 conversation.send(ready.content).await?;
 ```
 
+- **`Picker`** is the open list without its looks: when it opens and closes, which match is chosen, and what a pick changes. Say `typed` when the person types, and `moved` when the cursor moves or the text changes another way, such as an earlier message put back. A pick made before its answer is here waits for it, and `found` returns it. `mention_at` is there for a front end with rules of its own.
 - **A match** has `shown`, which is safe to draw, and `insert`, which replaces the mention's `range`: `@src/main.rs`, or `@"my notes.md"` for a name with a space. `letters` says which characters of `shown` matched.
 - **A folder's `insert`** ends in `/` with no closing quote. Ask again after putting it in, and the list shows what is inside. After a file, close the list and add a space.
 - **Only the newest question is answered.** The answer comes again while the first walk finds more. `coverage` says whether the walk is going, is done, or stopped at its limit of 200,000 entries or 10 seconds.

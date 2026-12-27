@@ -402,6 +402,18 @@ When another provider took over part of a turn, the line names it and its own se
 
 In a record the setup is `meta.setup`: the `id`, the `provider` it is for, and `parts`, which holds the short values as they are and a digest of each long one, so two records show which part differs. `meta.failover_setups` lists the same for every other provider that was asked. `run-job --record` writes both too.
 
+### Point at a file
+
+Type `@` and the project's files are listed under the box, those changed last first. Go on typing and the closest matches come first; the letters need not stand together, so `@clima` finds `src/cli/main.rs`.
+
+- **Up and Down** choose, **Enter** or **Tab** picks. A folder opens, and the list goes on with what is in it.
+- **Esc** closes the list for that name. A second Esc does what it always does.
+- A name with a space is put in quotes: `@"my notes.md"`.
+
+The path goes into your message, and the model reads the file with its tools. So the list has only what those tools can read: nothing that git ignores, and nothing outside the working directory. For now that holds for a picture too: its path is sent, not the picture.
+
+An `@` in a `!` or `/` command, in an earlier message you brought back or in a paste opens no list until you type at it.
+
 ### Say something while the model works
 
 You don't have to wait for the answer, or stop it, to correct the model. Type your message and press Enter while it works:
@@ -514,6 +526,8 @@ A switch is between `[providers.NAME]` entries. To use another model of the same
 **A cap on one provider.** `cap` holds the whole run. `/settings provider-cap 5` sets the most a run may spend on the chat's provider, in dollars, and `none` takes it away. It is kept as `[budget.providers]` under the provider's name, both caps can hold at once, and like `cap` it needs prices and asks for its word when it goes up.
 
 **A cap in tokens.** `token-cap` is the most tokens a run may use on the chat's provider, kept as `[budget.provider_tokens]` under the provider's name. It is the cap for a provider paid for by plan, which has no prices for a spend cap to count. `/settings token-cap 2,000,000` sets it and `/settings token-cap none` takes it away. Raising it or taking it away asks for the word, like the spend cap. It cannot be taken away while the configuration has a spend cap in dollars and the provider has no prices, because the next chat would refuse to start.
+
+**One cap for your ChatGPT plan.** `sign-in-cap` is the most tokens a run may use on all the providers of your ChatGPT sign-in together, kept as `chatgpt_tokens` under `[budget]`. It is listed when a provider uses the sign-in. `/settings sign-in-cap 2,000,000` sets it. A provider's `token-cap` holds beside it, and whichever is reached first stops the run. Raising it or taking it away asks for the word, and it cannot go while a cap in dollars has no other way to count a provider on the plan.
 
 **What the model knows of its settings.** An interactive chat gives the model one tool, `acton_settings`, that reads what `/settings` lists: the configuration file the chat runs on, which is the one named with `--config` when there is one and not another found in the workspace, and each setting with its value and where it came from. Reading asks you nothing, because it changes nothing, and the model is never told a key, only whether one is set.
 
@@ -858,7 +872,7 @@ is reported in `session_error` beside the answer. The file holds:
 | --- | --- |
 | `meta` | The job, how the run ended, the answer, the provider and model, the workspace, approval and sandbox settings, the `AGENTS.md` files used, the job's stdin and params, the whole configuration in force, and the [setup](#the-setup-a-turn-was-made-with) the run was made with as one id. |
 | `messages` | The conversation as the model last saw it, then its final reply. |
-| `rounds` | One entry per request to a provider, retries and failovers included: the messages it added, the sampling settings it was sent with, under `context` the estimated size of the turn's history, its room, and what a summary replaced or what was left out before the request, the reply, the stop reason, tokens, cost and duration. |
+| `rounds` | One entry per request to a provider, retries and failovers included: the messages it added, the sampling settings it was sent with, under `context` the estimated size of the turn's history, its room, and what a summary replaced or what was left out before the request, for an `openai` provider the `api` it went to, the reply, the stop reason, tokens, cost and duration. |
 | `tool_calls` | One entry per call the model made: the arguments, whether it was approved or refused and by what, the full result and the duration. |
 | `tools` | Every tool the model was offered, with its schema. |
 | `usage`, `cost` | Tokens and cost across the run. `cost` is `null` unless the provider has a `[providers.NAME.pricing]` table. |

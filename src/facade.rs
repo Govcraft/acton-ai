@@ -71,7 +71,9 @@
 //! }
 //! ```
 
-use crate::accounting::{Budget, BudgetConfig, BudgetEvent, GetUsage, PricingTable, UsageSnapshot};
+use crate::accounting::{
+    Budget, BudgetConfig, BudgetEvent, GetUsage, PricingTable, UsageSnapshot, CHATGPT_SIGN_IN,
+};
 use crate::actor_host::ActorHost;
 use crate::config::{self, ActonAIConfig, SandboxFileConfig};
 use crate::conversation::ConversationBuilder;
@@ -832,6 +834,36 @@ impl ActonAI {
             (base, None) => base.filter(|base| !base.is_empty()),
             (None, request) => request.cloned(),
         }
+    }
+
+    /// Checks that `provider`, and every provider that may take over from
+    /// it, has a place for the sampling settings a request would bring.
+    ///
+    /// A setting an API has no field for is refused and never dropped, and
+    /// without this that happens when the first request is sent. Call it
+    /// before work that a refusal would waste, such as an evaluation of many
+    /// cases. The providers' own settings are checked when the runtime
+    /// launches.
+    ///
+    /// # Errors
+    ///
+    /// An error that names the setting, the provider, and what to do.
+    pub fn check_sampling(
+        &self,
+        provider: &str,
+        sampling: &crate::llm::SamplingParams,
+    ) -> Result<(), ActonAIError> {
+        let others = self.provider_failover(provider).unwrap_or_default();
+        for name in std::iter::once(provider).chain(others.iter().map(String::as_str)) {
+            let Some(facts) = self.inner.provider_facts.get(name) else {
+                continue;
+            };
+            facts.rules.check(sampling).map_err(|error| {
+                let (field, reason) = setting_refused(error);
+                ActonAIError::configuration(field, format!("provider '{name}': {reason}"))
+            })?;
+        }
+        Ok(())
     }
 
     /// The failover chain configured for a provider, if it has one.
@@ -4859,6 +4891,7 @@ impl ActonAIBuilder {
             .keys()
             .map(|name| (name.clone(), own_prices.get(name).is_some()))
             .collect();
+        self.config_kept.on_sign_in = self.on_sign_in();
         let own_prices = caps_follow_config.then_some(own_prices);
         let asks_before_requests = budget.is_some()
             || caps_follow_config
@@ -5077,7 +5110,16 @@ impl ActonAIBuilder {
             provider_models.insert(name.clone(), config.model.clone());
             let mut facts = crate::providers::ProviderFacts::of(&config);
             // A supplied client decides for itself what it sends.
-            if !self.provider_clients.contains_key(&name) {
+            if self.provider_clients.contains_key(&name) {
+                if !config.provider_type.is_chatgpt_plan() {
+                    facts.api = None;
+                    facts.rules = acton_llm::SettingRules::default();
+                }
+            } else {
+                config.check_settings().map_err(|error| {
+                    let (field, reason) = setting_refused(error);
+                    ActonAIError::configuration(format!("providers.{name}.{field}"), reason)
+                })?;
                 let checked = CheckedEffort::of(&name, &config)?;
                 facts.leaves_effort_out = checked.left_out;
                 effort_notices.push((name.clone(), checked.notices));
@@ -5484,7 +5526,12 @@ impl ActonAIBuilder {
                 budget.clone(),
                 ledger,
                 spend_carried,
-                own_prices.clone(),
+                own_prices
+                    .clone()
+                    .map(|own_prices| crate::accounting::Follows {
+                        own_prices,
+                        on_sign_in: self.config_kept.on_sign_in.clone(),
+                    }),
             )
             .await;
             tracing::debug!(budget = budget.is_some(), "usage tracking enabled");
@@ -5865,13 +5912,22 @@ impl ActonAIBuilder {
     /// Wholesale, never field-by-field — the same precedence
     /// `usage_tracking` follows.
     fn resolve_budget(&self) -> Result<Option<BudgetConfig>, ActonAIError> {
-        if let Some(ref budget) = self.budget {
-            return budget.to_config().map(Some);
-        }
-        self.budget_file
-            .as_ref()
-            .map(crate::config::BudgetFileConfig::to_budget)
-            .transpose()
+        let budget = match (&self.budget, &self.budget_file) {
+            (Some(budget), _) => budget.to_config()?,
+            (None, Some(section)) => section.to_budget()?,
+            (None, None) => return Ok(None),
+        };
+        // The providers are known here and not where the cap was written.
+        Ok(Some(budget.shared_by(CHATGPT_SIGN_IN, self.on_sign_in())))
+    }
+
+    /// The providers that use the ChatGPT sign-in, by name.
+    fn on_sign_in(&self) -> std::collections::BTreeSet<String> {
+        self.providers
+            .iter()
+            .filter(|(_, config)| config.provider_type.is_chatgpt_plan())
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     /// Resolves where the budget keeps its ledger, from the same source the
@@ -6233,6 +6289,12 @@ fn variables_holding<'a>(
     names
 }
 
+/// Why a token cap on the ChatGPT sign-in is refused when no provider uses
+/// it.
+pub(crate) const NOBODY_ON_THE_SIGN_IN: &str =
+    "no provider uses the ChatGPT sign-in, so a cap on it would never apply; add a provider with \
+     `type = \"chatgpt\"`, or take the cap away";
+
 fn validate_budget_coverage(
     budget: &BudgetConfig,
     providers: &HashMap<String, ProviderConfig>,
@@ -6274,8 +6336,18 @@ fn validate_budget_coverage(
         ));
     }
 
+    if budget
+        .shared_token_caps()
+        .any(|(_, cap)| cap.providers().next().is_none())
+    {
+        return Err(ActonAIError::configuration(
+            "budget.chatgpt_tokens",
+            NOBODY_ON_THE_SIGN_IN,
+        ));
+    }
+
     // Only a dollar cap can be blind to a provider with no price, and a
-    // provider with a token cap is bounded by that instead.
+    // provider that a token cap counts is bounded by that instead.
     if budget.allow_unpriced() || !budget.has_dollar_cap() {
         return Ok(());
     }
@@ -6284,7 +6356,7 @@ fn validate_budget_coverage(
         .keys()
         .map(String::as_str)
         .filter(|name| pricing.get(name).is_none())
-        .filter(|name| budget.provider_token_limit(name).is_none())
+        .filter(|name| !budget.is_token_capped(name))
         .collect();
     if unpriced.is_empty() {
         return Ok(());
@@ -6303,19 +6375,14 @@ fn validate_budget_coverage(
         .collect();
     plans.sort_unstable();
     if !plans.is_empty() {
-        let caps = plans
-            .iter()
-            .map(|name| format!("{name} = 2000000"))
-            .collect::<Vec<_>>()
-            .join("\n");
         return Err(ActonAIError::configuration(
             "budget",
             format!(
                 "a dollar budget is set but provider(s) {} use a ChatGPT plan, which has no \
-                 price, so their usage would be invisible to the cap. Cap them in tokens \
-                 instead:\n\n[budget.provider_tokens]\n{caps}\n\nor call \
-                 Budget::provider_tokens(name, tokens), or accept the blind spot with \
-                 Budget::allow_unpriced() / `allow_unpriced = true` under [budget]",
+                 price, so their usage would be invisible to the cap. Cap what they use \
+                 together in tokens, with a line under [budget]:\n\nchatgpt_tokens = \
+                 2000000\n\nor call Budget::chatgpt_tokens(tokens), or accept the blind spot \
+                 with Budget::allow_unpriced() / `allow_unpriced = true` under [budget]",
                 quoted(&plans),
             ),
         ));
@@ -6823,6 +6890,14 @@ struct WindowSeed {
     /// The reasoning effort the provider is configured with, which the
     /// server may say the model lacks.
     effort: Option<crate::llm::ReasoningEffort>,
+}
+
+/// The setting a client refused, and why.
+fn setting_refused(error: crate::llm::LLMError) -> (String, String) {
+    match error.kind {
+        crate::llm::LLMErrorKind::InvalidConfig { field, reason } => (field, reason),
+        _ => ("settings".to_string(), error.to_string()),
+    }
 }
 
 /// What becomes of the reasoning effort a provider is configured with.
@@ -8630,6 +8705,7 @@ mod tests {
                 allow_unpriced: Some(true),
                 providers: Default::default(),
                 provider_tokens: std::collections::BTreeMap::new(),
+                chatgpt_tokens: None,
             }),
             ..priced_config()
         };
@@ -8671,6 +8747,7 @@ mod tests {
                 allow_unpriced: None,
                 providers: Default::default(),
                 provider_tokens: std::collections::BTreeMap::new(),
+                chatgpt_tokens: None,
             }),
             ..priced_config()
         };
@@ -8707,6 +8784,7 @@ mod tests {
                 allow_unpriced: None,
                 providers: Default::default(),
                 provider_tokens: std::collections::BTreeMap::new(),
+                chatgpt_tokens: None,
             }),
             ..priced_config()
         };

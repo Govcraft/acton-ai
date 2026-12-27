@@ -5,7 +5,7 @@
 use crate::pricing::{dollars_to_microusd, microusd_to_usd, PricingTable, Usd};
 use acton_llm::Usage;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// The warning threshold applied when none is configured, as a percentage of
@@ -33,11 +33,14 @@ pub fn usd(microusd: u64) -> f64 {
 /// );
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum BudgetScope {
     /// The process-wide cap, across every provider.
     Total,
     /// The cap on one configured provider, named as it is in config.
     Provider(String),
+    /// A cap that several providers share, by the name it was given.
+    Shared(String),
 }
 
 impl fmt::Display for BudgetScope {
@@ -45,6 +48,7 @@ impl fmt::Display for BudgetScope {
         match self {
             Self::Total => write!(f, "total"),
             Self::Provider(name) => write!(f, "provider `{name}`"),
+            Self::Shared(name) => f.write_str(name),
         }
     }
 }
@@ -107,8 +111,39 @@ pub struct Budget {
     providers: BTreeMap<String, f64>,
     /// Caps counted in tokens, for providers whose usage has no price.
     provider_tokens: BTreeMap<String, u64>,
+    /// Caps counted in tokens that several providers share, by name.
+    shared_tokens: BTreeMap<String, SharedTokenCap>,
     warn_at_percent: u8,
     allow_unpriced: bool,
+}
+
+/// A cap in tokens on what several providers use together.
+///
+/// For providers that draw on one allowance, such as those on one
+/// subscription. See [`Budget::shared_tokens`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedTokenCap {
+    providers: BTreeSet<String>,
+    limit_tokens: u64,
+}
+
+impl SharedTokenCap {
+    /// The providers whose tokens count against it, in name order.
+    pub fn providers(&self) -> impl Iterator<Item = &str> {
+        self.providers.iter().map(String::as_str)
+    }
+
+    /// Whether what `provider` uses counts against it.
+    #[must_use]
+    pub fn covers(&self, provider: &str) -> bool {
+        self.providers.contains(provider)
+    }
+
+    /// The cap, in tokens.
+    #[must_use]
+    pub fn limit_tokens(&self) -> u64 {
+        self.limit_tokens
+    }
 }
 
 impl Budget {
@@ -126,6 +161,7 @@ impl Budget {
             total_usd: Some(dollars),
             providers: BTreeMap::new(),
             provider_tokens: BTreeMap::new(),
+            shared_tokens: BTreeMap::new(),
             warn_at_percent: DEFAULT_WARN_AT_PERCENT,
             allow_unpriced: false,
         }
@@ -153,6 +189,7 @@ impl Budget {
             total_usd: None,
             providers,
             provider_tokens: BTreeMap::new(),
+            shared_tokens: BTreeMap::new(),
             warn_at_percent: DEFAULT_WARN_AT_PERCENT,
             allow_unpriced: false,
         }
@@ -170,6 +207,7 @@ impl Budget {
             total_usd: None,
             providers: BTreeMap::new(),
             provider_tokens,
+            shared_tokens: BTreeMap::new(),
             warn_at_percent: DEFAULT_WARN_AT_PERCENT,
             allow_unpriced: false,
         }
@@ -184,6 +222,58 @@ impl Budget {
     #[must_use]
     pub fn provider_tokens(mut self, name: impl Into<String>, tokens: u64) -> Self {
         self.provider_tokens.insert(name.into(), tokens);
+        self
+    }
+
+    /// A cap in tokens that several providers share, with no other ceiling.
+    /// See [`Budget::shared_tokens`].
+    #[must_use]
+    pub fn for_shared_tokens(
+        name: impl Into<String>,
+        providers: impl IntoIterator<Item = String>,
+        tokens: u64,
+    ) -> Self {
+        Self {
+            total_usd: None,
+            providers: BTreeMap::new(),
+            provider_tokens: BTreeMap::new(),
+            shared_tokens: BTreeMap::new(),
+            warn_at_percent: DEFAULT_WARN_AT_PERCENT,
+            allow_unpriced: false,
+        }
+        .shared_tokens(name, providers, tokens)
+    }
+
+    /// Caps what `providers` use together at `tokens`, counted as
+    /// [`Budget::provider_tokens`] counts them.
+    ///
+    /// The name is what a refusal and an event call the cap, so give it one
+    /// that a person recognizes. A provider can have a cap of its own as
+    /// well, and is refused when either is spent. Repeatable; the last cap
+    /// for a given name wins.
+    ///
+    /// ```rust
+    /// use acton_inference_accounting::Budget;
+    ///
+    /// let members = ["fast", "careful"].map(String::from);
+    /// let budget = Budget::for_shared_tokens("my plan", members, 2_000_000);
+    /// let config = budget.to_config().unwrap();
+    ///
+    /// assert!(config.is_token_capped("fast"));
+    /// assert!(!config.is_token_capped("other"));
+    /// ```
+    #[must_use]
+    pub fn shared_tokens(
+        mut self,
+        name: impl Into<String>,
+        providers: impl IntoIterator<Item = String>,
+        tokens: u64,
+    ) -> Self {
+        let cap = SharedTokenCap {
+            providers: providers.into_iter().collect(),
+            limit_tokens: tokens,
+        };
+        self.shared_tokens.insert(name.into(), cap);
         self
     }
 
@@ -294,7 +384,11 @@ impl Budget {
             providers.insert(name.clone(), validated_microusd(&field, *dollars)?);
         }
 
-        if total_microusd.is_none() && providers.is_empty() && self.provider_tokens.is_empty() {
+        if total_microusd.is_none()
+            && providers.is_empty()
+            && self.provider_tokens.is_empty()
+            && self.shared_tokens.is_empty()
+        {
             return Err(BudgetError::configuration(
                 "budget",
                 "a budget with no cap limits nothing; set total_usd, or at least one \
@@ -306,6 +400,7 @@ impl Budget {
             total_microusd,
             providers,
             provider_tokens: self.provider_tokens.clone(),
+            shared_tokens: self.shared_tokens.clone(),
             warn_at_percent: self.warn_at_percent,
             allow_unpriced: self.allow_unpriced,
         })
@@ -357,6 +452,7 @@ pub struct BudgetConfig {
     total_microusd: Option<u64>,
     providers: BTreeMap<String, u64>,
     provider_tokens: BTreeMap<String, u64>,
+    shared_tokens: BTreeMap<String, SharedTokenCap>,
     warn_at_percent: u8,
     allow_unpriced: bool,
 }
@@ -371,6 +467,32 @@ impl BudgetConfig {
     /// The providers that have a token cap, in name order.
     pub fn token_capped_providers(&self) -> impl Iterator<Item = &str> {
         self.provider_tokens.keys().map(String::as_str)
+    }
+
+    /// The caps in tokens that several providers share, by name.
+    pub fn shared_token_caps(&self) -> impl Iterator<Item = (&str, &SharedTokenCap)> {
+        self.shared_tokens
+            .iter()
+            .map(|(name, cap)| (name.as_str(), cap))
+    }
+
+    /// Whether a cap in tokens counts what `provider` uses, its own or one
+    /// it shares.
+    #[must_use]
+    pub fn is_token_capped(&self, provider: &str) -> bool {
+        self.provider_tokens.contains_key(provider)
+            || self.shared_tokens.values().any(|cap| cap.covers(provider))
+    }
+
+    /// Says which providers share the cap called `name`, for a program that
+    /// learns that after the cap was read. Nothing changes when no shared
+    /// cap has that name.
+    #[must_use]
+    pub fn shared_by(mut self, name: &str, providers: impl IntoIterator<Item = String>) -> Self {
+        if let Some(cap) = self.shared_tokens.get_mut(name) {
+            cap.providers = providers.into_iter().collect();
+        }
+        self
     }
 
     /// Whether any cap is counted in dollars. Without one, no provider
@@ -530,8 +652,15 @@ impl Spend {
         self.tokens.get(provider).copied().unwrap_or(0)
     }
 
+    /// Tokens counted for all the providers that share `cap`.
+    #[must_use]
+    pub fn tokens_under(&self, cap: &SharedTokenCap) -> u64 {
+        cap.providers()
+            .fold(0, |sum, name| sum.saturating_add(self.tokens_for(name)))
+    }
+
     /// The providers whose unpriced usage no cap of `config` covers: those
-    /// with no token cap, while a dollar cap exists to be blind to them.
+    /// that no token cap counts, while a dollar cap exists to be blind to them.
     #[must_use]
     pub fn uncovered(&self, config: &BudgetConfig) -> Vec<String> {
         if !config.has_dollar_cap() {
@@ -539,7 +668,7 @@ impl Spend {
         }
         self.unpriced
             .iter()
-            .filter(|name| config.provider_token_limit(name).is_none())
+            .filter(|name| !config.is_token_capped(name))
             .cloned()
             .collect()
     }
@@ -608,6 +737,28 @@ pub enum BudgetDecision {
         /// The most this request can use.
         request_tokens: u64,
     },
+    /// A cap in tokens that the provider shares with others is spent.
+    SharedTokensSpent {
+        /// The name of the cap.
+        cap: String,
+        /// The cap, in tokens.
+        limit_tokens: u64,
+        /// Tokens counted so far, for all who share it.
+        spent_tokens: u64,
+    },
+    /// The request could take the providers that share a cap in tokens past
+    /// it.
+    SharedTokensWouldExceed {
+        /// The name of the cap.
+        cap: String,
+        /// The cap, in tokens.
+        limit_tokens: u64,
+        /// Tokens counted, plus those set aside for requests in flight, for
+        /// all who share it.
+        committed_tokens: u64,
+        /// The most this request can use.
+        request_tokens: u64,
+    },
     /// The budget keeps a ledger file and a write to it failed, so spend
     /// would be forgotten by the next process. [`decide`] never returns
     /// this; whoever owns the file does.
@@ -638,6 +789,17 @@ pub fn decide(config: &BudgetConfig, spend: &Spend, provider: &str) -> BudgetDec
             return BudgetDecision::TokensSpent {
                 provider: provider.to_string(),
                 limit_tokens: limit,
+                spent_tokens: spent,
+            };
+        }
+    }
+
+    for (name, cap) in config.shared_token_caps() {
+        let spent = spend.tokens_under(cap);
+        if cap.covers(provider) && spent >= cap.limit_tokens() {
+            return BudgetDecision::SharedTokensSpent {
+                cap: name.to_string(),
+                limit_tokens: cap.limit_tokens(),
                 spent_tokens: spent,
             };
         }
@@ -714,10 +876,10 @@ pub enum BudgetEvent {
         /// Spend in that scope, in micro-USD.
         spent_microusd: u64,
     },
-    /// A provider's counted tokens crossed the warning threshold of its
-    /// token cap.
+    /// The tokens counted for a provider, or for those that share a cap,
+    /// crossed the warning threshold of that token cap.
     TokenThresholdCrossed {
-        /// The provider the cap is on.
+        /// Which cap the warning is about.
         scope: BudgetScope,
         /// Percentage of the cap now used, floored.
         percent_used: u32,
@@ -726,10 +888,11 @@ pub enum BudgetEvent {
         /// Tokens counted so far.
         spent_tokens: u64,
     },
-    /// A provider's counted tokens reached or passed its token cap. Further
-    /// requests to it are refused.
+    /// The tokens counted for a provider, or for those that share a cap,
+    /// reached or passed that token cap. Further requests under it are
+    /// refused.
     TokensExceeded {
-        /// The provider the cap is on.
+        /// Which cap was reached.
         scope: BudgetScope,
         /// The cap, in tokens.
         limit_tokens: u64,
@@ -840,29 +1003,59 @@ pub fn crossings(config: &BudgetConfig, before: &Spend, after: &Spend) -> Vec<Bu
     }
 
     for (name, limit) in &config.provider_tokens {
-        let scope = BudgetScope::Provider(name.clone());
-        let before_percent = percent_used(before.tokens_for(name), *limit);
-        let spent = after.tokens_for(name);
-        let after_percent = percent_used(spent, *limit);
-        let warn = u32::from(config.warn_at_percent);
-        if warn > 0 && before_percent < warn && after_percent >= warn {
-            events.push(BudgetEvent::TokenThresholdCrossed {
-                scope: scope.clone(),
-                percent_used: after_percent,
-                limit_tokens: *limit,
-                spent_tokens: spent,
-            });
-        }
-        if before_percent < 100 && after_percent >= 100 {
-            events.push(BudgetEvent::TokensExceeded {
-                scope,
-                limit_tokens: *limit,
-                spent_tokens: spent,
-            });
-        }
+        token_crossings(
+            BudgetScope::Provider(name.clone()),
+            *limit,
+            before.tokens_for(name),
+            after.tokens_for(name),
+            config.warn_at_percent,
+            &mut events,
+        );
+    }
+
+    for (name, cap) in &config.shared_tokens {
+        token_crossings(
+            BudgetScope::Shared(name.clone()),
+            cap.limit_tokens,
+            before.tokens_under(cap),
+            after.tokens_under(cap),
+            config.warn_at_percent,
+            &mut events,
+        );
     }
 
     events
+}
+
+/// Appends the events one token cap crossed between `before` and `after`.
+fn token_crossings(
+    scope: BudgetScope,
+    limit: u64,
+    before: u64,
+    after: u64,
+    warn_at_percent: u8,
+    events: &mut Vec<BudgetEvent>,
+) {
+    let before_percent = percent_used(before, limit);
+    let after_percent = percent_used(after, limit);
+
+    let warn = u32::from(warn_at_percent);
+    if warn > 0 && before_percent < warn && after_percent >= warn {
+        events.push(BudgetEvent::TokenThresholdCrossed {
+            scope: scope.clone(),
+            percent_used: after_percent,
+            limit_tokens: limit,
+            spent_tokens: after,
+        });
+    }
+
+    if before_percent < 100 && after_percent >= 100 {
+        events.push(BudgetEvent::TokensExceeded {
+            scope,
+            limit_tokens: limit,
+            spent_tokens: after,
+        });
+    }
 }
 
 /// Appends the events one scope crossed between `before` and `after`.
@@ -960,7 +1153,7 @@ impl ScopeStatus {
     }
 }
 
-/// Where one provider stands against its token cap.
+/// Where one provider, or all that share a cap, stands against a token cap.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenStatus {
     /// The cap, in tokens.
@@ -1000,6 +1193,10 @@ pub struct BudgetStatus {
     /// Standing of each provider that has a token cap, by name.
     #[serde(default)]
     pub provider_tokens: BTreeMap<String, TokenStatus>,
+    /// Standing of each token cap that several providers share, by the name
+    /// of the cap.
+    #[serde(default)]
+    pub shared_tokens: BTreeMap<String, TokenStatus>,
     /// The warning threshold in force, as a percentage. `0` means warnings
     /// are disabled.
     pub warn_at_percent: u8,
@@ -1030,12 +1227,14 @@ impl BudgetStatus {
         self.total.map(|total| total.percent_used())
     }
 
-    /// Whether any cap — total or per-provider — has been reached.
+    /// Whether any cap has been reached: the total, a provider's, or one
+    /// that providers share.
     #[must_use]
     pub fn is_exceeded(&self) -> bool {
         self.total.is_some_and(|total| total.is_exceeded())
             || self.providers.values().any(ScopeStatus::is_exceeded)
             || self.provider_tokens.values().any(TokenStatus::is_exceeded)
+            || self.shared_tokens.values().any(TokenStatus::is_exceeded)
     }
 }
 
@@ -1068,6 +1267,19 @@ pub fn status(config: &BudgetConfig, spend: &Spend) -> BudgetStatus {
                     TokenStatus {
                         limit_tokens: *limit,
                         spent_tokens: spend.tokens_for(name),
+                    },
+                )
+            })
+            .collect(),
+        shared_tokens: config
+            .shared_tokens
+            .iter()
+            .map(|(name, cap)| {
+                (
+                    name.clone(),
+                    TokenStatus {
+                        limit_tokens: cap.limit_tokens,
+                        spent_tokens: spend.tokens_under(cap),
                     },
                 )
             })
@@ -1121,6 +1333,7 @@ mod tests {
                 .map(|(name, limit)| ((*name).to_string(), *limit))
                 .collect(),
             provider_tokens: BTreeMap::new(),
+            shared_tokens: BTreeMap::new(),
             warn_at_percent: warn,
             allow_unpriced: allow,
         }
@@ -1163,6 +1376,102 @@ mod tests {
             config.token_capped_providers().collect::<Vec<_>>(),
             ["plan"]
         );
+    }
+
+    /// Two providers on one allowance: what both used counts, the warning
+    /// and the refusal come once, and a provider outside it goes on.
+    #[test]
+    fn a_shared_token_cap_counts_what_all_its_providers_use() {
+        let members = ["fast", "careful"].map(String::from);
+        let config = Budget::for_shared_tokens("my plan", members, 1_000)
+            .to_config()
+            .unwrap();
+        let after = |fast: u64, careful: u64| {
+            Spend::default().with_tokens([
+                ("fast".to_string(), fast),
+                ("careful".to_string(), careful),
+                ("other".to_string(), 5_000),
+            ])
+        };
+
+        assert_eq!(
+            decide(&config, &after(600, 399), "fast"),
+            BudgetDecision::Allowed
+        );
+        for name in ["fast", "careful"] {
+            assert_eq!(
+                decide(&config, &after(600, 400), name),
+                BudgetDecision::SharedTokensSpent {
+                    cap: "my plan".to_string(),
+                    limit_tokens: 1_000,
+                    spent_tokens: 1_000,
+                }
+            );
+        }
+        assert_eq!(
+            decide(&config, &after(600, 400), "other"),
+            BudgetDecision::Allowed
+        );
+
+        let events = crossings(&config, &after(600, 100), &after(600, 400));
+        let said: Vec<String> = events.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            said,
+            [
+                "my plan token cap at 100%: 1000 of 1000 tokens",
+                "my plan token cap reached: 1000 of 1000 tokens",
+            ]
+        );
+        let standing = status(&config, &after(600, 400));
+        assert_eq!(standing.shared_tokens["my plan"].spent_tokens, 1_000);
+        assert!(standing.is_exceeded());
+    }
+
+    /// Of a provider's own token cap and the one it shares, the one that
+    /// is reached first refuses.
+    #[test]
+    fn the_tighter_of_two_token_caps_holds() {
+        let members = || ["fast", "careful"].map(String::from);
+        let used = Spend::default().with_tokens([("fast".to_string(), 500)]);
+
+        let own_is_tighter = Budget::for_shared_tokens("my plan", members(), 1_000)
+            .provider_tokens("fast", 500)
+            .to_config()
+            .unwrap();
+        assert!(matches!(
+            decide(&own_is_tighter, &used, "fast"),
+            BudgetDecision::TokensSpent { .. }
+        ));
+        assert_eq!(
+            decide(&own_is_tighter, &used, "careful"),
+            BudgetDecision::Allowed
+        );
+
+        let shared_is_tighter = Budget::for_shared_tokens("my plan", members(), 500)
+            .provider_tokens("fast", 1_000)
+            .to_config()
+            .unwrap();
+        assert!(matches!(
+            decide(&shared_is_tighter, &used, "fast"),
+            BudgetDecision::SharedTokensSpent { .. }
+        ));
+    }
+
+    /// Beside a dollar cap, usage without a price is covered by a shared
+    /// cap as by one of its own, once the cap knows who shares it.
+    #[test]
+    fn a_shared_token_cap_covers_providers_without_a_price() {
+        let budget = Budget::usd(5.0).shared_tokens("my plan", [], 1_000);
+        let used = spend(0, &[], &["fast"]);
+
+        let nobody = budget.to_config().unwrap();
+        assert!(matches!(
+            decide(&nobody, &used, "fast"),
+            BudgetDecision::Unpriced { .. }
+        ));
+        let shared = nobody.shared_by("my plan", ["fast".to_string()]);
+        assert_eq!(decide(&shared, &used, "fast"), BudgetDecision::Allowed);
+        assert_eq!(shared.clone().shared_by("another", []), shared);
     }
 
     #[test]

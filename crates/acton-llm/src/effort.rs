@@ -19,7 +19,7 @@ use crate::claude::{claude_name, ClaudeName};
 use crate::config::ReasoningEffort::{self, High, Low, Max, Medium, Minimal, None as Off, XHigh};
 use crate::config::{ProviderConfig, ProviderType};
 use crate::error::LLMError;
-use crate::limits::{host_of, without_snapshot_date, OPENAI_API_HOST};
+use crate::limits::{host_of, is_openai_host, without_snapshot_date};
 use serde_json::Value;
 
 /// What a Claude model takes, by its name.
@@ -142,7 +142,7 @@ impl ProviderConfig {
                 openai().map_or_else(|| ReasoningEffort::ALL.to_vec(), <[_]>::to_vec)
             }
             ProviderType::OpenAI { base_url }
-                if host_of(base_url).as_deref() == Some(OPENAI_API_HOST) =>
+                if host_of(base_url).is_some_and(|host| is_openai_host(&host)) =>
             {
                 openai().map_or_else(|| ReasoningEffort::ALL.to_vec(), <[_]>::to_vec)
             }

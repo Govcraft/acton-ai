@@ -1,8 +1,8 @@
 # acton-ai-testkit
 
 Test an AI agent without a live model. You script what the model says, point
-your agent at a local server that speaks the OpenAI chat completions format,
-and check what the agent did.
+your agent at a local server that speaks OpenAI's Chat Completions and
+Responses APIs, and check what the agent did.
 
 Your agent, its tools, the HTTP client and the prompt loop all run for real.
 Only the model is scripted, so a test gives the same result every time and
@@ -30,6 +30,10 @@ With `acton-ai`, pass
 builder. The [testing guide](https://govcraft.github.io/acton-ai/docs/testing)
 has complete tests. This crate does not depend on `acton-ai`, so it also works
 with the `acton-ai` CLI and with other OpenAI-compatible clients.
+
+`acton-ai` sends Chat Completions requests to this server. Add
+`.with_api(OpenAiApi::Responses)`, or `api = "responses"` in a config file, to
+test what your agent sends OpenAI itself.
 
 ## Script the model
 
@@ -106,7 +110,9 @@ each API request, the tokens revoked at sign-out, how many refreshes.
 
 ## Limits
 
-The server speaks the OpenAI chat completions format only. It does not check
-tool arguments against a schema, and it cannot tell you whether a real model
+The server speaks OpenAI's two APIs, `/v1/chat/completions` and
+`/v1/responses`, from the same script. A Responses request with a field that
+only Chat Completions has is refused with HTTP 400, as OpenAI does. It does not
+check tool arguments against a schema, and it cannot tell you whether a real model
 would pick the right tool. Rounds go out in the order requests arrive, so give
 each agent its own server when several run at once.

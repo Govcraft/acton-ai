@@ -461,6 +461,7 @@ impl TurnDriver {
                     self.turn_id.to_string(),
                     crate::record::Attempt {
                         provider: name.to_string(),
+                        api: facts.and_then(|facts| facts.api),
                         dispatch,
                     },
                     &request,

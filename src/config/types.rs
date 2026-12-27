@@ -5,7 +5,7 @@
 
 use crate::error::ActonAIError;
 use crate::llm::{
-    CircuitBreakerConfig, ExtraBody, ProviderConfig, RateLimitConfig, ReasoningEffort,
+    CircuitBreakerConfig, ExtraBody, OpenAiApi, ProviderConfig, RateLimitConfig, ReasoningEffort,
     ReasoningField, SamplingParams,
 };
 use crate::tools::sandbox::{HardeningMode, ProcessSandboxConfig};
@@ -707,6 +707,12 @@ pub struct BudgetFileConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ledger: Option<std::path::PathBuf>,
 
+    /// A cap in tokens on what all the providers with `type = "chatgpt"`
+    /// use together, since one sign-in serves them all. See
+    /// [`Budget::chatgpt_tokens`](crate::accounting::Budget::chatgpt_tokens).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chatgpt_tokens: Option<u64>,
+
     /// Per-provider caps in dollars, keyed by configured provider name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, f64>,
@@ -741,19 +747,27 @@ impl BudgetFileConfig {
         // paths share one set of validation rules and one dollar boundary.
         let first_dollars = self.providers.iter().next();
         let first_tokens = self.provider_tokens.iter().next();
-        let mut budget = match (self.total_usd, first_dollars, first_tokens) {
-            (Some(total), _, _) => crate::accounting::Budget::usd(total),
-            (None, Some((name, dollars)), _) => {
+        let mut budget = match (
+            self.total_usd,
+            first_dollars,
+            first_tokens,
+            self.chatgpt_tokens,
+        ) {
+            (Some(total), _, _, _) => crate::accounting::Budget::usd(total),
+            (None, Some((name, dollars)), _, _) => {
                 crate::accounting::Budget::for_provider(name.clone(), *dollars)
             }
-            (None, None, Some((name, tokens))) => {
+            (None, None, Some((name, tokens)), _) => {
                 crate::accounting::Budget::for_provider_tokens(name.clone(), *tokens)
             }
-            (None, None, None) => {
+            (None, None, None, Some(tokens)) => {
+                crate::accounting::Budget::for_chatgpt_tokens(tokens)
+            }
+            (None, None, None, None) => {
                 return Err(ActonAIError::configuration(
                     "budget",
-                    "the [budget] section sets no cap; add total_usd, or at least one entry \
-                     under [budget.providers] or [budget.provider_tokens]",
+                    "the [budget] section sets no cap; add total_usd, chatgpt_tokens, or at \
+                     least one entry under [budget.providers] or [budget.provider_tokens]",
                 ));
             }
         };
@@ -763,6 +777,9 @@ impl BudgetFileConfig {
         }
         for (name, tokens) in &self.provider_tokens {
             budget = budget.provider_tokens(name.clone(), *tokens);
+        }
+        if let Some(tokens) = self.chatgpt_tokens {
+            budget = budget.chatgpt_tokens(tokens);
         }
         if let Some(percent) = self.warn_at_percent {
             budget = budget.warn_at_percent(percent);
@@ -1102,6 +1119,15 @@ pub struct NamedProviderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_field: Option<ReasoningField>,
 
+    /// Which of OpenAI's two APIs requests go to: `"responses"` or
+    /// `"chat-completions"`. Only for an OpenAI or OpenAI-compatible
+    /// provider.
+    ///
+    /// Without it OpenAI's own address is sent Responses requests, and any
+    /// other server Chat Completions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<OpenAiApi>,
+
     /// Additional JSON fields sent on every request to this provider.
     /// Request fields override defaults one top-level key at a time.
     /// Typed request fields such as `messages` and `tools` are reserved.
@@ -1254,6 +1280,11 @@ fn expand_home(path: &std::path::Path) -> PathBuf {
 }
 
 impl NamedProviderConfig {
+    /// Whether it is a person's ChatGPT plan, reached with the sign-in.
+    pub(crate) fn uses_chatgpt_plan(&self) -> bool {
+        self.provider_type == "chatgpt"
+    }
+
     /// Creates a new Anthropic provider configuration.
     #[must_use]
     pub fn anthropic(model: impl Into<String>) -> Self {
@@ -1283,6 +1314,7 @@ impl NamedProviderConfig {
             fallback_model: None,
             prompt_caching: None,
             reasoning_field: None,
+            api: None,
         }
     }
 
@@ -1315,6 +1347,7 @@ impl NamedProviderConfig {
             fallback_model: None,
             prompt_caching: None,
             reasoning_field: None,
+            api: None,
         }
     }
 
@@ -1347,6 +1380,7 @@ impl NamedProviderConfig {
             fallback_model: None,
             prompt_caching: None,
             reasoning_field: None,
+            api: None,
         }
     }
 
@@ -1449,6 +1483,14 @@ impl NamedProviderConfig {
     #[must_use]
     pub const fn with_reasoning_field(mut self, field: ReasoningField) -> Self {
         self.reasoning_field = Some(field);
+        self
+    }
+
+    /// Chooses which of OpenAI's two APIs requests go to. See
+    /// [`api`](Self::api).
+    #[must_use]
+    pub const fn with_api(mut self, api: OpenAiApi) -> Self {
+        self.api = Some(api);
         self
     }
 
@@ -1585,6 +1627,7 @@ impl NamedProviderConfig {
             config = config.without_prompt_caching();
         }
         config.reasoning_field = self.reasoning_field;
+        config.api = self.api;
 
         let sampling = SamplingParams {
             temperature: self.temperature,
@@ -3487,6 +3530,7 @@ local = 0.25
     #[test]
     fn budget_survives_a_serialization_round_trip() {
         let config = ActonAIConfig::new().with_budget(BudgetFileConfig {
+            chatgpt_tokens: None,
             ledger: None,
             total_usd: Some(5.0),
             warn_at_percent: Some(90),
