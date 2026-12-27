@@ -276,8 +276,9 @@ impl CliRuntime {
         builder = builder.shell_asked_each_time(approvals.is_some() && !has_allowlist);
         // Whatever model this run uses, and whether or not anyone is
         // signed in now: a sign-in made once, or made in another terminal
-        // while this run goes on, is not for its tools to read.
-        if let Some(folder) = crate::cli::chatgpt_dir() {
+        // while this run goes on, is not for its tools to read. Nor is
+        // the desktop application's.
+        for folder in crate::safe_defaults::sign_in_folders() {
             builder = builder.keep_tools_out_of(folder);
         }
         // What the person agreed to is theirs to say, and no file tool's.
