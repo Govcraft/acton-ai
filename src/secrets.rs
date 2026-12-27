@@ -150,6 +150,45 @@ impl Secrets {
             })
     }
 
+    /// As [`taken_out_of`](Self::taken_out_of), for a piece of a longer text
+    /// that was cut before it, after it or both. A cut can fall inside a
+    /// secret, so what the piece begins or ends with there is replaced too
+    /// when it is part of one. Fewer than eight characters are left.
+    pub(crate) fn taken_out_of_piece(&self, text: &str, cut: Cut) -> Option<String> {
+        if cut.before
+            && cut.after
+            && text.len() >= SHORTEST
+            && self.known.iter().any(|secret| secret.contains(text))
+        {
+            return Some(REDACTED.to_string());
+        }
+        let ends = |parts: &dyn Fn(&str, usize) -> bool| {
+            let longest = |secret: &String| {
+                (SHORTEST..=secret.len().min(text.len()))
+                    .rev()
+                    .find(|length| parts(secret, *length))
+            };
+            self.known.iter().filter_map(longest).max().unwrap_or(0)
+        };
+        let after = ends(&|secret, length| {
+            let part = secret.get(..length);
+            cut.after && part.is_some_and(|part| text.ends_with(part))
+        });
+        let before = ends(&|secret, length| {
+            let part = secret.get(secret.len() - length..);
+            cut.before && part.is_some_and(|part| text.starts_with(part))
+        });
+        if before == 0 && after == 0 {
+            return self.taken_out_of(text);
+        }
+        let inner = text.get(before..text.len() - after).unwrap_or_default();
+        let inner = self
+            .taken_out_of(inner)
+            .unwrap_or_else(|| inner.to_string());
+        let mark = |cut: usize| if cut > 0 { REDACTED } else { "" };
+        Some(format!("{}{inner}{}", mark(before), mark(after)))
+    }
+
     /// Whether a known secret stands in one of the texts of `value`: in a
     /// text or in the name of a field. One written into a pattern counts
     /// too, where a backslash can stand before any sign that is no letter.
@@ -215,6 +254,15 @@ impl Secrets {
         }
         cleaned
     }
+}
+
+/// Where a piece of a longer text was cut off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Cut {
+    /// More of the same text stood before it.
+    pub(crate) before: bool,
+    /// More of the same text comes after it.
+    pub(crate) after: bool,
 }
 
 /// Where the secrets are asked for, each time something is written down.
@@ -330,6 +378,32 @@ mod tests {
     use super::*;
 
     const KEY: &str = "sk-made-up-0123456789abcdef";
+
+    #[test]
+    fn a_secret_a_cut_falls_into_is_taken_out_on_both_sides() {
+        let secrets = Secrets::new(["sk-made-up", KEY]);
+        let piece = |text: &str, before, after| {
+            let cleaned = secrets.taken_out_of_piece(text, Cut { before, after });
+            cleaned.unwrap_or_else(|| text.to_string())
+        };
+        for cut in SHORTEST..KEY.len() {
+            let start = format!("KEY={}", &KEY[..cut]);
+            assert_eq!(piece(&start, false, true), "KEY=[redacted]", "{cut}");
+            let end = format!("{} is it", &KEY[KEY.len() - cut..]);
+            assert_eq!(piece(&end, true, false), "[redacted] is it", "{cut}");
+        }
+        assert_eq!(piece(&KEY[2..12], true, true), "[redacted]");
+        let several = format!("{} {KEY} é {}", &KEY[9..], &KEY[..9]);
+        assert_eq!(
+            piece(&several, true, true),
+            "[redacted] [redacted] é [redacted]"
+        );
+        // Where nothing was cut, a part of a secret is a text of its own.
+        assert_eq!(piece(&KEY[..9], true, false), &KEY[..9]);
+        assert_eq!(piece(&KEY[11..], false, true), &KEY[11..]);
+        // Too little of it to say anything.
+        assert_eq!(piece("KEY=sk-made", false, true), "KEY=sk-made");
+    }
 
     #[test]
     fn a_secret_that_begins_with_another_is_replaced_whole() {

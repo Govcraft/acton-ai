@@ -3,8 +3,9 @@
 
 use std::collections::VecDeque;
 
-use super::{Ending, RanCommand, Shared, NOTE_OPENING};
+use super::{Ending, OutputLine, RanCommand, Shared, NOTE_OPENING};
 use crate::memory::note::NOTE_CUT;
+use crate::secrets::{Cut, Secrets};
 
 /// The most the model is given of a command's output, in bytes of whole
 /// lines, however large its window is.
@@ -42,6 +43,31 @@ pub(super) fn note_room(window: Option<usize>) -> usize {
     })
 }
 
+/// A line of the output, or a piece of one.
+#[derive(Clone, Debug)]
+struct Row {
+    /// As much of it as is kept.
+    text: String,
+    /// Where `text` was cut off, whoever cut it.
+    cut: Cut,
+    /// The line was too long to be given whole, and says so.
+    too_long: bool,
+}
+
+impl Row {
+    /// How many bytes of a note it takes.
+    fn len(&self) -> usize {
+        self.text.len() + if self.too_long { LINE_CUT.len() } else { 0 }
+    }
+}
+
+impl std::fmt::Display for Row {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)?;
+        f.write_str(if self.too_long { LINE_CUT } else { "" })
+    }
+}
+
 /// What the model is given of a command's output: its start and its end,
 /// each within a size, and a count of what is left out between them.
 #[derive(Debug)]
@@ -52,11 +78,13 @@ pub(super) struct Transcript {
     tail_most: usize,
     /// The most of one line that is kept.
     line_most: usize,
-    head: Vec<String>,
+    head: Vec<Row>,
     head_bytes: usize,
     head_full: bool,
-    tail: VecDeque<String>,
+    tail: VecDeque<Row>,
     tail_bytes: usize,
+    /// The last one pushed goes on with the next.
+    mid_line: bool,
     lines: usize,
     left_out: usize,
 }
@@ -82,14 +110,39 @@ impl Transcript {
             head_full: false,
             tail: VecDeque::new(),
             tail_bytes: 0,
+            mid_line: false,
             lines: 0,
             left_out: 0,
         }
     }
 
     pub(super) fn push(&mut self, line: &str) {
+        self.push_piece(line, false);
+    }
+
+    /// Adds `lines`, the last of which `goes_on` when the command has not
+    /// ended it there.
+    pub(super) fn take(&mut self, lines: &[OutputLine], goes_on: bool) {
+        for (left, line) in (0..lines.len()).rev().zip(lines) {
+            self.push_piece(&line.text(), goes_on && left == 0);
+        }
+    }
+
+    /// Adds `piece`, which `goes_on` when the command has not ended its line
+    /// there.
+    pub(super) fn push_piece(&mut self, piece: &str, goes_on: bool) {
         self.lines += 1;
-        let line = clipped(line.trim_end(), self.line_most);
+        let piece = piece.trim_end();
+        let text = clipped(piece, self.line_most);
+        let too_long = text.len() < piece.len();
+        let line = Row {
+            text: text.to_string(),
+            cut: Cut {
+                before: std::mem::replace(&mut self.mid_line, goes_on),
+                after: too_long || goes_on,
+            },
+            too_long,
+        };
         if !self.head_full && self.head_bytes + line.len() <= self.head_most {
             self.head_bytes += line.len() + 1;
             self.head.push(line);
@@ -113,8 +166,18 @@ impl Transcript {
         }
     }
 
-    fn text(&self) -> String {
-        let mut rows: Vec<String> = self.head.clone();
+    /// The same without `secrets`, those a line was cut in included.
+    pub(super) fn without(mut self, secrets: &Secrets) -> Self {
+        for row in self.head.iter_mut().chain(&mut self.tail) {
+            if let Some(cleaned) = secrets.taken_out_of_piece(&row.text, row.cut) {
+                row.text = cleaned;
+            }
+        }
+        self
+    }
+
+    pub(super) fn text(&self) -> String {
+        let mut rows: Vec<String> = self.head.iter().map(Row::to_string).collect();
         if self.left_out > 0 {
             rows.push(format!(
                 "[... {} {} left out ...]",
@@ -122,7 +185,7 @@ impl Transcript {
                 if self.left_out == 1 { "line" } else { "lines" }
             ));
         }
-        rows.extend(self.tail.iter().cloned());
+        rows.extend(self.tail.iter().map(Row::to_string));
         // Blank lines at the end say nothing.
         while rows.last().is_some_and(|row| row.is_empty()) {
             rows.pop();
@@ -131,16 +194,17 @@ impl Transcript {
     }
 }
 
-/// A line cut to `most` bytes, which is what the model is given of one.
-fn clipped(line: &str, most: usize) -> String {
-    if line.len() <= most {
-        return line.to_string();
-    }
-    let mut end = most;
+/// What stands at the end of a line that was cut.
+const LINE_CUT: &str = " [... line cut ...]";
+
+/// The first `most` bytes of a line, which is what the model is given of
+/// one.
+fn clipped(line: &str, most: usize) -> &str {
+    let mut end = most.min(line.len());
     while !line.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{} [... line cut ...]", &line[..end])
+    &line[..end]
 }
 
 /// What stands for the output of a command that printed nothing.
@@ -253,6 +317,7 @@ impl std::fmt::Display for RanCommand {
 
 #[cfg(test)]
 mod tests {
+    use super::super::reader::Reader;
     use super::*;
 
     #[test]
@@ -303,6 +368,24 @@ mod tests {
         let text = transcript.text();
         assert!(text.len() < NOTE_LINE + 40);
         assert!(text.ends_with("[... line cut ...]"));
+    }
+
+    #[test]
+    fn a_key_across_two_pieces_of_a_line_is_in_neither() {
+        let key: String = (0..100).map(|n| format!("K{n:04}")).collect();
+        // The first piece ends in the key when it is given out.
+        let start = format!("{}{}", ".".repeat(16_300), &key[..200]);
+        let mut reader = Reader::default();
+        let mut transcript = Transcript::default();
+        for bytes in [start.as_str(), &key[200..], "!\nnext\n"] {
+            let (lines, _) = reader.read(bytes.as_bytes());
+            transcript.take(&lines, reader.is_mid_line());
+        }
+        assert_eq!(transcript.text().lines().count(), 3);
+        assert!(transcript.text().contains("K0099!"));
+        let text = transcript.without(&Secrets::new([key])).text();
+        assert!(text.ends_with("\n[redacted]!\nnext"), "{text}");
+        assert!(!text.contains('K'), "{text}");
     }
 
     #[test]

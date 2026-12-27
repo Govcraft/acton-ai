@@ -44,7 +44,7 @@ use crate::prompt::BackgroundTurn;
 use crate::record::{LetGo, Recorded, TurnEnding, TurnOver};
 use crate::shell::{
     command_in, note_of_a_lost, CommandEnded, CommandPrinted, Ending, OutputLine, OutputShown,
-    RanCommand, RunCommand, StopCommand,
+    RunCommand, StopCommand,
 };
 use crate::stream::CollectedResponse;
 use crate::types::{CommandId, ConversationId, MessageId, TurnId};
@@ -1474,11 +1474,13 @@ fn run(actor: &mut Chat, row: &RowId, command: &str, doing: &mut Doing) {
         None => RunCommand::new(command, &me),
     };
     let window = setup.ai.context_window();
-    let run = run.window(
-        window
-            .as_ref()
-            .map(crate::memory::ContextWindow::available_tokens),
-    );
+    let run = run
+        .window(
+            window
+                .as_ref()
+                .map(crate::memory::ContextWindow::available_tokens),
+        )
+        .secrets(setup.ai.secret_source());
     actor.model.carried.command = Some(run.id().clone());
     if let Some(shell) = setup.shell.clone() {
         doing.then(async move { shell.send(run).await });
@@ -1495,13 +1497,8 @@ fn stop_command(model: &ChatSession, doing: &mut Doing) {
 /// The command is over. The conversation hears of it first, and the row and
 /// the save come once it has.
 fn command_over(actor: &mut Chat, ended: &CommandEnded) {
-    let printed = ended
-        .note
-        .as_deref()
-        .and_then(RanCommand::read)
-        .map(|ran| ran.printed)
-        .unwrap_or_default();
-    let printed = Printed::default().followed_by(printed.lines().map(OutputLine::plain));
+    let printed = ended.printed.lines();
+    let printed = Printed::default().followed_by(printed.map(OutputLine::plain));
     let mut ran = Command::new(ended.command.as_str(), printed, ended.ending.clone());
     ran.left_out = ended.shared.left_out;
     note_command(actor, ran, ended.note.clone());

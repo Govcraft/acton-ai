@@ -340,16 +340,24 @@ async fn a_key_in_a_command_or_its_output_is_not_sent_to_the_model() {
     assert!(request.contains("KEY=[redacted]"), "{request}");
     assert!(!request.contains(KEY), "{request}");
 
+    // Nor is the part of it that is left where a long line is cut, and the
+    // person sees what the command printed.
+    say(&session, &format!("!printf '{KEY}%.0s' $(seq 50)")).await;
+    let view = once(&session, |view| at_rest(view) && view.rows.len() == 4).await;
+    let shown = &read(&view.rows)[3];
+    assert!(shown.contains(&format!("{KEY}{KEY}sk-made-up")), "{shown}");
+
     // So is one whose output nobody has, because the chat started again.
     say(&session, &format!("!sleep 60; echo {KEY}")).await;
     once(&session, |view| view.command.is_some()).await;
     chat(&session).await.stop().await.expect("it stops");
-    once(&session, |view| at_rest(view) && view.rows.len() == 4).await;
+    once(&session, |view| at_rest(view) && view.rows.len() == 5).await;
     say(&session, "and now?").await;
-    once(&session, |view| at_rest(view) && view.rows.len() == 6).await;
+    once(&session, |view| at_rest(view) && view.rows.len() == 7).await;
     let request = place.last_request();
     assert!(request.contains("sleep 60; echo [redacted]"), "{request}");
-    assert!(!request.contains(KEY), "{request}");
+    assert!(request.contains("[redacted] [... line cut"), "{request}");
+    assert!(!request.contains("sk-made-up"), "{request}");
 }
 
 /// Stands in for a window that shows commands.

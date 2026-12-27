@@ -114,9 +114,18 @@ pub(super) struct Reader {
     partial: String,
     /// The look the command had turned on when that line began.
     shown: Look,
+    /// The line being written had grown too long, and its start was given
+    /// out already.
+    mid_line: bool,
 }
 
 impl Reader {
+    /// Whether the last line given out goes on, because it was too long to
+    /// wait for its end.
+    pub(super) const fn is_mid_line(&self) -> bool {
+        self.mid_line
+    }
+
     /// Takes in more of the output. Returns the lines that ended, and the
     /// line still being written as it stands.
     pub(super) fn read(&mut self, bytes: &[u8]) -> (Vec<OutputLine>, Option<OutputLine>) {
@@ -125,6 +134,7 @@ impl Reader {
         let mut lines = Vec::new();
         while let Some(end) = self.partial.find('\n') {
             let line: String = self.partial.drain(..=end).collect();
+            self.mid_line = false;
             lines.push(self.shown.line(&overstruck(line.trim_end_matches('\n'))));
         }
         // A progress bar rewrites one line for as long as it runs. What a
@@ -138,6 +148,7 @@ impl Reader {
         }
         if self.partial.len() > LINE_MAX {
             let line = std::mem::take(&mut self.partial);
+            self.mid_line = true;
             lines.push(self.shown.line(&overstruck(&line)));
         }
         (lines, self.preview())
