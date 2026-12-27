@@ -61,6 +61,7 @@ use crate::mcp::tools::{call_result_to_value, prefixed_tool_name, tool_definitio
 use crate::mcp::{EventError, EventPlan, EventUpdate, McpEvent, RunningEvents};
 use crate::messages::ToolDefinition;
 use crate::tools::{ToolError, ToolErrorKind};
+use acton_mcp::why_request_failed;
 
 /// A live connection, wrapped so the actor state stays `Debug` without
 /// printing the whole rmcp service graph on every trace line.
@@ -705,7 +706,9 @@ async fn discover(
         }
         Some(Err(err)) => DiscoveredTools {
             tools: Vec::new(),
-            error: Some(McpError::tool_discovery_failed(server, err.to_string()).to_string()),
+            error: Some(
+                McpError::tool_discovery_failed(server, why_request_failed(&err)).to_string(),
+            ),
         },
         None => DiscoveredTools {
             tools: Vec::new(),
@@ -748,7 +751,7 @@ async fn call_tool(
         Some(Ok(Err(err))) => {
             let fatal = is_transport_dead(&err) || probe.service().is_transport_closed();
             (
-                Err(McpError::call_failed(server, remote_name, err.to_string()).into()),
+                Err(McpError::call_failed(server, remote_name, why_request_failed(&err)).into()),
                 fatal,
             )
         }

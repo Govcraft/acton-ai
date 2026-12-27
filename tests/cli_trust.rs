@@ -7,7 +7,7 @@ mod mock_llm;
 use acton_ai::prelude::*;
 use mock_llm::{MockServer, Round};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use tempfile::TempDir;
 
@@ -507,4 +507,106 @@ async fn init_writes_a_config_the_cli_then_loads() {
     .await;
     assert_eq!(again.status.code(), Some(4), "an existing file is kept");
     assert!(String::from_utf8_lossy(&again.stderr).contains("--force"));
+}
+
+/// Every folder an app of ours keeps a ChatGPT sign-in in, inside `home`,
+/// with something in each to give away.
+fn sign_ins_in(home: &Path) -> Vec<PathBuf> {
+    let folders = [
+        ".config/acton-ai/chatgpt",
+        ".config/acton-ai-desktop/chatgpt",
+        "moved/sign-in",
+    ]
+    .map(|folder| home.join(folder));
+    for folder in &folders {
+        std::fs::create_dir_all(folder).expect("a sign-in folder");
+        std::fs::write(folder.join("account.json"), "the-refresh-token").expect("a token");
+    }
+    folders.into()
+}
+
+/// A run in `folder` of `home`, for a person who moved the command's
+/// sign-in elsewhere and allows everything.
+async fn unasked(home: &Path, folder: &Path, args: &[&str]) -> Output {
+    let mut all = vec!["--json", "--approval", "auto"];
+    all.extend_from_slice(args);
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
+        .current_dir(folder)
+        .env("ACTON_AI_TRUST_PROJECT_CONFIG", "1")
+        .env("ACTON_AI_CHATGPT_DIR", home.join("moved/sign-in"))
+        .args(&all)
+        .env_remove("ACTON_SESSION")
+        .env_remove("ACTON_PROVIDER")
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".data"))
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("the binary runs")
+}
+
+/// Another app's sign-in is a credential as the command's own is. A shell
+/// command may read the whole disk, so it is refused from any folder.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn no_shell_command_reads_a_saved_sign_in_of_any_of_our_apps() {
+    for (kind, args) in [
+        ("run-job", ["run-job", "work"]),
+        ("chat", ["chat", "--message=Go."]),
+    ] {
+        let home = tempfile::tempdir().expect("a home folder");
+        for folder in sign_ins_in(home.path()) {
+            let file = folder.join("account.json");
+            let command = format!("echo ran; cat '{}'", file.display());
+            let server = MockServer::start(shell_then_done(&command)).await;
+            let project = project(&server, "tools = [\"bash\"]");
+
+            let output = unasked(home.path(), project.path(), &args).await;
+
+            assert!(output.status.success(), "{kind}: {output:?}");
+            let told = tool_result(&server);
+            assert!(
+                told.contains("ran"),
+                "{kind}: the command did not run: {told}"
+            );
+            assert!(
+                !told.contains("the-refresh-token"),
+                "{kind} read {}: {told}",
+                file.display()
+            );
+        }
+    }
+}
+
+/// The file tools reach such a folder only from a folder that holds it,
+/// such as the home folder. No one is asked about them.
+#[tokio::test]
+async fn no_file_tool_reads_a_saved_sign_in_of_any_of_our_apps() {
+    let home = tempfile::tempdir().expect("a home folder");
+    for folder in sign_ins_in(home.path()) {
+        let file = folder.join("account.json");
+        let server = MockServer::start(vec![
+            Round::tool_call("call_1", "read_file", json!({ "path": file })),
+            Round::text("done"),
+        ])
+        .await;
+        let config = project(&server, "tools = [\"read_file\"]");
+        std::fs::copy(
+            config.path().join("acton-ai.toml"),
+            home.path().join("acton-ai.toml"),
+        )
+        .expect("the config is in the home folder");
+
+        let output = unasked(home.path(), home.path(), &["run-job", "work"]).await;
+
+        assert!(output.status.success(), "{output:?}");
+        let told = tool_result(&server);
+        assert!(
+            !told.contains("the-refresh-token"),
+            "read {}: {told}",
+            file.display()
+        );
+    }
 }

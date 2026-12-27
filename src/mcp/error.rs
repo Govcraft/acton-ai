@@ -5,9 +5,12 @@ pub use acton_mcp::{McpError, McpErrorKind};
 
 impl From<McpError> for ActonAIError {
     fn from(err: McpError) -> Self {
+        // The kind names the server as well. Once is enough.
+        let named = format!("MCP server '{}' ", err.server());
+        let said = err.to_string();
         Self::new(ActonAIErrorKind::Mcp {
             server: err.server().to_string(),
-            reason: err.to_string(),
+            reason: said.strip_prefix(&named).unwrap_or(&said).to_string(),
         })
     }
 }
