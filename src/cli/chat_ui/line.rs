@@ -477,12 +477,19 @@ impl<'a> Turns<'a> {
         let mut proposed: HashMap<ProposalId, watch::Sender<()>> = HashMap::new();
         let mut asking = FuturesUnordered::new();
         let mut canceled = false;
+        // Whether the turn has still to be told that it was canceled.
+        let mut to_stop = false;
         let slow = tokio::time::sleep(Duration::MAX);
         tokio::pin!(slow);
         loop {
             let view = views.borrow_and_update().clone();
             leashes.retain(|ticket, _| view.asked_calls.iter().any(|call| call.ticket == *ticket));
-            for call in view.asked_calls.iter() {
+            // A turn that was sent shows a moment later.
+            if to_stop {
+                to_stop = !self.stop_turn(&view).await;
+            }
+            // Nobody is asked about a turn that they canceled.
+            for call in view.asked_calls.iter().filter(|_| !canceled) {
                 leashes.entry(call.ticket).or_insert_with(|| {
                     let (held, leash) = watch::channel(());
                     let call = call.clone();
@@ -524,7 +531,11 @@ impl<'a> Turns<'a> {
                 // is a signal here.
                 _ = tokio::signal::ctrl_c(), if !canceled => {
                     canceled = true;
-                    self.cancel(&view).await;
+                    // The turn as it is now, and before the question that
+                    // may be up comes down, which says no to its call.
+                    to_stop = !self.stop_turn(&self.chat.view()).await;
+                    leashes.clear();
+                    self.say_canceled().await;
                     slow.as_mut().reset(tokio::time::Instant::now() + SLOW_STOP);
                 }
                 () = &mut slow => {
@@ -539,11 +550,20 @@ impl<'a> Turns<'a> {
         }
     }
 
-    async fn cancel(&self, view: &View) {
-        if let (Some(chat), Some(turn)) = (self.chat.running().await, &view.turn) {
+    /// Tells the chat to stop the turn that `view` shows. Returns whether
+    /// there was one to stop.
+    async fn stop_turn(&self, view: &View) -> bool {
+        let Some(turn) = &view.turn else {
+            return false;
+        };
+        if let Some(chat) = self.chat.running().await {
             let row = turn.row.clone();
             chat.send(Stop { row }).await;
         }
+        true
+    }
+
+    async fn say_canceled(&self) {
         let _ = self.printer.ask(TurnOver { canceled: true }).await;
         let theme = self.theme;
         let reset = if theme.colors_enabled { "\x1b[0m" } else { "" };
