@@ -260,12 +260,14 @@ pub(crate) fn file_to_write(
     path: &str,
 ) -> Result<std::path::PathBuf, ToolError> {
     let path = named_path(tool, root, path)?;
-    if path.exists() {
-        validator.validate_file(&path)
-    } else {
-        validator.validate_parent(&path)
-    }
-    .map_err(|e| ToolError::validation_failed(tool, e.to_string()))
+    let file = validator.refuse_to_reach_out(&path).and_then(|()| {
+        if path.exists() {
+            validator.validate_file(&path)
+        } else {
+            validator.validate_parent(&path)
+        }
+    });
+    file.map_err(|e| ToolError::validation_failed(tool, e.to_string()))
 }
 
 /// Builds a filesystem-capable builtin confined to `root`.

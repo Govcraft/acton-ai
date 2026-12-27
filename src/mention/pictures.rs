@@ -189,7 +189,10 @@ pub(super) fn prepare(
             .into_iter()
             .filter(|name| looks_like_a_picture(Path::new(name)))
             .map(|name| (reach.root().join(&name), name))
-            .find(|(path, _)| path.exists());
+            .find(|(path, _)| {
+                // One on another computer is refused below, unseen.
+                reach.validator().refuse_to_reach_out(path).is_err() || path.exists()
+            });
         let Some((path, name)) = named else {
             continue;
         };
@@ -232,6 +235,10 @@ fn read(
     path: &Path,
     seen: &mut HashSet<PathBuf>,
 ) -> Result<Option<Image>, WhyLeftOut> {
+    reach
+        .validator()
+        .refuse_to_reach_out(path)
+        .map_err(refused)?;
     let allowed = || match path.canonicalize() {
         // The person chose this very file.
         Ok(chosen) if dropped.contains(&chosen) => Ok(chosen),
