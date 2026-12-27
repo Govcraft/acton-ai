@@ -1352,7 +1352,8 @@ impl Default for ContextWindow {
 /// A window that is too small quietly costs the model its history, and one
 /// that is too large gets requests refused, so the size is worth being able
 /// to trace. Listed from the most to the least trusted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ContextWindowSource {
     /// A window handed to

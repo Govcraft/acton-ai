@@ -2154,6 +2154,21 @@ impl PromptBuilder {
             candidates.push((name.clone(), handle));
         }
 
+        // What the record says each provider's requests were held to.
+        let round_limits = candidates
+            .iter()
+            .map(|(name, _)| {
+                let rounds = crate::record::RoundLimits::new(max_tool_rounds, max_repeated_rounds);
+                let held_to = match limits.windows.get(name) {
+                    Some((window, from)) => {
+                        rounds.in_window(window.config().max_tokens as u64, *from)
+                    }
+                    None => rounds,
+                };
+                (name.clone(), held_to)
+            })
+            .collect();
+
         let strict_trail = runtime
             .audit()
             .is_some_and(|(_, config)| config.is_strict());
@@ -2218,6 +2233,7 @@ impl PromptBuilder {
                 .unwrap_or_default(),
             resumed,
             recorder,
+            limits: round_limits,
             kept,
             keeps_rounds,
             add_from,
