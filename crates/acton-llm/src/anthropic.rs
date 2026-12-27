@@ -538,7 +538,7 @@ impl AnthropicClient {
         &self,
         request: ClientRequest<'_>,
         stream: bool,
-        thinking_back: ThinkingBack,
+        without: Without,
     ) -> Result<(MessagesRequest, thinking::Asked, Option<answer::Answer>), LLMError> {
         let mut extra_body = self.config.extra_body.for_request(request.sampling);
         let max_tokens = self.reply_limit(&request, &extra_body);
@@ -550,12 +550,15 @@ impl AnthropicClient {
             ..
         } = request;
         crate::validate_images(messages)?;
-        let form = answer::Form::of(
+        let mut form = answer::Form::of(
             &self.config.model,
             tools.unwrap_or_default(),
             tool_choice,
             sampling.and_then(|s| s.response_format.as_ref()),
         );
+        if without.schema && form.answer.is_some() {
+            form = answer::Form::left_to_claude();
+        }
         let (thinking, mut output_config) = self.effort(sampling, &mut extra_body)?;
         if form.schema.is_some() {
             output_config = output_config.or_else(|| extra_body.remove("output_config"));
@@ -574,7 +577,7 @@ impl AnthropicClient {
             &mut api_messages,
             &returned,
         );
-        if thinking_back == ThinkingBack::LeftOut {
+        if without.thinking {
             thinking::take_out(&mut api_messages);
         }
 
@@ -673,26 +676,37 @@ impl AnthropicClient {
     /// what is needed to read it: what the reply answers, for the reasoning
     /// in it, and the tool call it stands for, if it does.
     ///
-    /// The service can refuse the thinking of earlier replies, for reasons
-    /// it alone knows. The request then goes out once more without any.
+    /// The service can refuse two things for reasons it alone knows: the
+    /// thinking of earlier replies, and a schema this client asks for in
+    /// place of a forced call. The request then goes out once more without
+    /// the one it refused.
     async fn send(
         &self,
         request: ClientRequest<'_>,
         stream: bool,
     ) -> Result<(reqwest::Response, thinking::Asked, Option<answer::Answer>), LLMError> {
-        let (body, mut asked, answer) = self.request_body(request, stream, ThinkingBack::Sent)?;
-        let error = match self.post(&body).await {
-            Ok(response) => return Ok((response, asked, answer)),
-            Err(error) => error,
-        };
-        let refused = thinking::refused(&error).filter(|_| thinking::any_in(&body.messages));
-        let Some(refused) = refused.map(str::to_string) else {
-            return Err(error);
-        };
-        asked.refused = Some(refused);
-        let (body, ..) = self.request_body(request, stream, ThinkingBack::LeftOut)?;
-        let response = self.post(&body).await?;
-        Ok((response, asked, answer))
+        let mut without = Without::default();
+        let mut refused = None;
+        // Each pass leaves out one thing more, so there are three at most.
+        loop {
+            let (body, mut asked, answer) = self.request_body(request, stream, without)?;
+            let error = match self.post(&body).await {
+                Ok(response) => {
+                    asked.refused = refused;
+                    return Ok((response, asked, answer));
+                }
+                Err(error) => error,
+            };
+            let thought = thinking::refused(&error).filter(|_| thinking::any_in(&body.messages));
+            if let Some(thought) = thought {
+                refused = Some(thought.to_string());
+                without.thinking = true;
+            } else if answer.is_some() && answer::too_complex(&error) {
+                without.schema = true;
+            } else {
+                return Err(error);
+            }
+        }
     }
 
     /// Posts `body`, and reads what the service says when it refuses it.
@@ -1064,13 +1078,16 @@ impl AnthropicClient {
     }
 }
 
-/// What a request does with the thinking of earlier replies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ThinkingBack {
-    /// It goes back, where what came before it is unchanged.
-    Sent,
-    /// None goes back: the service has just refused it.
-    LeftOut,
+/// What the service has just refused, so that the request goes out without
+/// it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Without {
+    /// The thinking of earlier replies. Otherwise it goes back, where what
+    /// came before it is unchanged.
+    thinking: bool,
+    /// The schema of a reply that stands for a forced call. A schema the
+    /// caller asked for is never left out.
+    schema: bool,
 }
 
 /// The parts of a request as [`ClientRequest`] carries them.
@@ -1455,7 +1472,7 @@ mod tests {
     fn wire_limit(config: ProviderConfig, request: ClientRequest<'_>) -> serde_json::Value {
         let client = AnthropicClient::new(config).unwrap();
         let (body, ..) = client
-            .request_body(request, false, ThinkingBack::Sent)
+            .request_body(request, false, Without::default())
             .unwrap();
         serde_json::to_value(&body).unwrap()["max_tokens"].clone()
     }
