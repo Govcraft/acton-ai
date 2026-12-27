@@ -20,7 +20,7 @@ use crate::cli::settings::keeper::SettingQuestion;
 use crate::conversation::Addition;
 use crate::conversation::EXIT_CONVERSATION_TOOL;
 use crate::input::{Goes, MessageQueue, Waiting};
-use crate::mention::Looking;
+use crate::mention::{Looking, ReadPaste};
 use crate::messages::TurnLifecycle;
 use crate::messages::{LLMStreamToolResult, ToolCall};
 use crate::policy::{Refused, ToolInvocation};
@@ -37,6 +37,7 @@ use super::text::{count, elapsed, truncate, width, Line, Tone};
 use super::viewer::{AllOf, Did, Kept, Viewer};
 use super::{question, settings_view, slash, tool_render, tool_view};
 
+mod drops;
 mod files;
 mod reopened;
 mod settings;
@@ -164,6 +165,8 @@ pub(crate) enum Effect {
     Settings(settings_view::Ask),
     /// Something for whoever lists the project's files.
     Files(Looking),
+    /// A paste for them to read: it may be a picture that was dropped.
+    ReadPaste(ReadPaste),
 }
 
 /// How a turn came to its end.
@@ -430,6 +433,8 @@ pub(crate) struct Screen {
     sources: Vec<Line>,
     /// The list of files to point at with `@`.
     files: FileList,
+    /// The pictures dropped on the window.
+    drops: drops::Drops,
     effects: Vec<Effect>,
 }
 
@@ -479,6 +484,7 @@ impl Screen {
             notes: Vec::new(),
             sources: Vec::new(),
             files: FileList::default(),
+            drops: drops::Drops::default(),
             effects: Vec::new(),
         }
     }
@@ -1437,8 +1443,10 @@ impl Screen {
         // A paste is never an answer to a question, and it is not typed
         // into a box that is not taking input.
         if self.takes_text() {
+            let (before, at) = (self.composer.text().to_string(), self.composer.cursor());
             self.composer.insert_str(text);
             self.look_for_files(false);
+            self.ask_about_paste(&before, at);
         }
     }
 
@@ -1456,6 +1464,7 @@ impl Screen {
         }
         let before = self.files.is_on().then(|| self.composer.text().to_string());
         self.press(key, at);
+        self.forget_drops();
         if let Some(before) = before {
             self.look_for_files(is_typing(key) && before != self.composer.text());
         }
@@ -1589,6 +1598,7 @@ impl Screen {
             KeyCode::Char('j') if control => self.composer.insert('\n'),
             KeyCode::Enter => self.enter(),
             KeyCode::Tab => self.complete(),
+            KeyCode::Char('z') if control => self.undo_drop(),
             KeyCode::Up => self.up(),
             KeyCode::Char('p') if control => self.up(),
             _ => self.edit(key),

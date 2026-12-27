@@ -14,6 +14,9 @@
 //!   were [`Attached`], those it names, then the text as written.
 //! - [`mention_of`] writes a file of the project as a mention, for one that
 //!   was dropped or chosen another way.
+//! - [`ReadPaste`] says whether a paste is the path of a picture, which is
+//!   what a terminal makes of one that is dropped on it, and [`PasteRead`]
+//!   puts a mention in its place.
 //!
 //! The list and the pictures keep to what the file tools may read, so a
 //! person isn't offered a file the model would then be refused.
@@ -44,6 +47,7 @@
 //!
 //! Only the path is sent. The model reads the file with its tools.
 
+mod dropped;
 mod files;
 mod picker;
 mod pictures;
@@ -51,6 +55,7 @@ mod rank;
 mod text;
 mod walk;
 
+pub use dropped::{PasteRead, ReadPaste};
 pub use files::{
     FilesFound, FindFiles, MessagePrepared, PrepareMessage, ProjectFiles, ProjectFilesConfig,
     StopFinding,

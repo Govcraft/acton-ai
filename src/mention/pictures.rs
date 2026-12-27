@@ -149,12 +149,14 @@ pub(super) fn looks_like_a_picture(path: &Path) -> bool {
 }
 
 /// The `attached` pictures, those `text` names, then the text as it is, and
-/// what was left out. Without a `reach` the text names nothing. Reads files,
-/// so not for a handler.
+/// what was left out. Without a `reach` the text names nothing. The text may
+/// name a file of `dropped` wherever it is. Reads files, so not for a
+/// handler.
 pub(super) fn prepare(
     reach: Option<&Reach>,
     text: &str,
     attached: &[Attached],
+    dropped: &HashSet<PathBuf>,
 ) -> (Content, Vec<LeftOut>) {
     let mut content = Content::new();
     let mut left_out = Vec::new();
@@ -191,7 +193,7 @@ pub(super) fn prepare(
         let Some((path, name)) = named else {
             continue;
         };
-        match read(reach, &path, &mut seen) {
+        match read(reach, dropped, &path, &mut seen) {
             Ok(Some(image)) => content.push_image(image.with_name(shown(&name))),
             Ok(None) => {}
             Err(why) => {
@@ -226,10 +228,15 @@ fn shown(name: &str) -> String {
 /// is refused, and what is read is what was allowed.
 fn read(
     reach: &Reach,
+    dropped: &HashSet<PathBuf>,
     path: &Path,
     seen: &mut HashSet<PathBuf>,
 ) -> Result<Option<Image>, WhyLeftOut> {
-    let allowed = || reach.validator().validate_file(path).map_err(refused);
+    let allowed = || match path.canonicalize() {
+        // The person chose this very file.
+        Ok(chosen) if dropped.contains(&chosen) => Ok(chosen),
+        _ => reach.validator().validate_file(path).map_err(refused),
+    };
     let canonical = allowed()?;
     if seen.contains(&canonical) {
         return Ok(None);

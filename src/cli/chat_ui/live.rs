@@ -48,7 +48,9 @@ use crate::facade::ActonAI;
 use crate::memory::{
     claims_a_change_it_did_not_make, note, note::Noted, ContextWindow, MEMORY_UNCHANGED_NOTE,
 };
-use crate::mention::{FilesFound, FindFiles, Looking, ProjectFiles, StopFinding};
+use crate::mention::{
+    FilesFound, FindFiles, Looking, PasteRead, ProjectFiles, ReadPaste, StopFinding,
+};
 use crate::messages::{
     Content, LLMStreamEnd, LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message,
     PlanUpdated, TurnLifecycle,
@@ -148,6 +150,8 @@ struct LiveScreen {
     /// What the screen has for them that is not sent yet. Only the newest
     /// question matters.
     to_find: Option<Looking>,
+    /// Pastes to ask it about.
+    to_read: Vec<ReadPaste>,
     /// Where the loop waits for the end of the person's running command.
     command_over: Option<mpsc::Sender<CommandEnded>>,
     /// Where the loop waits to hear about each instruction file on screen.
@@ -191,6 +195,7 @@ impl Default for LiveScreen {
             files: None,
             read_ahead: HashMap::new(),
             to_find: None,
+            to_read: Vec::new(),
             command_over: None,
             about_files: HashMap::new(),
             files_asked: 0,
@@ -212,6 +217,8 @@ struct Mail {
     lists: Vec<(OutboundEnvelope, ListProviderModels)>,
     /// What to ask whoever lists the project's files.
     find: Option<(ActorHandle, Looking)>,
+    /// Pastes to ask it about, and the envelope its answers come back in.
+    pastes: Option<(OutboundEnvelope, Vec<ReadPaste>)>,
     /// What the person sent, for the actor that keeps it.
     typed: Option<(ActorHandle, Vec<String>)>,
     /// What happened, for the actor that decides when to call the person
@@ -246,6 +253,11 @@ impl Mail {
                 }
                 Looking::Over => files.send(StopFinding).await,
                 _ => {}
+            }
+        }
+        if let Some((files, pastes)) = self.pastes {
+            for paste in pastes {
+                files.send(paste).await;
             }
         }
         for (keeper, ask) in self.asks {
@@ -316,6 +328,7 @@ impl LiveScreen {
                     self.to_ask.push(ask);
                 }
                 Effect::Files(looking) => self.to_find = Some(looking),
+                Effect::ReadPaste(paste) => self.to_read.push(paste),
             }
         }
         match self.screen.cover() {
@@ -367,12 +380,19 @@ impl LiveScreen {
             .filter(|_| !happened.is_empty())
             .map(|(attention, _)| (attention.clone(), happened));
         let find = self.files.clone().zip(self.to_find.take());
+        let pastes = std::mem::take(&mut self.to_read);
+        let files = self.files.as_ref().filter(|_| !pastes.is_empty());
+        let pastes = files.map(|files| {
+            let files = own.create_envelope(Some(files.reply_address()));
+            (files, pastes)
+        });
         let typed = std::mem::take(&mut self.typed);
         Mail {
             answers,
             asks,
             lists,
             find,
+            pastes,
             typed: self.writer.clone().zip(Some(typed)),
             happened,
         }
@@ -869,6 +889,13 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         let own = actor.handle().clone();
         let now = actor.model.clock.now();
         actor.model.screen.files_found(ctx.message().clone(), now);
+        Reply::pending(actor.model.mail(&own).send())
+    });
+    // What a paste stands for, when it may be a dropped picture.
+    screen.mutate_on::<PasteRead>(|actor, ctx| {
+        let own = actor.handle().clone();
+        let now = actor.model.clock.now();
+        actor.model.screen.paste_read(ctx.message(), now);
         Reply::pending(actor.model.mail(&own).send())
     });
     screen.mutate_on_sync::<TerminalLost>(|actor, _ctx| {
