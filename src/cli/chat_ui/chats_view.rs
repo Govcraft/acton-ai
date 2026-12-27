@@ -397,13 +397,17 @@ pub(crate) fn place_said(name: &str, place: &NewPlace) -> [String; 2] {
         Some(Sent::Unknown) | None => format!("{name} does not say where it was answered last."),
         Some(last) => format!("{name} was last answered by {}.", place_in_words(last)),
     };
-    let to = &place.answering;
     let goes = format!(
-        "It would now go to {} ({}), all of it, with your next message.",
-        place_in_words(&to.place),
-        make_safe(&to.model)
+        "It would now go to {}, all of it, with your next message.",
+        who_answers(place)
     );
     [was, goes]
+}
+
+/// Where the chat would go, and to which model.
+pub(crate) fn who_answers(place: &NewPlace) -> String {
+    let to = &place.answering;
+    format!("{} ({})", place_in_words(&to.place), make_safe(&to.model))
 }
 
 fn place_in_words(place: &Sent) -> String {

@@ -7,6 +7,7 @@
 
 use acton_reactive::prelude::*;
 
+use super::place::{self, who_answers};
 use super::{gone_provider, with_screen_note, AskedFor, ChatArgs, Listed};
 use crate::cli::chat_changes::ChatChanges;
 use crate::cli::chat_records::{Chat, ChatRecords};
@@ -29,7 +30,8 @@ use crate::memory::facts::window_holds_memory;
 use crate::memory::{MemoryTold, MemoryTools, ProjectMemoryConfig, ReleaseSession};
 use crate::providers::ProviderInfo;
 use crate::record::MemoryUse;
-use crate::session::open::OpenedChat;
+use crate::session::note::NewPlace;
+use crate::session::open::{OpenError, OpenedChat};
 use crate::session::row::Row;
 use std::sync::Arc;
 
@@ -87,6 +89,8 @@ pub(super) struct Open {
     pub(super) moved_note: Option<String>,
     /// What there is to say of the project's memory.
     pub(super) memory_note: Option<String>,
+    /// The new place the person agreed to when it was opened.
+    agreed: Option<NewPlace>,
 }
 
 impl Open {
@@ -125,6 +129,14 @@ pub(crate) struct Standing {
     pub(crate) providers: Vec<ProviderInfo>,
 }
 
+/// Who agreed to where a chat goes.
+pub(super) enum Word {
+    /// The person, to this place, or with nothing there was to ask.
+    Person(Option<NewPlace>),
+    /// Nobody could be asked.
+    Nobody,
+}
+
 /// What a chat takes over from the one before it in this command.
 #[derive(Clone)]
 pub(super) struct Before {
@@ -154,6 +166,22 @@ impl Going {
             provider.is_default = provider.name == default;
         }
         Standing { default, providers }
+    }
+
+    /// Where `opened` would go with its next message, when that is somebody
+    /// new.
+    ///
+    /// # Errors
+    ///
+    /// When the store cannot say where the chat went last.
+    pub(super) async fn new_place(
+        &self,
+        opened: &OpenedChat,
+        store: &ActorHandle,
+        standing: &Standing,
+    ) -> Result<Option<NewPlace>, OpenError> {
+        let own = self.own(opened);
+        opened.new_place(store, &own, &standing.providers).await
     }
 
     /// The settings of `opened`, under this command's flags.
@@ -262,9 +290,9 @@ impl Making<'_> {
     /// Makes what `opened` needs to go on. `source` is where the session's
     /// name came from, for `/settings`.
     ///
-    /// `before` is what goes on from the chat before this one, when the
-    /// person changed to it from there. They have agreed to where it goes
-    /// then.
+    /// `word` is what the person said to where the chat goes from here.
+    /// `before` is what goes on from the chat before this one, when they
+    /// changed to it from there.
     ///
     /// # Errors
     ///
@@ -274,10 +302,29 @@ impl Making<'_> {
         &self,
         opened: OpenedChat,
         source: Source,
+        word: Word,
         before: Option<Before>,
     ) -> Result<Open, CliError> {
+        // Where the chat goes is read once, here. What was asked before is
+        // held against it: the configuration can have changed since.
         let standing = self.going.standing().await;
-        let settled = self.going.settle(&opened, &standing, before.is_some())?;
+        let (by_a_person, agreed) = match word {
+            Word::Person(agreed) => (true, agreed),
+            Word::Nobody => (false, None),
+        };
+        let settled = self.going.settle(&opened, &standing, by_a_person)?;
+        let place = self.going.new_place(&opened, self.store, &standing).await;
+        if let Some(place) = place.map_err(chat_session::not_opened)? {
+            let known = agreed.as_ref();
+            if !by_a_person {
+                place::refuse(&opened.session.name, &place)?;
+            } else if !known.is_some_and(|then| place.is_settled_by(then)) {
+                return Err(CliError::configuration(format!(
+                    "it would now go to {}, which you were not asked about. Nothing was sent.",
+                    who_answers(&place)
+                )));
+            }
+        }
         let (keeper, recorded_by) = match before {
             Some(before) => (before.keeper, before.recorded_by),
             None => (None, None),
@@ -350,12 +397,13 @@ impl Making<'_> {
             rows,
             moved_note: settled.moved_note,
             memory_note,
+            agreed,
         })
     }
 
     /// Makes what `chat` needs, which the person changed to from the chat
-    /// `left`. That one is closed. When it cannot be done they are put back
-    /// into it, with the reason.
+    /// `left` and agreed to have go to `place`. The one they left is closed.
+    /// When it cannot be done they are put back into it, with the reason.
     ///
     /// Returns the chat they are in, how it came to be, and that reason.
     ///
@@ -365,25 +413,40 @@ impl Making<'_> {
     pub(super) async fn change_to(
         &self,
         chat: OpenedChat,
-        left: &str,
+        place: Option<NewPlace>,
+        left: &Open,
         before: Before,
     ) -> Result<(Open, &'static str, Option<String>), CliError> {
         let source = || Source::Because("you changed to it".to_string());
         let origin = if chat.created { "created" } else { "resumed" };
         let name = chat.session.name.clone();
-        let error = match self.open(chat, source(), Some(before.clone())).await {
+        let word = Word::Person(place);
+        let first = match self.open(chat, source(), word, Some(before.clone())).await {
             Ok(open) => return Ok((open, origin, None)),
             Err(error) => error,
         };
-        let why = format!("You are still in '{left}'. '{name}' was not opened: {error}");
-        let _ = self.store.ask(ReleaseSession { name }).await;
+        let release = ReleaseSession { name: name.clone() };
+        let _ = self.store.ask(release).await;
+        let left_name = &left.opened.session.name;
         let choice = SessionChoice::Named {
-            name: left.to_string(),
+            name: left_name.clone(),
             create_if_missing: false,
         };
-        let back = chat_session::open(self.store, &choice, self.project, "").await?;
-        let open = self.open(back, source(), Some(before)).await?;
-        Ok((open, "resumed", Some(why)))
+        let back = async {
+            let back = chat_session::open(self.store, &choice, self.project, "").await?;
+            let word = Word::Person(left.agreed.clone());
+            self.open(back, source(), word, Some(before)).await
+        };
+        let why = format!("'{name}' was not opened: {first}");
+        match back.await {
+            Ok(open) => {
+                let why = format!("You are still in '{left_name}'. {why}");
+                Ok((open, "resumed", Some(why)))
+            }
+            Err(error) => Err(CliError::request(format!(
+                "{why}\n'{left_name}', which you left for it, was not opened again: {error}"
+            ))),
+        }
     }
 
     /// Opens the session again after it went back, with what the chat had
