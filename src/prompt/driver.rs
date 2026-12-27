@@ -443,6 +443,12 @@ impl TurnDriver {
             max_tokens: reply_limit.map(|limit| u32::try_from(limit).unwrap_or(u32::MAX)),
             // A kept call is named once, as it arrives, and never again.
             own_call_ids: self.keeps_rounds,
+            // Of the limits the turn began with, which its history is cut to.
+            context_window: self
+                .limits
+                .get(name)
+                .and_then(|limits| limits.context_window_tokens)
+                .and_then(|tokens| usize::try_from(tokens).ok()),
         };
 
         // With a budget that keeps a ledger, the most this request can cost

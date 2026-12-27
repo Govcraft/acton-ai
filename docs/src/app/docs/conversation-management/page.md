@@ -902,7 +902,7 @@ What your code fixed does not follow: a window given to `ActonAIBuilder::context
 
 A provider's server is asked about the new size only when nothing known answers the question: a setting that fixed the size was taken away and the server was never asked, or the server loads the model with the window, as Ollama does. It is asked from a task, one question a provider at a time, and the old window stays in use until the answer is there. A size set while the server is still answering for another is asked for next, so the provider and the runtime end on the size set last. When the server says the model cannot have the size, the window stays as it was and `WindowKept` is broadcast with the server's reason. The setting stays as it was saved, and the next launch refuses it.
 
-One case is not covered. A provider whose server takes the window on each request names its new size from its next request, also on a turn that started before the change. That turn still cuts its history to the window it started with, so when the window is made smaller while it runs, its later rounds can be cut by the server instead, without a word. Change the window of such a provider between turns.
+A provider whose server takes the window on each request, as Ollama does, goes on naming the size a turn started with until that turn ends. The server can then load the model a second time, once for the rest of the turn and once for the next one. A request that a rate limit sends to the provider's `fallback_model` names that model's current size.
 
 ```rust
 #[acton_actor]

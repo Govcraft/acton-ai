@@ -143,6 +143,17 @@ pub struct LLMRequest {
     /// passes the provider's ids on.
     #[serde(default)]
     pub own_call_ids: bool,
+    /// The size of the context window the turn began with, in tokens.
+    ///
+    /// For a provider whose server loads the model with the window each
+    /// request names, as Ollama does. The history was cut to this size, so
+    /// a request that named a smaller one, set while the turn runs, would
+    /// lose its beginning at the server without a word. A size the provider
+    /// never had is ignored. So is any size where a provider names none, and
+    /// on a request that goes to its fallback model. `None` (the default)
+    /// names the provider's current one.
+    #[serde(default)]
+    pub context_window: Option<usize>,
 }
 
 /// Asks a provider to stop working on one request.
@@ -186,6 +197,7 @@ impl LLMRequest {
             tool_choice: None,
             max_tokens: None,
             own_call_ids: false,
+            context_window: None,
         }
     }
 
@@ -215,6 +227,7 @@ impl LLMRequest {
             tool_choice: None,
             max_tokens: None,
             own_call_ids: false,
+            context_window: None,
         }
     }
 
@@ -267,6 +280,7 @@ pub struct LLMRequestBuilder {
     tool_choice: Option<ToolChoice>,
     max_tokens: Option<u32>,
     own_call_ids: bool,
+    context_window: Option<usize>,
 }
 
 impl LLMRequestBuilder {
@@ -374,6 +388,16 @@ impl LLMRequestBuilder {
         self
     }
 
+    /// Has a server that loads the model with the window each request names
+    /// use one of `tokens` again, which the provider had before.
+    ///
+    /// See [`LLMRequest::context_window`].
+    #[must_use]
+    pub const fn context_window(mut self, tokens: usize) -> Self {
+        self.context_window = Some(tokens);
+        self
+    }
+
     /// Builds the LLM request.
     ///
     /// IDs are auto-generated if not explicitly set.
@@ -388,6 +412,7 @@ impl LLMRequestBuilder {
             tool_choice: self.tool_choice,
             max_tokens: self.max_tokens,
             own_call_ids: self.own_call_ids,
+            context_window: self.context_window,
         }
     }
 }
