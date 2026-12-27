@@ -7,7 +7,7 @@ mod terminal;
 use mock_llm::{tool_results, MockServer, Round};
 use serde_json::json;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use terminal::{at_a_prompt, fill_the_disk, words, Then};
 
@@ -130,6 +130,35 @@ async fn ctrl_c_stops_the_turn_and_retry_takes_it_up_after_the_chat_was_left() {
     assert_eq!(requests.len(), 2, "opening the chat sends nothing");
     let sent = requests[1]["messages"].to_string();
     assert_eq!(sent.matches("count for me").count(), 1, "{sent}");
+}
+
+/// The signal can come while a question is up. The question goes, its call
+/// is not made, and the person has the prompt again.
+#[tokio::test]
+async fn ctrl_c_at_a_question_takes_it_down_and_stops_the_turn() {
+    let write = json!({ "path": "made.txt", "content": "made" });
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "write_file", write),
+        Round::text("Not for anyone."),
+    ])
+    .await;
+    let dir = project(&server);
+    let began = Instant::now();
+    let drawn = at_a_prompt(
+        chat(dir.path()),
+        &[
+            (&[PROMPT], Then::Enter("make a file")),
+            (&["Allow write_file?", "say why"], Then::Interrupt),
+            (&["canceled", PROMPT], Then::Enter("/exit")),
+        ],
+    )
+    .await;
+    assert!(!words(&drawn).contains("Not for anyone."), "{drawn}");
+    assert!(!dir.path().join("made.txt").exists());
+    // A question that stays up is waited for until a request gives up,
+    // which is after half a minute.
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(25), "it took {took:?}");
 }
 
 #[tokio::test]
