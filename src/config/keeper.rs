@@ -473,6 +473,8 @@ pub(crate) struct ConfigKeeper {
     /// What the configuration says now, as the text of a TOML file with
     /// no credential in it. A change is tried on this text first.
     text: String,
+    /// The same as the runtime started with it.
+    launched: String,
     entries: Vec<Setting>,
     /// Changes that arrived while one was being written, oldest first.
     /// A change a person confirmed carries what it was judged against.
@@ -648,6 +650,7 @@ impl ConfigKeeper {
         // lists nothing rather than something wrong.
         let text = toml::to_string(&kept.shown).unwrap_or_default();
         keeper.model.entries = entries(&text);
+        keeper.model.launched.clone_from(&text);
         keeper.model.text = text;
         keeper.model.save_to = kept.save_to.or_else(|| kept.file.clone());
         keeper.model.file = kept.file;
@@ -685,7 +688,7 @@ impl ConfigKeeper {
         keeper.mutate_on::<ReadConfig>(|actor, ctx| {
             let reply = ctx.reply_envelope();
             let now = ConfigNow {
-                config: Arc::new(crate::config::from_str(&actor.model.text).unwrap_or_default()),
+                config: Arc::new(actor.model.in_force()),
                 file: actor.model.file.clone(),
             };
             Reply::pending(async move { reply.send(now).await })
@@ -1009,6 +1012,29 @@ impl ConfigKeeper {
                 written: Arc::new(file),
             },
         }))
+    }
+
+    /// The configuration this runtime runs on: what it started with, and
+    /// what it holds now of the settings that an actor
+    /// [follows](Self::follows). A change to any other is held for the next
+    /// start and is in force nowhere yet.
+    fn in_force(&self) -> ActonAIConfig {
+        let table = |text: &str| text.parse::<toml::Table>().unwrap_or_default();
+        let (launched, held) = (table(&self.launched), table(&self.text));
+        let edits: Vec<Edit> = list::differences(&launched, &held)
+            .into_iter()
+            .filter(|key| self.follows(&as_listed(key.clone())))
+            .flat_map(|key| {
+                let (was, is) = (list::lookup(&launched, &key), list::lookup(&held, &key));
+                moves_under(&key, was, is)
+            })
+            .flat_map(|change| change.edits())
+            .collect();
+        config_file::edited(&self.launched, &edits)
+            .ok()
+            .and_then(|text| crate::config::from_str(&text).ok())
+            .or_else(|| crate::config::from_str(&self.launched).ok())
+            .unwrap_or_default()
     }
 
     /// Whether an actor of this runtime takes a new value of `key` while
@@ -1402,7 +1428,7 @@ pub(crate) struct ConfigHeld {
     pub(crate) after: Arc<ActonAIConfig>,
 }
 
-/// Asks the keeper for the configuration it holds, for a record of what a
+/// Asks the keeper for the configuration in force, for a record of what a
 /// turn ran under. Holds no credential.
 #[acton_message]
 pub(crate) struct ReadConfig;
@@ -3185,6 +3211,47 @@ plan = 1000
             "{confirmed:?}"
         );
         assert_eq!(std::fs::read_to_string(&file).expect("read"), edited);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// A record says what was in force. A setting an actor follows is, from
+    /// the change on; one that waits for the next start is not, saved or
+    /// not, and not when it is changed together with one that is.
+    #[tokio::test]
+    async fn what_waits_for_the_next_start_is_not_in_force() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, _file, _hears) = following(&mut runtime, folder.path(), FOLLOWED).await;
+        let local = |name: &str, value: toml::Value| {
+            SettingChange::set(["providers", "local", name], value)
+        };
+        save(
+            &keeper,
+            [
+                local("model", "gemma-next".into()),
+                local("base_url", "http://127.0.0.1:2/v1".into()),
+                local("context_window_tokens", 16_384.into()),
+            ],
+        )
+        .await;
+        let for_now = ChangeSettings::for_this_run(
+            [
+                local("temperature", 0.2.into()),
+                local("model", "gemma-other".into()),
+            ],
+            Caller::Person,
+        );
+        keeper.ask(for_now).await.expect("answered");
+
+        let now = keeper.ask(ReadConfig).await.expect("answered").config;
+        let provider = &now.providers["local"];
+        assert_eq!(provider.context_window_tokens, Some(16_384));
+        assert_eq!(provider.temperature, Some(0.2));
+        assert_eq!(provider.model, "gemma");
+        assert_eq!(provider.base_url.as_deref(), Some("http://127.0.0.1:1/v1"));
+        // The rest is as it was launched.
+        assert_eq!(now.providers["plan"].model, "other");
+        assert_eq!(now.budget.as_ref().expect("a budget").total_usd, Some(5.0));
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 

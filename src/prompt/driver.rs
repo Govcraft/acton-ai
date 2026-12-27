@@ -23,6 +23,7 @@ use crate::telemetry::metrics;
 use crate::telemetry::spans::TurnSpan;
 use crate::types::{AgentId, ConversationId, CorrelationId, TurnId};
 use acton_reactive::prelude::*;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -62,6 +63,9 @@ pub(super) struct TurnDriver {
     pub(super) resumed: bool,
     /// The caller's full record of the turn, when it asked for one.
     pub(super) recorder: Option<crate::record::RunRecorder>,
+    /// The limits the turn started with, for its record: what it holds each
+    /// provider it can go to.
+    pub(super) limits: HashMap<String, crate::record::RoundLimits>,
     /// Where the turn says what its tool work leaves for a history.
     pub(super) kept: Option<super::kept::Keeper>,
     /// The agent running the turn and the call that delegated it, if any.
@@ -394,7 +398,11 @@ impl TurnDriver {
                     self.turn_id.to_string(),
                     crate::record::Attempt {
                         provider: name.to_string(),
+                        instead_of: Some(&self.candidates[0].0)
+                            .filter(|own| *own != name)
+                            .cloned(),
                         dispatch,
+                        limits: self.limits[name],
                     },
                     &request,
                     messages,
