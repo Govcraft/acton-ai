@@ -32,11 +32,17 @@
 //! let wait = Duration::from_secs(2);
 //! let given = files.ask_with_timeout(InForceNow, wait).await;
 //! let given = given.map(|said| said.in_force).unwrap_or_default();
+//! if !given.news.is_empty() {
+//!     tell_the_person(&given.news);
+//!     files.send(LeftOutTold { news: given.news.clone() }).await;
+//! }
 //! conversation.set_system_prompt(given.after("Be brief.")).await;
 //! let options = TurnOptions::new().context_sources(given.sources);
 //! ```
 
-use super::state::{Effect, Event, Found, InForce, InstructionsState, InstructionsView, NotKept};
+use super::state::{
+    Effect, Event, Found, InForce, InstructionsState, InstructionsView, LeftOutNews, NotKept,
+};
 use super::{AgentInstructions, InstructionScope};
 use crate::agreements::{Answer, CheckAgreement, FileShown, RecordAnswer};
 use acton_reactive::prelude::runtime::sync::{watch, CancellationToken};
@@ -112,13 +118,36 @@ impl Request for AnswerAbout {
     type Response = AnswerTaken;
 }
 
-/// The person wants to be asked again about a file they left out. It then
-/// has [`Standing::Again`](super::Standing::Again), and stays out until they
-/// say otherwise.
+/// The person wants to be asked again about a file they left out or
+/// [put off](DecideLater). One they left out then has
+/// [`Standing::Again`](super::Standing::Again), and stays out until they say
+/// otherwise.
 #[acton_message]
 pub struct AskAgain {
     /// The file.
     pub shown: FileShown,
+}
+
+/// The person wants to decide about a file later. It stays out, and this
+/// chat does not ask about it again until it changes, they answer, or they
+/// want to be [asked again](AskAgain). The next chat asks.
+///
+/// A file they answered about before stays as they answered.
+#[acton_message]
+pub struct DecideLater {
+    /// The file, as they were shown it.
+    pub shown: FileShown,
+}
+
+/// The person was told of files that cannot be used, so that it is not
+/// [news](InForce::news) any more.
+///
+/// It is news again when a file that was fine for a time cannot be used once
+/// more, or for another reason.
+#[acton_message]
+pub struct LeftOutTold {
+    /// What they were told.
+    pub news: LeftOutNews,
 }
 
 /// The files, or where one stands, are not as they were. Sent to the actors
@@ -277,8 +306,9 @@ impl InstructionFiles {
     ///     .await?;
     /// ```
     ///
-    /// Nothing is carried from one incarnation to the next: the files and
-    /// the answers are both on disk.
+    /// The files and the answers are both on disk. What the person put off
+    /// and what they were told is not, so after a restart they are asked and
+    /// told once more.
     pub fn configure(files: &mut ManagedActor<Idle, Self>, config: &InstructionFilesConfig) {
         files.model.chat = Some(config.clone());
 
@@ -306,6 +336,12 @@ impl InstructionFiles {
         });
         files.mutate_on::<AskAgain>(|actor, ctx| {
             advance(actor, Event::AskAgain(ctx.message().shown.clone()))
+        });
+        files.mutate_on::<DecideLater>(|actor, ctx| {
+            advance(actor, Event::PutOff(ctx.message().shown.clone()))
+        });
+        files.mutate_on::<LeftOutTold>(|actor, ctx| {
+            advance(actor, Event::Told(ctx.message().news.clone()))
         });
         files.mutate_on::<Looked>(|actor, ctx| {
             let Looked { look, found } = ctx.message().clone();
@@ -684,6 +720,30 @@ mod tests {
         assert_eq!(view.next().map(|f| f.standing), Some(Standing::Again));
         let shown = panel.ask(Shown).await.expect("an answer").0;
         assert_eq!(shown.last(), Some(&view));
+        place.runtime.shutdown_all().await.expect("it stops");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deciding_later_and_what_was_told_count_for_the_next_message() {
+        let mut place = place("Theirs.").await;
+        let inner = place.folder.path().join("project/app");
+        std::fs::create_dir_all(inner.join("AGENTS.md")).expect("a folder in its place");
+        let config = place.config().for_folder(&inner);
+        let files = InstructionFiles::start(&mut place.runtime, config).await;
+        let given = in_force(&files).await;
+        assert_eq!((given.waiting.len(), given.news.files.len()), (1, 1));
+
+        let shown = given.waiting[0].clone();
+        files.send(DecideLater { shown }).await;
+        files.send(LeftOutTold { news: given.news }).await;
+
+        let given = in_force(&files).await;
+        assert!(given.waiting.is_empty() && given.news.is_empty());
+        // Another chat asks and tells for itself.
+        let config = place.config().for_folder(&inner);
+        let next = InstructionFiles::start(&mut place.runtime, config).await;
+        let given = in_force(&next).await;
+        assert_eq!((given.waiting.len(), given.news.files.len()), (1, 1));
         place.runtime.shutdown_all().await.expect("it stops");
     }
 

@@ -63,6 +63,38 @@ pub struct InstructionFile {
     pub text: Arc<str>,
     /// Where it stands.
     pub standing: Standing,
+    /// Whether the person wants to decide about it later. This chat then
+    /// does not ask about it, unless it changes or they
+    /// [want to be asked](super::AskAgain).
+    pub put_off: bool,
+}
+
+impl InstructionFile {
+    /// Whether the person is to be asked about it now.
+    #[must_use]
+    pub const fn asks(&self) -> bool {
+        self.standing.asks() && !self.put_off
+    }
+}
+
+/// What the person has not been told yet of files that are there and cannot
+/// be used. Say it, and then send it back in a
+/// [`LeftOutTold`](super::LeftOutTold). Until then it is news each time.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LeftOutNews {
+    /// The files, each with the reason.
+    pub files: Vec<LeftOutInstructions>,
+    /// Why no file could be looked at, when that is so.
+    pub trouble: Option<Arc<str>>,
+}
+
+impl LeftOutNews {
+    /// Whether there is nothing to say.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.trouble.is_none()
+    }
 }
 
 /// What a front end is shown of the files.
@@ -75,6 +107,8 @@ pub struct InstructionsView {
     pub files: Arc<[InstructionFile]>,
     /// The files that are there and cannot be used.
     pub left_out: Arc<[LeftOutInstructions]>,
+    /// What of that the person was not told yet.
+    pub news: LeftOutNews,
     /// What went wrong.
     pub trouble: Option<Arc<str>>,
     /// Whether an answer is being kept just now.
@@ -82,9 +116,10 @@ pub struct InstructionsView {
 }
 
 impl InstructionsView {
-    /// The files the person is asked about.
+    /// The files the person is asked about. Those they put off are not among
+    /// them.
     pub fn asking(&self) -> impl Iterator<Item = &InstructionFile> {
-        self.files.iter().filter(|file| file.standing.asks())
+        self.files.iter().filter(|file| file.asks())
     }
 
     /// The file to ask about now: one the person wants to look at again,
@@ -109,7 +144,10 @@ pub struct InForce {
     /// [`TurnOptions::context_sources`](crate::conversation::TurnOptions::context_sources).
     pub sources: Vec<ContextSource>,
     /// The files that are not in it because the person is yet to be asked.
+    /// Those they put off are not in it either, and are not named here.
     pub waiting: Vec<FileShown>,
+    /// What the person was not told yet of files that cannot be used.
+    pub news: LeftOutNews,
 }
 
 impl InForce {
@@ -182,8 +220,13 @@ pub(super) enum Event {
     },
     /// The answer is kept, or why it is not.
     Kept(Result<(), Arc<str>>),
-    /// The person wants to be asked again about a file they left out.
+    /// The person wants to be asked again about a file they left out or put
+    /// off.
     AskAgain(FileShown),
+    /// The person wants to decide about a file later.
+    PutOff(FileShown),
+    /// The person was told this.
+    Told(LeftOutNews),
 }
 
 /// Why an answer is not kept.
@@ -238,6 +281,11 @@ pub(super) struct InstructionsState {
     found: Found,
     /// The files the person wants to look at again.
     again: Vec<FileShown>,
+    /// The files the person wants to decide about later.
+    put_off: Vec<FileShown>,
+    /// What the person was told of files that cannot be used, as far as it
+    /// is still so.
+    told: LeftOutNews,
     /// The number of the latest look that was asked for.
     asked: u64,
     /// The number of the latest look that came back.
@@ -300,6 +348,7 @@ impl InstructionsState {
                 let told = match kept {
                     Ok(()) => {
                         self.again.retain(|shown| *shown != given.shown);
+                        self.put_off.retain(|shown| *shown != given.shown);
                         self.unkept = None;
                         // The look that follows shows the answer.
                         Effect::ToldKept {
@@ -324,9 +373,24 @@ impl InstructionsState {
                 effects
             }
             Event::AskAgain(shown) => {
+                self.put_off.retain(|file| *file != shown);
                 if !self.again.contains(&shown) {
                     self.again.push(shown);
                 }
+                Vec::new()
+            }
+            Event::PutOff(shown) => {
+                // One they had left out is left out as before.
+                self.again.retain(|file| *file != shown);
+                if !self.put_off.contains(&shown) {
+                    self.put_off.push(shown);
+                }
+                Vec::new()
+            }
+            Event::Told(news) => {
+                self.told.files.extend(news.files);
+                self.told.trouble = news.trouble.or_else(|| self.told.trouble.take());
+                self.forget_what_is_over();
                 Vec::new()
             }
         }
@@ -378,6 +442,42 @@ impl InstructionsState {
         let layers = self.found.layers();
         self.again
             .retain(|shown| layers.iter().any(|layer| FileShown::from(layer) == *shown));
+        self.forget_what_is_over();
+    }
+
+    /// The files that are there and cannot be used.
+    fn left_out(&self) -> &[LeftOutInstructions] {
+        let read = self.found.read.as_ref();
+        read.map_or(&[], AgentInstructions::left_out)
+    }
+
+    /// What the person was told counts for as long as it is so. When it
+    /// comes back, it is news.
+    fn forget_what_is_over(&mut self) {
+        let mut told = std::mem::take(&mut self.told);
+        told.trouble = told.trouble.filter(|why| Some(why) == self.unseen.as_ref());
+        // With no look at the files, nobody knows whether it is over.
+        if self.unseen.is_none() {
+            let now = self.left_out();
+            told.files = now
+                .iter()
+                .filter(|file| told.files.contains(file))
+                .cloned()
+                .collect();
+        }
+        self.told = told;
+    }
+
+    /// What the person was not told yet.
+    fn news(&self) -> LeftOutNews {
+        let untold = |file: &&LeftOutInstructions| !self.told.files.contains(file);
+        LeftOutNews {
+            files: self.left_out().iter().filter(untold).cloned().collect(),
+            trouble: self
+                .unseen
+                .clone()
+                .filter(|why| Some(why) != self.told.trouble.as_ref()),
+        }
     }
 
     /// The number a look has to have for somebody who wants one now.
@@ -396,7 +496,10 @@ impl InstructionsState {
     #[must_use]
     pub fn in_force(&self) -> InForce {
         let Some(read) = self.found.read.clone() else {
-            return InForce::default();
+            return InForce {
+                news: self.news(),
+                ..InForce::default()
+            };
         };
         let kept = read.keeping(|layer| self.found.standing(layer).in_force());
         InForce {
@@ -407,6 +510,7 @@ impl InstructionsState {
                 .asking()
                 .map(|file| file.shown.clone())
                 .collect(),
+            news: self.news(),
         }
     }
 
@@ -422,6 +526,7 @@ impl InstructionsState {
                 standing => standing,
             };
             InstructionFile {
+                put_off: standing.asks() && self.put_off.contains(&shown),
                 shown,
                 text: Arc::from(layer.content.as_str()),
                 standing,
@@ -435,12 +540,8 @@ impl InstructionsState {
         InstructionsView {
             looked: self.taken > 0,
             files: files.collect(),
-            left_out: self
-                .found
-                .read
-                .as_ref()
-                .map_or(&[][..], AgentInstructions::left_out)
-                .into(),
+            left_out: self.left_out().into(),
+            news: self.news(),
             trouble: self
                 .unkept
                 .clone()
@@ -807,8 +908,93 @@ mod tests {
             found: Err(Arc::from("the folder is gone")),
         });
 
-        assert_eq!(state.in_force(), InForce::default());
+        let given = state.in_force();
+        assert!(given.fragment.is_empty() && given.sources.is_empty());
+        assert_eq!(given.news.trouble.as_deref(), Some("the folder is gone"));
         assert_eq!(state.view().trouble.as_deref(), Some("the folder is gone"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_put_off_is_asked_about_again_once_it_changes_or_the_person_wants_to() -> Outcome {
+        let folder = tempfile::tempdir()?;
+        let never = || Ok(AgreementState::NeverAsked);
+        let look_at = |state: &mut InstructionsState, text: &str, said| -> Outcome {
+            let Some(Effect::Look(look)) = state.apply(Event::LookWanted).pop() else {
+                return Err("no look".into());
+            };
+            state.apply(looked(look, found(project(folder.path(), text)?, said)));
+            Ok(())
+        };
+        let mut state = InstructionsState::default();
+        look_at(&mut state, "Theirs.", never())?;
+        let shown = state.view().files[0].shown.clone();
+
+        state.apply(Event::PutOff(shown.clone()));
+        look_at(&mut state, "Theirs.", never())?;
+        let file = state.view().files[0].clone();
+        assert!(file.put_off && file.standing == Standing::New);
+        assert_eq!(state.view().next(), None);
+        assert!(state.in_force().waiting.is_empty());
+        assert!(!state.in_force().fragment.contains("Theirs."));
+
+        look_at(&mut state, "Theirs, and more.", never())?;
+        assert!(state.view().next().is_some());
+        look_at(&mut state, "Theirs.", never())?;
+        assert_eq!(state.view().next(), None);
+        state.apply(Event::AskAgain(shown.clone()));
+        assert!(state.view().next().is_some());
+
+        // One they had answered about stays as they answered.
+        look_at(
+            &mut state,
+            "Theirs.",
+            Ok(AgreementState::Answered(Answer::LeaveOut)),
+        )?;
+        assert_eq!(standings(&state)[0], Standing::Again);
+        state.apply(Event::PutOff(shown));
+        let file = state.view().files[0].clone();
+        assert_eq!(file.standing, Standing::Answered(Answer::LeaveOut));
+        assert!(!file.put_off);
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_used_is_news_until_told_and_when_it_comes_back() -> Outcome {
+        let folder = tempfile::tempdir()?;
+        let read = |text: &str| -> Result<Found, Box<dyn std::error::Error>> {
+            let read = project(folder.path(), text)?;
+            Ok(found(read, Ok(AgreementState::NeverAsked)))
+        };
+        let too_large = "x".repeat(usize::try_from(super::super::MAX_INSTRUCTION_FILE_BYTES)? + 1);
+        let mut state = InstructionsState::default();
+        state.apply(looked(1, read(&too_large)?));
+
+        let news = state.in_force().news;
+        assert_eq!(news.files.len(), 1);
+        assert_eq!(state.view().news, news);
+        state.apply(Event::Told(news.clone()));
+        assert!(state.in_force().news.is_empty());
+
+        // A look that fails is news of its own, and no word on the file.
+        let failed = |look| Event::Looked {
+            look,
+            found: Err(Arc::from("no such folder")),
+        };
+        state.apply(failed(2));
+        let trouble = state.in_force().news;
+        assert_eq!(trouble.trouble.as_deref(), Some("no such folder"));
+        assert!(trouble.files.is_empty());
+        state.apply(Event::Told(trouble));
+        state.apply(failed(3));
+        assert!(state.in_force().news.is_empty());
+
+        state.apply(looked(4, read(&too_large)?));
+        assert!(state.in_force().news.is_empty());
+        assert_eq!(state.view().left_out.len(), 1);
+        state.apply(looked(5, read("Fine.")?));
+        state.apply(looked(6, read(&too_large)?));
+        assert_eq!(state.in_force().news, news);
         Ok(())
     }
 }
