@@ -201,7 +201,7 @@ async fn a_chat_that_would_go_to_somebody_new_is_asked_about() {
     .await;
     // Another provider answers by now, in a chat that has none of its own.
     configure(&server, &dir, "far", FAR);
-    let drawn = on_a_terminal(
+    let drawn = at_a_prompt(
         chat(&dir, "pinned", "other"),
         &[
             (&["Message the model"], Then::Enter("/sessions saved")),
@@ -209,7 +209,8 @@ async fn a_chat_that_would_go_to_somebody_new_is_asked_about() {
                 &["was last answered on this machine", "far.example.com"],
                 ESC,
             ),
-            (&["esc stays here"], Then::Enter("/sessions saved ")),
+            // The question is gone. It takes the keys as long as it is there.
+            (&["Message the model"], Then::Enter("/sessions saved ")),
             (&["enter opens it"], ENTER),
             (&["resumed", "Near answer."], CTRL_D),
         ],
