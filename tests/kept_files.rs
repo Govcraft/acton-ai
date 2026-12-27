@@ -876,6 +876,102 @@ async fn somebody_elses_change_stays_theirs_when_a_going_back_restores_it() {
     }
 }
 
+/// Three turns: one makes `a.txt`, one changes it and makes `b.txt`, and one
+/// changes it again and makes `c.txt`.
+async fn three_turns() -> (Fixture, Chat, [TurnId; 3]) {
+    let fixture = Fixture::new(vec![
+        write("a.txt", "one"),
+        done(),
+        write("a.txt", "two"),
+        write("b.txt", "new"),
+        done(),
+        write("a.txt", "three"),
+        write("c.txt", "newer"),
+        done(),
+    ])
+    .await;
+    let chat = fixture.chat().await;
+    let turns = [chat.turn().await, chat.turn().await, chat.turn().await];
+    (fixture, chat, turns)
+}
+
+/// After going back far, a person can go to a later message. The files are
+/// then as they were before that one, and what the first going back did is
+/// nobody else's change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_going_back_can_be_to_a_later_turn() {
+    let (fixture, chat, [_, second, third]) = three_turns().await;
+    let [a, b] = [fixture.file("a.txt"), fixture.file("b.txt")];
+    chat.put_back(chat.before(&second)).await;
+    assert_eq!(fixture.read("a.txt").as_deref(), Some("one"));
+    assert_eq!(fixture.read("b.txt"), None);
+
+    let promised = chat.changes().await[2].with_later.clone();
+    let promised: Vec<_> = promised
+        .into_iter()
+        .map(|file| (file.path, file.now))
+        .collect();
+    let restored = chat.put_back(chat.before(&third)).await;
+
+    let expected = [(a, FileNow::AsLeft), (b, FileNow::AsLeft)];
+    assert_eq!(paths(&restored), expected, "{restored:?}");
+    assert_eq!(promised, expected);
+    assert_eq!(fixture.read("a.txt").as_deref(), Some("two"));
+    assert_eq!(fixture.read("b.txt").as_deref(), Some("new"));
+    assert_eq!(fixture.read("c.txt"), None);
+
+    // And back to the earlier one, and all of it undone, step by step.
+    let far = chat.put_back(chat.before(&second)).await;
+    assert_eq!(paths(&far), expected, "{far:?}");
+    for (back, a) in [(far, "two"), (restored, "one")] {
+        let undone = chat
+            .put_back(chat.before(&back.undo.expect("it went back")))
+            .await;
+        assert!(undone.left.is_empty(), "{undone:?}");
+        assert_eq!(fixture.read("a.txt").as_deref(), Some(a));
+    }
+}
+
+/// What a person changed after a going back is theirs, and so is what they
+/// had put there after the turn that the files would go to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_persons_change_is_told_from_what_a_going_back_wrote() {
+    let (fixture, chat, [_, second, third]) = three_turns().await;
+    chat.put_back(chat.before(&second)).await;
+    fixture.put("a.txt", "mine");
+
+    let restored = chat.put_back(chat.before(&third)).await;
+
+    let left = [(fixture.file("a.txt"), WhyLeft::ChangedSince)];
+    assert_eq!(restored.left, left);
+    assert_eq!(fixture.read("a.txt").as_deref(), Some("mine"));
+    assert_eq!(fixture.read("b.txt").as_deref(), Some("new"));
+
+    let fixture = Fixture::new(vec![
+        write("a.txt", "one"),
+        done(),
+        write("a.txt", "two"),
+        done(),
+        write("a.txt", "three"),
+        done(),
+        write("a.txt", "four"),
+        done(),
+    ])
+    .await;
+    let chat = fixture.chat().await;
+    for _ in 0..3 {
+        chat.turn().await;
+    }
+    // By hand they make it what an earlier turn had made of it.
+    fixture.put("a.txt", "one");
+    let last = chat.turn().await;
+    chat.put_back(chat.before(&last)).await;
+    assert_eq!(fixture.read("a.txt").as_deref(), Some("one"));
+    let listed = &chat.changes().await[2].with_later;
+    let listed: Vec<_> = listed.iter().map(|file| file.now).collect();
+    assert_eq!(listed, [FileNow::ChangedSince]);
+}
+
 // -- With the session ------------------------------------------------------
 
 struct Saved {

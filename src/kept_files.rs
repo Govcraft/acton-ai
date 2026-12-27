@@ -127,6 +127,11 @@ pub struct TurnChanges {
     /// The files its tools wrote, in the order of the first change. A file
     /// that is what it was before the turn is left out.
     pub files: Vec<FileChange>,
+    /// What going back to before this turn is about: the files that it and
+    /// all that came after it changed, a [going back](PutBack) included. A
+    /// file that is what it was before the turn is left out. This is what
+    /// [`PutBack`] goes by.
+    pub with_later: Vec<FileChange>,
     /// How many of its tool calls may have changed files that nobody can
     /// name: shell commands, and tools of MCP servers and of the program.
     pub others: usize,

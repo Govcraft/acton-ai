@@ -695,22 +695,25 @@ mod tests {
             answer.turn = Some(turn.clone());
             rows.push(Row::new(Is::Answer(answer.into())));
         }
+        let files = vec![
+            file("src/a.rs", FileWas::There, FileNow::AsLeft),
+            file("src/new.rs", FileWas::Absent, FileNow::AsLeft),
+            file("README.md", FileWas::There, FileNow::ChangedSince),
+            file("big", FileWas::There, FileNow::NotKept(NotKept::TooLarge)),
+        ];
         let changes = vec![
             TurnChanges {
                 turn: turns[0].clone(),
                 going_back: false,
                 files: Vec::new(),
+                with_later: files.clone(),
                 others: 0,
             },
             TurnChanges {
                 turn: turns[1].clone(),
                 going_back: false,
-                files: vec![
-                    file("src/a.rs", FileWas::There, FileNow::AsLeft),
-                    file("src/new.rs", FileWas::Absent, FileNow::AsLeft),
-                    file("README.md", FileWas::There, FileNow::ChangedSince),
-                    file("big", FileWas::There, FileNow::NotKept(NotKept::TooLarge)),
-                ],
+                files: files.clone(),
+                with_later: files,
                 others: 1,
             },
         ];

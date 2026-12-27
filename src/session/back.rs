@@ -190,14 +190,21 @@ fn work(rows: &[Row], changes: &[TurnChanges], until: Until) -> Work {
         _ => &[],
     };
     let mut seen = HashSet::new();
+    let files = match until {
+        // The list says itself what going back to there would do.
+        Until::Now => listed.first().map(|first| first.with_later.clone()),
+        Until::ItsLast => Some(
+            listed
+                .iter()
+                .flat_map(|turn| &turn.files)
+                .filter(|file| seen.insert(&file.path))
+                .cloned()
+                .collect(),
+        ),
+    };
     Work {
         before: listed.first().map(|first| first.turn.clone()),
-        files: listed
-            .iter()
-            .flat_map(|turn| &turn.files)
-            .filter(|file| seen.insert(&file.path))
-            .cloned()
-            .collect(),
+        files: files.unwrap_or_default(),
         others: listed.iter().map(|turn| turn.others).sum(),
         unknown: places.iter().filter(|place| place.is_none()).count(),
         facts: answers(rows).map(|answer| facts(answer)).sum(),

@@ -32,6 +32,7 @@ fn changed(turn: &TurnId, files: Vec<FileChange>, others: usize) -> TurnChanges 
     TurnChanges {
         turn: turn.clone(),
         going_back: false,
+        with_later: files.clone(),
         files,
         others,
     }
@@ -51,7 +52,7 @@ fn a_point_says_what_its_turn_did_and_what_came_after() {
         asked("second"),
         row(answered(Some(&two))),
     ];
-    let changes = [
+    let mut changes = [
         changed(
             &one,
             vec![
@@ -66,6 +67,8 @@ fn a_point_says_what_its_turn_did_and_what_came_after() {
             2,
         ),
     ];
+    let last = changes[1].files[1].clone();
+    changes[0].with_later.push(last);
 
     let [first, second] = &points(&rows, &changes)[..] else {
         panic!("each question is a point");
@@ -147,8 +150,10 @@ fn a_going_back_is_no_point_and_counts_for_what_went_before_it() {
     let list = |files: &[&TurnChanges]| files.iter().copied().cloned().collect::<Vec<_>>();
     let one = changed(&one, vec![file("a", FileNow::AsLeft)], 0);
     let two = changed(&two, Vec::new(), 0);
+    let mut two_then = two.clone();
+    two_then.with_later.clone_from(&back.files);
 
-    let after_both = list(&[&one, &two, &back]);
+    let after_both = list(&[&one, &two_then, &back]);
     let points_then = points(&rows, &after_both);
     assert_eq!(points_then.len(), 2);
     assert_eq!(paths(&points_then[0].by_it), ["a"]);

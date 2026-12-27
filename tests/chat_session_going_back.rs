@@ -296,6 +296,38 @@ async fn a_going_back_is_undone_and_a_file_somebody_changed_stays_until_it_is_na
     session.close(CLOSE_LIMIT).await;
 }
 
+/// The files went back to before the first message that wrote both, and then
+/// go to a later one. What was promised is what happens, and nothing counts
+/// as somebody else's change.
+#[tokio::test]
+async fn files_that_went_far_back_go_to_a_later_message_as_promised() {
+    let [first, _] = writes("a", "one");
+    let [second, wrote] = writes("b", "two");
+    let [third, wrote_again] = writes("a", "three");
+    let app = App::new(vec![first, second, wrote, third, wrote_again]).await;
+    let session = app.open().await;
+    say_both(&session).await;
+    let at = |found: &Places, nth: usize| found.points[nth].at.clone();
+    let back = GoBack::files(at(&places(&session).await, 0));
+    go(&session, back).await.expect("both go back");
+    assert_eq!((app.file("a"), app.file("b")), (None, None));
+
+    let found = places(&session).await;
+    let since = &found.points[1].since;
+    assert_eq!(since.goes_back().count(), 2, "{since:?}");
+    assert_eq!(since.asks_for().count() + since.stays().count(), 0);
+    let back = GoBack::files(at(&found, 1));
+    let gone = go(&session, back).await.expect("they go");
+
+    assert_eq!(names(done(&gone)), [("a", true), ("b", true)]);
+    assert_eq!(done(&gone).left, []);
+    assert_eq!(app.file("a").as_deref(), Some("one"));
+    assert_eq!(app.file("b").as_deref(), Some("two"));
+    let left = &places(&session).await.points[1].since;
+    assert_eq!(left.files, []);
+    session.close(CLOSE_LIMIT).await;
+}
+
 #[tokio::test]
 async fn the_conversation_goes_back_alone_and_its_files_can_follow_later() {
     let mut script = two_turns();

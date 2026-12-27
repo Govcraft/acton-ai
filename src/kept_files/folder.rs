@@ -90,6 +90,9 @@ pub(super) enum Line {
         /// It is no turn: a person went back, and files were put back.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         going_back: bool,
+        /// The turn that the files went back to before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<TurnId>,
     },
     /// A tool is about to change `path`, which was like this.
     Changing {
