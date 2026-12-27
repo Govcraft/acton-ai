@@ -293,7 +293,7 @@ keep_changes_max_mb = 1000  # or more; 0 means no limit
 
 `/back`, or Esc twice on an empty box, lists your messages, the last one first. Pick one, and pick what goes back to before it:
 
-- **The conversation.** The model no longer has what came after, and your message is in the box again, to change and send. Nothing said is lost: all of it is kept as another session, named like `main-before-1432` for the time you sent the message, and `acton-ai session list` has it.
+- **The conversation.** The model no longer has what came after, and your message is in the box again, to change and send. Nothing said is lost: all of it is kept as another session, named like `main-before-1432` for the time you sent the message, and `acton-ai session list` shows it under the chat it was, until somebody uses it again.
 - **The files** that the model changed since. A file that you or a command changed after the model is left as it is, unless you mark it. The list says of each file what will happen to it.
 - **Both.**
 
