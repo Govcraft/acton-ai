@@ -4,6 +4,7 @@
 use super::super::tests::{press, printed, screen, shown, status, type_text};
 use super::super::Effect;
 use super::*;
+use crate::cli::settings::keeper::Outcome as Refusal;
 use crate::clock::EventTime;
 use crate::input::Goes;
 use crate::session::note::Returned;
@@ -92,6 +93,7 @@ impl Sitting {
                 },
                 Effect::TakeBack(row) => Event::TakenBack { row: row.clone() },
                 Effect::SendNext => Event::NextSent { at: at() },
+                Effect::Hold => Event::Held,
                 Effect::Interrupt => match self.screen.stoppable() {
                     Some(row) => Event::StopRequested { row: row.clone() },
                     None => continue,
@@ -248,6 +250,36 @@ fn a_failed_turn_holds_the_queue_until_the_person_lets_it_go() {
     assert!(chat.shows("  │ third"));
     let lines = chat.ends(Outcome::answered("Yes."));
     assert_eq!(lines.last().unwrap(), "› third");
+}
+
+/// The chat holds what waited for a move it cannot make, and so does the
+/// screen when it hears of it.
+#[test]
+fn what_the_chat_and_the_screen_both_hold_is_said_once_and_goes_with_one_enter() {
+    let mut chat = Sitting::new();
+    chat.enter("one");
+    chat.apply(Event::Choosing);
+    chat.enter("two");
+    chat.enter("three");
+    chat.apply(Event::Chosen {
+        holds: true,
+        at: at(),
+    });
+    let refused = Refusal::NotMoved("This chat did not take it: it is gone.".to_string());
+    chat.screen.settings_outcome(&refused);
+    let said = chat.goes_on();
+    let told = said.iter().filter(|line| line.contains("did not take it"));
+    assert_eq!(told.count(), 1, "{said:#?}");
+    chat.ends(Outcome::answered("Yes."));
+
+    let rows = shown(&chat.screen, chat.now);
+    let held = rows.iter().filter(|row| row.contains("not sent"));
+    assert_eq!(held.count(), 1, "{rows:#?}");
+    assert!(chat.shows("not sent, the chat is on"));
+    assert_eq!(chat.press(KeyCode::Enter).last().unwrap(), "› two");
+    let lines = chat.ends(Outcome::answered("Yes."));
+    assert_eq!(lines.last().unwrap(), "› three");
+    assert!(chat.rules.view().queue.is_empty());
 }
 
 #[test]
