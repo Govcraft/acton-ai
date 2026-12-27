@@ -293,7 +293,8 @@ pub(crate) struct ActonAIInner {
     pub(crate) config_keeper: ActorHandle,
     /// The keys this runtime calls its services with. They are kept here to
     /// be taken out of whatever is written down, and never sent anywhere.
-    pub(crate) keys: crate::config::redact::Keys,
+    /// See [`ActonAI::secrets`].
+    pub(crate) keys: crate::secrets::Secrets,
     /// The control socket, when introspection was configured.
     ///
     /// `None` means nothing is listening, which is the default. Compiling the
@@ -500,6 +501,22 @@ impl ActonAI {
         }
         builder = self.inject_custom_tools(builder);
         builder
+    }
+
+    /// The keys and tokens this runtime knows now: those of its providers
+    /// and its search service, and of a saved ChatGPT sign-in. Take them
+    /// out of a conversation before you save it.
+    ///
+    /// Sign-in tokens are replaced as they are renewed, so ask each time.
+    /// They are read from the disk.
+    ///
+    /// A key that is only a word somebody made up for a server on this
+    /// machine is not among them, and neither is a well-known placeholder
+    /// such as `lm-studio` for a server on a private network.
+    #[must_use = "the secrets are taken out of nothing by themselves"]
+    pub async fn secrets(&self) -> crate::secrets::Secrets {
+        let live = crate::record::writer::LiveSecrets::of(self).now().await;
+        self.inner.keys.and(live)
     }
 
     /// The ChatGPT sign-in, when a provider is configured to use a
@@ -733,11 +750,6 @@ impl ActonAI {
     #[must_use]
     pub fn config_keeper(&self) -> &ActorHandle {
         &self.inner.config_keeper
-    }
-
-    /// The keys that must not be in anything this runtime writes down.
-    pub(crate) fn keys(&self) -> &crate::config::redact::Keys {
-        &self.inner.keys
     }
 
     /// Every configured provider, as someone choosing between them sees it:
@@ -4971,10 +4983,8 @@ impl ActonAIBuilder {
             service
         };
         // Before the providers are handed on, keys and all.
-        let keys = crate::config::redact::Keys::of(
-            self.providers
-                .values()
-                .map(|provider| provider.api_key.clone()),
+        let keys = crate::secrets::Secrets::at_launch(
+            self.providers.values(),
             self.web_search.as_ref().or(self.web_search_file.as_ref()),
         );
         for (name, config) in std::mem::take(&mut self.providers) {

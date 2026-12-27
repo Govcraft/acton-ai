@@ -17,9 +17,8 @@ use crate::cli::error::CliError;
 use crate::cli::output::OutputWriter;
 use crate::cli::runtime::CliRuntime;
 use crate::cli::ConfigSource;
-use crate::config::redact::Keys;
-use crate::facade::ActonAI;
 use crate::record::RunRecord;
+use crate::secrets::Secrets;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -100,7 +99,7 @@ pub fn execute<'a>(
         // The keys this machine is configured with are removed
         // wherever they stand. A record made elsewhere, or with no config in
         // reach, is still cleaned of what is marked as a credential.
-        options.without_keys(configured_keys(config_path.into()))
+        options.without_secrets(configured_keys(config_path.into()))
     };
     let made = Case::from_json(&record, options).map_err(|problem| match problem.kind {
         CaseErrorKind::IdNotNamed => {
@@ -162,18 +161,18 @@ impl RecordedTurn {
     }
 
     /// Adds the turn to the dataset at `path` as a case that makes the
-    /// checks in `expect`, with the keys of `ai` and whatever is marked as a
+    /// checks in `expect`, with `secrets` and whatever is marked as a
     /// credential removed. Returns what to tell the person.
     pub(crate) fn keep(
         &self,
         id: Option<&str>,
         expect: &Value,
         path: &Path,
-        ai: &ActonAI,
+        secrets: Secrets,
     ) -> Result<Vec<String>, String> {
         let expect = Expect::from_json(expect)
             .map_err(|problem| format!("the case is not one `eval` can run: {problem}"))?;
-        let mut options = CaseOptions::new().checking(expect).without_keys_of(ai);
+        let mut options = CaseOptions::new().checking(expect).without_secrets(secrets);
         if let Some(id) = id {
             options = options.named(id);
         }
@@ -187,16 +186,15 @@ impl RecordedTurn {
 }
 
 /// The keys of the configured services, when a config can be read.
-fn configured_keys(source: ConfigSource<'_>) -> Keys {
+fn configured_keys(source: ConfigSource<'_>) -> Secrets {
     CliRuntime::load_config(source)
         .map(|(config, _, _)| {
-            Keys::of(
-                config
-                    .providers
-                    .values()
-                    .map(crate::config::NamedProviderConfig::resolve_api_key),
-                config.web_search.as_ref(),
-            )
+            let providers: Vec<_> = config
+                .providers
+                .values()
+                .map(crate::config::NamedProviderConfig::to_provider_config)
+                .collect();
+            Secrets::at_launch(&providers, config.web_search.as_ref())
         })
         .unwrap_or_default()
 }

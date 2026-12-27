@@ -156,7 +156,7 @@ impl Runs {
         let files = Files {
             record: Some(file.clone()),
             trajectory: None,
-            secrets: launched.ai.keys().to_vec(),
+            secrets: launched.ai.secrets().await.to_vec(),
             live: LiveSecrets::of(&launched.ai),
         };
         let recording = Recording::start(&launched.ai, id.clone(), files).await;

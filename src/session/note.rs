@@ -12,7 +12,7 @@
 //!
 //! ```rust,ignore
 //! // When a turn is saved. Cleaning comes before cutting.
-//! let note = note.cleaned(&without_keys).clipped();
+//! let note = note.cleaned(&|text| secrets.taken_out_of(text)).clipped();
 //! let turn = SessionTurn::new(name, conversation, asked, answered);
 //! let turn = match note.for_turn(turn_id, question) {
 //!     Some(note) => turn.with_note(note),
@@ -60,6 +60,7 @@ pub use sources::TurnSources;
 
 use crate::memory::{note as said_note, TurnNote, COMPACTION_NOTICE, MAX_TURN_NOTE_BYTES};
 use crate::messages::Message;
+use crate::secrets::clean_value;
 use crate::types::TurnId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -603,28 +604,6 @@ fn kept(value: Value) -> (Value, Option<Clipped>) {
 fn clean_text(text: &mut String, clean: &impl Fn(&str) -> Option<String>) {
     if let Some(cleaned) = clean(text) {
         *text = cleaned;
-    }
-}
-
-/// Applies `clean` to every text in a value: each text, and each name of
-/// a field.
-fn clean_value(value: &mut Value, clean: &impl Fn(&str) -> Option<String>) {
-    match value {
-        Value::String(text) => clean_text(text, clean),
-        Value::Array(items) => {
-            for item in items {
-                clean_value(item, clean);
-            }
-        }
-        Value::Object(map) => {
-            let fields = std::mem::take(map);
-            for (mut name, mut field) in fields {
-                clean_text(&mut name, clean);
-                clean_value(&mut field, clean);
-                map.insert(name, field);
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 

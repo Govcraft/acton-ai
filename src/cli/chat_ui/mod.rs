@@ -46,10 +46,12 @@ use crate::cli::settings::keeper::{Confirm, Look, Outcome, Pending, Withdraw};
 use crate::conversation::{Conversation, StreamToken, TurnOptions};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
-use crate::memory::{ConversationCleared, NewsForTurn, NewsTold, SessionTurn, MEMORY_REPLY};
+use crate::memory::{ConversationCleared, NewsForTurn, NewsTold, MEMORY_REPLY};
 use crate::messages::{
     LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message, PlanUpdated,
 };
+use crate::secrets::Secrets;
+use crate::session::turn::{Attempt, Saved};
 use crate::types::ConversationId;
 
 pub use self::screen::Facts;
@@ -121,12 +123,12 @@ pub struct PersistCtx<'a> {
     pub store: &'a ActorHandle,
     pub conversation_id: &'a ConversationId,
     pub session_name: &'a str,
-    /// The secrets this run knows, such as its providers' keys. Each is
-    /// taken out of a turn's messages before they are stored.
-    pub secrets: &'a [String],
-    /// The secrets the run gets while it runs, such as a sign-in token it
-    /// has renewed. Read when a turn is stored.
-    pub(in crate::cli) live: Option<crate::record::writer::LiveSecrets>,
+    /// The runtime whose keys and sign-in tokens are taken out of a turn's
+    /// messages before they are stored. Asked for each turn, because a
+    /// token is renewed while the chat is open.
+    pub runtime: Option<&'a ActonAI>,
+    /// Secrets to take out besides.
+    pub secrets: Secrets,
 }
 
 /// Options bag for [`run`]. Passing a struct keeps the signature stable as
@@ -514,7 +516,7 @@ pub async fn run(
 
     let mut last_user_message: Option<String> = None;
     // Index of the next history message to flush. Reset to 0 on /clear.
-    let mut persist_cursor: usize = conv.len();
+    let mut saved = Saved::all_of(&conv.history());
     // A change to a setting that waits for the person to type its word.
     let mut awaiting_word: Option<Pending> = None;
 
@@ -600,8 +602,8 @@ pub async fn run(
             slash::SlashAction::NotSlash => {
                 last_user_message = Some(trimmed.to_string());
                 let sent = Sent::new(trimmed);
-                let cursor = &mut persist_cursor;
-                match take_turn(&turn_ctx, sent, &persist, cursor, &mut agents).await {
+                let saved = &mut saved;
+                match take_turn(&turn_ctx, sent, &persist, saved, &mut agents).await {
                     Ok(Next::Prompt) => {}
                     Ok(Next::Exit) => break Ok(()),
                     Err(error) => break Err(error),
@@ -613,7 +615,7 @@ pub async fn run(
                 last_user_message = None;
                 // The DB still has historical rows; truncating would be a
                 // destructive surprise. New messages simply start fresh.
-                persist_cursor = 0;
+                saved = saved.cleared();
                 println!("{}(history cleared){}", theme.dim_open, theme.dim_close);
             }
             slash::SlashAction::History => print_history(&conv.history(), &theme),
@@ -655,9 +657,9 @@ pub async fn run(
             slash::SlashAction::Exit => break Ok(()),
             slash::SlashAction::Retry => match last_user_message.clone() {
                 Some(prev) => {
-                    let sent = Sent::again(conv, &prev, persist_cursor);
-                    let cursor = &mut persist_cursor;
-                    match take_turn(&turn_ctx, sent, &persist, cursor, &mut agents).await {
+                    let sent = Sent::again(conv, &prev, &saved);
+                    let saved = &mut saved;
+                    match take_turn(&turn_ctx, sent, &persist, saved, &mut agents).await {
                         Ok(Next::Prompt) => {}
                         Ok(Next::Exit) => break Ok(()),
                         Err(error) => break Err(error),
@@ -776,16 +778,8 @@ impl<'a> Sent<'a> {
 
     /// `text` sent again. `saved` is how much of the conversation has been
     /// saved: a message that is its last, and saved, is not added again.
-    pub(crate) fn again(conv: &Conversation, text: &'a str, saved: usize) -> Self {
-        let history = conv.history();
-        // Tool work that the turn left after the message is not an answer
-        // to it, and the conversation takes the message up where that work
-        // stopped.
-        let unanswered = history.iter().rev().find(|message| {
-            message.role != crate::messages::MessageRole::Tool
-                && message.tool_calls.as_ref().is_none_or(Vec::is_empty)
-        });
-        let kept = saved == history.len() && unanswered == Some(&Message::user(text));
+    pub(crate) fn again(conv: &Conversation, text: &'a str, saved: &Saved) -> Self {
+        let kept = saved.awaits_answer(&conv.history(), &Message::user(text));
         Self { text, kept }
     }
 
@@ -802,7 +796,11 @@ impl<'a> Sent<'a> {
     pub(crate) fn turn(self, records: &[crate::memory::CompactionRecord]) -> Turn<'_> {
         Turn {
             records,
-            asked: usize::from(!self.kept),
+            attempt: if self.kept {
+                Attempt::Again
+            } else {
+                Attempt::First
+            },
         }
     }
 }
@@ -812,9 +810,8 @@ impl<'a> Sent<'a> {
 pub(crate) struct Turn<'a> {
     /// The summaries the turn made.
     records: &'a [crate::memory::CompactionRecord],
-    /// How many of its messages are the person's: one, or none when the
-    /// message was sent again and is saved already.
-    asked: usize,
+    /// Whether its message is saved already.
+    attempt: Attempt,
 }
 
 impl Turn<'_> {
@@ -823,7 +820,7 @@ impl Turn<'_> {
     pub(crate) fn added() -> Self {
         Self {
             records: &[],
-            asked: 1,
+            attempt: Attempt::First,
         }
     }
 }
@@ -850,7 +847,7 @@ async fn tell_memory_news(
     memory: Option<&ActorHandle>,
     sent: Sent<'_>,
     persist: &Option<PersistCtx<'_>>,
-    cursor: &mut usize,
+    saved: &mut Saved,
 ) -> Result<Option<String>, ActonAIError> {
     let Some(memory) = memory.filter(|_| !sent.kept) else {
         return Ok(None);
@@ -866,7 +863,7 @@ async fn tell_memory_news(
             conv.note(news.text.clone()).await;
             conv.sync().await?;
             memory.send(NewsTold { news }).await;
-            flush_new_messages(conv, persist, cursor, Turn::added()).await?;
+            flush_new_messages(conv, persist, saved, Turn::added()).await?;
             Ok(Some(said))
         }
         // The message goes out without the news, which is asked for again
@@ -931,7 +928,7 @@ async fn take_turn(
     ctx: &TurnContext<'_>,
     sent: Sent<'_>,
     persist: &Option<PersistCtx<'_>>,
-    cursor: &mut usize,
+    saved: &mut Saved,
     agents: &mut Option<AgentsDesk>,
 ) -> Result<Next, ActonAIError> {
     settle_files(agents, ctx.theme).await;
@@ -945,7 +942,7 @@ async fn take_turn(
         }
         None => Vec::new(),
     };
-    if let Some(said) = tell_memory_news(ctx.conv, ctx.memory, sent, persist, cursor).await? {
+    if let Some(said) = tell_memory_news(ctx.conv, ctx.memory, sent, persist, saved).await? {
         println!("{}{said}{}", ctx.theme.dim_open, ctx.theme.dim_close);
     }
     let outcome = match send_turn(ctx, sent, files).await {
@@ -953,7 +950,7 @@ async fn take_turn(
         Err(failure) => {
             // The message, and any tool calls that finished before the
             // failure, are part of the session.
-            flush_new_messages(ctx.conv, persist, cursor, sent.turn(&[])).await?;
+            flush_new_messages(ctx.conv, persist, saved, sent.turn(&[])).await?;
             report_failed_turn(failure, ctx.theme);
             return Ok(Next::Prompt);
         }
@@ -962,7 +959,7 @@ async fn take_turn(
         TurnOutcome::Completed(records) => records,
         _ => &[],
     };
-    flush_new_messages(ctx.conv, persist, cursor, sent.turn(records)).await?;
+    flush_new_messages(ctx.conv, persist, saved, sent.turn(records)).await?;
     if matches!(outcome, TurnOutcome::Completed(_)) && ctx.conv.should_exit() {
         return Ok(Next::Exit);
     }
@@ -1106,62 +1103,40 @@ enum TurnSelectResult {
 /// the store actor and one transaction there: it is saved whole or not at
 /// all.
 ///
-/// A turn with no summary added messages at the end of the history, from
-/// `cursor` on. A turn with one left the history shorter than it found it,
-/// so a position from before the turn no longer says what is new. The
-/// conversation keeps the message that was sent and its answer as the last
-/// two, after the summary and what it kept, and those are the two to save.
+/// What is new is [`Saved::added`]'s to say.
 async fn flush_new_messages(
     conv: &Conversation,
     persist: &Option<PersistCtx<'_>>,
-    cursor: &mut usize,
+    saved: &mut Saved,
     turn: Turn<'_>,
 ) -> Result<(), ActonAIError> {
     let Some(ctx) = persist.as_ref() else {
         return Ok(());
     };
-    let Turn { records, asked } = turn;
     // A turn the person stopped is over for them before the conversation
     // has added the tool work it had done. Waiting our place in the
     // conversation's line comes after that, so what is saved here is all
     // the turn left, and the next turn starts counting behind it.
     conv.sync().await?;
-    let history = conv.history();
-    // A turn that made a summary leaves the history shorter than it was,
-    // ending with the message, the tool work the conversation kept of the
-    // turn, and the answer. None of that tool work is a user message, so
-    // the newest one is the message that was sent.
-    let from = if records.is_empty() {
-        *cursor
-    } else {
-        let sent = history
-            .iter()
-            .rposition(|message| message.role == crate::messages::MessageRole::User)
-            .unwrap_or(history.len());
-        // Already saved when the message was sent again.
-        (sent + 1 - asked.min(1)).min(history.len())
-    };
-    if history.len() <= from {
+    let added = saved.added(&conv.history(), turn.attempt, turn.records);
+    if added.is_empty() {
         return Ok(());
     }
-    let (asked, answered) = history[from..].split_at(asked.min(history.len() - from));
-    let mut known = ctx.secrets.to_vec();
-    if let Some(live) = &ctx.live {
-        known.extend(live.now().await);
-    }
-    let turn = SessionTurn {
-        session: ctx.session_name.to_string(),
-        conversation_id: ctx.conversation_id.clone(),
-        asked: asked.to_vec(),
-        compactions: records.to_vec(),
-        answered: answered.to_vec(),
-        note: None,
-        position: None,
+    let after = added.once_saved();
+    let secrets = match ctx.runtime {
+        Some(runtime) => runtime.secrets().await.and(ctx.secrets.to_vec()),
+        None => ctx.secrets.clone(),
     };
-    crate::cli::chat_session::save_turn(ctx.store, turn, &known)
-        .await
-        .map_err(|e| ActonAIError::prompt_failed(format!("failed to save the turn: {e}")))?;
-    *cursor = history.len();
+    crate::cli::chat_session::save_turn(
+        ctx.store,
+        ctx.session_name,
+        ctx.conversation_id,
+        added,
+        &secrets,
+    )
+    .await
+    .map_err(|e| ActonAIError::prompt_failed(format!("failed to save the turn: {e}")))?;
+    *saved = after;
     Ok(())
 }
 
@@ -1200,6 +1175,14 @@ mod tests {
         LoadConversation, MemoryStore, PersistenceConfig, COMPACTION_NOTICE, COMPACTION_PROMPT,
     };
     use crate::messages::StopReason;
+
+    /// `messages` as a session keeps them.
+    fn cleaned(messages: &[Message], secrets: &Secrets) -> Vec<Message> {
+        messages
+            .iter()
+            .map(|message| secrets.clean(message))
+            .collect()
+    }
 
     #[test]
     fn the_status_row_does_not_say_it_asks_when_an_allowlist_replaced_asking() {
@@ -1364,16 +1347,16 @@ mod tests {
             .build()
             .await;
         let (store, conversation_id) = a_session(&ai).await;
-        let secrets = [PRINTED_KEY.to_string()];
+        let secrets = Secrets::new([PRINTED_KEY]);
         let persist = Some(PersistCtx {
             store: &store,
             conversation_id: &conversation_id,
             session_name: "main",
-            secrets: &secrets,
-            live: None,
+            runtime: None,
+            secrets: secrets.clone(),
         });
 
-        let mut cursor = conv.len();
+        let mut cursor = Saved::all_of(&conv.history());
         let mut summaries = 0;
         for turn in 1..=12 {
             let asked = format!("ask {turn:02} {}", "question ".repeat(110));
@@ -1414,11 +1397,7 @@ mod tests {
             let resumed = crate::cli::chat_session::history(&store, &conversation_id)
                 .await
                 .expect("loads");
-            assert_eq!(
-                resumed,
-                crate::config::redact::stored(&history, &secrets),
-                "turn {turn}"
-            );
+            assert_eq!(resumed, cleaned(&history, &secrets), "turn {turn}");
         }
         // Some of those turns summarized, which is the harder case to save.
         assert!(summaries >= 1, "{summaries} summaries");
@@ -1540,16 +1519,16 @@ mod tests {
             .build()
             .await;
         let (store, conversation_id) = a_session(&ai).await;
-        let secrets = [PRINTED_KEY.to_string()];
+        let secrets = Secrets::new([PRINTED_KEY]);
         let persist = Some(PersistCtx {
             store: &store,
             conversation_id: &conversation_id,
             session_name: "main",
-            secrets: &secrets,
-            live: None,
+            runtime: None,
+            secrets: secrets.clone(),
         });
 
-        let mut cursor = conv.len();
+        let mut cursor = Saved::all_of(&conv.history());
         let mut summaries = 0;
         for turn in 1..=14 {
             // Every third turn is stopped once its tool has run.
@@ -1585,17 +1564,13 @@ mod tests {
                 );
                 // Sent again, the message is answered where it stands and
                 // is not added a second time.
-                let again = Sent::again(&conv, &asked, cursor);
-                assert_eq!(again.turn(&[]).asked, 0, "turn {turn}");
+                let again = Sent::again(&conv, &asked, &cursor);
+                assert_eq!(again.turn(&[]).attempt, Attempt::Again, "turn {turn}");
             }
             let resumed = crate::cli::chat_session::history(&store, &conversation_id)
                 .await
                 .expect("loads");
-            assert_eq!(
-                resumed,
-                crate::config::redact::stored(&history, &secrets),
-                "turn {turn}"
-            );
+            assert_eq!(resumed, cleaned(&history, &secrets), "turn {turn}");
         }
         assert!(summaries >= 1, "{summaries} summaries");
 
@@ -1681,11 +1656,11 @@ mod tests {
             store: &store,
             conversation_id: &conversation_id,
             session_name: "main",
-            secrets: &[],
-            live: None,
+            runtime: None,
+            secrets: Secrets::default(),
         });
 
-        let mut cursor = conv.len();
+        let mut cursor = Saved::all_of(&conv.history());
         let mut summaries = 0;
         for turn in 1..=24 {
             let asked = format!("ask {turn:02} {}", "question ".repeat(110));
@@ -1697,7 +1672,7 @@ mod tests {
                 let sent = if attempt == 0 {
                     Sent::new(&asked)
                 } else {
-                    Sent::again(&conv, &asked, cursor)
+                    Sent::again(&conv, &asked, &cursor)
                 };
                 assert_eq!(sent.kept, attempt > 0, "turn {turn}, attempt {attempt}");
                 let outcome = conv.send_with(sent.text, sent.options()).await;
@@ -1735,9 +1710,9 @@ mod tests {
 
         // A message that was answered is a new message when sent again.
         let last = format!("ask 24 {}", "question ".repeat(110));
-        assert!(!Sent::again(&conv, &last, cursor).kept);
+        assert!(!Sent::again(&conv, &last, &cursor).kept);
         // So is one the database does not have yet.
-        assert!(!Sent::again(&conv, "never sent", cursor).kept);
+        assert!(!Sent::again(&conv, "never sent", &cursor).kept);
     }
 
     /// The chat saves a turn by its place in the history, and a turn that is
@@ -1768,11 +1743,11 @@ mod tests {
             store: &store,
             conversation_id: &conversation_id,
             session_name: "main",
-            secrets: &[],
-            live: None,
+            runtime: None,
+            secrets: Secrets::default(),
         });
 
-        let mut cursor = conv.len();
+        let mut cursor = Saved::all_of(&conv.history());
         let mut summaries = 0;
         for turn in 1..=30 {
             let asked = format!("ask {turn:02} {}", "question ".repeat(110));
