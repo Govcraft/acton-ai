@@ -90,6 +90,7 @@ pub(crate) mod keeper;
 pub(crate) mod list;
 mod loosening;
 pub(crate) mod loosening_words;
+pub(crate) mod models;
 pub(crate) mod project_config;
 mod reload;
 /// Where the `acton-ai` command keeps its chats: `[persistence] db_path`
@@ -136,6 +137,8 @@ pub use keeper::{
     Caller, ChangeSettings, ConfigChanged, ConfirmChange, KeepSetting, ReadSettings, Setting,
     SettingChange, Settings, SettingsOutcome, WithdrawChange,
 };
+
+pub use models::{model_name, ModelFileConfig};
 
 // Re-export types
 pub use types::{

@@ -1,12 +1,13 @@
 //! Core type definitions for the Acton-AI framework.
 //!
 //! This module contains all domain-specific types including:
-//! - Identity types (AgentId, BatchId, CheckpointId, CommandId, ConversationId, CorrelationId, MemoryId, MessageId, SetupId, TaskId, TrailId, TurnId, ToolName)
+//! - Identity types (AgentId, BatchId, CheckId, CheckpointId, CommandId, ConversationId, CorrelationId, MemoryId, MessageId, SetupId, TaskId, TrailId, TurnId, ToolName)
 //! - Configuration types
 //! - State enumerations
 
 mod agent_id;
 mod batch_id;
+mod check_id;
 mod checkpoint_id;
 mod command_id;
 mod conversation_id;
@@ -25,6 +26,7 @@ mod turn_id;
 
 pub use agent_id::{AgentId, InvalidAgentId};
 pub use batch_id::{BatchId, InvalidBatchId};
+pub use check_id::{CheckId, InvalidCheckId};
 pub use checkpoint_id::{CheckpointId, InvalidCheckpointId};
 pub use command_id::{CommandId, InvalidCommandId};
 pub use conversation_id::{ConversationId, InvalidConversationId};

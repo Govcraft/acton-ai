@@ -320,6 +320,41 @@ cap. Anthropic and OpenAI default to 50 requests per minute. An explicit
 `rate_limit` table requires both fields. Only `requests_per_minute` controls
 queueing, and zero disables that cap. The runtime still backs off on HTTP 429.
 
+## Several models under one provider
+
+A provider's entry names its main model. Add a table under `models` for each further model you use at the same address with the same key or sign-in:
+
+```toml
+[providers.claude]
+type = "anthropic"
+model = "claude-sonnet-5-6"
+api_key_env = "ANTHROPIC_API_KEY"
+reasoning_effort = "medium"
+
+[providers.claude.models."claude-opus-5-6"]
+reasoning_effort = "high"
+
+[providers.claude.models."claude-haiku-5-5"]
+max_tokens = 4096
+```
+
+A further model is called by the provider's name, a slash and its own: `claude/claude-opus-5-6`. That name works wherever a provider's name does: `--provider`, `default_provider`, `failover`, `/model`, `[budget.providers]` and `PromptBuilder::provider`. `runtime.providers()` lists it after the main model, and its `service` is `claude`.
+
+| A further model | Fields |
+|---|---|
+| May set | `max_tokens`, `timeout_secs`, `temperature`, `top_k`, `top_p`, `frequency_penalty`, `presence_penalty`, `seed`, `stop_sequences`, `reasoning_effort`, `extra_body`, `context_window_tokens`, `pricing` |
+| Takes from the provider when it does not set them | All of those but the price and the window. `extra_body` is laid over the provider's, one top-level key at a time |
+| Never takes from the provider | `pricing` and `context_window_tokens`, which are facts about one model |
+| Can't set | `type`, `base_url`, `api_key_env`, `api`, `failover` and the rest of what belongs to the provider. The file is refused |
+
+- **Reasoning effort:** a provider's effort that a further model doesn't take is left out for that model, with a warning at the start. An effort written in the model's own table must be one it takes.
+- **Failover:** a further model uses its provider's `failover` list, without itself. The list may name another model of the same provider, such as `failover = ["claude/claude-haiku-5-5"]`.
+- **Rate limits and the circuit breaker:** each model has its own, with the provider's numbers. A `rate_limit` of 100 requests a minute lets every model of the provider send 100.
+- **Caps:** a cap on the provider covers all its models together, as described under [Capping a provider](#capping-a-provider-and-its-models). Under a cap in dollars each model needs its own `pricing`.
+- **Names:** two providers with the same name are refused, so an entry called `claude/claude-opus-5-6` can't stand beside this one.
+
+An acton-ai before 0.44 refuses a file that has a `models` table.
+
 ## Spending budgets
 
 Acton AI checks a budget before sending each request. Configure prices per million tokens for every provider. Unpriced providers prevent launch unless you opt in with `Budget::allow_unpriced()`. Requests already in flight can finish after you reach the limit.
@@ -347,6 +382,18 @@ warn_at_percent = 80        # 0 disables warnings
 claude = 2.00               # per configured provider name
 ```
 
+### Capping a provider and its models
+
+A cap under `[budget.providers]` or, in tokens, under `[budget.provider_tokens]` that names a provider holds everything spent on it, whichever of its [models](#several-models-under-one-provider) it went to. You can cap one model as well, under its full name:
+
+```toml
+[budget.providers]
+claude = 5.00                       # all models of `claude` together
+"claude/claude-opus-5-6" = 2.00     # this one, within the 5.00
+```
+
+A request must fit under both. With a ledger file, a cap on the provider also counts what the file holds for a model you have since taken out of the configuration.
+
 ### Capping a provider in tokens
 
 A provider with no price, such as a ChatGPT plan, can't be held by a dollar cap: its spending would never reach it. Cap it in tokens instead.
@@ -372,6 +419,7 @@ ActonAI::builder().budget(Budget::usd(5.00).chatgpt_tokens(2_000_000))
 
 - Counted from the usage the provider reports: input, cached input read and written, and output, which includes reasoning. Once the count reaches the cap the next request to that provider is refused with `TokenCapReached`, for which `is_budget_exceeded()` is true. For the cap on the sign-in it is `SignInTokenCapReached`.
 - A provider can have a cap of its own and be under the one on the sign-in. The one that is reached first refuses.
+- A cap on the sign-in may stay in the file while no provider uses the sign-in, for one after you signed out. The program starts and says that the cap has nothing to count yet. A Rust application gets that as `LaunchEvent::BudgetNotice`, or from `runtime.budget_launch_notices()`.
 - A token cap may stand alone, with no `total_usd`. Beside a dollar cap, the dollar cap covers the priced providers and the token cap covers its own, which then needs neither prices nor `allow_unpriced`. A dollar budget beside a ChatGPT plan with no token cap does not launch, and the message says what to add.
 - `warn_at_percent` applies, and `on_budget_event` receives `TokenThresholdCrossed` and `TokensExceeded`. `usage().budget` reports the standing under `provider_tokens`, and that of the sign-in under `shared_tokens`. `usage().sign_in_use(..)` says what the providers on the sign-in used together.
 - With a ledger file the count survives a restart, and each request sets its worst case aside first: its estimated input plus the provider's `max_tokens`. A ChatGPT plan is never sent `max_tokens`, so there it only sizes this estimate. A request that was cut short counts its whole estimate. The cap on the sign-in adds up, from the ledger, the providers that use the sign-in in this launch, by name. What a provider used that you have since renamed or removed, or that another program has under another name, is in the ledger and does not count against it.

@@ -26,6 +26,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::list::{number, NextValue, SettingEntry, SettingSource, SettingsList, Untaken};
+use super::models::provider_of;
 use super::tool::ConversationOn;
 use crate::llm::{ReasoningEffort, SamplingParams};
 use crate::providers::{ProviderInfo, ProviderLocation};
@@ -290,7 +291,16 @@ impl ConversationSettings {
     fn check(&self, choice: &ConversationChoice, list: &SettingsList) -> Result<(), NotChosen> {
         let of_provider = |field: &str| {
             let on = self.on(list);
-            on.map(|on| ["providers", on.as_str(), field].map(str::to_string))
+            on.map(|on| {
+                list.of_provider(&on, field).map_or_else(
+                    || {
+                        ["providers", on.as_str(), field]
+                            .map(str::to_string)
+                            .to_vec()
+                    },
+                    |entry| entry.key.clone(),
+                )
+            })
         };
         let (key, value) = match choice {
             // Going back to the configuration is always possible.
@@ -302,13 +312,12 @@ impl ConversationSettings {
                 toml::Value::from(provider.name.as_str()),
             ),
             ConversationChoice::Effort(Some(level)) => (
-                of_provider("reasoning_effort").map(Vec::from),
+                of_provider("reasoning_effort"),
                 toml::Value::from(level.to_string()),
             ),
-            ConversationChoice::Temperature(Some(value)) => (
-                of_provider("temperature").map(Vec::from),
-                toml::Value::from(*value),
-            ),
+            ConversationChoice::Temperature(Some(value)) => {
+                (of_provider("temperature"), toml::Value::from(*value))
+            }
         };
         let entry = key
             .and_then(|key| list.entries.iter().find(|entry| entry.key == key))
@@ -401,23 +410,27 @@ impl ConversationSettings {
             if let Some(provider) = &mut entry.provider {
                 provider.in_force = provider.name == on;
             }
-            let own = match entry.key.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-                [DEFAULT_PROVIDER] => self
+            let field = match provider_of(&entry.key) {
+                Some((name, [field])) if name == on => Some(field.as_str()),
+                _ => entry
+                    .key
+                    .first()
+                    .map(String::as_str)
+                    .filter(|_| entry.key.len() == 1),
+            };
+            let own = match field {
+                Some(DEFAULT_PROVIDER) => self
                     .provider()
                     .filter(|name| *name == on)
                     .map(|name| (name.into(), name.to_string(), self.asked_provider.is_some())),
-                ["providers", name, "reasoning_effort"] if name == on => {
-                    effort.as_ref().map(|level| {
-                        let asked = self.asked.reasoning_effort.is_some();
-                        (level.as_str().into(), level.clone(), asked)
-                    })
-                }
-                ["providers", name, "temperature"] if name == on => {
-                    sampling.temperature.map(|value| {
-                        let asked = self.asked.temperature.is_some();
-                        (value.into(), number(value), asked)
-                    })
-                }
+                Some("reasoning_effort") => effort.as_ref().map(|level| {
+                    let asked = self.asked.reasoning_effort.is_some();
+                    (level.as_str().into(), level.clone(), asked)
+                }),
+                Some("temperature") => sampling.temperature.map(|value| {
+                    let asked = self.asked.temperature.is_some();
+                    (value.into(), number(value), asked)
+                }),
                 _ => None,
             };
             if let Some((value, shown, asked)) = own {
@@ -506,6 +519,7 @@ mod tests {
                 caps_live: false,
                 capped_by_program: &BTreeSet::new(),
                 priced_by_program: &BTreeSet::new(),
+                on_sign_in: false,
                 limits_live: LimitsLive::default(),
                 refuses_by_default: false,
                 is_set: &|_| false,
@@ -517,6 +531,7 @@ mod tests {
         ProviderInfo {
             name: name.to_string(),
             model: "m".to_string(),
+            service: name.to_string(),
             is_default,
             location,
             context_window: None,

@@ -53,6 +53,10 @@ impl McpConnector for ConfigConnector {
         self.0.start_hint()
     }
 
+    fn without_keys(&self, text: String) -> String {
+        self.0.without_keys(text)
+    }
+
     fn connect(&self) -> ConnectFuture {
         self.0.connect()
     }

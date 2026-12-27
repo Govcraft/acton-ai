@@ -56,6 +56,7 @@ let conv = runtime.conversation()
 |---|---|
 | `.system("prompt")` | Set the system prompt for all messages |
 | `.restore(messages)` | Restore history from a previous session |
+| `.restore_added(messages)` | Say what of that history was added to its last question while the model worked on it |
 | `.with_exit_tool()` | Enable the built-in exit detection tool |
 | `.without_exit_tool()` | Explicitly disable the exit tool |
 | `.build().await` | Spawn the actor and return a `Conversation` |
@@ -409,9 +410,15 @@ if let Err(error) = &opened {
 }
 
 let mut saved = chat.saved();
-let conv = runtime.conversation().restore(chat.history).build().await;
+let conv = runtime
+    .conversation()
+    .restore(chat.history)
+    .restore_added(chat.added)
+    .build()
+    .await;
 ```
 
+- `chat.added` is what the person added to the last question while the model worked on it, when that question got no answer. With it the conversation knows the question when you send it again. It is read from the notes you [save with each turn](#save-what-a-turn-added), and is empty without them.
 - `chat.settings` holds what was chosen for this chat, `chat.passed_over` the project's chats that are open somewhere else, and `chat.unprotected` why nothing keeps a second program out, when nothing does.
 - `saved` goes on to [Save what a turn added](#save-what-a-turn-added). It knows how many messages the store holds, so a turn that is sent twice is saved once.
 - A chat you started without a session gets one later with `CreateSession::named(name, agent).for_conversation(conversation.id().clone())`. Then a chat in which nothing was said leaves nothing in the store, and turn records kept under the conversation's ID belong to the session. The store refuses an ID it already has.
@@ -1219,6 +1226,31 @@ if let SuggestionOutcome::Check(check) = suggested.outcome {
 - **`Suggest::of`** asks the provider that answered the turn. When the runtime no longer has it, the default provider is asked, and is sent the text of the turn. Clear or set `suggest.provider` to choose.
 - **To stop one,** send `SkipSuggestion::new(turn)`. Its asker is answered with `Skipped`.
 - **A proposal is only that.** Hold it against the turn's own answer with `Expect::failures`, and let the person decide.
+
+### Letting an actor keep the steps
+
+A front end usually wants all of it: propose a check for the last turn, show it, keep it or take the person's own. `Cases` is the actor that does the steps, for every conversation of the runtime. It reads the turns from [`TurnRecords`](#recording-every-turn).
+
+```rust
+use acton_ai::case::{Cases, CasesConfig, KeepCheck, KeepWritten, ProposeCheck};
+
+let cases = Cases::start(&runtime, &records, CasesConfig::new("cases.jsonl")).await;
+
+let proposal = cases.ask(ProposeCheck::for_last(conversation)).await?.result?;
+// Show `proposal.name`, `proposal.expect` and `proposal.failures`.
+
+let kept = cases.ask(KeepCheck::new(proposal.check)).await?.result?;
+// Or with the person's own check:
+let expect = json!({ "contains": "5 days" });
+let kept = cases.ask(KeepWritten::for_last(conversation, expect)).await?.result?;
+```
+
+- **A proposal has an ID,** `proposal.check`, and names its turn. It stays open while the conversation goes on, until it is kept, a newer one is asked for in the same conversation, or the session is deleted. When the dataset cannot be written it stays open too.
+- **`SkipCheck`** stops asking the model. Whoever waits is answered with `CasesErrorKind::Skipped`.
+- **A turn that makes no case** is refused before a model is asked. `CasesConfig::without_suggestions` asks none at all.
+- **One dataset or several:** `KeepCheck::in_dataset` and `KeepWritten::in_dataset` name another file than the one it was started with. Cases are added one after the other, so two at once don't take the same name.
+- **Keys** the runtime knows are looked for just before the case is written, and never reach the file.
+- **`ReadCheck`** gives the check proposed or kept last for a turn, to hold more runs of it to.
 
 ## Running a turn again
 

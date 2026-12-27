@@ -1047,18 +1047,15 @@ impl SettingProposals {
                 )),
             });
         };
-        let key: Vec<String> = match setting {
-            Proposable::Effort => ["providers", &self.on.provider, "reasoning_effort"]
-                .map(str::to_string)
-                .into(),
-            Proposable::Temperature => ["providers", &self.on.provider, "temperature"]
-                .map(str::to_string)
-                .into(),
-            Proposable::Provider => vec!["default_provider".to_string()],
+        let entry = match setting {
+            Proposable::Effort => list.of_provider(&self.on.provider, "reasoning_effort"),
+            Proposable::Temperature => list.of_provider(&self.on.provider, "temperature"),
+            Proposable::Provider => list.get("default_provider"),
         };
-        let Some(entry) = list.entries.iter().find(|entry| entry.key == key) else {
+        let Some(entry) = entry else {
             return Err(Unjudged::ThePersons(None));
         };
+        let key = entry.key.clone();
         if !self.may.contains(&setting) {
             return Err(Unjudged::ThePersons(Some(key)));
         }

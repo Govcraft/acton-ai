@@ -124,6 +124,7 @@ use acton_reactive::prelude::*;
 
 use super::list::{self, CompareWithFile, Facts, FileDifferences, ListSettings, SettingsList};
 use super::loosening::{self, Loosens};
+use super::models::{price_table, provider_of};
 use super::project_config::is_section;
 use super::reload::{self, ConfigFileInvalid, ConfigReloaded, Following, Glance, HeldInFile};
 use super::{ActonAIConfig, ApprovalMode};
@@ -700,7 +701,7 @@ impl ConfigKeeper {
         keeper.mutate_on::<ReadConfig>(|actor, ctx| {
             let reply = ctx.reply_envelope();
             let now = ConfigNow {
-                config: Arc::new(actor.model.in_force()),
+                config: Arc::new(actor.model.in_force().expanded()),
                 file: actor.model.file.clone(),
             };
             Reply::pending(async move { reply.send(now).await })
@@ -1097,22 +1098,25 @@ impl ConfigKeeper {
     /// it runs.
     fn follows(&self, key: &[String]) -> bool {
         let limits = self.limits_live;
+        // A further model is a provider of the runtime, and its own table
+        // is followed as an entry is.
+        if let Some((name, [field])) = provider_of(key) {
+            return match field.as_str() {
+                // Only a price the program did not give, of a provider
+                // that was there at the start.
+                "pricing" => self.caps_live && self.providers.get(&name) == Some(&false),
+                "context_window_tokens" => limits.windows && self.providers.contains_key(&name),
+                "temperature" | "reasoning_effort" => {
+                    limits.sampling && self.providers.contains_key(&name)
+                }
+                _ => false,
+            };
+        }
         let parts: Vec<&str> = key.iter().map(String::as_str).collect();
         match parts.as_slice() {
             ["cli", "approval"] => true,
             ["budget", "total_usd" | "chatgpt_tokens" | "warn_at_percent" | "allow_unpriced"]
             | ["budget", "providers" | "provider_tokens", _] => self.caps_live,
-            // Only a price the program did not give, of a provider that
-            // was there at the start.
-            ["providers", name, "pricing"] => {
-                self.caps_live && self.providers.get(*name) == Some(&false)
-            }
-            ["providers", name, "context_window_tokens"] => {
-                limits.windows && self.providers.contains_key(*name)
-            }
-            ["providers", name, "temperature" | "reasoning_effort"] => {
-                limits.sampling && self.providers.contains_key(*name)
-            }
             ["context", "max_tokens" | "reserved_for_response"] => limits.windows,
             ["context", "auto_compact" | "compact_threshold" | "keep_recent_turns"] => {
                 limits.summaries
@@ -1157,12 +1161,17 @@ impl ConfigKeeper {
                 Caller::Model => "the model",
                 _ => "a program",
             };
+            // A key under a model that is not there would add the model.
+            let config = crate::config::from_str(&self.text).unwrap_or_default();
+            let adds = |key: &[String]| {
+                provider_of(key).is_some_and(|(name, _)| config.place(&name).is_none())
+            };
             let theirs: Vec<String> = change
                 .changes
                 .iter()
                 .flat_map(|one| touched(one, &held))
                 .filter(|key| match change.by {
-                    Caller::Model => !model_may_propose(key),
+                    Caller::Model => !model_may_propose(key) || adds(key),
                     _ => is_the_persons(key),
                 })
                 .map(|key| format!("`{}`", key.join(".")))
@@ -1350,6 +1359,7 @@ impl ConfigKeeper {
                 .filter(|(_, priced)| **priced)
                 .map(|(name, _)| name.clone())
                 .collect(),
+            on_sign_in: !self.on_sign_in.is_empty(),
             limits_live: self.limits_live,
             refuses_by_default: self.refuses_by_default,
         }
@@ -1358,8 +1368,10 @@ impl ConfigKeeper {
     /// Counts `change` as made: the keeper holds `after` from now on.
     fn apply(&mut self, change: &ChangeSettings, after: String) -> Announced {
         let before: toml::Table = self.text.parse().unwrap_or_default();
-        let was = crate::config::from_str(&self.text).unwrap_or_default();
-        let now = crate::config::from_str(&after).unwrap_or_default();
+        // An actor that owns a setting keeps it by the runtime's providers,
+        // of which a further model is one.
+        let read = |text: &str| crate::config::from_str(text).unwrap_or_default().expanded();
+        let (was, now) = (read(&self.text), read(&after));
         self.entries = entries(&after);
         self.text = after;
         self.revision += 1;
@@ -1448,8 +1460,7 @@ impl ConfigKeeper {
 /// Refuses a change that leaves a `[budget]` section no runtime would
 /// start with: one that sets no cap or a cap that is no amount, or a cap
 /// in dollars over a provider it cannot see, which has no prices and no
-/// cap in tokens that counts it, or a cap on a ChatGPT sign-in that no
-/// provider uses. The program's part counts: `running` names the providers
+/// cap in tokens that counts it. The program's part counts: `running` names the providers
 /// it has, with whether it gave each a price, and `on_sign_in` those that
 /// use the sign-in. A budget that was already so is not held against a
 /// change to something else.
@@ -1459,8 +1470,12 @@ fn budget_holds(
     before: &str,
     after: &str,
 ) -> Result<(), String> {
-    let read = |text: &str| crate::config::from_str(text).unwrap_or_default();
-    let (before, after) = (read(before), read(after));
+    let read = |text: &str| {
+        let config = crate::config::from_str(text).unwrap_or_default();
+        let services = config.services();
+        (config.expanded(), services)
+    };
+    let ((before, services_before), (after, services)) = (read(before), read(after));
     if let Some(Err(error)) = after
         .budget
         .as_ref()
@@ -1476,21 +1491,7 @@ fn budget_holds(
                 .get(name)
                 .is_some_and(|provider| provider.uses_chatgpt_plan())
     };
-    let for_nobody = |config: &ActonAIConfig| {
-        config
-            .budget
-            .as_ref()
-            .is_some_and(|budget| budget.chatgpt_tokens.is_some())
-            && on_sign_in.is_empty()
-            && !config.providers.keys().any(|name| signed_in(config, name))
-    };
-    if for_nobody(&after) && !for_nobody(&before) {
-        return Err(format!(
-            "The budget would not be one: {}.",
-            crate::facade::NOBODY_ON_THE_SIGN_IN
-        ));
-    }
-    let unseen = |config: &ActonAIConfig| -> Vec<String> {
+    let unseen = |config: &ActonAIConfig, services: &BTreeMap<String, String>| -> Vec<String> {
         let Some(budget) = config.budget.as_ref() else {
             return Vec::new();
         };
@@ -1510,6 +1511,9 @@ fn budget_holds(
                         .is_some_and(|provider| provider.pricing.is_some());
                 !priced
                     && !budget.provider_tokens.contains_key(name.as_str())
+                    && !services
+                        .get(*name)
+                        .is_some_and(|entry| budget.provider_tokens.contains_key(entry))
                     && !(budget.chatgpt_tokens.is_some() && signed_in(config, name))
             })
             .cloned()
@@ -1518,8 +1522,8 @@ fn budget_holds(
         names.dedup();
         names
     };
-    let was = unseen(&before);
-    let new: Vec<String> = unseen(&after)
+    let was = unseen(&before, &services_before);
+    let new: Vec<String> = unseen(&after, &services)
         .into_iter()
         .filter(|name| !was.contains(name))
         .collect();
@@ -1530,9 +1534,13 @@ fn budget_holds(
     Err(format!(
         "A cap in dollars is counted with prices, and {} would have none and no cap in \
          tokens, so what is used there would not be counted. Give {them} prices under \
-         [providers.NAME.pricing], cap {them} in tokens under [budget.provider_tokens], or with \
+         {}, cap {them} in tokens under [budget.provider_tokens], or with \
          chatgpt_tokens for a ChatGPT plan, or set allow_unpriced under [budget].",
         new.join(" and "),
+        match new.as_slice() {
+            [one] => price_table(services.get(one).unwrap_or(one), one),
+            _ => "[providers.NAME.pricing]".to_string(),
+        },
     ))
 }
 
@@ -1569,7 +1577,8 @@ impl Request for ReadConfig {
     type Response = ConfigNow;
 }
 
-/// The configuration in force, and the file it was read from.
+/// The configuration in force, with each further model as a provider of its
+/// own, and the file it was read from.
 #[acton_message]
 pub(crate) struct ConfigNow {
     pub(crate) config: Arc<ActonAIConfig>,
@@ -1588,6 +1597,8 @@ struct View {
     capped_by_program: BTreeSet<String>,
     /// The providers whose price the program set on the builder.
     priced_by_program: BTreeSet<String>,
+    /// Whether a provider of the runtime uses the ChatGPT sign-in.
+    on_sign_in: bool,
     limits_live: crate::config::list::LimitsLive,
     /// Whether changes are refused where nobody named an approval mode.
     refuses_by_default: bool,
@@ -1605,8 +1616,11 @@ async fn read_file(path: Option<&std::path::Path>) -> Option<Result<toml::Table,
 /// The setting `key` belongs to, as the list of settings names it: a
 /// price is one setting with several keys.
 fn as_listed(mut key: Vec<String>) -> Vec<String> {
-    if key.len() > 3 && key[0] == "providers" && key[2] == "pricing" {
-        key.truncate(3);
+    if let Some((_, [pricing, inner @ ..])) = provider_of(&key) {
+        if pricing == "pricing" {
+            let own = key.len() - inner.len();
+            key.truncate(own);
+        }
     }
     key
 }
@@ -1669,6 +1683,7 @@ impl View {
                 caps_live: self.caps_live,
                 capped_by_program: &self.capped_by_program,
                 priced_by_program: &self.priced_by_program,
+                on_sign_in: self.on_sign_in,
                 limits_live: self.limits_live,
                 refuses_by_default: self.refuses_by_default,
                 is_set: &is_set,
@@ -1718,7 +1733,7 @@ fn value_set<'a>(change: &'a SettingChange, key: &[String]) -> Option<&'a toml::
 fn price_is_whole(change: &ChangeSettings, held: &toml::Table) -> Result<(), String> {
     let set: Vec<Vec<String>> = change.changes.iter().flat_map(set_leaves).collect();
     for key in &set {
-        let [providers, name, pricing, field] = key.as_slice() else {
+        let Some((name, [pricing, field])) = provider_of(key) else {
             continue;
         };
         let other = match field.as_str() {
@@ -1726,15 +1741,15 @@ fn price_is_whole(change: &ChangeSettings, held: &toml::Table) -> Result<(), Str
             list::OUTPUT_PRICE => list::INPUT_PRICE,
             _ => continue,
         };
-        let other = [providers, name, pricing, other].map(String::from);
-        if pricing == "pricing"
-            && !set.contains(&other.to_vec())
-            && list::lookup(held, &other).is_none()
-        {
+        let mut beside = key.clone();
+        beside.pop();
+        beside.push(other.to_string());
+        let other = beside;
+        if pricing == "pricing" && !set.contains(&other) && list::lookup(held, &other).is_none() {
             return Err(format!(
                 "{} has no price yet, and a price has two parts. Give both at once: what a \
                  million tokens of input cost, and what a million tokens of output cost.",
-                super::loosening_words::told(name)
+                super::loosening_words::told(&name)
             ));
         }
     }
@@ -1786,12 +1801,11 @@ fn touched(change: &SettingChange, held: &toml::Table) -> Vec<Vec<String>> {
 /// lets a model propose a change puts the proposal to a person first;
 /// this list is what stands when it does not.
 pub(crate) fn model_may_propose(key: &[String]) -> bool {
-    let parts: Vec<&str> = key.iter().map(String::as_str).collect();
-    matches!(
-        parts.as_slice(),
-        ["providers", _, "reasoning_effort" | "temperature"]
-    ) && !is_the_persons(key)
-        && !measures_the_model(key)
+    let of_a_provider = matches!(
+        provider_of(key),
+        Some((_, [field])) if matches!(field.as_str(), "reasoning_effort" | "temperature")
+    );
+    of_a_provider && !is_the_persons(key) && !measures_the_model(key)
 }
 
 /// Whether `key` decides how the model's own work is counted or what is
@@ -1801,11 +1815,13 @@ pub(crate) fn model_may_propose(key: &[String]) -> bool {
 /// person reads afterwards to see what it did. The kept files are what
 /// the person undoes it with.
 fn measures_the_model(key: &[String]) -> bool {
+    if matches!(provider_of(key), Some((_, [field, ..])) if field == "pricing") {
+        return true;
+    }
     let parts: Vec<&str> = key.iter().map(String::as_str).collect();
     matches!(
         parts.as_slice(),
-        ["providers", _, "pricing", ..]
-            | ["defaults", "usage_tracking"]
+        ["defaults", "usage_tracking"]
             | ["cli", "record" | "record_chat" | "record_chat_max_mb"]
             | ["cli", "keep_changes" | "keep_changes_max_mb"]
             | ["persistence", "db_path" | "memory_path"]
@@ -3106,6 +3122,130 @@ base_url = "http://127.0.0.1:1/v1"
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
+    /// A further model's own table is changed, held and followed as an
+    /// entry is, and what the runtime's actors are told has it as a
+    /// provider of its own.
+    #[tokio::test]
+    async fn a_further_model_is_changed_in_its_own_table() {
+        use list::{SettingKind, SettingSource};
+
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let text = format!(
+            "{PRICED}temperature = 0.7\n\n[providers.plan.models.\"big/one\"]\n\
+             pricing = {{ input_per_mtok = 4.0, output_per_mtok = 5.0 }}\n\n\
+             [budget]\nallow_unpriced = true\n[budget.providers]\nplan = 5.0\n"
+        );
+        let (keeper, file) = keeper_on(&mut runtime, folder.path(), &text).await;
+        let own = |field: &str| ["providers", "plan", "models", "big/one", field].map(String::from);
+
+        let list = listed(&keeper).await;
+        let row = |list: &SettingsList, field: &str| {
+            list.of_provider("plan/big/one", field)
+                .expect("listed")
+                .clone()
+        };
+        let warm = row(&list, "temperature");
+        assert_eq!(warm.key, own("temperature"));
+        assert_eq!(warm.value, Some(0.7.into()));
+        assert_eq!(warm.source, SettingSource::Because("plan".to_string()));
+        assert!(row(&list, "pricing").loosens, "its entry's cap counts it");
+        assert_eq!(row(&list, "model").shown, "big/one");
+        assert!(matches!(
+            row(&list, "model").kind,
+            SettingKind::Fixed { .. }
+        ));
+        let names: Vec<&str> = list
+            .entries
+            .iter()
+            .filter(|entry| entry.name == "temperature")
+            .filter_map(|entry| Some(entry.provider.as_ref()?.name.as_str()))
+            .collect();
+        assert_eq!(names, ["local", "plan", "plan/big/one"]);
+
+        let outcome = save(&keeper, [SettingChange::set(own("temperature"), 0.1)]).await;
+        assert!(
+            matches!(outcome, SettingsOutcome::Changed { .. }),
+            "{outcome:?}"
+        );
+        let written = std::fs::read_to_string(&file).expect("read");
+        let config = crate::config::from_str(&written).expect("a configuration");
+        assert_eq!(config.providers.len(), 2, "no entry was added");
+        assert_eq!(
+            config.expanded().providers["plan/big/one"].temperature,
+            Some(0.1)
+        );
+        let warm = row(&listed(&keeper).await, "temperature");
+        assert_eq!(warm.source, SettingSource::File);
+
+        let lower = SettingChange::set(own("pricing"), SettingKind::price(1.0, 5.0));
+        let outcome = save(&keeper, [lower]).await;
+        let SettingsOutcome::Held { means, .. } = outcome else {
+            panic!("a lower price is held: {outcome:?}");
+        };
+        assert!(means[0].contains("plan/big/one"), "{means:?}");
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// The model sets how a configured model reasons and samples, and adds
+    /// none: a table is made by the first key written under it.
+    #[tokio::test]
+    async fn the_model_adds_no_model() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let text = format!("{PRICED}\n[providers.plan.models.known]\n");
+        let (keeper, _) = keeper_on(&mut runtime, folder.path(), &text).await;
+        let warm = |model: &str| {
+            let key = ["providers", "plan", "models", model, "temperature"];
+            ChangeSettings::for_this_run([SettingChange::set(key, 0.1)], Caller::Model)
+        };
+        let outcome = keeper.ask(warm("known")).await.expect("answered");
+        assert!(
+            matches!(outcome, SettingsOutcome::Changed { .. }),
+            "{outcome:?}"
+        );
+        let empty = SettingChange::set(["providers", "plan", "models", "new"], toml::Table::new());
+        let added = ChangeSettings::for_this_run([empty], Caller::Model);
+        for change in [warm("new"), added] {
+            let outcome = keeper.ask(change).await.expect("answered");
+            let SettingsOutcome::Refused { why } = outcome else {
+                panic!("the model added a model: {outcome:?}");
+            };
+            assert!(why.contains("for a person to change"), "{why}");
+        }
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// A further model is a provider a cap in dollars cannot see without a
+    /// price, unless a cap in tokens on its entry counts it.
+    #[tokio::test]
+    async fn a_cap_is_refused_over_a_further_model_without_a_price() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let text = format!(
+            "{}\n[providers.local.models.big]\n",
+            PRICED.split("[providers.plan]").next().expect("a part")
+        );
+        let (keeper, _) = keeper_on(&mut runtime, folder.path(), &text).await;
+        let cap = SettingChange::set(["budget", "total_usd"], 5.0);
+        let outcome = save(&keeper, [cap.clone()]).await;
+        let SettingsOutcome::Refused { why } = outcome else {
+            panic!("the cap was taken: {outcome:?}");
+        };
+        assert!(why.contains("local/big would have none"), "{why}");
+        assert!(
+            why.contains("[providers.local.models.\"big\".pricing]"),
+            "{why}"
+        );
+        let tokens = SettingChange::set(["budget", "provider_tokens", "local"], 1_000);
+        let outcome = save(&keeper, [cap, tokens]).await;
+        assert!(
+            matches!(outcome, SettingsOutcome::Changed { .. }),
+            "{outcome:?}"
+        );
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
     /// Half a price, one below zero and one that is no number would each
     /// count something as free. None is taken, however it is sent.
     #[tokio::test]
@@ -3242,7 +3382,9 @@ pricing = { input_per_mtok = 1.0, output_per_mtok = 2.0 }
         let kept = Kept {
             turns: Some(Turns::kept_in(&folder.join("locks"))),
             caps_live: true,
-            providers: BTreeMap::from([("local".to_string(), false), ("plan".to_string(), false)]),
+            providers: (config.clone().expanded().providers.into_keys())
+                .map(|name| (name, false))
+                .collect(),
             limits_live: list::LimitsLive {
                 windows: true,
                 summaries: true,
@@ -3468,6 +3610,26 @@ plan = 1000
         // The rest is as it was launched.
         assert_eq!(now.providers["plan"].model, "other");
         assert_eq!(now.budget.as_ref().expect("a budget").total_usd, Some(5.0));
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// A turn's record looks its provider up by name, which for a further
+    /// model is the entry's and the model's.
+    #[tokio::test]
+    async fn the_configuration_in_force_has_the_further_models_as_providers() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let text =
+            format!("{FOLLOWED}\n[providers.local.models.\"gemma-large\"]\ntemperature = 0.6\n");
+        let (keeper, _file, _hears) = following(&mut runtime, folder.path(), &text).await;
+        let key = ["providers", "local", "models", "gemma-large", "temperature"];
+        save(&keeper, [SettingChange::set(key, 0.2)]).await;
+
+        let now = keeper.ask(ReadConfig).await.expect("answered").config;
+        let large = &now.providers["local/gemma-large"];
+        assert_eq!(large.model, "gemma-large");
+        assert_eq!(large.temperature, Some(0.2));
+        assert_eq!(large.base_url, now.providers["local"].base_url);
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 

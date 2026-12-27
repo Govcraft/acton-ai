@@ -127,8 +127,26 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for EventTransport<T> {
 type Headers = HashMap<HeaderName, HeaderValue>;
 type HttpResult<T> = Result<T, StreamableHttpError<reqwest::Error>>;
 
+/// The HTTP client for a server: reqwest's, with the headers an Events
+/// request asks for, and with errors that do not name the address. rmcp logs
+/// these errors, and an address can hold a password or a key.
 #[derive(Clone)]
 pub(crate) struct EventHttp(pub reqwest::Client);
+
+impl EventHttp {
+    /// Takes the address, what it holds and the token out of an error.
+    fn unnamed<T>(uri: &str, auth: Option<&str>, result: HttpResult<T>) -> HttpResult<T> {
+        result.map_err(|error| match error {
+            StreamableHttpError::Client(error) => StreamableHttpError::Client(error.without_url()),
+            // It repeats some of what the server answered.
+            StreamableHttpError::UnexpectedServerResponse(answer) => {
+                let answer = crate::reason::without_keys(answer.into_owned(), uri, auth);
+                StreamableHttpError::UnexpectedServerResponse(answer.into())
+            }
+            other => other,
+        })
+    }
+}
 
 impl StreamableHttpClient for EventHttp {
     type Error = reqwest::Error;
@@ -168,9 +186,18 @@ impl StreamableHttpClient for EventHttp {
                 }
             }
         }
-        self.0
-            .post_message_with_response_limits(uri, message, session, auth, headers, limits)
-            .await
+        let result = self
+            .0
+            .post_message_with_response_limits(
+                uri.clone(),
+                message,
+                session,
+                auth.clone(),
+                headers,
+                limits,
+            )
+            .await;
+        Self::unnamed(&uri, auth.as_deref(), result)
     }
 
     async fn delete_session(
@@ -180,7 +207,11 @@ impl StreamableHttpClient for EventHttp {
         auth: Option<String>,
         headers: Headers,
     ) -> HttpResult<()> {
-        self.0.delete_session(uri, session, auth, headers).await
+        let result = self
+            .0
+            .delete_session(uri.clone(), session, auth.clone(), headers)
+            .await;
+        Self::unnamed(&uri, auth.as_deref(), result)
     }
 
     async fn get_stream(
@@ -191,7 +222,11 @@ impl StreamableHttpClient for EventHttp {
         auth: Option<String>,
         headers: Headers,
     ) -> HttpResult<BoxedSseResponse> {
-        self.0.get_stream(uri, session, last, auth, headers).await
+        let result = self
+            .0
+            .get_stream(uri.clone(), session, last, auth.clone(), headers)
+            .await;
+        Self::unnamed(&uri, auth.as_deref(), result)
     }
 
     async fn get_stream_with_max_sse_event_size(
@@ -203,8 +238,17 @@ impl StreamableHttpClient for EventHttp {
         headers: Headers,
         limit: usize,
     ) -> HttpResult<BoxedSseResponse> {
-        self.0
-            .get_stream_with_max_sse_event_size(uri, session, last, auth, headers, limit)
-            .await
+        let result = self
+            .0
+            .get_stream_with_max_sse_event_size(
+                uri.clone(),
+                session,
+                last,
+                auth.clone(),
+                headers,
+                limit,
+            )
+            .await;
+        Self::unnamed(&uri, auth.as_deref(), result)
     }
 }

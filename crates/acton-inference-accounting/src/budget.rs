@@ -403,6 +403,7 @@ impl Budget {
             shared_tokens: self.shared_tokens.clone(),
             warn_at_percent: self.warn_at_percent,
             allow_unpriced: self.allow_unpriced,
+            services: BTreeMap::new(),
         })
     }
 }
@@ -455,9 +456,80 @@ pub struct BudgetConfig {
     shared_tokens: BTreeMap<String, SharedTokenCap>,
     warn_at_percent: u8,
     allow_unpriced: bool,
+    /// The provider that others belong to, by their name. See
+    /// [`Self::with_services`].
+    services: BTreeMap<String, String>,
 }
 
 impl BudgetConfig {
+    /// Says which providers belong to another one, each as its own name and
+    /// the name of the one it belongs to. A cap on that one then counts
+    /// them too, beside any cap of their own.
+    ///
+    /// For a service that is set up once and serves several models, each of
+    /// which is a provider here. A provider that is no longer set up but has
+    /// spent something is named as well, so that its spending goes on
+    /// counting. Those named before stay, unless named again.
+    ///
+    /// ```rust
+    /// use acton_inference_accounting::Budget;
+    ///
+    /// let config = Budget::for_provider("claude", 2.00)
+    ///     .to_config()
+    ///     .unwrap()
+    ///     .with_services([("claude/opus".to_owned(), "claude".to_owned())]);
+    ///
+    /// assert!(config.counts("claude", "claude/opus"));
+    /// assert!(!config.counts("claude", "claude/other"));
+    /// ```
+    #[must_use]
+    pub fn with_services(mut self, services: impl IntoIterator<Item = (String, String)>) -> Self {
+        self.services.extend(services);
+        self
+    }
+
+    /// The provider that `provider` belongs to, which is itself unless
+    /// [`with_services`](Self::with_services) said otherwise.
+    #[must_use]
+    pub fn service_of<'a>(&'a self, provider: &'a str) -> &'a str {
+        self.services.get(provider).map_or(provider, String::as_str)
+    }
+
+    /// Whether a cap on `capped` counts what `provider` uses: it is that
+    /// provider, or belongs to it.
+    #[must_use]
+    pub fn counts(&self, capped: &str, provider: &str) -> bool {
+        capped == provider || capped == self.service_of(provider)
+    }
+
+    /// The names whose caps count what `provider` uses, the nearest first.
+    fn capped_as<'a>(&'a self, provider: &'a str) -> impl Iterator<Item = &'a str> {
+        let service = self.service_of(provider);
+        std::iter::once(provider).chain((service != provider).then_some(service))
+    }
+
+    /// The caps in dollars that count what `provider` uses, each by the name
+    /// it is on, the nearest first.
+    pub fn dollar_caps_on<'a>(&'a self, provider: &'a str) -> impl Iterator<Item = (&'a str, u64)> {
+        self.capped_as(provider)
+            .filter_map(|name| Some((name, self.provider_limit(name)?)))
+    }
+
+    /// The caps in tokens that count what `provider` uses, each by the name
+    /// it is on, the nearest first. Not those that several providers share
+    /// under a name of the cap's own.
+    pub fn token_caps_on<'a>(&'a self, provider: &'a str) -> impl Iterator<Item = (&'a str, u64)> {
+        self.capped_as(provider)
+            .filter_map(|name| Some((name, self.provider_token_limit(name)?)))
+    }
+
+    /// Whether the shared `cap` counts what `provider` uses: it names the
+    /// provider, or the one it belongs to.
+    #[must_use]
+    pub fn shares(&self, cap: &SharedTokenCap, provider: &str) -> bool {
+        self.capped_as(provider).any(|name| cap.covers(name))
+    }
+
     /// The token cap on `provider`, if it has one.
     #[must_use]
     pub fn provider_token_limit(&self, provider: &str) -> Option<u64> {
@@ -480,8 +552,11 @@ impl BudgetConfig {
     /// it shares.
     #[must_use]
     pub fn is_token_capped(&self, provider: &str) -> bool {
-        self.provider_tokens.contains_key(provider)
-            || self.shared_tokens.values().any(|cap| cap.covers(provider))
+        self.token_caps_on(provider).next().is_some()
+            || self
+                .shared_tokens
+                .values()
+                .any(|cap| self.shares(cap, provider))
     }
 
     /// Says which providers share the cap called `name`, for a program that
@@ -652,11 +727,25 @@ impl Spend {
         self.tokens.get(provider).copied().unwrap_or(0)
     }
 
-    /// Tokens counted for all the providers that share `cap`.
+    /// Tokens counted for all the providers that share `cap`, one of
+    /// `config`'s.
     #[must_use]
-    pub fn tokens_under(&self, cap: &SharedTokenCap) -> u64 {
-        cap.providers()
-            .fold(0, |sum, name| sum.saturating_add(self.tokens_for(name)))
+    pub fn tokens_under(&self, config: &BudgetConfig, cap: &SharedTokenCap) -> u64 {
+        sum_of(&self.tokens, |name| config.shares(cap, name))
+    }
+
+    /// What a cap of `config` on `capped` counts, in micro-USD: that
+    /// provider's spending and that of every provider belonging to it.
+    #[must_use]
+    pub fn microusd_against(&self, config: &BudgetConfig, capped: &str) -> u64 {
+        sum_of(&self.by_provider, |name| config.counts(capped, name))
+    }
+
+    /// What a token cap of `config` on `capped` counts: that provider's
+    /// tokens and those of every provider belonging to it.
+    #[must_use]
+    pub fn tokens_against(&self, config: &BudgetConfig, capped: &str) -> u64 {
+        sum_of(&self.tokens, |name| config.counts(capped, name))
     }
 
     /// The providers whose unpriced usage no cap of `config` covers: those
@@ -672,6 +761,14 @@ impl Spend {
             .cloned()
             .collect()
     }
+}
+
+/// Adds up the amounts of the names that `counts` is true for.
+pub(crate) fn sum_of(amounts: &BTreeMap<String, u64>, counts: impl Fn(&str) -> bool) -> u64 {
+    amounts
+        .iter()
+        .filter(|(name, _)| counts(name))
+        .fold(0, |sum, (_, amount)| sum.saturating_add(*amount))
 }
 
 // =============================================================================
@@ -783,11 +880,11 @@ pub fn decide(config: &BudgetConfig, spend: &Spend, provider: &str) -> BudgetDec
         }
     }
 
-    if let Some(limit) = config.provider_token_limit(provider) {
-        let spent = spend.tokens_for(provider);
+    for (name, limit) in config.token_caps_on(provider) {
+        let spent = spend.tokens_against(config, name);
         if spent >= limit {
             return BudgetDecision::TokensSpent {
-                provider: provider.to_string(),
+                provider: name.to_string(),
                 limit_tokens: limit,
                 spent_tokens: spent,
             };
@@ -795,8 +892,8 @@ pub fn decide(config: &BudgetConfig, spend: &Spend, provider: &str) -> BudgetDec
     }
 
     for (name, cap) in config.shared_token_caps() {
-        let spent = spend.tokens_under(cap);
-        if cap.covers(provider) && spent >= cap.limit_tokens() {
+        let spent = spend.tokens_under(config, cap);
+        if config.shares(cap, provider) && spent >= cap.limit_tokens() {
             return BudgetDecision::SharedTokensSpent {
                 cap: name.to_string(),
                 limit_tokens: cap.limit_tokens(),
@@ -805,11 +902,11 @@ pub fn decide(config: &BudgetConfig, spend: &Spend, provider: &str) -> BudgetDec
         }
     }
 
-    if let Some(limit) = config.provider_limit(provider) {
-        let spent = spend.for_provider(provider);
+    for (name, limit) in config.dollar_caps_on(provider) {
+        let spent = spend.microusd_against(config, name);
         if spent >= limit {
             return BudgetDecision::Denied {
-                scope: BudgetScope::Provider(provider.to_string()),
+                scope: BudgetScope::Provider(name.to_string()),
                 limit_microusd: limit,
                 spent_microusd: spent,
             };
@@ -995,8 +1092,8 @@ pub fn crossings(config: &BudgetConfig, before: &Spend, after: &Spend) -> Vec<Bu
         scope_crossings(
             &BudgetScope::Provider(name.clone()),
             *limit,
-            before.for_provider(name),
-            after.for_provider(name),
+            before.microusd_against(config, name),
+            after.microusd_against(config, name),
             config.warn_at_percent,
             &mut events,
         );
@@ -1006,8 +1103,8 @@ pub fn crossings(config: &BudgetConfig, before: &Spend, after: &Spend) -> Vec<Bu
         token_crossings(
             BudgetScope::Provider(name.clone()),
             *limit,
-            before.tokens_for(name),
-            after.tokens_for(name),
+            before.tokens_against(config, name),
+            after.tokens_against(config, name),
             config.warn_at_percent,
             &mut events,
         );
@@ -1017,8 +1114,8 @@ pub fn crossings(config: &BudgetConfig, before: &Spend, after: &Spend) -> Vec<Bu
         token_crossings(
             BudgetScope::Shared(name.clone()),
             cap.limit_tokens,
-            before.tokens_under(cap),
-            after.tokens_under(cap),
+            before.tokens_under(config, cap),
+            after.tokens_under(config, cap),
             config.warn_at_percent,
             &mut events,
         );
@@ -1197,6 +1294,10 @@ pub struct BudgetStatus {
     /// of the cap.
     #[serde(default)]
     pub shared_tokens: BTreeMap<String, TokenStatus>,
+    /// The provider that others belong to, by their name. A cap on it
+    /// counts them as well.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub services: BTreeMap<String, String>,
     /// The warning threshold in force, as a percentage. `0` means warnings
     /// are disabled.
     pub warn_at_percent: u8,
@@ -1209,6 +1310,15 @@ impl BudgetStatus {
     #[must_use]
     pub fn provider(&self, name: &str) -> Option<&ScopeStatus> {
         self.providers.get(name)
+    }
+
+    /// The token caps that count what the provider `name` uses, each with
+    /// its standing: its own, and that of the provider it belongs to.
+    pub fn token_caps_on<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a TokenStatus> {
+        let service = self.services.get(name).filter(|service| *service != name);
+        std::iter::once(name)
+            .chain(service.map(String::as_str))
+            .filter_map(|capped| self.provider_tokens.get(capped))
     }
 
     /// Headroom under the process-wide cap, in dollars.
@@ -1253,7 +1363,7 @@ pub fn status(config: &BudgetConfig, spend: &Spend) -> BudgetStatus {
                     name.clone(),
                     ScopeStatus {
                         limit_microusd: *limit,
-                        spent_microusd: spend.for_provider(name),
+                        spent_microusd: spend.microusd_against(config, name),
                     },
                 )
             })
@@ -1266,7 +1376,7 @@ pub fn status(config: &BudgetConfig, spend: &Spend) -> BudgetStatus {
                     name.clone(),
                     TokenStatus {
                         limit_tokens: *limit,
-                        spent_tokens: spend.tokens_for(name),
+                        spent_tokens: spend.tokens_against(config, name),
                     },
                 )
             })
@@ -1279,11 +1389,12 @@ pub fn status(config: &BudgetConfig, spend: &Spend) -> BudgetStatus {
                     name.clone(),
                     TokenStatus {
                         limit_tokens: cap.limit_tokens,
-                        spent_tokens: spend.tokens_under(cap),
+                        spent_tokens: spend.tokens_under(config, cap),
                     },
                 )
             })
             .collect(),
+        services: config.services.clone(),
         warn_at_percent: config.warn_at_percent,
         allow_unpriced: config.allow_unpriced,
     }
@@ -1336,7 +1447,103 @@ mod tests {
             shared_tokens: BTreeMap::new(),
             warn_at_percent: warn,
             allow_unpriced: allow,
+            services: BTreeMap::new(),
         }
+    }
+
+    /// The names of models, each under the entry it belongs to.
+    fn under(services: &[(&str, &str)]) -> Vec<(String, String)> {
+        services
+            .iter()
+            .map(|(name, service)| ((*name).to_string(), (*service).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_cap_on_an_entry_counts_the_models_that_belong_to_it() {
+        let config = config(None, &[("a", 1_000)], 80, false).with_services(under(&[("a/x", "a")]));
+        // `a/b` is an entry of its own, whatever its name looks like.
+        let used = spend(9_900, &[("a", 400), ("a/x", 600), ("a/b", 8_900)], &[]);
+
+        let refused = BudgetDecision::Denied {
+            scope: BudgetScope::Provider("a".to_string()),
+            limit_microusd: 1_000,
+            spent_microusd: 1_000,
+        };
+        assert_eq!(decide(&config, &used, "a"), refused);
+        assert_eq!(decide(&config, &used, "a/x"), refused);
+        assert_eq!(decide(&config, &used, "a/b"), BudgetDecision::Allowed);
+
+        assert_eq!(status(&config, &used).providers["a"].spent_microusd, 1_000);
+        let before = spend(9_300, &[("a", 400), ("a/b", 8_900)], &[]);
+        assert_eq!(crossings(&config, &before, &used).len(), 2, "warned, over");
+    }
+
+    #[test]
+    fn a_models_own_cap_and_its_entrys_both_hold() {
+        let services = under(&[("a/x", "a"), ("a/y", "a")]);
+        let config = config(None, &[("a", 1_000), ("a/x", 100)], 0, false).with_services(services);
+        let used = spend(100, &[("a/x", 100)], &[]);
+
+        assert!(matches!(
+            decide(&config, &used, "a/x"),
+            BudgetDecision::Denied { scope: BudgetScope::Provider(name), .. } if name == "a/x"
+        ));
+        assert_eq!(decide(&config, &used, "a/y"), BudgetDecision::Allowed);
+        assert_eq!(decide(&config, &used, "a"), BudgetDecision::Allowed);
+    }
+
+    #[test]
+    fn a_token_cap_on_an_entry_counts_its_models_and_covers_one_without_a_price() {
+        let config = Budget::usd(5.0)
+            .provider_tokens("a", 1_000)
+            .to_config()
+            .unwrap()
+            .with_services(under(&[("a/x", "a")]));
+        let used = |main, further| {
+            spend(0, &[], &["a/x"])
+                .with_tokens([("a".to_string(), main), ("a/x".to_string(), further)])
+        };
+
+        assert!(config.is_token_capped("a/x"));
+        assert_eq!(
+            decide(&config, &used(300, 300), "a/x"),
+            BudgetDecision::Allowed
+        );
+        assert_eq!(
+            decide(&config, &used(300, 700), "a/x"),
+            BudgetDecision::TokensSpent {
+                provider: "a".to_string(),
+                limit_tokens: 1_000,
+                spent_tokens: 1_000,
+            }
+        );
+        let standing = status(&config, &used(300, 300));
+        let on_the_model: Vec<u64> = standing
+            .token_caps_on("a/x")
+            .map(TokenStatus::remaining_tokens)
+            .collect();
+        assert_eq!(on_the_model, [400]);
+    }
+
+    /// A model that is gone from the configuration is no longer among those
+    /// who share a cap, and what it used still counts with its entry.
+    #[test]
+    fn a_shared_cap_counts_a_model_by_its_entry() {
+        let config = Budget::for_shared_tokens("my plan", ["plan".to_string()], 1_000)
+            .to_config()
+            .unwrap()
+            .with_services(under(&[("plan/old", "plan")]));
+        let used = Spend::default()
+            .with_tokens([("plan".to_string(), 100), ("plan/old".to_string(), 900)]);
+
+        assert!(matches!(
+            decide(&config, &used, "plan"),
+            BudgetDecision::SharedTokensSpent {
+                spent_tokens: 1_000,
+                ..
+            }
+        ));
     }
 
     fn spend(total: u64, providers: &[(&str, u64)], unpriced: &[&str]) -> Spend {

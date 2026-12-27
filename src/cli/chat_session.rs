@@ -661,6 +661,7 @@ mod tests {
             passed_over: Vec::new(),
             others: Vec::new(),
             history: Vec::new(),
+            added: Vec::new(),
             settings: Default::default(),
         }
     }

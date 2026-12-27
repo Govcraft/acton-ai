@@ -17,11 +17,9 @@ use crate::cli::error::CliError;
 use crate::cli::output::OutputWriter;
 use crate::cli::runtime::CliRuntime;
 use crate::cli::ConfigSource;
-use crate::record::RunRecord;
 use crate::secrets::Secrets;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 /// Options for the case command.
 #[derive(Debug, clap::Args)]
@@ -147,69 +145,6 @@ fn what_helps(problem: &CaseError) -> &'static str {
     }
 }
 
-/// The record of one turn, read for the chat's `/case`.
-pub(crate) struct RecordedTurn {
-    turn: Arc<RunRecord>,
-    /// The same as JSON, as its file holds it.
-    record: Value,
-}
-
-impl RecordedTurn {
-    /// The turn `record` is of.
-    pub(crate) fn of(record: Arc<RunRecord>) -> Result<Self, String> {
-        Ok(Self {
-            record: serde_json::to_value(&*record).map_err(|error| error.to_string())?,
-            turn: record,
-        })
-    }
-
-    /// The turn's own id.
-    pub(crate) fn id(&self) -> &str {
-        self.record["meta"]["id"].as_str().unwrap_or_default()
-    }
-
-    /// The turn itself.
-    pub(crate) fn record(&self) -> &RunRecord {
-        &self.turn
-    }
-
-    /// Why the turn can be made no case of, when it cannot.
-    pub(crate) fn no_case(&self) -> Option<String> {
-        let options = CaseOptions::new();
-        let made = Case::from_record(&self.turn, options);
-        made.err().map(|problem| problem.to_string())
-    }
-
-    /// Adds the turn to the dataset at `path` as a case that makes the
-    /// checks in `expect`, with `secrets` and whatever is marked as a
-    /// credential removed. Returns what to tell the person.
-    pub(crate) fn keep(
-        &self,
-        id: Option<&str>,
-        expect: &Value,
-        path: &Path,
-        secrets: Secrets,
-    ) -> Result<Vec<String>, String> {
-        // Before the checks are read: what is wrong with one is said with
-        // the words in it.
-        if secrets.are_in(expect) {
-            return Err(CaseErrorKind::SecretInTheCheck.to_string());
-        }
-        let expect = Expect::from_json(expect)
-            .map_err(|problem| format!("the case is not one `eval` can run: {problem}"))?;
-        let mut options = CaseOptions::new().checking(expect).without_secrets(secrets);
-        if let Some(id) = id {
-            options = options.named(id);
-        }
-        let made = Case::from_record(&self.turn, options).map_err(|problem| problem.to_string())?;
-        // A second check for the same turn is a second case, not a clash:
-        // it is kept under the same name with a number after it.
-        let kept = Dataset::keep(path, &made, TakenId::Number)
-            .map_err(|problem| format!("dataset '{}': {problem}", path.display()))?;
-        Ok(notes(Some((path, &kept)), &made))
-    }
-}
-
 /// The keys of the configured services, when a config can be read.
 fn configured_keys(source: ConfigSource<'_>) -> Secrets {
     CliRuntime::load_config(source)
@@ -224,8 +159,9 @@ fn configured_keys(source: ConfigSource<'_>) -> Secrets {
         .unwrap_or_default()
 }
 
-/// What the person is told beside the case itself.
-fn notes(kept: Option<(&Path, &KeptCase)>, made: &MadeCase) -> Vec<String> {
+/// What the person is told beside the case itself, here and by the chat's
+/// `/case`.
+pub(crate) fn notes(kept: Option<(&Path, &KeptCase)>, made: &MadeCase) -> Vec<String> {
     let mut notes = Vec::new();
     let job = &made.origin.job;
     match kept {
