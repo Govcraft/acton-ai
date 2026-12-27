@@ -77,16 +77,25 @@ pub(super) struct Chat<'a> {
 impl ChatRecords {
     /// Starts recording a chat's turns. `None` when the config says not to,
     /// or when the actor that records them does not answer.
+    ///
+    /// `records` is that actor, when it recorded another conversation of
+    /// this chat before.
     pub(super) async fn start(
         rt: &CliRuntime,
         trust: &Trust,
         limit_mb: Option<u64>,
         chat: Chat<'_>,
+        records: Option<ActorHandle>,
     ) -> Option<Self> {
         let limit_mb = limit_mb.unwrap_or(turn_shelf::DEFAULT_LIMIT_MB);
         let files = rt.chat_files();
-        let config = files.records().with_limit_mb(limit_mb);
-        let records = TurnRecords::start(&rt.ai, config).await;
+        let records = match records {
+            Some(records) => records,
+            None => {
+                let config = files.records().with_limit_mb(limit_mb);
+                TurnRecords::start(&rt.ai, config).await
+            }
+        };
         let keep = KeepConversation::new(chat.conversation.clone(), &trust.workspace)
             .in_session(chat.session)
             .told(chat.memory)

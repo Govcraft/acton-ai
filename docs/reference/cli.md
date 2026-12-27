@@ -289,6 +289,18 @@ keep_changes_max_mb = 1000  # or more; 0 means no limit
 
 `/settings copies` and `/settings copies-limit` change them too, from the next chat. The model can't. The file tools are also closed to the session database, the shared memory file, and the `turns`, `again` and `typed` folders beside the database. A folder of yours that has one of these names and holds other files stays open to them.
 
+### Go back to an earlier message
+
+`/back`, or Esc twice on an empty box, lists your messages, the last one first. Pick one, and pick what goes back to before it:
+
+- **The conversation.** The model no longer has what came after, and your message is in the box again, to change and send. Nothing said is lost: all of it is kept as another session, named like `main-before-1432` for the time you sent the message, and `acton-ai session list` has it.
+- **The files** that the model changed since. A file that you or a command changed after the model is left as it is, unless you mark it. The list says of each file what will happen to it.
+- **Both.**
+
+`/back` can also undo the last going back on files. What a shell command changed is not kept, so it does not go back. The settings you chose in the chat stay.
+
+It works while nothing runs and no message waits, and it needs the input box, so the line prompt has no `/back`.
+
 A turn's record can become a test: [`acton-ai case`](#a-turn-of-a-chat-as-a-case) takes it with the conversation that led up to it, and `eval chat` runs it.
 
 ### Keep a turn as a test
