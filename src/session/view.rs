@@ -4,6 +4,10 @@
 //! data: it has no sentence for a screen, and nothing in it assumes one
 //! window or one chat at a time. A front end that attaches late, or a second
 //! one, draws the newest and has missed nothing.
+//!
+//! There is one exception: what a command of the person's own prints while
+//! it runs goes only to the front end that started it. The others see that
+//! it runs, and what it printed once it is over, in the row it leaves.
 
 use super::note::Tool;
 use super::row::{Added, Row, RowId, What};

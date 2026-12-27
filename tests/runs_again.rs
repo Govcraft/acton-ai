@@ -12,16 +12,19 @@ use std::path::Path;
 use std::sync::Arc;
 
 use acton_ai::again::{
-    AgainErrorKind, Doubt, NeedsYes, NotOnRecord, PlanRuns, Run, RunEnding, RunFinished, RunPlan,
-    RunsAgain, RunsConfig, RunsFinished, StartRuns, StopRuns, ToolsRun, MOST_RUNS,
+    AgainErrorKind, Doubt, NeedsYes, NotOnRecord, PlanRuns, PlanTurn, Run, RunEnding, RunFinished,
+    RunPlan, RunsAgain, RunsConfig, RunsFinished, StartRuns, StopRuns, ToolsRun, MOST_RUNS,
 };
-use acton_ai::case::Expect;
+use acton_ai::case::{Cases, CasesConfig, Expect, KeepWritten};
 use acton_ai::config::{ActonAIConfig, SandboxFileConfig};
 use acton_ai::memory::{
     CreateSession, DeleteSession, InitMemoryStore, MemoryStore, PersistenceConfig,
 };
 use acton_ai::prelude::*;
-use acton_ai::record::{RecordsConfig, RecordsRemoved, RecordsRemover, RunRecord};
+use acton_ai::record::{
+    KeepConversation, RecordsConfig, RecordsRemoved, RecordsRemover, RunRecord, TurnBegan,
+    TurnEnding, TurnOver, TurnRecords, WhenKept,
+};
 use serde_json::json;
 use tokio::sync::{mpsc, Semaphore};
 
@@ -68,6 +71,8 @@ impl LLMClient for Echo {
 struct App {
     ai: ActonAI,
     runs: ActorHandle,
+    records: ActorHandle,
+    cases: ActorHandle,
     asked: mpsc::UnboundedReceiver<Vec<Message>>,
     go: Arc<Semaphore>,
     dir: tempfile::TempDir,
@@ -110,10 +115,16 @@ async fn app(priced: bool) -> App {
     let how = RunsConfig::new(dir.path().join("again"), config)
         .building(adds)
         .with_limit_mb(1);
-    let runs = RunsAgain::start(&ai, how).await;
+    let turns = RecordsConfig::new(dir.path().join("turns"));
+    let records = TurnRecords::start(&ai, turns).await;
+    let dataset = CasesConfig::new(dir.path().join("cases.jsonl"));
+    let cases = Cases::start(&ai, &records, dataset.without_suggestions()).await;
+    let runs = RunsAgain::start(&ai, how.reading(&records, &cases)).await;
     App {
         ai,
         runs,
+        records,
+        cases,
         asked,
         go,
         dir,
@@ -472,7 +483,14 @@ async fn deleting_a_session_stops_its_runs_and_removes_what_they_wrote() {
 
     let (_, over) = all_of(&mut heard).await;
     assert_eq!(over.runs[0].ending, RunEnding::Stopped);
-    let gone = removed.recv().await.expect("told");
+    // The application's own `TurnRecords` was not told of the runs' folder,
+    // and says that it removed nothing.
+    let mut gone = [
+        removed.recv().await.expect("told"),
+        removed.recv().await.expect("told"),
+    ];
+    gone.sort_by_key(|gone| gone.runs);
+    let [_, gone] = gone;
     assert_eq!(gone.conversation, conversation);
     assert_eq!((gone.runs, gone.result), (1, Ok(0)));
     assert!(!root.join(conversation.to_string()).exists());
@@ -566,4 +584,100 @@ async fn a_setting_the_provider_cannot_be_sent_is_refused_when_the_runs_are_plan
         "{refused:?}"
     );
     assert!(refused.to_string().contains("`seed`"), "{refused}");
+}
+
+/// Has a turn recorded, as a front end does.
+async fn recorded(app: &mut App, chat: &Conversation, text: &str) -> TurnId {
+    let turn = TurnId::new();
+    let began = TurnBegan::new(chat.id().clone(), turn.clone(), text);
+    let ready = app.records.ask(began).await.expect("answered");
+    let options = TurnOptions::new()
+        .turn_id(turn.clone())
+        .record(&ready.recorder.expect("a recorder"));
+    app.go.add_permits(1);
+    let answer = chat.send_with(text, options).await.expect("it answers");
+    app.go.forget_permits(1);
+    app.asked.recv().await.expect("the turn asked");
+    let ending = TurnEnding::answered(&answer);
+    let over = TurnOver::new(chat.id().clone(), turn.clone(), ending);
+    app.records.ask(over).await.expect("answered");
+    let when = WhenKept::new(chat.id().clone(), turn.clone());
+    let kept = app.records.ask(when).await.expect("answered");
+    kept.result.expect("written");
+    turn
+}
+
+/// A front end names a turn. Its record, its folder and its check are read
+/// where they are kept, and the runs hold to the check as it is when they
+/// start.
+#[tokio::test]
+async fn a_turn_is_planned_by_its_name_and_held_to_its_check() {
+    let mut app = app(false).await;
+    let chat = app.ai.conversation().system("Be brief.").build().await;
+    let ask = || PlanTurn::last(chat.id().clone());
+    let refused = app.runs.ask(ask()).await.expect("answered").result;
+    assert_eq!(
+        refused.expect_err("no turn yet").kind,
+        AgainErrorKind::NotOnRecord
+    );
+    let work = app.dir.path().join("work");
+    let keep = KeepConversation::new(chat.id().clone(), work);
+    app.records.ask(keep).await.expect("answered");
+    let first = recorded(&mut app, &chat, "What is ten").await;
+    let last = recorded(&mut app, &chat, "What is twelve").await;
+
+    let of_first = PlanTurn::of(chat.id().clone(), first.clone());
+    let plan = app.runs.ask(of_first).await.expect("answered").result;
+    assert_eq!(plan.expect("it can be run").turn, first);
+    let plan = app.runs.ask(ask()).await.expect("answered").result;
+    let plan = plan.expect("it can be run");
+    assert_eq!((&plan.turn, plan.times, &plan.expect), (&last, 3, &None));
+
+    // The person writes a check before the runs start.
+    let written = KeepWritten::for_last(chat.id().clone(), json!({ "contains": "twelve" }));
+    let kept = app.cases.ask(written).await.expect("answered").result;
+    kept.expect("it is kept");
+    let (screen, mut heard) = front_end(&app.ai).await;
+    for why in [AgainErrorKind::CheckChanged, AgainErrorKind::NoPlan] {
+        let start = StartRuns::new(plan.batch.clone(), &screen);
+        let started = app.runs.ask(start).await.expect("answered").result;
+        assert_eq!(started.expect_err("it is refused").kind, why);
+    }
+
+    let plan = app.runs.ask(ask().times(1)).await.expect("answered").result;
+    let plan = plan.expect("it can be run");
+    assert_eq!((plan.times, &plan.expect), (1, &contains("twelve")));
+    // A plan that brings its own check is not held against the turn's.
+    let own = asked_of(&app, &ConversationId::new(), "What is six", 1).checking(contains("six"));
+    let own = planned(&app, own).await;
+    for plan in [plan, own] {
+        let start = StartRuns::new(plan.batch, &screen);
+        let started = app.runs.ask(start).await.expect("answered").result;
+        assert_eq!(started, Ok(()));
+        app.go.add_permits(1);
+        let (_, over) = all_of(&mut heard).await;
+        assert_eq!(over.runs[0].ending, RunEnding::Passed);
+    }
+}
+
+/// A folder that was removed is named, before anything runs.
+#[tokio::test]
+async fn a_turn_whose_folder_is_gone_is_not_planned() {
+    let mut app = app(false).await;
+    let chat = app.ai.conversation().build().await;
+    let work = app.dir.path().join("elsewhere");
+    std::fs::create_dir(&work).expect("a folder");
+    let keep = KeepConversation::new(chat.id().clone(), work.clone());
+    app.records.ask(keep).await.expect("answered");
+    recorded(&mut app, &chat, "What is ten").await;
+    let ask = || PlanTurn::last(chat.id().clone());
+    let plan = app.runs.ask(ask()).await.expect("answered").result;
+    assert_eq!(plan.expect("it can be run").workspace, work);
+
+    std::fs::remove_dir(&work).expect("it goes");
+    let plan = app.runs.ask(ask()).await.expect("answered").result;
+    assert_eq!(
+        plan.expect_err("nowhere to run").kind,
+        AgainErrorKind::WorkspaceGone { workspace: work }
+    );
 }

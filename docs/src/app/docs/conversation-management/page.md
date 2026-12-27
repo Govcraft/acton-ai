@@ -55,6 +55,7 @@ let conv = runtime.conversation()
 | Method | Description |
 |---|---|
 | `.system("prompt")` | Set the system prompt for all messages |
+| `.with_id(id)` | Go on under the ID of a conversation from before |
 | `.restore(messages)` | Restore history from a previous session |
 | `.restore_added(messages)` | Say what of that history was added to its last question while the model worked on it |
 | `.with_exit_tool()` | Enable the built-in exit detection tool |
@@ -410,15 +411,11 @@ if let Err(error) = &opened {
 }
 
 let mut saved = chat.saved();
-let conv = runtime
-    .conversation()
-    .restore(chat.history)
-    .restore_added(chat.added)
-    .build()
-    .await;
+let conv = chat.conversation(&runtime).build().await;
 ```
 
-- `chat.added` is what the person added to the last question while the model worked on it, when that question got no answer. With it the conversation knows the question when you send it again. It is read from the notes you [save with each turn](#save-what-a-turn-added), and is empty without them.
+- `chat.conversation(&runtime)` gives a builder for a conversation that goes on where the chat was left, with the chat's history and its ID. Records, events and kept files then name the same conversation each time the chat is opened. Add the system prompt and tools to it.
+- `chat.added` is what the person added to the last question while the model worked on it, when that question got no answer. The builder has it too, so the conversation knows the question when you send it again. It is read from the notes you [save with each turn](#save-what-a-turn-added), and is empty without them.
 - `chat.settings` holds what was chosen for this chat, `chat.passed_over` the project's chats that are open somewhere else, and `chat.unprotected` why nothing keeps a second program out, when nothing does.
 - `saved` goes on to [Save what a turn added](#save-what-a-turn-added). It knows how many messages the store holds, so a turn that is sent twice is saved once.
 - A chat you started without a session gets one later with `CreateSession::named(name, agent).for_conversation(conversation.id().clone())`. Then a chat in which nothing was said leaves nothing in the store, and turn records kept under the conversation's ID belong to the session. The store refuses an ID it already has.
@@ -447,6 +444,51 @@ for row in chat.rows(&store).await?.iter() {
 - A tool call that was refused says why in `tool.refused`, with the words the person gave.
 - The rows are data. How a stopped answer or a missing one is worded is up to you.
 - A front end that does not draw the whole chat again can show where it stopped: `session::row::last_exchange(&rows)` gives the last question with all that came after it, and how many questions and answers come before.
+
+### Let a session run the chat
+
+`session::sessions` and `session::chat` put the pieces above together. A session is an actor that owns one open chat: it asks the model, keeps a queue of what the person sends meanwhile, runs their `!` commands, saves each turn, and publishes the chat as a `View` each time it changes. Your front end sends it what the person does and draws the view.
+
+```rust
+use acton_ai::session::chat::{Submit, CLOSE_LIMIT};
+use acton_ai::session::row::Question;
+use acton_ai::session::sessions::{OpenSession, Sessions};
+
+// Once for each runtime.
+let sessions = Sessions::start(&runtime).await;
+
+let opened = OpenChat::named("work").or_create().ask(&store).await?;
+let conv = opened.conversation(&runtime).build().await;
+let session = OpenSession::new(&runtime, &conv)
+    .saved_as(&opened, &store)
+    .with_rows(opened.rows(&store).await?)
+    .with_commands(ShellOptions::new().dir(&workspace))
+    .ask(&sessions)
+    .await?;
+
+// What the person does goes to the session's actor.
+if let Some(chat) = session.running().await {
+    chat.ask(Submit::new(Question::new("What is in here?"))).await?;
+}
+
+// Draw the newest view, whenever there is one.
+let mut view = session.watch();
+while view.changed().await.is_ok() {
+    window.draw(&view.borrow_and_update());
+}
+
+let left = session.close(CLOSE_LIMIT).await;
+```
+
+- **What is sent while a turn runs** goes into that turn at its next pause, as described under [adding to a turn](#add-to-a-turn-while-it-runs), or after it. `Submit::going(Goes::AfterTheTurn)` always waits. `TakeBack` returns a message that waits.
+- **Commands** run only when you allow them with `with_commands`. Then what begins with `!` runs as the person, outside the sandbox. Use it only where a person types. `Submit::printing_to` names the actor that shows the output.
+- **A save that fails** does not end the chat. `view.unsaved` names what is not saved and why, and it goes with the next save.
+- **Several front ends** can show one chat. `FindSession::named("work")` gives the session that runs, and every copy of a `Session` sees the same view.
+- **Closing** stops what runs, saves, and lets go of the store's claim. `close` gives the last view, whose `unsaved` names what the store does not have. A runtime that shuts down does not close its sessions for you.
+- **When the actor stops by a fault**, its supervisor starts it again. It takes the chat up from the last view: a turn that ran is stopped and kept with what it had written, what waited goes on, and what was not saved is saved. Ask `session.running()` for the actor each time you send, because it is another one then. It waits while the actor starts.
+- `SessionOpened`, `TurnSaved` and `SessionClosed` are broadcast for other actors.
+
+From the moment a session has a conversation, only the session sends to it. Tool approvals still go to whoever staffs the approval desk.
 
 ### What a turn's tools returned
 
@@ -578,7 +620,7 @@ let position = branched.session.message_count;
 
 Deleting a chat doesn't delete the same words in the others. Ask with `AlsoIn` which other sessions hold some of the same messages, and tell the person before they confirm.
 
-Files the tools changed are not changed back.
+Files the tools changed are not changed back. [`PutBack`](#keep-the-files-a-turn-changes) does that.
 
 ---
 
@@ -638,7 +680,9 @@ let restored = kept.ask(back).await?.result?;
 - Files the model made are removed. Folders stay.
 - Nothing goes back while a turn runs. A turn counts as running for as long as something holds its `TurnFiles`, so don't keep one yourself.
 - With `BranchSession`, put the files back in the old conversation first. Undo it there too.
-- Each file is looked at again right before it is replaced. A program that writes it in the instant after that loses what it wrote. A file that has several hard links loses its tie to the others.
+- Each file is looked at again right before it is replaced. A program that writes it in the instant after that loses what it wrote.
+- A new file takes the place of the old one, with the same permission bits and nothing beyond them. Another owner, access lists and extended attributes are not carried over, and a hard link to the old file keeps the old content.
+- A crash in the middle can leave a file named `.acton-ai-turn_…` beside the original. It may be deleted.
 
 ## Context window management
 
@@ -1255,13 +1299,14 @@ let kept = cases.ask(KeepWritten::for_last(conversation, expect)).await?.result?
 One answer is an anecdote. `RunsAgain` is an actor that runs a recorded turn several more times beside its conversation and says how often it went the same way. It decides what may run and what needs a yes. Your front end shows the plan, asks its person and starts it.
 
 ```rust
-use acton_ai::again::{PlanRuns, RunsAgain, RunsConfig, StartRuns, StopRuns};
+use acton_ai::again::{PlanTurn, RunsAgain, RunsConfig, StartRuns, StopRuns};
 
-let again = RunsAgain::start(&runtime, RunsConfig::new(data.join("again"), config)).await;
+// `records` and `cases` are the handles of `TurnRecords` and `Cases`.
+let how = RunsConfig::new(data.join("again"), config).reading(&records, &cases);
+let again = RunsAgain::start(&runtime, how).await;
 
-// `record` is the turn's, from `TurnRecords`.
 let plan = again
-    .ask(PlanRuns::new(conversation, turn, record, workspace, 5).checking(expect))
+    .ask(PlanTurn::last(conversation).times(5))
     .await?
     .result?;
 
@@ -1274,11 +1319,13 @@ again
 
 `screen` is an actor of yours. It hears a `RunFinished` for each run, in the order they end, then one `RunsFinished` with all of them and, when there is a check, the pass rate and how far it can be trusted.
 
+- **`PlanTurn` names a turn,** with `last` or `of`, and the rest is read: its record, the folder its tools worked in, and the check proposed or kept for it last. When the check is another one by the time you start the plan, `StartRuns` answers `AgainErrorKind::CheckChanged` and the plan is dropped. Plan again and show that, so that what runs is what the person saw.
+- **`PlanRuns`** takes a record, a workspace and a check of your own instead. Such a plan is not compared with anything.
 - **Nothing starts without its yes.** `needs_yes` holds `Cost` when the model has a price, and `UnaskedCommands` when commands would run that the conversation asks about. `StartRuns` is refused until `agreed` holds every one of them. A plan starts once, and a newer plan for the same conversation takes the place of one that was not started.
 - **Each run works on its own copy of the files,** a clone of the workspace's git repository without a remote. Outside a repository the runs work in place, and every call that could change something is refused.
 - **Commands run unasked only where that was tried.** Planning has a command in a copy try to write in the real workspace. `ToolsRun::Unasked` means the sandbox refused it. `web_fetch` is never run unasked.
 - **A run has no MCP server, no skill, no session and no memory.** `plan.left_out` and `plan.live_tools` name the tools the turn called that the runs do not have.
-- **What is sent comes from the record:** the system prompt, the sampling settings and the limit on tool rounds. `plan.not_on_record` names what the record lacks. Give a prompt for that case with `PlanRuns::system_if_missing`.
+- **What is sent comes from the record:** the system prompt, the sampling settings and the limit on tool rounds. `plan.not_on_record` names what the record lacks. Give a prompt for that case with `system_if_missing`.
 - **The runs' spend is on your runtime's books,** so one cap holds for the conversation and every run.
 - **To stop them,** send `StopRuns::new(plan.batch)`. The runs end as `RunEnding::Stopped`, and `RunsFinished` still comes.
 - **Records of runs** are kept until you say otherwise. `RunsConfig::with_limit_mb` removes the oldest once all of them take more, and `RunsFinished` says how many went. Deleting the session stops its runs, and `RecordsConfig::with_runs` has their records removed with it. `record::DEFAULT_RECORDS_LIMIT_MB` is the limit the CLI uses for both kinds.

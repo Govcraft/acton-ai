@@ -1432,6 +1432,7 @@ pub struct ConversationBuilder {
     runtime: ActonAI,
     sampling: SamplingParams,
     system_prompt: Option<String>,
+    id: Option<ConversationId>,
     history: Vec<Message>,
     /// What of `history` was added to its last question.
     added: Vec<Message>,
@@ -1456,6 +1457,7 @@ impl ConversationBuilder {
             runtime,
             sampling: SamplingParams::default(),
             system_prompt: None,
+            id: None,
             history: Vec::new(),
             added: Vec::new(),
             exit_tool_enabled: false,
@@ -1498,6 +1500,20 @@ impl ConversationBuilder {
     #[must_use]
     pub fn extra_body(mut self, fields: ExtraBody) -> Self {
         self.sampling.extra_body = fields;
+        self
+    }
+
+    /// Gives the conversation this ID, for one that goes on where it was
+    /// left. Records, events and the audit trail name it by the ID, so they
+    /// then speak of the same conversation as before. It is a new one
+    /// otherwise.
+    ///
+    /// Have one conversation with an ID at a time.
+    /// [`OpenedChat::conversation`](crate::session::open::OpenedChat::conversation)
+    /// does this for a saved chat.
+    #[must_use]
+    pub fn with_id(mut self, id: ConversationId) -> Self {
+        self.id = Some(id);
         self
     }
 
@@ -1843,7 +1859,7 @@ impl ConversationBuilder {
         // Minted here rather than by the audit trail, so every turn this
         // conversation runs carries the same identity even across a restart
         // of the trail itself.
-        let conversation_id = ConversationId::new();
+        let conversation_id = self.id.unwrap_or_default();
 
         let keeps_tool_rounds = self
             .keep_tool_rounds

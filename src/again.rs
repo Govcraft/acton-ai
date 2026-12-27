@@ -40,11 +40,13 @@
 //!   holds for the conversation and every run together.
 //!
 //! ```rust,ignore
-//! use acton_ai::again::{PlanRuns, RunsAgain, RunsConfig, StartRuns};
+//! use acton_ai::again::{PlanTurn, RunsAgain, RunsConfig, StartRuns};
 //!
-//! let again = RunsAgain::start(&ai, RunsConfig::new(data.join("again"), config)).await;
+//! // `records` and `cases` are the handles of `TurnRecords` and `Cases`.
+//! let how = RunsConfig::new(data.join("again"), config).reading(&records, &cases);
+//! let again = RunsAgain::start(&ai, how).await;
 //! let plan = again
-//!     .ask(PlanRuns::new(conversation, turn, record, workspace, 5))
+//!     .ask(PlanTurn::last(conversation).times(5))
 //!     .await?
 //!     .result?;
 //! // Show the plan, and ask the person about each of `plan.needs_yes`.
@@ -71,13 +73,13 @@ use std::time::Duration;
 use acton_reactive::prelude::runtime::sync::CancellationToken;
 use acton_reactive::prelude::*;
 
-use crate::case::{CheckFailure, Expect};
+use crate::case::{CheckFailure, Expect, ReadCheck};
 use crate::config::ActonAIConfig;
 use crate::facade::{ActonAI, ActonAIBuilder};
 use crate::memory::SessionDeleted;
 use crate::messages::Usage;
 use crate::record::shelf::{self, OpenMark};
-use crate::record::RunRecord;
+use crate::record::{ReadRecord, RunRecord, StoredRecord};
 use crate::types::{BatchId, ConversationId, TurnId};
 
 pub use error::{AgainError, AgainErrorKind};
@@ -85,6 +87,9 @@ pub use rate::{Doubt, PassRate};
 
 /// The most runs one plan can hold.
 pub const MOST_RUNS: usize = 20;
+
+/// How many runs [`PlanTurn`] plans unless it says otherwise.
+pub const USUAL_RUNS: usize = 3;
 
 /// What an application adds to the builder of each run's runtime.
 type Adds = dyn Fn(ActonAIBuilder) -> ActonAIBuilder + Send + Sync;
@@ -98,6 +103,14 @@ pub struct RunsConfig {
     file: Option<PathBuf>,
     adds: Option<Arc<Adds>>,
     limit_mb: Option<u64>,
+    reads: Option<Reads>,
+}
+
+/// Who knows the turns that [`PlanTurn`] names.
+#[derive(Debug, Clone)]
+struct Reads {
+    records: ActorHandle,
+    cases: ActorHandle,
 }
 
 impl RunsConfig {
@@ -111,7 +124,20 @@ impl RunsConfig {
             file: None,
             adds: None,
             limit_mb: None,
+            reads: None,
         }
+    }
+
+    /// Reads the turns that [`PlanTurn`] names from `records` and their
+    /// checks from `cases`: the handles that
+    /// [`TurnRecords::start`](crate::record::TurnRecords::start) and
+    /// [`Cases::start`](crate::case::Cases::start) returned.
+    pub fn reading(mut self, records: &ActorHandle, cases: &ActorHandle) -> Self {
+        self.reads = Some(Reads {
+            records: records.clone(),
+            cases: cases.clone(),
+        });
+        self
     }
 
     /// Removes the oldest batches once the records of all runs together take
@@ -221,7 +247,70 @@ impl Request for PlanRuns {
     type Response = RunsPlanned;
 }
 
-/// The answer to [`PlanRuns`].
+/// Asks what running a recorded turn again would do. Answered with
+/// [`RunsPlanned`], as [`PlanRuns`] is.
+///
+/// The turn's record, the folder its tools worked in and its check are read
+/// from the actors that [`RunsConfig::reading`] named. The check is the one
+/// proposed or kept for the turn last. When it is another one by the time
+/// the runs are to start, they do not
+/// ([`AgainErrorKind::CheckChanged`]).
+#[acton_message]
+#[non_exhaustive]
+pub struct PlanTurn {
+    /// The conversation the turn is of.
+    pub conversation: ConversationId,
+    /// The turn. `None` for the last one on record.
+    pub turn: Option<TurnId>,
+    /// How many runs to make, from 1 to [`MOST_RUNS`].
+    pub times: usize,
+    /// The system prompt to send when the turn's record holds none.
+    pub system: Option<String>,
+}
+
+impl PlanTurn {
+    /// Plans [`USUAL_RUNS`] runs of the conversation's last recorded turn.
+    #[must_use]
+    pub const fn last(conversation: ConversationId) -> Self {
+        Self {
+            conversation,
+            turn: None,
+            times: USUAL_RUNS,
+            system: None,
+        }
+    }
+
+    /// Plans [`USUAL_RUNS`] runs of `turn`.
+    #[must_use]
+    pub const fn of(conversation: ConversationId, turn: TurnId) -> Self {
+        Self {
+            conversation,
+            turn: Some(turn),
+            times: USUAL_RUNS,
+            system: None,
+        }
+    }
+
+    /// Plans this many runs, from 1 to [`MOST_RUNS`].
+    #[must_use]
+    pub const fn times(mut self, times: usize) -> Self {
+        self.times = times;
+        self
+    }
+
+    /// Sends `system` when the turn's record holds no system prompt.
+    #[must_use]
+    pub fn system_if_missing(mut self, system: impl Into<String>) -> Self {
+        self.system = Some(system.into());
+        self
+    }
+}
+
+impl Request for PlanTurn {
+    type Response = RunsPlanned;
+}
+
+/// The answer to [`PlanRuns`] and [`PlanTurn`].
 #[acton_message]
 #[non_exhaustive]
 pub struct RunsPlanned {
@@ -245,6 +334,9 @@ pub struct RunPlan {
     /// How many are out at once. A model that is not priced may be on this
     /// machine, where it answers one request at a time.
     pub at_once: usize,
+    /// The folder the turn's tools worked in, or the one [`PlanRuns`] was
+    /// given.
+    pub workspace: PathBuf,
     /// Whether each run has its own copy of the files.
     pub copies: bool,
     /// How the runs' tools are ruled on.
@@ -569,10 +661,12 @@ struct Planned {
     asker: OutboundEnvelope,
 }
 
-/// A start was asked for, and this is what needs a yes now.
+/// A start was asked for, and this is how things stand now.
 #[acton_message]
 struct Begin {
     start: StartRuns,
+    /// Whether the turn has another check than the plan.
+    check_changed: bool,
     needs_yes: Vec<NeedsYes>,
     asker: OutboundEnvelope,
 }
@@ -585,39 +679,16 @@ struct Over {
 
 /// Gives the actor its handlers.
 fn handlers(actor: &mut ManagedActor<Idle, Batches>) {
-    actor.mutate_on::<PlanRuns>(|actor, ctx| {
-        let (Some(ai), Some(how)) = (actor.model.ai.clone(), actor.model.how.clone()) else {
-            return Reply::ready();
-        };
-        let asked = ctx.message().clone();
-        actor.model.asked += 1;
-        let number = actor.model.asked;
-        let of = asked.conversation.clone();
-        actor.model.last_asked.insert(of, number);
-        let asker = ctx.reply_envelope();
-        let stopping = actor.model.stopping.clone();
-        let me = actor.handle().clone();
-        // Copying the files and trying a write in the copy take seconds.
-        // The mailbox stays open for a stop meanwhile.
-        actor.handle().tracker().spawn(async move {
-            let conversation = asked.conversation.clone();
-            let result = tokio::select! {
-                made = plan::make(&ai, &how, asked) => made.map(Arc::new),
-                () = stopping.cancelled() => {
-                    let result = Err(AgainErrorKind::Stopped.into());
-                    asker.send(RunsPlanned { conversation, result }).await;
-                    return;
-                }
-            };
-            me.send(Planned {
-                conversation,
-                number,
-                result,
-                asker,
-            })
-            .await;
-        });
-        Reply::ready()
+    actor.mutate_on_sync::<PlanRuns>(|actor, ctx| {
+        let conversation = ctx.message().conversation.clone();
+        let asked = Asked::With(Box::new(ctx.message().clone()));
+        plan(actor, conversation, asked, ctx.reply_envelope());
+    });
+
+    actor.mutate_on_sync::<PlanTurn>(|actor, ctx| {
+        let conversation = ctx.message().conversation.clone();
+        let asked = Asked::Named(ctx.message().clone());
+        plan(actor, conversation, asked, ctx.reply_envelope());
     });
 
     actor.mutate_on::<Planned>(|actor, ctx| {
@@ -663,15 +734,21 @@ fn handlers(actor: &mut ManagedActor<Idle, Batches>) {
                 started: false,
             });
         }
+        let reads = actor.model.how.as_ref().and_then(|how| how.reads.clone());
         // What needs a yes is asked again. The person can have changed how
-        // the conversation rules on its calls since the plan was made.
+        // the conversation rules on its calls since the plan was made, or
+        // what the turn is held to.
         actor.handle().tracker().spawn(async move {
-            let needs_yes = match ready {
-                Some(ready) => ready.needs_yes_now().await,
-                None => Vec::new(),
+            let (needs_yes, check_changed) = match ready {
+                Some(ready) => (
+                    ready.needs_yes_now().await,
+                    ready.check_changed(reads.as_ref()).await,
+                ),
+                None => (Vec::new(), false),
             };
             me.send(Begin {
                 start,
+                check_changed,
                 needs_yes,
                 asker,
             })
@@ -683,6 +760,7 @@ fn handlers(actor: &mut ManagedActor<Idle, Batches>) {
     actor.mutate_on::<Begin>(|actor, ctx| {
         let Begin {
             start,
+            check_changed,
             needs_yes,
             asker,
         } = ctx.message().clone();
@@ -691,7 +769,13 @@ fn handlers(actor: &mut ManagedActor<Idle, Batches>) {
             agreed,
             report_to,
         } = start;
-        let ready = match to_start(&mut actor.model.planned, &batch, &needs_yes, &agreed) {
+        let planned = &mut actor.model.planned;
+        let ready = if check_changed && planned.remove(&batch).is_some() {
+            Err(AgainErrorKind::CheckChanged)
+        } else {
+            to_start(planned, &batch, &needs_yes, &agreed)
+        };
+        let ready = match ready {
             Ok(ready) => ready,
             Err(kind) => {
                 // A second start of one that runs is refused, and it runs on.
@@ -768,6 +852,96 @@ fn handlers(actor: &mut ManagedActor<Idle, Batches>) {
         }
         Reply::ready()
     });
+}
+
+/// What a plan was asked for with.
+#[derive(Debug)]
+enum Asked {
+    /// The turn's record, its workspace and a check.
+    With(Box<PlanRuns>),
+    /// The turn's name. The rest is read.
+    Named(PlanTurn),
+}
+
+/// Makes the plan that was `asked` for, and hears of it as [`Planned`].
+fn plan(
+    actor: &mut ManagedActor<Started, Batches>,
+    conversation: ConversationId,
+    asked: Asked,
+    asker: OutboundEnvelope,
+) {
+    let (Some(ai), Some(how)) = (actor.model.ai.clone(), actor.model.how.clone()) else {
+        return;
+    };
+    actor.model.asked += 1;
+    let number = actor.model.asked;
+    let of = conversation.clone();
+    actor.model.last_asked.insert(of, number);
+    let stopping = actor.model.stopping.clone();
+    let me = actor.handle().clone();
+    // Copying the files and trying a write in the copy take seconds. The
+    // mailbox stays open for a stop meanwhile.
+    actor.handle().tracker().spawn(async move {
+        let making = async {
+            let (asked, named) = match asked {
+                Asked::With(asked) => (*asked, false),
+                Asked::Named(asked) => (read(how.reads.as_ref(), asked).await?, true),
+            };
+            plan::make(&ai, &how, asked, named).await
+        };
+        let result = tokio::select! {
+            made = making => made.map(Arc::new),
+            () = stopping.cancelled() => {
+                let result = Err(AgainErrorKind::Stopped.into());
+                asker.send(RunsPlanned { conversation, result }).await;
+                return;
+            }
+        };
+        me.send(Planned {
+            conversation,
+            number,
+            result,
+            asker,
+        })
+        .await;
+    });
+}
+
+/// Reads what is on record of the turn that was named.
+async fn read(reads: Option<&Reads>, asked: PlanTurn) -> Result<PlanRuns, AgainError> {
+    let PlanTurn {
+        conversation,
+        turn,
+        times,
+        system,
+    } = asked;
+    let reads = reads.ok_or(AgainErrorKind::NothingToRead)?;
+    let unread = |why: String| AgainErrorKind::RecordNotRead { why };
+    let mut wanted = ReadRecord::last(conversation.clone());
+    wanted.turn = turn;
+    let read = reads.records.ask(wanted).await;
+    let read = read.map_err(|error| unread(error.to_string()))?.result;
+    let StoredRecord { turn, record, .. } = read
+        .map_err(|error| unread(error.to_string()))?
+        .ok_or(AgainErrorKind::NotOnRecord)?;
+    let workspace = record.meta["settings"]["workspace"].as_str();
+    let workspace = workspace
+        .map(PathBuf::from)
+        .ok_or(AgainErrorKind::NoWorkspace)?;
+    let is_there = tokio::fs::metadata(&workspace).await;
+    if !is_there.is_ok_and(|found| found.is_dir()) {
+        return Err(AgainErrorKind::WorkspaceGone { workspace }.into());
+    }
+    let wanted = ReadCheck::new(conversation.clone(), turn.clone());
+    let check = reads.cases.ask(wanted).await;
+    let expect = check
+        .map_err(|error| AgainErrorKind::CheckNotRead {
+            why: error.to_string(),
+        })?
+        .expect;
+    let mut plan = PlanRuns::new(conversation, turn, record, workspace, times).checking(expect);
+    plan.system = system;
+    Ok(plan)
 }
 
 /// Marks the folder of a batch as in use, so that nothing removes what its

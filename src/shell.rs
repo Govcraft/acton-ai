@@ -196,6 +196,7 @@ pub struct RunCommand {
     id: CommandId,
     command: String,
     front_end: ActorHandle,
+    owner: Option<ActorHandle>,
     room: (u16, u16),
     window: Option<usize>,
 }
@@ -209,9 +210,20 @@ impl RunCommand {
             id: CommandId::new(),
             command: command.into(),
             front_end: front_end.clone(),
+            owner: None,
             room: USUAL_ROOM,
             window: None,
         }
+    }
+
+    /// Tells `owner` how the command ends too, with a [`CommandEnded`] of its
+    /// own. That is for an actor that keeps the conversation while another
+    /// one shows the output. It hears of the end even when the front end's
+    /// actor stops first, which stops the command.
+    #[must_use]
+    pub fn owned_by(mut self, owner: &ActorHandle) -> Self {
+        self.owner = Some(owner.clone());
+        self
     }
 
     /// The room its output is shown in, which the command is told and may
@@ -368,14 +380,31 @@ pub struct Shell {
     running: Option<Running>,
 }
 
+/// Who hears of a command.
+#[derive(Debug, Clone)]
+struct Hears {
+    /// Where what the command prints is shown. What the front end answers
+    /// comes back to the shell.
+    front_end: OutboundEnvelope,
+    /// Who else is told how it ends.
+    owner: Option<OutboundEnvelope>,
+}
+
+impl Hears {
+    async fn end(self, ended: CommandEnded) {
+        if let Some(owner) = self.owner {
+            owner.send(ended.clone()).await;
+        }
+        self.front_end.send(ended).await;
+    }
+}
+
 /// The command that is running.
 #[derive(Debug)]
 struct Running {
     id: CommandId,
     command: String,
-    /// Where what the command prints is shown. What the front end answers
-    /// comes back to the shell.
-    front_end: OutboundEnvelope,
+    hears: Hears,
     reader: Reader,
     transcript: Transcript,
     takeover: Takeover,
@@ -404,7 +433,7 @@ impl Running {
             lines,
             partial,
         };
-        let front_end = self.front_end.clone();
+        let front_end = self.hears.front_end.clone();
         Reply::pending(async move { front_end.send(printed).await })
     }
 }
@@ -421,14 +450,19 @@ impl Shell {
             let front_end = actor
                 .handle()
                 .create_envelope(Some(run.front_end.reply_address()));
+            let owner = run
+                .owner
+                .as_ref()
+                .map(|owner| actor.handle().create_envelope(Some(owner.reply_address())));
+            let hears = Hears { front_end, owner };
             if actor.model.running.is_some() {
-                return refused(front_end, run, Ending::Busy);
+                return refused(hears, run, Ending::Busy);
             }
             let ShellOptions { dir, interpreter } = &actor.model.options;
             let launched = launch(&run.command, interpreter, dir.as_deref(), run.room);
             let (command, output) = match launched {
                 Ok(started) => started,
-                Err(error) => return refused(front_end, run, Ending::Failed(error.to_string())),
+                Err(error) => return refused(hears, run, Ending::Failed(error.to_string())),
             };
             let (read_on, may_read) = mpsc::channel(1);
             let following = BackgroundTurn::start(
@@ -446,10 +480,11 @@ impl Shell {
                 id: run.id.clone(),
                 command: run.command.clone(),
             };
+            let front_end = hears.front_end.clone();
             actor.model.running = Some(Running {
                 id: run.id,
                 command: run.command,
-                front_end: front_end.clone(),
+                hears,
                 reader: Reader::default(),
                 transcript: Transcript::sized(note_room(run.window)),
                 takeover: Takeover::default(),
@@ -495,10 +530,9 @@ impl Shell {
                 Over::Exited(code) => actor.model.end(Ending::Exited(*code)),
                 Over::Lost(reason) => actor.model.end(Ending::Failed(reason.clone())),
                 Over::NobodyWatches => {
-                    // Nobody is left to tell. The command stopped when the
-                    // task that followed it returned.
-                    actor.model.running = None;
-                    Reply::ready()
+                    // Nobody is left to show it. The command stopped when
+                    // the task that followed it returned.
+                    actor.model.end(Ending::Stopped)
                 }
             }
         });
@@ -544,7 +578,7 @@ impl Shell {
             note: note(&running.command, &running.transcript, &ending),
             ending,
         };
-        let front_end = running.front_end.clone();
+        let hears = running.hears.clone();
         // Here the command stops, if it has not ended by itself.
         drop(running);
         Reply::pending(async move {
@@ -554,15 +588,15 @@ impl Shell {
                     lines: last,
                     partial: None,
                 };
-                front_end.send(printed).await;
+                hears.front_end.send(printed).await;
             }
-            front_end.send(ended).await;
+            hears.end(ended).await;
         })
     }
 }
 
 /// Reports a command that never ran.
-fn refused(front_end: OutboundEnvelope, run: RunCommand, ending: Ending) -> BoxFuture<'static, ()> {
+fn refused(hears: Hears, run: RunCommand, ending: Ending) -> BoxFuture<'static, ()> {
     let ended = CommandEnded {
         id: run.id,
         command: run.command,
@@ -570,7 +604,15 @@ fn refused(front_end: OutboundEnvelope, run: RunCommand, ending: Ending) -> BoxF
         shared: Shared::default(),
         note: None,
     };
-    Reply::pending(async move { front_end.send(ended).await })
+    Reply::pending(async move { hears.end(ended).await })
+}
+
+/// The note about a command that ran and was stopped with whoever followed
+/// it, so that nobody can say what it printed.
+pub(crate) fn note_of_a_lost(command: &str) -> Option<String> {
+    let mut transcript = Transcript::default();
+    transcript.push("(what it had printed was lost)");
+    note(command, &transcript, &Ending::Stopped)
 }
 
 #[cfg(test)]

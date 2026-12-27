@@ -195,6 +195,12 @@ pub struct ChangesListed {
 ///
 /// Each file is looked at again right before it is replaced. A program that
 /// writes it in the instant after that loses what it wrote.
+///
+/// A new file takes the place of the old one. It gets the permission bits of
+/// the old one and nothing beyond them: another owner, access lists and
+/// extended attributes are not carried over. A hard link to the old one
+/// keeps the old content. A crash in the middle can leave a file named
+/// `.acton-ai-turn_…` beside it, which may be deleted.
 #[acton_message]
 #[non_exhaustive]
 pub struct PutBack {

@@ -360,6 +360,14 @@ let conv = runtime.conversation()
 
 `sampling` replaces the whole set, including any extra request fields. Call `.extra_body(fields)` afterward to replace just those fields.
 
+#### `with_id()`
+
+```rust
+pub fn with_id(self, id: ConversationId) -> Self
+```
+
+Gives the conversation this ID, for one that goes on where it was left. Records, events and the audit trail then name the same conversation as before. A new conversation gets a new ID without it. Have one conversation with an ID at a time.
+
 #### `restore()`
 
 ```rust

@@ -286,6 +286,12 @@ pub(crate) fn sheet(
         book.agents_md(),
         book.tool_rounds(),
         book.plain(["cli", "record_chat_max_mb"], Id::RecordsLimit, "records"),
+        book.plain(["cli", "keep_changes"], Id::KeepChanges, "copies"),
+        book.plain(
+            ["cli", "keep_changes_max_mb"],
+            Id::ChangesLimit,
+            "copies-limit",
+        ),
         book.plain(["cli", "suggestions"], Id::Suggestions, "suggestions"),
         book.plain(["cli", "notify"], Id::Notify, "notify"),
         book.plain(["web_search", "latest_release"], Id::Releases, "releases"),
@@ -1276,6 +1282,8 @@ approval = "ask"
         assert_eq!(said(Id::Session), pair("stats", "this project"));
         assert_eq!(said(Id::ToolRounds), pair("50 a turn", "default"));
         assert_eq!(said(Id::RecordsLimit), pair("1,024 MB", "default"));
+        assert_eq!(said(Id::KeepChanges), pair("on", "default"));
+        assert_eq!(said(Id::ChangesLimit), pair("200 MB", "default"));
         assert_eq!(said(Id::Suggestions), pair("on", "default"));
         assert_eq!(said(Id::Notify), pair("on", "default"));
         // The library leaves the date line off when nothing sets it; this
@@ -1285,12 +1293,15 @@ approval = "ask"
 
         // `FILE` ends in its `[cli]` table.
         let set = format!(
-            "{FILE}record_chat_max_mb = 0\nsuggestions = false\nnotify = false\n\
+            "{FILE}record_chat_max_mb = 0\nkeep_changes = false\nkeep_changes_max_mb = 1000\n\
+             suggestions = false\nnotify = false\n\
              [defaults]\ndate_in_prompt = false\n[web_search]\nlatest_release = false\n"
         );
         let sheet = sheet_of(&set, None);
         let said = |id| shown(&sheet, id);
         assert_eq!(said(Id::RecordsLimit), pair("no limit", "config file"));
+        assert_eq!(said(Id::KeepChanges), pair("off", "config file"));
+        assert_eq!(said(Id::ChangesLimit), pair("1,000 MB", "config file"));
         assert_eq!(said(Id::Suggestions), pair("off", "config file"));
         assert_eq!(said(Id::Notify), pair("off", "config file"));
         assert_eq!(said(Id::DateLine), pair("off", "config file"));

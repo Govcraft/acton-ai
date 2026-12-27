@@ -63,6 +63,8 @@ pub(crate) enum Id {
     AgentsMd,
     ToolRounds,
     RecordsLimit,
+    KeepChanges,
+    ChangesLimit,
     Suggestions,
     Notify,
     DateLine,
