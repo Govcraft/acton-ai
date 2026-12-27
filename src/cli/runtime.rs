@@ -283,8 +283,8 @@ impl CliRuntime {
 
         // A run that would use a ChatGPT plan with nobody signed in stops
         // here, before any work, and says how to sign in. Nothing but
-        // `login` opens a browser. A chat with a person at the keyboard starts, says so
-        // and takes `/login`.
+        // `login` opens a browser. A chat with a person at the keyboard
+        // starts, says so and takes `/login`.
         #[cfg(any(feature = "tls-ring", feature = "fips"))]
         if !trust.adjustable
             && chatgpt_providers

@@ -136,4 +136,4 @@ A `Job` has a runtime of its own. `Job::start_beside(setup, &ai)` has it count o
 
 A tool may start another `Job` and wait for it. Stopping the outer run stops the inner one. A tool that runs the very job it was called from is told that the job is busy.
 
-Nothing but money ends a job that keeps starting new ones. Start them beside an engine with a [spending cap](/docs/providers-and-configuration), and the cap ends it.
+Nothing but money ends a job that keeps starting new ones. Start them beside an engine with a [spending cap](/docs/api-acton-ai), and the cap ends it.
