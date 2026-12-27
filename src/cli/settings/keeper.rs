@@ -1221,19 +1221,10 @@ fn finish(
         // The open chat takes the other choices, and the accountant hears of a
         // saved cap from the library's keeper.
         if let Some(Live::Approval(mode)) = step.live {
-            match (&reach.config, &reach.approvals) {
-                // The configuration keeper has announced it. Once the
-                // broker has passed that on, the desk rules on every later
-                // call by the new mode, and the person can be told so.
-                (Some(_), _) => {
-                    if let Err(error) = broker.ask(FlushBroadcasts).await {
-                        tracing::warn!("the approval desk may hear of its mode late: {error}");
-                    }
-                }
-                (None, Some(approvals)) => {
-                    approvals.set_mode(mode).await;
-                }
-                (None, None) => {}
+            // With a configuration keeper, the desk had the mode from it
+            // before the change was answered.
+            if let (None, Some(approvals)) = (&reach.config, &reach.approvals) {
+                approvals.set_mode(mode).await;
             }
         }
         if let Some(outcome) = step.outcome {

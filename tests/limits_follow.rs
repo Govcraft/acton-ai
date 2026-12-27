@@ -19,7 +19,7 @@ use acton_ai::memory::{ContextWindow, ContextWindowConfig, ContextWindowSource};
 use acton_ai::prelude::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// A model that answers at once and says what its window is when asked.
 #[derive(Debug)]
@@ -120,6 +120,70 @@ fn window_of(ai: &ActonAI) -> (usize, ContextWindowSource) {
             .max_tokens,
         ai.context_window_source("mine").expect("a source"),
     )
+}
+
+/// Keeps the broker from handing anything on until the gate opens.
+#[acton_actor]
+struct Slow {
+    gate: Option<watch::Receiver<bool>>,
+}
+
+#[acton_message]
+struct Stone;
+
+/// Holds back every broadcast from here on, and returns what lets them go.
+async fn hold_the_broker(ai: &ActonAI) -> watch::Sender<bool> {
+    let (open, gate) = watch::channel(false);
+    let mut runtime = ai.runtime().clone();
+    let config = ActorConfig::new_with_name("slow")
+        .expect("a name")
+        .with_inbox_capacity(1);
+    let mut slow = runtime.new_actor_with_config::<Slow>(config);
+    slow.model.gate = Some(gate);
+    slow.mutate_on::<Stone>(|actor, _| {
+        let gate = actor.model.gate.clone();
+        Reply::pending(async move {
+            if let Some(mut gate) = gate {
+                let _ = gate.wait_for(|open| *open).await;
+            }
+        })
+    });
+    slow.handle().subscribe::<Stone>().await;
+    slow.start().await;
+    // One is in hand, one is in the mailbox, and the broker waits with the
+    // third.
+    for _ in 0..3 {
+        ai.runtime().broker().broadcast(Stone).await;
+    }
+    open
+}
+
+/// Whoever hears that a change is made may ask the next question at once,
+/// and it goes by the change: the answer waits until the limits have it.
+#[tokio::test]
+async fn a_change_is_answered_once_the_next_question_goes_by_it() {
+    let client = Sized::new(50_000);
+    let ai = launched(client, "").await;
+    let gate = hold_the_broker(&ai).await;
+
+    let window = SettingChange::set(["context", "max_tokens"], 20_000);
+    let rounds = SettingChange::set(["defaults", "max_tool_rounds"], 3);
+    let mut changing = Box::pin(change(&ai, [window, rounds]));
+    // The keeper of the settings has the change, and has handled all that
+    // comes with it but what the broker holds back.
+    assert!(futures::poll!(&mut changing).is_pending(), "it is sent");
+    while ai.settings().await.expect("answered").revision == 0 {}
+    assert!(
+        futures::poll!(&mut changing).is_pending(),
+        "nobody has the limits yet, so the change is not made"
+    );
+    assert_eq!(window_of(&ai).0, 50_000);
+
+    gate.send_replace(true);
+    changing.await;
+    assert_eq!(window_of(&ai).0, 20_000);
+    assert_eq!(ai.default_max_tool_rounds(), 3);
+    ai.shutdown().await.expect("a clean shutdown");
 }
 
 #[tokio::test]

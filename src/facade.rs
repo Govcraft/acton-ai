@@ -700,7 +700,10 @@ impl ActonAI {
     ///
     /// The change is checked, written to the configuration file when it
     /// is to be saved, applied, and announced to the runtime as
-    /// [`ConfigChanged`](crate::config::ConfigChanged). A refusal is an
+    /// [`ConfigChanged`](crate::config::ConfigChanged). The answer comes
+    /// once the runtime uses the new value, so the next question goes by
+    /// it. Only a context window that a provider's server has to be asked
+    /// about is known later: see [`LimitsChanged`]. A refusal is an
     /// `Ok` answer that says why, and leaves everything as it was. See
     /// [`ChangeSettings`](crate::config::ChangeSettings) for who may
     /// change what.
