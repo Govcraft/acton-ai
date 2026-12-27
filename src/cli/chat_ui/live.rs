@@ -15,7 +15,6 @@
 
 use std::collections::HashMap;
 use std::io::{Stdout, Write};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -64,7 +63,7 @@ use crate::types::{MessageId, TurnId};
 use super::again::{Ear, Report};
 use super::ansi::line_of;
 use super::calling::{Calling, KEEP_TITLE, RESTORE_TITLE};
-use super::composer::{append_history, load_history};
+use super::composer::load_history;
 use super::painter::Painter;
 use super::receipt::{Brief, Plans, Receipt, Spend};
 use super::screen::{Effect, Ended, Facts, Screen, FILES_SHOWN, TICK};
@@ -80,6 +79,7 @@ use crate::cli::settings::keeper::{
     Withdraw,
 };
 use crate::cli::settings::Sheet;
+use crate::cli::typed::{self, TypedJustNow};
 use crate::config::ConfigFileInvalid;
 
 /// How many signals from the screen the loop may have unread. One message
@@ -112,8 +112,11 @@ struct LiveScreen {
     painter: Painter<Stdout>,
     /// Where signals for the loop go.
     signals: Option<mpsc::Sender<Signal>>,
-    /// The session's history file.
-    history: Option<PathBuf>,
+    /// Who adds what the person sends to the session's file, when it has
+    /// one.
+    writer: Option<ActorHandle>,
+    /// What was sent that it has not been told yet.
+    typed: Vec<String>,
     /// Who is waiting for the answer to each question on screen.
     asked: HashMap<u64, OutboundEnvelope>,
     /// Closes when the chat is over, which ends the tasks that watch for
@@ -154,7 +157,8 @@ impl Default for LiveScreen {
             screen: Screen::new(80, 24, Facts::default(), Vec::new()),
             painter: Painter::new(std::io::stdout(), (80, 24), 24, false),
             signals: None,
-            history: None,
+            writer: None,
+            typed: Vec::new(),
             asked: HashMap::new(),
             closed: None,
             clock: Arc::new(SystemClock),
@@ -182,6 +186,8 @@ struct Mail {
     asks: Vec<(OutboundEnvelope, Ask)>,
     /// What to ask whoever lists the project's files.
     find: Option<(ActorHandle, Looking)>,
+    /// What the person sent, for the actor that keeps it.
+    typed: Option<(ActorHandle, Vec<String>)>,
     /// What happened, for the actor that decides when to call the person
     /// back.
     happened: Option<(ActorHandle, Vec<Happened>)>,
@@ -193,6 +199,11 @@ impl Mail {
     async fn send(self) {
         for (asker, answered) in self.answers {
             asker.send(answered).await;
+        }
+        if let Some((writer, typed)) = self.typed {
+            for text in typed {
+                writer.send(TypedJustNow { text }).await;
+            }
         }
         if let Some((attention, happened)) = self.happened {
             for what in happened {
@@ -236,13 +247,7 @@ impl LiveScreen {
                 Effect::Submit(text) => self.signal(Signal::Submit(text)),
                 Effect::Interrupt => self.signal(Signal::Interrupt),
                 Effect::Quit => self.signal(Signal::Quit),
-                Effect::Remember(text) => {
-                    if let Some(path) = &self.history {
-                        if let Err(error) = append_history(path, &text) {
-                            tracing::debug!(%error, "the message was not added to the history file");
-                        }
-                    }
-                }
+                Effect::Remember(text) => self.typed.push(text),
                 Effect::Answer {
                     ticket,
                     answer,
@@ -309,10 +314,12 @@ impl LiveScreen {
             .filter(|_| !happened.is_empty())
             .map(|(attention, _)| (attention.clone(), happened));
         let find = self.files.clone().zip(self.to_find.take());
+        let typed = std::mem::take(&mut self.typed);
         Mail {
             answers,
             asks,
             find,
+            typed: self.writer.clone().zip(Some(typed)),
             happened,
         }
     }
@@ -614,7 +621,11 @@ pub(super) async fn run(
     )
     .with_violet(super::painter::terminal_shows_256_colors());
     screen.model.signals = Some(signals);
-    screen.model.history = history_path;
+    let writer = match history_path {
+        Some(file) => Some(typed::keep_in(&mut runtime, file, ai.secret_source()).await),
+        None => None,
+    };
+    screen.model.writer = writer.clone();
     screen.model.closed = Some(closed.clone());
     let keeper = settings.as_ref().map(|desk| desk.keeper.clone());
     screen.model.settings = settings;
@@ -736,6 +747,11 @@ pub(super) async fn run(
     // stopped has nothing on it to take off.
     let _ = screen.ask(Close).await;
     let _ = screen.stop().await;
+    // After the screen, which tells it what was sent. It writes what it was
+    // told before it stops.
+    if let Some(writer) = writer {
+        let _ = writer.stop().await;
+    }
     if let Some(attention) = attention {
         let _ = attention.handle().stop().await;
     }

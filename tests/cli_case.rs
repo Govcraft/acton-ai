@@ -195,6 +195,35 @@ async fn credentials_the_customer_pasted_do_not_reach_the_dataset() {
     assert!(said.contains("could be an id, a hash or a key"), "{said}");
 }
 
+/// A check is not cleaned like the input is: with a word replaced it would
+/// check something else. So it is refused, whether or not `eval` knows it.
+#[tokio::test]
+async fn a_check_or_a_name_that_holds_a_key_is_refused_without_repeating_it() {
+    let server = MockServer::start(vec![Round::text("Looking into it.")]).await;
+    let dir = a_recorded_run(&server, "Where is my refund?").await;
+    let checks = format!(r#"{{"contains": "{PROVIDER_KEY}"}}"#);
+    let unknown = format!(r#"{{"{PROVIDER_KEY}": "5 days"}}"#);
+    let named = format!("about-{PROVIDER_KEY}");
+
+    for (part, asked) in [
+        ("its check", vec!["--expect", checks.as_str()]),
+        ("its check", vec!["--expect", unknown.as_str()]),
+        ("its name", vec!["--unchecked", "--id", named.as_str()]),
+    ] {
+        let mut command = vec!["case", "run.json", "--dataset", "cases.jsonl"];
+        command.extend(asked);
+
+        let refused = acton(dir.path(), &command, None).await;
+
+        assert_ne!(refused.status.code(), Some(0), "{refused:?}");
+        assert!(refused.stdout.is_empty(), "{refused:?}");
+        let said = String::from_utf8_lossy(&refused.stderr);
+        assert!(said.contains(part), "{said}");
+        assert!(!said.contains(PROVIDER_KEY), "{said}");
+    }
+    assert!(!dir.path().join("cases.jsonl").exists());
+}
+
 #[tokio::test]
 async fn a_case_is_not_added_twice_and_a_broken_dataset_is_not_added_to() {
     let server = MockServer::start(vec![Round::text("Looking into it.")]).await;

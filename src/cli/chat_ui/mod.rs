@@ -11,7 +11,7 @@ mod agents_md;
 mod ansi;
 pub mod banner;
 mod calling;
-mod composer;
+pub(crate) mod composer;
 mod context;
 mod editor;
 mod highlight;
@@ -520,7 +520,17 @@ pub async fn run(
         approvals.staff(&token_handle).await;
     }
 
-    let mut editor = editor::build(history_path.as_deref());
+    let earlier = history_path
+        .as_deref()
+        .map(composer::load_history)
+        .unwrap_or_default();
+    let mut editor = editor::build(earlier);
+    let writer = match history_path {
+        Some(file) => {
+            Some(crate::cli::typed::keep_in(&mut actor_runtime, file, ai.secret_source()).await)
+        }
+        None => None,
+    };
     let left_prompt = DefaultPrompt::new(
         DefaultPromptSegment::Basic(theme.user_prompt_label.clone()),
         DefaultPromptSegment::Empty,
@@ -591,6 +601,10 @@ pub async fn run(
         }
         if trimmed.is_empty() {
             continue;
+        }
+        if let Some(writer) = &writer {
+            let text = trimmed.to_string();
+            writer.send(crate::cli::typed::TypedJustNow { text }).await;
         }
 
         let turn_ctx = TurnContext {
@@ -696,6 +710,9 @@ pub async fn run(
     };
 
     let _ = token_handle.stop().await;
+    if let Some(writer) = writer {
+        let _ = writer.stop().await;
+    }
     result
 }
 
