@@ -25,7 +25,7 @@ use acton_ai::record::{
     KeepConversation, RecordsConfig, RecordsRemoved, RecordsRemover, RunRecord, TurnBegan,
     TurnEnding, TurnOver, TurnRecords, WhenKept,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio::sync::{mpsc, Semaphore};
 
 /// The key a model is called with, which no record may hold.
@@ -78,6 +78,17 @@ struct App {
     dir: tempfile::TempDir,
 }
 
+/// The sandbox needs a second copy of this program, which a test is not.
+fn unsandboxed() -> ActonAIConfig {
+    ActonAIConfig {
+        sandbox: Some(SandboxFileConfig {
+            enabled: Some(false),
+            ..SandboxFileConfig::default()
+        }),
+        ..ActonAIConfig::default()
+    }
+}
+
 async fn app(priced: bool) -> App {
     let dir = tempfile::tempdir().expect("a folder");
     std::fs::create_dir(dir.path().join("work")).expect("a workspace");
@@ -90,7 +101,10 @@ async fn app(priced: bool) -> App {
     // What the configuration cannot hold, for the application's own runtime
     // and for each run's.
     let adds = move |builder: ActonAIBuilder| {
-        let mut provider = ProviderConfig::custom("scripted-model");
+        // Nothing is sent there: the client answers. It says that a run
+        // stays on this machine.
+        let provider = ProviderConfig::custom("scripted-model");
+        let mut provider = provider.with_base_url("http://127.0.0.1:1");
         provider.api_key = KEY.to_string();
         builder
             .provider_client("mine", provider, model.clone())
@@ -104,15 +118,7 @@ async fn app(priced: bool) -> App {
             .audit_to(dir.path().join("audit.jsonl"));
     }
     let ai = builder.launch().await.expect("the runtime launches");
-    // The sandbox needs a second copy of this program, which a test is not.
-    let config = ActonAIConfig {
-        sandbox: Some(SandboxFileConfig {
-            enabled: Some(false),
-            ..SandboxFileConfig::default()
-        }),
-        ..ActonAIConfig::default()
-    };
-    let how = RunsConfig::new(dir.path().join("again"), config)
+    let how = RunsConfig::new(dir.path().join("again"), unsandboxed())
         .building(adds)
         .with_limit_mb(1);
     let turns = RecordsConfig::new(dir.path().join("turns"));
@@ -680,4 +686,260 @@ async fn a_turn_whose_folder_is_gone_is_not_planned() {
         plan.expect_err("nowhere to run").kind,
         AgainErrorKind::WorkspaceGone { workspace: work }
     );
+}
+
+/// A model that answers at once, or never can.
+#[derive(Debug)]
+struct Plain {
+    answers: bool,
+    asked: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait]
+impl LLMClient for Plain {
+    async fn send_request(&self, _: ClientRequest<'_>) -> Result<LLMClientResponse, LLMError> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if !self.answers {
+            return Err(LLMError::authentication_failed("no"));
+        }
+        Ok(LLMClientResponse::new("Yes.", StopReason::EndTurn))
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "plain"
+    }
+}
+
+const HERE: &str = "http://127.0.0.1:1";
+const HOSTED: &str = "https://api.example.com/v1";
+
+/// The providers of a runtime: name, model and address. The first is the
+/// default.
+type Has<'a> = &'a [(&'a str, &'a str, &'a str)];
+
+/// Whom the runs of a turn ask, in a runtime with the providers `has`. The
+/// turn's record names what `round` says and was written by `config`.
+async fn whom(has: Has<'_>, round: Value, config: Value) -> RunPlan {
+    let has: Vec<_> = has
+        .iter()
+        .map(|(name, model, url)| (name.to_string(), model.to_string(), url.to_string()))
+        .collect();
+    let mut builder = ActonAI::builder()
+        .app_name("runs-again-whom")
+        .default_provider(&has[0].0);
+    for (name, model, url) in has {
+        let client = Arc::new(Plain {
+            answers: true,
+            asked: Arc::default(),
+        });
+        let config = ProviderConfig::custom(model).with_base_url(url);
+        builder = builder.provider_client(name, config, client);
+    }
+    let ai = builder.launch().await.expect("it launches");
+    let dir = tempfile::tempdir().expect("a folder");
+    let how = RunsConfig::new(dir.path().join("again"), unsandboxed());
+    let runs = RunsAgain::start(&ai, how).await;
+    let (id, record) = asked_by(round, config);
+    let asked = PlanRuns::new(ConversationId::new(), id, record, dir.path(), 1);
+    let planned = runs.ask(asked).await.expect("it is answered");
+    planned.result.expect("the runs can be made")
+}
+
+/// The record of a turn whose one request was `round`.
+fn asked_by(round: Value, config: Value) -> (TurnId, Arc<RunRecord>) {
+    let (id, record) = turn("What is ten");
+    let mut record = serde_json::to_value(&*record).expect("it is a record");
+    record["meta"]["config"] = json!({ "effective": config });
+    if !round.is_null() {
+        let mut whole = json!({
+            "index": 0, "turn_id": id.to_string(), "correlation_id": "request-0",
+            "dispatch": 1, "started_at": "2026-12-26T00:00:00Z", "duration_ms": 5,
+            "messages_carried": 0, "messages_added": record["messages"].clone(), "tools": [], "tool_choice": null,
+            "text": "", "tool_calls": [], "stop_reason": "end_turn",
+            "usage": Usage::default(), "cost": null, "error": null,
+        });
+        for (key, value) in round.as_object().expect("an object") {
+            whole[key] = value.clone();
+        }
+        record["rounds"] = json!([whole]);
+    }
+    let record = serde_json::from_value(record).expect("it is a record");
+    (id, Arc::new(record))
+}
+
+/// A turn that stayed on this machine does not reach a service without a
+/// word, and one that was answered by a model is not run with another
+/// without one.
+#[tokio::test]
+async fn whom_the_runs_ask_is_said_and_agreed_to_where_the_turn_asked_another() {
+    use NeedsYes::{AnotherModel, GoesElsewhere};
+    let small = json!({ "provider": "local", "model": "small", "location": "this_machine" });
+    let there = json!({ "hosted": { "host": "api.example.com" } });
+    let large = json!({ "provider": "big", "model": "large", "location": there });
+    let unsaid = json!({ "provider": "big", "model": "large" });
+    let written = |url: &str| json!({ "providers": { "big": { "type": "openai", "model": "large", "base_url": url } } });
+    let none = || json!({});
+
+    let cases: [(&str, Has<'_>, Value, Value, &str, &[NeedsYes]); 12] = [
+        (
+            "as it was",
+            &[("local", "small", HERE)],
+            small.clone(),
+            none(),
+            "local",
+            &[],
+        ),
+        (
+            "the entry is gone",
+            &[("big", "large", HOSTED)],
+            small.clone(),
+            none(),
+            "big",
+            &[GoesElsewhere, AnotherModel],
+        ),
+        (
+            "the entry has another model",
+            &[("local", "medium", HERE)],
+            small.clone(),
+            none(),
+            "local",
+            &[AnotherModel],
+        ),
+        (
+            "the entry has another address",
+            &[("local", "small", HOSTED)],
+            small.clone(),
+            none(),
+            "local",
+            &[GoesElsewhere],
+        ),
+        (
+            "the entry has another address and its place has another name",
+            &[("local", "small", HOSTED), ("mine", "small", HERE)],
+            small,
+            none(),
+            "mine",
+            &[],
+        ),
+        (
+            "a service, as it was",
+            &[("big", "large", HOSTED)],
+            large.clone(),
+            none(),
+            "big",
+            &[],
+        ),
+        (
+            "another service",
+            &[("big", "large", "https://api.example.org/v1")],
+            large.clone(),
+            none(),
+            "big",
+            &[GoesElsewhere],
+        ),
+        (
+            "back to this machine",
+            &[("big", "large", HERE)],
+            large,
+            none(),
+            "big",
+            &[],
+        ),
+        (
+            "an older record whose configuration says where",
+            &[("big", "large", HOSTED)],
+            unsaid.clone(),
+            written(HOSTED),
+            "big",
+            &[],
+        ),
+        (
+            "an older record that names another address",
+            &[("big", "large", HOSTED)],
+            unsaid.clone(),
+            written(HERE),
+            "big",
+            &[GoesElsewhere],
+        ),
+        (
+            "an older record that doesn't say",
+            &[("big", "large", HOSTED)],
+            unsaid,
+            none(),
+            "big",
+            &[GoesElsewhere],
+        ),
+        (
+            "a turn that reached no model",
+            &[("big", "large", HOSTED)],
+            Value::Null,
+            none(),
+            "big",
+            &[GoesElsewhere],
+        ),
+    ];
+    for (what, has, round, config, asks, needs) in cases {
+        let plan = whom(has, round, config).await;
+        assert_eq!(plan.provider, asks, "{what}");
+        assert_eq!(plan.needs_yes, needs, "{what}");
+        let model = has.iter().find(|one| one.0 == asks).expect("it has it").1;
+        assert_eq!(plan.model, model, "{what}");
+    }
+}
+
+/// Runs that the plan says are sent to one provider are sent to no other,
+/// and one yes does not cover another.
+#[tokio::test]
+async fn no_backup_stands_in_for_the_provider_of_the_plan() {
+    let (first, backup) = (Arc::default(), Arc::default());
+    let mine = Arc::new(Plain {
+        answers: false,
+        asked: Arc::clone(&first),
+    });
+    let theirs = Arc::new(Plain {
+        answers: true,
+        asked: Arc::clone(&backup),
+    });
+    let adds = move |builder: ActonAIBuilder| {
+        let own = ProviderConfig::custom("small").with_base_url(HERE);
+        let backup = ProviderConfig::custom("large").with_base_url(HOSTED);
+        builder
+            .provider_client("mine", own.with_failover(["backup"]), mine.clone())
+            .provider_client("backup", backup, theirs.clone())
+            .default_provider("mine")
+    };
+    let ai = adds(ActonAI::builder().app_name("runs-again-backup"));
+    let ai = ai.launch().await.expect("it launches");
+    // The chat's own turns do go on with the backup.
+    ai.prompt("hi").collect().await.expect("the backup answers");
+    let count =
+        |of: &Arc<std::sync::atomic::AtomicUsize>| of.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(count(&first) > 0);
+    assert_eq!(count(&backup), 1);
+
+    let dir = tempfile::tempdir().expect("a folder");
+    let how = RunsConfig::new(dir.path().join("again"), unsandboxed()).building(adds);
+    let runs = RunsAgain::start(&ai, how).await;
+    let round = json!({ "provider": "mine", "model": "older", "location": "this_machine" });
+    let (id, record) = asked_by(round, json!({}));
+    let ask = PlanRuns::new(ConversationId::new(), id, record, dir.path(), 1);
+    let plan = runs.ask(ask).await.expect("it is answered").result;
+    let plan = plan.expect("the runs can be made");
+    assert_eq!(plan.needs_yes, [NeedsYes::AnotherModel]);
+
+    let (screen, mut heard) = front_end(&ai).await;
+    let start = |agreed| StartRuns::new(plan.batch.clone(), &screen).agreeing_to([agreed]);
+    let refused = runs.ask(start(NeedsYes::Cost)).await.expect("answered");
+    assert_eq!(
+        refused.result.expect_err("another yes is needed").kind,
+        AgainErrorKind::NotAgreed {
+            missing: vec![NeedsYes::AnotherModel]
+        }
+    );
+    let started = runs.ask(start(NeedsYes::AnotherModel)).await;
+    assert_eq!(started.expect("answered").result, Ok(()));
+    let (_, over) = all_of(&mut heard).await;
+    let ending = &over.runs[0].ending;
+    assert!(matches!(ending, RunEnding::Broke { .. }), "{ending:?}");
+    assert_eq!(count(&backup), 1, "the backup was asked");
 }

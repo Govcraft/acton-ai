@@ -35,6 +35,11 @@
 //! - It is sent what the turn was sent: the system prompt, the sampling
 //!   settings and the limit on tool rounds come from the turn's record.
 //!   What the record lacks is [named](RunPlan::not_on_record).
+//! - It asks the model that the turn asked, where that was. When the runtime
+//!   has no such provider any more, the plan says whom it asks instead, and
+//!   that [needs a yes](NeedsYes::GoesElsewhere). No other provider or model
+//!   stands in when the one in the plan cannot answer: the run then did not
+//!   finish.
 //! - Its spend goes on the books of the runtime it is made beside
 //!   ([`spend_on`](crate::facade::ActonAIBuilder::spend_on)), so one cap
 //!   holds for the conversation and every run together.
@@ -63,6 +68,7 @@ mod launch;
 mod plan;
 pub(crate) mod rate;
 mod runs;
+mod whom;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -78,12 +84,14 @@ use crate::config::ActonAIConfig;
 use crate::facade::{ActonAI, ActonAIBuilder};
 use crate::memory::SessionDeleted;
 use crate::messages::Usage;
+use crate::providers::ProviderLocation;
 use crate::record::shelf::{self, OpenMark};
 use crate::record::{ReadRecord, RecordsErrorKind, RunRecord, StoredRecord};
 use crate::types::{BatchId, ConversationId, TurnId};
 
 pub use error::{AgainError, AgainErrorKind};
 pub use rate::{Doubt, PassRate};
+pub use whom::TurnAsked;
 
 /// The most runs one plan can hold.
 pub const MOST_RUNS: usize = 20;
@@ -346,8 +354,17 @@ pub struct RunPlan {
     pub needs_yes: Vec<NeedsYes>,
     /// What each answer is held to.
     pub expect: Option<Expect>,
-    /// The provider the runs ask.
+    /// The provider the runs ask: the one that serves the turn's model where
+    /// the turn was sent, or else the one of the same name, or else the
+    /// default. Nothing stands in for it.
     pub provider: String,
+    /// The model the runs ask.
+    pub model: String,
+    /// Where the runs send the turn.
+    pub location: ProviderLocation,
+    /// What the turn itself asked, to be shown beside those when it isn't
+    /// the same.
+    pub turn_asked: TurnAsked,
     /// The tools the turn called whose answers change from day to day,
     /// which the runs do not have.
     pub live_tools: Vec<String>,
@@ -401,6 +418,13 @@ pub enum NeedsYes {
     /// Commands run with nobody asked, and the conversation asks. They
     /// cannot write to the person's files and can reach the network.
     UnaskedCommands,
+    /// The runs send the turn, with the conversation before it, to a service
+    /// that the turn was not sent to, or the record doesn't say. It is not
+    /// on this machine. [`RunPlan::location`] says where it is.
+    GoesElsewhere,
+    /// The runs ask another model than the turn did, so they say nothing of
+    /// how steady that one is. [`RunPlan::turn_asked`] names it.
+    AnotherModel,
 }
 
 impl fmt::Display for NeedsYes {
@@ -410,6 +434,10 @@ impl fmt::Display for NeedsYes {
             Self::UnaskedCommands => {
                 "commands run without asking, and can reach the network from the copies"
             }
+            Self::GoesElsewhere => {
+                "the conversation goes to a service that this turn did not go to"
+            }
+            Self::AnotherModel => "another model is asked than the one that answered",
         })
     }
 }

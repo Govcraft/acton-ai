@@ -2788,6 +2788,8 @@ pub struct ActonAIBuilder {
     /// Whether the program lays its own effort and temperature over what
     /// each provider was started with, so that a provider keeps that.
     sampling_stays: bool,
+    /// See [`no_stand_ins`](Self::no_stand_ins).
+    no_stand_ins: bool,
     /// Set by [`follow_config_file`](Self::follow_config_file).
     follow_config_file: Option<bool>,
     /// Whether prompts are told today's date. Builder beats TOML.
@@ -4259,6 +4261,15 @@ impl ActonAIBuilder {
         self
     }
 
+    /// Has no other provider and no other model stand in for the one that is
+    /// asked, whatever a configuration or an application says. For a program
+    /// that told its person whom it asks.
+    #[must_use]
+    pub(crate) fn no_stand_ins(mut self) -> Self {
+        self.no_stand_ins = true;
+        self
+    }
+
     /// Names the file the applied configuration was read from.
     ///
     /// For a program that loads the file itself and hands the result to
@@ -5126,7 +5137,13 @@ impl ActonAIBuilder {
     ///     .launch()
     ///     .await?;
     /// ```
-    pub async fn launch(self) -> Result<ActonAI, ActonAIError> {
+    pub async fn launch(mut self) -> Result<ActonAI, ActonAIError> {
+        if self.no_stand_ins {
+            for provider in self.providers.values_mut() {
+                provider.failover.clear();
+                provider.fallback_model = None;
+            }
+        }
         let mut starting = None;
         let result = self.launch_inner(&mut starting).await;
         // A later failure (for example a tool name collision) must also

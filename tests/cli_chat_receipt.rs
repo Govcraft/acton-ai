@@ -198,7 +198,7 @@ struct Shown {
 /// Runs the chat in `dir` on a pseudo-terminal with `person` at it.
 async fn on_a_terminal(dir: &Path, person: fn(&OwnedFd) -> Vec<u8>) -> Shown {
     let size = nix::pty::Winsize {
-        ws_row: 40,
+        ws_row: 60,
         ws_col: 100,
         ws_xpixel: 0,
         ws_ypixel: 0,
@@ -226,7 +226,7 @@ async fn on_a_terminal(dir: &Path, person: fn(&OwnedFd) -> Vec<u8>) -> Shown {
     let _ = chat.wait().await;
 
     // What a terminal of that size would show, scrollback included.
-    let mut terminal = vt100::Parser::new(40, 100, 1_000);
+    let mut terminal = vt100::Parser::new(60, 100, 1_000);
     terminal.process(&drawn);
     Shown {
         left: terminal.screen().contents(),
