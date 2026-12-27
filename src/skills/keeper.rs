@@ -572,14 +572,19 @@ mod tests {
     #[tokio::test]
     async fn a_file_that_cannot_be_a_skill_is_passed_over_with_the_reason() {
         let mut place = place().await;
-        for name in ["Release Notes", "two\nlines", "-dash"] {
+        let mut names = vec!["Release Notes", "-dash"];
+        if !cfg!(windows) {
+            // No folder can have such a name there.
+            names.push("two\nlines");
+        }
+        for name in &names {
             place.write("own", name, "x");
             place.write(PROJECT, name, "x");
         }
         std::fs::create_dir_all(place.dir.path().join("own/empty")).expect("a folder");
         let now = place.read().await.now();
         assert!(now.is_empty() && now.waiting().next().is_none());
-        assert_eq!(now.skipped().len(), 6, "{:?}", now.skipped());
+        assert_eq!(now.skipped().len(), 2 * names.len(), "{:?}", now.skipped());
     }
 
     #[cfg(unix)]

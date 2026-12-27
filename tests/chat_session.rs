@@ -581,6 +581,9 @@ async fn a_saved_command_is_told_of_as_a_saved_turn_is() {
     assert_eq!(next, Some("a turn"));
 }
 
+/// What stands between two commands on one line in the shell of the system.
+const THEN: &str = if cfg!(windows) { "&" } else { ";" };
+
 #[tokio::test]
 async fn a_key_in_a_command_or_its_output_is_not_sent_to_the_model() {
     let place = Place::new(vec![Round::text("Seen."), Round::text("Lost.")]).await;
@@ -595,20 +598,22 @@ async fn a_key_in_a_command_or_its_output_is_not_sent_to_the_model() {
 
     // Nor is the part of it that is left where a long line is cut, and the
     // person sees what the command printed.
-    say(&session, &format!("!printf '{KEY}%.0s' $(seq 50)")).await;
+    say(&session, &format!("!echo {}", KEY.repeat(50))).await;
     let view = once(&session, |view| at_rest(view) && view.rows.len() == 4).await;
     let shown = &read(&view.rows)[3];
-    assert!(shown.contains(&format!("{KEY}{KEY}sk-made-up")), "{shown}");
+    let (_, printed) = shown.split_once(": ").expect("what it printed");
+    assert!(printed.starts_with(&KEY.repeat(3)), "{shown}");
 
     // So is one whose output nobody has, because the chat started again.
-    say(&session, &format!("!sleep 60; echo {KEY}")).await;
+    say(&session, &format!("!sleep 60{THEN} echo {KEY}")).await;
     once(&session, |view| view.command.is_some()).await;
     chat(&session).await.stop().await.expect("it stops");
     once(&session, |view| at_rest(view) && view.rows.len() == 5).await;
     say(&session, "and now?").await;
     once(&session, |view| at_rest(view) && view.rows.len() == 7).await;
     let request = place.last_request();
-    assert!(request.contains("sleep 60; echo [redacted]"), "{request}");
+    let command = format!("sleep 60{THEN} echo [redacted]");
+    assert!(request.contains(&command), "{request}");
     assert!(request.contains("[redacted] [... line cut"), "{request}");
     assert!(!request.contains("sk-made-up"), "{request}");
 }
@@ -637,7 +642,8 @@ async fn a_command_prints_to_the_front_end_that_sent_it_and_stops_with_it() {
     window.mutate_on_sync::<CommandEnded>(|_, _| {});
     let window = window.start().await;
 
-    let run = Submit::new(Question::new("!echo ready; sleep 60")).printing_to(&window, (80, 24));
+    let command = format!("!echo ready{THEN} sleep 60");
+    let run = Submit::new(Question::new(command)).printing_to(&window, (80, 24));
     let row = run.row().clone();
     chat(&session).await.ask(run).await.expect("it answers");
     let line = timeout(PATIENCE, shown.recv()).await.expect("it prints");

@@ -226,14 +226,17 @@ mod tests {
 
     #[test]
     fn a_folder_cannot_put_codes_of_its_own_in() {
-        let calling = calling(&[("TERM", "xterm-kitty")], "/work/a\x1b\\\x07b\u{202E}c");
+        // On Windows a backslash ends the name of a folder.
+        let ends = if cfg!(windows) { ']' } else { '\\' };
+        let folder = format!("/work/a\x1b{ends}\x07b\u{202E}c");
+        let calling = calling(&[("TERM", "xterm-kitty")], &folder);
         assert_eq!(
             calling.title(Standing::Quiet),
-            "\x1b]2;a\\bc · acton-ai\x1b\\"
+            format!("\x1b]2;a{ends}bc · acton-ai\x1b\\")
         );
         assert_eq!(
             calling.call(About::Finished),
-            "\x1b]9;acton-ai in a\\bc: finished\x1b\\"
+            format!("\x1b]9;acton-ai in a{ends}bc: finished\x1b\\")
         );
     }
 
