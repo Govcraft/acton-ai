@@ -86,10 +86,19 @@ pub(crate) const REASON_MAX_CHARS: usize = 2000;
 /// How much of what a model named is said back to it, in characters.
 const SAID_BACK_MAX_CHARS: usize = 120;
 
-/// What a model is told when the person said no.
-pub(crate) const DECLINED: &str = "The person said no. Nothing changed. Do not propose this \
-                                   again unless they ask for it. Tell them that they said no \
-                                   and nothing changed, not that it could not be changed.";
+/// What a model is told when the person said no: this, then either
+/// [`NO_MORE`] or what they wrote.
+///
+/// Chosen by trying four texts with a live model, ten times each. The
+/// others had it tell the person that something else had refused, or that
+/// the setting was changed. It is not asked to leave the proposal alone: a
+/// repeat is turned away here. A change to it needs a new try.
+pub(crate) const DECLINED: &str = "The person said no to this, so everything stays as it was. \
+                                   Tell them in one short sentence that you leave it as it is \
+                                   because they said no.";
+
+/// What ends the text when the person wrote nothing with their no.
+const NO_MORE: &str = " Say no more about it.";
 
 /// What stands between [`DECLINED`] and the person's own words.
 const THEY_WROTE: &str = " They wrote: ";
@@ -1059,7 +1068,7 @@ impl ToolExecutorTrait for Executor {
                     )
                     .await
                     .map_err(|error| failed("the proposal could not be made", &error))?;
-                return Ok(json!({ "changed": outcome.changed, "answer": outcome.answer }));
+                return Ok(outcome.into_result());
             }
             let told = proposals
                 .ask_with_timeout(Read, READ_REPLY)
@@ -1089,6 +1098,10 @@ impl ToolExecutorTrait for Executor {
 /// about again. `None` when nothing was put to them, or they agreed to what
 /// could not be done.
 fn said_in(result: &Value) -> Option<PersonSaid> {
+    if let Some(no) = result.as_str().and_then(|text| text.strip_prefix(DECLINED)) {
+        let words = no.strip_prefix(THEY_WROTE).map(ToString::to_string);
+        return Some(PersonSaid::No { words });
+    }
     let answer = result.get("answer")?.as_str()?;
     if result.get("changed") == Some(&Value::Bool(true)) {
         return Some(PersonSaid::Yes);
@@ -1096,13 +1109,9 @@ fn said_in(result: &Value) -> Option<PersonSaid> {
     if [WITHDRAWN, NOBODY_TO_ASK].contains(&answer) {
         return Some(PersonSaid::Nothing);
     }
-    if [DECLINED_ALREADY, DECLINED_TWICE].contains(&answer) {
-        return Some(PersonSaid::No { words: None });
-    }
-    let words = answer.strip_prefix(DECLINED)?.strip_prefix(THEY_WROTE);
-    Some(PersonSaid::No {
-        words: words.map(ToString::to_string),
-    })
+    [DECLINED_ALREADY, DECLINED_TWICE]
+        .contains(&answer)
+        .then_some(PersonSaid::No { words: None })
 }
 
 /// The proposal a call carries, when it carries one: the setting, the
@@ -1152,6 +1161,23 @@ impl Proposed {
             changed: false,
             answer: answer.into(),
         }
+    }
+
+    /// The person said no, and maybe wrote why.
+    fn declined(words: Option<String>) -> Self {
+        Self::unchanged(words.map_or_else(
+            || format!("{DECLINED}{NO_MORE}"),
+            |words| format!("{DECLINED}{THEY_WROTE}{words}"),
+        ))
+    }
+
+    /// The tool's result. The person's no is plain text, and anything else
+    /// says beside its text whether a setting changed.
+    fn into_result(self) -> Value {
+        if self.answer.starts_with(DECLINED) {
+            return Value::String(self.answer);
+        }
+        json!({ "changed": self.changed, "answer": self.answer })
     }
 }
 
@@ -1728,7 +1754,7 @@ fn handlers(builder: &mut ManagedActor<Idle, SettingProposals>) {
                     .add(judged.setting, judged.shown.clone());
                 let words = answered.words.filter(|words| !words.trim().is_empty());
                 let Some(words) = words else {
-                    return close(actor, Proposed::unchanged(DECLINED));
+                    return close(actor, Proposed::declined(None));
                 };
                 let Some(open) = actor.model.open.take() else {
                     return Reply::ready();
@@ -1738,11 +1764,8 @@ fn handlers(builder: &mut ManagedActor<Idle, SettingProposals>) {
                 // already. The stop waits until the call is answered.
                 let secrets = actor.model.secrets.clone();
                 actor.handle().tracker().spawn(async move {
-                    let answer = match said(&words, &secrets.now().await) {
-                        Some(words) => format!("{DECLINED}{THEY_WROTE}{words}"),
-                        None => DECLINED.to_string(),
-                    };
-                    open.reply.send(Proposed::unchanged(answer)).await;
+                    let words = said(&words, &secrets.now().await);
+                    open.reply.send(Proposed::declined(words)).await;
                 });
                 Reply::ready()
             }
@@ -2174,7 +2197,10 @@ mod tests {
 
         // The refusal was not the person's no, so this one is put to them.
         let long = "x".repeat(REASON_MAX_CHARS);
-        assert_eq!(propose(&long).await.unwrap()["answer"], DECLINED);
+        assert_eq!(
+            propose(&long).await.unwrap(),
+            Proposed::declined(None).answer
+        );
         assert_eq!(hears.recv().await.unwrap(), long);
 
         tool.stop().await;
@@ -2234,7 +2260,10 @@ mod tests {
         reply
             .send(ProposalAnswered::new(question.id, ProposalAnswer::Declined))
             .await;
-        assert_eq!(second.await.unwrap().unwrap()["answer"], DECLINED);
+        assert_eq!(
+            second.await.unwrap().unwrap(),
+            Proposed::declined(None).answer
+        );
 
         tool.stop().await;
         supervisor.stop().await.unwrap();

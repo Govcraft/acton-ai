@@ -162,7 +162,8 @@ pub trait ToolExecutorTrait: Send + Sync + Debug {
     /// For a tool that asks a person itself, as one that
     /// [`waits_for_person`](Self::waits_for_person) does. The turn's record
     /// then holds their answer, and a no counts as a call that did not run.
-    /// The default is `None`: nobody was asked.
+    /// After a no, a result that is a text reaches the model as it stands,
+    /// without the quotes of JSON. The default is `None`: nobody was asked.
     fn person_said(&self, _result: &Value) -> Option<PersonSaid> {
         None
     }

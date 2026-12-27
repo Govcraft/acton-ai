@@ -893,6 +893,10 @@ pub(super) fn panic_message(payload: &PanicPayload) -> &str {
 pub(super) enum ToolOutcome {
     /// The tool ran, successfully or not.
     Ran(Result<serde_json::Value, ToolError>),
+    /// The tool ran to ask a person, who said no, with the text the model
+    /// reads. A live model that was given it as JSON took it for a failure
+    /// more often than as plain words.
+    SaidNo(String),
     /// The gate refused the call, with the text the model reads.
     Refused(String),
 }
@@ -903,7 +907,7 @@ impl ToolOutcome {
         match self {
             Self::Ran(Ok(value)) => serde_json::to_string(value).unwrap_or_default(),
             Self::Ran(Err(error)) => format!("Error: {error}"),
-            Self::Refused(feedback) => feedback.clone(),
+            Self::SaidNo(told) | Self::Refused(told) => told.clone(),
         }
     }
 }
@@ -1386,7 +1390,7 @@ impl ToolStep {
                 Ok(value) => crate::record::ToolResult::Ok(value.clone()),
                 Err(error) => crate::record::ToolResult::Error(error.to_string()),
             },
-            said,
+            said.clone(),
         )
         .await;
         self.record(
@@ -1412,7 +1416,13 @@ impl ToolStep {
             ),
         };
 
-        (ToolOutcome::Ran(result), executed)
+        let outcome = match (said, result) {
+            (Some(PersonSaid::No { .. }), Ok(serde_json::Value::String(told))) => {
+                ToolOutcome::SaidNo(told)
+            }
+            (_, result) => ToolOutcome::Ran(result),
+        };
+        (outcome, executed)
     }
 
     /// Writes the settlement's verdict on a call it declined to re-run.

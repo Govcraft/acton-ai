@@ -154,7 +154,12 @@ impl Desk {
 
 const TEMPERATURE: &str = "providers.local.temperature";
 
+/// Whether a setting changed, and what the model is told. A no of the
+/// person's is told as plain text.
 fn said(answer: &Value) -> (bool, &str) {
+    if let Some(no) = answer.as_str() {
+        return (false, no);
+    }
     (
         answer["changed"].as_bool().expect("a yes or no"),
         answer["answer"].as_str().expect("text"),
@@ -206,7 +211,8 @@ async fn a_no_holds_until_the_person_speaks_and_two_noes_close_the_setting() {
         desk.answer(&question, ProposalAnswer::Declined).await;
         let answer = call.await.unwrap();
         assert!(!said(&answer).0);
-        assert!(said(&answer).1.starts_with("The person said no."));
+        assert!(said(&answer).1.starts_with("The person said no to this"));
+        assert!(said(&answer).1.ends_with("Say no more about it."));
         let again = desk.propose("temperature", value).await.unwrap();
         assert!(said(&again).1.contains("a moment ago") || said(&again).1.contains("two values"));
     }
@@ -504,6 +510,17 @@ async fn the_record_of_a_turn_holds_the_persons_answer() {
     desk.answer(&question, ProposalAnswer::Keep(KeepSetting::ThisRun))
         .await;
     turn.await.unwrap().expect("answered");
+
+    // The no reaches the model as plain words, theirs last.
+    let requests = server.requests();
+    let messages = requests[1]["messages"].as_array().expect("messages");
+    let told = messages.last().expect("the result")["content"].as_str();
+    let told = told.expect("text");
+    assert!(told.starts_with("The person said no to this"), "{told}");
+    assert!(
+        told.ends_with("because they said no. They wrote: I like it so"),
+        "{told}"
+    );
 
     let record = recorder.snapshot().await.expect("a record");
     let calls = record.tool_calls.iter();
