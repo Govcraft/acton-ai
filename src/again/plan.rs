@@ -120,13 +120,7 @@ pub(super) async fn make(
     launch.tools = launch.how_tools_run().await;
 
     let priced = ai.is_priced(&provider);
-    let mut needs_yes = Vec::new();
-    if priced {
-        needs_yes.push(NeedsYes::Cost);
-    }
-    if launch.tools == ToolsRun::Unasked && asks_its_person(ai).await {
-        needs_yes.push(NeedsYes::UnaskedCommands);
-    }
+    let needs_yes = needs_yes(ai, &provider, launch.tools).await;
     let plan = RunPlan {
         batch,
         turn,
@@ -153,6 +147,26 @@ pub(super) async fn make(
         case: made.case,
         launch,
     })
+}
+
+impl Ready {
+    /// What needs a yes at this moment.
+    pub(super) async fn needs_yes_now(&self) -> Vec<NeedsYes> {
+        needs_yes(&self.launch.ai, &self.plan.provider, self.plan.tools).await
+    }
+}
+
+/// What the person has to agree to before runs on `provider`, whose tools
+/// are ruled on as `tools` says, may start.
+async fn needs_yes(ai: &ActonAI, provider: &str, tools: ToolsRun) -> Vec<NeedsYes> {
+    let mut reasons = Vec::new();
+    if ai.is_priced(provider) {
+        reasons.push(NeedsYes::Cost);
+    }
+    if tools == ToolsRun::Unasked && asks_its_person(ai).await {
+        reasons.push(NeedsYes::UnaskedCommands);
+    }
+    reasons
 }
 
 /// Whether the conversation asks its person before a change.
@@ -182,5 +196,44 @@ impl Sent {
         .into_iter()
         .filter_map(|(missing, part)| missing.then_some(part))
         .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::approval::desk::{ApprovalRules, Approvals};
+    use crate::config::ActonAIConfig;
+    use crate::safe_defaults::SafeDefaults;
+
+    /// A plan is made while the conversation makes changes unasked, and the
+    /// person has it ask from then on, before the runs start.
+    #[tokio::test]
+    async fn commands_need_a_yes_as_soon_as_the_conversation_asks() {
+        let workspace = tempfile::tempdir().expect("a folder");
+        let mut config = ActonAIConfig::default();
+        config.sandbox.get_or_insert_with(Default::default).enabled = Some(false);
+        let ai = ActonAI::builder()
+            .app_name("needs-yes")
+            .ollama("scripted-model")
+            .with_safe_defaults(
+                config,
+                SafeDefaults::new(workspace.path())
+                    .ask_through(&Approvals::new(ApprovalRules::new(ApprovalMode::Auto))),
+            )
+            .expect("the settings are right")
+            .launch()
+            .await
+            .expect("the runtime launches");
+        let provider = ai.default_provider_name().to_string();
+        let reasons = || needs_yes(&ai, &provider, ToolsRun::Unasked);
+        assert_eq!(reasons().await, []);
+
+        let desk = ai.approvals().expect("it has a desk");
+        desk.set_mode(ApprovalMode::Ask).await;
+
+        assert_eq!(reasons().await, [NeedsYes::UnaskedCommands]);
+        // Runs that refuse every change need none for it.
+        assert_eq!(needs_yes(&ai, &provider, ToolsRun::Unproven).await, []);
     }
 }

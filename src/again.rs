@@ -327,7 +327,8 @@ pub struct StartRuns {
     /// The plan, by [`RunPlan::batch`].
     pub batch: BatchId,
     /// What the person agreed to. It has to hold every one of the plan's
-    /// [`needs_yes`](RunPlan::needs_yes).
+    /// [`needs_yes`](RunPlan::needs_yes), and whatever came to need a yes
+    /// since the plan was made.
     pub agreed: Vec<NeedsYes>,
     /// Who hears each [`RunFinished`], then one [`RunsFinished`].
     pub report_to: ActorHandle,
@@ -484,6 +485,10 @@ struct Batches {
     ai: Option<ActonAI>,
     how: Option<Arc<RunsConfig>>,
     planned: HashMap<BatchId, Arc<plan::Ready>>,
+    /// How many plans were asked for, and which of them was the last for
+    /// each conversation.
+    asked: u64,
+    last_asked: HashMap<ConversationId, u64>,
     /// What stops each batch that runs.
     running: HashMap<BatchId, CancellationToken>,
     /// Told when the actor stops, for a plan that is being made.
@@ -513,7 +518,17 @@ impl RunsAgain {
 #[acton_message]
 struct Planned {
     conversation: ConversationId,
+    /// Which plan it is, counted from 1 as they were asked for.
+    number: u64,
     result: Result<Arc<plan::Ready>, AgainError>,
+    asker: OutboundEnvelope,
+}
+
+/// A start was asked for, and this is what needs a yes now.
+#[acton_message]
+struct Begin {
+    start: StartRuns,
+    needs_yes: Vec<NeedsYes>,
     asker: OutboundEnvelope,
 }
 
@@ -525,11 +540,15 @@ struct Over {
 
 /// Gives the actor its handlers.
 fn handlers(actor: &mut ManagedActor<Idle, Batches>) {
-    actor.act_on::<PlanRuns>(|actor, ctx| {
+    actor.mutate_on::<PlanRuns>(|actor, ctx| {
         let (Some(ai), Some(how)) = (actor.model.ai.clone(), actor.model.how.clone()) else {
             return Reply::ready();
         };
         let asked = ctx.message().clone();
+        actor.model.asked += 1;
+        let number = actor.model.asked;
+        let of = asked.conversation.clone();
+        actor.model.last_asked.insert(of, number);
         let asker = ctx.reply_envelope();
         let stopping = actor.model.stopping.clone();
         let me = actor.handle().clone();
@@ -547,6 +566,7 @@ fn handlers(actor: &mut ManagedActor<Idle, Batches>) {
             };
             me.send(Planned {
                 conversation,
+                number,
                 result,
                 asker,
             })
@@ -558,17 +578,20 @@ fn handlers(actor: &mut ManagedActor<Idle, Batches>) {
     actor.mutate_on::<Planned>(|actor, ctx| {
         let Planned {
             conversation,
+            number,
             result,
             asker,
         } = ctx.message().clone();
+        // The person sees one plan for a conversation: the one asked for
+        // last, whichever was ready first.
+        let last = actor.model.last_asked.get(&conversation) == Some(&number);
         let result = result.map(|ready| {
             let plan = ready.plan.clone();
-            // The person sees one plan for a conversation: the latest.
-            actor
-                .model
-                .planned
-                .retain(|_, other| other.conversation != conversation);
-            actor.model.planned.insert(plan.batch.clone(), ready);
+            if last {
+                let planned = &mut actor.model.planned;
+                planned.retain(|_, other| other.conversation != conversation);
+                planned.insert(plan.batch.clone(), ready);
+            }
             plan
         });
         Reply::pending(async move {
@@ -582,23 +605,62 @@ fn handlers(actor: &mut ManagedActor<Idle, Batches>) {
     });
 
     actor.mutate_on::<StartRuns>(|actor, ctx| {
+        let start = ctx.message().clone();
+        let asker = ctx.reply_envelope();
+        let me = actor.handle().clone();
+        let ready = actor.model.planned.get(&start.batch).cloned();
+        if ready.is_some() {
+            // From here on, so that a stop sent right after is heard.
+            let batch = start.batch.clone();
+            actor.model.running.entry(batch).or_default();
+        }
+        // What needs a yes is asked again. The person can have changed how
+        // the conversation rules on its calls since the plan was made.
+        actor.handle().tracker().spawn(async move {
+            let needs_yes = match ready {
+                Some(ready) => ready.needs_yes_now().await,
+                None => Vec::new(),
+            };
+            me.send(Begin {
+                start,
+                needs_yes,
+                asker,
+            })
+            .await;
+        });
+        Reply::ready()
+    });
+
+    actor.mutate_on::<Begin>(|actor, ctx| {
+        let Begin {
+            start,
+            needs_yes,
+            asker,
+        } = ctx.message().clone();
         let StartRuns {
             batch,
             agreed,
             report_to,
-        } = ctx.message().clone();
-        let asker = ctx.reply_envelope();
-        let ready = match to_start(&mut actor.model.planned, &batch, &agreed) {
+        } = start;
+        let ready = match to_start(&mut actor.model.planned, &batch, &needs_yes, &agreed) {
             Ok(ready) => ready,
             Err(kind) => {
+                // One that has no plan any more may be running.
+                if actor.model.planned.contains_key(&batch) {
+                    actor.model.running.remove(&batch);
+                }
                 let result = Err(kind.into());
                 return Reply::pending(async move {
                     asker.send(RunsStarted { batch, result }).await;
                 });
             }
         };
-        let stop = CancellationToken::new();
-        actor.model.running.insert(batch.clone(), stop.clone());
+        let stop = actor
+            .model
+            .running
+            .entry(batch.clone())
+            .or_default()
+            .clone();
         let me = actor.handle().clone();
         actor.handle().tracker().spawn(async move {
             // Before the first run can be reported.
@@ -634,17 +696,23 @@ fn handlers(actor: &mut ManagedActor<Idle, Batches>) {
 }
 
 /// Takes the plan `batch` out of `planned` to start it, or says why it
-/// cannot start. One that waits for a yes stays.
+/// cannot start. A yes is needed for what the plan said, and for what
+/// `needs_yes` says now. A plan that waits for one stays.
 fn to_start(
     planned: &mut HashMap<BatchId, Arc<plan::Ready>>,
     batch: &BatchId,
+    needs_yes: &[NeedsYes],
     agreed: &[NeedsYes],
 ) -> Result<Arc<plan::Ready>, AgainErrorKind> {
     let ready = planned.get(batch).ok_or(AgainErrorKind::NoPlan)?;
+    let later = needs_yes
+        .iter()
+        .filter(|reason| !ready.plan.needs_yes.contains(reason));
     let missing: Vec<NeedsYes> = ready
         .plan
         .needs_yes
         .iter()
+        .chain(later)
         .filter(|reason| !agreed.contains(reason))
         .copied()
         .collect();
