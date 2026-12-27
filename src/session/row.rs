@@ -154,6 +154,31 @@ impl Question {
         self
     }
 
+    /// The images that its text does not name with `@`, in order: those the
+    /// person pasted or chose.
+    ///
+    /// A front end that puts a question back into the box, to be changed,
+    /// puts these beside the text and sends each as
+    /// [`Attached::Image`](crate::mention::Attached::Image). The others are
+    /// read again by their names. One that can't be told from a pasted one,
+    /// as it has no name, is here too, so that none is lost.
+    ///
+    /// ```
+    /// use acton_ai::messages::Image;
+    /// use acton_ai::session::row::Question;
+    ///
+    /// let image = |name: &str| Image::from_bytes("image/png", b"...").with_name(name);
+    /// let asked = Question::new("Is it the one in @plan.png?")
+    ///     .with_images([image("copied picture"), image("plan.png")]);
+    /// assert_eq!(asked.attached(), [image("copied picture")]);
+    /// ```
+    #[must_use]
+    pub fn attached(&self) -> Vec<Image> {
+        let named = |image: &&Image| crate::mention::is_named_in(&self.text, image);
+        let attached = self.images.iter().filter(|image| !named(image));
+        attached.cloned().collect()
+    }
+
     /// The question as a message holds it: the images, then the words. A
     /// model reads the question knowing what it is about.
     #[must_use]

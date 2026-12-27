@@ -12,10 +12,12 @@ use acton_ai::memory::{
     InitMemoryStore, LoadConversation, MemoryStore, PersistenceConfig, PersistenceError,
     PersistenceErrorKind, ReleaseSession, SaveSessionTurn, SessionTurn, SessionTurnSaved,
 };
-use acton_ai::messages::{Content, ContentPart, Image, Message, MessageRole};
+use acton_ai::mention::Attached;
+use acton_ai::messages::{Content, ContentPart, Image, ImageSource, Message, MessageRole};
 use acton_ai::prelude::*;
 use acton_ai::session::chat::{
-    Clear, Hold, NoteSaved, Pause, Resume, SendNext, Stop, Submit, TryAgain, TurnSaved, CLOSE_LIMIT,
+    Clear, Hold, NoteSaved, Pause, Resume, SendNext, Stop, Submit, TakeBack, TryAgain, TurnSaved,
+    CLOSE_LIMIT,
 };
 use acton_ai::session::note::Ending;
 use acton_ai::session::open::OpenChat;
@@ -230,6 +232,74 @@ async fn an_answer_names_the_images_its_model_was_not_shown() {
     };
     let left_out = answer.images_left_out.as_ref().expect("it says so");
     assert_eq!(left_out.images[0].name.as_deref(), Some("shot.png"));
+    close(&session).await;
+}
+
+#[tokio::test]
+async fn a_copied_picture_waits_is_taken_back_tried_again_and_opened_again() {
+    let slow = Round::text_by_word("This answer takes its time and is never read to its end")
+        .paced(Duration::from_millis(150));
+    let place = Place::new(vec![
+        Round::tool_call("call_1", "look", json!({})),
+        Round::text("Seen."),
+        slow,
+        Round::text("A cat."),
+    ])
+    .await;
+    let session = place.open().await;
+    say(&session, "one").await;
+    let picture = |end: &[u8]| {
+        let data = [b"\x89PNG\r\n\x1a\n", end].concat();
+        let read = Attached::bytes("copied picture", data).read();
+        read.expect("a picture")
+    };
+    let ask = |image: &Image| {
+        let asked = Question::new("what is this?").with_images([image.clone()]);
+        Submit::new(asked).going(Goes::AfterTheTurn)
+    };
+
+    // It waits behind a turn, and is taken back with its words.
+    let (dog, cat) = (picture(b"dog"), picture(b"cat"));
+    let sent = chat(&session).await.ask(ask(&dog)).await;
+    let row = sent.expect("it answers").row;
+    chat(&session).await.send(TakeBack { row }).await;
+    let taken = |view: &View| view.queue.taken().is_some();
+    let queue = once(&session, taken).await.queue;
+    let back = queue.taken().expect("it is there");
+    let back = Question::new(back.text.clone()).with_images(back.images.clone());
+    assert_eq!(back.attached(), [dog]);
+
+    let sent = chat(&session).await.ask(ask(&cat)).await;
+    assert_eq!(sent.expect("it answers").refused, None);
+    place.look.notify_one();
+    let begun = |view: &View| {
+        let turn = view.turn.as_ref();
+        view.rows.len() == 3 && turn.is_some_and(|turn| !turn.text.is_empty())
+    };
+    let row = once(&session, begun).await.turn.expect("it runs").row;
+    chat(&session).await.send(Stop { row }).await;
+    let stopped = |view: &View| at_rest(view) && view.retry() == Some(Retry::TryAgain);
+    once(&session, stopped).await;
+    close(&session).await;
+
+    // It was saved with the question, and another try finds it there.
+    let session = place.open().await;
+    let asked = |view: &View| match &view.rows[2].what {
+        What::Question(asked) => asked.attached(),
+        other => panic!("a question, not {other:?}"),
+    };
+    let cats = std::slice::from_ref(&cat);
+    assert_eq!(asked(&session.view()), cats);
+    chat(&session).await.send(TryAgain).await;
+    let answered = |view: &View| {
+        let last = read(&view.rows).pop();
+        at_rest(view) && last.is_some_and(|row| row.ends_with("A cat."))
+    };
+    assert_eq!(asked(&once(&session, answered).await), cats);
+    let ImageSource::Base64 { data, .. } = &cat.source else {
+        panic!("it has its bytes");
+    };
+    assert_eq!(place.last_request().matches(&**data).count(), 1);
     close(&session).await;
 }
 

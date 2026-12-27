@@ -53,7 +53,9 @@ pub enum WhyLeftOut {
 pub enum Attached {
     /// The picture itself, as from the clipboard.
     Bytes {
-        /// What to call it, for the person and for a note to the model.
+        /// What to call it, for the person and for a note to the model. One
+        /// that has no name, as when it was copied from a page or from the
+        /// screen, is called `copied picture` in every front end.
         name: String,
         /// The file's bytes: a JPEG, PNG, GIF or WebP image.
         data: Arc<[u8]>,
@@ -63,7 +65,16 @@ pub enum Attached {
     /// It is not held to what the file tools may read, because the choice is
     /// the person's. So never fill this from what a model said.
     File(PathBuf),
+    /// A picture that was read before: one that waits beside a draft, or
+    /// that came back with a message the person changes. See
+    /// [`Question::attached`](crate::session::row::Question::attached).
+    ///
+    /// When the text names a file with the very same picture, it goes once.
+    Image(Image),
 }
+
+/// What to call a picture that came without a name.
+const UNNAMED: &str = "copied picture";
 
 impl Attached {
     /// A picture by its bytes.
@@ -82,6 +93,9 @@ impl Attached {
     }
 
     /// Reads the picture, with the checks every picture of a message gets.
+    /// A front end that does it when the picture is pasted can say at once
+    /// that it won't do, and keeps the result as [`Attached::Image`].
+    ///
     /// Reads the disk, so not for a handler:
     /// [`PrepareMessage`](super::PrepareMessage) does it beside the mailbox.
     ///
@@ -90,6 +104,7 @@ impl Attached {
     /// Returns why it cannot go along.
     pub fn read(&self) -> Result<Image, WhyLeftOut> {
         match self {
+            Self::Image(image) => checked(image),
             Self::Bytes { data, .. } => picture_of(data),
             Self::File(path) => {
                 // Opening a pipe would wait for someone to write to it.
@@ -111,7 +126,7 @@ impl Attached {
             Self::File(path) => path
                 .file_name()
                 .map_or_else(|| self.shown(), |name| shown(&name.to_string_lossy())),
-            Self::Bytes { .. } => self.shown(),
+            Self::Bytes { .. } | Self::Image(_) => self.shown(),
         }
     }
 
@@ -122,6 +137,7 @@ impl Attached {
         match self {
             Self::Bytes { name, .. } => shown(name),
             Self::File(path) => shown(&path.to_string_lossy()),
+            Self::Image(image) => shown(image.name.as_deref().unwrap_or(UNNAMED)),
         }
     }
 }
@@ -136,6 +152,7 @@ impl fmt::Debug for Attached {
                 .field("data", &format_args!("{} bytes", data.len()))
                 .finish(),
             Self::File(path) => f.debug_tuple("File").field(path).finish(),
+            Self::Image(image) => f.debug_tuple("Image").field(image).finish(),
         }
     }
 }
@@ -146,6 +163,12 @@ pub(super) fn looks_like_a_picture(path: &Path) -> bool {
     path.extension()
         .and_then(|ending| ending.to_str())
         .is_some_and(|ending| ENDINGS.iter().any(|one| ending.eq_ignore_ascii_case(one)))
+}
+
+/// Whether `text` names this picture, going by what [`prepare`] called it.
+pub(crate) fn is_named_in(text: &str, image: &Image) -> bool {
+    let called = |name: &String| image.name.as_ref() == Some(&shown(name));
+    mentioned(text).iter().flatten().any(called)
 }
 
 /// The `attached` pictures, those `text` names, then the text as it is, and
@@ -197,6 +220,9 @@ pub(super) fn prepare(
             continue;
         };
         match read(reach, dropped, &path, &mut seen) {
+            // It came back with an earlier message that did not say that
+            // the text names it.
+            Ok(Some(image)) if came_back(attached, &image) => {}
             Ok(Some(image)) => content.push_image(image.with_name(shown(&name))),
             Ok(None) => {}
             Err(why) => {
@@ -210,6 +236,13 @@ pub(super) fn prepare(
     }
     content.push_text(text);
     (content, left_out)
+}
+
+/// Whether one of `attached` was read before and is the same picture.
+fn came_back(attached: &[Attached], image: &Image) -> bool {
+    attached
+        .iter()
+        .any(|one| matches!(one, Attached::Image(earlier) if earlier.source == image.source))
 }
 
 /// `name` as it can be shown: a character that draws nothing is replaced.
@@ -281,6 +314,16 @@ fn picture_of(data: &[u8]) -> Result<Image, WhyLeftOut> {
     }
     let media_type = acton_llm::sniff_media_type(data).ok_or(WhyLeftOut::NotAPicture)?;
     Ok(Image::from_bytes(media_type, data))
+}
+
+/// A picture that was read before, if a model can be sent it.
+fn checked(image: &Image) -> Result<Image, WhyLeftOut> {
+    let bytes = image.byte_len().unwrap_or_default() as u64;
+    if bytes > MAX_PICTURE_BYTES {
+        return Err(WhyLeftOut::TooLarge { bytes });
+    }
+    image.validate().map_err(|_| WhyLeftOut::NotAPicture)?;
+    Ok(image.clone())
 }
 
 fn unreadable(error: std::io::Error) -> WhyLeftOut {

@@ -15,6 +15,7 @@ use acton_ai::memory::{
     BranchSession, InitMemoryStore, ListSessions, LoadConversation, LoadTurnNotes, MemoryStore,
     PersistenceConfig, ReleaseSession, SaveSessionTurn, SessionInfo,
 };
+use acton_ai::mention::Attached;
 use acton_ai::prelude::*;
 use acton_ai::session::back::{
     ConversationBack, Did, Done, FilesBack, GoBack, GoneBack, NotBack, Places, WentBack, WhereTo,
@@ -352,6 +353,27 @@ async fn the_conversation_goes_back_alone_and_its_files_can_follow_later() {
     assert_eq!(names(done(&gone)), [("a", false)]);
     assert_eq!(app.file("a"), None);
     session.close(CLOSE_LIMIT).await;
+}
+
+#[tokio::test]
+async fn a_copied_picture_comes_back_with_the_message_the_chat_goes_back_to() {
+    let app = App::new(vec![Round::text("A cat.")]).await;
+    let session = app.open().await;
+    let picture = Attached::bytes("copied picture", *b"\x89PNG\r\n\x1a\n").read();
+    let picture = picture.expect("a picture");
+    let asked = Question::new("what is this?").with_images([picture.clone()]);
+    let chat = session.running().await.expect("it runs");
+    let sent = chat.ask(Submit::new(asked.clone())).await;
+    assert_eq!(sent.expect("it answers").refused, None);
+    let saved =
+        |view: &View| view.turn.is_none() && view.unsaved.rows.is_empty() && view.rows.len() == 2;
+    once(&session, saved).await;
+
+    let at = places(&session).await.points[0].at.clone();
+    let gone = go(&session, GoBack::conversation(at, "main-before")).await;
+    let message = gone.expect("it goes back").message.expect("a message");
+    assert_eq!(message, asked);
+    assert_eq!(message.attached(), [picture]);
 }
 
 /// The chat that goes on can have the files again, and the one that was set

@@ -480,6 +480,8 @@ mod tests {
     use super::*;
     use crate::actor_host::ActorHost;
     use crate::mention::{MatchKind, WhyLeftOut};
+    use crate::messages::Image;
+    use crate::session::row::Question as Asked;
     use std::path::Path;
 
     const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
@@ -826,6 +828,53 @@ mod tests {
         assert_eq!(notes.shown, at("notes.txt").display().to_string());
         assert!(matches!(folder.why, WhyLeftOut::Unreadable { .. }));
         assert_eq!(broken.why, WhyLeftOut::NotAPicture);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_message_that_is_sent_again_has_each_picture_once() {
+        let place = Place::with(&[], |_, config| config).await;
+        write(place.dir.path(), "project/my plan.png", &PNG);
+        let other = [&PNG[..], b"other"].concat();
+        let copied = Attached::bytes("copied picture", other);
+        let text = "is it in @\"my plan.png\"?";
+        let message = PrepareMessage::new(text).attach(copied);
+        let sent = place.files.ask(message).await.expect("a message").content;
+
+        // The person takes it back and sends it once more.
+        let back = Asked::from(&sent);
+        let attached = back.attached();
+        assert_eq!(attached.len(), 1);
+        let again = |images: Vec<Image>| {
+            let message = PrepareMessage::new(text);
+            images.into_iter().fold(message, |message, image| {
+                message.attach(Attached::Image(image))
+            })
+        };
+        let prepared = place.files.ask(again(attached)).await.expect("a message");
+        assert_eq!(prepared.content, sent);
+
+        // From a chat that kept no names, both come back.
+        let mut images = back.images.to_vec();
+        images.iter_mut().for_each(|image| image.name = None);
+        let old = Asked::new(text).with_images(images);
+        assert_eq!(old.attached().len(), 2);
+        let prepared = place.files.ask(again(old.attached())).await;
+        let prepared = prepared.expect("a message");
+        let names: Vec<_> = prepared.content.images().map(|i| i.name.clone()).collect();
+        assert_eq!(names, vec![Some("copied picture".to_string()); 2]);
+
+        // The file has changed since, so it is another picture.
+        write(
+            place.dir.path(),
+            "project/my plan.png",
+            &[&PNG[..], b"new"].concat(),
+        );
+        let prepared = place.files.ask(again(old.attached())).await;
+        assert_eq!(prepared.expect("a message").content.images().count(), 3);
+
+        let broken = Attached::Image(Image::from_base64("image/tiff", "AAAA"));
+        assert_eq!(broken.read(), Err(WhyLeftOut::NotAPicture));
+        assert_eq!(broken.shown(), "copied picture");
     }
 
     #[cfg(unix)]
