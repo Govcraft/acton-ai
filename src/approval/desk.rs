@@ -263,9 +263,10 @@ impl Answered {
     /// Adds what the person wrote: why not, or what to do instead.
     ///
     /// It counts with [`Answer::No`] alone. The desk takes the space around
-    /// it away, cuts it past [`WORDS_MAX_CHARS`] with a note that says so,
-    /// and takes out of it the [keys and tokens](crate::secrets) the runtime
-    /// knows at that moment. The model then reads it, the turn's record keeps it, and [`CallAnswered`] says it.
+    /// it away, takes out of it the [keys and tokens](crate::secrets) the
+    /// runtime knows at that moment, and cuts it past [`WORDS_MAX_CHARS`]
+    /// with a note that says so. The model then reads it, the turn's record
+    /// keeps it, and [`CallAnswered`] says it.
     #[must_use]
     pub fn saying(mut self, words: impl Into<String>) -> Self {
         self.words = Some(words.into());
