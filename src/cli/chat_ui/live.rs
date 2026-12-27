@@ -2369,7 +2369,7 @@ impl Chat<'_> {
 
         // From here Ctrl+C stops the asking, and does not leave the chat.
         self.sources.screen.send(Working).await;
-        let conversation = ask.conversation.clone();
+        let skip = SkipCheck::new(ask.conversation.clone()).only(ask.request.clone());
         let asking = cases.ask(ask);
         tokio::pin!(asking);
         let mut skipped = false;
@@ -2385,7 +2385,7 @@ impl Chat<'_> {
                         Some(Signal::Errand { .. } | Signal::WentBack(_)) => continue,
                     }
                     skipped = true;
-                    cases.send(SkipCheck::new(conversation.clone())).await;
+                    cases.send(skip.clone()).await;
                 },
             }
         };
