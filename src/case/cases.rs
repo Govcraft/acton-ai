@@ -21,7 +21,7 @@ use super::{
 use crate::facade::ActonAI;
 use crate::memory::SessionDeleted;
 use crate::messages::Usage;
-use crate::record::{ReadRecord, RunRecord, StoredRecord};
+use crate::record::{ReadRecord, RecordsErrorKind, RunRecord, StoredRecord};
 use crate::secrets::{SecretSource, Secrets};
 use crate::types::{CheckId, ConversationId, TurnId};
 
@@ -1022,6 +1022,9 @@ async fn read(
         Ok(None) => Err(CasesErrorKind::NotOnRecord.into()),
         Ok(Some(stored)) if stored.running => Err(CasesErrorKind::StillRuns.into()),
         Ok(Some(stored)) => Ok(stored),
+        Err(error) if error.kind == RecordsErrorKind::JustBegan => {
+            Err(CasesErrorKind::StillRuns.into())
+        }
         Err(error) => {
             let why = error.to_string();
             Err(CasesErrorKind::RecordNotRead { why }.into())
