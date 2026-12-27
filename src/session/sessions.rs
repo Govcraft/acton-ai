@@ -155,6 +155,19 @@ impl Session {
     /// Anybody who holds the session can do this, and any number of them at
     /// the same time.
     pub async fn close(&self, limit: Duration) -> View {
+        self.closed_by(Close::within(limit), limit).await
+    }
+
+    /// The same as [`close`](Self::close), for a program that has to end
+    /// though the person did not leave the chat: its terminal was closed, or
+    /// the system stops it. The answer the model was writing is kept as far
+    /// as it got, as [`Ending::CutOff`](super::note::Ending::CutOff).
+    pub async fn cut_off(&self, limit: Duration) -> View {
+        let close = Close::within(limit).as_the_program_ends();
+        self.closed_by(close, limit).await
+    }
+
+    async fn closed_by(&self, close: Close, limit: Duration) -> View {
         let mut stage = self.stage.clone();
         let left = stage.wait_for(|stage| *stage == Stage::Left);
         let left = runtime::time::timeout(limit + ANSWERING, left);
@@ -166,7 +179,7 @@ impl Session {
             }
             return self.view();
         };
-        let closed = chat.ask_with_timeout(Close::within(limit), limit + ANSWERING);
+        let closed = chat.ask_with_timeout(close, limit + ANSWERING);
         tokio::select! {
             closed = closed => match closed {
                 Ok(closed) => return closed.view,

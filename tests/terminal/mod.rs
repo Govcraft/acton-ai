@@ -36,6 +36,10 @@ pub enum Then {
     /// Press Ctrl+C where the terminal turns it into a signal, as it does
     /// outside raw mode.
     Interrupt,
+    /// Close the terminal's window.
+    CloseTheWindow,
+    /// Have the system ask the chat to end, as at a shutdown.
+    Terminate,
 }
 
 /// How a person looks for what they wait for.
@@ -75,6 +79,9 @@ fn person(
     let send = |bytes: &[u8]| {
         let _ = nix::unistd::write(terminal, bytes);
     };
+    let signal = |signal| {
+        let _ = nix::sys::signal::kill(chat, signal);
+    };
     let mut steps = steps.iter().peekable();
     let mut drawn = Vec::new();
     let mut chunk = [0_u8; 4096];
@@ -111,7 +118,13 @@ fn person(
                 send(key);
             }
             Some((_, Then::Interrupt)) => {
-                let _ = nix::sys::signal::kill(chat, nix::sys::signal::Signal::SIGINT);
+                signal(nix::sys::signal::Signal::SIGINT);
+            }
+            Some((_, Then::Terminate)) => signal(nix::sys::signal::Signal::SIGTERM),
+            Some((_, Then::CloseTheWindow)) => {
+                signal(nix::sys::signal::Signal::SIGHUP);
+                // The terminal goes with whoever plays the person.
+                break;
             }
             None => {}
         }
@@ -125,6 +138,15 @@ pub async fn on_a_terminal(
     chat: tokio::process::Command,
     steps: &'static [(&'static [&'static str], Then)],
 ) -> String {
+    play(chat, Look::Anywhere, steps).await.0
+}
+
+/// The same, for a chat that does not end by itself. Gives back the code it
+/// ended with as well.
+pub async fn until_it_ends(
+    chat: tokio::process::Command,
+    steps: &'static [(&'static [&'static str], Then)],
+) -> (String, Option<i32>) {
     play(chat, Look::Anywhere, steps).await
 }
 
@@ -134,14 +156,14 @@ pub async fn at_a_prompt(
     chat: tokio::process::Command,
     steps: &'static [(&'static [&'static str], Then)],
 ) -> String {
-    play(chat, Look::InOrder, steps).await
+    play(chat, Look::InOrder, steps).await.0
 }
 
 async fn play(
     mut chat: tokio::process::Command,
     look: Look,
     steps: &'static [(&'static [&'static str], Then)],
-) -> String {
+) -> (String, Option<i32>) {
     let size = nix::pty::Winsize {
         ws_row: 30,
         ws_col: 100,
@@ -180,8 +202,9 @@ async fn play(
             panic!("the chat did not finish: {drawn}");
         }
     };
-    let _ = running.wait().await;
-    String::from_utf8_lossy(&drawn).into_owned()
+    let ended = tokio::time::timeout(Duration::from_secs(20), running.wait()).await;
+    let ended = ended.expect("it ends").expect("it ran");
+    (String::from_utf8_lossy(&drawn).into_owned(), ended.code())
 }
 
 /// The words of `text`, without the codes that place and colour them.

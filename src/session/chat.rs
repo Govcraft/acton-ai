@@ -21,7 +21,7 @@ use super::choices::{self, Choices};
 use super::companions::{About, Companions, FilesAsked, Prepared};
 use super::errand::{Errand, ErrandOver, YourTurn};
 use super::ledger::{self, is_missing, Held, Ledger, NotKept, Place};
-use super::note::{AnsweredBy, Receipt, Returned};
+use super::note::{self, AnsweredBy, Receipt, Returned};
 use super::row::{self, Command, Printed, Question, RowId, What};
 use super::rules::{Effect, Event, Outcome, Refusal, Rules};
 use super::sessions::SessionOver;
@@ -230,6 +230,8 @@ impl Request for Clear {
 #[acton_message]
 pub struct Close {
     within: Duration,
+    /// Whether the program ends, and not only the chat.
+    is_cut: bool,
 }
 
 impl Close {
@@ -243,7 +245,20 @@ impl Close {
     /// not come to its end by then.
     #[must_use]
     pub const fn within(limit: Duration) -> Self {
-        Self { within: limit }
+        Self {
+            within: limit,
+            is_cut: false,
+        }
+    }
+
+    /// The same, because the program ends without the person having left the
+    /// chat: its terminal was closed, or the system stops it. A turn that
+    /// runs then ends as [`CutOff`](note::Ending::CutOff) and not as
+    /// [`Left`](note::Ending::Left).
+    #[must_use]
+    pub const fn as_the_program_ends(mut self) -> Self {
+        self.is_cut = true;
+        self
     }
 }
 
@@ -755,7 +770,14 @@ fn from_a_front_end(chat: &mut ManagedActor<Idle, ChatSession>) {
             let limit = ctx.message().within;
             actor.model.overdue = Some(actor.handle().send_after(CloseOverdue, limit));
         }
-        apply(actor, |_| Event::CloseRequested).0.all()
+        let turn_ends = if ctx.message().is_cut {
+            note::Ending::CutOff
+        } else {
+            note::Ending::Left
+        };
+        apply(actor, |_| Event::CloseRequested { turn_ends })
+            .0
+            .all()
     });
     chat.mutate_on::<CloseOverdue>(|actor, _| {
         actor.model.choices.give_up_saving();

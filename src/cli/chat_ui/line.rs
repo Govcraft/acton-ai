@@ -26,7 +26,7 @@ use super::screen::{search_setup_hint, went_without, Finished, NOT_HELD};
 use super::skills::Skills;
 use super::style::Theme;
 use super::turn_news::{Drawn, News};
-use super::{ansi, question, render, spinner, tool_render};
+use super::{ansi, question, render, spinner, tool_render, unless};
 use crate::approval::desk::{Answered, Guard};
 use crate::cli::project_memory;
 use crate::config::tool::ProposeSetting;
@@ -356,6 +356,9 @@ pub(super) enum Ask {
     Again,
 }
 
+/// Comes once a signal ends the chat.
+pub(super) type Ending = futures::future::Shared<futures::future::BoxFuture<'static, ()>>;
+
 /// The chat and the terminal its turns are printed on.
 pub(super) struct Turns<'a> {
     chat: &'a Session,
@@ -364,6 +367,7 @@ pub(super) struct Turns<'a> {
     /// Whether an answer is formatted and printed once it is whole.
     whole: bool,
     agents: &'a Option<AgentsDesk>,
+    signal: Ending,
 }
 
 /// What of the chat is printed.
@@ -381,6 +385,7 @@ impl<'a> Turns<'a> {
         theme: &'a Theme,
         whole: bool,
         agents: &'a Option<AgentsDesk>,
+        signal: Ending,
     ) -> Self {
         Self {
             chat,
@@ -388,6 +393,7 @@ impl<'a> Turns<'a> {
             theme,
             whole,
             agents,
+            signal,
         }
     }
 
@@ -415,8 +421,15 @@ impl<'a> Turns<'a> {
     ///
     /// A turn the model or its provider failed is reported and the chat goes
     /// on: the person is still at the terminal, and a server that was down
-    /// may be back for the next message.
+    /// may be back for the next message. A signal that ends the chat ends
+    /// this too.
     pub(super) async fn take(&self, ask: Ask) -> Next {
+        unless(self.signal.clone(), self.take_whole(ask))
+            .await
+            .unwrap_or(Next::Exit)
+    }
+
+    async fn take_whole(&self, ask: Ask) -> Next {
         // Before anything is sent, so that the message goes out with what
         // the person decided.
         self.settle_files().await;

@@ -42,17 +42,20 @@ mod viewer;
 
 pub(crate) use agents_md::{left_out, AgentsDesk};
 pub(crate) use back_view::outcome_lines;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 pub(crate) use text::printable;
 
 use acton_reactive::prelude::*;
+use futures::FutureExt as _;
 use reedline::{DefaultPrompt, DefaultPromptSegment, Signal};
 
 use crate::approval::desk::Guard;
 use crate::cli::settings::keeper::{AttachChat, Confirm, Look, Outcome, Pending, Withdraw};
 use crate::cli::settings::Id;
+use crate::cli::stopping::{chat_is_ended, CHAT_SAVES_WITHIN};
 use crate::cli::typed::ChatTyped;
 use crate::config::conversation::ConversationSettings;
 use crate::conversation::Conversation;
@@ -122,6 +125,9 @@ pub struct RunOptions {
 pub(crate) enum Left {
     /// It is over.
     Over,
+    /// They did not: a signal ended the program, or the terminal is gone.
+    /// Nothing can be printed.
+    CutOff,
     /// The conversation went back, and the chat goes on as another one under
     /// the same name. Open that again.
     WentBack {
@@ -359,7 +365,18 @@ pub(crate) async fn run(
 
     let theme = Theme::resolve();
     let mut runtime = ai.runtime().clone();
-    let turns = Turns::start(&mut runtime, &session, &theme, render_markdown, &agents).await;
+    // A signal ends the chat also while it waits for the person or the model.
+    let signal = chat_is_ended().boxed().shared();
+    let ends = signal.clone();
+    let turns = Turns::start(
+        &mut runtime,
+        &session,
+        &theme,
+        render_markdown,
+        &agents,
+        ends,
+    )
+    .await;
 
     let (typed, earlier) = typed.unzip();
     let earlier = earlier.unwrap_or_default();
@@ -380,7 +397,7 @@ pub(crate) async fn run(
 
     // Asked before anything is written, so that the first message goes out
     // with what the person decided.
-    turns.settle_files().await;
+    unless(signal.clone(), turns.settle_files()).await;
 
     // A change to a setting that waits for the person to type its word.
     let mut awaiting_word: Option<Pending> = None;
@@ -397,8 +414,12 @@ pub(crate) async fn run(
             let typed_ahead = stayed && crossterm::event::poll(Duration::ZERO).unwrap_or(false);
             let sig = editor.read_line(&prompt);
             (editor, sig, typed_ahead)
-        })
-        .await;
+        });
+        let Some(read) = unless(signal.clone(), read).await else {
+            // The editor still reads, so it does not put this back.
+            let _ = crossterm::terminal::disable_raw_mode();
+            break Ok(());
+        };
 
         let (returned, sig) = match read {
             Ok((editor, sig, typed_ahead)) => {
@@ -665,14 +686,44 @@ pub(crate) async fn run(
         }
     };
 
+    let is_cut_off = signal.now_or_never().is_some();
     turns.stop().await;
     if let Some(typed) = typed {
         typed.stop().await;
     }
-    let last = session.close(CLOSE_LIMIT).await;
+    let last = if is_cut_off {
+        session.cut_off(CHAT_SAVES_WITHIN).await
+    } else {
+        session.close(CLOSE_LIMIT).await
+    };
     drop(presence);
+    if is_cut_off {
+        return Ok(was_cut_off(others.handle(), &last).await);
+    }
     result?;
     left(others.handle(), &last).await
+}
+
+/// What `work` comes to, or `None` when `signal` comes first.
+async fn unless<T>(signal: impl Future<Output = ()>, work: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = signal => None,
+        done = work => Some(done),
+    }
+}
+
+/// The end of a chat that a signal or a lost terminal ended and that closed
+/// as `last`. Stops `others`.
+///
+/// Nothing is printed, because there may be no terminal to print on. What
+/// was not saved is in the log.
+async fn was_cut_off(others: &ActorHandle, last: &View) -> Left {
+    let _ = others.stop().await;
+    if let Some(why) = not_saved(last) {
+        tracing::error!(%why, "the chat was cut off");
+    }
+    Left::CutOff
 }
 
 /// How the chat was left that closed as `last`: for the one that `others`

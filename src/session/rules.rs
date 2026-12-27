@@ -297,7 +297,10 @@ pub enum Event {
         at: EventTime,
     },
     /// The chat is to be closed.
-    CloseRequested,
+    CloseRequested {
+        /// How the turn that runs ends for it.
+        turn_ends: Ending,
+    },
     /// Closing has taken as long as it may. The chat closes with whatever
     /// still runs, and with what is not saved named in the view.
     CloseOverdue,
@@ -491,6 +494,8 @@ pub struct Rules {
     settling: Vec<TurnId>,
     going_back: GoingBack,
     closing: Closing,
+    /// How a turn ends that closing stops.
+    closes_as: Ending,
 }
 
 /// What runs.
@@ -537,8 +542,8 @@ struct LiveTurn {
     for_agents: Vec<AgentCall>,
     added: Vec<Added>,
     step: Step,
-    /// Whether it was stopped because the person left the chat.
-    left: bool,
+    /// How it ends when it was stopped because the chat closed.
+    closed_as: Option<Ending>,
     since: EventTime,
 }
 
@@ -623,7 +628,7 @@ impl LiveTurn {
             _ => Arc::from(self.text),
         };
         let ending = match outcome.ending {
-            Ending::Stopped if self.left => Ending::Left,
+            Ending::Stopped => self.closed_as.unwrap_or(Ending::Stopped),
             ending => ending,
         };
         let answer = Answer {
@@ -689,7 +694,7 @@ impl Rules {
                 for_agents: turn.for_agents.to_vec(),
                 added: turn.added.to_vec(),
                 step: Step::Stopping,
-                left: view.closing,
+                closed_as: view.closing.then_some(Ending::Left),
                 since: turn.since,
             }))
         });
@@ -714,6 +719,7 @@ impl Rules {
             } else {
                 Closing::Open
             },
+            closes_as: Ending::Left,
             ..Self::default()
         }
     }
@@ -1013,9 +1019,10 @@ impl Rules {
                 goes_on_elsewhere,
                 at,
             } => return self.went_back(noted, goes_on_elsewhere, at),
-            Event::CloseRequested => {
+            Event::CloseRequested { turn_ends } => {
                 if self.closing == Closing::Open {
                     self.closing = Closing::Asked;
+                    self.closes_as = turn_ends;
                     // Whoever does it may be who closes the chat.
                     self.running
                         .take_if(|running| matches!(running, Running::Errand(_)));
@@ -1210,7 +1217,7 @@ impl Rules {
             early: HashMap::new(),
             for_agents: Vec::new(),
             added: Vec::new(),
-            left: false,
+            closed_as: None,
             step: Step::Sending,
             since: at,
         })));
@@ -1258,7 +1265,8 @@ impl Rules {
         match &mut self.running {
             Some(Running::Turn(live)) if meant(&live.row) && live.step != Step::Stopping => {
                 live.step = Step::Stopping;
-                live.left = self.closing != Closing::Open;
+                let closes = self.closing != Closing::Open;
+                live.closed_as = closes.then_some(self.closes_as);
                 // Nobody waits for an answer now.
                 self.asked.clear();
                 self.proposed.clear();
@@ -1456,6 +1464,7 @@ impl Rules {
         self.going_back = GoingBack::No;
         if goes_on_elsewhere && self.closing == Closing::Open {
             self.closing = Closing::Asked;
+            self.closes_as = Ending::Left;
         }
         match noted {
             Some((row, note)) => {
