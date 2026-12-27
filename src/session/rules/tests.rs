@@ -698,3 +698,104 @@ fn a_turn_that_is_being_stopped_asks_nothing() {
     let late = answers(&mut rules, 2, Answers::Yes);
     assert_eq!(late, [Effect::NotOpen]);
 }
+
+#[test]
+fn going_back_waits_for_the_save_and_for_the_tools_and_takes_nothing_meanwhile() {
+    let mut rules = Rules::default();
+    let (_, effects) = submit(&mut rules, "one");
+    let (turn, ..) = asked(&effects);
+    let busy = rules.apply(Event::GoBackRequested);
+    assert_eq!(busy, [Effect::NotBack(NotBack::Busy)]);
+    assert!(!rules.view().going_back);
+
+    let effects = rules.apply(Event::TurnEnded {
+        turn: turn.clone(),
+        outcome: Outcome::answered("First."),
+        at: at(9),
+    });
+    let row = to_save(&effects);
+    assert_eq!(rules.apply(Event::GoBackRequested), []);
+    assert!(rules.view().going_back && rules.view().retry().is_none());
+    let again = rules.apply(Event::GoBackRequested);
+    assert_eq!(again, [Effect::NotBack(NotBack::GoingBack)]);
+    let (said, refused) = submit(&mut rules, "two");
+    let because = Refusal::GoingBack;
+    assert_eq!(refused, [Effect::Refused { row: said, because }]);
+    assert_eq!(saved(&mut rules, row), []);
+    // A tool of the turn still lets go.
+    let settled = rules.apply(Event::TurnSettled { turn });
+    assert_eq!(settled, [Effect::GoBack]);
+    assert_eq!(rules.apply(Event::ClearRequested), [Effect::NotCleared]);
+
+    let row = RowId::new();
+    let effects = rules.apply(Event::WentBack {
+        noted: Some((row.clone(), Arc::from("Files changed."))),
+        goes_on_elsewhere: false,
+        at: at(11),
+    });
+    assert_eq!(to_save(&effects), row);
+    let view = rules.view();
+    assert!(!view.going_back);
+    assert_eq!(view.rows[2].what, What::Noted(Arc::from("Files changed.")));
+}
+
+#[test]
+fn nothing_goes_back_when_something_cannot_be_saved() {
+    let mut rules = Rules::default();
+    let (_, effects) = submit(&mut rules, "one");
+    let (turn, ..) = asked(&effects);
+    let row = to_save(&end(&mut rules, &turn, Outcome::answered("First.")));
+    assert_eq!(not_saved(&mut rules, row.clone()), []);
+
+    // It gets one more try.
+    let effects = rules.apply(Event::GoBackRequested);
+    assert_eq!(to_save(&effects), row);
+    let why = Arc::from("the disk is full");
+    let not = [Effect::NotBack(NotBack::NotSaved { why })];
+    assert_eq!(not_saved(&mut rules, row), not);
+    assert!(!rules.view().going_back);
+    let (_, effects) = submit(&mut rules, "two");
+    asked(&effects);
+}
+
+#[test]
+fn a_chat_that_waits_with_a_message_or_closes_does_not_go_back() {
+    let mut rules = Rules::default();
+    rules.apply(Event::Paused);
+    submit(&mut rules, "one");
+    let waits = rules.apply(Event::GoBackRequested);
+    assert_eq!(waits, [Effect::NotBack(NotBack::Waiting)]);
+
+    // Closing takes back one that has not begun, and waits for one that has.
+    let mut rules = Rules::default();
+    let (_, effects) = submit(&mut rules, "one");
+    let (turn, ..) = asked(&effects);
+    let row = to_save(&end(&mut rules, &turn, Outcome::answered("First.")));
+    rules.apply(Event::GoBackRequested);
+    let closing = rules.apply(Event::CloseRequested);
+    assert_eq!(closing, [Effect::NotBack(NotBack::Closing)]);
+    assert_eq!(saved(&mut rules, row), [Effect::Close]);
+
+    let mut rules = Rules::default();
+    assert_eq!(rules.apply(Event::GoBackRequested), [Effect::GoBack]);
+    assert_eq!(rules.apply(Event::CloseRequested), []);
+    let over = |goes_on_elsewhere| Event::WentBack {
+        noted: None,
+        goes_on_elsewhere,
+        at: at(11),
+    };
+    assert_eq!(rules.apply(over(false)), [Effect::Close]);
+
+    // One that goes on elsewhere closes this one.
+    let mut rules = Rules::default();
+    rules.apply(Event::GoBackRequested);
+    assert_eq!(rules.apply(over(true)), [Effect::Close]);
+}
+
+#[test]
+fn whoever_carries_on_goes_back_too() {
+    let mut rules = Rules::default();
+    rules.apply(Event::GoBackRequested);
+    let mut next = Rules::resumed(rules.view());
+    assert_eq!(next.apply(Event::Started), [Effect::GoBack]);
+}
