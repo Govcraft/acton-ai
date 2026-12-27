@@ -691,6 +691,7 @@ impl<'a> Turns<'a> {
 /// `/agents` at the line prompt: asks about the project's files again,
 /// those the person has answered about included.
 pub(super) async fn ask_about_files_again(agents: &Option<AgentsDesk>, skills: &Skills) {
+    skills.look().await;
     let theirs = skills.of_project();
     match agents {
         None => println!("{}", agents_md::NOT_USED),

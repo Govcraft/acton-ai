@@ -72,7 +72,7 @@ use crate::session::row::{LastExchange, Row, RowId};
 use crate::session::sessions::{Session, Sessions};
 use crate::session::view::View;
 use crate::shell::{self, CommandEnded, CommandPrinted, CommandStarted, Ending, OutputShown};
-use crate::skills::StartedSkill;
+use crate::skills::{SkillsChanged, StartedSkill};
 use crate::types::{CheckId, TurnId};
 
 use super::again::{Ear, Report};
@@ -1088,6 +1088,7 @@ pub(super) async fn run(
     screen.handle().subscribe::<TurnLifecycle>().await;
     screen.handle().subscribe::<SettingChanged>().await;
     screen.handle().subscribe::<FileNews>().await;
+    screen.handle().subscribe::<SkillsChanged>().await;
     screen.handle().subscribe::<ConfigFileInvalid>().await;
 
     // From here the terminal belongs to the screen, and log lines written
@@ -1244,6 +1245,11 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             model.screen.height(),
             ctx.message().cursor_row.map(usize::from),
         );
+        // The list shows what is known, and is drawn again if the look finds
+        // something else.
+        if let Some(skills) = model.screen.looks_for_skills() {
+            own.tracker().spawn(async move { skills.look().await });
+        }
         if model.screen.is_asking() {
             // The end of a burst can stay unread in the terminal until the
             // next key arrives, and would then come in with the person's
@@ -1473,6 +1479,8 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         actor.model.screen.safety_changed(safety, short);
         actor.model.settle();
     });
+    // The screen reads the skills as it draws them.
+    screen.mutate_on_sync::<SkillsChanged>(|actor, _| actor.model.settle());
     screen.mutate_on_sync::<FileNews>(|actor, ctx| {
         let lines = settings_view::file_lines(ctx.message());
         actor.model.screen.say(lines);
@@ -1984,6 +1992,7 @@ impl Chat<'_> {
     /// the person has answered about included.
     async fn agents(&self) -> Vec<Line> {
         let skills = Skills::of(self.ai);
+        skills.look().await;
         let theirs = skills.of_project();
         let said = match &self.sources.agents {
             None => vec![Line::dim(format!("  {NOT_USED}"))],

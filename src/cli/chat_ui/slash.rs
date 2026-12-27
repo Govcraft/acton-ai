@@ -255,14 +255,15 @@ pub const COMMANDS: &[(&str, &str)] = &[
 ///
 /// Only a line that is a single word starting with `/` is a command being
 /// typed. A message that mentions a path, such as `open /tmp/x`, and a
-/// command already followed by a space get no suggestions.
+/// command already followed by a space get no suggestions. Letters fit in
+/// either case, as in the names of skills.
 pub fn completions(typed: &str) -> Vec<(&'static str, &'static str)> {
     if !typed.starts_with('/') || typed.contains(char::is_whitespace) {
         return Vec::new();
     }
     COMMANDS
         .iter()
-        .filter(|(name, _)| name.starts_with(typed))
+        .filter(|(name, _)| name.starts_with(&typed.to_lowercase()))
         .copied()
         .collect()
 }

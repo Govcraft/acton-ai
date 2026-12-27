@@ -541,6 +541,8 @@ pub(crate) struct Screen {
     files: FileList,
     /// What a name after a `/` can start besides the chat's own commands.
     skills: Skills,
+    /// Whether what is typed begins with a `/`.
+    lists_skills: bool,
     /// The pictures dropped on the window.
     drops: drops::Drops,
     effects: Vec<Effect>,
@@ -603,6 +605,7 @@ impl Screen {
             sources: Vec::new(),
             files: FileList::default(),
             skills: Skills::default(),
+            lists_skills: false,
             drops: drops::Drops::default(),
             effects: Vec::new(),
         }
@@ -627,6 +630,14 @@ impl Screen {
     /// The skills the person can start by name.
     pub(crate) fn knows_skills(&mut self, skills: Skills) {
         self.skills = skills;
+    }
+
+    /// The skills, when the person has just begun with a `/`: whoever has
+    /// them looks at the folders again.
+    pub(crate) fn looks_for_skills(&mut self) -> Option<Skills> {
+        let was = self.lists_skills;
+        self.lists_skills = self.composer.text().starts_with('/');
+        (self.lists_skills && !was).then(|| self.skills.clone())
     }
 
     /// What there is to say under a message that started a skill: which, and
@@ -2203,8 +2214,9 @@ impl Screen {
             .chain(skills.map(|skill| skill.name))
             .collect();
         // `/skill:clear` is listed for `/cl` too, and has another beginning.
-        if matches.iter().any(|name| name.starts_with(typed)) {
-            matches.retain(|name| name.starts_with(typed));
+        let begun = typed.to_lowercase();
+        if matches.iter().any(|name| name.starts_with(&begun)) {
+            matches.retain(|name| name.starts_with(&begun));
         }
         let Some(first) = matches.first() else {
             return;
@@ -5415,12 +5427,33 @@ mod tests {
         let at = |name: &str| rows.iter().position(|row| row.trim().starts_with(name));
         assert!(at("/clear").expect("the command") < at("/skill:clear").expect("the skill"));
 
-        screen.key(press(KeyCode::Tab), now);
-        assert!(shown(&screen, now).iter().any(|row| row == "› /clear"));
+        for (typed, taken) in [
+            ("/cl", "› /clear"),
+            ("/CL", "› /clear"),
+            ("/NO", "› /notes"),
+        ] {
+            screen.composer.set(typed);
+            screen.key(press(KeyCode::Tab), now);
+            assert!(
+                shown(&screen, now).iter().any(|row| row == taken),
+                "{typed}"
+            );
+        }
+    }
 
-        screen.composer.set("/NO");
-        screen.key(press(KeyCode::Tab), now);
-        assert!(shown(&screen, now).iter().any(|row| row == "› /notes"));
+    #[test]
+    fn a_look_for_skills_is_asked_for_once_as_a_name_is_begun() {
+        let now = Instant::now();
+        let mut screen = screen();
+        let mut asks = |typed: &str| {
+            screen.composer.set("");
+            assert!(screen.looks_for_skills().is_none());
+            type_text(&mut screen, typed, now);
+            let asks = screen.looks_for_skills().is_some();
+            assert!(screen.looks_for_skills().is_none(), "{typed}");
+            asks
+        };
+        assert!(asks("/") && asks("/no") && !asks("see /") && !asks("no"));
     }
 
     #[test]

@@ -1645,6 +1645,34 @@ impl ActonAI {
         self.inner.skills.as_ref().map(crate::skills::Skills::watch)
     }
 
+    /// Looks at the [folders](ActonAIBuilder::skill_folders) that skills are
+    /// read from, and returns the skills as they are then. `None` as for
+    /// [`skills`](Self::skills).
+    ///
+    /// Ask before you show the person which skills there are. Nobody looks
+    /// by themselves. A file is read again only when it is not the one that
+    /// was read before. When something is different, a
+    /// [`SkillsChanged`](crate::skills::SkillsChanged) is broadcast too. The
+    /// skills of [`with_skill_paths`](ActonAIBuilder::with_skill_paths)
+    /// stay as they were at the start.
+    ///
+    /// The next turn has the skills that were found. When the first skill
+    /// of a runtime appears, the model gets its two tools for them, and the
+    /// provider reads the history once without its cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SkillsError`](crate::skills::SkillsError) when the look
+    /// took too long. The skills are as they were.
+    pub async fn look_at_skills(
+        &self,
+    ) -> Result<Option<Arc<crate::skills::SkillRegistry>>, crate::skills::SkillsError> {
+        match &self.inner.skills {
+            Some(skills) => skills.look().await.map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// Passes on what the person said about a skill of the project, which
     /// they were shown with its text. The answer is kept, and holds until
     /// the skill's file changes. The model is offered the skill from the
@@ -2176,7 +2204,7 @@ impl ActonAI {
         // A registry with nothing in it is not worth two tools, unless the
         // application asked for paths and finds out that way.
         let registry = self.skills();
-        let registry = registry.filter(|now| !now.is_empty() || self.inner.skill_paths_given);
+        let registry = registry.filter(|now| now.is_offered() || self.inner.skill_paths_given);
         if let Some(registry) = &registry {
             use crate::tools::builtins::{ActivateSkillTool, ListSkillsTool};
             use crate::tools::ToolExecutorTrait;
@@ -5771,7 +5799,7 @@ impl ActonAIBuilder {
         let skills = match folders.filter(|_| !self.no_skill_folders) {
             Some(folders) => {
                 let given = skills.unwrap_or_default();
-                Some(folders.read_into(given, &mut runtime).await)
+                Some(crate::skills::Skills::start(folders, given, &mut runtime).await)
             }
             None => skills.map(crate::skills::Skills::fixed),
         };

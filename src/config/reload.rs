@@ -90,7 +90,7 @@ pub(crate) struct Stamp {
 }
 
 impl Stamp {
-    fn of(about: &std::fs::Metadata) -> Self {
+    pub(crate) fn of(about: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         Self {

@@ -26,6 +26,8 @@ pub struct SkillRegistry {
     project: BTreeMap<String, ProjectSkill>,
     /// What was not loaded, and why.
     skipped: Vec<SkippedSkill>,
+    /// Whether there was a skill in a list before this one.
+    had_any: bool,
 }
 
 impl SkillRegistry {
@@ -315,6 +317,18 @@ impl SkillRegistry {
         let path = skill.info.path.clone();
         self.skipped.push(SkippedSkill::new(path, error));
         false
+    }
+
+    /// Whether the model is offered its tools for skills. Once it was, it
+    /// still is when the last skill has gone: another set of tools would
+    /// have the provider read the whole history anew.
+    pub(crate) fn is_offered(&self) -> bool {
+        self.had_any || !self.is_empty()
+    }
+
+    /// Takes the place of the list `before`.
+    pub(super) fn follows(&mut self, before: &Self) {
+        self.had_any |= before.is_offered();
     }
 
     /// Adds to what was not loaded.
