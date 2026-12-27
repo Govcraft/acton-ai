@@ -495,6 +495,26 @@ fn a_question_leaves_the_screen_when_the_chat_does_not_ask_it_any_more() {
 }
 
 #[test]
+fn a_proposed_setting_is_asked_once_and_leaves_with_the_chats_question() {
+    let mut chat = Sitting::new();
+    chat.enter("first");
+    let proposal = super::super::tests::proposal(true);
+    let _ = chat.rules.apply(Event::SettingAsked(proposal.clone()));
+    let [Happened::Asked(first)] = chat.look()[..] else {
+        panic!("it is asked");
+    };
+    assert!(chat.screen.is_asking() && chat.shows("Change temperature?"));
+    assert!(chat.look().is_empty(), "it is asked once");
+    chat.apply(Event::SettingLetGo { id: proposal.id });
+    assert!(!chat.screen.is_asking());
+
+    // The next one is another question.
+    let next = super::super::tests::proposal(false);
+    let _ = chat.rules.apply(Event::SettingAsked(next));
+    assert!(matches!(chat.look()[..], [Happened::Asked(ticket)] if ticket != first));
+}
+
+#[test]
 fn a_turn_that_stops_says_which_tool_it_waits_for() {
     let mut chat = Sitting::new();
     chat.enter("first");

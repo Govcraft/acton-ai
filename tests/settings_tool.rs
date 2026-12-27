@@ -350,13 +350,24 @@ async fn the_front_end_moves_its_own_conversation() {
 
 #[tokio::test]
 async fn a_read_names_the_file_and_tells_no_key() {
-    let desk = desk_that(|tool| tool.also_tell("chat", "Tuesday")).await;
+    let desk = desk_that(|tool| {
+        tool.also_tell("chat", "Tuesday")
+            .of_app("notes")
+            .how_to_change("The person changes one under Settings.")
+    })
+    .await;
+    let description = desk.tool.definition().description;
+    assert!(
+        description.contains("notes, the application you run in"),
+        "{description}"
+    );
     let told = desk.tool.executor().execute(json!({})).await.expect("read");
     let path = desk.file.path().join("config.toml");
     let named = told["config_file"]["path"].as_str().expect("a path");
     assert_eq!(Path::new(named), path);
     let text = told.to_string();
     assert!(!text.contains("sk-not-to-be-told"), "{text}");
+    assert!(text.contains("under Settings."), "{text}");
     let rows = told["settings"].as_array().expect("rows");
     let row = |name: &str| rows.iter().find(|row| row["name"] == name);
     assert_eq!(row("temperature").expect("listed")["value"], "0.7");

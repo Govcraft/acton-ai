@@ -21,12 +21,11 @@ use super::super::{pictures, sources};
 use super::{failure_lines, AskAboutFile, Say, Seen};
 use crate::agreements::FileShown;
 use crate::cli::chat_records::ChatRecords;
-use crate::cli::settings::keeper::PersonSpoke;
 use crate::cli::setup;
 use crate::facade::ActonAI;
 use crate::memory::{claims_a_change_it_did_not_make, MEMORY_UNCHANGED_NOTE};
 use crate::record::TurnReceipt;
-use crate::session::row::{RowId, What};
+use crate::session::row::RowId;
 use crate::session::sessions::Session;
 use crate::session::view::{EndedTurn, Step, View, Without};
 use crate::types::TurnId;
@@ -42,8 +41,7 @@ pub(super) struct Sources {
     pub(super) memory: bool,
     /// The project's instruction files, when the chat uses them.
     pub(super) agents: Option<AgentsDesk>,
-    /// Who keeps this chat's settings, and the person's no to what the model
-    /// proposed.
+    /// Who keeps this chat's settings.
     pub(super) keeper: Option<ActorHandle>,
     /// Held while the person is asked about files, so that they are asked
     /// about each once.
@@ -52,9 +50,6 @@ pub(super) struct Sources {
 
 /// What of the chat was passed on.
 struct Passed {
-    /// How much the person has said that the model has.
-    spoken: usize,
-    errand: Option<RowId>,
     /// The turn whose left out files were spoken of.
     begun: Option<RowId>,
     ended: Option<TurnId>,
@@ -67,8 +62,6 @@ type JustEnded = (Arc<EndedTurn>, View);
 pub(super) async fn tell(told: Arc<Sources>, mut closed: watch::Receiver<()>) {
     let mut views = told.chat.watch();
     let mut passed = Passed {
-        spoken: spoken(&told.chat.view()),
-        errand: None,
         begun: None,
         ended: None,
     };
@@ -127,34 +120,10 @@ async fn done(work: &mut Option<BoxFuture<'_, ()>>) {
     }
 }
 
-/// How much the person has said that the model has.
-fn spoken(view: &View) -> usize {
-    let rows = view.rows.iter().map(|row| match &row.what {
-        What::Question(_) | What::Command(_) => 1,
-        What::Answer(answer) => answer.added.len(),
-        _ => 0,
-    });
-    let added = view.turn.as_ref().map_or(0, |turn| turn.added.len());
-    rows.sum::<usize>() + added + usize::from(view.command.is_some())
-}
-
 impl Sources {
     /// Passes one view on, with what belongs to it. Returns the turn that
     /// ended with it.
     async fn pass_on(&self, view: View, passed: &mut Passed) -> Option<JustEnded> {
-        let errand = view.errand.as_ref().map(|errand| errand.row.clone());
-        let spoken = spoken(&view);
-        let spoke = spoken > passed.spoken || errand.is_some() && errand != passed.errand;
-        passed.spoken = spoken;
-        passed.errand = errand;
-        if spoke {
-            // What the person said no to may be proposed again once they
-            // have spoken: "all right, do it" has to work.
-            if let Some(keeper) = &self.keeper {
-                keeper.send(PersonSpoke).await;
-            }
-        }
-
         let last = view.last_turn.clone();
         let ended = last.filter(|last| passed.ended.as_ref() != Some(&last.turn));
         let running = view.turn.as_ref();

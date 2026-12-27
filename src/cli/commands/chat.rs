@@ -474,7 +474,7 @@ pub async fn execute<'a>(
     // The settings keeper owns what `/settings` shows and changes. It is
     // told how to reach the two actors a change can take effect in at
     // once: the approval desk and this conversation.
-    let keeper = match &listed {
+    let (keeper, sheet) = match &listed {
         Some((config, origins, provider_from)) => {
             let ready: Vec<Ready> = rt
                 .ai
@@ -548,8 +548,8 @@ pub async fn execute<'a>(
             )?;
             let reach = Reach {
                 approvals: rt.approvals().cloned(),
-                // The conversation is built below, with a tool that asks
-                // this keeper, and is handed over once it exists.
+                // The conversation is built below, and is handed over once
+                // it exists.
                 chat: None,
                 own: own.clone(),
                 config: Some(rt.ai.config_keeper().clone()),
@@ -561,9 +561,10 @@ pub async fn execute<'a>(
                 runtime: Some(rt.ai.clone()),
             };
             let mut runtime = rt.ai.runtime().clone();
-            Some(keeper::start(&mut runtime, sheet, reach).await)
+            let keeper = keeper::start(&mut runtime, sheet.clone(), reach).await;
+            (Some(keeper), Some(sheet))
         }
-        None => None,
+        None => (None, None),
     };
 
     // Build the Conversation. The exit tool is always enabled for the CLI
@@ -604,11 +605,16 @@ pub async fn execute<'a>(
         // checked, asked about and audited like any other tool call.
         conv = MemoryTools::new(memory.clone()).install(conv)?;
     }
-    if let Some(keeper) = &keeper {
-        // The model can look its own settings up instead of guessing at
-        // them from the files it happens to see.
-        conv = settings::tool::install(conv, keeper.clone())?;
-    }
+    // The model can look its own settings up instead of guessing at them
+    // from the files it happens to see, and propose a change to a few.
+    let settings_tool = match sheet {
+        Some(sheet) => {
+            let tool = settings::tool::start(&rt.ai, sheet).await;
+            conv = tool.install(conv)?;
+            Some(tool)
+        }
+        None => None,
+    };
     let conv = conv.build().await;
     // One ID for the chat, in the session database and everywhere else.
     let conversation_id = conv.id().clone();
@@ -774,6 +780,9 @@ pub async fn execute<'a>(
                 };
                 if let Some((memory, told)) = project_memory.as_ref().zip(memory) {
                     open = open.with_memory(memory, told);
+                }
+                if let Some(tool) = &settings_tool {
+                    open = open.with_settings_tool(tool);
                 }
                 if let Some(changes) = &changes {
                     open = open.keeping_files(changes.handle());

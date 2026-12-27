@@ -376,6 +376,7 @@ conversation.send("Be more consistent, please.").await?;
 - Send `ConversationOn::provider(name)` to `tool.proposals()` when your front end moves the conversation to another provider. Effort and temperature are kept per provider.
 - `reason` is the model's own text, on one line and all of it, up to 2,000 characters. A longer one is refused without a question. If your card is small, use `asked.parts(Extent::Short, &limits)`: when `shortened` is true, say so, and open `asked.parts(Extent::Whole, &limits)` on request.
 - A front end that sends an effort or a temperature of the conversation's own with each message says so in the same message: `ConversationOn::provider(name).effort(Some("high")).temperature(None)`. That value comes before the provider's, so the model reads it, the question shows it, and `ProposeSetting::conversations_own` is true. Change it yourself and answer `Done`. `Keep` is refused there, because the setting would change and the conversation would not. Send the message again whenever one of these values changes.
+- `of_app` tells the model what people call your application, so that it uses the tool when they ask about its settings by name. `how_to_change` adds how a person changes a setting in it to what the model reads.
 - Without an asker the tool only reads.
 
 A `ChangeSettings` you send yourself with `Caller::Model` is carried out without a question, within the few keys a model may touch. Whoever sends one has asked the person first.

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use acton_reactive::prelude::*;
 use futures::stream::FuturesUnordered;
-use futures::StreamExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use indicatif::ProgressBar;
 use tokio::sync::watch;
 
@@ -25,16 +25,17 @@ use super::turn_news::{Drawn, News};
 use super::{ansi, question, render, spinner, tool_render};
 use crate::approval::desk::Answered;
 use crate::cli::project_memory;
+use crate::config::tool::ProposeSetting;
 use crate::error::ActonAIError;
 use crate::messages::{LLMStreamToolResult, PlanUpdated, ToolCall, TurnLifecycle};
-use crate::session::asked::{AnswerCall, AskedCall};
+use crate::session::asked::{AnswerCall, AnswerSetting, AskedCall, SettingAnswer};
 use crate::session::chat::{Stop, Submit, TryAgain};
 use crate::session::note::{Returned, Tool};
 use crate::session::row::{Question, RowId, What};
 use crate::session::rules::Refusal;
 use crate::session::sessions::Session;
 use crate::session::view::{EndedTurn, Step, View};
-use crate::types::TurnId;
+use crate::types::{ProposalId, TurnId};
 
 /// How long a stopped turn takes to end before the prompt says what it
 /// waits for.
@@ -118,6 +119,21 @@ struct AskAbout {
 impl Request for AskAbout {
     type Response = Answered;
 }
+
+/// Asks the person about a change the model proposes to a setting, in the
+/// same way.
+#[acton_message]
+struct AskAboutSetting {
+    proposal: ProposeSetting,
+    leash: watch::Receiver<()>,
+}
+
+impl Request for AskAboutSetting {
+    type Response = SettingAnswered;
+}
+
+#[acton_message]
+struct SettingAnswered(SettingAnswer);
 
 /// A turn is over, one way or the other.
 ///
@@ -256,6 +272,16 @@ impl Printer {
                 let mut answered = Answered::new(call.ticket, answer);
                 answered.words = words;
                 reply.send(answered).await;
+            })
+        });
+        printer.mutate_on::<AskAboutSetting>(|actor, ctx| {
+            actor.model.clear_spinner();
+            actor.model.starts_anew = true;
+            let AskAboutSetting { proposal, leash } = ctx.message().clone();
+            let reply = ctx.reply_envelope();
+            Reply::pending(async move {
+                let answer = question::ask_about_setting(&proposal, leash).await;
+                reply.send(SettingAnswered(answer)).await;
             })
         });
         // The model's plan, as a checklist whenever it publishes one.
@@ -448,6 +474,7 @@ impl<'a> Turns<'a> {
         // Each question that is open, by its ticket. It leaves the terminal
         // when its leash is dropped.
         let mut leashes: HashMap<u64, watch::Sender<()>> = HashMap::new();
+        let mut proposed: HashMap<ProposalId, watch::Sender<()>> = HashMap::new();
         let mut asking = FuturesUnordered::new();
         let mut canceled = false;
         // Whether the turn has still to be told that it was canceled.
@@ -466,7 +493,16 @@ impl<'a> Turns<'a> {
                 leashes.entry(call.ticket).or_insert_with(|| {
                     let (held, leash) = watch::channel(());
                     let call = call.clone();
-                    asking.push(self.put(AskAbout { call, leash }));
+                    asking.push(self.put(AskAbout { call, leash }).boxed());
+                    held
+                });
+            }
+            proposed.retain(|id, _| view.asked_settings.iter().any(|one| one.id == *id));
+            for proposal in view.asked_settings.iter().filter(|_| !canceled) {
+                proposed.entry(proposal.id.clone()).or_insert_with(|| {
+                    let (held, leash) = watch::channel(());
+                    let proposal = proposal.clone();
+                    asking.push(self.propose(AskAboutSetting { proposal, leash }).boxed());
                     held
                 });
             }
@@ -484,7 +520,7 @@ impl<'a> Turns<'a> {
                 }
             }
             if over {
-                drop(leashes);
+                drop((leashes, proposed));
                 while asking.next().await.is_some() {}
                 return Some((view, canceled));
             }
@@ -499,6 +535,7 @@ impl<'a> Turns<'a> {
                     // may be up comes down, which says no to its call.
                     to_stop = !self.stop_turn(&self.chat.view()).await;
                     leashes.clear();
+                    proposed.clear();
                     self.say_canceled().await;
                     slow.as_mut().reset(tokio::time::Instant::now() + SLOW_STOP);
                 }
@@ -545,6 +582,17 @@ impl<'a> Turns<'a> {
         }
         if let Some(chat) = self.chat.running().await {
             chat.send(answer).await;
+        }
+    }
+
+    /// The same with a change the model proposes to a setting.
+    async fn propose(&self, ask: AskAboutSetting) {
+        let id = ask.proposal.id.clone();
+        let Ok(SettingAnswered(answer)) = self.printer.ask(ask).await else {
+            return;
+        };
+        if let Some(chat) = self.chat.running().await {
+            chat.send(AnswerSetting::new(id, answer)).await;
         }
     }
 
