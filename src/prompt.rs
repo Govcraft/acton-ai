@@ -73,7 +73,7 @@ mod caller;
 mod collector;
 mod driver;
 mod images;
-mod kept;
+pub(crate) mod kept;
 mod machine;
 mod origin;
 pub mod portable;
@@ -94,7 +94,7 @@ pub(crate) use origin::{Delegation, Origin};
 use tool_call::ToolOutcome;
 use turn::Prepared;
 pub(crate) use turn::{
-    no_turns_open, nothing_left_open, quiesce, start_turns, tell_when_settled, Stopped,
+    no_turns_open, nothing_left_open, quiesce, settled, start_turns, tell_when_settled, Stopped,
 };
 
 /// Where a turn's tokens collect when it was asked to keep them.

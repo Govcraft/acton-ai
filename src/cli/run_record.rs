@@ -14,7 +14,7 @@ use crate::cli::runtime::CliRuntime;
 use crate::cli::trust::Trust;
 use crate::config::CliFileConfig;
 pub(super) use crate::record::meta::{
-    ConfigMeta, EvalRef, Input, Platform, ProviderMeta, RunMeta, RunStatus, Settings,
+    ConfigMeta, EvalRef, Input, Platform, ProviderMeta, RunMeta, Settings,
 };
 pub(super) use crate::record::writer::{write_whole, Recording, Written};
 use crate::record::writer::{Files, LiveSecrets};

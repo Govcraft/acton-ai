@@ -757,3 +757,41 @@ async fn a_job_named_chat_in_the_config_is_the_one_eval_runs() {
         requests[0]["messages"]
     );
 }
+
+#[tokio::test]
+async fn a_case_with_earlier_tool_calls_is_sent_them_and_the_job_need_not_have_the_tools() {
+    let server = MockServer::start(vec![Round::text("It says 42.")]).await;
+    let call = json!({ "id": "call_1", "name": "read_file", "arguments": { "path": "a.txt" } });
+    let case = json!({
+        "id": "reads",
+        "history": [
+            { "role": "user", "content": "Read a.txt." },
+            { "role": "assistant", "content": "", "tool_calls": [call] },
+            { "role": "tool", "tool_call_id": "call_1", "content": "the answer is 42" },
+            { "role": "assistant", "content": "Done." },
+        ],
+        "input": "What does it say?",
+        "expect": { "contains": "42" },
+    });
+    let dir = project(&server, &[case]);
+
+    let output = acton(dir.path(), &["eval", "sums", "--dataset", "cases.jsonl"]).await;
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let said = String::from_utf8_lossy(&output.stderr);
+    let lacks = "1 case has earlier calls of read_file, which the job 'sums' does not have";
+    assert!(said.contains(lacks), "{said}");
+    let request = &server.requests()[0];
+    let messages = request["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 6, "{messages:?}");
+    let sent = &messages[2]["tool_calls"][0];
+    assert_eq!(sent["id"], "call_1");
+    assert_eq!(sent["function"]["name"], "read_file");
+    assert_eq!(messages[3]["role"], "tool");
+    assert_eq!(messages[3]["tool_call_id"], "call_1");
+    assert!(messages[3]["content"]
+        .to_string()
+        .contains("the answer is 42"));
+    let offered = request["tools"].as_array().expect("the job's own tool");
+    assert_eq!(offered.len(), 1, "{offered:?}");
+}
