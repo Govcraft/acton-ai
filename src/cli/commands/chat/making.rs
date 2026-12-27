@@ -22,7 +22,7 @@ use crate::cli::typed::ChatTyped;
 use crate::config::conversation::{ConversationSettings, OpensOn};
 use crate::config::keeper::EndWithItsChat;
 use crate::config::tool::StartedSettingsTool;
-use crate::config::{ApprovalMode, CliFileConfig};
+use crate::config::{ApprovalMode, CliFileConfig, SettingsOutcome};
 use crate::conversation::{Conversation, DEFAULT_SYSTEM_PROMPT};
 use crate::facade::ActonAI;
 use crate::llm::SamplingParams;
@@ -673,11 +673,8 @@ impl Making<'_> {
         let key = vec!["cli".to_string(), "approval".to_string()];
         let config = self.rt.ai.config_keeper();
         // A chat must not go on with what was loosened for another one.
-        config.ask(EndWithItsChat { key }).await.map_err(|error| {
-            CliError::configuration(format!(
-                "how calls are approved could not be set back: {error}"
-            ))
-        })?;
+        let ended = config.ask(EndWithItsChat { key }).await;
+        is_set_back(ended.map_err(|error| error.to_string()))?;
         Ok(match self.rt.approvals() {
             Some(desk) => desk.mode().await.unwrap_or(self.trust.approval),
             None => self.trust.approval,
@@ -819,5 +816,48 @@ impl Making<'_> {
             records,
         )
         .await
+    }
+}
+
+/// Whether the mode of approving calls that was one chat's own is over. The
+/// next chat must not begin while it may still count.
+fn is_set_back(ended: Result<SettingsOutcome, String>) -> Result<(), CliError> {
+    let why = match ended {
+        Ok(SettingsOutcome::Changed { .. }) => return Ok(()),
+        Ok(SettingsOutcome::Refused { why }) | Err(why) => why,
+        Ok(SettingsOutcome::Held { means, .. }) => means.join(" "),
+    };
+    Err(CliError::configuration(format!(
+        "how calls are approved could not be set back: {why}"
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mode_that_cannot_be_set_back_is_an_error_with_the_reason() {
+        let changed = SettingsOutcome::Changed {
+            revision: 2,
+            note: None,
+        };
+        assert!(is_set_back(Ok(changed)).is_ok());
+        let refused = SettingsOutcome::Refused {
+            why: "The change cannot end on its own.".to_string(),
+        };
+        let held = SettingsOutcome::Held {
+            ticket: crate::types::SettingsTicket::new(),
+            word: "auto".to_string(),
+            means: vec!["Nobody is asked any more.".to_string()],
+        };
+        for (ended, reason) in [
+            (Ok(refused), "cannot end on its own"),
+            (Ok(held), "Nobody is asked any more"),
+            (Err("the actor stopped".to_string()), "the actor stopped"),
+        ] {
+            let error = is_set_back(ended).expect_err("it is not set back");
+            assert!(error.to_string().contains(reason), "{error}");
+        }
     }
 }
