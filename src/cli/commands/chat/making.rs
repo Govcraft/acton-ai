@@ -20,7 +20,7 @@ use crate::cli::settings::{self, Flags, Launch, Ready, Relist, Running, Sheet, S
 use crate::cli::trust::Trust;
 use crate::cli::typed::ChatTyped;
 use crate::config::conversation::{ConversationSettings, OpensOn};
-use crate::config::keeper::EndForThisRun;
+use crate::config::keeper::EndWithItsChat;
 use crate::config::tool::StartedSettingsTool;
 use crate::config::{ApprovalMode, CliFileConfig};
 use crate::conversation::{Conversation, DEFAULT_SYSTEM_PROMPT};
@@ -673,7 +673,7 @@ impl Making<'_> {
         let key = vec!["cli".to_string(), "approval".to_string()];
         let config = self.rt.ai.config_keeper();
         // A chat must not go on with what was loosened for another one.
-        config.ask(EndForThisRun { key }).await.map_err(|error| {
+        config.ask(EndWithItsChat { key }).await.map_err(|error| {
             CliError::configuration(format!(
                 "how calls are approved could not be set back: {error}"
             ))

@@ -225,6 +225,14 @@ match &answer.listed {
 
 An actor sends `ListProviderModels::new(provider)` to `provider_registry()` and handles the `ProviderModels` that comes back.
 
+#### `end_for_this_run()`
+
+```rust
+pub async fn end_for_this_run(&self, key: impl IntoIterator<Item = impl Into<String>>, by: Caller) -> Result<SettingsOutcome, ActonAIError>
+```
+
+Ends what was changed about a setting for this run, by the `key` of its `SettingEntry`. The setting is again what it was before the first such change, or what the file was edited to since when that is not looser, and `source` no longer says `ThisRun`. To go back can loosen something as well, such as a spend cap that was lowered for this run. A person's request is then answered with `SettingsOutcome::Held` and its word, and one from the model or the program is refused. An actor sends the keeper `EndForThisRun::new(key, by)`.
+
 #### `settings()`
 
 ```rust
@@ -234,7 +242,7 @@ pub fn config_keeper(&self) -> &ActorHandle
 
 What this runtime's configuration said and the file it was read from, asked of the runtime's configuration keeper. `Settings` (in `acton_ai::config`) has a `revision`, the `file`, and `entries`: every key the configuration set, as a path such as `providers.local.temperature`, with its value written as in a TOML file. `settings.get(key)` looks one up. Every credential is listed as `"[redacted]"`.
 
-An actor inside the system sends the keeper `ReadSettings` and handles the `Settings` reply as a message. A program that loads the file itself and calls `apply_config` names the file with `ActonAIBuilder::config_file(path)`; `from_config_file` does that by itself. A value set on the builder after the configuration was applied is the program's and is not listed.
+An actor inside the system sends the keeper `ReadSettings` and handles the `Settings` reply as a message. A program that loads the file itself and calls `apply_config` names the file with `ActonAIBuilder::config_file(path)`; `from_config_file` does that by itself. A program that starts on a file it must never write to, such as another program's, adds `config_file_is_only_read()`. The runtime then lists the values as the file's, knows what the next start has, and follows edits, but changes a setting for this run only. A value set on the builder after the configuration was applied is the program's and is not listed.
 
 #### `list_settings()`
 
@@ -243,7 +251,7 @@ pub async fn list_settings(&self) -> Result<SettingsList, ActonAIError>
 pub async fn settings_file_differences(&self) -> Result<FileDifferences, ActonAIError>
 ```
 
-The settings that have a control, as a settings screen lists them. The command line's `/settings` reads the same list. A `SettingsList` (in `acton_ai::config`) has the `revision`, the `file` a saved change is written to, `file_exists`, and `entries`. `list.get("providers.local.temperature")` looks one up.
+The settings that have a control, as a settings screen lists them. The command line's `/settings` reads the same list. A `SettingsList` (in `acton_ai::config`) has the `revision`, the `file` a saved change is written to, `file_exists`, and `entries`. Where the settings come from a file the program only reads and names no other to save to, `file` is `None` and `only_read` names that file. `list.get("providers.local.temperature")` looks one up.
 
 Each `SettingEntry` has:
 

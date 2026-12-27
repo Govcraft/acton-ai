@@ -52,6 +52,10 @@ pub struct SettingsList {
     pub file: Option<PathBuf>,
     /// Whether that file exists yet.
     pub file_exists: bool,
+    /// The file the settings were read from, where the program
+    /// [only reads it](crate::facade::ActonAIBuilder::config_file_is_only_read)
+    /// and names no other to save to. `file` is `None` then.
+    pub only_read: Option<PathBuf>,
     /// The settings, in the order a screen lists them.
     pub entries: Vec<SettingEntry>,
 }
