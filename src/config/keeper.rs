@@ -854,9 +854,7 @@ impl ConfigKeeper {
             .flat_map(SettingChange::edits)
             .collect();
         let after = config_file::edited(&following.known, &edits).and_then(|text| scrubbed(&text));
-        if let Ok(after) = after {
-            following.known = after;
-        }
+        following.wrote(after.ok());
     }
 
     /// Weighs a look at the file. `None` where there is nothing to tell.

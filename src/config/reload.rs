@@ -236,6 +236,19 @@ impl Following {
         }
     }
 
+    /// The runtime itself wrote the file, which now says `text`, where
+    /// that could be worked out.
+    ///
+    /// A look that read the file just before may arrive just after. It
+    /// must not count as the second one to find what was there: that
+    /// version lacks what was written, and taking it would undo the write.
+    pub(crate) fn wrote(&mut self, text: Option<String>) {
+        if let Some(text) = text {
+            self.known = text;
+        }
+        self.pending = None;
+    }
+
     /// The stamp of a version there is no need to read again. None while
     /// another one waits for its second look, which has to read it.
     pub(crate) fn stamp(&self) -> Option<Stamp> {
@@ -313,6 +326,22 @@ mod tests {
         assert_eq!(look(&text(FIRST)), None);
         assert_eq!(look(&text("")), None);
         assert_eq!(look(&text(FIRST)), None);
+    }
+
+    /// Someone edits the file, and the runtime saves a setting on top of
+    /// the edit. A look from before the save that comes in after it says
+    /// nothing about what the file is now.
+    #[test]
+    fn a_late_look_does_not_undo_what_the_runtime_wrote() {
+        let (edited, both) = (SECOND, "[budget]\ntotal_usd = 2.0\nwarn_at_percent = 50\n");
+        let mut following = Following::from(&text(FIRST), "", LOOK_EVERY);
+        let look =
+            |following: &mut Following, says: &str| following.news(&text(says), Path::new(HERE));
+        assert_eq!(look(&mut following, edited), None);
+        following.wrote(Some(both.to_string()));
+        assert_eq!(look(&mut following, edited), None, "read before the save");
+        assert_eq!(look(&mut following, both), None);
+        assert!(look(&mut following, both).is_some());
     }
 
     /// An editor that saves by moving another file into its place leaves a
