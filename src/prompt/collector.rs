@@ -124,6 +124,7 @@ pub(crate) async fn start_stream_collector(runtime: &mut ActorRuntime) -> ActorH
                 failure_reason: end.failure_reason.clone(),
                 sign_in_required: end.sign_in_required,
                 user_after_tools_refused: end.user_after_tools_refused,
+                request_refused: end.request_refused,
                 reasoning_state: end.reasoning_state.clone(),
             })));
         }
@@ -348,6 +349,7 @@ mod tests {
                 failure_reason: None,
                 sign_in_required: false,
                 user_after_tools_refused: false,
+                request_refused: None,
                 reasoning_state: None,
             })
             .await;

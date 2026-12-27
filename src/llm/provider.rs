@@ -10,6 +10,7 @@ use crate::messages::{
     LLMStreamToolCall, RequestSent, RoundOutcome, RoundSettled, StopReason, SystemEvent, Usage,
     UsageReport,
 };
+use crate::prompt::RequestRefused;
 use crate::types::CorrelationId;
 use acton_llm::breaker::{next_state, phase, BreakerPhase, BreakerState};
 use acton_llm::{
@@ -767,6 +768,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                         failure_reason: told,
                         sign_in_required: false,
                         user_after_tools_refused: false,
+                        request_refused: None,
                         reasoning_state: None,
                     })
                     .await;
@@ -1759,6 +1761,7 @@ fn failed_round(correlation_id: CorrelationId, model: String) -> LLMStreamEnd {
         failure_reason: None,
         sign_in_required: false,
         user_after_tools_refused: false,
+        request_refused: None,
         reasoning_state: None,
     }
 }
@@ -1828,6 +1831,62 @@ fn names_the_order_of_roles(said: &str) -> bool {
         || said.contains("unexpected role 'user' after role 'tool'")
 }
 
+/// Whether the provider refused the request itself, so that the same one
+/// without its images may be taken.
+///
+/// By the status, or by words about images: a llama.cpp server whose model
+/// has no projector answers with a 500, and OpenRouter with a 404.
+fn request_refusal(error: &LLMError) -> Option<RequestRefused> {
+    use acton_llm::LLMErrorKind as Kind;
+
+    match &error.kind {
+        Kind::InvalidRequest { reason } => {
+            refused_over_images(reason).or(Some(RequestRefused::AsItIs))
+        }
+        // The account, not the request.
+        Kind::ApiError {
+            status_code: 401 | 402 | 403 | 429,
+            ..
+        } => None,
+        Kind::ApiError {
+            status_code,
+            message,
+            ..
+        } => refused_over_images(message).or_else(|| {
+            matches!(status_code, 400 | 413 | 415 | 422).then_some(RequestRefused::AsItIs)
+        }),
+        Kind::StreamError { message } => refused_over_images(message),
+        _ => None,
+    }
+}
+
+/// What `said` tells about the images of a request. `None` when it does not
+/// speak of any.
+fn refused_over_images(said: &str) -> Option<RequestRefused> {
+    /// How servers say that a model takes no images at all: llama.cpp,
+    /// Ollama, vLLM, OpenRouter, OpenAI and DeepSeek. One that is missing
+    /// here costs little: then each new image is tried once.
+    const TAKES_NONE: [&str; 9] = [
+        "image input is not supported",
+        "you may need to provide the mmproj",
+        "missing data required for image input",
+        "is not a multimodal model",
+        "support image input",
+        "does not support images",
+        "does not support vision",
+        "image_url is only supported by certain models",
+        "unknown variant `image_url`",
+    ];
+    let said = said.to_ascii_lowercase();
+    if TAKES_NONE.iter().any(|words| said.contains(words)) {
+        Some(RequestRefused::TakesNoImages)
+    } else if said.contains("image") {
+        Some(RequestRefused::AsItIs)
+    } else {
+        None
+    }
+}
+
 /// What the caller of a turn is told about a failed request.
 ///
 /// Written here, never copied from the server: an error body can repeat
@@ -1864,6 +1923,12 @@ fn failure_reason(error: &LLMError, model: &str) -> Option<String> {
         Some(Size::Request) => return Some(TOO_LARGE.to_string()),
         Some(Size::Reply) => return Some(REPLY_TOO_LARGE.to_string()),
         Some(Size::Neither) | None => {}
+    }
+
+    if request_refusal(error) == Some(RequestRefused::TakesNoImages) {
+        return Some(format!(
+            "the model '{model}' takes no images, and the conversation holds one"
+        ));
     }
 
     Some(match &error.kind {
@@ -2158,6 +2223,7 @@ async fn process_streaming_request(
             let mut told: Option<String> = None;
             let mut sign_in_required = false;
             let mut user_after_tools_refused = false;
+            let mut request_refused = None;
             // Whether the provider did its work although the round failed:
             // its reply was whole, and could not be used.
             let mut answered = false;
@@ -2265,6 +2331,7 @@ async fn process_streaming_request(
                                     transient_error = Some(format!("{error_type}: {message}"));
                                 }
                                 user_after_tools_refused = names_the_order_of_roles(&message);
+                                request_refused = refused_over_images(&message);
                                 refused = true;
                                 stop_reason = StopReason::Error;
                                 break;
@@ -2303,6 +2370,7 @@ async fn process_streaming_request(
                         told = ctx.failure_reason(&e);
                         sign_in_required = needs_sign_in(&e);
                         user_after_tools_refused = wants_roles_in_turn(&e);
+                        request_refused = request_refusal(&e);
                         refused = outcome_of_failure(&e) == RoundOutcome::NotServed;
                         stop_reason = StopReason::Error;
                         break;
@@ -2365,6 +2433,7 @@ async fn process_streaming_request(
                     failure_reason: told,
                     sign_in_required,
                     user_after_tools_refused,
+                    request_refused,
                     reasoning_state: reasoning_state
                         .filter(|state| reasoning_is_wanted(state, stop_reason)),
                 })
@@ -2427,6 +2496,7 @@ async fn process_streaming_request(
                         failure_reason: ctx.failure_reason(&e),
                         sign_in_required: needs_sign_in(&e),
                         user_after_tools_refused: wants_roles_in_turn(&e),
+                        request_refused: request_refusal(&e),
                         ..failed_round(correlation_id.clone(), ctx.model.clone())
                     })
                     .await;
@@ -2518,6 +2588,7 @@ async fn process_non_streaming_request(
                     failure_reason: told,
                     sign_in_required: false,
                     user_after_tools_refused: false,
+                    request_refused: None,
                     reasoning_state,
                 })
                 .await;
@@ -2547,6 +2618,7 @@ async fn process_non_streaming_request(
                         failure_reason: ctx.failure_reason(&e),
                         sign_in_required: needs_sign_in(&e),
                         user_after_tools_refused: wants_roles_in_turn(&e),
+                        request_refused: request_refusal(&e),
                         ..failed_round(correlation_id.clone(), ctx.model.clone())
                     })
                     .await;

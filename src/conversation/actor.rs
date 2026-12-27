@@ -65,6 +65,8 @@ pub(super) struct SendTurn {
     pub(super) context_sources: Vec<crate::audit::ContextSource>,
     /// Who has what the person says while the turn runs.
     pub(super) add_from: Option<crate::config::tool::Asker>,
+    /// Whether the turn goes on without images that are refused.
+    pub(super) leave_out_refused_images: bool,
     pub(super) asker: Asker,
 }
 
@@ -155,6 +157,8 @@ pub(super) struct Dialogue {
     /// What the person added to the last message sent while the model worked
     /// on it, over all its tries.
     pub(super) added: watch::Sender<Vec<AddedMessage>>,
+    /// The images each model has refused so far.
+    pub(super) refused_images: crate::prompt::RefusedImages,
     /// What arrived while a turn was running.
     pub(super) waiting: VecDeque<Operation>,
     pub(super) running: Option<Running>,
@@ -290,6 +294,7 @@ impl Dialogue {
             again,
             context_sources,
             add_from,
+            leave_out_refused_images,
             asker,
         } = send;
         // Gave up while waiting in line, so there is nobody to spend money for.
@@ -325,10 +330,13 @@ impl Dialogue {
         if let Some(add_from) = add_from {
             turn = turn.add_from(add_from);
         }
+        if leave_out_refused_images {
+            turn = turn.without_images(self.refused_images.clone());
+        }
         let (turn, mut kept) = if self.keep_tool_rounds {
             let (turn, kept) = turn.keeping_rounds();
             (turn, Some(kept))
-        } else if can_be_added_to {
+        } else if can_be_added_to || leave_out_refused_images {
             let (turn, kept) = turn.keeping_what_is_said();
             (turn, Some(kept))
         } else {
@@ -381,6 +389,10 @@ impl Dialogue {
         else {
             return;
         };
+        // Known from now on, however the turn ended.
+        if let Some(known) = ended.rounds.refused_images.take() {
+            self.refused_images = known;
+        }
         let Some(mut result) = ended.result else {
             // The caller stopped waiting. What the turn had done by then
             // still happened.

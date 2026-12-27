@@ -228,6 +228,7 @@ impl RunRecorder {
                 api: attempt.api,
                 provider: attempt.provider,
                 dispatch: attempt.dispatch,
+                images_left_out: attempt.images_left_out as u64,
                 correlation_id: request.correlation_id.to_string(),
                 messages: for_record(messages),
                 tools: request.tools.clone().unwrap_or_default(),
@@ -289,6 +290,8 @@ pub(crate) struct Attempt {
     pub(crate) api: Option<OpenAiApi>,
     /// Its number within the turn, counting retries and failovers.
     pub(crate) dispatch: usize,
+    /// How many images the request goes without.
+    pub(crate) images_left_out: usize,
     /// What the turn holds the request to.
     pub(crate) limits: RoundLimits,
 }
@@ -331,6 +334,7 @@ struct RoundStarted {
     limits: RoundLimits,
     instead_of: Option<String>,
     tool_choice: Option<ToolChoice>,
+    images_left_out: u64,
 }
 
 /// Something was measured of, or done to, a turn's history before its
@@ -541,6 +545,7 @@ impl Recording {
             messages_carried: carried,
             messages_added: added,
             said_meanwhile: self.said.remove(&started.turn_id).unwrap_or_default(),
+            images_left_out: started.images_left_out,
             tools: started.tools.iter().map(|tool| tool.name.clone()).collect(),
             tool_choice: started.tool_choice.clone(),
             sampling: started.sampling.clone(),
@@ -859,6 +864,10 @@ pub struct RoundRecord {
     /// shortened for the request.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub said_meanwhile: Vec<String>,
+    /// How many images the request went without because the provider had
+    /// refused them. The messages above hold a text in the place of each.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub images_left_out: u64,
     /// The names of the tools offered with the request.
     pub tools: Vec<String>,
     /// The tool choice sent with the request, when one was.
@@ -1153,6 +1162,7 @@ mod tests {
                 limits: RoundLimits::new(10, 3),
                 instead_of: None,
                 tool_choice: None,
+                images_left_out: 0,
             });
             correlation_id
         }
