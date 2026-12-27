@@ -616,6 +616,8 @@ pub struct PromptBuilder {
     conversation_id: Option<crate::types::ConversationId>,
     /// What the conversation's own window did to the history, for a record.
     history_window: Option<crate::record::HistoryWindow>,
+    /// Whether the conversation keeps tool work, for the record.
+    keeps_tool_work: Option<bool>,
     /// Where this turn records its progress, and where a rerun looks for it.
     ///
     /// Empty unless [`PromptBuilder::checkpoint`] filled it in, and every call
@@ -679,6 +681,7 @@ impl PromptBuilder {
             structured: None,
             conversation_id: None,
             history_window: None,
+            keeps_tool_work: None,
             checkpoint: CheckpointSink::disabled(),
             resume_seed: None,
             turn_id: None,
@@ -1447,6 +1450,13 @@ impl PromptBuilder {
         self
     }
 
+    /// Notes for the record whether the conversation keeps a turn's tool
+    /// work for the turns after it.
+    pub(crate) fn keeps_tool_work(mut self, keeps: bool) -> Self {
+        self.keeps_tool_work = Some(keeps);
+        self
+    }
+
     /// Makes this turn resumable, recording its progress under `id` through
     /// the given [`MemoryStore`](crate::memory::MemoryStore) handle.
     ///
@@ -1965,6 +1975,7 @@ impl PromptBuilder {
             structured,
             conversation_id,
             history_window,
+            keeps_tool_work,
             checkpoint,
             resume_seed,
             // Already resolved into the `turn_id` parameter, because the turn
@@ -2228,6 +2239,7 @@ impl PromptBuilder {
                 let mut rounds =
                     crate::record::RoundLimits::new(max_tool_rounds, max_repeated_rounds);
                 rounds.history = history_window;
+                rounds.keeps_tool_work = keeps_tool_work;
                 let held_to = match limits.windows.get(name) {
                     Some((window, from)) => {
                         rounds.in_window(window.config().max_tokens as u64, *from)

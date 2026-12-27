@@ -926,6 +926,12 @@ pub struct RoundLimits {
     /// history is then cut to the window above.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<HistoryWindow>,
+    /// Whether the conversation the turn is part of keeps the
+    /// [tool work](crate::conversation::ConversationBuilder::keep_tool_rounds)
+    /// of a turn for the turns after it. Absent when the prompt is part of
+    /// no conversation, and in an older record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keeps_tool_work: Option<bool>,
 }
 
 /// A window that a program gave one conversation, in place of the
@@ -978,6 +984,7 @@ impl RoundLimits {
             max_tool_rounds,
             max_repeated_rounds,
             history: None,
+            keeps_tool_work: None,
         }
     }
 
@@ -985,6 +992,14 @@ impl RoundLimits {
     #[must_use]
     pub const fn with_history(mut self, history: HistoryWindow) -> Self {
         self.history = Some(history);
+        self
+    }
+
+    /// In a conversation that keeps a turn's tool work for the turns after
+    /// it, or does not.
+    #[must_use]
+    pub const fn keeping_tool_work(mut self, keeps: bool) -> Self {
+        self.keeps_tool_work = Some(keeps);
         self
     }
 

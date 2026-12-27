@@ -243,8 +243,17 @@ async fn delete(
     .await;
     let stopped = runtime.shutdown_all().await;
     let conversation = deleted?;
-    let gone = chat_records::remove(db_path, &conversation).await?;
     let left = typed::left_by_an_earlier_version(name).await;
+    let of_earlier = left.as_deref().map(|left| said_of_earlier(name, left));
+    let gone = match (
+        chat_records::remove(db_path, &conversation).await,
+        &of_earlier,
+    ) {
+        (Ok(gone), _) => gone,
+        // Nothing mentions that file again either.
+        (Err(error), Some(said)) => return Err(CliError::request(format!("{error}\n{said}"))),
+        (Err(error), None) => return Err(error),
+    };
     match output.mode() {
         OutputMode::Json => output.write_json(&SessionDeletedResponse {
             deleted: name,
@@ -257,14 +266,8 @@ async fn delete(
         OutputMode::Plain => {
             let and_records = also_gone(gone);
             output.status(&format!("Deleted session '{name}'.{and_records}"))?;
-            if let Some(left) = &left {
-                output.status(&format!(
-                    "An earlier version kept what you typed in one file for every session \
-                     named '{name}'. It is left, because it may hold messages of this session \
-                     and of others of that name: {}\nTo remove it: {}",
-                    left.display(),
-                    typed::removal_of(left)
-                ))?;
+            if let Some(said) = &of_earlier {
+                output.status(said)?;
             }
         }
     }
@@ -273,6 +276,18 @@ async fn delete(
             "the session is deleted, but the session store did not stop cleanly: {error}"
         ))
     })
+}
+
+/// What to say of the file `left` that an earlier version kept for the
+/// sessions named `name`.
+fn said_of_earlier(name: &str, left: &std::path::Path) -> String {
+    format!(
+        "An earlier version kept what you typed in one file for every session named '{name}'. \
+         It is left, because it may hold messages of this session and of others of that name: \
+         {}\nTo remove it: {}",
+        left.display(),
+        typed::removal_of(left)
+    )
 }
 
 /// What to say of the records that went with a session.

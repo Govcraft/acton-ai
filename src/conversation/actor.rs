@@ -556,6 +556,7 @@ impl Dialogue {
             .runtime
             .continue_with(history)
             .conversation_id(self.conversation_id.clone())
+            .keeps_tool_work(self.keep_tool_rounds)
             .with_tool_specs(self.tools.iter().map(SharedToolSpec::to_tool_spec));
 
         if self.window_is_own {
