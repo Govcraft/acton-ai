@@ -67,15 +67,24 @@ impl From<OfferedSkill<'_>> for Offered {
 
 /// What the person is told when skills changed and the model hears of it.
 pub(crate) fn told(changes: &SkillsTold) -> String {
+    let again = &changes.to_agree_again;
+    let gone = changes.gone.iter().filter(|name| !again.contains(name));
+    let gone = gone.cloned().collect();
     let named = [
         ("new", &changes.added),
         ("changed", &changes.changed),
-        ("gone", &changes.gone),
+        // A chat that was opened again can't tell those that only wait.
+        ("no longer in use", &gone),
     ];
     let named = named.into_iter().filter(|(_, names)| !names.is_empty());
     let mut what: Vec<String> = named
         .map(|(what, names)| format!("{what}: {}", make_safe(&names.join(", "))))
         .collect();
+    what.extend(again.iter().map(|name| {
+        let kind = if is_own(name) { "skill:" } else { "" };
+        let name = make_safe(name);
+        format!("changed: {name}, type /{kind}{name} to look at it again")
+    }));
     if changes.not_shown > 0 {
         what.push(format!("{} more", changes.not_shown));
     }
@@ -269,6 +278,20 @@ pub(crate) mod tests {
             now: Some(now),
             ai: None,
         }
+    }
+
+    /// A skill whose new text waits for a yes is not gone, and says how to
+    /// look at it, also when a command of the chat has its name.
+    #[test]
+    fn a_skill_to_agree_to_again_is_said_to_have_changed() {
+        let mut changes = SkillsTold::read("- gone: `deploy`\n- gone: `help`\n- gone: `old`");
+        changes.to_agree_again = vec!["deploy".into(), "help".into()];
+        assert_eq!(
+            told(&changes),
+            "Skills have changed (no longer in use: old; changed: deploy, type /deploy to look at \
+             it again; changed: help, type /skill:help to look at it again). The model is told \
+             with your message."
+        );
     }
 
     fn names(skills: &Skills, typed: &str) -> Vec<String> {

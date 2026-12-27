@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+/// The name the model calls the tool by.
+pub(crate) const LIST_SKILLS_TOOL: &str = "list_skills";
+
 /// List skills tool executor.
 ///
 /// Lists available skills with optional filtering.
@@ -69,7 +72,7 @@ impl ListSkillsTool {
         ToolConfig::new(ToolDefinition {
             idempotent: false,
             parallel: false,
-            name: "list_skills".to_string(),
+            name: LIST_SKILLS_TOOL.to_string(),
             description: "List available agent skills with their descriptions. Use this to discover what skills are available before activating one.".to_string(),
             input_schema: json!({
                 "type": "object",

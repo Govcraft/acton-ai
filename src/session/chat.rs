@@ -527,7 +527,7 @@ pub(super) struct Carried {
     /// The chat's own settings, as the store has them.
     pub(super) choices: Option<String>,
     /// The skills that the chat's model has or was told of. `None` before
-    /// the first question: it has seen no list yet.
+    /// the first question: what it knows is in its history then.
     skills_told: Option<Arc<SkillRegistry>>,
     /// The going back that was asked for, until it is answered.
     pub(super) going_back: Option<Going>,
@@ -544,10 +544,19 @@ impl Carried {
 
     /// Takes in which skills the turn has that begins now, and gives what
     /// the model has to hear about them. `None` leaves them as they were.
-    fn skills_are(&mut self, now: Option<Arc<SkillRegistry>>) -> Option<String> {
+    ///
+    /// The first time, a chat that goes on from before has only its
+    /// `history` to say which skills its model knows.
+    fn skills_are(
+        &mut self,
+        now: Option<Arc<SkillRegistry>>,
+        history: impl FnOnce() -> Vec<Message>,
+    ) -> Option<String> {
         let now = now?;
-        let told = self.skills_told.replace(Arc::clone(&now))?;
-        now.news_since(&told)
+        match self.skills_told.replace(Arc::clone(&now)) {
+            Some(told) => now.news_since(&told),
+            None => now.news_since_heard(&history()),
+        }
     }
 }
 
@@ -1042,14 +1051,20 @@ fn from_the_rest(chat: &mut ManagedActor<Idle, ChatSession>) {
         if let Some(recorder) = &prepared.recorder {
             asking.options = asking.options.record(recorder);
         }
-        let skills_news = actor.model.carried.skills_are(prepared.skills);
+        let conversation = actor.model.setup().conversation.clone();
+        let history = move || conversation.history();
+        let skills_news = actor.model.carried.skills_are(prepared.skills, history);
         let heard = Event::Prepared {
             turn,
             memory: prepared.news.as_ref().map(MemoryNews::changes),
             skills: skills_news
                 .as_deref()
                 .and_then(skills_noted)
-                .map(SkillsTold::read),
+                .map(SkillsTold::read)
+                .map(|told| match &actor.model.carried.skills_told {
+                    Some(now) => told.compared_with(now),
+                    None => told,
+                }),
             without: prepared.without,
         };
         let mut doing = apply(actor, |_| heard).0;
