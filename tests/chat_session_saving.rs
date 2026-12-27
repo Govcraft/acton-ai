@@ -11,7 +11,7 @@ use std::time::Duration;
 use acton_ai::conversation::Conversation;
 use acton_ai::llm::{ClientRequest, LLMClient, LLMClientResponse, LLMError, ProviderConfig};
 use acton_ai::memory::{
-    CompactionConfig, ContextWindow, ContextWindowConfig, InitMemoryStore, LoadConversation,
+    note, CompactionConfig, ContextWindow, ContextWindowConfig, InitMemoryStore, LoadConversation,
     LoadConversationHistory, MemoryStore, PersistenceConfig, COMPACTION_NOTICE, COMPACTION_PROMPT,
 };
 use acton_ai::messages::{Message, MessageRole, StopReason, ToolCall};
@@ -65,7 +65,8 @@ impl LLMClient for Model {
         let asked = messages
             .iter()
             .rfind(|message| message.role == MessageRole::User)
-            .map(Message::text)
+            .and_then(note::read)
+            .map(|said| said.words)
             .unwrap_or_default();
         let has_read = messages
             .last()

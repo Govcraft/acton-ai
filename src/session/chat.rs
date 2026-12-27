@@ -16,6 +16,7 @@
 
 use super::asked;
 use super::back::{self, Going};
+use super::broke_off::Unfinished;
 use super::choices::{self, Choices};
 use super::companions::{About, Companions, FilesAsked, Prepared};
 use super::errand::{Errand, ErrandOver, YourTurn};
@@ -32,7 +33,7 @@ use crate::config::tool::PersonSpoke;
 use crate::config::{ConfigChanged, ConfigReloaded};
 use crate::conversation::{
     Added, Addition, AnythingToAdd, Conversation, RoundStarted, StreamToken, ToolEnded,
-    ToolStarted, TurnEnded, TurnOptions, TurnSettled,
+    ToolStarted, TurnEnded, TurnOptions, TurnSettled, TurnTaken,
 };
 use crate::error::ActonAIError;
 use crate::facade::{ActonAI, ProvidersChanged};
@@ -412,6 +413,8 @@ impl fmt::Debug for Setup {
 #[derive(Debug)]
 struct Asking {
     turn: TurnId,
+    /// The answer before it, when that broke off.
+    unfinished: Option<Unfinished>,
     content: Content,
     options: TurnOptions,
 }
@@ -754,6 +757,14 @@ fn from_a_front_end(chat: &mut ManagedActor<Idle, ChatSession>) {
 }
 
 fn from_the_turn(chat: &mut ManagedActor<Idle, ChatSession>) {
+    chat.mutate_on_sync::<TurnTaken>(|actor, ctx| {
+        let TurnTaken { turn, history } = ctx.message();
+        let running = actor.model.rules.view().turn;
+        if running.is_some_and(|running| running.turn == *turn) {
+            actor.model.carried.ledger.has_begun(history);
+            publish(&mut actor.model);
+        }
+    });
     chat.mutate_on::<RoundStarted>(|actor, ctx| {
         let turn = ctx.message().turn_id.clone();
         apply(actor, |_| Event::RoundStarted { turn }).0.all()
@@ -981,6 +992,8 @@ fn from_the_rest(chat: &mut ManagedActor<Idle, ChatSession>) {
         };
         let mut doing = apply(actor, |_| heard).0;
         let setup = actor.model.setup();
+        // It stands right behind its question, so ahead of any news.
+        tell_unfinished(&setup, asking.unfinished.take(), &mut doing);
         if let Some(prompt) = prepared.prompt {
             let conversation = setup.conversation.clone();
             doing.then(async move { conversation.set_system_prompt(prompt).await });
@@ -1252,7 +1265,8 @@ fn ask(actor: &mut Chat, turn: TurnId, said: &Question, again: bool, doing: &mut
     let mut options = TurnOptions::new()
         .report_to(actor.handle())
         .add_from(actor.handle())
-        .turn_id(turn.clone());
+        .turn_id(turn.clone())
+        .tell_when_taken();
     if !setup.every_image {
         options = options.leave_out_refused_images();
     }
@@ -1263,8 +1277,13 @@ fn ask(actor: &mut Chat, turn: TurnId, said: &Question, again: bool, doing: &mut
         options = options.again();
     }
     actor.model.carried.asked_of = actor.model.choices.answers(&setup.ai);
+    // Another try starts from the question.
+    let unfinished = (!again)
+        .then(|| Unfinished::of(&actor.model.rules.view().rows, &history))
+        .flatten();
     let asking = Asking {
         turn: turn.clone(),
+        unfinished,
         content,
         options,
     };
@@ -1363,7 +1382,8 @@ fn begin_errand(actor: &mut Chat, row: RowId, text: Arc<str>, doing: &mut Doing)
 }
 
 /// Gives the conversation a question. How it ends comes back as messages.
-fn begin(setup: &Setup, asking: Asking, doing: &mut Doing) {
+fn begin(setup: &Setup, mut asking: Asking, doing: &mut Doing) {
+    tell_unfinished(setup, asking.unfinished.take(), doing);
     let conversation = setup.conversation.clone();
     doing.then(async move {
         let Asking {
@@ -1372,6 +1392,21 @@ fn begin(setup: &Setup, asking: Asking, doing: &mut Doing) {
         if let Err(error) = conversation.start(content, options).await {
             tracing::error!(%error, "a question that was checked was not taken");
         }
+    });
+}
+
+/// Tells the model of the answer that broke off before the next question.
+fn tell_unfinished(setup: &Setup, unfinished: Option<Unfinished>, doing: &mut Doing) {
+    let Some(unfinished) = unfinished else {
+        return;
+    };
+    let conversation = setup.conversation.clone();
+    doing.then(async move {
+        let note = unfinished.note();
+        if let Some(wrote) = unfinished.wrote {
+            conversation.wrote(wrote).await;
+        }
+        conversation.note(note).await;
     });
 }
 

@@ -523,6 +523,8 @@ struct LiveTurn {
     for_agents: Vec<AgentCall>,
     added: Vec<Added>,
     step: Step,
+    /// Whether it was stopped because the person left the chat.
+    left: bool,
     since: EventTime,
 }
 
@@ -606,9 +608,13 @@ impl LiveTurn {
             Some(whole) if tools.is_empty() || self.text.is_empty() => whole,
             _ => Arc::from(self.text),
         };
+        let ending = match outcome.ending {
+            Ending::Stopped if self.left => Ending::Left,
+            ending => ending,
+        };
         let answer = Answer {
             text,
-            ending: outcome.ending,
+            ending,
             why: outcome.why,
             sources: Arc::new(sources(&tools)),
             tools,
@@ -669,6 +675,7 @@ impl Rules {
                 for_agents: turn.for_agents.to_vec(),
                 added: turn.added.to_vec(),
                 step: Step::Stopping,
+                left: view.closing,
                 since: turn.since,
             }))
         });
@@ -1144,6 +1151,7 @@ impl Rules {
             early: HashMap::new(),
             for_agents: Vec::new(),
             added: Vec::new(),
+            left: false,
             step: Step::Sending,
             since: at,
         })));
@@ -1191,6 +1199,7 @@ impl Rules {
         match &mut self.running {
             Some(Running::Turn(live)) if meant(&live.row) && live.step != Step::Stopping => {
                 live.step = Step::Stopping;
+                live.left = self.closing != Closing::Open;
                 // Nobody waits for an answer now.
                 self.asked.clear();
                 self.proposed.clear();

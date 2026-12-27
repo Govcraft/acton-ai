@@ -48,7 +48,10 @@ use crate::cli::turn_shelf;
 use crate::conversation::{Conversation, DEFAULT_SYSTEM_PROMPT};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
-use crate::memory::{note, note::Noted};
+use crate::memory::{
+    note,
+    note::{BrokeOff, Noted},
+};
 use crate::mention::{
     FilesFound, FindFiles, Looking, PasteRead, ProjectFiles, ReadPaste, StopFinding,
 };
@@ -59,11 +62,12 @@ use crate::record::{StoredRecord, WhichTurn};
 use crate::remedy::Remedy;
 use crate::session::asked::{AnswerCall, AnswerSetting};
 use crate::session::back::{GoBack, NotBack, Places, PlacesFound, WentBack, WhereTo};
+use crate::session::broke_off::Unfinished;
 use crate::session::chat::{
     Clear, Hold, Pause, Resume, SendNext, Stop, TakeBack, TryAgain, CLOSE_LIMIT,
 };
 use crate::session::errand::{ErrandOver, YourTurn};
-use crate::session::row::{LastExchange, RowId};
+use crate::session::row::{LastExchange, Row, RowId};
 use crate::session::sessions::{Session, Sessions};
 use crate::session::view::View;
 use crate::shell::{self, CommandEnded, CommandPrinted, CommandStarted, Ending, OutputShown};
@@ -1831,7 +1835,9 @@ impl Chat<'_> {
             slash::SlashAction::Back => self.back().await,
             slash::SlashAction::Help => help(&Skills::of(self.ai)),
             slash::SlashAction::Clear => vec![self.clear().await],
-            slash::SlashAction::History => history_lines(&self.conv.history()),
+            slash::SlashAction::History => {
+                history_lines(&self.sources.chat.view().rows, &self.conv.history())
+            }
             action @ (slash::SlashAction::Settings(_) | slash::SlashAction::Model(_)) => {
                 if self.sources.keeper.is_some() {
                     let arguments = slash::settings_arguments(&action);
@@ -2669,7 +2675,15 @@ fn help(skills: &Skills) -> Vec<Line> {
     lines
 }
 
-fn history_lines(messages: &[Message]) -> Vec<Line> {
+/// What the model has of the chat. An answer that broke off is listed with
+/// it, though the model gets that with the next message.
+fn history_lines(rows: &[Row], messages: &[Message]) -> Vec<Line> {
+    let unfinished = Unfinished::of(rows, messages).and_then(|unfinished| unfinished.wrote);
+    let messages: Vec<Message> = messages
+        .iter()
+        .cloned()
+        .chain(unfinished.map(Message::assistant))
+        .collect();
     if messages.is_empty() {
         return vec![Line::dim("  No messages yet.")];
     }
@@ -2688,6 +2702,14 @@ fn history_lines(messages: &[Message]) -> Vec<Line> {
                 Some(Noted::MemoryChanged(changes)) => {
                     ("memory".to_string(), changes.text.to_string())
                 }
+                Some(Noted::BrokeOff(cause)) => {
+                    let why = match cause {
+                        BrokeOff::Stopped => "you stopped the answer above",
+                        BrokeOff::Left => "you left before the answer above was finished",
+                        BrokeOff::Failed => "the answer above failed",
+                    };
+                    ("note".to_string(), why.to_string())
+                }
                 Some(Noted::Other(other)) => ("note".to_string(), other),
                 None => (message.role.to_string(), text.into_owned()),
             };
@@ -2705,12 +2727,15 @@ mod tests {
     #[test]
     fn a_note_is_listed_as_what_it_is_and_a_question_as_the_users() {
         let ran = format!("{}\n$ ls\n(no output)\n[exit code 0]", shell::NOTE_OPENING);
-        let listed = history_lines(&[
-            Message::user(note::wrap(&ran)),
-            Message::user(note::wrap("It rains outside.")),
-            Message::user("Shall I go out?"),
-            Message::assistant("Take an umbrella."),
-        ]);
+        let listed = history_lines(
+            &[],
+            &[
+                Message::user(note::wrap(&ran)),
+                Message::user(note::wrap("It rains outside.")),
+                Message::user("Shall I go out?"),
+                Message::assistant("Take an umbrella."),
+            ],
+        );
         let listed: Vec<String> = listed.iter().map(Line::text).collect();
         assert_eq!(
             listed,

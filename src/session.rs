@@ -21,6 +21,7 @@
 
 pub mod asked;
 pub mod back;
+pub(crate) mod broke_off;
 pub mod chat;
 pub mod choices;
 mod companions;

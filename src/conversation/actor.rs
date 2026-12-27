@@ -38,6 +38,8 @@ pub(super) enum Operation {
     Send(SendTurn),
     /// Something the user says that asks for no answer.
     Note(String),
+    /// What an answer that broke off had written.
+    Wrote(String),
     /// A question that was stopped before it went to the model. It stands
     /// at the end of the history, as one whose turn was stopped does.
     Unanswered(Content),
@@ -72,7 +74,20 @@ pub(super) struct SendTurn {
     pub(super) add_from: Option<crate::config::tool::Asker>,
     /// Whether the turn goes on without images that are refused.
     pub(super) leave_out_refused_images: bool,
+    /// Whether the actor that is told of the turn's end is told when the
+    /// history has taken the message, too.
+    pub(super) tell_when_taken: bool,
     pub(super) asker: Asker,
+}
+
+/// The history has taken a turn's message, and the turn runs. Sent to the
+/// actor it reports to, ahead of its [`TurnEnded`], when
+/// [asked for](super::TurnOptions::tell_when_taken).
+#[acton_message]
+pub(crate) struct TurnTaken {
+    pub(crate) turn: TurnId,
+    /// The history as the turn began, its message last.
+    pub(crate) history: Vec<Message>,
 }
 
 /// Who a turn's answer goes to.
@@ -177,6 +192,8 @@ pub(super) struct Dialogue {
     /// What actors are owed about turns that ended in this step, oldest
     /// first. Sent before the next message is taken.
     pub(super) reports: Vec<(ActorHandle, TurnEnded)>,
+    /// The turn that has just begun, for the actor that asked to be told.
+    pub(super) taken: Option<(ActorHandle, TurnTaken)>,
 }
 
 /// The turn a send started.
@@ -249,8 +266,9 @@ fn step(
     advance(dialogue);
     let due = dialogue.apply_waiting(&handle);
     let reports = std::mem::take(&mut dialogue.reports);
+    let taken = dialogue.taken.take();
     let inner = dialogue.runtime.inner.clone();
-    if due.is_empty() && reports.is_empty() {
+    if due.is_empty() && reports.is_empty() && taken.is_none() {
         return Reply::ready();
     }
     Reply::pending(async move {
@@ -265,6 +283,10 @@ fn step(
                 &receiver,
             )
             .await;
+        }
+        // One turn runs at a time, so this one began after those had ended.
+        if let Some((receiver, taken)) = taken {
+            receiver.send(taken).await;
         }
         join_all(due.iter().map(|asker| asker.send(Settled))).await;
     })
@@ -285,6 +307,9 @@ impl Dialogue {
                     let cap = crate::memory::note::cap_for(room);
                     let note = crate::memory::note::wrap_within(&text, cap);
                     self.change_history(|history| history.push(Message::user(note)));
+                }
+                Some(Operation::Wrote(text)) => {
+                    self.change_history(|history| history.push(Message::assistant(text)));
                 }
                 Some(Operation::Unanswered(content)) => {
                     self.added.send_replace(Vec::new());
@@ -321,6 +346,7 @@ impl Dialogue {
             context_sources,
             add_from,
             leave_out_refused_images,
+            tell_when_taken,
             asker,
         } = send;
         // Gave up while waiting in line, so there is nobody to spend money for.
@@ -334,6 +360,13 @@ impl Dialogue {
         }
 
         let turn_id = turn_id.unwrap_or_default();
+        if let (true, Asker::Actor(receiver)) = (tell_when_taken, &asker) {
+            let taken = TurnTaken {
+                turn: turn_id.clone(),
+                history: self.history.borrow().clone(),
+            };
+            self.taken = Some((receiver.clone(), taken));
+        }
         let (turn, sent) = self.prompt(token_target);
         let mut turn = turn
             .turn_id(turn_id.clone())

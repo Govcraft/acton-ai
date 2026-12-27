@@ -48,7 +48,7 @@ use tokio::sync::{mpsc, watch};
 
 mod actor;
 mod adding;
-pub(crate) use actor::was_sent_last;
+pub(crate) use actor::{was_sent_last, TurnTaken};
 use actor::{Asker, Dialogue, Operation, PersonStops, SendTurn, Settle, Settled};
 
 pub use adding::{Added, AddedMessage, Adding, Addition, AnythingToAdd};
@@ -237,6 +237,7 @@ pub struct TurnOptions {
     context_sources: Vec<crate::audit::ContextSource>,
     add_from: Option<crate::config::tool::Asker>,
     leave_out_refused_images: bool,
+    tell_when_taken: bool,
 }
 
 impl TurnOptions {
@@ -397,6 +398,14 @@ impl TurnOptions {
     #[must_use]
     pub fn again(mut self) -> Self {
         self.again = true;
+        self
+    }
+
+    /// Has the actor the turn [reports to](Self::report_to) told once the
+    /// history has taken the message: see [`TurnTaken`].
+    #[must_use]
+    pub(crate) const fn tell_when_taken(mut self) -> Self {
+        self.tell_when_taken = true;
         self
     }
 }
@@ -930,6 +939,7 @@ impl Conversation {
                 context_sources: options.context_sources,
                 add_from: options.add_from,
                 leave_out_refused_images: options.leave_out_refused_images,
+                tell_when_taken: options.tell_when_taken,
                 asker: Asker::Actor(receiver),
             }))
             .await;
@@ -955,6 +965,7 @@ impl Conversation {
                 context_sources: options.context_sources,
                 add_from: options.add_from,
                 leave_out_refused_images: options.leave_out_refused_images,
+                tell_when_taken: options.tell_when_taken,
                 asker: Asker::Waiting(caller),
             }))
             .await;
@@ -994,6 +1005,11 @@ impl Conversation {
     /// ```
     pub async fn note(&self, text: impl Into<String>) {
         self.handle.send(Operation::Note(text.into())).await;
+    }
+
+    /// Adds what an answer that broke off had written, as the answer it was.
+    pub(crate) async fn wrote(&self, text: String) {
+        self.handle.send(Operation::Wrote(text)).await;
     }
 
     /// Adds a question that nobody is to answer now, as if its turn had been
@@ -1908,6 +1924,7 @@ impl ConversationBuilder {
             waiting: VecDeque::new(),
             running: None,
             reports: Vec::new(),
+            taken: None,
         })
         .await;
 

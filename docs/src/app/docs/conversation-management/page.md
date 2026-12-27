@@ -486,6 +486,7 @@ for row in chat.rows(&store).await?.iter() {
 - What the person added while the turn ran is in `answer.added`, with its place in the text and how many of the calls came before it. While the chat stays open, `row` is the name the message had in the queue.
 - A tool call that was refused says why in `tool.refused`, with the words the person gave.
 - The rows are data. How a stopped answer or a missing one is worded is up to you.
+- After an answer that was stopped, that failed partway, or that was still being written when the person left the chat, the next message brings along what the answer had said and a note of why it broke off. The model then answers the new message and goes on with the old one only when asked. `TryAgain` starts from the question as before. Nothing has to be drawn for this: the answer's row has the text, and `Noted::BrokeOff` in a saved message is that note.
 - A front end that does not draw the whole chat again can show where it stopped: `session::row::last_exchange(&rows)` gives the last question with all that came after it, and how many questions and answers come before.
 
 ### Let a session run the chat
