@@ -106,7 +106,8 @@ impl Piece {
             News::Returned(tool) => {
                 Self::Returned(Box::new(((*tool).clone(), tool.result.clone()?)))
             }
-            // Nothing can be written while a turn runs here.
+            // Nothing can be written while a turn runs here, but for words
+            // with a no, which stand where they were typed.
             News::WentIn(_) => return None,
         })
     }
@@ -137,7 +138,10 @@ impl Request for AskAboutSetting {
 }
 
 #[acton_message]
-struct SettingAnswered(SettingAnswer);
+struct SettingAnswered {
+    answer: SettingAnswer,
+    words: Option<String>,
+}
 
 /// A turn is over, one way or the other.
 ///
@@ -284,8 +288,8 @@ impl Printer {
             let AskAboutSetting { proposal, leash } = ctx.message().clone();
             let reply = ctx.reply_envelope();
             Reply::pending(async move {
-                let answer = question::ask_about_setting(&proposal, leash).await;
-                reply.send(SettingAnswered(answer)).await;
+                let (answer, words) = question::ask_about_setting(&proposal, leash).await;
+                reply.send(SettingAnswered { answer, words }).await;
             })
         });
         // The model's plan, as a checklist whenever it publishes one.
@@ -607,11 +611,15 @@ impl<'a> Turns<'a> {
     /// The same with a change the model proposes to a setting.
     async fn propose(&self, ask: AskAboutSetting) {
         let id = ask.proposal.id.clone();
-        let Ok(SettingAnswered(answer)) = self.printer.ask(ask).await else {
+        let Ok(SettingAnswered { answer, words }) = self.printer.ask(ask).await else {
             return;
         };
+        let mut answer = AnswerSetting::new(id, answer);
+        if let Some(words) = words {
+            answer = answer.saying(words);
+        }
         if let Some(chat) = self.chat.running().await {
-            chat.send(AnswerSetting::new(id, answer)).await;
+            chat.send(answer).await;
         }
     }
 
