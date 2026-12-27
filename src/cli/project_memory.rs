@@ -40,15 +40,46 @@ pub(crate) fn note(told: &MemoryTold, program: &str) -> Option<String> {
 /// message they just sent.
 #[must_use]
 pub(crate) fn news(news: &MemoryNews) -> String {
+    said_of(
+        news.saved.len(),
+        news.changed.len(),
+        news.forgotten.len(),
+        0,
+    )
+}
+
+/// The same, from the changes as a chat keeps them, one on each line.
+#[must_use]
+pub(crate) fn changed(changes: &str) -> String {
+    let lines = |mark: &str| {
+        let lines = changes.lines();
+        lines.filter(|line| line.starts_with(mark)).count()
+    };
+    let more = changes.lines().rev().find_map(|line| {
+        let (more, _) = line.strip_prefix('(')?.split_once(" more not shown")?;
+        more.parse().ok()
+    });
+    said_of(
+        lines("- new: "),
+        lines("- now reads: "),
+        lines("- forgotten: "),
+        more.unwrap_or(0),
+    )
+}
+
+fn said_of(saved: usize, corrected: usize, forgotten: usize, more: usize) -> String {
     let mut what = Vec::new();
     for (n, done) in [
-        (news.saved.len(), "saved"),
-        (news.changed.len(), "corrected"),
-        (news.forgotten.len(), "forgotten"),
+        (saved, "saved"),
+        (corrected, "corrected"),
+        (forgotten, "forgotten"),
     ] {
         if n > 0 {
             what.push(format!("{n} {} {done}", facts(n)));
         }
+    }
+    if more > 0 {
+        what.push(format!("{more} more"));
     }
     format!(
         "Memory has changed: {}. The model is told with your message.",

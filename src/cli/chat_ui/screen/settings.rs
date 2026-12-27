@@ -90,14 +90,12 @@ impl Screen {
                 self.say(settings_view::refused_lines(&format!(
                     "`{named}` is not a setting. The settings are: {words}."
                 )));
-                self.settings_closed();
                 return;
             };
             // A value that is typed is typed in the box.
             if let Some(text) = settings_view::typed(entry) {
                 self.say(settings_view::about_lines(entry));
                 self.composer.set(&text);
-                self.settings_closed();
                 return;
             }
         }
@@ -148,7 +146,6 @@ impl Screen {
                 for line in settings_view::outcome_lines(done) {
                     self.print(Block::Note, line, 4);
                 }
-                self.settings_closed();
             }
         }
     }
@@ -173,17 +170,6 @@ impl Screen {
         self.effects.push(Effect::Settings(ask));
     }
 
-    /// Nothing of `/settings` is on screen any more: a message that
-    /// waited behind it can go.
-    fn settings_closed(&mut self) {
-        if self.settings.holds_the_box() || self.busy {
-            return;
-        }
-        if let Some(next) = self.queued.pop() {
-            self.submit(next.text.to_string());
-        }
-    }
-
     /// Gives a key to `/settings` when it is the one to take it. Returns
     /// whether it did.
     pub(super) fn settings_key(&mut self, key: KeyEvent) -> bool {
@@ -197,7 +183,6 @@ impl Screen {
                 Did::Stay => self.ask_for_models(),
                 Did::Close => {
                     self.settings.panel = None;
-                    self.settings_closed();
                 }
                 Did::Ask(ask) => {
                     self.settings.panel = None;
@@ -206,7 +191,6 @@ impl Screen {
                 Did::Type(text) => {
                     self.settings.panel = None;
                     self.composer.set(&text);
-                    self.settings_closed();
                 }
             }
             return true;
@@ -252,7 +236,6 @@ impl Screen {
         for line in settings_view::kept_lines(&pending) {
             self.print(Block::Note, line, 4);
         }
-        self.settings_closed();
     }
 }
 
@@ -352,31 +335,21 @@ mod tests {
     }
 
     #[test]
-    fn a_message_queued_behind_settings_waits_until_the_person_is_done() {
+    fn the_box_is_spoken_for_from_the_question_until_the_person_is_done() {
         let mut screen = screen();
-        let now = Instant::now();
-        // `/settings` is with the loop, and a message was typed behind it.
-        type_text(&mut screen, "/settings", now);
-        screen.key(press(KeyCode::Enter), now);
-        type_text(&mut screen, "next question", now);
-        screen.key(press(KeyCode::Enter), now);
-        screen.take_effects();
+        assert!(!screen.holds_the_box());
+        screen.settings_asked(Ask::Look { open: None });
+        assert!(screen.holds_the_box(), "the panel is coming");
+        screen.settings_shown(crate::cli::settings::keeper::tests::a_sheet(), None);
+        assert!(screen.holds_the_box());
+        screen.key(press(KeyCode::Esc), Instant::now());
+        assert!(!screen.holds_the_box());
 
         screen.settings_asked(Ask::Look { open: None });
-        screen.ready();
-        assert!(
-            !screen
-                .take_effects()
-                .iter()
-                .any(|effect| matches!(effect, Effect::Submit(_))),
-            "the message must not go while the panel is coming"
-        );
-        screen.settings_shown(crate::cli::settings::keeper::tests::a_sheet(), None);
-        screen.key(press(KeyCode::Esc), now);
-        assert!(screen
-            .take_effects()
-            .iter()
-            .any(|effect| matches!(effect, Effect::Submit(text) if text == "next question")));
+        screen.settings_outcome(&Outcome::Pending(pending()));
+        assert!(screen.holds_the_box(), "a change waits for its word");
+        screen.key(press(KeyCode::Esc), Instant::now());
+        assert!(!screen.holds_the_box());
     }
 
     #[test]
@@ -445,37 +418,6 @@ mod tests {
         assert!(printed(&effects)
             .iter()
             .any(|line| line.contains("approval  stays asks before changes")));
-    }
-
-    /// A command entered before the question went up waits in the queue
-    /// like a message, and goes once the person is done.
-    #[test]
-    fn a_command_queued_behind_a_pending_change_waits_for_the_answer() {
-        let mut screen = screen();
-        let now = Instant::now();
-        // The loop is busy asking the keeper when the command is entered.
-        screen.settings_asked(Ask::Look { open: None });
-        screen.busy = true;
-        type_text(&mut screen, "!touch made.txt", now);
-        screen.key(press(KeyCode::Enter), now);
-        screen.settings_outcome(&Outcome::Pending(pending()));
-        screen.ready();
-        let effects = screen.take_effects();
-        assert!(
-            !effects
-                .iter()
-                .any(|effect| matches!(effect, Effect::Submit(_))),
-            "{effects:?}"
-        );
-
-        screen.key(press(KeyCode::Esc), now);
-        let effects = screen.take_effects();
-        assert!(
-            effects
-                .iter()
-                .any(|effect| matches!(effect, Effect::Submit(text) if text == "!touch made.txt")),
-            "the command goes once the change is dropped: {effects:?}"
-        );
     }
 
     #[test]

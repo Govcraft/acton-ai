@@ -24,6 +24,8 @@ use std::path::PathBuf;
 use tokio::sync::watch;
 
 use acton_reactive::prelude::*;
+use futures::future::BoxFuture;
+use futures::FutureExt as _;
 use mti::prelude::*;
 
 use super::{ConversationSettings, Id, Keep, Live, Proposal, Sheet, Source, When};
@@ -40,6 +42,8 @@ use crate::config::{
 use crate::conversation::Conversation;
 use crate::facade::{AddModel, ModelAdded};
 use crate::memory::{OperationCompleted, SaveSessionSettings};
+use crate::session::choices::{ChoiceMade, ChooseForConversation};
+use crate::session::sessions::Session as OpenChat;
 use crate::types::SettingsTicket;
 
 /// Names one change that is waiting to be confirmed.
@@ -303,6 +307,9 @@ pub(crate) struct Reach {
     pub(crate) approvals: Option<Approvals>,
     /// The chat's conversation.
     pub(crate) conversation: Option<Conversation>,
+    /// The open chat, where the library runs it. It is told each choice
+    /// instead of the conversation, and keeps it with what is saved.
+    pub(crate) chat: Option<OpenChat>,
     /// What the conversation has chosen for itself, over the
     /// configuration: what it is on, how it samples, and what of that is
     /// kept with its session.
@@ -427,6 +434,13 @@ pub(crate) struct Attach {
     pub(crate) conversation: Conversation,
 }
 
+/// The chat's session, which is opened after its keeper for the same reason.
+/// It answers for the conversation from here on.
+#[acton_message]
+pub(crate) struct AttachChat {
+    pub(crate) chat: OpenChat,
+}
+
 /// What a step decided to do outside the keeper's own state.
 #[derive(Debug, Default)]
 struct Step {
@@ -443,6 +457,8 @@ struct Step {
     /// What the session is to remember from now on, when the change
     /// altered that. The inner `None` forgets everything.
     remember: Option<Option<String>>,
+    /// What an open chat is to be sent with from now on.
+    choose: Option<ChooseForConversation>,
     /// Whether a model proposed the change, which the configuration
     /// keeper is told when it is saved.
     by_model: bool,
@@ -847,6 +863,19 @@ impl Keeper {
             Some(Live::Temperature(value)) => Some(ConversationChoice::Temperature(*value)),
             Some(Live::Approval(_) | Live::Caps | Live::Limits) | None => None,
         };
+        let choose = self
+            .reach
+            .chat
+            .is_some()
+            .then_some(choice.clone())
+            .flatten();
+        let choose = choose.map(|choice| {
+            if own {
+                ChooseForConversation::new(choice)
+            } else {
+                ChooseForConversation::as_configured(choice)
+            }
+        });
         let changed = choice.is_some_and(|choice| {
             if own {
                 self.reach.own.keep(choice)
@@ -855,6 +884,8 @@ impl Keeper {
             }
         });
         let remember = (changed && self.reach.session.is_some()).then(|| self.reach.own.written());
+        // An open chat says itself when it could not.
+        let remembered = remember.is_some() || choose.is_some();
         let in_effect = live.is_some() || (!sheet.in_chat && proposal.when == When::AtOnce);
         let key = sheet
             .entry(proposal.id)
@@ -868,7 +899,7 @@ impl Keeper {
                 saved_to,
                 in_effect: live.is_some(),
                 mid_turn: matches!(live, Some(Live::Approval(_))),
-                remembered: own && live.is_some() && remember.is_some(),
+                remembered: own && live.is_some() && remembered,
                 note,
             })),
             live,
@@ -881,6 +912,7 @@ impl Keeper {
             confirm: None,
             by_model: false,
             remember,
+            choose,
         }
     }
 
@@ -1053,6 +1085,25 @@ impl Keeper {
             outcome: Some(outcome),
             announce,
             ..Step::default()
+        }
+    }
+
+    /// The open chat has answered for the choice it was told.
+    fn chosen(&mut self, made: &ChoiceMade) -> Step {
+        match made {
+            ChoiceMade::UntilClosed { why: Some(why) } => self.remembered(Some(why.clone())),
+            ChoiceMade::UntilClosed { why: None } => {
+                // It is saved nowhere, which the person knows of the chat.
+                if let Some((Outcome::Changed(changed), ..)) = &mut self.remembering {
+                    changed.remembered = false;
+                }
+                self.remembered(None)
+            }
+            ChoiceMade::Refused(why) => {
+                self.remembering = None;
+                Step::refused(format!("This chat did not take it: {why}."))
+            }
+            _ => self.remembered(None),
         }
     }
 }
@@ -1235,9 +1286,27 @@ fn finish(
     actor: &mut ManagedActor<Started, Keeper>,
     mut step: Step,
     reply: OutboundEnvelope,
-) -> impl std::future::Future<Output = ()> + Send + 'static {
+) -> BoxFuture<'static, ()> {
     let reach = actor.model.reach.clone();
     let broker = actor.broker().clone();
+    if let (Some(choice), Some(chat)) = (step.choose.take(), reach.chat.clone()) {
+        // The chat answers once it is kept, and a chat that does not is
+        // given up on as a store is.
+        if let Some(outcome) = step.outcome.take() {
+            actor.model.remembering = Some((outcome, step.announce.take(), reply));
+            actor.model.asked += 1;
+            let asked = actor.model.asked;
+            let _overdue = actor.handle().send_after(Overdue { asked }, STORE_WAIT);
+        }
+        let me = actor.handle().clone();
+        return async move {
+            if let Some(running) = chat.running().await {
+                let request = me.create_envelope(Some(running.reply_address()));
+                request.send(choice).await;
+            }
+        }
+        .boxed();
+    }
     let keeping = match (step.remember.take(), reach.session.clone()) {
         (Some(settings), Some(session)) => step.outcome.take().map(|outcome| {
             actor.model.remembering = Some((outcome, step.announce.take(), reply.clone()));
@@ -1298,6 +1367,7 @@ fn finish(
             broker.broadcast(changed).await;
         }
     }
+    .boxed()
 }
 
 /// Starts the keeper of `sheet`.
@@ -1475,6 +1545,21 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
         }
         let step = actor.model.wrote(&proposal, keep, ctx.message());
         Reply::pending(finish(actor, step, reply))
+    });
+    keeper.mutate_on::<ChoiceMade>(|actor, ctx| {
+        let Some(reply) = actor
+            .model
+            .remembering
+            .as_ref()
+            .map(|(.., reply)| reply.clone())
+        else {
+            return Reply::ready();
+        };
+        let step = actor.model.chosen(ctx.message());
+        Reply::pending(finish(actor, step, reply))
+    });
+    keeper.mutate_on_sync::<AttachChat>(|actor, ctx| {
+        actor.model.reach.chat = Some(ctx.message().chat.clone());
     });
     keeper.mutate_on::<OperationCompleted>(|actor, ctx| {
         let Some(reply) = actor
@@ -1681,6 +1766,7 @@ pub(crate) mod tests {
         let reach = Reach {
             approvals: Some(approvals.clone()),
             conversation: None,
+            chat: None,
             own: ConversationSettings::default(),
             config: Some(config_keeper(runtime, &file, &folder.join("locks")).await),
             session: None,
@@ -1742,6 +1828,7 @@ pub(crate) mod tests {
         let reach = Reach {
             approvals: Some(approvals),
             conversation: None,
+            chat: None,
             own: ConversationSettings::default(),
             config: Some(ConfigKeeper::spawn(runtime, kept).await),
             session: None,
@@ -2190,6 +2277,7 @@ pub(crate) mod tests {
         let reach = Reach {
             approvals: Some(approvals),
             conversation: None,
+            chat: None,
             own: ConversationSettings::default(),
             config: Some(config_keeper(runtime, &file, &folder.join("locks")).await),
             session: Some(Session {
@@ -2200,6 +2288,54 @@ pub(crate) mod tests {
             runtime: None,
         };
         (start(runtime, sheet, reach).await, store)
+    }
+
+    /// With an open chat, the chat is told each choice and keeps it. The
+    /// change is reported once it has answered.
+    #[tokio::test]
+    async fn an_open_chat_is_told_a_choice_and_keeps_it() {
+        use crate::session::open::OpenChat;
+        use crate::session::sessions::{OpenSession, Sessions};
+
+        let folder = tempfile::tempdir().expect("a folder");
+        let file = folder.path().join("config.toml");
+        std::fs::write(&file, FILE).expect("the person's file");
+        let ai = crate::facade::ActonAI::builder()
+            .app_name("keeper-of-an-open-chat")
+            .config_file(&file)
+            .apply_config(crate::config::from_str(FILE).expect("a configuration"))
+            .expect("it applies")
+            .launch()
+            .await
+            .expect("it launches");
+        let mut runtime = ai.runtime().clone();
+        let (other, store) = keeper_of_a_session(&mut runtime, folder.path(), "api").await;
+        other.stop().await.expect("only its store is wanted");
+        let opened = OpenChat::named("api").or_create().ask(&store).await;
+        let opened = opened.expect("it opens");
+        let conversation = opened.conversation(&ai).build().await;
+        let sessions = Sessions::start(&ai).await;
+        let chat = OpenSession::new(&ai, &conversation)
+            .saved_as(&opened, &store)
+            .ask(&sessions)
+            .await
+            .expect("a session");
+        let reach = Reach::default();
+        let keeper = start(&mut runtime, sheet_of(FILE, Some(&running())), reach).await;
+        keeper.send(AttachChat { chat: chat.clone() }).await;
+
+        let cooler = ask(&keeper, change("temperature", "0.2", Keep::ThisChat)).await;
+
+        let Outcome::Changed(changed) = cooler else {
+            panic!("a valid change: {cooler:?}");
+        };
+        assert!(changed.remembered && changed.in_effect, "{changed:?}");
+        assert_eq!(chat.view().settings.own.kept_temperature(), Some(0.2));
+        assert_eq!(
+            kept_by(&store).await.as_deref(),
+            Some(r#"{"temperature":0.2}"#)
+        );
+        ai.shutdown().await.expect("it stops");
     }
 
     async fn kept_by(store: &ActorHandle) -> Option<String> {
@@ -2223,6 +2359,7 @@ pub(crate) mod tests {
         let reach = Reach {
             approvals: None,
             conversation: None,
+            chat: None,
             own: ConversationSettings::default(),
             config: None,
             session: None,
@@ -2584,6 +2721,7 @@ pub(crate) mod tests {
         let reach = Reach {
             approvals: None,
             conversation: None,
+            chat: None,
             own: ConversationSettings::default(),
             config: Some(config_keeper(&mut runtime, &file, &folder.path().join("locks")).await),
             session: Some(Session {

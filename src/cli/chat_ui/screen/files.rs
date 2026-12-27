@@ -410,7 +410,7 @@ mod tests {
         let mut screen = screen();
         write(&mut screen, "go");
         press(&mut screen, KeyCode::Enter);
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         write(&mut screen, "see @a");
         screen.take_effects();
 
@@ -450,7 +450,6 @@ mod tests {
         found(&mut screen, files("a.rs", &[("a.rs", &[0])]));
         let sent = Effect::Submit("see @a.rs".to_string());
         assert!(screen.take_effects().contains(&sent));
-        screen.ready();
         screen.take_effects();
         press(&mut screen, KeyCode::Up);
         assert!(rows(&screen).contains(&"› see @a.rs".to_string()));
