@@ -354,7 +354,8 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
     6 tool results                                   7.6k
     total, counted by the provider                    33k
 
-  41% of the 81k tokens there is room for · request 4 of turn …9edd1r
+  the conversation takes 41% of the 81k tokens it has room for
+  request 4 of turn …9edd1r
   only the total is counted by the provider; the parts are estimates
 ```
 
@@ -364,6 +365,7 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
 - A chat started with tool history off keeps what you wrote and what the model answered, and none of a turn's tool work for the turns after it. Then a row says so: `tool results    of 3 earlier turns: answers only, tool history is off`. It is read from the turn's record, which states the setting the turn ran under. A record written before the setting was kept does not state it, and the row is then shown when the turn's first request carried no tool result.
 - `nothing` in a row means the loop took nothing of that kind from this turn.
 - The total is what the provider counted for the request, the part it read from its cache included. The parts are estimates made without the provider's tokenizer, so they do not add up to it.
+- The percentage is of the conversation alone, by the same estimates: the summary, the messages and the tool results, against the room that the instructions, the tool definitions and the reply leave them.
 - All of it is read from the turn's [record](#what-a-turn-took), so a chat you take up again shows it for its last turn, and nothing is shown when `record_chat` is off.
 
 ### The setup a turn was made with
