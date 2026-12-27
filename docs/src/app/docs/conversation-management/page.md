@@ -429,6 +429,38 @@ let tries = note::by_question(notes, note::questions(&said));
 - `read` gives `None` for a note it can't read, such as one in a newer format. Draw that turn from its messages.
 - A question that was tried again has one note for each try.
 
+### Let a saved chat go on from an earlier message
+
+A person who wants to ask something differently goes back to a message of theirs. Send `BranchSession` to the `MemoryStore`: the session goes on with the messages before that one, and what it had is kept as a chat of its own, with every message.
+
+```rust
+use acton_ai::memory::{BranchSession, SessionBranch};
+use acton_ai::types::ConversationId;
+
+// `keep` messages stay. The one after them is the user message gone back to.
+let conversation = ConversationId::new();
+let branch = SessionBranch::new("main", conversation.clone(), keep, holding, "main-before-1431")
+    .with_title("main, before 14:31")
+    .with_notes(turns_before)
+    .before_message(&asked);
+let branched = store.ask(BranchSession { branch }).await?.result?;
+
+// The next turn is saved here.
+let position = branched.session.message_count;
+```
+
+- Save every turn first. `holding` is how many messages you believe the store has. If it has another number, nothing is changed and the error's kind is `TurnOutOfPlace`.
+- The session keeps its name, settings, system prompt, title, project and scheduled entries. The old chat gets a copy of the settings, prompt and project, and the name you gave, or the first free one of `name-2`, `name-3` and so on.
+- Messages keep their times. A summary goes along with the messages it stands before. A position after which no user message stands is refused with `NoMessageToGoBackTo`.
+- The old chat is claimed for your store. Copy what else belongs to it, then let it go with `ReleaseSession`.
+- You can send the same request again when you got no answer. The store goes back once.
+
+`SessionInfo::set_aside` and `SessionSummary::set_aside` say that a chat was set aside: for which conversation, when, and before which message. While its `folded` is true, `OpenProjectSession` doesn't choose that chat, and a list can show it under the one that took its place. It counts like any other again when it gets a new turn, or when the chat that took its place is deleted.
+
+Deleting a chat doesn't delete the same words in the others. Ask with `AlsoIn` which other sessions hold some of the same messages, and tell the person before they confirm.
+
+Files the tools changed are not changed back.
+
 ---
 
 ## Context window management
