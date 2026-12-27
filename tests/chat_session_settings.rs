@@ -10,7 +10,9 @@ use acton_ai::config::conversation::{
     ConversationChoice, ConversationSettings, NotChosen, OpensOn,
 };
 use acton_ai::config::tool::{Asker, Proposable, ProposeSetting, SettingsTool};
-use acton_ai::config::{from_str, SettingSource};
+use acton_ai::config::{
+    from_str, Caller, ChangeSettings, SettingChange, SettingSource, SettingsOutcome,
+};
 use acton_ai::llm::{ReasoningEffort, SamplingParams};
 use acton_ai::memory::{InitMemoryStore, MemoryStore, PersistenceConfig};
 use acton_ai::prelude::*;
@@ -666,4 +668,74 @@ async fn a_chat_that_goes_back_keeps_what_was_chosen_for_it() {
     assert!(went.expect("it answers").goes_on().is_some());
     let settings = app.open().await.view().settings;
     assert_eq!(settings.provider, OpensOn::Chosen("other".to_string()));
+}
+
+/// Keeps the broker from handing anything on until the gate opens.
+#[acton_actor]
+struct Slow {
+    gate: Option<watch::Receiver<bool>>,
+}
+
+#[acton_message]
+struct Stone;
+
+/// Holds back every broadcast from here on, and returns what lets them go.
+async fn hold_the_broker(ai: &ActonAI) -> watch::Sender<bool> {
+    let (open, gate) = watch::channel(false);
+    let mut runtime = ai.runtime().clone();
+    let config = ActorConfig::new_with_name("slow")
+        .expect("a name")
+        .with_inbox_capacity(1);
+    let mut slow = runtime.new_actor_with_config::<Slow>(config);
+    slow.model.gate = Some(gate);
+    slow.mutate_on::<Stone>(|actor, _| {
+        let gate = actor.model.gate.clone();
+        Reply::pending(async move {
+            if let Some(mut gate) = gate {
+                let _ = gate.wait_for(|open| *open).await;
+            }
+        })
+    });
+    slow.handle().subscribe::<Stone>().await;
+    slow.start().await;
+    // One is in hand, one is in the mailbox, and the broker waits with the
+    // third.
+    for _ in 0..3 {
+        ai.runtime().broker().broadcast(Stone).await;
+    }
+    open
+}
+
+/// The keeper of the settings waits for the runtime to take a change. A
+/// choice for the chat goes by the list it can give meanwhile, and does not
+/// wait for the change.
+#[tokio::test]
+async fn a_choice_is_made_while_a_changed_setting_is_being_taken() {
+    let one = MockServer::start(vec![]).await;
+    let other = MockServer::start(vec![Round::text("I am large.")]).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let app = App::new(&two(&one, &other), &folder).await;
+    let session = app.open().await;
+    let _here = session.attend().await;
+    let gate = hold_the_broker(&app.ai).await;
+    let cooler = SettingChange::set(["providers", "one", "temperature"], 0.2);
+    let cooler = ChangeSettings::for_this_run([cooler], Caller::Person);
+    let mut changing = Box::pin(app.ai.change_settings(cooler));
+    assert!(futures::poll!(&mut changing).is_pending());
+    while app.ai.settings().await.expect("answered").revision == 0 {}
+
+    assert_eq!(
+        choose(&session, provider(&app.ai, "other")).await,
+        ChoiceMade::Kept
+    );
+    assert!(futures::poll!(&mut changing).is_pending(), "still waiting");
+
+    gate.send_replace(true);
+    let changed = changing.await.expect("answered");
+    assert!(
+        matches!(changed, SettingsOutcome::Changed { .. }),
+        "{changed:?}"
+    );
+    say(&session, "who are you?").await;
+    assert_eq!(answered(&session, 2).await.text.as_ref(), "I am large.");
 }
