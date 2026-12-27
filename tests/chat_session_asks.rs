@@ -238,8 +238,13 @@ async fn nobody_is_asked_when_nobody_is_there() {
 }
 
 #[tokio::test]
-async fn a_stop_takes_the_question_away() {
-    let app = App::new(vec![calls("call_1", "blue")]).await;
+async fn a_stop_takes_the_question_away_and_the_next_one_comes() {
+    let script = vec![
+        calls("call_1", "blue"),
+        calls("call_2", "red"),
+        Round::text("It is red."),
+    ];
+    let app = App::new(script).await;
     let session = app.open("main").await;
     let _here = session.attend().await;
     say(&session, "change it").await;
@@ -254,6 +259,14 @@ async fn a_stop_takes_the_question_away() {
     assert_eq!(last.ending, Ending::Stopped);
     assert_eq!(last.tools[0].consent, Consent::Unanswered);
     assert!(session.view().asked_calls.is_empty());
+
+    // The desk went on without an answer to the one that came down.
+    say(&session, "red then").await;
+    let next = asked(&session).await.ticket;
+    assert_ne!(next, ticket);
+    assert!(answer(&session, AnswerCall::new(next, Answer::Yes)).await);
+    let last = answered(&session, 4).await;
+    assert_eq!(last.tools[0].consent, Consent::Allowed);
 }
 
 #[tokio::test]
