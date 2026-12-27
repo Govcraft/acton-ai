@@ -30,7 +30,7 @@ use acton_ai::tools::builtins::WriteFileTool;
 use mock_llm::{MockServer, Round};
 use serde_json::json;
 use tokio::sync::{mpsc, Notify};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 /// Long enough for anything that is going to happen.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -313,7 +313,8 @@ async fn an_answer_the_person_left_is_told_of_when_the_chat_is_opened_again() {
 
 #[tokio::test]
 async fn a_stop_before_the_first_word_is_told_too() {
-    let late = Round::text("Never seen.").paced(PATIENCE);
+    // The first piece comes at once, so it has to be an empty one.
+    let late = Round::text_chunks(["", "Never seen."]).paced(PATIENCE);
     let place = Place::new(vec![late, Round::text("Four.")]).await;
     let session = place.open().await;
     say(&session, "write a story").await;
@@ -322,6 +323,13 @@ async fn a_stop_before_the_first_word_is_told_too() {
         turn.is_some_and(|turn| turn.step == Step::Thinking)
     };
     let row = once(&session, asked).await.turn.expect("it runs").row;
+    // Until the question has left, the slow answer would go to the next one.
+    let left = async {
+        while place.server.request_count() == 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(PATIENCE, left).await.expect("the question leaves");
     chat(&session).await.send(Stop { row }).await;
     once(&session, |view| at_rest(view) && view.rows.len() == 2).await;
 

@@ -1,0 +1,328 @@
+//! A plan first: Shift+Tab and `/plan`, the plan the model shows, and what
+//! can be said to it.
+//!
+//! What holds the model back is the approval desk's
+//! [guard](crate::approval::desk::Guard), which the chat's session keeps.
+//! Here are its keys and its words.
+
+use std::time::Instant;
+
+use super::{Block, Choice, Effect, Line, Markdown, Piece, Running, Screen, Tone, NOTICE};
+use crate::approval::desk::{Answer, Guard};
+use crate::approval::make_safe;
+use crate::cli::chat_ui::slash::{self, SlashAction};
+use crate::cli::chat_ui::text::truncate;
+use crate::session::view::View;
+use crate::tools::present_plan;
+
+/// What `/go` sends.
+pub(in crate::cli::chat_ui) const GO_AHEAD: &str = "Go ahead with the plan.";
+
+/// Said where there is no plan to say yes to.
+pub(in crate::cli::chat_ui) const NO_PLAN: &str =
+    "There is no plan to go ahead with. Shift+Tab or /plan asks for one.";
+
+/// Said when nothing here can hold a call back.
+pub(in crate::cli::chat_ui) const NOT_HELD: &str =
+    "This chat can't hold the model to a plan first.";
+
+/// How the chat stands with plans.
+#[derive(Debug, Default)]
+pub(super) struct PlanFirst {
+    guard: Guard,
+    /// Whether the last answer is where the plan is.
+    in_answer: bool,
+}
+
+impl PlanFirst {
+    /// What the status row says instead of how calls are held back
+    /// otherwise.
+    pub(super) const fn word(&self) -> Option<&'static str> {
+        match self.guard {
+            Guard::PlanFirst => Some("plan first"),
+            Guard::EachChange => Some("asks before each change"),
+            Guard::Nothing => None,
+        }
+    }
+
+    /// One quiet line under an answer that is a plan.
+    pub(super) fn row(&self, room: usize) -> Option<Line> {
+        let said = "  /go does it · /go ask asks before each change · or say what to change";
+        self.in_answer.then(|| Line::dim(truncate(said, room)))
+    }
+}
+
+/// The keys under the plan, or the answer that a key gave.
+pub(super) fn choices(saying: bool, chosen: Option<Choice>, room: usize) -> Line {
+    let lead = Line::plain("  ");
+    if saying {
+        return lead
+            .with(Tone::Busy, "?")
+            .with(Tone::Plain, " What should be different?   ")
+            .with(Tone::Accent, "enter")
+            .with(Tone::Plain, " tells the model   ")
+            .with(Tone::Accent, "esc")
+            .with(Tone::Plain, " back");
+    }
+    let lead = lead
+        .with(Tone::Busy, "?")
+        .with(Tone::Plain, " Go ahead?   ");
+    if let Some(choice) = chosen {
+        return lead.with(
+            Tone::Accent,
+            match choice {
+                Choice::Answer(Answer::Yes) => "yes",
+                Choice::Answer(Answer::Always) => "yes, ask before each change",
+                Choice::Answer(Answer::No) | Choice::Later => "no",
+            },
+        );
+    }
+    let row = |each: &'static str, tab: &'static str| {
+        lead.clone()
+            .with(Tone::Accent, "y")
+            .with(Tone::Plain, " yes   ")
+            .with(Tone::Accent, "a")
+            .with(Tone::Plain, each)
+            .with(Tone::Accent, "n")
+            .with(Tone::Plain, " no   ")
+            .with(Tone::Accent, "tab")
+            .with(Tone::Plain, tab)
+    };
+    let long = row(" yes, ask before each change   ", " say what to change");
+    if long.width() <= room {
+        long
+    } else {
+        row(" ask each time   ", " change")
+    }
+}
+
+/// What the chat's lines say of the answer.
+pub(super) const fn outcome(answer: Answer) -> &'static str {
+    match answer {
+        Answer::Yes => "go ahead",
+        Answer::Always => "go ahead, and ask before each change",
+        Answer::No => "not like this",
+    }
+}
+
+impl Screen {
+    pub(super) fn seen_plan(&mut self, view: &View) {
+        self.plan_first.guard = view.guard;
+        self.plan_first.in_answer = view.plan_in_answer();
+    }
+
+    /// Shift+Tab: a plan first, or no longer.
+    pub(super) fn turn_plan_over(&mut self) {
+        let guard = match self.plan_first.guard {
+            Guard::Nothing => Guard::PlanFirst,
+            _ => Guard::Nothing,
+        };
+        self.guard(guard);
+    }
+
+    /// The next key counts from what was asked for, not from when the chat
+    /// says that it is so.
+    fn guard(&mut self, guard: Guard) {
+        self.plan_first.guard = guard;
+        self.plan_first.in_answer &= guard == Guard::PlanFirst;
+        self.effects.push(Effect::Guard(guard));
+    }
+
+    /// The chat did not take it.
+    pub(crate) fn not_guarded(&mut self, now: Instant) {
+        self.plan_first = PlanFirst::default();
+        self.notice = Some((NOT_HELD.to_string(), now + NOTICE));
+    }
+
+    /// Does `text` when it is about a plan. Returns what is to be sent to
+    /// the model, which can be nothing, or `None` when it is about
+    /// something else.
+    pub(super) fn does_plan(&mut self, text: &str, at: Instant) -> Option<Option<String>> {
+        match slash::parse(text.trim()) {
+            SlashAction::Plan("") => {
+                self.turn_plan_over();
+                Some(None)
+            }
+            SlashAction::Plan(message) => {
+                self.guard(Guard::PlanFirst);
+                Some(Some(message.to_string()))
+            }
+            SlashAction::Go(how) => {
+                let guard = match how {
+                    "" => Guard::Nothing,
+                    "ask" => Guard::EachChange,
+                    _ => {
+                        self.notice = Some((slash::GO_USAGE.to_string(), at + NOTICE));
+                        return Some(None);
+                    }
+                };
+                if self.busy || self.plan_first.guard != Guard::PlanFirst {
+                    self.notice = Some((NO_PLAN.to_string(), at + NOTICE));
+                    return Some(None);
+                }
+                self.guard(guard);
+                Some(Some(GO_AHEAD.to_string()))
+            }
+            _ => None,
+        }
+    }
+
+    /// The call that shows the plan is over. Returns whether there is
+    /// nothing more to say of it: the plan and the answer to it are on the
+    /// screen, or are now, when nobody was asked about it.
+    pub(super) fn plan_finished(&mut self, went_well: bool, call: Option<&Running>) -> bool {
+        let Some(call) = call else { return false };
+        if call.seen {
+            return true;
+        }
+        let plan = present_plan::read(&call.args).ok();
+        let Some(plan) = plan.filter(|_| went_well) else {
+            return false;
+        };
+        let head = Line::plain("  ").with(Tone::Strong, "The plan");
+        self.print(Block::Tool, head, 6);
+        for row in self.plan_rows(plan) {
+            self.print(Block::Tool, row, 6);
+        }
+        true
+    }
+
+    /// The plan as the model wrote it, drawn like an answer.
+    pub(super) fn plan_rows(&self, plan: &str) -> Vec<Line> {
+        let room = self.answer_room().saturating_sub(4).max(1);
+        let mut markdown: Markdown = self.markdown.anew();
+        let safe = make_safe(plan.trim());
+        let mut pieces: Vec<Piece> = Vec::new();
+        for line in safe.lines() {
+            pieces.extend(markdown.line(line, room));
+        }
+        pieces.extend(markdown.finish(room));
+        let mut rows = Vec::new();
+        for piece in pieces {
+            match piece {
+                Piece::Blank => rows.push(Line::new()),
+                Piece::Text { line, hang, fitted } => {
+                    let mut row = Line::plain("      ");
+                    row.0.extend(line.0);
+                    if fitted {
+                        rows.push(row);
+                    } else {
+                        rows.extend(row.wrap_with_indent(room + 6, hang + 6));
+                    }
+                }
+            }
+        }
+        rows
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::KeyCode;
+    use std::time::Duration;
+
+    use super::super::tests::{asked_call, press, printed, screen, shown, status, type_text};
+    use super::*;
+    use crate::approval::refusal;
+    use crate::tools::present_plan::PRESENT_PLAN_TOOL;
+    use crate::types::TurnId;
+
+    fn guards_and_messages(screen: &mut Screen) -> (Vec<Guard>, Vec<String>) {
+        let (mut guards, mut sent) = (Vec::new(), Vec::new());
+        for effect in screen.take_effects() {
+            match effect {
+                Effect::Guard(guard) => guards.push(guard),
+                Effect::Submit(text) => sent.push(text),
+                _ => {}
+            }
+        }
+        (guards, sent)
+    }
+
+    fn enter(screen: &mut Screen, text: &str) -> (Vec<Guard>, Vec<String>) {
+        let later = Instant::now() + Duration::from_secs(1);
+        type_text(screen, text, Instant::now());
+        screen.key(press(KeyCode::Enter), later);
+        guards_and_messages(screen)
+    }
+
+    #[test]
+    fn shift_tab_and_the_command_ask_for_a_plan_and_take_it_back() {
+        let mut screen = screen();
+        type_text(&mut screen, "a draft", Instant::now());
+        screen.key(press(KeyCode::BackTab), Instant::now());
+        assert!(status(&screen, Instant::now()).contains("plan first"));
+        screen.key(press(KeyCode::BackTab), Instant::now());
+        assert!(!status(&screen, Instant::now()).contains("plan first"));
+        let both = vec![Guard::PlanFirst, Guard::Nothing];
+        assert_eq!(guards_and_messages(&mut screen), (both, vec![]));
+        assert_eq!(screen.composer.text(), "a draft");
+        screen.composer.clear();
+
+        assert_eq!(enter(&mut screen, "/go").1, [""; 0]);
+        assert!(shown(&screen, Instant::now())
+            .join("\n")
+            .contains("no plan to go ahead"));
+        assert_eq!(
+            enter(&mut screen, "/plan"),
+            (vec![Guard::PlanFirst], vec![])
+        );
+        let said = enter(&mut screen, "/plan add a cache");
+        assert_eq!(
+            said,
+            (vec![Guard::PlanFirst], vec!["add a cache".to_string()])
+        );
+        let said = enter(&mut screen, "/go ask");
+        assert_eq!(said, (vec![Guard::EachChange], vec![GO_AHEAD.to_string()]));
+        assert!(status(&screen, Instant::now()).contains("asks before each change"));
+        screen.key(press(KeyCode::BackTab), Instant::now());
+        assert_eq!(guards_and_messages(&mut screen).0, [Guard::Nothing]);
+    }
+
+    #[test]
+    fn the_plan_is_shown_whole_and_a_key_says_go_ahead() {
+        let start = Instant::now();
+        let mut plan = asked_call(7, PRESENT_PLAN_TOOL, TurnId::new());
+        let steps: Vec<String> = (1..60).map(|n| format!("- step **{n}**\u{202e}")).collect();
+        plan.arguments = serde_json::json!({ "plan": steps.join("\n") }).into();
+        for (key, answer, guard) in [
+            ('y', Answer::Yes, vec![]),
+            ('a', Answer::Yes, vec![Guard::EachChange]),
+            ('n', Answer::No, vec![]),
+        ] {
+            let mut screen = screen();
+            screen.asked(&plan, start);
+            let text = printed(&screen.take_effects()).join("\n");
+            assert!(
+                text.contains("step 1\u{fffd}") && text.contains("step 59"),
+                "{text}"
+            );
+            assert!(!text.contains("**") && !text.contains('\u{202e}'), "{text}");
+            assert!(shown(&screen, start).join("\n").contains("Go ahead?"));
+            let mut now = start + Duration::from_secs(2);
+            screen.key(press(KeyCode::Char(key)), now);
+            for _ in 0..40 {
+                now += Duration::from_millis(100);
+                screen.tick(now);
+            }
+            let effects = screen.take_effects();
+            let guards = effects.iter().filter_map(|effect| match effect {
+                Effect::Guard(guard) => Some(*guard),
+                _ => None,
+            });
+            assert_eq!(guards.collect::<Vec<_>>(), guard);
+            let answers = effects.iter().filter_map(|effect| match effect {
+                Effect::Answer { ticket, answer, .. } => Some((*ticket, *answer)),
+                _ => None,
+            });
+            assert_eq!(answers.collect::<Vec<_>>(), [(7, answer)]);
+        }
+    }
+
+    #[test]
+    fn a_call_refused_before_the_plan_is_known_by_the_start_of_its_reason() {
+        let reason = refusal::plan_first("write_file");
+        assert!(refusal::is_plan_first(&reason[..100]));
+        assert!(!refusal::is_plan_first(&refusal::by_mode("write_file")));
+    }
+}

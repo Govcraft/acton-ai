@@ -94,6 +94,11 @@ impl Markdown {
         }
     }
 
+    /// One for another text, styled or not as this one is.
+    pub(crate) fn anew(&self) -> Self {
+        Self::new(self.styled)
+    }
+
     /// A finished line of the answer. `room` is how wide a row may be.
     pub(crate) fn line(&mut self, raw: &str, room: usize) -> Vec<Piece> {
         if !self.styled {

@@ -28,7 +28,7 @@ use super::sessions::SessionOver;
 use super::took;
 use super::view::{EndedTurn, View};
 use crate::accounting::UsageSnapshot;
-use crate::approval::desk::{Answered, CallAnswered};
+use crate::approval::desk::{Answered, CallAnswered, Guard, GuardChanged};
 use crate::config::tool::PersonSpoke;
 use crate::config::{ConfigChanged, ConfigReloaded};
 use crate::conversation::{
@@ -48,6 +48,7 @@ use crate::shell::{
     RunCommand, StopCommand,
 };
 use crate::stream::CollectedResponse;
+use crate::tools::present_plan::PLAN_NOTE;
 use crate::types::{CommandId, ConversationId, MessageId, TurnId};
 use acton_reactive::prelude::*;
 use futures::future::BoxFuture;
@@ -621,6 +622,7 @@ pub(super) fn configure(
     chat.model.rules = rules;
     chat.model.choices = Choices::resumed(setup.view.borrow().settings.clone());
     chat.model.carried = setup.carried.borrow().clone();
+    chat.model.asking_person.guard = setup.view.borrow().guard;
     chat.model.setup = Some(Arc::clone(setup));
 
     from_a_front_end(chat);
@@ -635,6 +637,7 @@ pub(super) fn configure(
         let me = actor.handle().clone();
         Reply::pending(async move {
             me.subscribe::<CallAnswered>().await;
+            me.subscribe::<GuardChanged>().await;
             me.subscribe::<ConfigChanged>().await;
             me.subscribe::<ConfigReloaded>().await;
             me.subscribe::<ProvidersChanged>().await;
@@ -1086,6 +1089,7 @@ impl ChatSession {
         View {
             settings: self.choices.view(self.rules.holds_what_waits()),
             last_turn: self.carried.last.clone(),
+            guard: self.asking_person.guard,
             ..self.rules.view()
         }
     }
@@ -1276,6 +1280,16 @@ fn ask(actor: &mut Chat, turn: TurnId, said: &Question, again: bool, doing: &mut
     let again = ledger.asks(&history, &meanwhile, &question, again);
     if again {
         options = options.again();
+    }
+    // One that is asked again stands at the end of the history already, so
+    // no note may follow it. The model was told then, or hears it from the
+    // first call that is refused.
+    if actor.model.asking_person.guard == Guard::PlanFirst && !again {
+        actor.model.rules.apply(Event::Told {
+            note: Arc::from(PLAN_NOTE),
+        });
+        let conversation = setup.conversation.clone();
+        doing.then(async move { conversation.note(PLAN_NOTE).await });
     }
     actor.model.carried.asked_of = actor.model.choices.answers(&setup.ai);
     // Another try starts from the question.
@@ -1718,6 +1732,14 @@ pub(super) fn close(actor: &mut Chat, doing: &mut Doing) {
     }
     actor.model.saving = None;
     actor.model.working = None;
+    if actor.model.asking_person.guard != Guard::Nothing {
+        let setup = Arc::clone(&setup);
+        doing.then(async move {
+            if let Some(desk) = setup.ai.approvals() {
+                desk.guard(setup.conversation.id(), Guard::Nothing).await;
+            }
+        });
+    }
     actor.model.asking_person = asked::Asking::default();
     let view = actor.model.view();
     let askers = std::mem::take(&mut actor.model.closing);

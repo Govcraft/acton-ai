@@ -104,7 +104,8 @@ impl DecidedCall {
     #[must_use]
     pub const fn verdict(&self) -> Verdict {
         use DecidedBy::{
-            Declined, Listed, Mode, Person, PersonAlways, Program, ReadOnly, TooLong, Unanswered,
+            Declined, Listed, Mode, Person, PersonAlways, PlanFirst, Program, ReadOnly, TooLong,
+            Unanswered,
         };
         match (self.decided_by, self.ran) {
             (Some(Person), true) => Verdict::AllowedByPerson,
@@ -115,6 +116,7 @@ impl DecidedCall {
             (Some(Unanswered), false) => Verdict::RefusedUnanswered,
             (Some(Mode), false) => Verdict::RefusedByMode,
             (Some(TooLong), false) => Verdict::RefusedTooLong,
+            (Some(PlanFirst), false) => Verdict::RefusedBeforeThePlan,
             _ => self.by_the_policy(),
         }
     }
@@ -166,6 +168,9 @@ pub enum Verdict {
     RefusedByMode,
     /// It was too long for a person to read before a yes.
     RefusedTooLong,
+    /// It would have changed something before the person had read the plan
+    /// they asked for.
+    RefusedBeforeThePlan,
     /// A rule of the tool policy refused it.
     RefusedByRules,
     /// There is an allowlist, and the tool is not on it.

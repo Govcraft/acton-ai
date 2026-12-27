@@ -212,6 +212,7 @@ impl Screen {
     ) -> bool {
         let Latest { view, said, over } = latest;
         self.chats.seen(view);
+        self.seen_plan(view);
         self.seen_errand_over(view, did);
         if !self.seen_command_over(view, now) {
             return false;
@@ -246,7 +247,8 @@ impl Screen {
                     let line = Line::dim(format!("  {}", project_memory::changed(changes)));
                     self.say(vec![line]);
                 }
-                // The app says no other notes in this chat.
+                // The status row says that a plan comes first, and the app
+                // says no other notes in this chat.
                 What::Noted(_) => {}
             }
             self.chat.rows.insert(row.id.clone());

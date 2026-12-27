@@ -26,9 +26,9 @@ pub mod desk;
 
 use crate::conversation::EXIT_CONVERSATION_TOOL;
 use crate::extract::STRUCTURED_OUTPUT_TOOL;
-use crate::memory::MEMORY_SEARCH_TOOL;
+use crate::memory::{MEMORY_FORGET_TOOL, MEMORY_SAVE_TOOL, MEMORY_SEARCH_TOOL, MEMORY_UPDATE_TOOL};
 use crate::policy::ToolInvocation;
-use crate::tools::builtins::GET_CONTEXT_REMAINING_TOOL;
+use crate::tools::builtins::{EDIT_FILE_TOOL, GET_CONTEXT_REMAINING_TOOL, WRITE_FILE_TOOL};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -78,6 +78,19 @@ pub const SETTINGS_TOOL: &str = "acton_settings";
 #[must_use]
 pub fn needs_approval(tool_name: &str) -> bool {
     !READ_ONLY_TOOLS.contains(&tool_name)
+}
+
+/// Whether a tool is known to change files or what later chats are told. In
+/// a conversation where the [plan comes first](desk::Guard::PlanFirst)
+/// such a call is refused, and nobody is asked.
+pub(crate) fn is_known_to_change(tool_name: &str, arguments: &serde_json::Value) -> bool {
+    match tool_name {
+        WRITE_FILE_TOOL | EDIT_FILE_TOOL => true,
+        MEMORY_SAVE_TOOL | MEMORY_UPDATE_TOOL | MEMORY_FORGET_TOOL => true,
+        // The tool also reads.
+        SETTINGS_TOOL => arguments.get("propose").is_some_and(|it| !it.is_null()),
+        _ => false,
+    }
 }
 
 /// What the model is told when a call does not run.
@@ -155,6 +168,21 @@ pub mod refusal {
         format!("`{tool}`{BY_MODE}")
     }
 
+    /// The person wants to read a plan before anything is changed.
+    #[must_use]
+    pub fn plan_first(tool: &str) -> String {
+        format!("`{tool}`{PLAN_FIRST}")
+    }
+
+    /// Whether this is what a model is told when its call was refused
+    /// because the person wants to read a plan first. The start of it is
+    /// enough.
+    #[must_use]
+    pub fn is_plan_first(reason: &str) -> bool {
+        let start = PLAN_FIRST.split_once(" before ").map(|(start, _)| start);
+        start.is_some_and(|start| reason.contains(start))
+    }
+
     /// The call needs a yes, and whoever gives it is not there now. That
     /// is not a no: the person was not asked, or went away first.
     #[must_use]
@@ -192,6 +220,7 @@ pub mod refusal {
             DECLINED_ALREADY,
             NOT_APPROVED,
             BY_MODE,
+            PLAN_FIRST,
             UNANSWERED,
             UNAVAILABLE,
             TOO_LONG,
@@ -217,6 +246,12 @@ pub mod refusal {
     const BY_MODE: &str = " did not run: the approval mode refuses every tool that can change \
         something. Do not retry it while that is so. Continue without it, or say what you could \
         not do.";
+
+    const PLAN_FIRST: &str = " did not run and changed nothing: the person wants to read a plan \
+        before anything is changed. Do not retry it now, and do not make the change another \
+        way. Look around with the tools that only read. Then show them your plan with \
+        `present_plan`, or write it as your answer if you have no such tool, and wait for \
+        their yes.";
 
     const UNANSWERED: &str = " needs a yes and nobody is there to give one, so it did not run. \
         The person did not decline it. Do not retry it now. Continue without it, or say what \

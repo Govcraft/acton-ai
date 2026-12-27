@@ -20,7 +20,7 @@ use super::view::{
     Retry, RunningCommand, RunningErrand, RunningTurn, Step, Unsaved, View, Without,
 };
 use crate::agreements::FileShown;
-use crate::approval::desk::{Answer as Answers, DecidedBy};
+use crate::approval::desk::{Answer as Answers, DecidedBy, Guard};
 use crate::clock::EventTime;
 use crate::config::tool::ProposeSetting;
 use crate::input::{Goes, MessageQueue, Waiting};
@@ -173,6 +173,12 @@ pub enum Event {
         memory: Option<MemoryChanges>,
         /// What it goes without.
         without: Vec<Without>,
+    },
+    /// The model is told something with the last question. It becomes a row
+    /// before the question, where the history has it too.
+    Told {
+        /// What.
+        note: Arc<str>,
     },
     /// A tool returned, failed, or was refused.
     ToolEnded {
@@ -737,7 +743,8 @@ impl Rules {
     }
 
     /// What a front end draws. The rules know nothing of the chat's
-    /// [settings](View::settings) and leave them as they are by default.
+    /// [settings](View::settings) or its [guard](View::guard), and leave
+    /// them as they are by default.
     #[must_use]
     pub fn view(&self) -> View {
         let (turn, command) = match &self.running {
@@ -762,6 +769,7 @@ impl Rules {
             last_turn: None,
             unsaved: self.unsaved.clone(),
             settings: ChatSettings::default(),
+            guard: Guard::default(),
             going_back: self.going_back != GoingBack::No,
             closing: self.closing != Closing::Open,
         }
@@ -916,9 +924,12 @@ impl Rules {
                 if self.live(&turn).is_some() {
                     self.asked_files = Arc::default();
                     self.went_without = Arc::from(without);
-                    self.told_of_memory(memory);
+                    if let Some(changes) = memory {
+                        self.told(What::MemoryChanged(changes));
+                    }
                 }
             }
+            Event::Told { note } => self.told(What::Noted(note)),
             Event::FilesAsked { turn, files, at } => {
                 if let Some(live) = self.at_work(&turn) {
                     live.since = at;
@@ -1447,13 +1458,12 @@ impl Rules {
         Some(Effect::Close)
     }
 
-    /// Puts what the model hears of memory before the last question.
-    fn told_of_memory(&mut self, changes: Option<MemoryChanges>) {
-        let Some(changes) = changes else { return };
+    /// Puts what the model hears with the last question before it.
+    fn told(&mut self, what: What) {
         let mut rows = self.rows.to_vec();
         let question = |row: &Row| matches!(row.what, What::Question(_));
         let at = rows.iter().rposition(question).unwrap_or(rows.len());
-        rows.insert(at, Row::new(What::MemoryChanged(changes)));
+        rows.insert(at, Row::new(what));
         self.rows = Arc::from(rows);
     }
 
