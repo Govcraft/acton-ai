@@ -19,7 +19,7 @@ pub struct ListedChat {
     pub open: OpenIn,
 }
 
-/// Whether a chat can be found by its name. See [`ListedChat::is_found`].
+/// Whether a chat can be found by its name. See [`SessionSummary::is_found`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FindByName {
     /// It can: the list shows the name.
@@ -30,18 +30,26 @@ pub enum FindByName {
 }
 
 impl ListedChat {
+    /// Whether a person who types `words` to find a chat means this one. See
+    /// [`SessionSummary::is_found`].
+    #[must_use]
+    pub fn is_found(&self, words: &str, by_name: FindByName) -> bool {
+        self.session.is_found(words, by_name)
+    }
+}
+
+impl SessionSummary {
     /// Whether a person who types `words` to find a chat means this one:
     /// each of the words is in its title, in the start of its first or its
     /// last question, or in its name, in any order. Upper and lower case
     /// count the same, and no words find every chat.
     #[must_use]
     pub fn is_found(&self, words: &str, by_name: FindByName) -> bool {
-        let session = &self.session;
-        let name = (by_name == FindByName::Yes).then_some(&session.name);
+        let name = (by_name == FindByName::Yes).then_some(&self.name);
         let texts = [
-            session.title.as_ref(),
-            session.latest.as_ref(),
-            session.opening.as_ref(),
+            self.title.as_ref(),
+            self.latest.as_ref(),
+            self.opening.as_ref(),
             name,
         ];
         let texts: Vec<_> = texts

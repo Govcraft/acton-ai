@@ -877,7 +877,7 @@ let ready = files.ask(PrepareMessage::new(text)).await?;
 conversation.send(ready.content).await?;
 ```
 
-- **`Picker`** is the open list without its looks: when it opens and closes, which match is chosen, and what a pick changes. Say `typed` when the person types, and `moved` when the cursor moves or the text changes another way, such as an earlier message put back. A pick made before its answer is here waits for it, and `found` returns it. `mention_at` is there for a front end with rules of its own.
+- **`Picker`** is the open list without its looks: when it opens and closes, which match is chosen, and what a pick changes. Say `typed` when the person types, and `moved` when the cursor moves or the text changes another way, such as an earlier message put back. A pick made before its answer is here waits for it, and `found` returns it. `mention_at` is there for a front end with rules of its own, and `mentions_in` finds every name in a finished text, as for a draft that moves to another folder.
 - **A match** has `shown`, which is safe to draw, and `insert`, which replaces the mention's `range`: `@src/main.rs`, or `@"my notes.md"` for a name with a space. `letters` says which characters of `shown` matched.
 - **A folder's `insert`** ends in `/` with no closing quote. Ask again after putting it in, and the list shows what is inside. After a file, close the list and add a space.
 - **Only the newest question is answered.** The answer comes again while the first walk finds more. `coverage` says whether the walk is going, is done, or stopped at its limit of 200,000 entries or 10 seconds.
