@@ -47,6 +47,7 @@ mod chats;
 mod drops;
 mod files;
 mod reopened;
+mod search;
 mod seen;
 mod settings;
 
@@ -197,6 +198,9 @@ pub(crate) enum Effect {
     UndoGoingBack(TurnId),
     /// They want another chat.
     Chats(ForChats),
+    /// They search what they sent: the messages of the other chats are
+    /// wanted, under this number.
+    Search(u64),
     /// Something for whoever lists the project's files.
     Files(Looking),
     /// A paste for them to read: it may be a picture that was dropped.
@@ -502,6 +506,7 @@ pub(crate) struct Screen {
     back: back::Back,
     /// `/sessions` and `/new`: the change to another chat.
     chats: chats::Chats,
+    searching: search::Searching,
     /// How many calls of this turn the person said yes to when asked.
     approved: usize,
     /// What the turn's record adds to the line under it.
@@ -575,6 +580,7 @@ impl Screen {
             settings: settings::Settings::default(),
             back: back::Back::default(),
             chats: chats::Chats::default(),
+            searching: search::Searching::default(),
             approved: 0,
             brief: None,
             failure: Vec::new(),
@@ -1644,6 +1650,7 @@ impl Screen {
         } else if self.asking.is_empty() && self.viewer.is_none() {
             self.settings.pasted(text);
             self.chats.pasted(text);
+            self.searching.pasted(text);
         }
     }
 
@@ -1654,6 +1661,7 @@ impl Screen {
             && !self.settings.panel_is_open()
             && !self.back.holds_the_box()
             && !self.chats.holds_the_box()
+            && !self.searching.is_on()
     }
 
     /// A key was pressed. `at` is when it was read from the terminal.
@@ -1767,6 +1775,11 @@ impl Screen {
         }
 
         if self.settings_key(key) || self.back_key(key, at) || self.chats_key(key) {
+            return;
+        }
+        if self.search_key(key) {
+            self.quit_armed = None;
+            self.back.disarm();
             return;
         }
         if key.code != KeyCode::Esc {
@@ -2515,11 +2528,14 @@ impl Screen {
         let input_at = rows.len();
         rows.extend(input);
         rows.push(rule);
-        let typed = if self.is_saying() {
+        let searches = self.searching.words_row(room);
+        let searches = searches.filter(|_| self.asking.is_empty());
+        let typed = if self.is_saying() || searches.is_some() {
             ""
         } else {
             self.composer.text()
         };
+        rows.extend(searches.map(|(row, _)| row));
         for (name, what) in slash::completions(typed) {
             rows.push(
                 Line::plain("  ")
@@ -2603,6 +2619,15 @@ impl Screen {
         let row = self.chats.box_row(inner);
         if let Some(row) = row.filter(|_| self.asking.is_empty()) {
             return (vec![row], (0, 2));
+        }
+        if self.asking.is_empty() {
+            let height = self.height;
+            if let Some(rows) = self.searching.box_rows(inner, height) {
+                // What is typed stands under the box, below its rule.
+                let caret = self.searching.words_row(room).map_or(0, |(_, at)| at);
+                let below = rows.len() + 1;
+                return (rows, (below, caret));
+            }
         }
         if self.composer.is_empty() {
             let hint = if self.is_saying() {

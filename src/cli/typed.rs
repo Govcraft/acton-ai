@@ -16,7 +16,7 @@ use acton_reactive::prelude::*;
 
 use crate::cli::runtime::CliRuntime;
 use crate::input::typed::file_of;
-use crate::input::{KeepTyped, OpenTyped, TypedMessages};
+use crate::input::{KeepTyped, OpenTyped, ReadTyped, TypedMessages};
 use crate::record::ChatFiles;
 use crate::types::ConversationId;
 
@@ -69,6 +69,21 @@ impl ChatTyped {
         self.keeper
             .send(KeepTyped::new(self.conversation.clone(), text))
             .await;
+    }
+
+    /// Whether it keeps what is typed in this conversation.
+    pub(crate) fn is_of(&self, conversation: &ConversationId) -> bool {
+        self.conversation == *conversation
+    }
+
+    /// What was typed in other conversations. Nothing when it cannot be
+    /// read.
+    pub(crate) async fn of_others(
+        &self,
+        others: Vec<ConversationId>,
+    ) -> Vec<(ConversationId, Vec<String>)> {
+        let read = self.keeper.ask(ReadTyped::new(others)).await;
+        read.map(|read| read.typed).unwrap_or_default()
     }
 
     /// Ends it, once what was typed is on the disk.

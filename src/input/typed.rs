@@ -80,6 +80,27 @@ impl KeepTyped {
     }
 }
 
+/// Asks for what was typed in several conversations, to search in it.
+/// Nothing is made or changed. Answered with [`TypedRead`].
+#[acton_message]
+#[non_exhaustive]
+pub struct ReadTyped {
+    /// The conversations.
+    pub conversations: Vec<ConversationId>,
+}
+
+impl ReadTyped {
+    /// What was typed in each of `conversations`.
+    #[must_use]
+    pub const fn new(conversations: Vec<ConversationId>) -> Self {
+        Self { conversations }
+    }
+}
+
+impl Request for ReadTyped {
+    type Response = TypedRead;
+}
+
 impl Request for OpenTyped {
     type Response = TypedOpened;
 }
@@ -100,6 +121,16 @@ pub struct TypedOpened {
     /// [`TYPED_BROUGHT_BACK`]. Or why its file cannot be used, and then
     /// what is typed now would not be kept.
     pub result: Result<Vec<String>, TypedError>,
+}
+
+/// Answers a [`ReadTyped`].
+#[acton_message]
+#[non_exhaustive]
+pub struct TypedRead {
+    /// The conversations in the order they were asked for, each with the
+    /// last [`TYPED_BROUGHT_BACK`] messages, the oldest first. One that has
+    /// none, or whose file cannot be read, is left out.
+    pub typed: Vec<(ConversationId, Vec<String>)>,
 }
 
 /// Answers a [`KeepTyped`].
@@ -299,6 +330,25 @@ impl TypedMessages {
                         result,
                     })
                     .await;
+            })
+        });
+        // It changes nothing, so what is typed meanwhile need not wait.
+        keeper.act_on::<ReadTyped>(|actor, ctx| {
+            let folder = actor.model.folder.clone();
+            let mut wanted = ctx.message().conversations.clone();
+            wanted.retain(|conversation| !actor.model.deleted.contains(conversation));
+            let reply = ctx.reply_envelope();
+            Reply::pending(async move {
+                let read = off_thread(move || {
+                    let read = wanted.into_iter().filter_map(|conversation| {
+                        let text = std::fs::read_to_string(file_of(&folder, &conversation));
+                        let messages = messages_in(&text.ok()?);
+                        (!messages.is_empty()).then_some((conversation, messages))
+                    });
+                    Ok(read.collect())
+                });
+                let typed = read.await.unwrap_or_default();
+                reply.send(TypedRead { typed }).await;
             })
         });
         // After what was typed before it, which is written by then.
@@ -565,5 +615,29 @@ mod tests {
         let back = messages_in(&text);
         assert_eq!(back.len(), TYPED_BROUGHT_BACK);
         assert_eq!(back.first().map(String::as_str), Some("1"));
+    }
+
+    #[tokio::test]
+    async fn several_conversations_are_read_and_none_is_made() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let (one, two, none) = (
+            ConversationId::new(),
+            ConversationId::new(),
+            ConversationId::new(),
+        );
+        let (mut runtime, typed) = keeper(folder.path()).await;
+        for (conversation, text) in [(&one, "first"), (&two, "other"), (&one, "second")] {
+            let keep = KeepTyped::new(conversation.clone(), text);
+            typed.ask(keep).await.expect("kept");
+        }
+        let ask = ReadTyped::new(vec![two.clone(), none.clone(), one.clone()]);
+        let read = typed.ask(ask).await.expect("an answer").typed;
+        let texts = |all: &[&str]| all.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            read,
+            [(two, texts(&["other"])), (one, texts(&["first", "second"]))]
+        );
+        assert!(!file_of(&folder.path().join("typed"), &none).exists());
+        runtime.shutdown_all().await.expect("it shuts down");
     }
 }

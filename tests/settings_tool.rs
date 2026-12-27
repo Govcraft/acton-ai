@@ -10,12 +10,14 @@
 
 mod mock_llm;
 
+use acton_ai::approval::desk::DecidedBy;
 use acton_ai::config::tool::{
     ConversationOn, PersonSpoke, Proposable, ProposalAnswer, ProposalAnswered, ProposalWithdrawn,
     ProposeSetting, SettingsTool, StartedSettingsTool,
 };
 use acton_ai::config::{Caller, ChangeSettings, KeepSetting, SettingChange, SettingsOutcome};
 use acton_ai::prelude::*;
+use acton_ai::record::ToolDecision;
 use acton_ai::tools::ToolExecutorTrait;
 use mock_llm::{MockServer, Round};
 use serde_json::{json, Value};
@@ -449,6 +451,83 @@ async fn a_conversations_model_proposes_and_a_cancelled_turn_takes_its_question_
     let answer = turn.await.unwrap().expect("answered");
     assert_eq!(answer.text, "It is 0.2 now.");
     assert_eq!(desk.shown(TEMPERATURE).await, "0.2");
+    drop(conversation);
+    desk.close().await;
+}
+
+/// A record of the turn says what the person answered, and not that the
+/// tool was allowed to ask. A call that asked nobody stays as it was.
+#[tokio::test]
+async fn the_record_of_a_turn_holds_the_persons_answer() {
+    let proposal = |id: &str, value: f64| {
+        Round::tool_call(
+            id,
+            "acton_settings",
+            json!({"propose": {"setting": "temperature", "value": value, "reason": "asked to"}}),
+        )
+    };
+    let server = MockServer::start(vec![
+        proposal("no", 0.2),
+        proposal("asked_nobody", 0.2),
+        proposal("no_again", 0.3),
+        proposal("no_twice", 0.5),
+        Round::tool_call("read", "acton_settings", json!({})),
+        Round::text("As you like."),
+        proposal("yes", 0.4),
+        Round::text("It is 0.4 now."),
+    ])
+    .await;
+    let config = CONFIG.replacen("http://127.0.0.1:9/v1", server.base_url(), 1);
+    let mut desk = desk_on(&config, |tool| tool).await;
+    let conversation = desk
+        .tool
+        .install(desk.ai.conversation())
+        .expect("installed")
+        .build()
+        .await;
+    let recorder = desk.ai.record_run().await;
+
+    let (asking, options) = (conversation.clone(), TurnOptions::new().record(&recorder));
+    let turn = tokio::spawn(async move { asking.send_with("Vary less.", options).await });
+    let question = desk.question().await;
+    let no = ProposalAnswered::new(question.id, ProposalAnswer::Declined).saying("I like it so");
+    desk.tool.proposals().send(no).await;
+    let question = desk.question().await;
+    desk.answer(&question, ProposalAnswer::Declined).await;
+    turn.await.unwrap().expect("answered");
+
+    let (asking, options) = (conversation.clone(), TurnOptions::new().record(&recorder));
+    desk.tool.proposals().send(PersonSpoke).await;
+    let turn = tokio::spawn(async move { asking.send_with("All right.", options).await });
+    let question = desk.question().await;
+    desk.answer(&question, ProposalAnswer::Keep(KeepSetting::ThisRun))
+        .await;
+    turn.await.unwrap().expect("answered");
+
+    let record = recorder.snapshot().await.expect("a record");
+    let calls = record.tool_calls.iter();
+    let held: Vec<_> = calls
+        .map(|call| {
+            let words = call.words.as_deref();
+            (call.decision, call.answered, words)
+        })
+        .collect();
+    let (ran, not) = (ToolDecision::Approved, ToolDecision::Refused);
+    let (yes, no) = (Some(DecidedBy::Person), Some(DecidedBy::Declined));
+    assert_eq!(
+        held,
+        [
+            (not, no, Some("I like it so")),
+            // The same value again, which is not put to them: their no stands.
+            (not, no, None),
+            (not, no, None),
+            // Nor is a third value after two they said no to.
+            (not, no, None),
+            // Only looked.
+            (ran, None, None),
+            (ran, yes, None),
+        ]
+    );
     drop(conversation);
     desk.close().await;
 }

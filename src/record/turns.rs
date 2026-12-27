@@ -1705,7 +1705,10 @@ fn say_who_decided(
     answered: &HashMap<String, Ruled>,
     desk: Option<&Approvals>,
 ) {
-    for call in &mut record.tool_calls {
+    // What the person answered to a question of the tool's own comes before
+    // who let the tool ask it.
+    let calls = record.tool_calls.iter_mut();
+    for call in calls.filter(|call| call.answered.is_none()) {
         let ruled = answered.get(&call.id);
         call.words = ruled.and_then(|ruled| ruled.words.clone());
         call.answered = ruled.map(|ruled| ruled.by).or_else(|| {
@@ -2006,5 +2009,40 @@ mod tests {
         let listed: Vec<_> = listed.files.into_iter().map(|file| file.turn).collect();
         assert_eq!(listed, [one.clone(), two.clone()]);
         app.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// The desk let the tool ask. What the person then answered to the
+    /// tool is the word the record keeps.
+    #[test]
+    fn an_answer_to_the_tool_itself_is_not_replaced_by_who_let_it_ask() {
+        let call = |id: &str, answered: Option<DecidedBy>| {
+            serde_json::json!({
+                "turn_id": "turn", "round": 0, "id": id, "name": "asks", "arguments": {},
+                "arguments_run": null, "decision": "refused", "decided_by": "callback",
+                "answered": answered, "started_at": "2026-01-02T03:04:05.000Z",
+                "duration_ms": 1, "result": { "ok": null },
+            })
+        };
+        let folder = tempfile::tempdir().expect("a folder");
+        let turn = TurnId::new();
+        put(folder.path(), &turn, "hello");
+        let text = std::fs::read_to_string(file_of(folder.path(), &turn)).expect("it reads");
+        let mut record: RunRecord = serde_json::from_str(&text).expect("a record");
+        record.tool_calls = [
+            call("asked", Some(DecidedBy::Declined)),
+            call("plain", None),
+        ]
+        .map(|call| serde_json::from_value(call).expect("a call"))
+        .into();
+        let listed = || Ruled {
+            by: DecidedBy::Listed,
+            words: None,
+        };
+        let ruled = ["asked", "plain"].map(|id| (id.to_string(), listed()));
+
+        say_who_decided(&mut record, &ruled.into(), None);
+
+        let who: Vec<_> = record.tool_calls.iter().map(|call| call.answered).collect();
+        assert_eq!(who, [Some(DecidedBy::Declined), Some(DecidedBy::Listed)]);
     }
 }
