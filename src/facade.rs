@@ -6929,13 +6929,9 @@ impl CheckedEffort {
     ) -> Result<Self, ActonAIError> {
         let notices =
             acton_llm::check_configured_effort(effort, model, fallback).map_err(|error| {
-                let reason = match error.kind {
-                    crate::llm::LLMErrorKind::InvalidConfig { reason, .. } => reason,
-                    _ => error.to_string(),
-                };
                 ActonAIError::configuration(
                     format!("providers.{provider}.reasoning_effort"),
-                    reason,
+                    crate::providers::effort_reason(&error),
                 )
             })?;
         Ok(Self {

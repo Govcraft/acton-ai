@@ -784,6 +784,10 @@ impl WebSearchTool {
 }
 
 impl ToolExecutorTrait for WebSearchTool {
+    fn may_change(&self, _args: &serde_json::Value) -> crate::tools::MayChange {
+        crate::tools::MayChange::Nothing
+    }
+
     fn execute(&self, args: Value) -> ToolExecutionFuture {
         let client = self.client.clone();
         let provider = self.provider.clone();

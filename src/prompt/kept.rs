@@ -10,6 +10,7 @@
 //! end without ending: a caller that cancels it drops it where it stands,
 //! and what it had done by then still happened.
 
+use super::images::RefusedImages;
 use crate::conversation::AddedMessage;
 use crate::messages::{Message, MessageRole, ReasoningState, ToolCall};
 use crate::types::MessageId;
@@ -59,6 +60,9 @@ pub(crate) enum Kept {
     /// The turn ends with this reply, and its provider wants the reasoning
     /// behind it back for as long as the chat goes on.
     Reasoned(ReasoningState),
+    /// All the images that are known to be refused, after the turn found
+    /// out about more.
+    Refused(RefusedImages),
 }
 
 /// Where a turn's [`Kept`] collect when it was asked to keep its rounds.
@@ -123,6 +127,8 @@ pub(crate) struct KeptWork {
     /// What the person said while the turn ran. It is in the lists above
     /// too, in its place.
     pub(crate) said: Vec<AddedMessage>,
+    /// The images known to be refused, when the turn found out about more.
+    pub(crate) refused_images: Option<RefusedImages>,
 }
 
 impl KeptWork {
@@ -180,6 +186,7 @@ fn assemble(events: impl IntoIterator<Item = Kept>) -> KeptWork {
     let mut open: Option<Open> = None;
     let mut reasoning = None;
     let mut everything_said = Vec::new();
+    let mut refused_images = None;
     for event in events {
         match event {
             Kept::Asked { text, calls } => {
@@ -216,6 +223,7 @@ fn assemble(events: impl IntoIterator<Item = Kept>) -> KeptWork {
                 everything_said.extend(said);
             }
             Kept::Reasoned(state) => reasoning = Some(state),
+            Kept::Refused(known) => refused_images = Some(known),
         }
     }
     if let Some(unclosed) = open {
@@ -226,6 +234,7 @@ fn assemble(events: impl IntoIterator<Item = Kept>) -> KeptWork {
         since: messages,
         reasoning,
         said: everything_said,
+        refused_images,
     }
 }
 

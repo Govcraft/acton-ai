@@ -92,6 +92,8 @@ These are held back:
 | `[telemetry] otlp_endpoint` that isn't this machine | Send a record of each run to the address |
 | A path that leaves the folder, links followed: `[audit] path`, `[cli] record`, `[persistence] db_path`, `[checkpoint] db_path`, `[budget] ledger`, `[introspection] socket_path`, `[skills] paths`, and a job's `system_prompt_file`, `output_schema` and `proposal_tools` | Write there, or read from there and send it to the model |
 | `[persistence] memory_path`, wherever it points | Tell the model facts you never saved |
+| `[cli] keep_changes = false` | Keep no copy of the files a chat changes |
+| `[cli] keep_changes_max_mb` or `record_chat_max_mb` | Set one limit for the chats of all your projects, and so delete old copies or records of the others |
 | `[introspection] socket_mode` with bits for anyone but you | Let other accounts on the machine pause and resume your runs |
 | A key this version doesn't know | Nothing yet, so it is held until you have seen it |
 
@@ -253,7 +255,7 @@ Each tool is listed with who let it run or stopped it: you, when the chat asked;
 
 A record is the same [run record](#record-a-run) that `run-job --record` writes, one file per turn, named by the turn's id. The files of a conversation are in one directory, named by the conversation's id, in `turns` beside the session database. The files are readable by their owner only. Provider API keys are replaced with `[redacted]`; any other secret a command prints or a file holds is stored as the tool returned it. A record holds every tool result of its turn in full, which the session database does not, along with the conversation that led up to the turn. Records add up: in a chat of 30 turns that each read 60 KB, every turn wrote a file of about 210 KB.
 
-**Old records are removed.** Once the records of all your chats together take more than 1,024 MB, the oldest are removed after a turn until they fit, whichever conversation they belong to, and the chat says how many went. A chat never removes a record of its own conversation, so one very long conversation can pass the limit on its own. Nor does it remove a record of a chat that is open in another terminal: each chat holds a lock on an `open.lock` file in its conversation's folder while it is open, and a folder whose lock is held is left alone. The lock ends with the chat, however it ends. Only files named `turn_….json` in the `turns` directory are counted or removed. Set the limit in mebibytes with `record_chat_max_mb` under `[cli]`; `0` means no limit. The records of the runs that `/again` made are kept in `again/` beside `turns/`, under the same limit counted for themselves: the oldest go once a new `/again` has ended, and never those of an `/again` that still runs. `acton-ai session delete` removes the records of that session's turns, and of the runs made of them. Copy a record elsewhere to keep it for good.
+**Old records are removed.** Once the records of all your chats together take more than 1,024 MB, the oldest are removed after a turn until they fit, whichever conversation they belong to, and the chat says how many went. A chat never removes a record of its own conversation, so one very long conversation can pass the limit on its own. Nor does it remove a record of a chat that is open in another terminal: each chat holds a lock on an `open.lock` file in its conversation's folder while it is open, and a folder whose lock is held is left alone. The lock ends with the chat, however it ends. Only files named `turn_….json` in the `turns` directory are counted or removed. Set the limit in mebibytes with `record_chat_max_mb` under `[cli]`; `0` means no limit. The records of the runs that `/again` made are kept in `again/` beside `turns/`, under the same limit counted for themselves: the oldest go once a new `/again` has ended, and never those of an `/again` that still runs. `acton-ai session delete` removes the records of that session's turns, of the runs made of them, and the [copies of files](#the-files-a-chat-changed) it changed. Copy a record elsewhere to keep it for good.
 
 ```toml
 [cli]
@@ -261,6 +263,23 @@ record_chat_max_mb = 4096
 ```
 
 Set `record_chat = false` under `[cli]` to keep none. A chat on a terminal that gets the line prompt (`TERM=dumb`, or `ACTON_AI_CHAT_UI=classic`) keeps none either.
+
+### The files a chat changed
+
+Before `write_file` or `edit_file` changes a file, the chat keeps a copy of it, so that going back can undo the change. This is on in every chat, a one-shot `chat -m` included. The copies are in `kept/<conversation id>/` beside the session database.
+
+- **Commands.** Nobody knows beforehand which files a shell command or an MCP tool changes, so those are not kept. When a command changes a file the model had written before, the copy from before the model's change is still there.
+- **What is in them.** Whatever was in the files, keys included. Only you can read the copies on Linux and macOS, and the model's file tools can't. A shell command can when the chat's folder holds them, such as a chat started in your home folder.
+- **Room.** Copies of all chats together take at most 200 MB. Those of the oldest turns go first. A file over 5 MB is not copied.
+- **Deleting.** `acton-ai session delete` removes the session's copies. If 0.43 deletes the session instead, they go when a chat on the same database next starts. The turn records that 0.43 left that way stay until the size limit removes them.
+
+```toml
+[cli]
+keep_changes = false        # keep none
+keep_changes_max_mb = 1000  # or more; 0 means no limit
+```
+
+The model can't change these two settings. The file tools are also closed to the session database, the shared memory file, and the `turns`, `again` and `typed` folders beside the database. A folder of yours that has one of these names and holds other files stays open to them.
 
 A turn's record can become a test: [`acton-ai case`](#a-turn-of-a-chat-as-a-case) takes it with the conversation that led up to it, and `eval chat` runs it.
 
@@ -412,7 +431,15 @@ Type `@` and the project's files are listed under the box, those changed last fi
 - **Esc** closes the list for that name. A second Esc does what it always does.
 - A name with a space is put in quotes: `@"my notes.md"`.
 
-The path goes into your message, and the model reads the file with its tools. So the list has only what those tools can read: nothing that git ignores, and nothing outside the working directory. For now that holds for a picture too: its path is sent, not the picture.
+The path goes into your message, and the model reads the file with its tools. So the list has only what those tools can read: nothing that git ignores, and nothing outside the working directory.
+
+A picture goes along as a picture: a PNG, JPEG, GIF or WebP file of up to 20 MB that you name with `@`. If one can't be sent, the chat says why. If the provider refuses the message because of its pictures, the chat sends it once more without them, and the line under the answer says which the model was not shown:
+
+```text
+  This model takes no pictures, so it answered without them: docs/shot.png.
+```
+
+They stay in the conversation, so a model that takes pictures sees them after you change to it in `/settings`. `/retry` sends a message with the pictures it had. The line prompt, `chat -m` and `run-job` send only the path.
 
 An `@` in a `!` or `/` command, in an earlier message you brought back or in a paste opens no list until you type at it.
 
@@ -530,6 +557,8 @@ A switch is between `[providers.NAME]` entries. To use another model of the same
 **A cap in tokens.** `token-cap` is the most tokens a run may use on the chat's provider, kept as `[budget.provider_tokens]` under the provider's name. It is the cap for a provider paid for by plan, which has no prices for a spend cap to count. `/settings token-cap 2,000,000` sets it and `/settings token-cap none` takes it away. Raising it or taking it away asks for the word, like the spend cap. It cannot be taken away while the configuration has a spend cap in dollars and the provider has no prices, because the next chat would refuse to start.
 
 **One cap for your ChatGPT plan.** `sign-in-cap` is the most tokens a run may use on all the providers of your ChatGPT sign-in together, kept as `chatgpt_tokens` under `[budget]`. It is listed when a provider uses the sign-in. `/settings sign-in-cap 2,000,000` sets it. A provider's `token-cap` holds beside it, and whichever is reached first stops the run. Raising it or taking it away asks for the word, and it cannot go while a cap in dollars has no other way to count a provider on the plan.
+
+**Providers without prices.** `unpriced` is listed beside a cap in dollars, and is kept as `allow_unpriced` under `[budget]`. It is `off` unless you set it, and a provider with neither prices nor a cap in tokens then keeps a run with a cap in dollars from starting. `/settings unpriced on` lets such a provider be used, with what it costs not counted, and asks for the word. It cannot go back to `off` while such a provider is configured.
 
 **What the model knows of its settings.** An interactive chat gives the model one tool, `acton_settings`, that reads what `/settings` lists: the configuration file the chat runs on, which is the one named with `--config` when there is one and not another found in the workspace, and each setting with its value and where it came from. Reading asks you nothing, because it changes nothing, and the model is never told a key, only whether one is set.
 

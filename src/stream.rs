@@ -323,6 +323,12 @@ pub struct CollectedResponse {
     /// below, and [`Default`]) gets a fresh id, so the field is never absent
     /// and two unrelated responses never collide.
     pub turn_id: TurnId,
+    /// The images the model was not shown because its provider had refused
+    /// them, when there were any. Only for a turn that was asked to go on
+    /// without them, with
+    /// [`TurnOptions::leave_out_refused_images`](crate::conversation::TurnOptions::leave_out_refused_images):
+    /// any other fails.
+    pub images_left_out: Option<crate::prompt::ImagesLeftOut>,
 }
 
 impl CollectedResponse {
@@ -338,6 +344,7 @@ impl CollectedResponse {
             plan: None,
             compactions: Vec::new(),
             turn_id: TurnId::new(),
+            images_left_out: None,
         }
     }
 
@@ -378,6 +385,13 @@ impl CollectedResponse {
         self
     }
 
+    /// Says which refused images the turn went on without.
+    #[must_use]
+    pub fn with_images_left_out(mut self, left_out: Option<crate::prompt::ImagesLeftOut>) -> Self {
+        self.images_left_out = left_out;
+        self
+    }
+
     /// Creates a new collected response with tool calls.
     #[must_use]
     pub fn with_tool_calls(
@@ -395,6 +409,7 @@ impl CollectedResponse {
             plan: None,
             compactions: Vec::new(),
             turn_id: TurnId::new(),
+            images_left_out: None,
         }
     }
 
@@ -434,6 +449,7 @@ impl Default for CollectedResponse {
             plan: None,
             compactions: Vec::new(),
             turn_id: TurnId::new(),
+            images_left_out: None,
         }
     }
 }

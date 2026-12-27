@@ -10,6 +10,7 @@ use std::time::Duration;
 use acton_reactive::prelude::*;
 
 use crate::audit::ContextSource;
+use crate::cli::chat_changes;
 use crate::cli::error::CliError;
 use crate::cli::runtime::CliRuntime;
 use crate::cli::trust::Trust;
@@ -55,26 +56,36 @@ fn folders(turns: PathBuf) -> RecordsConfig {
     RecordsConfig::new(turns).with_runs(runs)
 }
 
+/// Every folder in which something is kept of a conversation.
+pub(super) fn all_folders(db_path: impl AsRef<Path>) -> RecordsConfig {
+    let kept = chat_changes::directory(&db_path);
+    folders(directory(db_path)).with_kept_files(kept)
+}
+
 /// How many records went with a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Gone {
     pub(super) turns: usize,
     /// Those of the runs that `/again` made of its turns.
     pub(super) runs: usize,
+    /// The turns that had files kept.
+    pub(super) kept_files: usize,
 }
 
 /// Removes the records of a conversation whose session was deleted, in a
 /// command that runs no [`TurnRecords`].
 pub(super) async fn remove(db_path: &str, conversation: &ConversationId) -> Result<Gone, CliError> {
-    let removed = remover::remove(&folders(directory(db_path)), conversation, None).await;
+    let removed = remover::remove(&all_folders(db_path), conversation, None).await;
     match removed.result {
         Ok(turns) => Ok(Gone {
             turns,
             runs: removed.runs,
+            kept_files: removed.kept_files,
         }),
         Err(error) => Err(CliError::request(format!(
-            "the session is deleted, but some of its records are left: {error}. \
-             They hold what was said, so delete that folder yourself"
+            "the session is deleted, but some of what was kept of it is left: \
+             {error}. It holds what was said or what was in your files, so \
+             delete that folder yourself"
         ))),
     }
 }

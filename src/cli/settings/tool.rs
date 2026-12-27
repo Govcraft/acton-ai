@@ -82,6 +82,10 @@ struct SettingsTool {
 }
 
 impl ToolExecutorTrait for SettingsTool {
+    fn may_change(&self, _args: &serde_json::Value) -> crate::tools::MayChange {
+        crate::tools::MayChange::Nothing
+    }
+
     fn execute(&self, args: Value) -> ToolExecutionFuture {
         let keeper = self.keeper.clone();
         Box::pin(async move {

@@ -205,6 +205,10 @@ impl Setup {
             if let Some(window) = held_to.context_window_tokens {
                 limits["context_window_tokens"] = json!(window);
             }
+            // Only where a conversation has one, so that no other code moves.
+            if let Some(history) = held_to.history {
+                limits["history"] = json!(history);
+            }
         }
         // Whether later turns are sent what earlier ones read decides what
         // the model is asked, and a flag can set it where the config does
@@ -604,6 +608,17 @@ mod tests {
             assert_eq!(other.changed_since(&base), [SetupPart::Limits]);
         }
         assert_eq!(held_to(Some(8_192), 10).id, base.id);
+
+        // The same for a window that one conversation has of its own.
+        let own = setup(&with(|record| {
+            record["rounds"][0]["limits"] = json!({
+                "context_window_tokens": 8_192,
+                "max_tool_rounds": 10,
+                "max_repeated_rounds": 3,
+                "history": "whole"
+            });
+        }));
+        assert_eq!(own.changed_since(&base), [SetupPart::Limits]);
     }
 
     #[test]

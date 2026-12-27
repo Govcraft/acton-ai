@@ -483,8 +483,9 @@ pub struct CostAccountant {
     carried: SpendCarried,
     /// Set when the caps are the configuration's, and so change when the
     /// configuration keeper says its `[budget]` section did. Prices then
-    /// follow it too, all but the program's own, which are in here. `None` for caps the program set on the builder: those are the
-    /// program's, and the prices stay the ones it checked them against.
+    /// follow it too, all but the program's own, which are in here. `None`
+    /// for caps the program set on the builder: those are the program's,
+    /// and the prices stay the ones it checked them against.
     follows: Option<Follows>,
 }
 

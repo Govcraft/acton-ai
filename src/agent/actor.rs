@@ -534,7 +534,7 @@ fn configure_collaboration(builder: &mut ManagedActor<Idle, Agent>) {
             msg.task_id.clone(),
             task_text(&msg.task_type, &msg.payload),
             origin.unwrap_or_default(),
-            None,
+            Followed::default(),
             Asker::Everyone,
             deadline,
         );
@@ -578,7 +578,10 @@ fn configure_collaboration(builder: &mut ManagedActor<Idle, Agent>) {
             order.task_id,
             order.task,
             origin,
-            order.recorder,
+            Followed {
+                recorder: order.recorder,
+                files: order.files,
+            },
             Asker::Call(ctx.reply_envelope()),
             None,
         );
@@ -688,6 +691,15 @@ fn configure_collaboration(builder: &mut ManagedActor<Idle, Agent>) {
     });
 }
 
+/// What follows the turn that asked for a task, and so the task too.
+#[derive(Debug, Default)]
+struct Followed {
+    /// The caller's record of its run.
+    recorder: Option<crate::record::RunRecorder>,
+    /// What keeps the files its tools change.
+    files: Option<crate::kept_files::TurnFiles>,
+}
+
 /// Starts a turn for `task`, from a clean context.
 ///
 /// The agent's own conversation is not part of it: a task sees the system
@@ -698,7 +710,7 @@ fn start_task(
     task_id: TaskId,
     task: String,
     origin: Origin,
-    recorder: Option<crate::record::RunRecorder>,
+    followed: Followed,
     asker: Asker,
     deadline: Option<ScheduledSend>,
 ) {
@@ -706,8 +718,11 @@ fn start_task(
         return;
     };
     let mut turn = actor.model.turn(&setup, vec![Message::user(task)], origin);
-    if let Some(recorder) = &recorder {
+    if let Some(recorder) = &followed.recorder {
         turn = turn.record(recorder);
+    }
+    if let Some(files) = &followed.files {
+        turn = turn.keep_files(files);
     }
     let reported_as = task_id.clone();
     let turn = BackgroundTurn::start(actor.handle(), async move {
@@ -850,6 +865,7 @@ mod tests {
                 counts: crate::policy::TurnCounts::new(),
             },
             recorder: None,
+            files: None,
         };
         caller
             .create_envelope(Some(agent.reply_address()))

@@ -53,7 +53,7 @@ use crate::messages::{
     ToolCall, ToolDefinition, Usage,
 };
 use crate::stream::{CollectedResponse, StreamContext};
-use crate::tools::ToolError;
+use crate::tools::{MayChange, ToolError};
 use crate::types::{AgentId, CorrelationId, TurnId};
 use acton_reactive::prelude::*;
 use caller::Listener;
@@ -72,6 +72,7 @@ mod background;
 mod caller;
 mod collector;
 mod driver;
+mod images;
 mod kept;
 mod machine;
 mod origin;
@@ -85,6 +86,8 @@ use caller::{Answer, Line};
 use collector::run_stream_round;
 pub(crate) use collector::start_stream_collector;
 use driver::TurnDriver;
+pub(crate) use images::RefusedImages;
+pub use images::{ImagesLeftOut, RequestRefused};
 pub(crate) use kept::{rounds as kept_rounds, KeptRounds, KeptWork};
 use machine::{CompactionPass, ToolRound, TurnConfig, TurnMachine, TurnSeed};
 pub(crate) use origin::{Delegation, Origin};
@@ -281,6 +284,13 @@ pub trait ToolExecutorFn: Send + Sync {
         let _ = sent_before;
         self.call(args)
     }
+
+    /// What a call with these arguments may change on the person's disk.
+    /// See [`ToolExecutorTrait::may_change`](crate::tools::ToolExecutorTrait::may_change).
+    fn may_change(&self, args: &serde_json::Value) -> MayChange {
+        let _ = args;
+        MayChange::Anything
+    }
 }
 
 /// Adapter to wrap async closures as `ToolExecutorFn`.
@@ -317,6 +327,10 @@ where
     fn call(&self, args: serde_json::Value) -> ToolFuture {
         self.tool.call(args)
     }
+
+    fn may_change(&self, args: &serde_json::Value) -> MayChange {
+        self.tool.may_change(args)
+    }
 }
 
 /// Lets the public builtin execution path stand in as a `ToolExecutorFn`.
@@ -334,6 +348,10 @@ impl ToolExecutorFn for crate::tools::builtins::BuiltinExecutor {
 
     fn call_again(&self, args: serde_json::Value, sent_before: usize) -> ToolFuture {
         crate::tools::builtins::BuiltinExecutor::call_again(self, args, sent_before)
+    }
+
+    fn may_change(&self, args: &serde_json::Value) -> MayChange {
+        crate::tools::builtins::BuiltinExecutor::may_change(self, args)
     }
 }
 
@@ -490,6 +508,10 @@ impl ToolExecutorFn for ExecutorTraitAdapter {
     fn waits_for_person(&self, args: &serde_json::Value) -> bool {
         self.executor.waits_for_person(args)
     }
+
+    fn may_change(&self, args: &serde_json::Value) -> MayChange {
+        self.executor.may_change(args)
+    }
 }
 
 /// The caller's callbacks. Only the caller's own future runs them, so a slow
@@ -592,6 +614,8 @@ pub struct PromptBuilder {
     /// does, and an auditor reading the trail needs to be able to tell which
     /// calls belonged to the same exchange.
     conversation_id: Option<crate::types::ConversationId>,
+    /// What the conversation's own window did to the history, for a record.
+    history_window: Option<crate::record::HistoryWindow>,
     /// Where this turn records its progress, and where a rerun looks for it.
     ///
     /// Empty unless [`PromptBuilder::checkpoint`] filled it in, and every call
@@ -612,6 +636,8 @@ pub struct PromptBuilder {
     context_sources: Vec<crate::audit::ContextSource>,
     /// Where the turn writes its full record, when the caller asked for one.
     recorder: Option<crate::record::RunRecorder>,
+    /// What keeps the files its tools change.
+    files: Option<crate::kept_files::TurnFiles>,
     /// Where the turn says what its tool work leaves for a history, when
     /// the caller keeps one.
     kept: Option<kept::Keeper>,
@@ -619,6 +645,9 @@ pub struct PromptBuilder {
     keeps_rounds: bool,
     /// Who to ask, between two rounds, what the person has said meanwhile.
     add_from: Option<crate::config::tool::Asker>,
+    /// The images known to be refused, for a turn that goes on without
+    /// such. `None` for one that fails instead.
+    refused_images: Option<RefusedImages>,
     /// The agent running the turn and the call that delegated it, if any.
     origin: Origin,
 }
@@ -649,14 +678,17 @@ impl PromptBuilder {
             sampling: None,
             structured: None,
             conversation_id: None,
+            history_window: None,
             checkpoint: CheckpointSink::disabled(),
             resume_seed: None,
             turn_id: None,
             context_sources: Vec::new(),
             recorder: None,
+            files: None,
             kept: None,
             keeps_rounds: false,
             add_from: None,
+            refused_images: None,
             origin: Origin::default(),
         }
     }
@@ -1380,6 +1412,22 @@ impl PromptBuilder {
         self
     }
 
+    /// Goes on without the images the provider refuses. See
+    /// [`TurnOptions::leave_out_refused_images`](crate::conversation::TurnOptions::leave_out_refused_images),
+    /// which does this for a turn of a conversation and remembers it for the
+    /// next.
+    #[must_use]
+    pub fn leave_out_refused_images(self) -> Self {
+        self.without_images(RefusedImages::default())
+    }
+
+    /// As [`leave_out_refused_images`](Self::leave_out_refused_images), with
+    /// those that are known already.
+    pub(crate) fn without_images(mut self, known: RefusedImages) -> Self {
+        self.refused_images = Some(known);
+        self
+    }
+
     /// Names the conversation this turn belongs to.
     ///
     /// Recorded on every audit entry the turn produces, so a reader of the
@@ -1389,6 +1437,13 @@ impl PromptBuilder {
     #[must_use]
     pub fn conversation_id(mut self, id: crate::types::ConversationId) -> Self {
         self.conversation_id = Some(id);
+        self
+    }
+
+    /// Notes for the record what the conversation's own window did to the
+    /// history it hands over.
+    pub(crate) fn history_window(mut self, window: crate::record::HistoryWindow) -> Self {
+        self.history_window = Some(window);
         self
     }
 
@@ -1530,6 +1585,15 @@ impl PromptBuilder {
     #[must_use]
     pub fn record(mut self, recorder: &crate::record::RunRecorder) -> Self {
         self.recorder = Some(recorder.clone());
+        self
+    }
+
+    /// Keeps each file a tool of this turn is about to change, so that the
+    /// person can go back. Agents the turn delegates to are included. See
+    /// [`KeptFiles`](crate::kept_files::KeptFiles).
+    #[must_use]
+    pub fn keep_files(mut self, files: &crate::kept_files::TurnFiles) -> Self {
+        self.files = Some(files.clone());
         self
     }
 
@@ -1900,6 +1964,7 @@ impl PromptBuilder {
             sampling,
             structured,
             conversation_id,
+            history_window,
             checkpoint,
             resume_seed,
             // Already resolved into the `turn_id` parameter, because the turn
@@ -1907,9 +1972,11 @@ impl PromptBuilder {
             turn_id: _,
             context_sources: _,
             recorder,
+            files,
             kept,
             keeps_rounds,
             add_from,
+            refused_images,
             origin,
         } = self;
 
@@ -2158,7 +2225,9 @@ impl PromptBuilder {
         let round_limits = candidates
             .iter()
             .map(|(name, _)| {
-                let rounds = crate::record::RoundLimits::new(max_tool_rounds, max_repeated_rounds);
+                let mut rounds =
+                    crate::record::RoundLimits::new(max_tool_rounds, max_repeated_rounds);
+                rounds.history = history_window;
                 let held_to = match limits.windows.get(name) {
                     Some((window, from)) => {
                         rounds.in_window(window.config().max_tokens as u64, *from)
@@ -2201,6 +2270,11 @@ impl PromptBuilder {
                 checkpointed: checkpoint.is_enabled(),
                 keeps_rounds,
                 can_be_added_to: add_from.is_some(),
+                models: candidates
+                    .iter()
+                    .map(|(name, _)| runtime.provider_model(name).unwrap_or_default().to_string())
+                    .collect(),
+                refused_images,
             },
             seed,
         );
@@ -2233,6 +2307,7 @@ impl PromptBuilder {
                 .unwrap_or_default(),
             resumed,
             recorder,
+            files,
             limits: round_limits,
             kept,
             keeps_rounds,
@@ -3001,6 +3076,9 @@ pub(crate) struct RoundResult {
     /// Whether the round was refused over the order of its roles; see
     /// [`crate::messages::LLMStreamEnd::user_after_tools_refused`].
     pub(crate) user_after_tools_refused: bool,
+    /// Whether the request itself was refused; see
+    /// [`crate::messages::LLMStreamEnd::request_refused`].
+    pub(crate) request_refused: Option<RequestRefused>,
     /// Reasoning to hand back with the round's calls; see
     /// [`crate::messages::LLMStreamEnd::reasoning_state`].
     pub(crate) reasoning_state: Option<acton_llm::ReasoningState>,

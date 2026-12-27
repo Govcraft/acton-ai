@@ -30,8 +30,9 @@ const RUNS_WAIT: Duration = Duration::from_millis(200);
 /// as a desktop application whose saved chats outlive each engine: it needs
 /// no [`ActonAI`](crate::facade::ActonAI). It hears the
 /// [`SessionDeleted`] that a [`MemoryStore`](crate::memory::MemoryStore) of
-/// its runtime broadcasts, removes the records of that conversation and of
-/// the [runs](RecordsConfig::with_runs) made of its turns, and broadcasts a
+/// its runtime broadcasts, removes the records of that conversation, of the
+/// [runs](RecordsConfig::with_runs) made of its turns and the
+/// [files kept](RecordsConfig::with_kept_files) for it, and broadcasts a
 /// [`RecordsRemoved`].
 ///
 /// Whoever records the conversation has to [let go](super::LetGo) of it
@@ -103,11 +104,16 @@ pub(super) async fn remove_and_tell(
     conversation: ConversationId,
     mark: Option<Arc<OpenMark>>,
 ) {
-    let Removed { runs, result } = remove(config, &conversation, mark).await;
+    let Removed {
+        runs,
+        kept_files,
+        result,
+    } = remove(config, &conversation, mark).await;
     broker
         .broadcast(RecordsRemoved {
             conversation,
             runs,
+            kept_files,
             result,
         })
         .await;
@@ -118,13 +124,16 @@ pub(super) async fn remove_and_tell(
 pub(crate) struct Removed {
     /// How many records of runs are gone.
     pub(crate) runs: usize,
+    /// How many turns had files kept that are gone.
+    pub(crate) kept_files: usize,
     /// How many records of turns are, or why something is left.
     pub(crate) result: Result<usize, RecordsError>,
 }
 
 /// Removes what is stored of `conversation` in the folders of `config`: the
-/// records of its turns, and those of the runs made of them. Each is tried
-/// whatever became of the other, so that as little as can be is left.
+/// records of its turns, those of the runs made of them, and the files kept
+/// for it. Each is tried whatever became of the others, so that as little
+/// as can be is left.
 ///
 /// `mark` is this program's own on the conversation's folder.
 pub(crate) async fn remove(
@@ -151,8 +160,18 @@ pub(crate) async fn remove(
             }
         }
     }
+    let mut kept_files = 0;
+    if let Some(root) = &config.kept_files {
+        let folder = root.join(conversation.to_string());
+        let at = folder.clone();
+        match off_thread(folder, move || crate::kept_files::remove_kept(&at, None)).await {
+            Ok(removed) => kept_files = removed,
+            Err(error) => left = left.or(Some(error)),
+        }
+    }
     Removed {
         runs,
+        kept_files,
         result: match (of_turns, left) {
             (Ok(_), Some(error)) => Err(error),
             (of_turns, _) => of_turns,

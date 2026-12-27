@@ -70,19 +70,10 @@ pub(super) fn prepare(reach: &Reach, text: &str) -> (Content, Vec<LeftOut>) {
             continue;
         };
         match read(reach, &path, &mut seen) {
-            Ok(Some(image)) => content.push_image(image),
+            Ok(Some(image)) => content.push_image(image.with_name(shown(&name))),
             Ok(None) => {}
             Err(why) => {
-                let shown = name
-                    .chars()
-                    .map(|c| {
-                        if is_hidden(c) {
-                            char::REPLACEMENT_CHARACTER
-                        } else {
-                            c
-                        }
-                    })
-                    .collect();
+                let shown = shown(&name);
                 let one = LeftOut { shown, why };
                 if !left_out.contains(&one) {
                     left_out.push(one);
@@ -92,6 +83,18 @@ pub(super) fn prepare(reach: &Reach, text: &str) -> (Content, Vec<LeftOut>) {
     }
     content.push_text(text);
     (content, left_out)
+}
+
+/// `name` as it can be shown: a character that draws nothing is replaced.
+fn shown(name: &str) -> String {
+    let visible = |c| {
+        if is_hidden(c) {
+            char::REPLACEMENT_CHARACTER
+        } else {
+            c
+        }
+    };
+    name.chars().map(visible).collect()
 }
 
 /// Reads the picture at `path`. `None` for one that is in `seen` already.

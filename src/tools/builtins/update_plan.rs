@@ -218,6 +218,10 @@ impl UpdatePlanTool {
 }
 
 impl ToolExecutorTrait for UpdatePlanTool {
+    fn may_change(&self, _args: &serde_json::Value) -> crate::tools::MayChange {
+        crate::tools::MayChange::Nothing
+    }
+
     fn execute(&self, args: Value) -> ToolExecutionFuture {
         Box::pin(async move {
             let update = Self::update_from_args(&args)?;

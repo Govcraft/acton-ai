@@ -231,10 +231,12 @@ pub struct TurnOptions {
     token_target: Option<ActorHandle>,
     report_to: Option<ActorHandle>,
     recorder: Option<RunRecorder>,
+    files: Option<crate::kept_files::TurnFiles>,
     turn_id: Option<TurnId>,
     again: bool,
     context_sources: Vec<crate::audit::ContextSource>,
     add_from: Option<crate::config::tool::Asker>,
+    leave_out_refused_images: bool,
 }
 
 impl TurnOptions {
@@ -276,6 +278,16 @@ impl TurnOptions {
     #[must_use]
     pub fn record(mut self, recorder: &RunRecorder) -> Self {
         self.recorder = Some(recorder.clone());
+        self
+    }
+
+    /// Keeps each file a tool of the turn is about to change, so that the
+    /// person can go back. Ask a
+    /// [`KeptFiles`](crate::kept_files::KeptFiles) for the turn's `files`
+    /// first.
+    #[must_use]
+    pub fn keep_files(mut self, files: &crate::kept_files::TurnFiles) -> Self {
+        self.files = Some(files.clone());
         self
     }
 
@@ -334,6 +346,32 @@ impl TurnOptions {
     #[must_use]
     pub fn add_from(mut self, asker: impl Into<crate::config::tool::Asker>) -> Self {
         self.add_from = Some(asker.into());
+        self
+    }
+
+    /// Goes on without the images the provider refuses, for a chat with a
+    /// person in it.
+    ///
+    /// A provider that does not take an image refuses the whole request, and
+    /// so every later one, since the history still holds the image. With
+    /// this the turn sends the request once more with a short text in the
+    /// place of each image. If that is answered, the images were the reason:
+    /// the answer says which were left out, in
+    /// [`images_left_out`](CollectedResponse::images_left_out), and the
+    /// conversation does not send them to that model again. If the provider
+    /// said that its model takes none, it is sent none. A second refusal
+    /// fails the turn with the reason of the first.
+    ///
+    /// The history keeps the images, so a model that takes them gets them
+    /// after [`Conversation::set_provider`]. It is not tried after a rate
+    /// limit, an outage, a refused key or a cap.
+    ///
+    /// Without this the turn fails. That is right where nobody sees that
+    /// the model answered about an image it was not shown, as in a test of a
+    /// model.
+    #[must_use]
+    pub fn leave_out_refused_images(mut self) -> Self {
+        self.leave_out_refused_images = true;
         self
     }
 
@@ -886,10 +924,12 @@ impl Conversation {
                 content,
                 token_target: options.token_target,
                 recorder: options.recorder,
+                files: options.files,
                 turn_id: Some(turn_id.clone()),
                 again: options.again,
                 context_sources: options.context_sources,
                 add_from: options.add_from,
+                leave_out_refused_images: options.leave_out_refused_images,
                 asker: Asker::Actor(receiver),
             }))
             .await;
@@ -909,10 +949,12 @@ impl Conversation {
                 content,
                 token_target: options.token_target,
                 recorder: options.recorder,
+                files: options.files,
                 turn_id: options.turn_id,
                 again: options.again,
                 context_sources: options.context_sources,
                 add_from: options.add_from,
+                leave_out_refused_images: options.leave_out_refused_images,
                 asker: Asker::Waiting(caller),
             }))
             .await;
@@ -1814,6 +1856,7 @@ impl ConversationBuilder {
             context_window,
             window_is_own,
             provider: None,
+            refused_images: crate::prompt::RefusedImages::default(),
             tools: self.tools,
             history: history_tx,
             history_len: history_len.clone(),
