@@ -86,8 +86,13 @@ pub(crate) const REASON_MAX_CHARS: usize = 2000;
 /// How much of what a model named is said back to it, in characters.
 const SAID_BACK_MAX_CHARS: usize = 120;
 
+/// How every text begins that tells a model of a person's no. A result is
+/// known by it.
+const SAID_NO: &str = "The person said no to this, so everything stays as it was.";
+
 /// What a model is told when the person said no: this, then either
-/// [`NO_MORE`] or what they wrote.
+/// [`NO_MORE`] or what they wrote. [`THEIR_REPLY_FOLLOWS`] takes its place
+/// when they wrote something that is their next message.
 ///
 /// Chosen by trying four texts with a live model, ten times each. The
 /// others had it tell the person that something else had refused, or that
@@ -102,6 +107,16 @@ const NO_MORE: &str = " Say no more about it.";
 
 /// What stands between [`DECLINED`] and the person's own words.
 const THEY_WROTE: &str = " They wrote: ";
+
+/// What a model is told of a no when what the person wrote with it is their
+/// next message.
+///
+/// Told with [`DECLINED`] to say one sentence and no more, a live model gave
+/// no reason at "why?" in 8 tries of 8. With this one it did in 24 replays of
+/// 24, and other replies went as before. A change to it needs a new try.
+const THEIR_REPLY_FOLLOWS: &str = "The person said no to this, so everything stays as it was. \
+                                   Their next message is their reply to your proposal. If it \
+                                   asks why, say why you proposed the change.";
 
 /// Stands in a result, and is false, when the tool itself stopped the
 /// proposal.
@@ -1146,7 +1161,7 @@ impl ToolExecutorTrait for Executor {
     /// not the model's to read.
     fn in_words(&self, result: &Value) -> Option<String> {
         let answer = result.get("answer")?.as_str()?;
-        if answer.starts_with(DECLINED) {
+        if answer.starts_with(SAID_NO) {
             return Some(answer.to_string());
         }
         result.get(ASKED)?;
@@ -1173,7 +1188,7 @@ fn said_in(result: &Value) -> Option<PersonSaid> {
         return Some(PersonSaid::NotAsked);
     }
     let words = result.get(WORDS).and_then(Value::as_str);
-    answer.starts_with(DECLINED).then(|| PersonSaid::No {
+    answer.starts_with(SAID_NO).then(|| PersonSaid::No {
         words: words.map(ToString::to_string),
     })
 }
@@ -1250,7 +1265,7 @@ impl Proposed {
     /// reads those in a message of theirs.
     fn declined_with(words: String, they_follow: bool) -> Self {
         let declined = if they_follow {
-            Self::declined()
+            Self::unchanged(THEIR_REPLY_FOLLOWS)
         } else {
             Self::unchanged(format!("{DECLINED}{THEY_WROTE}{words}"))
         };

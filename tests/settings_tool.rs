@@ -18,7 +18,7 @@ use acton_ai::config::tool::{
 use acton_ai::config::{Caller, ChangeSettings, KeepSetting, SettingChange, SettingsOutcome};
 use acton_ai::prelude::*;
 use acton_ai::record::{ToolDecision, ToolResult};
-use acton_ai::tools::ToolExecutorTrait;
+use acton_ai::tools::{PersonSaid, ToolExecutorTrait};
 use axum::routing::{get, post};
 use mock_llm::{MockServer, Round};
 use serde_json::{json, Value};
@@ -499,7 +499,15 @@ async fn words_for_the_next_message_come_back_cleaned() {
     let next = desk.next.try_recv().expect("it came before the result");
     assert_eq!(next.id, question.id);
     assert_eq!(next.words, "not with [redacted]");
-    assert!(!said(&result).1.contains("not with"), "{result}");
+    let told = said(&result).1;
+    assert!(!told.contains("not with"), "{result}");
+    // It is to answer them, so it isn't told to say no more.
+    assert!(told.ends_with("say why you proposed the change."), "{told}");
+    // It is the person's no all the same, and is read as words.
+    let tool = desk.tool.executor();
+    let words = Some(next.words.clone());
+    assert_eq!(tool.person_said(&result), Some(PersonSaid::No { words }));
+    assert_eq!(tool.in_words(&result).as_deref(), Some(told));
     assert_eq!(result["words"], next.words);
     desk.close().await;
 }
