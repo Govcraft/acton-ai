@@ -860,7 +860,7 @@ is reported in `session_error` beside the answer. The file holds:
 | --- | --- |
 | `meta` | The job, how the run ended, the answer, the provider and model, the workspace, approval and sandbox settings, the `AGENTS.md` files used, the job's stdin and params, the whole configuration in force, and the [setup](#the-setup-a-turn-was-made-with) the run was made with as one id. |
 | `messages` | The conversation as the model last saw it, then its final reply. |
-| `rounds` | One entry per request to a provider, retries and failovers included: the messages it added, the sampling settings it was sent with, under `context` the estimated size of the turn's history, its room, and what a summary replaced or what was left out before the request, the reply, the stop reason, tokens, cost and duration. |
+| `rounds` | One entry per request to a provider, retries and failovers included: the messages it added, the sampling settings it was sent with, under `context` the estimated size of the turn's history, its room, and what a summary replaced or what was left out before the request, for an `openai` provider the `api` it went to, the reply, the stop reason, tokens, cost and duration. |
 | `tool_calls` | One entry per call the model made: the arguments, whether it was approved or refused and by what, the full result and the duration. |
 | `tools` | Every tool the model was offered, with its schema. |
 | `usage`, `cost` | Tokens and cost across the run. `cost` is `null` unless the provider has a `[providers.NAME.pricing]` table. |

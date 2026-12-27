@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::llm::OpenAiApi;
 use crate::record::{RoundLimits, RunRecord};
 use crate::types::SetupId;
 
@@ -32,7 +33,8 @@ use crate::types::SetupId;
 pub enum SetupPart {
     /// The version of this library.
     Version,
-    /// The kind of provider and its address.
+    /// The kind of provider and its address, and whether it is asked over
+    /// OpenAI's Responses API.
     Provider,
     /// The model.
     Model,
@@ -130,6 +132,7 @@ impl Setup {
             let asked = Asked {
                 provider: &round.provider,
                 model: &round.model,
+                api: round.api,
                 sampling: serde_json::to_value(&round.sampling).unwrap_or(Value::Null),
                 limits: round.limits,
             };
@@ -165,10 +168,16 @@ impl Setup {
             parts.insert(part.name().to_string(), value);
         };
         part(SetupPart::Version, text(&meta["acton_ai_version"]));
+        // Chat Completions goes unsaid. It is what a setup without a word
+        // about it always meant.
+        let over = asked
+            .api
+            .filter(|api| *api == OpenAiApi::Responses)
+            .map_or_else(String::new, |api| format!(" over {api}"));
         part(
             SetupPart::Provider,
             [
-                text(&provider["type"]),
+                format!("{}{over}", text(&provider["type"])),
                 crate::config::redact::url(&text(&provider["base_url"])),
             ]
             .into_iter()
@@ -238,6 +247,7 @@ impl Setup {
 struct Asked<'a> {
     provider: &'a str,
     model: &'a str,
+    api: Option<OpenAiApi>,
     sampling: Value,
     /// Absent in a record from before a request had them.
     limits: Option<RoundLimits>,

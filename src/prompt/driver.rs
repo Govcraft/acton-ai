@@ -468,6 +468,7 @@ impl TurnDriver {
                         instead_of: Some(&self.candidates[0].0)
                             .filter(|own| *own != name)
                             .cloned(),
+                        api: facts.and_then(|facts| facts.api),
                         dispatch,
                         limits: self.limits[name],
                     },

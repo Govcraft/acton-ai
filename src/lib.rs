@@ -214,7 +214,7 @@ pub mod prelude {
         async_trait, AnthropicClient, CheckHealth, CircuitBreakerConfig, ClientRequest,
         DescribeModel, ExtraBody, FailoverEvent, HoldWindow, InitLLMProvider, JsonSchemaFormat,
         LLMClient, LLMClientResponse, LLMError, LLMErrorKind, LLMEventStream, LLMProvider,
-        LLMStreamEvent, ModelDescription, ModelLimits, OpenAIClient, ProviderConfig,
+        LLMStreamEvent, ModelDescription, ModelLimits, OpenAIClient, OpenAiApi, ProviderConfig,
         ProviderHealth, ProviderType, RateLimitConfig, ReasoningEffort, ReasoningField,
         ResponseFormat, RetryConfig, SamplingParams, DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
     };

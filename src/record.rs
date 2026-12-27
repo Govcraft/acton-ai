@@ -66,7 +66,7 @@ use crate::accounting::{CostBreakdown, PricingTable};
 use crate::approval::desk::DecidedBy;
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
-use crate::llm::SamplingParams;
+use crate::llm::{OpenAiApi, SamplingParams};
 use crate::memory::ContextWindowSource;
 use crate::messages::{
     LLMRequest, Message, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
@@ -225,6 +225,7 @@ impl RunRecorder {
                 turn_id,
                 agent: origin.agent.clone(),
                 delegated_by: origin.delegated_by().map(ToString::to_string),
+                api: attempt.api,
                 provider: attempt.provider,
                 dispatch: attempt.dispatch,
                 correlation_id: request.correlation_id.to_string(),
@@ -284,6 +285,8 @@ pub(crate) struct Attempt {
     pub(crate) provider: String,
     /// The provider the turn is on, when this one stands in for it.
     pub(crate) instead_of: Option<String>,
+    /// Which of OpenAI's APIs the request goes to, when it is one of them.
+    pub(crate) api: Option<OpenAiApi>,
     /// Its number within the turn, counting retries and failovers.
     pub(crate) dispatch: usize,
     /// What the turn holds the request to.
@@ -319,6 +322,7 @@ struct RoundStarted {
     agent: Option<String>,
     delegated_by: Option<String>,
     provider: String,
+    api: Option<OpenAiApi>,
     dispatch: usize,
     correlation_id: String,
     messages: Vec<Message>,
@@ -529,6 +533,7 @@ impl Recording {
             delegated_by: started.delegated_by.clone(),
             correlation_id: started.correlation_id.clone(),
             provider: started.provider.clone(),
+            api: started.api,
             model: String::new(),
             dispatch: started.dispatch,
             started_at: now(),
@@ -829,6 +834,11 @@ pub struct RoundRecord {
     /// request went to the turn's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instead_of: Option<String>,
+    /// Which of OpenAI's two APIs the request went to. Absent for a provider
+    /// that has only one, and in records written before this was kept, when
+    /// it was always Chat Completions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<OpenAiApi>,
     /// The model the request went to, which a rate limit may have changed
     /// from the configured one to the provider's fallback. Empty while the
     /// request waits its turn.
@@ -1080,6 +1090,7 @@ mod tests {
                 turn_id: "turn".to_string(),
                 agent: None,
                 delegated_by: None,
+                api: None,
                 provider: provider.to_string(),
                 dispatch: self.rounds.len() + 1,
                 correlation_id: correlation_id.clone(),

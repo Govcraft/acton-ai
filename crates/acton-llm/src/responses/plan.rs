@@ -1,9 +1,7 @@
-//! What only the ChatGPT plan route has: the sign-in's token, its list of
-//! models, and the settings it refuses.
+//! What only the ChatGPT plan route has: the sign-in's token and its list
+//! of models.
 
-use crate::config::SamplingParams;
 use crate::error::LLMError;
-use crate::ExtraBody;
 use async_trait::async_trait;
 use serde::Deserialize;
 use std::fmt;
@@ -13,10 +11,8 @@ use std::fmt;
 /// shown.
 pub const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/settings/usage";
 
-/// The provider name in errors about a setting this route does not take.
-const ROUTE: &str = "ChatGPT plan usage (provider type `chatgpt`)";
-
-/// An access token from a person's sign-in.
+/// An access token from a person's sign-in, or an API key: what a request
+/// is authorized with.
 ///
 /// It is a credential. It never appears in `Debug` output, and the only way
 /// to read it is [`expose`](Self::expose), so that each place it is read
@@ -86,65 +82,4 @@ pub struct PlanModel {
     pub slug: String,
     /// The name to show a person.
     pub display_name: String,
-}
-
-/// The request fields this route refuses, as OpenAI lists them, and the
-/// ones this client sets itself. An extra body may name none of them.
-const CLOSED_FIELDS: &[&str] = &[
-    "background",
-    "conversation",
-    "max_output_tokens",
-    "max_tool_calls",
-    "metadata",
-    "moderation",
-    "multi_agent",
-    "prompt",
-    "prompt_cache_retention",
-    "safety_identifier",
-    "temperature",
-    "top_logprobs",
-    "top_p",
-    "truncation",
-    "user",
-    "previous_response_id",
-    "store",
-    "stream",
-    "input",
-    "instructions",
-    "reasoning",
-    "text",
-];
-
-/// The first sampling setting in `sampling` that this route does not take.
-pub(super) fn refused_setting(sampling: &SamplingParams) -> Option<String> {
-    let named = [
-        ("temperature", sampling.temperature.is_some()),
-        ("top_p", sampling.top_p.is_some()),
-        ("top_k", sampling.top_k.is_some()),
-        ("frequency_penalty", sampling.frequency_penalty.is_some()),
-        ("presence_penalty", sampling.presence_penalty.is_some()),
-        ("seed", sampling.seed.is_some()),
-        ("stop_sequences", sampling.stop_sequences.is_some()),
-    ];
-    named
-        .into_iter()
-        .find_map(|(name, set)| set.then(|| name.to_string()))
-        .or_else(|| refused_extra(&sampling.extra_body))
-}
-
-/// The first field of an extra body that this route does not take.
-pub(super) fn refused_extra(extra: &ExtraBody) -> Option<String> {
-    extra
-        .as_object()
-        .keys()
-        .find(|key| CLOSED_FIELDS.contains(&key.as_str()))
-        .map(|key| format!("extra_body.{key}"))
-}
-
-/// What to tell someone who set `setting`.
-pub(super) fn refusal(setting: &str) -> String {
-    format!(
-        "`{setting}` is set, and {ROUTE} does not accept it; remove it for this provider, or \
-         use a provider with an API key"
-    )
 }
