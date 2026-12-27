@@ -12,6 +12,8 @@ mod ansi;
 mod back_view;
 pub mod banner;
 mod calling;
+pub(crate) mod chats;
+mod chats_view;
 pub(crate) mod composer;
 mod context;
 mod editor;
@@ -57,11 +59,13 @@ use crate::facade::ActonAI;
 use crate::messages::Message;
 use crate::session::back::WentBack;
 use crate::session::chat::{Clear, CLOSE_LIMIT};
+use crate::session::open::OpenedChat;
 use crate::session::row::{LastExchange, What};
 use crate::session::sessions::{OpenSession, Sessions};
 use crate::session::view::View;
 
-use self::line::{Ask, Next, Turns};
+use self::chats::{Another, TakeAnother};
+use self::line::{Ask, LineChats, Next, Turns};
 pub use self::screen::Facts;
 use self::style::Theme;
 
@@ -100,6 +104,10 @@ pub struct RunOptions {
     pub last: Option<LastExchange>,
     /// What became of going back, in a chat that is opened again for it.
     pub(crate) went_back: Option<WentBack>,
+    /// How the other chats are found and opened.
+    pub(crate) others: chats::Finding,
+    /// What went wrong as the chat was changed, in sentences.
+    pub(crate) trouble: Vec<String>,
 }
 
 /// How the person left the chat.
@@ -113,6 +121,12 @@ pub(crate) enum Left {
         went: Box<WentBack>,
         /// What the chat had chosen for itself.
         settings: Arc<ConversationSettings>,
+    },
+    /// They changed to another chat, which is open and stays claimed.
+    ForAnother {
+        chat: Box<OpenedChat>,
+        /// What of the one they left was not saved, as a sentence.
+        lost: Option<String>,
     },
 }
 
@@ -319,6 +333,8 @@ pub(crate) async fn run(
         last,
         // It has no `/back`.
         went_back: _,
+        others,
+        trouble,
     } = options;
 
     let sessions = Sessions::start(ai).await;
@@ -347,6 +363,10 @@ pub(crate) async fn run(
     if let Some(last) = &last {
         print_last(last, &theme);
     }
+    for why in trouble {
+        println!("{}{why}{}", theme.warn_open, theme.dim_close);
+    }
+    let mut others = LineChats::start(&mut runtime, others).await;
 
     // Asked before anything is written, so that the first message goes out
     // with what the person decided.
@@ -417,6 +437,13 @@ pub(crate) async fn run(
             }
             continue;
         }
+        // The same goes for the question where another chat goes.
+        if others.asks() {
+            if others.answered(trimmed).await == Next::Exit {
+                break Ok(());
+            }
+            continue;
+        }
         if trimmed.is_empty() {
             continue;
         }
@@ -481,6 +508,16 @@ pub(crate) async fn run(
                     }
                 };
             }
+            slash::SlashAction::Sessions("") => others.list().await,
+            action @ (slash::SlashAction::Sessions(_) | slash::SlashAction::New) => {
+                let which = match action {
+                    slash::SlashAction::Sessions(name) => Another::Named(name.to_string()),
+                    _ => Another::New,
+                };
+                if others.open(which).await == Next::Exit {
+                    break Ok(());
+                }
+            }
             slash::SlashAction::Receipt => println!(
                 "A turn's receipt is shown on the chat screen with the input box, which this \
                  terminal does not have."
@@ -534,10 +571,32 @@ pub(crate) async fn run(
     if let Some(typed) = typed {
         typed.stop().await;
     }
-    let left = session.close(CLOSE_LIMIT).await;
+    let last = session.close(CLOSE_LIMIT).await;
     drop(presence);
     result?;
-    not_saved(&left).map_or(Ok(Left::Over), |why| Err(ActonAIError::prompt_failed(why)))
+    left(others.handle(), &last).await
+}
+
+/// How the chat was left that closed as `last`: for the one that `others`
+/// has open, when the person agreed to that, and otherwise for good. Stops
+/// `others`.
+///
+/// # Errors
+///
+/// When something of the chat was not saved and no other chat is there to
+/// say so in.
+async fn left(others: &ActorHandle, last: &View) -> Result<Left, ActonAIError> {
+    let taken = others.ask(TakeAnother).await;
+    let _ = others.stop().await;
+    let lost = not_saved(last);
+    match (taken.ok().and_then(|taken| taken.chat), lost) {
+        (Some(chat), lost) => Ok(Left::ForAnother {
+            chat: Box::new(chat),
+            lost,
+        }),
+        (None, Some(why)) => Err(ActonAIError::prompt_failed(why)),
+        (None, None) => Ok(Left::Over),
+    }
 }
 
 /// `/settings` at the line prompt, where there is no panel: the list, one

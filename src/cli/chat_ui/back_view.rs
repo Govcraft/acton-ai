@@ -640,7 +640,7 @@ fn bad(said: impl Into<String>) -> Line {
         .with(Tone::Plain, said)
 }
 
-fn first_line(text: &str) -> String {
+pub(super) fn first_line(text: &str) -> String {
     let line = text.lines().find(|line| !line.trim().is_empty());
     match line {
         Some(line) => make_safe(line.trim()),
@@ -648,7 +648,7 @@ fn first_line(text: &str) -> String {
     }
 }
 
-fn marked(chosen: bool) -> Line {
+pub(super) fn marked(chosen: bool) -> Line {
     if chosen {
         Line::of(Tone::Accent, "  › ")
     } else {

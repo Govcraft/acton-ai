@@ -71,9 +71,15 @@ use crate::types::{CheckId, TurnId};
 use super::again::{Ear, Report};
 use super::ansi::line_of;
 use super::calling::{Calling, KEEP_TITLE, RESTORE_TITLE};
+use super::chats::{
+    Agree, Agreed, AgreedTo, AnotherReady, ChatsFound, LetGoOfAnother, ListThem, OpenAnother,
+    OtherChats,
+};
 use super::painter::Painter;
 use super::receipt::{Plans, Spends};
-use super::screen::{Effect, Ended, Facts, Happened as InChat, Latest, Screen, FILES_SHOWN, TICK};
+use super::screen::{
+    Effect, Ended, Facts, ForChats, Happened as InChat, Latest, Screen, FILES_SHOWN, TICK,
+};
 use super::settings_view::{self, Ask, Offer};
 use super::text::{Line, Tone};
 use super::{
@@ -162,6 +168,10 @@ struct LiveScreen {
     to_ask: Vec<Ask>,
     /// Where the person wants the chat to go back to, until it was asked.
     to_go_back: Option<GoBack>,
+    /// Who finds and opens the other chats, and what there is for them that
+    /// is not sent yet.
+    others: Option<ActorHandle>,
+    for_others: Vec<ForChats>,
     /// The providers whose services are to be asked for their models.
     to_list: Vec<String>,
     /// Who lists the project's files for `@`.
@@ -349,6 +359,8 @@ impl Default for LiveScreen {
             entered: Vec::new(),
             to_ask: Vec::new(),
             to_go_back: None,
+            others: None,
+            for_others: Vec::new(),
             to_list: Vec::new(),
             files: None,
             to_find: None,
@@ -386,6 +398,8 @@ struct Mail {
     asks: Vec<(OutboundEnvelope, Ask)>,
     /// Where to go back to, for the chat, and this actor for its answer.
     going_back: Option<(Session, ActorHandle, GoBack)>,
+    /// What to ask whoever has the other chats, in the same way.
+    others: Option<(OutboundEnvelope, Vec<ForChats>)>,
     /// Which providers' models to ask the registry for, in the same way.
     lists: Vec<(OutboundEnvelope, ListProviderModels)>,
     /// What to ask whoever lists the project's files.
@@ -430,6 +444,18 @@ impl Mail {
                 None => {
                     let result = Err(NotBack::Closing);
                     own.send(WentBack { result }).await;
+                }
+            }
+        }
+        if let Some((others, all)) = self.others {
+            for one in all {
+                match one {
+                    ForChats::List(asked) => others.send(ListThem { asked }).await,
+                    ForChats::Open(asked, which) => {
+                        others.send(OpenAnother { asked, which }).await;
+                    }
+                    ForChats::Go(asked) => others.send(Agree { asked }).await,
+                    ForChats::LetGo => others.send(LetGoOfAnother).await,
                 }
             }
         }
@@ -546,6 +572,7 @@ impl LiveScreen {
                     let now = chrono::Local::now().fixed_offset();
                     self.to_go_back = Some(wanted.asked_of(self.screen.session_name(), now));
                 }
+                Effect::Chats(wanted) => self.for_others.push(wanted),
                 Effect::UndoGoingBack(turn) => self.to_go_back = Some(GoBack::undoing(turn)),
                 Effect::Files(looking) => self.to_find = Some(looking),
                 Effect::ReadPaste(paste) => self.to_read.push(paste),
@@ -616,6 +643,12 @@ impl LiveScreen {
             let files = own.create_envelope(Some(files.reply_address()));
             (files, pastes)
         });
+        let for_others = std::mem::take(&mut self.for_others);
+        let others = self.others.as_ref().filter(|_| !for_others.is_empty());
+        let others = others.map(|others| {
+            let others = own.create_envelope(Some(others.reply_address()));
+            (others, for_others)
+        });
         let typed = std::mem::take(&mut self.typed);
         let for_chat = std::mem::take(&mut self.for_chat);
         let entered = std::mem::take(&mut self.entered);
@@ -629,6 +662,7 @@ impl LiveScreen {
                 .zip(Some(for_chat)),
             entered: self.outbox.clone().zip(Some(entered)),
             asks,
+            others,
             lists,
             find,
             pastes,
@@ -923,6 +957,8 @@ pub(super) async fn run(
         notify,
         last,
         went_back,
+        others,
+        trouble,
     } = options;
 
     // A terminal that reports no size is taken to be the usual one.
@@ -969,6 +1005,8 @@ pub(super) async fn run(
     screen.model.files = Some(files.clone());
     let outbox = Outbox::start(&mut runtime, session.clone(), screen.handle(), &files).await;
     screen.model.outbox = Some(outbox.clone());
+    let others = OtherChats::start(&mut runtime, others).await;
+    screen.model.others = Some(others.clone());
     handle_messages(&mut screen);
     let attention = if notify {
         let attention = Attention::start(&mut runtime).await;
@@ -1010,6 +1048,10 @@ pub(super) async fn run(
     }
     if let Some(went) = went_back {
         screen.send(CameBack { went }).await;
+    }
+    if !trouble.is_empty() {
+        let lines = trouble.into_iter().map(refused).collect();
+        screen.send(Say { lines }).await;
     }
     if let Some(keeper) = &keeper {
         let chat = session.clone();
@@ -1107,13 +1149,17 @@ pub(super) async fn run(
         let _ = attention.handle().stop().await;
     }
     drop(mode);
+    let Some(went) = went_back else {
+        return super::left(&others, &last).await;
+    };
+    let _ = others.stop().await;
     if let Some(why) = super::not_saved(&last) {
         return Err(ActonAIError::prompt_failed(why));
     }
-    Ok(went_back.map_or(Left::Over, |went| Left::WentBack {
+    Ok(Left::WentBack {
         went: Box::new(went),
         settings: last.settings.own,
-    }))
+    })
 }
 
 /// What the shell says has come. Leaves what there is to send.
@@ -1238,6 +1284,30 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         let own = actor.handle().clone();
         if actor.model.screen.went_back(ctx.message()) {
             actor.model.signal(Signal::WentBack(ctx.message().clone()));
+        }
+        Reply::pending(actor.model.mail(&own).send())
+    });
+    // `/sessions` and `/new`: what became of each request comes back in the
+    // same way.
+    screen.mutate_on::<ChatsFound>(|actor, ctx| {
+        let own = actor.handle().clone();
+        actor.model.screen.chats_found(ctx.message());
+        Reply::pending(actor.model.mail(&own).send())
+    });
+    screen.mutate_on::<AnotherReady>(|actor, ctx| {
+        let own = actor.handle().clone();
+        let AnotherReady { asked, result } = ctx.message().clone();
+        actor.model.screen.another_ready(asked, result);
+        Reply::pending(actor.model.mail(&own).send())
+    });
+    screen.mutate_on::<Agreed>(|actor, ctx| {
+        let own = actor.handle().clone();
+        let Agreed { asked, to } = ctx.message().clone();
+        match to {
+            // The other chat is taken once this one is closed.
+            AgreedTo::It => actor.model.signal(Signal::Quit),
+            AgreedTo::Elsewhere(ready) => actor.model.screen.another_ready(asked, Ok(ready)),
+            AgreedTo::Nothing(why) => actor.model.screen.another_ready(asked, Err(why)),
         }
         Reply::pending(actor.model.mail(&own).send())
     });
@@ -1750,8 +1820,11 @@ impl Chat<'_> {
                 .with(Tone::Bad, "✗")
                 .with(Tone::Plain, format!(" {name} is not a command. "))
                 .with(Tone::Dim, "/help lists them.")],
-            // Only a command of the chat's own gets here.
-            slash::SlashAction::NotSlash => Vec::new(),
+            // Only a command of the chat's own gets here, and the screen does
+            // these two itself.
+            slash::SlashAction::NotSlash
+            | slash::SlashAction::Sessions(_)
+            | slash::SlashAction::New => Vec::new(),
         };
         if !lines.is_empty() {
             self.say(lines).await;

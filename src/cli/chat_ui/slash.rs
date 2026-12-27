@@ -18,6 +18,11 @@ pub enum SlashAction<'a> {
     History,
     /// `/back` — go back to before an earlier message.
     Back,
+    /// `/sessions` — change to another chat. Carries what follows the
+    /// command: nothing, or the chat's name.
+    Sessions(&'a str),
+    /// `/new` — change to a new chat.
+    New,
     /// `/retry` — resend the previous user message.
     Retry,
     /// `/settings`, `/config` or `/options` — show or change settings.
@@ -76,6 +81,9 @@ pub fn parse(input: &str) -> SlashAction<'_> {
         "/history" if rest.is_empty() => SlashAction::History,
         "/retry" if rest.is_empty() => SlashAction::Retry,
         "/receipt" if rest.is_empty() => SlashAction::Receipt,
+        "/sessions" => SlashAction::Sessions(rest),
+        "/new" if rest.is_empty() => SlashAction::New,
+        "/new" => SlashAction::TakesNothing(NEW_USAGE),
         "/back" if rest.is_empty() => SlashAction::Back,
         "/back" => SlashAction::TakesNothing(BACK_USAGE),
         "/clear" => SlashAction::TakesNothing(CLEAR_USAGE),
@@ -113,6 +121,10 @@ pub const HISTORY_USAGE: &str =
 /// What `/back` is told when it is given anything.
 pub const BACK_USAGE: &str = "/back lists your messages, to go back to before one of them. It \
      takes nothing after it.";
+
+/// What `/new` is told when it is given anything.
+pub const NEW_USAGE: &str = "/new starts another chat. It takes nothing after it, and none was \
+     started.";
 
 /// What `/retry` is told when it is given anything.
 pub const RETRY_USAGE: &str = "/retry sends your previous message again. It takes nothing after \
@@ -157,6 +169,9 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      /retry            resend the previous user message\n  \
      /back             go back to before one of your messages: the conversation,\n  \
      \x20                 the files that were changed since, or both\n  \
+     /sessions         change to another chat, or see which there are\n  \
+     /sessions NAME    change to that one\n  \
+     /new              start another chat\n  \
      /settings         show the settings and change one\n  \
      /settings NAME VALUE [--session]\n  \
      \x20                 change one and save it, or keep it to this session.\n  \
@@ -205,6 +220,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/history", "list messages in the current session"),
     ("/retry", "resend the previous message"),
     ("/back", "go back to before an earlier message"),
+    ("/sessions", "change to another chat"),
+    ("/new", "start another chat"),
     ("/settings", "show the settings and change one"),
     ("/model", "move this session to another model"),
     ("/receipt", "show what the last turn took"),
@@ -289,6 +306,7 @@ mod tests {
             ("/history", SlashAction::History, HISTORY_USAGE),
             ("/retry", SlashAction::Retry, RETRY_USAGE),
             ("/receipt", SlashAction::Receipt, RECEIPT_USAGE),
+            ("/new", SlashAction::New, NEW_USAGE),
             ("/exit", SlashAction::Exit, EXIT_USAGE),
             ("/quit", SlashAction::Exit, EXIT_USAGE),
             ("/q", SlashAction::Exit, EXIT_USAGE),

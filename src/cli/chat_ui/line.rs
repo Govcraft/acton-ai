@@ -8,6 +8,8 @@
 //!
 //! [`ChatSession`]: crate::session::chat::ChatSession
 
+mod chats;
+
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::time::Duration;
@@ -18,6 +20,7 @@ use futures::{FutureExt as _, StreamExt as _};
 use indicatif::ProgressBar;
 use tokio::sync::watch;
 
+pub(super) use self::chats::LineChats;
 use super::agents_md::{self, AgentsDesk};
 use super::screen::{search_setup_hint, went_without, Finished};
 use super::style::Theme;
