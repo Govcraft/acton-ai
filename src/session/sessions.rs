@@ -222,7 +222,9 @@ impl OpenSession {
     }
 
     /// Messages that wait from before, as when a chat goes on behind another
-    /// runtime. They go with [`Resume`](super::chat::Resume).
+    /// runtime. They go with [`Resume`](super::chat::Resume). Before that,
+    /// send each [errand](super::errand::Errand::from_queue) among them, or
+    /// it is passed over: nobody is there to do it.
     #[must_use]
     pub fn with_queue(mut self, queue: MessageQueue<RowId>) -> Self {
         self.queue = queue;

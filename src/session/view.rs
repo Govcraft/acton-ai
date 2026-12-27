@@ -34,6 +34,9 @@ pub struct View {
     pub turn: Option<RunningTurn>,
     /// The person's own command that runs.
     pub command: Option<RunningCommand>,
+    /// What a front end does itself just now, in its place in the queue.
+    /// Never at the same time as a turn or a command.
+    pub errand: Option<RunningErrand>,
     /// What the person sent meanwhile. Each keeps its name when it goes and
     /// becomes a row. One that goes into the running turn becomes part of
     /// its answer: see [`RunningTurn::added`].
@@ -158,6 +161,18 @@ pub enum Step {
     /// The person asked to stop it, and it has not ended yet. A tool
     /// without a result is what it waits for, for a while.
     Stopping,
+}
+
+/// Something a front end does itself. See [`super::errand`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RunningErrand {
+    /// Its name.
+    pub row: RowId,
+    /// What the person wrote.
+    pub text: Arc<str>,
+    /// When it began, on the runtime's clock.
+    pub since: EventTime,
 }
 
 /// The person's own command that runs.

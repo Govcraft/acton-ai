@@ -18,6 +18,7 @@ use super::asked;
 use super::back::{self, Going};
 use super::choices::{self, Choices};
 use super::companions::{About, Companions, FilesAsked, Prepared};
+use super::errand::{Errand, ErrandOver, YourTurn};
 use super::ledger::{is_missing, Entry, Ledger, NotKept, Place};
 use super::note::{AnsweredBy, Receipt, Returned};
 use super::row::{Command, Printed, Question, RowId, What};
@@ -438,6 +439,8 @@ pub(super) struct Carried {
     /// Whether nothing of the turn that runs does, although its end is not
     /// heard yet.
     settled: bool,
+    /// Who does the errands that wait.
+    errands: HashMap<RowId, ActorHandle>,
     /// Whether the turn that runs is recorded.
     recorded: bool,
     /// The last turn that ended.
@@ -630,6 +633,28 @@ fn from_a_front_end(chat: &mut ManagedActor<Idle, ChatSession>) {
         doing.then(async move { asker.send(Submitted { row, refused }).await });
         doing.all()
     });
+    chat.mutate_on::<Errand>(|actor, ctx| {
+        let errand = ctx.message().clone();
+        let row = errand.row.clone();
+        let errands = &mut actor.model.carried.errands;
+        errands.insert(row.clone(), errand.front_end);
+        let sent = |at| Event::ErrandSent {
+            row: errand.row,
+            text: errand.text,
+            at,
+        };
+        let (mut doing, heard) = apply(actor, sent);
+        let (asker, refused) = (ctx.reply_envelope(), heard.refused);
+        if refused.is_some() {
+            actor.model.carried.errands.remove(&row);
+        }
+        doing.then(async move { asker.send(Submitted { row, refused }).await });
+        doing.all()
+    });
+    chat.mutate_on::<ErrandOver>(|actor, ctx| {
+        let row = ctx.message().row.clone();
+        apply(actor, |at| Event::ErrandOver { row, at }).0.all()
+    });
     chat.mutate_on::<Stop>(|actor, ctx| {
         let row = ctx.message().row.clone();
         apply(actor, |_| Event::StopRequested { row }).0.all()
@@ -637,6 +662,7 @@ fn from_a_front_end(chat: &mut ManagedActor<Idle, ChatSession>) {
     chat.mutate_on::<TakeBack>(|actor, ctx| {
         let row = ctx.message().row.clone();
         actor.model.printers.remove(&row);
+        actor.model.carried.errands.remove(&row);
         apply(actor, |_| Event::TakenBack { row }).0.all()
     });
     chat.mutate_on::<SendNext>(|actor, _| apply(actor, |at| Event::NextSent { at }).0.all());
@@ -1070,6 +1096,7 @@ fn carry_out(actor: &mut Chat, effects: Vec<Effect>, doing: &mut Doing) -> Answe
                 doing.then(async move { ai.cancel_turn(&turn).await });
             }
             Effect::RunCommand { row, command } => run(actor, &row, &command, doing),
+            Effect::BeginErrand { row, text } => begin_errand(actor, row, text, doing),
             Effect::StopCommand { .. } => stop_command(&actor.model, doing),
             Effect::Save { row } => save(actor, row),
             Effect::Clear => {
@@ -1237,6 +1264,26 @@ fn records_over(actor: &mut Chat, which: impl Fn(&TurnOver) -> bool, doing: &mut
                 records.send(over).await;
             }
         });
+    }
+}
+
+/// Has the front end do its errand, and waits for that no longer than its
+/// actor runs.
+fn begin_errand(actor: &mut Chat, row: RowId, text: Arc<str>, doing: &mut Doing) {
+    let front_end = actor.model.carried.errands.remove(&row);
+    let over = ErrandOver { row: row.clone() };
+    let watched = front_end.clone();
+    let gone = async move {
+        if let Some(front_end) = watched {
+            // An actor's tracker is closed once the actor runs, and is empty
+            // when the actor has stopped.
+            front_end.tracker().wait().await;
+        }
+        over
+    };
+    actor.model.working = Some(BackgroundTurn::start(actor.handle(), gone));
+    if let Some(front_end) = front_end {
+        doing.then(async move { front_end.send(YourTurn { row, text }).await });
     }
 }
 
@@ -1466,6 +1513,10 @@ fn interrupt(actor: &mut Chat) -> Doing {
             Ending::Stopped,
         );
         note_command(actor, ran, note_of_a_lost(&running.command));
+    } else if let Some(errand) = view.errand {
+        // Its front end may have said that it is done, and not be heard.
+        let row = errand.row;
+        doing.extend(apply(actor, |at| Event::ErrandOver { row, at }).0);
     }
     doing
 }

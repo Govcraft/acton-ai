@@ -31,6 +31,9 @@ pub struct Waiting<I = MessageId> {
     pub images: Arc<[Image]>,
     /// When it may go.
     pub goes: Goes,
+    /// Whether the front end does it, and it is not for the model. See
+    /// [`Errand`](crate::session::errand::Errand).
+    pub errand: bool,
 }
 
 impl<I> Waiting<I> {
@@ -43,6 +46,7 @@ impl<I> Waiting<I> {
             text: text.into(),
             images: Arc::default(),
             goes: Goes::default(),
+            errand: false,
         }
     }
 
@@ -51,6 +55,17 @@ impl<I> Waiting<I> {
     pub fn with_images(mut self, images: impl Into<Arc<[Image]>>) -> Self {
         self.images = images.into();
         self
+    }
+
+    /// The same, as something the front end does itself. A turn cannot take
+    /// it in.
+    #[must_use]
+    pub fn as_errand(self) -> Self {
+        Self {
+            errand: true,
+            goes: Goes::AfterTheTurn,
+            ..self
+        }
     }
 
     /// The same message, going when `goes` says.

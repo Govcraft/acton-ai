@@ -24,6 +24,7 @@ pub mod back;
 pub mod chat;
 pub mod choices;
 mod companions;
+pub mod errand;
 mod ledger;
 pub mod note;
 pub mod open;
