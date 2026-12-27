@@ -21,6 +21,10 @@ pub(super) struct Beside {
     pictures: Vec<(Copied, Instant)>,
     /// Since when the clipboard is being read.
     reading: Option<Instant>,
+    /// Whether it is the terminal that was asked.
+    asks_terminal: bool,
+    /// Whether the terminal can be asked at all.
+    terminal_can: bool,
 }
 
 impl Beside {
@@ -84,7 +88,12 @@ impl Beside {
         // One that takes its time is shown after a moment.
         let slow = |since: &Instant| now.saturating_duration_since(*since) >= ON_ITS_WAY;
         if self.reading.as_ref().is_some_and(slow) {
-            rows.push(Line::dim(format!("  {spin} reading the clipboard")));
+            let what = if self.asks_terminal {
+                "asking your terminal for the picture · it may ask you first · esc stops waiting"
+            } else {
+                "reading the clipboard"
+            };
+            rows.push(Line::dim(format!("  {spin} {what}")));
         }
         rows
     }
@@ -110,9 +119,22 @@ impl Screen {
         }
     }
 
+    /// Somebody asks the terminal for a picture when this machine has no
+    /// clipboard to read.
+    pub(crate) fn may_ask_the_terminal(&mut self) {
+        self.beside.terminal_can = true;
+    }
+
     /// What was on the clipboard.
     pub(crate) fn copied_read(&mut self, read: &Result<Copied, NoPicture>, now: Instant) {
+        let not_here = matches!(read, Err(NoPicture::Elsewhere | NoPicture::NoClipboard));
+        if not_here && self.beside.terminal_can && !self.beside.asks_terminal {
+            self.beside.asks_terminal = true;
+            self.effects.push(Effect::AskTerminal);
+            return;
+        }
         self.beside.reading = None;
+        self.beside.asks_terminal = false;
         match read {
             Ok(picture) => self.beside.pictures.push((picture.clone(), now)),
             Err(why) => {

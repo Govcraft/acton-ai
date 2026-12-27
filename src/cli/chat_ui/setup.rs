@@ -24,7 +24,8 @@ use crate::first_model::{
 };
 use crate::input::only_visible;
 
-use super::live::{read_terminal, rows_below_the_cursor, Input, TerminalLost, TerminalMode};
+use super::keyboard::read_terminal;
+use super::live::{rows_below_the_cursor, Input, TerminalLost, TerminalMode};
 use super::painter::Painter;
 use super::screen::Frame;
 use super::text::{Line, Tone};
@@ -852,7 +853,9 @@ pub async fn run(
     handle_messages(&mut screen);
     let screen = screen.start().await;
     screen.send(Draw).await;
-    read_terminal(&screen, closed);
+    // Nobody pastes a picture here.
+    let (_, asks) = mpsc::unbounded_channel();
+    read_terminal(&screen, closed, asks);
 
     let outcome = heard.recv().await.unwrap_or(Outcome::Left);
 

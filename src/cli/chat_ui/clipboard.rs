@@ -73,6 +73,12 @@ pub(super) enum NoPicture {
     TooLarge {
         bytes: u64,
     },
+    /// The terminal was asked, and it or the person said no.
+    NotHandedOver,
+    /// The terminal was asked and doesn't know the question.
+    NotAnswered,
+    /// The person did not want to wait any longer.
+    Stopped,
     /// It could not be made into one that a model is sent.
     Unreadable,
 }
@@ -100,6 +106,11 @@ impl NoPicture {
                                 Copy the file there and name it with @."
                 .to_string(),
             Self::TookTooLong => "The clipboard did not hand over a picture in time.".to_string(),
+            Self::NotHandedOver => "Your terminal did not hand over the picture.".to_string(),
+            Self::NotAnswered => "This terminal can't hand over a picture. Name the picture's \
+                                  file with @."
+                .to_string(),
+            Self::Stopped => "The clipboard is not read any more.".to_string(),
             Self::TooLarge { bytes } => format!(
                 "The copied picture is too large to send: {}.",
                 tool_view::size(bytes)
@@ -107,6 +118,19 @@ impl NoPicture {
             Self::Unreadable => "The copied picture could not be read.".to_string(),
         }
     }
+}
+
+/// The picture whose file the terminal handed over.
+#[cfg(all(unix, feature = "pictures"))]
+pub(super) fn handed_over(data: &[u8]) -> Result<Copied, NoPicture> {
+    use crate::mention::{copied, measures, NotCopied};
+
+    let image = copied(data).map_err(|why| match why {
+        NotCopied::TooLarge { bytes } => NoPicture::TooLarge { bytes },
+        _ => NoPicture::Unreadable,
+    })?;
+    let measures = measures(&image);
+    Ok(Copied { image, measures })
 }
 
 /// Reads the picture on the clipboard. Answered with [`CopiedRead`].
