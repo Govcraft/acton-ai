@@ -17,12 +17,13 @@
 //! that has no entry here is still in [`Settings`](super::Settings) as
 //! `key = value`: the two together are the whole configuration.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use acton_reactive::prelude::*;
 
 use super::loosening;
+use super::models::{provider_of, Place};
 use super::project_config::{is_section, looser_of, Looser};
 use super::{ActonAIConfig, NamedProviderConfig};
 use crate::safe_defaults::SANDBOX_BY_DEFAULT;
@@ -59,6 +60,15 @@ impl SettingsList {
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&SettingEntry> {
         self.entries.iter().find(|entry| entry.key.join(".") == key)
+    }
+
+    /// The entry for `field` in the table of the provider `name`, wherever
+    /// that table is: a further model's is under its entry's.
+    pub(crate) fn of_provider(&self, name: &str, field: &str) -> Option<&SettingEntry> {
+        self.entries.iter().find(|entry| {
+            entry.key.last().is_some_and(|last| last == field)
+                && provider_of(&entry.key).is_some_and(|(of, _)| of == name)
+        })
     }
 }
 
@@ -327,6 +337,9 @@ pub(crate) struct Facts<'a> {
     pub(crate) capped_by_program: &'a BTreeSet<String>,
     /// The providers whose price the program set on the builder.
     pub(crate) priced_by_program: &'a BTreeSet<String>,
+    /// Whether a provider of the runtime uses the ChatGPT sign-in, which
+    /// one that the program added does without being in `config`.
+    pub(crate) on_sign_in: bool,
     /// Which of the runtime's limits follow the configuration while it
     /// runs.
     pub(crate) limits_live: LimitsLive,
@@ -836,12 +849,8 @@ impl Facts<'_> {
         let choices = names
             .iter()
             .map(|name| {
-                let model = self
-                    .config
-                    .providers
-                    .get(name)
-                    .map_or("", |provider| provider.model.as_str());
-                SettingChoice::word(name, model)
+                let model = self.config.provider_named(name);
+                SettingChoice::word(name, &model.map_or_else(String::new, |of| of.model))
             })
             .collect();
         let mut entry = self.entry(
@@ -884,7 +893,8 @@ impl Facts<'_> {
         held: Option<&NamedProviderConfig>,
         mark: &SettingProvider,
     ) -> Vec<SettingEntry> {
-        let of = |field: &str| key(["providers", &mark.name, field]);
+        let place = self.place(&mark.name);
+        let of = |field: &str| place.key(field);
         let levels = held.map_or_else(
             || crate::llm::ReasoningEffort::ALL.to_vec(),
             NamedProviderConfig::reasoning_efforts,
@@ -894,7 +904,15 @@ impl Facts<'_> {
             name: "model",
             group: SettingGroup::Model,
             about: "The model the provider is asked for.",
-            kind: SettingKind::Text,
+            kind: if place.model.is_some() {
+                SettingKind::Fixed {
+                    why: "This is a further model of its provider and is named by its own \
+                          table. To use another, change the provider."
+                        .to_string(),
+                }
+            } else {
+                SettingKind::Text
+            },
             when: SettingWhen::NextStart,
             resets: false,
         };
@@ -949,14 +967,64 @@ impl Facts<'_> {
             when: SettingWhen::NextStart,
             resets: true,
         };
+        let mut model = self.entry(of("model"), model, Some(mark));
+        if let (Some(_), Some(held)) = (&place.model, held) {
+            // The table's own name says it, not a key in it.
+            model.value = Some(held.model.as_str().into());
+            model.shown.clone_from(&held.model);
+            model.source = SettingSource::File;
+            model.loosens = false;
+        }
+        let taken = |entry: SettingEntry, has: bool| {
+            if has {
+                self.or_of_entry(entry, &place)
+            } else {
+                entry
+            }
+        };
         vec![
-            self.entry(of("model"), model, Some(mark)),
-            self.entry(of("reasoning_effort"), effort, Some(mark)),
-            self.entry(of("temperature"), temperature, Some(mark)),
-            self.entry(of("max_tokens"), answer_limit, Some(mark)),
+            model,
+            taken(
+                self.entry(of("reasoning_effort"), effort, Some(mark)),
+                held.is_some_and(|held| held.reasoning_effort.is_some()),
+            ),
+            taken(self.entry(of("temperature"), temperature, Some(mark)), true),
+            taken(self.entry(of("max_tokens"), answer_limit, Some(mark)), true),
             self.price(mark),
             self.api_key(held, mark),
         ]
+    }
+
+    /// Where the provider `name` is written. One the configuration does not
+    /// have would be an entry.
+    fn place(&self, name: &str) -> Place {
+        self.config.place(name).unwrap_or_else(|| Place {
+            entry: name.to_string(),
+            model: None,
+        })
+    }
+
+    /// A setting a further model leaves to its entry, with the entry's
+    /// value and that it came from there.
+    fn or_of_entry(&self, mut entry: SettingEntry, place: &Place) -> SettingEntry {
+        let (Some(_), Some(field)) = (&place.model, entry.key.last()) else {
+            return entry;
+        };
+        if lookup(self.held, &entry.key).is_some() {
+            return entry;
+        }
+        let Some(value) = lookup(self.held, &place.entry_key(field)) else {
+            return entry;
+        };
+        let what = match field.as_str() {
+            "reasoning_effort" => What::Effort { used: true },
+            "temperature" => What::Temperature,
+            _ => What::AnswerLimit,
+        };
+        entry.shown = what.shown(Some(value));
+        entry.value = Some(value.clone());
+        entry.source = SettingSource::Because(place.entry.clone());
+        entry
     }
 
     /// What the provider's tokens cost. A price the program set on the
@@ -964,7 +1032,7 @@ impl Facts<'_> {
     fn price(&self, mark: &SettingProvider) -> SettingEntry {
         let own = self.priced_by_program.contains(&mark.name);
         let mut entry = self.entry(
-            key(["providers", &mark.name, "pricing"]),
+            self.place(&mark.name).key("pricing"),
             Described {
                 what: What::Price,
                 name: "price",
@@ -992,7 +1060,11 @@ impl Facts<'_> {
             // Only one that goes down under a cap in dollars.
             entry.loosens = entry.value.is_some()
                 && (self.capped_by_program.contains(&mark.name)
-                    || loosening::capped_in_dollars(self.held, &mark.name));
+                    || loosening::capped_in_dollars(
+                        self.held,
+                        &mark.name,
+                        &self.place(&mark.name).entry,
+                    ));
         }
         entry
     }
@@ -1001,7 +1073,7 @@ impl Facts<'_> {
     fn api_key(&self, held: Option<&NamedProviderConfig>, mark: &SettingProvider) -> SettingEntry {
         let found = held.and_then(|held| key_source(held, self.is_set));
         SettingEntry {
-            key: key(["providers", &mark.name, "api_key"]),
+            key: self.place(&mark.name).key("api_key"),
             name: "API key",
             group: SettingGroup::Model,
             about: "Whether the provider's key is set, and where it is read from.",
@@ -1194,7 +1266,7 @@ impl Facts<'_> {
 
     fn window(&self, held: Option<&NamedProviderConfig>, mark: &SettingProvider) -> SettingEntry {
         let mut entry = self.entry(
-            key(["providers", &mark.name, "context_window_tokens"]),
+            self.place(&mark.name).key("context_window_tokens"),
             Described {
                 what: What::Window,
                 name: "window",
@@ -1224,11 +1296,27 @@ impl Facts<'_> {
     }
 }
 
+/// Puts the names of providers in the order a list has them: each entry,
+/// then its further models. `services` has the entry of each of those.
+pub(crate) fn by_service(names: &mut [String], services: &BTreeMap<String, String>) {
+    names.sort_unstable_by(|one, other| {
+        let place = |name: &String| {
+            let service = services.get(name).unwrap_or(name).clone();
+            (service != *name, name.clone(), service)
+        };
+        let ((a, a_name, a_service), (b, b_name, b_service)) = (place(one), place(other));
+        (a_service, a, a_name).cmp(&(b_service, b, b_name))
+    });
+}
+
 /// The list of settings for a configuration.
 pub(crate) fn listed(facts: &Facts<'_>) -> Vec<SettingEntry> {
     let config = facts.config;
-    let mut names: Vec<String> = config.providers.keys().cloned().collect();
-    names.sort_unstable();
+    // A further model is a provider here, as it is in a runtime.
+    let all = config.clone().expanded().providers;
+    let services = config.services();
+    let mut names: Vec<String> = all.keys().cloned().collect();
+    by_service(&mut names, &services);
     let in_force = config.effective_default();
     let marked: Vec<(SettingProvider, &NamedProviderConfig)> = names
         .iter()
@@ -1237,7 +1325,7 @@ pub(crate) fn listed(facts: &Facts<'_>) -> Vec<SettingEntry> {
                 name: name.clone(),
                 in_force: in_force == Some(name.as_str()),
             };
-            Some((mark, config.providers.get(name)?))
+            Some((mark, all.get(name)?))
         })
         .collect();
 
@@ -1268,7 +1356,7 @@ pub(crate) fn listed(facts: &Facts<'_>) -> Vec<SettingEntry> {
         .budget
         .as_ref()
         .is_some_and(|budget| budget.chatgpt_tokens.is_some());
-    if capped || marked.iter().any(|(_, held)| held.uses_chatgpt_plan()) {
+    if capped || facts.on_sign_in || marked.iter().any(|(_, held)| held.uses_chatgpt_plan()) {
         entries.push(facts.sign_in_cap());
     }
     // It says something only of a cap in dollars, and a budget with
@@ -1460,7 +1548,8 @@ pub(crate) fn listed(facts: &Facts<'_>) -> Vec<SettingEntry> {
 /// configuration has it: a list for one provider shows its rows either
 /// way.
 pub(crate) fn for_provider(facts: &Facts<'_>, name: &str) -> Vec<SettingEntry> {
-    let held = facts.config.providers.get(name);
+    let held = facts.config.provider_named(name);
+    let held = held.as_ref();
     let mark = SettingProvider {
         name: name.to_string(),
         in_force: true,

@@ -395,6 +395,7 @@ fn launch_text(event: &crate::launch::LaunchEvent) -> Option<&str> {
         LaunchEvent::Waiting { text, .. }
         | LaunchEvent::Notice { text, .. }
         | LaunchEvent::Safeguard { text }
+        | LaunchEvent::BudgetNotice { text }
         | LaunchEvent::McpServerFailed { text, .. }
         | LaunchEvent::SkillPathFailed { text, .. } => Some(text),
         LaunchEvent::McpNotice { .. } => None,

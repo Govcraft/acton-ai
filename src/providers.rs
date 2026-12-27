@@ -35,6 +35,11 @@ pub struct ProviderInfo {
     pub name: String,
     /// The model it serves.
     pub model: String,
+    /// The provider entry it is reached through: another provider's name
+    /// for one of the entry's further models, and its own name for any
+    /// other. Those with the same service share an address, a key and the
+    /// caps on that name, so a picker shows them together.
+    pub service: String,
     /// Whether it is the provider a prompt goes to when none is named.
     pub is_default: bool,
     /// Where a conversation sent to it goes.
@@ -78,18 +83,42 @@ impl ProviderInfo {
     /// reason.
     #[must_use]
     pub fn takes_no_effort(&self) -> bool {
-        acton_llm::takes_no_effort(&self.reasoning_efforts)
+        takes_no_effort(&self.reasoning_efforts)
     }
 }
 
-/// Whether `model`, which takes the efforts `levels`, takes `effort`. The
-/// error says why not, without naming the setting.
-pub(crate) fn check_effort(
+/// Whether a request to `model`, which takes the reasoning efforts
+/// `levels`, can carry `effort`.
+///
+/// The check of [`ProviderInfo::check_effort`] for a model that is no
+/// provider of the runtime yet, such as one from the list of a ChatGPT plan.
+///
+/// ```rust
+/// use acton_ai::llm::ReasoningEffort::{High, Low, Medium};
+/// use acton_ai::providers::check_effort;
+///
+/// assert!(check_effort("m", &[Low, High], High).is_ok());
+/// let why = check_effort("m", &[Low, High], Medium).expect_err("not a level");
+/// assert!(why.contains("low"));
+/// ```
+///
+/// # Errors
+///
+/// Says in a sentence without its full stop what the model takes instead.
+pub fn check_effort(
     model: &str,
     levels: &[ReasoningEffort],
     effort: ReasoningEffort,
 ) -> Result<(), String> {
     acton_llm::check_effort(model, levels, effort).map_err(|error| effort_reason(&error))
+}
+
+/// Whether a model that takes the efforts `levels` has none to choose, so
+/// that a front end shows no control for it. True as well where the only
+/// choice is not to reason.
+#[must_use]
+pub fn takes_no_effort(levels: &[ReasoningEffort]) -> bool {
+    acton_llm::takes_no_effort(levels)
 }
 
 /// Why an effort does not fit, without the setting's name before it.
@@ -362,6 +391,7 @@ mod tests {
         let taking = |efforts: &[ReasoningEffort]| ProviderInfo {
             name: "big".to_string(),
             model: "opus".to_string(),
+            service: "big".to_string(),
             is_default: true,
             location: ProviderLocation::Unknown,
             context_window: None,

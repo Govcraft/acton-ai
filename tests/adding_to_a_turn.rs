@@ -371,3 +371,25 @@ async fn a_model_that_wants_the_roles_in_turn_gets_them_and_the_history_stays_as
         ai.shutdown().await.expect("shutdown");
     }
 }
+
+#[tokio::test]
+async fn a_restored_question_is_sent_again_in_its_place_with_what_was_added_to_it() {
+    let server = MockServer::start(vec![Round::text("done")]).await;
+    let ai = runtime_pointed_at(&server, "adding-restored").await;
+    let added = Message::user("use tabs");
+    let conversation = ai
+        .conversation()
+        .restore([Message::user("look"), added.clone()])
+        .restore_added([added.clone()])
+        .build()
+        .await;
+    assert_eq!(conversation.added_while_it_worked(), [added]);
+
+    let again = TurnOptions::new().again();
+    let answer = conversation.send_with("look", again).await;
+
+    assert_eq!(answer.expect("an answer").text, "done");
+    let said = ["user: look", "user: use tabs", "assistant: done"];
+    assert_eq!(held(&conversation), said);
+    ai.shutdown().await.expect("shutdown");
+}

@@ -54,10 +54,11 @@ impl UsageSnapshot {
         plans
             .into_iter()
             .map(|name| {
-                let own = self
-                    .budget
-                    .as_ref()
-                    .and_then(|budget| budget.provider_tokens.get(name));
+                let own = self.budget.as_ref().and_then(|budget| {
+                    budget
+                        .token_caps_on(name)
+                        .min_by_key(|cap| cap.remaining_tokens())
+                });
                 let plan = match (own, shared) {
                     (Some(own), Some(shared))
                         if own.remaining_tokens() <= shared.remaining_tokens() =>

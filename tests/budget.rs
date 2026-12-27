@@ -698,6 +698,97 @@ async fn spending_kept_in_a_ledger_file_is_counted_by_the_next_runtime() {
     ai.shutdown().await.expect("clean shutdown");
 }
 
+/// Two models under one entry, each with its price, and a cap on the entry
+/// that a ledger keeps.
+fn two_models_toml(server: &MockServer, dir: &tempfile::TempDir, second: bool) -> String {
+    let further = "[providers.claude.models.\"opus/mock\"]\n\
+                   pricing = { input_per_mtok = 4.0, output_per_mtok = 20.0 }\n";
+    format!(
+        "{}max_tokens = 100000\n{PRICING}{}[budget]\nledger = {:?}\n[budget.providers]\nclaude = 5.0\n",
+        provider_toml("claude", server, "sonnet-mock"),
+        if second { further } else { "" },
+        dir.path().join("spend.db").to_str().expect("a UTF-8 path")
+    )
+}
+
+/// A cap on a provider counts its further models, each at its own price. It
+/// goes on counting what one spent when it is out of the configuration.
+#[tokio::test]
+async fn a_cap_on_a_provider_counts_its_further_models_even_once_they_are_gone() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let server = MockServer::start(vec![Round::text("one").with_usage(1_000_000, 0)]).await;
+    let toml = two_models_toml(&server, &dir, true);
+    let ai = runtime_from_toml(&toml, "budget-models-1").await;
+
+    // The entry is the only one, so its main model answers by default.
+    assert_eq!(ai.default_provider_name(), "claude");
+    let listed: Vec<(String, String, String)> = ai
+        .providers()
+        .into_iter()
+        .map(|one| (one.name, one.model, one.service))
+        .collect();
+    let row = |name: &str, model: &str| (name.into(), model.into(), "claude".into());
+    assert_eq!(
+        listed,
+        [
+            row("claude", "sonnet-mock"),
+            row("claude/opus/mock", "opus/mock")
+        ]
+    );
+
+    ai.prompt("one")
+        .provider("claude/opus/mock")
+        .collect()
+        .await
+        .expect("under the cap");
+    flush_broadcasts(&ai).await;
+    assert_eq!(server.requests()[0]["model"], "opus/mock");
+    let standing = ai.usage().await.expect("usage").budget.expect("a budget");
+    assert_eq!(standing.providers["claude"].spent_microusd, 4_000_000);
+    ai.shutdown().await.expect("clean shutdown");
+
+    // The model's table is taken out. Its $4.00 still count, so the main
+    // model has $1.00 left.
+    let server = MockServer::start(vec![Round::text("never sent").with_usage(1_000_000, 0)]).await;
+    let toml = two_models_toml(&server, &dir, false);
+    let ai = runtime_from_toml(&toml, "budget-models-2").await;
+    let standing = ai.usage().await.expect("usage").budget.expect("a budget");
+    assert_eq!(standing.providers["claude"].spent_microusd, 4_000_000);
+    let error = ai
+        .prompt("two")
+        .collect()
+        .await
+        .expect_err("a whole answer of $1.50 is more than is left");
+    assert!(
+        error.to_string().contains("claude"),
+        "the entry is named: {error}"
+    );
+    assert_eq!(server.request_count(), 0);
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn a_further_model_without_a_price_fails_a_launch_under_a_dollar_cap() {
+    let server = MockServer::start(vec![]).await;
+    let toml = format!(
+        "{}{PRICING}[providers.claude.models.opus]\n[budget]\ntotal_usd = 5.0\n",
+        provider_toml("claude", &server, "sonnet-mock"),
+    );
+    let config = acton_ai::config::from_str(&toml).expect("the config must parse");
+    let error = ActonAI::builder()
+        .app_name("budget-models-unpriced")
+        .apply_config(config)
+        .expect("the config must apply")
+        .launch()
+        .await
+        .expect_err("the model's spending would not be seen")
+        .to_string();
+    assert!(
+        error.contains("[providers.claude.models.\"opus\".pricing]"),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn with_a_ledger_a_request_that_could_cross_the_cap_is_not_sent() {
     let dir = tempfile::tempdir().expect("a temporary directory");
@@ -1713,18 +1804,73 @@ async fn a_launch_takes_either_token_cap_for_a_plan_and_refuses_neither() {
             ai.shutdown().await.expect("clean shutdown");
         }
     }
+}
 
-    // On nothing, it would never apply.
-    let nobody = ActonAI::builder()
-        .app_name("budget-no-sign-in")
-        .provider_client("mine", ProviderConfig::custom("m"), Arc::new(Metered))
-        .budget(Budget::for_chatgpt_tokens(1_000))
-        .launch()
-        .await;
-    let Err(error) = nobody else {
-        panic!("no provider is on the sign-in");
+/// A person who signed out keeps the cap in the file. The program starts and
+/// says that the cap has nothing to count, the row is there to change it,
+/// and it holds from the first start with a provider on the sign-in, also
+/// one that only the program knows of.
+#[tokio::test]
+async fn a_cap_on_the_sign_in_waits_for_a_provider_that_uses_it() {
+    use acton_ai::launch::LaunchEvent;
+    let launch = |toml: &str, signed_in: bool| {
+        let (said, hears) = std::sync::mpsc::channel();
+        let config = acton_ai::config::from_str(toml).expect("the config must parse");
+        let mut builder = ActonAI::builder()
+            .app_name("budget-no-sign-in")
+            .apply_config(config)
+            .expect("the config must apply")
+            .provider_client("mine", ProviderConfig::custom("m"), Arc::new(Metered))
+            .default_provider("mine")
+            .launch_reporter(move |event| {
+                if let LaunchEvent::BudgetNotice { text } = event {
+                    said.send(text).expect("the test listens");
+                }
+            });
+        if signed_in {
+            let plan = ProviderConfig::chatgpt_plan("fast");
+            builder = builder.provider_client("plan", plan, Arc::new(Metered));
+        }
+        async move { (builder.launch().await.expect("it starts"), hears) }
     };
-    assert!(error.to_string().contains("chatgpt_tokens"), "{error}");
+    let row = async |ai: &ActonAI| {
+        let list = ai.list_settings().await.expect("listed");
+        list.get("budget.chatgpt_tokens")
+            .map(|row| row.shown.clone())
+    };
+    let capped = "[budget]\nchatgpt_tokens = 100\n";
+
+    let (ai, hears) = launch(capped, false).await;
+    let notices = ai.budget_launch_notices();
+    assert_eq!(notices, hears.try_iter().collect::<Vec<_>>());
+    let [notice] = notices.as_slice() else {
+        panic!("one notice: {notices:?}");
+    };
+    assert!(notice.contains("100 tokens"), "{notice}");
+    assert_eq!(row(&ai).await.as_deref(), Some("100 tokens"));
+    for _ in 0..2 {
+        asked(&ai, "mine")
+            .await
+            .expect("the cap is not on this one");
+    }
+    ai.shutdown().await.expect("clean shutdown");
+
+    let (ai, hears) = launch(capped, true).await;
+    assert_eq!(hears.try_iter().count(), 0);
+    let mut refused = false;
+    for _ in 0..10 {
+        refused = refused || asked(&ai, "plan").await.is_err();
+    }
+    assert!(refused, "the cap holds the provider that the program added");
+    ai.shutdown().await.expect("clean shutdown");
+
+    // Without a cap, there is a row to set one where something is on the
+    // sign-in.
+    for signed_in in [true, false] {
+        let (ai, _hears) = launch("", signed_in).await;
+        assert_eq!(row(&ai).await.is_some(), signed_in);
+        ai.shutdown().await.expect("clean shutdown");
+    }
 }
 
 /// While a runtime runs, the cap is set and counts at once. A provider's

@@ -90,13 +90,11 @@ pub(super) fn apply_completion_limit(
         // Launch reports ambiguous defaults and unknown provider names.
         return;
     };
-    let Some(selected) = config.providers.get_mut(&name) else {
+    let Some(selected) = config.provider_named(&name) else {
         return;
     };
-    selected.max_tokens = Some(limit);
-    for name in selected.failover.clone() {
-        if let Some(backup) = config.providers.get_mut(&name) {
-            backup.max_tokens = Some(limit);
-        }
+    config.limit_answers(&name, limit);
+    for backup in &selected.failover {
+        config.limit_answers(backup, limit);
     }
 }

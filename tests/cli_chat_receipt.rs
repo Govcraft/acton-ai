@@ -1202,3 +1202,126 @@ async fn the_pages_a_turn_drew_on_are_listed_under_its_answer_and_in_its_receipt
     // Once under the turn, once in the receipt read from its record.
     assert_eq!(shown.left.matches(row).count(), 2, "{}", shown.left);
 }
+
+/// Plays a person who waits for each text to be drawn and then types what
+/// belongs to it. Returns everything the chat drew.
+fn typing(terminal: &OwnedFd, steps: &[(&str, &[u8])]) -> Vec<u8> {
+    let send = |bytes: &[u8]| {
+        let _ = nix::unistd::write(terminal, bytes);
+    };
+    let mut drawn = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let mut steps = steps.iter();
+    let mut next = steps.next();
+    let (mut told, mut since) = (0, 0);
+    while let Ok(read) = nix::unistd::read(terminal, &mut chunk) {
+        if read == 0 {
+            break;
+        }
+        drawn.extend_from_slice(&chunk[..read]);
+        let asked = drawn.windows(4).filter(|seen| seen == b"\x1b[6n").count();
+        if asked > told {
+            let row = drawn.iter().filter(|byte| **byte == b'\n').count() + 1;
+            send(format!("\x1b[{row};1R").as_bytes());
+            told = asked;
+        }
+        if let Some((seen, typed)) = next {
+            if contains(&drawn[since..], seen.as_bytes()) {
+                if *seen == ALLOW {
+                    // A key pressed before a person can have read the
+                    // question is not taken for an answer.
+                    std::thread::sleep(Duration::from_millis(1500));
+                }
+                since = drawn.len();
+                send(typed);
+                next = steps.next();
+            }
+        }
+    }
+    drawn
+}
+
+/// What the chat draws when it asks before a tool runs.
+const ALLOW: &str = "Allow ";
+
+/// Everything under `folder` that is named after a conversation, as the
+/// name of the folder it is in and the conversation's ID.
+fn of_conversations(folder: &Path) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("conv_") {
+            let kind = folder.file_name().unwrap_or_default().to_string_lossy();
+            let id = name.split('.').next().unwrap_or_default();
+            found.push((kind.into_owned(), id.to_string()));
+        } else {
+            found.extend(of_conversations(&entry.path()));
+        }
+    }
+    found.sort();
+    found
+}
+
+/// What a chat keeps beside its database goes by the session and not by the
+/// one time it was opened, so deleting the session finds all of it.
+#[tokio::test]
+async fn a_session_opened_twice_leaves_nothing_behind_when_it_is_deleted() {
+    let write = json!({ "path": "notes.txt", "content": "new" });
+    let server = MockServer::start(vec![
+        Round::text("first answer"),
+        Round::tool_call("call_1", "write_file", write),
+        Round::text("second answer"),
+        // The run that `/again` makes.
+        Round::text("another answer"),
+    ])
+    .await;
+    let dir = project(&server, "");
+    std::fs::write(dir.path().join("notes.txt"), "old").expect("a file");
+
+    on_a_terminal(dir.path(), |terminal| {
+        typing(
+            terminal,
+            &[("Message the model", b"go\r"), ("recorded ", b"\x04")],
+        )
+    })
+    .await;
+    let shown = on_a_terminal(dir.path(), |terminal| {
+        typing(
+            terminal,
+            &[
+                ("Message the model", b"write it down\r"),
+                (ALLOW, b"y"),
+                ("recorded ", b"/case {\"contains\": \"answer\"}\r"),
+                ("added case", b"/again 1\r"),
+                // It costs money, by the prices in the config.
+                ("Start with", b"/again go\r"),
+                ("1 of 1 passed", b"\x04"),
+            ],
+        )
+    })
+    .await
+    .left;
+    assert!(shown.contains("1 of 1 passed"), "{shown}");
+
+    let kept = of_conversations(&dir.path().join(".data"));
+    let kinds: Vec<&str> = kept.iter().map(|(kind, _)| kind.as_str()).collect();
+    assert_eq!(kinds, ["again", "kept", "turns", "typed"], "{kept:?}");
+    assert!(kept.iter().all(|(_, id)| *id == kept[0].1), "{kept:?}");
+
+    let deleted = tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
+        .current_dir(dir.path())
+        .args(["session", "delete", "receipts", "--force"])
+        .env("ACTON_AI_TRUST_PROJECT_CONFIG", "1")
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join(".config"))
+        .env("XDG_DATA_HOME", dir.path().join(".data"))
+        .output()
+        .await
+        .expect("it runs");
+    assert!(deleted.status.success(), "{deleted:?}");
+    assert_eq!(of_conversations(&dir.path().join(".data")), []);
+    assert!(
+        dir.path().join("cases.jsonl").exists(),
+        "it is the person's"
+    );
+}

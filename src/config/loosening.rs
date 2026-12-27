@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 
 use crate::config::list::{INPUT_PRICE, OUTPUT_PRICE};
 use crate::config::loosening_words::{price_down, told, Words};
+use crate::config::models::provider_of;
 use crate::config::project_config::{is_section, looser_of, Looser};
 use crate::config::ActonAIConfig;
 use crate::providers::ProviderLocation;
@@ -101,7 +102,10 @@ pub(crate) fn of(
             Looser::Sent => sent = true,
             // A price is four keys, and is told once.
             Looser::Cheaper => {
-                cheaper.extend(key.get(1).cloned());
+                cheaper.extend(provider_of(key).map(|(name, rest)| {
+                    let table = key[..key.len() - rest.len()].to_vec();
+                    (name, table)
+                }));
             }
             Looser::Any => found.push((last, words.changed())),
             Looser::Given => {
@@ -164,11 +168,9 @@ pub(crate) fn of(
     if sent {
         found.extend(sent_elsewhere(before, after));
     }
-    found.extend(
-        cheaper
-            .iter()
-            .filter_map(|name| counts_for_less(&was, &is, name, capped.contains(name))),
-    );
+    found.extend(cheaper.iter().filter_map(|(name, table)| {
+        counts_for_less(&was, &is, name, table, capped.contains(name))
+    }));
     let word = found.first()?.0.clone();
     Some(Loosens {
         word,
@@ -176,32 +178,36 @@ pub(crate) fn of(
     })
 }
 
-/// Whether a cap in dollars counts what the provider `name` uses.
-pub(crate) fn capped_in_dollars(config: &toml::Table, name: &str) -> bool {
+/// Whether a cap in dollars counts what the provider `name` uses, whose
+/// entry is `entry`: another name than its own for a further model.
+pub(crate) fn capped_in_dollars(config: &toml::Table, name: &str, entry: &str) -> bool {
     let cap = |key: &[&str]| {
         let key: Vec<String> = key.iter().map(ToString::to_string).collect();
         at(config, &key).is_some()
     };
-    cap(&["budget", "total_usd"]) || cap(&["budget", "providers", name])
+    cap(&["budget", "total_usd"])
+        || cap(&["budget", "providers", name])
+        || cap(&["budget", "providers", entry])
 }
 
-/// The word and the sentence for a provider whose price goes down or is
-/// taken away while a cap in dollars counts what it uses.
+/// The word and the sentence for a provider, kept under `table`, whose
+/// price goes down or is taken away while a cap in dollars counts what it uses.
 fn counts_for_less(
     was: &toml::Table,
     is: &toml::Table,
     name: &str,
+    table: &[String],
     capped: bool,
 ) -> Option<(String, String)> {
-    let provider = ["providers", name].map(String::from);
-    if !(capped || capped_in_dollars(was, name)) || at(is, &provider).is_none() {
+    let entry = table.get(1).map_or(name, String::as_str);
+    if !(capped || capped_in_dollars(was, name, entry)) || at(is, table).is_none() {
         return None;
     }
     // Input that is cached has the price of input when it has none itself.
     let price = |config: &toml::Table| -> Option<[f64; 4]> {
         let of = |field: &str| {
-            let key = ["providers", name, "pricing", field].map(String::from);
-            at(config, &key).and_then(number)
+            let own = ["pricing", field].map(String::from);
+            at(config, &[table, &own].concat()).and_then(number)
         };
         let input = of(INPUT_PRICE)?;
         Some([
@@ -280,6 +286,7 @@ fn sent_elsewhere(before: &str, after: &str) -> Vec<(String, String)> {
             "Where conversations are sent changes.".to_string(),
         )];
     };
+    let (was, is) = (was.expanded(), is.expanded());
     let mut found: Vec<(String, String)> = Vec::new();
     // The word is the name the person gave: a provider's, or the host
     // when it is the address itself that moved.

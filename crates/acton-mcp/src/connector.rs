@@ -21,6 +21,7 @@ use tokio::task::JoinSet;
 
 use crate::config::McpServerConfig;
 use crate::error::{McpError, McpErrorKind};
+use crate::reason;
 
 /// A live MCP client session.
 pub type McpService = RunningService<RoleClient, ClientConfig>;
@@ -53,6 +54,15 @@ pub trait McpConnector: fmt::Debug + Send + Sync + 'static {
     /// it is started without an environment variable it may need.
     fn start_hint(&self) -> Option<String> {
         None
+    }
+
+    /// `text`, which the server wrote in an error, without what this
+    /// connector reaches the server with: its address, with any password or
+    /// key in it, and its token.
+    ///
+    /// A connector that needs neither returns the text as it is.
+    fn without_keys(&self, text: String) -> String {
+        text
     }
 }
 
@@ -260,6 +270,15 @@ impl McpConnector for ConfigConnector {
         self.config.withheld_env_hint(&self.server_name)
     }
 
+    fn without_keys(&self, text: String) -> String {
+        let Some(url) = self.config.url.as_deref().map(str::trim) else {
+            return text;
+        };
+        let token = self.config.auth_token_env.as_deref();
+        let token = token.and_then(|name| std::env::var(name).ok());
+        reason::without_keys(text, url, token.as_deref())
+    }
+
     fn connect(&self) -> ConnectFuture {
         let server = self.server_name.clone();
         let client = self.client.clone();
@@ -402,13 +421,13 @@ async fn open(
             client
                 .serve(transport)
                 .await
-                .map_err(|e| McpError::connect_failed(server, e.to_string()))
+                .map_err(|e| McpError::connect_failed(server, reason::not_ready(&e)))
         }
         TransportPlan::Http { url, token } => {
             #[cfg(all(feature = "tls-custom", not(feature = "tls")))]
             prepare_tls(server)?;
             let mut http_config = StreamableHttpClientTransportConfig::with_uri(url.clone());
-            http_config.auth_header = token;
+            http_config.auth_header.clone_from(&token);
             if events {
                 let builder = || {
                     reqwest::Client::builder()
@@ -427,26 +446,31 @@ async fn open(
                 );
                 return serve_events(server, client, transport).await;
             }
-            // The transport's own client panics where the system has no CA
-            // certificates, as in a slim container image, even for a server
-            // reached over plain HTTP. There it gets one that has some.
-            let transport = if reqwest::Client::builder().build().is_ok() {
-                StreamableHttpClientTransport::from_config(http_config)
-            } else {
-                let http = with_bundled_roots(reqwest::Client::builder())
-                    .pool_max_idle_per_host(0)
-                    .redirect(same_origin_redirects())
-                    .build()
-                    .map_err(|_| no_http_client(server))?;
-                StreamableHttpClientTransport::with_client(http, http_config)
-            };
+            let http = plain_client().map_err(|_| no_http_client(server))?;
+            let transport =
+                StreamableHttpClientTransport::with_client(EventHttp(http), http_config);
 
-            client
-                .serve(transport)
-                .await
-                .map_err(|e| McpError::connect_failed(server, format!("{url}: {e}")))
+            client.serve(transport).await.map_err(|e| {
+                let why = reason::without_keys(reason::not_ready(&e), &url, token.as_deref());
+                McpError::connect_failed(server, format!("{}: {why}", reason::place(&url)))
+            })
         }
     }
+}
+
+/// The client for a server without Events, set up like the transport's own.
+/// That one panics where the system has no CA certificates, as in a slim
+/// container image, even for a server reached over plain HTTP. Here it gets
+/// some.
+fn plain_client() -> reqwest::Result<reqwest::Client> {
+    let builder = || {
+        reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .redirect(same_origin_redirects())
+    };
+    builder()
+        .build()
+        .or_else(|_| with_bundled_roots(builder()).build())
 }
 
 fn no_http_client(server: &str) -> McpError {

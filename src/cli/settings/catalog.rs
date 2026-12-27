@@ -8,6 +8,7 @@ use crate::cli::overrides::Origins;
 use crate::cli::trust::SANDBOX_BY_DEFAULT;
 use crate::config::list::{self, Facts};
 pub(crate) use crate::config::list::{approval_shown, exact_dollars, grouped, number};
+use crate::config::models::Place;
 use crate::config::{
     ActonAIConfig, ApprovalMode, NamedProviderConfig, SettingEntry, SettingGroup, SettingKind,
     SettingSource, SettingWhen,
@@ -129,6 +130,12 @@ impl Relist {
             if let Some(now) = run.providers.get(name) {
                 provider.pricing.clone_from(&now.pricing);
                 provider.context_window_tokens = now.context_window_tokens;
+                for (model, own) in &mut provider.models {
+                    if let Some(now) = now.models.get(model) {
+                        own.pricing.clone_from(&now.pricing);
+                        own.context_window_tokens = now.context_window_tokens;
+                    }
+                }
             }
         }
     }
@@ -198,20 +205,26 @@ pub(crate) fn sheet(
 ) -> Result<Sheet, crate::cli::error::CliError> {
     let file = crate::config::config_file::target(launch.origins.file.as_deref())?;
     let config = launch.config;
+    // The providers a chat can be on, of which a further model is one.
+    let all = config.clone().expanded().providers;
     // A session that was moved to another provider reopens on it, unless
     // this command names one or the configuration no longer has it.
     let own = running
         .and_then(|running| running.remembered.kept_provider())
-        .filter(|name| launch.provider_flag.is_none() && config.providers.contains_key(*name));
+        .filter(|name| launch.provider_flag.is_none() && all.contains_key(*name));
     let provider = launch
         .provider_flag
         .or(own)
         .or_else(|| config.effective_default())
         .unwrap_or_default()
         .to_string();
-    let chosen = config.providers.get(&provider);
-    let mut names: Vec<String> = config.providers.keys().cloned().collect();
-    names.sort_unstable();
+    let chosen = all.get(&provider);
+    let place = config.place(&provider).unwrap_or_else(|| Place {
+        entry: provider.clone(),
+        model: None,
+    });
+    let mut names: Vec<String> = all.keys().cloned().collect();
+    list::by_service(&mut names, &config.services());
 
     // What each setting is called, what it takes and when a change
     // counts come from the library's list, which a desktop's settings
@@ -232,6 +245,7 @@ pub(crate) fn sheet(
         // Nor a cap.
         capped_by_program: &std::collections::BTreeSet::new(),
         priced_by_program: &std::collections::BTreeSet::new(),
+        on_sign_in: false,
         refuses_by_default: false,
         is_set: &is_set,
     };
@@ -245,11 +259,13 @@ pub(crate) fn sheet(
         running,
         own_provider: own.is_some(),
         provider: &provider,
+        place: &place,
         chosen,
         // A provider the file does not hold has nowhere to keep a setting.
-        provider_in_file: launch
-            .origins
-            .file_has(&key(["providers", &provider, "type"])),
+        provider_in_file: launch.origins.file_has(&match &place.model {
+            None => place.key("type"),
+            Some(model) => key(["providers", &place.entry, "models", model]),
+        }),
     };
     let mut entries = vec![
         book.provider(&names),
@@ -324,7 +340,13 @@ pub(crate) fn sheet(
         .and_then(toml::Value::as_integer)
         .and_then(|cap| u64::try_from(cap).ok());
     let file_price = origins
-        .in_file(&["providers", provider.as_str(), "pricing"])
+        .in_file(
+            &place
+                .key("pricing")
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        )
         .and_then(list::price_in);
     let file_caps_another = origins
         .in_file(&["budget", "providers"])
@@ -335,9 +357,7 @@ pub(crate) fn sheet(
         .and_then(toml::Value::as_str)
         .map(str::to_string);
     let named = |held: fn(&NamedProviderConfig) -> bool| -> std::collections::BTreeSet<String> {
-        config
-            .providers
-            .iter()
+        all.iter()
             .filter(|(_, provider)| held(provider))
             .map(|(name, _)| name.clone())
             .collect()
@@ -346,8 +366,17 @@ pub(crate) fn sheet(
         named(|provider| provider.pricing.is_none()),
         named(NamedProviderConfig::uses_chatgpt_plan),
     );
+    // A cap on an entry counts its further models.
+    let services = config.services();
     let token_capped = budget
-        .map(|budget| budget.provider_tokens.keys().cloned().collect())
+        .map(|budget| {
+            let capped = &budget.provider_tokens;
+            let under = services
+                .iter()
+                .filter(|(_, entry)| capped.contains_key(*entry))
+                .map(|(name, _)| name);
+            capped.keys().chain(under).cloned().collect()
+        })
         .unwrap_or_default();
     let sandbox_saved = match config.sandbox.as_ref() {
         Some(section) => section.enabled != Some(false),
@@ -377,7 +406,7 @@ pub(crate) fn sheet(
             providers: running.map_or_else(Vec::new, |running| {
                 names
                     .iter()
-                    .filter_map(|name| Some((name, config.providers.get(name)?)))
+                    .filter_map(|name| Some((name, all.get(name)?)))
                     .map(|(name, held)| ProviderFacts {
                         name: name.clone(),
                         model: held.model.clone(),
@@ -427,6 +456,8 @@ struct Book<'a> {
     /// The provider is the one the session remembers.
     own_provider: bool,
     provider: &'a str,
+    /// Where that provider's settings are written.
+    place: &'a Place,
     chosen: Option<&'a NamedProviderConfig>,
     provider_in_file: bool,
 }
@@ -447,12 +478,18 @@ impl Book<'_> {
         } else if self.launch.origins.file_has(key) {
             Source::File
         } else {
-            Source::Default
+            // What a further model leaves to its entry comes from there.
+            self.listed
+                .iter()
+                .find(|entry| entry.key == key)
+                .filter(|_| self.place.model.is_some())
+                .filter(|entry| matches!(entry.source, SettingSource::Because(_)))
+                .map_or(Source::Default, |entry| from_library(&entry.source))
         }
     }
 
     fn of_provider(&self, field: &str) -> Vec<String> {
-        key(["providers", self.provider, field])
+        self.place.key(field)
     }
 
     /// The kind of a setting kept under the provider's table: as given,
@@ -589,6 +626,10 @@ impl Book<'_> {
             source: match (self.source(&key), self.launch.provider_from) {
                 (Source::Default, Some(variable)) if !self.provider_in_file => {
                     Source::Environment(variable.to_string())
+                }
+                // Its table is named after it, and has no key that says so.
+                (Source::Default, _) if self.place.model.is_some() && self.provider_in_file => {
+                    Source::File
                 }
                 (other, _) => other,
             },
@@ -1387,6 +1428,34 @@ approval = "ask"
         assert!(matches!(&model.kind, Kind::Fixed(why) if why.contains("init")));
         // What is not kept under the provider can still be saved.
         assert!(sheet.entry(Id::Approval).expect("listed").changes());
+    }
+
+    /// A further model is listed as a provider is. What is set for it is
+    /// kept in its own table, and what it leaves out is said to come from
+    /// its entry.
+    #[test]
+    fn a_further_model_is_listed_with_its_own_table() {
+        let text = format!(
+            "default_provider = \"local/other\"\n{}[providers.local.models.other]\n\
+             max_tokens = 64\n",
+            FILE.replacen("default_provider = \"local\"", "", 1)
+        );
+        let sheet = sheet_of(&text, None);
+        let said = |id| shown(&sheet, id);
+        let pair = |value: &str, from: &str| (value.to_string(), from.to_string());
+        assert_eq!(said(Id::Provider), pair("local/other", "config file"));
+        assert_eq!(said(Id::Model), pair("other", "config file"));
+        assert_eq!(said(Id::AnswerLimit), pair("64 tokens", "config file"));
+        assert_eq!(said(Id::Temperature), pair("0.7", "local"));
+        assert_eq!(said(Id::Price), pair("none", "default"));
+
+        let row = |id| sheet.entry(id).expect("listed");
+        assert_eq!(
+            row(Id::Temperature).key_shown().as_deref(),
+            Some("providers.local.models.other.temperature")
+        );
+        assert!(row(Id::Temperature).changes());
+        assert!(!row(Id::Model).changes());
     }
 
     #[test]

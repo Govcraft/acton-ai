@@ -499,6 +499,10 @@ fn write_provider_plain(
     if let Some(cw) = p.context_window_tokens {
         output.write_line(&format!("      context_window_tokens: {cw}"))?;
     }
+    for model in p.models.keys() {
+        let further = crate::config::model_name(name, model);
+        output.write_line(&format!("      also:        {further}"))?;
+    }
     if let Some(rl) = &p.rate_limit {
         output.write_line(&format!(
             "      rate_limit:  {} req/min, {} tok/min",

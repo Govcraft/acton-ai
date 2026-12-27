@@ -103,6 +103,34 @@ async fn main() -> Result<(), ActonAIError> {
 If only one provider is registered, it automatically becomes the default. If multiple providers exist and no default is specified, `launch()` returns an error. You can inspect available providers with `runtime.provider_names()` and `runtime.has_provider("name")`.
 {% /callout %}
 
+### Several models of one provider
+
+In a configuration file, a provider's further models go under the provider, so the address and the key are written once:
+
+```toml
+default_provider = "claude"
+
+[providers.claude]
+type = "anthropic"
+model = "claude-sonnet-5-6"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[providers.claude.models."claude-opus-5-6"]
+reasoning_effort = "high"
+```
+
+A further model is called `claude/claude-opus-5-6`, and that name works wherever a provider's name does:
+
+```rust
+runtime
+    .prompt("Complex reasoning task")
+    .provider("claude/claude-opus-5-6")
+    .collect()
+    .await?;
+```
+
+A cap on `claude` covers all of its models together. The [reference](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/providers.md#several-models-under-one-provider) lists what a model's table may set and what it takes from the provider.
+
 ## Selecting a provider per-prompt
 
 Use `.provider("name")` on a `PromptBuilder` to route a specific prompt to a named provider:

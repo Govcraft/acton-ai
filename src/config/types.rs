@@ -3,6 +3,7 @@
 //! This module provides types for defining multiple named LLM providers
 //! and sandbox settings in configuration files.
 
+use crate::config::models::ModelFileConfig;
 use crate::error::ActonAIError;
 use crate::llm::{
     CircuitBreakerConfig, ExtraBody, OpenAiApi, ProviderConfig, RateLimitConfig, ReasoningEffort,
@@ -990,7 +991,9 @@ pub use acton_mcp::{McpServerConfig, DEFAULT_MCP_TOOL_TIMEOUT_SECS};
 
 // TOML accepts NaN and infinity. A JSON request would silently turn either
 // into null, losing the requested setting.
-fn finite_sample<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<f64>, D::Error> {
+pub(super) fn finite_sample<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<f64>, D::Error> {
     let value = Option::<f64>::deserialize(de)?;
     if value.is_some_and(|v| !v.is_finite()) {
         return Err(serde::de::Error::custom("expected a finite number"));
@@ -1179,6 +1182,13 @@ pub struct NamedProviderConfig {
     /// a workload whose requests share nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_caching: Option<bool>,
+
+    /// Further models of this provider, each by the model's own name, with
+    /// what is different about it. One is reached with this entry's address
+    /// and key, and is called `NAME/MODEL` wherever a provider's name is
+    /// taken: `claude/claude-opus-5-6`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, ModelFileConfig>,
 }
 
 /// Per-provider pricing, from `[providers.<name>.pricing]` in TOML.
@@ -1313,6 +1323,7 @@ impl NamedProviderConfig {
             failover: Vec::new(),
             fallback_model: None,
             prompt_caching: None,
+            models: BTreeMap::new(),
             reasoning_field: None,
             api: None,
         }
@@ -1346,6 +1357,7 @@ impl NamedProviderConfig {
             failover: Vec::new(),
             fallback_model: None,
             prompt_caching: None,
+            models: BTreeMap::new(),
             reasoning_field: None,
             api: None,
         }
@@ -1379,6 +1391,7 @@ impl NamedProviderConfig {
             failover: Vec::new(),
             fallback_model: None,
             prompt_caching: None,
+            models: BTreeMap::new(),
             reasoning_field: None,
             api: None,
         }

@@ -1434,6 +1434,8 @@ pub struct ConversationBuilder {
     sampling: SamplingParams,
     system_prompt: Option<String>,
     history: Vec<Message>,
+    /// What of `history` was added to its last question.
+    added: Vec<Message>,
     /// Whether to enable the built-in exit tool
     exit_tool_enabled: bool,
     keep_tool_rounds: Option<bool>,
@@ -1456,6 +1458,7 @@ impl ConversationBuilder {
             sampling: SamplingParams::default(),
             system_prompt: None,
             history: Vec::new(),
+            added: Vec::new(),
             exit_tool_enabled: false,
             keep_tool_rounds: None,
             tool_history_tokens: None,
@@ -1519,6 +1522,20 @@ impl ConversationBuilder {
     #[must_use]
     pub fn restore(mut self, messages: impl IntoIterator<Item = Message>) -> Self {
         self.history = messages.into_iter().collect();
+        self
+    }
+
+    /// Says which messages of the restored history were added to its last
+    /// question while the model worked on it, in order, when that question
+    /// got no answer. The conversation starts with them as
+    /// [`added_while_it_worked`](Conversation::added_while_it_worked), so
+    /// the question can be sent [`again`](TurnOptions::again).
+    ///
+    /// A saved chat has them in
+    /// [`OpenedChat::added`](crate::session::open::OpenedChat::added).
+    #[must_use]
+    pub fn restore_added(mut self, messages: impl IntoIterator<Item = Message>) -> Self {
+        self.added = messages.into_iter().collect();
         self
     }
 
@@ -1814,7 +1831,10 @@ impl ConversationBuilder {
 
         // Create watch channels with initial values
         let (history_tx, history_rx) = watch::channel(initial_history.clone());
-        let (added_tx, added_rx) = watch::channel(Vec::new());
+        let added = self.added.into_iter();
+        let added =
+            added.map(|said| AddedMessage::new(crate::types::MessageId::new(), said.content));
+        let (added_tx, added_rx) = watch::channel(added.collect());
         let (system_prompt_tx, system_prompt_rx) = watch::channel(self.system_prompt);
 
         let history_len = Arc::new(AtomicUsize::new(initial_history.len()));

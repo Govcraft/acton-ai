@@ -41,6 +41,7 @@ use crate::accounting::ledger::{SpendHold, SpendRecord};
 use crate::error::ActonAIError;
 use acton_reactive::prelude::*;
 use libsql::{Connection, Database};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The layout this build writes. Stored in the file as `user_version`.
@@ -106,6 +107,43 @@ pub(crate) struct OpenJournal {
     path: PathBuf,
     /// Every stored record, oldest first.
     pub(crate) records: Vec<SpendRecord>,
+    /// The provider entry that further models belong to, by the model's
+    /// provider name: every one this file was ever told of, so that what a
+    /// model spent goes on counting once it is out of the configuration.
+    pub(crate) services: BTreeMap<String, String>,
+}
+
+impl OpenJournal {
+    /// Stores which entry each provider of `services` belongs to, over what
+    /// the file said of the same name before.
+    ///
+    /// They are kept in a table of their own, made when there is first
+    /// something to put in it. The file's layout stays 2, which an acton-ai
+    /// that knows nothing of the table reads and writes as before.
+    pub(crate) async fn remember(
+        &mut self,
+        services: &BTreeMap<String, String>,
+    ) -> Result<(), ActonAIError> {
+        if services
+            .iter()
+            .all(|(name, service)| self.services.get(name) == Some(service))
+        {
+            return Ok(());
+        }
+        store_services(&self.connection, services)
+            .await
+            .map_err(|error| {
+                ActonAIError::configuration(
+                    "budget.ledger",
+                    format!(
+                        "the spend ledger at {} could not be prepared: {error}",
+                        self.path.display()
+                    ),
+                )
+            })?;
+        self.services.extend(services.clone());
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -206,6 +244,9 @@ impl SpendJournal {
         let records = read_all(&connection)
             .await
             .map_err(|error| failed("could not be read", &error))?;
+        let services = read_services(&connection)
+            .await
+            .map_err(|error| failed("could not be read", &error))?;
 
         Ok(OpenJournal {
             lock,
@@ -213,6 +254,7 @@ impl SpendJournal {
             connection,
             path: path.to_path_buf(),
             records,
+            services,
         })
     }
 
@@ -429,6 +471,49 @@ async fn has_column(
         )
         .await?;
     Ok(rows.next().await?.is_some())
+}
+
+/// Reads which entry each further model belongs to. A file without the
+/// table has none.
+async fn read_services(connection: &Connection) -> Result<BTreeMap<String, String>, libsql::Error> {
+    let mut services = BTreeMap::new();
+    if !has_column(connection, "services", "service").await? {
+        return Ok(services);
+    }
+    let mut rows = connection
+        .query("SELECT provider, service FROM services", ())
+        .await?;
+    while let Some(row) = rows.next().await? {
+        services.insert(row.get::<String>(0)?, row.get::<String>(1)?);
+    }
+    Ok(services)
+}
+
+/// Writes `services` over what the file holds, as one transaction.
+async fn store_services(
+    connection: &Connection,
+    services: &BTreeMap<String, String>,
+) -> Result<(), libsql::Error> {
+    let transaction = connection.transaction().await?;
+    transaction
+        .execute(
+            "CREATE TABLE IF NOT EXISTS services (
+                provider TEXT PRIMARY KEY,
+                service TEXT NOT NULL
+            )",
+            (),
+        )
+        .await?;
+    for (provider, service) in services {
+        transaction
+            .execute(
+                "INSERT INTO services (provider, service) VALUES (?1, ?2)
+                 ON CONFLICT (provider) DO UPDATE SET service = excluded.service",
+                libsql::params![provider.as_str(), service.as_str()],
+            )
+            .await?;
+    }
+    transaction.commit().await
 }
 
 /// Reads every record, oldest first.
@@ -708,6 +793,79 @@ mod tests {
 
         let reopened = SpendJournal::open(&path).await.unwrap();
         assert_eq!(reopened.records, [record("a", Some(7))]);
+    }
+
+    fn belonging(names: &[(&str, &str)]) -> BTreeMap<String, String> {
+        names
+            .iter()
+            .map(|(name, service)| ((*name).to_owned(), (*service).to_owned()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_entry_of_a_model_is_remembered_and_the_latest_word_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let mut journal = SpendJournal::open(&path).await.unwrap();
+        assert!(journal.services.is_empty());
+        journal
+            .remember(&belonging(&[("a/b/c", "a"), ("a/d", "a")]))
+            .await
+            .unwrap();
+        journal
+            .remember(&belonging(&[("a/b/c", "a/b")]))
+            .await
+            .unwrap();
+        let all = belonging(&[("a/b/c", "a/b"), ("a/d", "a")]);
+        assert_eq!(journal.services, all);
+        drop(journal);
+
+        assert_eq!(SpendJournal::open(&path).await.unwrap().services, all);
+    }
+
+    /// One ledger file can be shared with an acton-ai 0.43, which reads
+    /// layout 2 and refuses anything newer. So the table of entries leaves
+    /// the layout at 2, is not there until something is put in it, and is
+    /// not in the way of what 0.43 runs on the file: the statements below
+    /// are its own.
+    #[tokio::test]
+    async fn an_acton_ai_that_does_not_know_the_table_of_entries_uses_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let mut journal = SpendJournal::open(&path).await.unwrap();
+        journal.remember(&BTreeMap::new()).await.unwrap();
+        assert!(!has_column(&journal.connection, "services", "service")
+            .await
+            .unwrap());
+        journal
+            .remember(&belonging(&[("claude/opus", "claude")]))
+            .await
+            .unwrap();
+        append(&journal.connection, &record("a", Some(7)))
+            .await
+            .unwrap();
+        assert_eq!(read_version(&journal.connection).await.unwrap(), 2);
+
+        for statement in [
+            "CREATE TABLE IF NOT EXISTS spend (seq INTEGER PRIMARY KEY AUTOINCREMENT, \
+             key TEXT NOT NULL UNIQUE, provider TEXT NOT NULL, model TEXT NOT NULL, \
+             usage TEXT NOT NULL, cost_microusd INTEGER, posted_at_ms INTEGER NOT NULL, \
+             unsettled_hold INTEGER NOT NULL DEFAULT 0, charged_tokens INTEGER)",
+            "PRAGMA user_version = 2",
+            "INSERT OR IGNORE INTO spend (key, provider, model, usage, cost_microusd, \
+             posted_at_ms, unsettled_hold, charged_tokens) \
+             VALUES ('b', 'claude/opus', 'opus', '{\"input_tokens\":1,\"output_tokens\":1,\
+             \"cache_read_tokens\":0,\"cache_creation_tokens\":0}', \
+             5, 1798156800000, 0, NULL)",
+        ] {
+            journal.connection.execute(statement, ()).await.unwrap();
+        }
+        drop(journal);
+
+        let reopened = SpendJournal::open(&path).await.unwrap();
+        let keys: Vec<&str> = reopened.records.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(keys, ["a", "b"]);
+        assert_eq!(reopened.services, belonging(&[("claude/opus", "claude")]));
     }
 
     #[tokio::test]

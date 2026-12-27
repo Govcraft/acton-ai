@@ -176,10 +176,8 @@ impl CliRuntime {
         }
         if let Some(default) = &config.default_provider {
             let model = config
-                .providers
-                .get(default)
-                .map(|p| p.model.as_str())
-                .unwrap_or("?");
+                .provider_named(default)
+                .map_or_else(|| "?".to_string(), |p| p.model);
             tracing::info!(
                 default_provider = %default,
                 model = %model,
@@ -209,7 +207,9 @@ impl CliRuntime {
 
         // Taken after the first-run provider is in, so it describes the
         // runtime that launches rather than the file that was read.
-        let effective = crate::config::scrub::scrub_secrets(config.clone());
+        // A further model is a provider in the runtime, so a turn that ran
+        // on one finds it there by its name.
+        let effective = crate::config::scrub::scrub_secrets(config.clone().expanded());
 
         #[cfg(any(feature = "tls-ring", feature = "fips"))]
         let chatgpt_providers: Vec<String> = config

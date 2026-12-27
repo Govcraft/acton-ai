@@ -58,6 +58,12 @@ pub enum LaunchEvent {
         /// The notice.
         text: String,
     },
+    /// Something about the budget: that its cap on the ChatGPT sign-in has
+    /// nothing to count, because no provider uses the sign-in.
+    BudgetNotice {
+        /// The notice.
+        text: String,
+    },
     /// An MCP server is left out, because the runtime
     /// [starts without what failed](crate::facade::ActonAIBuilder::start_without_what_failed).
     /// Its tools are missing until the next launch.
@@ -148,6 +154,19 @@ impl Announcer {
                 });
             }
             None => tracing::warn!(provider, "{text}"),
+        }
+    }
+
+    /// Announces a notice about the budget.
+    pub(crate) fn budget_notice(&self, text: &str) {
+        match &self.reporter {
+            Some(report) => {
+                tracing::debug!("{text}");
+                report(LaunchEvent::BudgetNotice {
+                    text: text.to_string(),
+                });
+            }
+            None => tracing::warn!("{text}"),
         }
     }
 

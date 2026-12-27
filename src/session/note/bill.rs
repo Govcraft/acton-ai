@@ -6,14 +6,15 @@
 
 use serde::{Deserialize, Serialize};
 
-/// One provider's tokens against its cap, as the engine last counted them.
+/// Tokens against the cap that holds for them, as the engine last counted
+/// them: one provider's, or those of everything on the ChatGPT sign-in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct TokenCap {
     /// The tokens counted so far: what was sent, cached or not, and what
     /// the model wrote.
     pub used: u64,
-    /// The cap. The engine refuses the provider's next request once the
+    /// The cap. The engine refuses the next request it holds for once the
     /// count has reached it.
     pub cap: u64,
     /// Whether part of the count is the engine's estimate, because the
@@ -21,6 +22,11 @@ pub struct TokenCap {
     /// A count that is exact is written as it always was, without this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub estimated: bool,
+    /// Whether it is the one cap over every provider on the ChatGPT sign-in,
+    /// `[budget] chatgpt_tokens`, and the count that of all of them. Without
+    /// this it is the answering provider's own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole_sign_in: bool,
 }
 
 impl TokenCap {
@@ -31,6 +37,7 @@ impl TokenCap {
             used,
             cap,
             estimated: false,
+            whole_sign_in: false,
         }
     }
 
@@ -39,6 +46,15 @@ impl TokenCap {
     pub const fn about(self) -> Self {
         Self {
             estimated: true,
+            ..self
+        }
+    }
+
+    /// The same figures, as those of everything on the ChatGPT sign-in.
+    #[must_use]
+    pub const fn of_the_whole_sign_in(self) -> Self {
+        Self {
+            whole_sign_in: true,
             ..self
         }
     }
@@ -239,6 +255,31 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<TokenCap>(&about).expect("a cap read back"),
             saved.about()
+        );
+    }
+
+    #[test]
+    fn a_cap_over_the_whole_sign_in_says_so_and_an_older_version_reads_past_it() {
+        /// A cap as a version before this one knew it.
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct Before {
+            used: u64,
+            cap: u64,
+        }
+        let shared = TokenCap::exact(412_300, 2_000_000).of_the_whole_sign_in();
+        let saved = serde_json::to_string(&shared).expect("a cap as text");
+
+        assert_eq!(
+            serde_json::from_str::<TokenCap>(&saved).expect("a cap read back"),
+            shared
+        );
+        let before = Before {
+            used: 412_300,
+            cap: 2_000_000,
+        };
+        assert_eq!(
+            serde_json::from_str::<Before>(&saved).expect("a cap read before"),
+            before
         );
     }
 }

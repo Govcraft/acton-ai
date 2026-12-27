@@ -32,6 +32,7 @@
 //! ```
 
 use crate::budget::Spend;
+use crate::budget::{sum_of, BudgetConfig, SharedTokenCap};
 use acton_llm::Usage;
 use beankeeper::prelude::{
     Account, AccountCode, AccountType, Currency, JournalEntry, Ledger, Money, NaiveDate,
@@ -290,6 +291,27 @@ impl SpendLedger {
     #[must_use]
     pub fn provider_held_tokens(&self, provider: &str) -> u64 {
         self.tokens_held.get(provider).copied().unwrap_or(0)
+    }
+
+    /// What is set aside for the open holds of every provider that a cap of
+    /// `config` on `capped` counts, in micro-USD.
+    #[must_use]
+    pub fn held_microusd_against(&self, config: &BudgetConfig, capped: &str) -> u64 {
+        sum_of(&self.held, |name| config.counts(capped, name))
+    }
+
+    /// Tokens set aside for the requests in flight of every provider that a
+    /// token cap of `config` on `capped` counts.
+    #[must_use]
+    pub fn held_tokens_against(&self, config: &BudgetConfig, capped: &str) -> u64 {
+        sum_of(&self.tokens_held, |name| config.counts(capped, name))
+    }
+
+    /// Tokens set aside for the requests in flight of all the providers that
+    /// share `cap`, one of `config`'s.
+    #[must_use]
+    pub fn held_tokens_under(&self, config: &BudgetConfig, cap: &SharedTokenCap) -> u64 {
+        sum_of(&self.tokens_held, |name| config.shares(cap, name))
     }
 
     /// Posts or reverses the transaction behind a hold.
