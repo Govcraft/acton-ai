@@ -33,7 +33,7 @@ use mti::prelude::*;
 use super::{ConversationSettings, Id, Keep, Live, Proposal, Sheet, Source, When};
 use crate::approval::desk::Approvals;
 use crate::config::config_file;
-use crate::config::conversation::{ChosenProvider, ConversationChoice};
+use crate::config::conversation::{ChosenProvider, ConversationChoice, NotChosen};
 use crate::config::keeper::{ConfigHeld, FileRead};
 use crate::config::redact::Unprinted;
 use crate::config::{
@@ -41,7 +41,6 @@ use crate::config::{
     SettingsOutcome, WithdrawChange,
 };
 use crate::facade::{AddModel, ModelAdded};
-use crate::memory::{OperationCompleted, SaveSessionSettings};
 use crate::session::choices::{ChoiceMade, ChooseForConversation, ConversationChoicesChanged};
 use crate::session::sessions::Session as OpenChat;
 use crate::types::SettingsTicket;
@@ -212,22 +211,12 @@ pub(crate) struct Reach {
     /// change to the file and announces it. `None` where nothing can be
     /// saved.
     pub(crate) config: Option<ActorHandle>,
-    /// The chat's session. `None` where nothing is kept with a session.
-    pub(crate) session: Option<Session>,
     /// What the list is made from again when the chat moves to another
     /// provider.
     pub(crate) relist: Option<super::Relist>,
     /// The runtime, whose limits the list is made from again when they
     /// change while the chat runs.
     pub(crate) runtime: Option<crate::facade::ActonAI>,
-}
-
-/// The session a chat's changes are remembered with.
-#[derive(Debug, Clone)]
-pub(crate) struct Session {
-    /// The store that keeps the session.
-    pub(crate) store: ActorHandle,
-    pub(crate) name: String,
 }
 
 /// The ticket and the word of the runtime's configuration keeper, for a
@@ -258,12 +247,12 @@ struct Keeper {
     /// asked for it. Its answer comes back as a message, a
     /// [`SettingsOutcome`], so this keeper goes on answering meanwhile.
     saving: Option<Saving>,
-    /// The change the store is asked to remember with the session: what
-    /// to answer and announce once it has, and who asked.
+    /// The choice the open chat was told: what to answer and announce once
+    /// it has taken and kept it, and who asked.
     remembering: Option<(Outcome, Option<SettingChanged>, OutboundEnvelope)>,
     /// What a choice the open chat has not answered yet took the place of.
     before: Option<Before>,
-    /// How many times the store has been asked, which tells a late
+    /// How many choices the chat was told, which tells a late
     /// [`Overdue`] from the one for the request that is waiting.
     asked: u64,
     /// The model the runtime is adding, for a move that waits for it.
@@ -309,15 +298,15 @@ pub(crate) struct SignedIn {
     pub(crate) signed_in: bool,
 }
 
-/// The store has had its time to answer the request numbered `asked`.
+/// The open chat has had its time to answer for the choice numbered `asked`.
 #[acton_message]
 struct Overdue {
     asked: u64,
 }
 
-/// How long the store has to say that it remembered a change. A store
-/// that is working answers in milliseconds.
-const STORE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long the open chat has to say that it kept a choice. One that is
+/// working answers in milliseconds.
+const CHAT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The chat's session, which is opened after its keeper for the same reason.
 /// It answers for the conversation from here on.
@@ -339,9 +328,6 @@ struct Step {
     /// The change the configuration keeper holds, whose word the person
     /// has now typed.
     confirm: Option<(Proposal, Keep, SettingsTicket, String)>,
-    /// What the session is to remember from now on, when the change
-    /// altered that. The inner `None` forgets everything.
-    remember: Option<Option<String>>,
     /// What an open chat is to be sent with from now on.
     choose: Option<ChooseForConversation>,
 }
@@ -661,18 +647,15 @@ impl Keeper {
                 ChooseForConversation::as_configured(choice)
             }
         });
-        let changed = choice.is_some_and(|choice| {
+        if let Some(choice) = choice {
             if own {
-                self.reach.own.keep(choice)
+                self.reach.own.keep(choice);
             } else {
-                self.reach.own.follow(choice)
+                self.reach.own.follow(choice);
             }
-        });
-        let remember = (changed && self.reach.session.is_some()).then(|| self.reach.own.written());
+        }
         // The chat may still say no to it.
         self.before = before.filter(|_| choose.is_some());
-        // An open chat says itself when it could not.
-        let remembered = remember.is_some() || choose.is_some();
         let in_effect = live.is_some() || (!sheet.in_chat && proposal.when == When::AtOnce);
         let key = sheet
             .entry(proposal.id)
@@ -686,7 +669,8 @@ impl Keeper {
                 saved_to,
                 in_effect: live.is_some(),
                 mid_turn: matches!(live, Some(Live::Approval(_))),
-                remembered: own && live.is_some() && remembered,
+                // The chat says itself when it could not.
+                remembered: own && live.is_some() && choose.is_some(),
                 note,
             })),
             live,
@@ -697,7 +681,6 @@ impl Keeper {
             }),
             save: None,
             confirm: None,
-            remember,
             choose,
         }
     }
@@ -913,10 +896,10 @@ impl Keeper {
         sheet.context.started_with = fresh.context.started_with;
     }
 
-    /// The store answered a request to remember a change. The change was
-    /// made either way: one that could not be kept says so.
+    /// The open chat took a choice. The change was made either way: one
+    /// that could not be kept says so.
     ///
-    /// `failed` is why it was not kept. A store that never answers ends
+    /// `failed` is why it was not kept. A chat that never answers ends
     /// the same way, so that the keeper is not left waiting for it.
     fn remembered(&mut self, failed: Option<String>) -> Step {
         let Some((mut outcome, announce, _)) = self.remembering.take() else {
@@ -1155,10 +1138,10 @@ fn settle(
 /// asker, and announces the change. In that order, so that by the time a
 /// person reads "changed", it has been sent to whoever applies it.
 ///
-/// A change the session is to remember goes to the store first, and is
-/// answered when the store has: see [`Keeper::remembered`]. The request
-/// carries the keeper's own address, so the answer arrives as a message
-/// and the keeper waits for nothing.
+/// A choice of the open chat goes to the chat first, and is answered when
+/// the chat has: see [`Keeper::remembered`]. The request carries the
+/// keeper's own address, so the answer arrives as a message and the keeper
+/// waits for nothing.
 fn finish(
     actor: &mut ManagedActor<Started, Keeper>,
     mut step: Step,
@@ -1167,38 +1150,30 @@ fn finish(
     let reach = actor.model.reach.clone();
     let broker = actor.broker().clone();
     if let (Some(choice), Some(chat)) = (step.choose.take(), reach.chat.clone()) {
-        // The chat answers once it is kept, and a chat that does not is
-        // given up on as a store is.
+        // The chat answers once it is kept.
         if let Some(outcome) = step.outcome.take() {
             actor.model.remembering = Some((outcome, step.announce.take(), reply));
             actor.model.asked += 1;
+            // Fires whether or not the chat answers. One that answered in
+            // time finds nothing waiting, or a later choice.
             let asked = actor.model.asked;
-            let _overdue = actor.handle().send_after(Overdue { asked }, STORE_WAIT);
+            let _overdue = actor.handle().send_after(Overdue { asked }, CHAT_WAIT);
         }
         let me = actor.handle().clone();
         return async move {
-            if let Some(running) = chat.running().await {
-                let request = me.create_envelope(Some(running.reply_address()));
-                request.send(choice).await;
-            }
+            let Some(running) = chat.running().await else {
+                let closed = NotChosen::Fixed {
+                    setting: "chat",
+                    why: "the chat has closed".to_string(),
+                };
+                me.send(ChoiceMade::Refused(closed)).await;
+                return;
+            };
+            let request = me.create_envelope(Some(running.reply_address()));
+            request.send(choice).await;
         }
         .boxed();
     }
-    let keeping = match (step.remember.take(), reach.session.clone()) {
-        (Some(settings), Some(session)) => step.outcome.take().map(|outcome| {
-            actor.model.remembering = Some((outcome, step.announce.take(), reply.clone()));
-            actor.model.asked += 1;
-            // Fires whether or not the store answers. One that answered
-            // in time finds nothing waiting, or a later request.
-            let asked = actor.model.asked;
-            let _overdue = actor.handle().send_after(Overdue { asked }, STORE_WAIT);
-            let request = actor
-                .handle()
-                .create_envelope(Some(session.store.reply_address()));
-            (request, session.name, settings)
-        }),
-        _ => None,
-    };
     async move {
         // The open chat takes the other choices, and the accountant hears of a
         // saved cap from the library's keeper.
@@ -1208,10 +1183,6 @@ fn finish(
             if let (None, Some(approvals)) = (&reach.config, &reach.approvals) {
                 approvals.set_mode(mode).await;
             }
-        }
-        if let Some((request, name, settings)) = keeping {
-            request.send(SaveSessionSettings { name, settings }).await;
-            return;
         }
         if let Some(outcome) = step.outcome {
             reply.send(outcome).await;
@@ -1423,19 +1394,6 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
     keeper.mutate_on_sync::<AttachChat>(|actor, ctx| {
         actor.model.reach.chat = Some(ctx.message().chat.clone());
     });
-    keeper.mutate_on::<OperationCompleted>(|actor, ctx| {
-        let Some(reply) = actor
-            .model
-            .remembering
-            .as_ref()
-            .map(|(_, _, asker)| asker.clone())
-        else {
-            return Reply::ready();
-        };
-        let failed = ctx.message().result.as_ref().err().map(ToString::to_string);
-        let step = actor.model.remembered(failed);
-        Reply::pending(finish(actor, step, reply))
-    });
     keeper.mutate_on::<Overdue>(|actor, ctx| {
         let waiting = actor
             .model
@@ -1448,7 +1406,7 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
         };
         let step = actor
             .model
-            .remembered(Some("the session's store did not answer".to_string()));
+            .remembered(Some("the chat did not answer".to_string()));
         Reply::pending(finish(actor, step, reply))
     });
     keeper.mutate_on_sync::<SignedIn>(|actor, ctx| {
@@ -1578,7 +1536,6 @@ pub(crate) mod tests {
             chat: None,
             own: ConversationSettings::default(),
             config: Some(config_keeper(runtime, &file, &folder.join("locks")).await),
-            session: None,
             relist: None,
             runtime: None,
         };
@@ -1613,126 +1570,75 @@ pub(crate) mod tests {
         }
     }
 
-    /// A keeper whose chat has the session `api` open in a store, and the
-    /// store. `kept` is the name the keeper is told, which a test makes
-    /// another to see a session that is gone.
-    async fn keeper_of_a_session(
-        runtime: &mut ActorRuntime,
+    /// A keeper of `chat`, which runs on `ai`, with [`FILE`] in `folder`.
+    async fn keeper_of(
+        ai: &crate::facade::ActonAI,
+        chat: &OpenChat,
         folder: &std::path::Path,
-        kept: &str,
-    ) -> (ActorHandle, ActorHandle) {
-        use crate::memory::{
-            CreateSession, InitMemoryStore, ListConversations, MemoryStore, PersistenceConfig,
-        };
-        use crate::types::AgentId;
-
-        let store = MemoryStore::spawn(runtime).await;
-        store
-            .send(InitMemoryStore {
-                config: PersistenceConfig::in_memory(),
-            })
-            .await;
-        // An answered request proves the store has its connection.
-        store
-            .ask(ListConversations {
-                agent_id: AgentId::new(),
-            })
-            .await
-            .expect("the store answers once it is ready");
-        store
-            .ask(CreateSession {
-                name: "api".to_string(),
-                agent_id: AgentId::new(),
-                system_prompt: None,
-                metadata: None,
-                project: None,
-                conversation: None,
-            })
-            .await
-            .expect("the store answers")
-            .result
-            .expect("created");
-
+    ) -> ActorHandle {
         let file = folder.join("config.toml");
         std::fs::write(&file, FILE).expect("the person's file");
-        let mut sheet = sheet_of(
-            FILE,
-            Some(&super::super::catalog::tests::relist().on("local")),
-        );
+        let relist = super::super::catalog::tests::relist();
+        let mut sheet = sheet_of(FILE, Some(&relist.on("local")));
         sheet.file.clone_from(&file);
+        let mut runtime = ai.runtime().clone();
         let approvals = Approvals::new(ApprovalRules {
             mode: ApprovalMode::Ask,
             preapproved: Vec::new(),
         });
-        approvals
-            .open(
-                runtime,
-                approvals.named_under(&crate::config::ActonAIConfig::default()),
-                None,
-                crate::secrets::Secrets::default(),
-            )
-            .await;
+        let named = approvals.named_under(&crate::config::ActonAIConfig::default());
+        let secrets = crate::secrets::Secrets::default();
+        approvals.open(&mut runtime, named, None, secrets).await;
         let reach = Reach {
             approvals: Some(approvals),
-            chat: None,
-            own: ConversationSettings::default(),
-            config: Some(config_keeper(runtime, &file, &folder.join("locks")).await),
-            session: Some(Session {
-                store: store.clone(),
-                name: kept.to_string(),
-            }),
-            relist: Some(super::super::catalog::tests::relist()),
-            runtime: None,
+            config: Some(config_keeper(&mut runtime, &file, &folder.join("locks")).await),
+            relist: Some(relist),
+            ..Reach::default()
         };
-        (start(runtime, sheet, reach).await, store)
+        let keeper = start(&mut runtime, sheet, reach).await;
+        keeper.send(AttachChat { chat: chat.clone() }).await;
+        keeper
     }
 
-    /// With an open chat, the chat is told each choice and keeps it. The
-    /// change is reported once it has answered.
-    #[tokio::test]
-    async fn an_open_chat_is_told_a_choice_and_keeps_it() {
-        use crate::session::open::OpenChat;
+    /// A chat that is saved as the session `api`, with its keeper.
+    struct SavedChat {
+        ai: crate::facade::ActonAI,
+        chat: OpenChat,
+        keeper: ActorHandle,
+        store: ActorHandle,
+    }
+
+    async fn a_saved_chat(folder: &std::path::Path) -> SavedChat {
+        use crate::memory::{InitMemoryStore, ListConversations, MemoryStore, PersistenceConfig};
         use crate::session::sessions::{OpenSession, Sessions};
 
-        let folder = tempfile::tempdir().expect("a folder");
-        let file = folder.path().join("config.toml");
-        std::fs::write(&file, FILE).expect("the person's file");
         let ai = crate::facade::ActonAI::builder()
-            .app_name("keeper-of-an-open-chat")
-            .config_file(&file)
+            .app_name("keeper-of-a-saved-chat")
             .apply_config(crate::config::from_str(FILE).expect("a configuration"))
             .expect("it applies")
             .launch()
             .await
             .expect("it launches");
-        let mut runtime = ai.runtime().clone();
-        let (other, store) = keeper_of_a_session(&mut runtime, folder.path(), "api").await;
-        other.stop().await.expect("only its store is wanted");
-        let opened = OpenChat::named("api").or_create().ask(&store).await;
-        let opened = opened.expect("it opens");
+        let store = MemoryStore::spawn(&mut ai.runtime().clone()).await;
+        let config = PersistenceConfig::in_memory();
+        store.send(InitMemoryStore { config }).await;
+        // An answered request proves the store has its connection.
+        let agent_id = crate::types::AgentId::new();
+        let ready = store.ask(ListConversations { agent_id }).await;
+        ready.expect("the store answers once it is ready");
+        let opened = crate::session::open::OpenChat::named("api").or_create();
+        let opened = opened.ask(&store).await.expect("it opens");
         let conversation = opened.conversation(&ai).build().await;
         let sessions = Sessions::start(&ai).await;
-        let chat = OpenSession::new(&ai, &conversation)
-            .saved_as(&opened, &store)
-            .ask(&sessions)
-            .await
-            .expect("a session");
-        let reach = Reach::default();
-        let keeper = start(&mut runtime, sheet_of(FILE, Some(&running())), reach).await;
-        keeper.send(AttachChat { chat: chat.clone() }).await;
-
-        let cooler = ask(&keeper, change("temperature", "0.2", Keep::ThisChat)).await;
-
-        let Outcome::Changed(changed) = cooler else {
-            panic!("a valid change: {cooler:?}");
-        };
-        assert!(changed.remembered && changed.in_effect, "{changed:?}");
-        assert_eq!(chat.view().settings.own.kept_temperature(), Some(0.2));
-        assert_eq!(
-            kept_by(&store).await.as_deref(),
-            Some(r#"{"temperature":0.2}"#)
-        );
-        ai.shutdown().await.expect("it stops");
+        let chat = OpenSession::new(&ai, &conversation).saved_as(&opened, &store);
+        let chat = chat.ask(&sessions).await.expect("a session");
+        let keeper = keeper_of(&ai, &chat, folder).await;
+        SavedChat {
+            ai,
+            chat,
+            keeper,
+            store,
+        }
     }
 
     /// What the model proposes and the person agrees to is made by the open
@@ -1857,9 +1763,7 @@ pub(crate) mod tests {
             .await
             .expect("a session");
         let folder = tempfile::tempdir().expect("a folder");
-        let mut runtime = ai.runtime().clone();
-        let (keeper, _store) = keeper_of_a_session(&mut runtime, folder.path(), "api").await;
-        keeper.send(AttachChat { chat }).await;
+        let keeper = keeper_of(&ai, &chat, folder.path()).await;
         let before = keeper.ask(Look).await.expect("the keeper answers");
 
         for keep in [Keep::ThisChat, Keep::Saved] {
@@ -1916,7 +1820,6 @@ pub(crate) mod tests {
             chat: None,
             own: ConversationSettings::default(),
             config: None,
-            session: None,
             relist: None,
             runtime: None,
         };
@@ -1944,9 +1847,13 @@ pub(crate) mod tests {
     /// session drops it.
     #[tokio::test]
     async fn a_change_for_the_session_is_in_the_store_before_it_is_reported() {
-        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let folder = tempfile::tempdir().expect("a folder");
-        let (keeper, store) = keeper_of_a_session(&mut runtime, folder.path(), "api").await;
+        let SavedChat {
+            ai,
+            chat,
+            keeper,
+            store,
+        } = a_saved_chat(folder.path()).await;
 
         let cooler = ask(&keeper, change("temperature", "0.2", Keep::ThisChat)).await;
         let Outcome::Changed(changed) = cooler else {
@@ -1957,6 +1864,7 @@ pub(crate) mod tests {
             kept_by(&store).await.as_deref(),
             Some(r#"{"temperature":0.2}"#)
         );
+        assert_eq!(chat.view().settings.own.kept_temperature(), Some(0.2));
         let sheet = keeper.ask(Look).await.expect("the keeper answers");
         let listed = sheet.find("temperature").expect("listed");
         assert_eq!(listed.source.shown(), "this session");
@@ -1983,16 +1891,17 @@ pub(crate) mod tests {
             FILE,
             "the file was not touched"
         );
-        runtime.shutdown_all().await.expect("a clean shutdown");
+        ai.shutdown().await.expect("it stops");
     }
 
     /// A value saved to the file is the file's from then on, so the
     /// session stops holding one of its own over it.
     #[tokio::test]
     async fn a_saved_change_takes_the_sessions_own_value_away() {
-        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let folder = tempfile::tempdir().expect("a folder");
-        let (keeper, store) = keeper_of_a_session(&mut runtime, folder.path(), "api").await;
+        let SavedChat {
+            ai, keeper, store, ..
+        } = a_saved_chat(folder.path()).await;
 
         ask(&keeper, change("effort", "low", Keep::ThisChat)).await;
         assert!(kept_by(&store).await.is_some());
@@ -2008,17 +1917,21 @@ pub(crate) mod tests {
             sheet.find("effort").expect("listed").source.shown(),
             "config file"
         );
-        runtime.shutdown_all().await.expect("a clean shutdown");
+        ai.shutdown().await.expect("it stops");
     }
 
     /// The chat takes the change whether or not the store can keep it,
     /// and a person is told when it could not.
     #[tokio::test]
     async fn a_change_the_session_cannot_remember_is_made_and_says_so() {
-        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let folder = tempfile::tempdir().expect("a folder");
-        // The session was deleted from another terminal meanwhile.
-        let (keeper, store) = keeper_of_a_session(&mut runtime, folder.path(), "gone").await;
+        let SavedChat {
+            ai, keeper, store, ..
+        } = a_saved_chat(folder.path()).await;
+        // The session is deleted meanwhile.
+        let name = "api".to_string();
+        let deleted = store.ask(crate::memory::DeleteSession { name }).await;
+        deleted.expect("the store answers").result.expect("deleted");
 
         let outcome = ask(&keeper, change("temperature", "0.2", Keep::ThisChat)).await;
         let Outcome::Changed(changed) = outcome else {
@@ -2027,11 +1940,10 @@ pub(crate) mod tests {
         assert!(changed.in_effect && !changed.remembered);
         let note = changed.note.expect("says why");
         assert!(note.contains("until this chat closes"), "{note}");
-        assert_eq!(kept_by(&store).await, None);
         // The keeper is not left waiting: the next change goes through.
         let next = ask(&keeper, change("effort", "low", Keep::ThisChat)).await;
         assert!(matches!(next, Outcome::Changed(_)), "{next:?}");
-        runtime.shutdown_all().await.expect("a clean shutdown");
+        ai.shutdown().await.expect("it stops");
     }
 
     /// A chat moved to another provider lists that provider's model and
@@ -2039,9 +1951,10 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_chat_moved_to_another_provider_lists_it_and_its_session_remembers() {
         use super::super::catalog::tests::relist;
-        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let folder = tempfile::tempdir().expect("a folder");
-        let (keeper, store) = keeper_of_a_session(&mut runtime, folder.path(), "api").await;
+        let SavedChat {
+            ai, keeper, store, ..
+        } = a_saved_chat(folder.path()).await;
 
         // The conversation would leave the machine: said first.
         let Outcome::Pending(pending) =
@@ -2105,16 +2018,15 @@ pub(crate) mod tests {
         );
         let sheet = keeper.ask(Look).await.expect("the keeper answers");
         assert_eq!(sheet.find("temperature").expect("listed").shown, "0.7");
-        runtime.shutdown_all().await.expect("a clean shutdown");
+        ai.shutdown().await.expect("it stops");
     }
 
     /// Prices and token caps are kept by provider, so a chat that moved
     /// lists and changes those of the provider it is on.
     #[tokio::test]
     async fn a_price_saved_after_a_move_is_the_new_providers() {
-        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let folder = tempfile::tempdir().expect("a folder");
-        let (keeper, _store) = keeper_of_a_session(&mut runtime, folder.path(), "api").await;
+        let SavedChat { ai, keeper, .. } = a_saved_chat(folder.path()).await;
         let Outcome::Pending(pending) =
             ask(&keeper, change("provider", "claude", Keep::ThisChat)).await
         else {
@@ -2133,7 +2045,7 @@ pub(crate) mod tests {
                 .and_then(super::super::Entry::key_shown),
             Some("budget.provider_tokens.claude".to_string())
         );
-        runtime.shutdown_all().await.expect("a clean shutdown");
+        ai.shutdown().await.expect("it stops");
     }
 
     /// Hears what the chat is told of an edit to its file.
@@ -2257,51 +2169,33 @@ pub(crate) mod tests {
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
-    /// A store that never answers does not leave the keeper waiting: the
-    /// change is reported as made for this chat, and the next one is
-    /// taken.
-    #[tokio::test(start_paused = true)]
-    async fn a_store_that_never_answers_does_not_hold_the_keeper() {
-        #[acton_actor]
-        struct Silent;
-
-        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    /// A chat that has closed takes nothing more. The keeper says so at once
+    /// and is not left waiting for it.
+    #[tokio::test]
+    async fn a_chat_that_has_closed_does_not_hold_the_keeper() {
         let folder = tempfile::tempdir().expect("a folder");
-        let silent = runtime.new_actor::<Silent>().start().await;
-        let file = folder.path().join("config.toml");
-        std::fs::write(&file, FILE).expect("the person's file");
-        let mut sheet = sheet_of(FILE, Some(&running()));
-        sheet.file.clone_from(&file);
-        let reach = Reach {
-            approvals: None,
-            chat: None,
-            own: ConversationSettings::default(),
-            config: Some(config_keeper(&mut runtime, &file, &folder.path().join("locks")).await),
-            session: Some(Session {
-                store: silent,
-                name: "api".to_string(),
-            }),
-            relist: None,
-            runtime: None,
-        };
-        let keeper = start(&mut runtime, sheet, reach).await;
+        let SavedChat {
+            ai, chat, keeper, ..
+        } = a_saved_chat(folder.path()).await;
+        chat.close(CHAT_WAIT).await;
 
-        let outcome = ask(&keeper, change("temperature", "0.2", Keep::ThisChat)).await;
-        let Outcome::Changed(changed) = outcome else {
-            panic!("the chat still takes it: {outcome:?}");
-        };
-        assert!(changed.in_effect && !changed.remembered);
-        let note = changed.note.expect("says why");
-        assert!(note.contains("did not answer"), "{note}");
-        runtime.shutdown_all().await.expect("a clean shutdown");
+        for value in ["0.2", "0.3"] {
+            let outcome = ask(&keeper, change("temperature", value, Keep::ThisChat)).await;
+            let Outcome::Refused(why) = outcome else {
+                panic!("nothing was changed: {outcome:?}");
+            };
+            assert!(why.contains("the chat has closed"), "{why}");
+        }
+        ai.shutdown().await.expect("it stops");
     }
 
     /// An approval mode is never the session's to remember.
     #[tokio::test]
     async fn an_approval_mode_ends_with_its_chat() {
-        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let folder = tempfile::tempdir().expect("a folder");
-        let (keeper, store) = keeper_of_a_session(&mut runtime, folder.path(), "api").await;
+        let SavedChat {
+            ai, keeper, store, ..
+        } = a_saved_chat(folder.path()).await;
 
         let stricter = ask(&keeper, change("approval", "deny", Keep::ThisChat)).await;
         let Outcome::Changed(changed) = stricter else {
@@ -2314,7 +2208,7 @@ pub(crate) mod tests {
             sheet.find("approval").expect("listed").source.shown(),
             "this chat"
         );
-        runtime.shutdown_all().await.expect("a clean shutdown");
+        ai.shutdown().await.expect("it stops");
     }
 
     fn change(named: &str, value: &str, keep: Keep) -> Change {

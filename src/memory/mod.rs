@@ -59,6 +59,7 @@ mod claims;
 pub mod compaction;
 mod context;
 mod embeddings;
+mod entries;
 mod error;
 mod fact_file;
 mod fact_store;
@@ -129,6 +130,7 @@ pub use persistence::{
 };
 
 pub use branch::{Branched, SessionBranch, SetAside};
+pub use entries::{session_entries, SessionEntry};
 pub use session_claims::SessionClaim;
 // Re-export session store messages
 pub use store::{

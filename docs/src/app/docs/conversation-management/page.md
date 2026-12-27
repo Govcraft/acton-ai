@@ -647,7 +647,7 @@ let position = branched.session.message_count;
 - The old chat is claimed for your store. Copy what else belongs to it, then let it go with `ReleaseSession`.
 - You can send the same request again when you got no answer. The store goes back once.
 
-`SessionInfo::set_aside` and `SessionSummary::set_aside` say that a chat was set aside: for which conversation, when, and before which message. While its `folded` is true, `OpenProjectSession` doesn't choose that chat, and a list can show it under the one that took its place. It counts like any other again when it gets a new turn, or when the chat that took its place is deleted.
+`SessionInfo::set_aside` and `SessionSummary::set_aside` say that a chat was set aside: for which conversation, when, and before which message. While its `folded` is true, `OpenProjectSession` doesn't choose that chat, and a list can show it under the one that took its place. It counts like any other again when it gets a new turn, or when the chat that took its place is deleted. `session_entries` works out from a list of summaries which chat each earlier version belongs under, however many times the person went back.
 
 Deleting a chat doesn't delete the same words in the others. Ask with `AlsoIn` which other sessions hold some of the same messages, and tell the person before they confirm.
 
