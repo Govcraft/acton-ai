@@ -5,7 +5,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
-## 0.43.0 - 2026-12-26
+## 0.43.0 - 2026-12-27
 
 ### Added
 
@@ -709,6 +709,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A running runtime's context windows, summaries policy and round limits follow its configuration. A change made through the runtime to a provider's `context_window_tokens`, to the `[context]` section's window and summaries keys, or to `max_tool_rounds` and `max_repeated_rounds` under `[defaults]` counts for every turn that starts afterwards, and the new events `LimitsChanged` and `WindowKept` say what moved. A turn in flight keeps the limits it started with, with one exception: on a provider whose server takes the window on each request, as Ollama's does, the later rounds of a turn in flight name the new size, so a window made smaller during a turn can have those rounds cut by the server. What code fixed on the builder does not follow: `ActonAI::windows_follow_configuration()`, `summaries_follow_configuration()` and `round_limits_follow_configuration()` say which it is, and the settings list marks these entries `AtOnce` where they follow. In the chat, `/settings context`, `summaries` and `rounds` count from your next message.
 - `acton_ai::config::tool::SettingsTool`: a tool any front end can give its model. The model reads the runtime's settings, with no credential among them, and can propose a change to its reasoning effort, its temperature or, where the front end allows it, the provider. The front end's own actor puts each proposal to a person as a `ProposeSetting`, and only their `ProposalAnswered` carries a change out. A cancelled turn withdraws its question, an asker that has stopped is not waited for, and a setting that moved while the person was asked is left alone. A front end that sends an effort or a temperature of the conversation's own says so with `ConversationOn`, and the model is told that one.
 - A provider's reasoning effort and temperature follow the configuration of a running runtime. A change made through the runtime goes out with the provider's next request, also in a turn that has already started, and `LimitsChanged::sampling` names the provider. A value that a conversation or a prompt sets for itself still comes first. `ActonAI::sampling_follows_configuration()` says whether they follow. The `acton-ai` command's own chat works as before.
+- `acton_ai::safe_defaults::sign_in_folders` names every folder in which `acton-ai` or its desktop app can keep a ChatGPT sign-in, for an application to close with `ActonAIBuilder::keep_tools_out_of`.
 
 ### Fixed
 
@@ -1091,6 +1092,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `/again` sends each run the request the turn sent. The runs used the default system prompt and no temperature, whatever the chat was given with `--system`, `--temperature`, `/settings` or its config, so they could differ from the turn for that reason alone. The system prompt, the model settings and the limit on tool rounds now come from the turn's record, and the screen says when the record lacks one of them. The prompt includes the project facts the turn was told; the runs still have no memory tool.
 - `web_fetch` no longer reaches this machine or a private network by a roundabout way. It compared the host's text, so a name that led to a private address, `http://[::1]/`, a cloud machine's metadata address or a redirect to any of them passed. It now judges the addresses it connects to, on every redirect too. Public hosts such as `172.200.1.1` and `10.example.com` are no longer refused. Behind a proxy, which looks names up itself, a name that leads to a private address is the proxy's to refuse.
 - When `web_fetch` refuses a localhost or private address, the message to the model no longer ends with "check the input arguments", which hinted at another try after saying that none would help.
+- The file tools no longer read or change the file that says which projects' own settings you agreed to. With your home folder as the workspace, `write_file` could write a line there without a question where calls are approved unasked, and a later run would have taken it for your yes. A shell command can still reach the file from there, so start in a project folder.
+- `write_file` refuses a folder that tools are kept out of, such as the one for a ChatGPT sign-in, also before that folder exists. It used to create the folder and write in it when the workspace held it.
+- `acton-ai chat` saved a provider key as it was when a message held it and the turn used no tool, for example after `!env`. The keys and sign-in tokens the run knows are now replaced with `[redacted]` in every message it saves, and in the summary of a long chat. The model still sees them while the chat is open: what `!` prints goes with your next message. A chat saved by an earlier version keeps what it holds. To remove it, delete the session with `acton-ai session delete NAME`.
+- A request that was sent and never finished is counted by estimate and marked
+  as one. A request cancelled before the provider answered, stopped while the
+  model had only reasoned, timed out or cut off used to count as nothing, so
+  the cost shown was too low and a cap without a ledger file let more through.
+  An empty answer without usage is counted the same way. A request the
+  provider refused, or that never left, is still not counted.
+- With a ledger, a request under way when its provider stops is charged what
+  was set aside for it. It used to be given back.
+- With a ledger, a request that still waits for a rate limit when the runtime
+  stops costs nothing. It used to be charged in full when the file was next
+  opened.
+- The model's tools can no longer read the desktop app's saved ChatGPT sign-in. The command kept them out of its own sign-in only, so a shell command could read the other one from any folder, and in a home folder so could the file tools. With `ACTON_AI_CHATGPT_DIR` set, the usual folder now stays closed too. This holds for `chat`, `run-job`, `eval` and `serve`.
+- An MCP server that does not start no longer has its whole address shown. The
+  error and the log named the user name, password, path and query, so a key in
+  the address was printed. They name the scheme, host and port now, and give
+  the cause in a plain sentence, without the names of Rust types.
+  `acton_mcp::why_request_failed` words a failed request the same way.
 
 ### Changed
 
