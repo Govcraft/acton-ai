@@ -16,7 +16,7 @@ use crate::approval::make_safe;
 use crate::cli::settings::tilde;
 use crate::facade::ActonAI;
 use crate::skills::{
-    called, OfferedSkill, SkillRegistry, SkillSource, SkillsError, StartedSkill, Starts,
+    called, OfferedSkill, SkillRegistry, SkillSource, SkillsError, SkillsTold, StartedSkill, Starts,
 };
 
 /// The most skills the list under the box shows.
@@ -63,6 +63,26 @@ impl From<OfferedSkill<'_>> for Offered {
             what: format!("{from} · {}", make_safe(&what)),
         }
     }
+}
+
+/// What the person is told when skills changed and the model hears of it.
+pub(crate) fn told(changes: &SkillsTold) -> String {
+    let named = [
+        ("new", &changes.added),
+        ("changed", &changes.changed),
+        ("gone", &changes.gone),
+    ];
+    let named = named.into_iter().filter(|(_, names)| !names.is_empty());
+    let mut what: Vec<String> = named
+        .map(|(what, names)| format!("{what}: {}", make_safe(&names.join(", "))))
+        .collect();
+    if changes.not_shown > 0 {
+        what.push(format!("{} more", changes.not_shown));
+    }
+    format!(
+        "Skills have changed ({}). The model is told with your message.",
+        what.join("; ")
+    )
 }
 
 impl Skills {

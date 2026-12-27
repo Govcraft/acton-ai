@@ -499,6 +499,7 @@ fn what_a_turn_goes_without_is_said_once() {
     let prepared = Event::Prepared {
         turn: turn.clone(),
         memory: None,
+        skills: None,
         without,
     };
     // Until its request is out, the chat may still tell of the turn before.

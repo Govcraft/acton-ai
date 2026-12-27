@@ -47,6 +47,7 @@ use crate::shell::{
     command_in, note_of_a_lost, CommandEnded, CommandPrinted, Ending, OutputLine, OutputShown,
     RunCommand, StopCommand,
 };
+use crate::skills::{skills_noted, SkillRegistry, SkillsTold};
 use crate::stream::CollectedResponse;
 use crate::tools::present_plan::PLAN_NOTE;
 use crate::types::{CommandId, ConversationId, MessageId, TurnId};
@@ -510,6 +511,9 @@ pub(super) struct Carried {
     to_record: Vec<TurnOver>,
     /// The chat's own settings, as the store has them.
     pub(super) choices: Option<String>,
+    /// The skills that the chat's model has or was told of. `None` before
+    /// the first question: it has seen no list yet.
+    skills_told: Option<Arc<SkillRegistry>>,
     /// The going back that was asked for, until it is answered.
     pub(super) going_back: Option<Going>,
 }
@@ -521,6 +525,14 @@ impl Carried {
             choices,
             ..Self::default()
         }
+    }
+
+    /// Takes in which skills the turn has that begins now, and gives what
+    /// the model has to hear about them. `None` leaves them as they were.
+    fn skills_are(&mut self, now: Option<Arc<SkillRegistry>>) -> Option<String> {
+        let now = now?;
+        let told = self.skills_told.replace(Arc::clone(&now))?;
+        now.news_since(&told)
     }
 }
 
@@ -1008,9 +1020,14 @@ fn from_the_rest(chat: &mut ManagedActor<Idle, ChatSession>) {
         if let Some(recorder) = &prepared.recorder {
             asking.options = asking.options.record(recorder);
         }
+        let skills_news = actor.model.carried.skills_are(prepared.skills);
         let heard = Event::Prepared {
             turn,
             memory: prepared.news.as_ref().map(MemoryNews::changes),
+            skills: skills_news
+                .as_deref()
+                .and_then(skills_noted)
+                .map(SkillsTold::read),
             without: prepared.without,
         };
         let mut doing = apply(actor, |_| heard).0;
@@ -1027,6 +1044,10 @@ fn from_the_rest(chat: &mut ManagedActor<Idle, ChatSession>) {
                 conversation.note(news.text.clone()).await;
                 memory.send(NewsTold { news }).await;
             });
+        }
+        if let Some(news) = skills_news {
+            let conversation = setup.conversation.clone();
+            doing.then(async move { conversation.note(news).await });
         }
         // The person may have moved the chat while it was prepared.
         actor.model.carried.asked_of = actor.model.choices.answers(&setup.ai);
@@ -1242,6 +1263,7 @@ fn carry_out(actor: &mut Chat, effects: Vec<Effect>, doing: &mut Doing) -> Answe
             Effect::Clear => {
                 actor.model.carried.ledger.cleared();
                 actor.model.carried.last = None;
+                actor.model.carried.skills_told = None;
                 let conversation = setup.conversation.clone();
                 let memory = setup.companions.memory.clone();
                 doing.then(async move {

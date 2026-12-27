@@ -121,7 +121,12 @@ impl View {
             && rows
                 .skip_while(|what| !matches!(what, What::Question(_)))
                 .skip(1)
-                .take_while(|what| matches!(what, What::Noted(_) | What::MemoryChanged(_)))
+                .take_while(|what| {
+                    matches!(
+                        what,
+                        What::Noted(_) | What::MemoryChanged(_) | What::SkillsChanged(_)
+                    )
+                })
                 .any(|what| matches!(what, What::Noted(note) if &**note == PLAN_NOTE))
     }
 
@@ -191,6 +196,9 @@ pub enum Without {
     /// Nobody could say whether the project's memory had changed. The next
     /// question asks again.
     MemoryNews(Arc<str>),
+    /// Nobody could say whether the skills had changed. The turn has them as
+    /// they were known, and the next question asks again.
+    Skills(Arc<str>),
 }
 
 /// All that is known of a turn that ended, more than is saved with it.

@@ -47,6 +47,7 @@ mod keeper;
 mod offered;
 mod registry;
 mod started;
+mod told;
 mod types;
 
 pub(crate) use folders::{linked_in, own_folder};
@@ -56,4 +57,6 @@ pub use keeper::{SkillChanges, SkillsChanged};
 pub use offered::{OfferedSkill, Starts};
 pub use registry::SkillRegistry;
 pub use started::{called, Called, StartedSkill};
+pub(crate) use told::skills_noted;
+pub use told::SkillsTold;
 pub use types::{LoadedSkill, SkillInfo, SkillsError, SkippedSkill};

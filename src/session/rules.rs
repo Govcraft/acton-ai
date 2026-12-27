@@ -28,6 +28,7 @@ use crate::memory::MemoryChanges;
 use crate::policy::Refused;
 use crate::prompt::ImagesLeftOut;
 use crate::shell::command_in;
+use crate::skills::SkillsTold;
 use crate::types::{ProposalId, TurnId};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -171,6 +172,9 @@ pub enum Event {
         /// What changed in the project's memory, as the model is told it. It
         /// becomes a row before the question, where the history has it too.
         memory: Option<MemoryChanges>,
+        /// Which skills changed, as the model is told it. It is a row of its
+        /// own behind that one.
+        skills: Option<SkillsTold>,
         /// What it goes without.
         without: Vec<Without>,
     },
@@ -919,6 +923,7 @@ impl Rules {
             Event::Prepared {
                 turn,
                 memory,
+                skills,
                 without,
             } => {
                 if self.live(&turn).is_some() {
@@ -926,6 +931,9 @@ impl Rules {
                     self.went_without = Arc::from(without);
                     if let Some(changes) = memory {
                         self.told(What::MemoryChanged(changes));
+                    }
+                    if let Some(changes) = skills {
+                        self.told(What::SkillsChanged(changes));
                     }
                 }
             }

@@ -43,6 +43,7 @@ pub use broke_off::BrokeOff;
 use super::project_memory::{changes_noted, MemoryChanges};
 use crate::messages::{Message, MessageRole};
 use crate::shell::RanCommand;
+use crate::skills::{skills_noted, SkillsTold};
 
 /// What an opening line says after its identifier. It is for the model. A
 /// note is known by its identifier and its closing line alone, so a saved
@@ -257,6 +258,9 @@ pub enum Noted {
     /// What changed in the project's memory outside this conversation, as
     /// the model was told it. The person did not say it.
     MemoryChanged(MemoryChanges),
+    /// Which skills changed while the chat was open, as the model was told
+    /// it. The person did not say it.
+    SkillsChanged(SkillsTold),
     /// That the answer before it did not finish, and why. What was written
     /// of it by then is the assistant message ahead of the note. The person
     /// saw how the answer ended, so there is nothing more to show.
@@ -274,6 +278,9 @@ impl Noted {
         }
         if let Some(cause) = BrokeOff::read(body) {
             return Self::BrokeOff(cause);
+        }
+        if let Some(changes) = skills_noted(body) {
+            return Self::SkillsChanged(SkillsTold::read(changes));
         }
         match changes_noted(body) {
             Some(changes) => Self::MemoryChanged(MemoryChanges::read(changes)),

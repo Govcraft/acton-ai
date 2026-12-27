@@ -32,6 +32,7 @@ use crate::memory::MemoryChanges;
 use crate::messages::{Content, Image, Message, MessageRole};
 use crate::prompt::ImagesLeftOut;
 use crate::shell::{self, OutputLine, RanCommand};
+use crate::skills::SkillsTold;
 use crate::skills::StartedSkill;
 use crate::stream::ExecutedToolCall;
 use crate::types::{MessageId, TurnId};
@@ -126,6 +127,9 @@ pub enum What {
     /// question brings no more: what changes meanwhile is told with the next
     /// question.
     MemoryChanged(MemoryChanges),
+    /// Which skills changed while the chat was open, as the model was told
+    /// it. The person did not say it. It stands where news of memory does.
+    SkillsChanged(SkillsTold),
     /// Any other note the application added to the conversation, whole.
     Noted(Arc<str>),
 }
@@ -686,6 +690,7 @@ fn join(rows: &mut Vec<What>, message: &Message, question: Option<bool>) {
         rows.push(match noted {
             Noted::Command(ran) => What::Command(Command::from(&ran)),
             Noted::MemoryChanged(changes) => What::MemoryChanged(changes),
+            Noted::SkillsChanged(changes) => What::SkillsChanged(changes),
             Noted::Other(note) => What::Noted(Arc::from(note)),
             Noted::BrokeOff(_) => {
                 belongs_to_its_answer(rows);

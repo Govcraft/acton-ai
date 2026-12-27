@@ -14,6 +14,7 @@ use crate::instructions::{InForce, InForceNow, OnceOthersWait};
 use crate::kept_files::{KeepTurnFiles, TurnFiles};
 use crate::memory::{MemoryNews, MemoryTold, NewsForTurn, MEMORY_REPLY};
 use crate::record::{RunRecorder, TurnBegan};
+use crate::skills::{SkillRegistry, Skills};
 use crate::types::{ConversationId, TurnId};
 use acton_reactive::prelude::*;
 use std::sync::Arc;
@@ -49,6 +50,9 @@ pub(super) struct Companions {
     /// The [`TurnRecords`](crate::record::TurnRecords) that records the
     /// chat's turns.
     pub(super) records: Option<ActorHandle>,
+    /// The skills of the runtime, when they are read from folders and so
+    /// may change.
+    pub(super) skills: Option<Skills>,
     /// The files the chat's own system prompt was made from.
     pub(super) sources: Vec<ContextSource>,
     /// The chat's own system prompt, with nothing of theirs in it.
@@ -90,6 +94,8 @@ pub(super) struct Prepared {
     pub(super) sources: Vec<ContextSource>,
     /// What the model has to hear of memory before the question.
     pub(super) news: Option<MemoryNews>,
+    /// The skills the turn has, when somebody looked.
+    pub(super) skills: Option<Arc<SkillRegistry>>,
     /// What the turn is recorded with.
     pub(super) recorder: Option<RunRecorder>,
     /// What did not come.
@@ -103,6 +109,7 @@ impl Companions {
             || self.instructions.is_some()
             || self.memory.is_some()
             || self.records.is_some()
+            || self.skills.is_some()
             || !self.sources.is_empty()
     }
 
@@ -111,7 +118,8 @@ impl Companions {
     /// it stays news until the next one.
     pub(super) async fn prepare(self, about: About) -> Prepared {
         let news = self.memory.as_ref().filter(|_| !about.again);
-        let (files, (given, sources, recorder), news) = futures::join!(
+        let skills = self.skills.as_ref().filter(|_| !about.again);
+        let (files, (given, sources, recorder), news, skills) = futures::join!(
             files_of(self.files.as_ref(), &about),
             // A record names the instruction files the turn was given.
             async {
@@ -124,11 +132,13 @@ impl Companions {
                 (given, sources, recorder)
             },
             news_of(news.map(|(memory, _)| memory)),
+            skills_of(skills),
         );
         let mut without = Vec::new();
         let files = came(files, Without::KeptFiles, &mut without);
         let given = came(given, Without::Instructions, &mut without);
         let news = came(news, Without::MemoryNews, &mut without);
+        let skills = came(skills, Without::Skills, &mut without);
         let recorder = came(recorder, Without::Record, &mut without);
         Prepared {
             turn: about.turn,
@@ -136,6 +146,7 @@ impl Companions {
             prompt: self.prompt_with(given.as_ref()),
             sources,
             news,
+            skills,
             recorder,
             without,
         }
@@ -191,6 +202,15 @@ async fn recorder_of(
     let ready = records.ask_with_timeout(began, RECORD_REPLY).await;
     let ready = ready.map_err(|error| error.to_string())?.recorder;
     ready.map(Some).map_err(|error| error.to_string())
+}
+
+/// Looks at the folders. Files that are as they were are not read again.
+async fn skills_of(skills: Option<&Skills>) -> Result<Option<Arc<SkillRegistry>>, String> {
+    let Some(skills) = skills else {
+        return Ok(None);
+    };
+    let looked = skills.look().await;
+    looked.map(Some).map_err(|error| error.to_string())
 }
 
 async fn in_force(instructions: Option<&Asker>) -> Result<Option<InForce>, String> {

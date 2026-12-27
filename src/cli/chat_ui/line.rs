@@ -23,7 +23,7 @@ use tokio::sync::watch;
 pub(super) use self::chats::LineChats;
 use super::agents_md::{self, AgentsDesk};
 use super::screen::{search_setup_hint, went_without, Finished, NOT_HELD};
-use super::skills::Skills;
+use super::skills::{self, Skills};
 use super::style::Theme;
 use super::turn_news::{Drawn, News};
 use super::{ansi, question, render, spinner, tool_render};
@@ -627,8 +627,12 @@ impl<'a> Turns<'a> {
     async fn show(&self, view: &View, shown: &mut Shown, over: bool) {
         let mut pieces = Vec::new();
         for row in view.rows.iter().filter(|row| !shown.rows.contains(&row.id)) {
-            if let What::MemoryChanged(changes) = &row.what {
-                pieces.push(Piece::Said(project_memory::changed(changes)));
+            match &row.what {
+                What::MemoryChanged(changes) => {
+                    pieces.push(Piece::Said(project_memory::changed(changes)));
+                }
+                What::SkillsChanged(changes) => pieces.push(Piece::Said(skills::told(changes))),
+                _ => {}
             }
         }
         shown.rows = view.rows.iter().map(|row| row.id.clone()).collect();
