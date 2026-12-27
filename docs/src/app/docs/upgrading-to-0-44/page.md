@@ -286,11 +286,11 @@ A pattern that names the fields of one of these types needs `..` at its end.
 
 These types the library builds and you read. A test of your own hook or handler that built one with a literal calls the constructor:
 
-- `ToolInvocation::new(tool_name, arguments, tool_call_id, correlation_id, turn_id)`. It has two new fields, `agent` and `delegated_by`, both `None` from the constructor.
+- `ToolInvocation::new(tool_name, arguments, tool_call_id, correlation_id, turn_id)`. It has new fields, `conversation`, `agent`, `delegated_by` and `begun_by`, all `None` from the constructor.
 - `LLMStreamEnd::new(correlation_id, stop_reason)`. It has three new fields: `failure_reason`, `sign_in_required`, which says that the round failed for want of a sign-in, and `reasoning_state`, what a provider asks to have sent back with the next request. All are empty from the constructor.
 - `LLMStreamToolResult::new(correlation_id, turn_id, tool_call_id, tool_name, success, summary)`. It has a new field, `output`.
 - `AuditEntry` (new fields `agent` and `delegated_by`), `SessionInfo` (new fields `project` and `title`) and `UsageSummary` (new fields `cache_read_tokens` and `cache_creation_tokens`) have no constructor: they come from the library, or from `serde` when you read a stored one.
-- In `acton-inference-accounting`, `BudgetStatus` has a new field, `provider_tokens`, and `BudgetDecision` has four new variants: `WouldExceed`, `TokensSpent`, `TokensWouldExceed` and `LedgerUnavailable`. A `match` on `BudgetDecision` needs a wildcard arm. Treat a decision you do not know as a refusal: only `Allowed` is permission.
+- In `acton-inference-accounting`, `BudgetStatus` has a new field, `provider_tokens`, and `BudgetDecision` has six new variants: `WouldExceed`, `TokensSpent`, `TokensWouldExceed`, `SharedTokensSpent`, `SharedTokensWouldExceed` and `LedgerUnavailable`. A `match` on `BudgetDecision` needs a wildcard arm. Treat a decision you do not know as a refusal: only `Allowed` is permission.
 - `CollectedResponse::new` and its `with_` methods. It has new fields, `images_left_out` among them.
 - In `acton-mcp`, a pattern on `TransportPlan::Stdio` or `TransportPlan::Http` needs `..`.
 
