@@ -22,9 +22,10 @@ use acton_ai::memory::{
     CheckpointClaims, CheckpointLoaded, CompactionOutcome, CompactionRecord, CreateSession,
     DeleteSession, InitMemoryStore, ListCheckpointClaims, ListConversations, ListSessions,
     LoadCheckpoint, LoadConversation, LoadConversationHistory, MemoryStore, NewProjectSession,
-    OpenProjectSession, OperationCompleted, PersistenceConfig, ProjectSession, ResolveSession,
-    SaveMessage, SaveSessionTurn, SessionCreated, SessionInfo, SessionList, SessionResolved,
-    SessionTurn, TouchSession, UpdateSessionMetadata,
+    OpenProjectSession, OperationCompleted, PersistenceConfig, PersistenceError,
+    PersistenceErrorKind, ProjectSession, ResolveSession, SaveMessage, SaveSessionTurn,
+    SessionCreated, SessionInfo, SessionList, SessionResolved, SessionTurn, TouchSession,
+    UpdateSessionMetadata,
 };
 use acton_ai::prelude::*;
 use acton_ai::types::{CheckpointId, ConversationId};
@@ -279,6 +280,41 @@ async fn a_session_name_is_taken_once() {
         again.result.is_err(),
         "a second session under the same name must be refused, not silently replace the first"
     );
+
+    runtime.shutdown_all().await.expect("shutdown must succeed");
+}
+
+#[tokio::test]
+async fn a_session_is_created_for_a_conversation_that_already_runs() {
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let store = spawn_ready_store(&mut runtime).await;
+    create(&store, "taken", None).await;
+    let conversation = ConversationId::new();
+    let created = async |name: &str| -> Result<ConversationId, PersistenceError> {
+        let create =
+            CreateSession::named(name, AgentId::new()).for_conversation(conversation.clone());
+        let created: SessionCreated = store
+            .ask_with_timeout(create, REPLY_DEADLINE)
+            .await
+            .expect("the store must answer");
+        created.result
+    };
+
+    // A refused session leaves nothing behind that keeps the ID in use.
+    created("taken").await.expect_err("the name is taken");
+    assert_eq!(created("free").await, Ok(conversation.clone()));
+    let session = resolve(&store, "free").await.expect("it is there");
+    assert_eq!(session.conversation_id, conversation);
+
+    // One conversation has one session.
+    let refused = created("second").await.expect_err("the ID is taken");
+    assert_eq!(
+        *refused.kind(),
+        PersistenceErrorKind::ConversationExists {
+            id: conversation.to_string()
+        }
+    );
+    assert!(resolve(&store, "second").await.is_none());
 
     runtime.shutdown_all().await.expect("shutdown must succeed");
 }

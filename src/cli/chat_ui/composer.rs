@@ -7,6 +7,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::input::{add_sent, Recall};
+use crate::mention::Put;
 
 /// How many past messages the up arrow can reach, and the history file keeps.
 const HISTORY_SIZE: usize = 1000;
@@ -40,6 +41,11 @@ impl Composer {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.text.is_empty()
+    }
+
+    /// Where the next character goes, as a byte offset into the text.
+    pub(crate) const fn cursor(&self) -> usize {
+        self.cursor
     }
 
     /// The lines of the message, the line the cursor is on, and how many
@@ -161,6 +167,13 @@ impl Composer {
     pub(crate) fn set(&mut self, text: &str) {
         self.text = text.to_string();
         self.cursor = self.text.len();
+        self.recall.forget();
+    }
+
+    /// Makes a change that a picked file asks for.
+    pub(crate) fn put(&mut self, put: &Put) {
+        self.text = put.applied_to(&self.text);
+        self.cursor = put.cursor.min(self.text.len());
         self.recall.forget();
     }
 

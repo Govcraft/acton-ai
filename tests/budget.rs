@@ -1554,10 +1554,236 @@ async fn a_dollar_budget_beside_a_chatgpt_plan_says_to_cap_it_in_tokens() {
 
     let message = error.to_string();
     assert!(message.contains("ChatGPT plan"), "{message}");
-    assert!(
-        message.contains("[budget.provider_tokens]\nplan = "),
-        "{message}"
+    assert!(message.contains("chatgpt_tokens = 2000000"), "{message}");
+}
+
+/// Answers every request with 300 tokens in and 100 out.
+#[derive(Debug)]
+struct Metered;
+
+#[async_trait::async_trait]
+impl acton_ai::llm::LLMClient for Metered {
+    async fn send_request(
+        &self,
+        _: acton_ai::llm::ClientRequest<'_>,
+    ) -> Result<acton_ai::llm::LLMClientResponse, acton_ai::llm::LLMError> {
+        let usage = Usage {
+            input_tokens: 300,
+            output_tokens: 100,
+            ..Usage::default()
+        };
+        Ok(acton_ai::llm::LLMClientResponse::new("fine", StopReason::EndTurn).with_usage(usage))
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "metered"
+    }
+}
+
+/// Launches a runtime with the two plan providers `fast` and `careful`, a
+/// third that is no plan, and `budget` in its configuration. The clients
+/// are the test's own, so nobody has to sign in.
+async fn launch_on_a_plan(budget: &str) -> Result<ActonAI, ActonAIError> {
+    let plan = |name: &str| format!("[providers.{name}]\ntype = \"chatgpt\"\nmodel = \"{name}\"\n");
+    let toml = format!(
+        "default_provider = \"fast\"\n{}{}[providers.other]\ntype = \"ollama\"\n\
+         model = \"m\"\n[providers.other.pricing]\ninput_per_mtok = 1.0\n\
+         output_per_mtok = 1.0\n{budget}",
+        plan("fast"),
+        plan("careful"),
     );
+    ActonAI::builder()
+        .app_name("budget-sign-in")
+        .apply_config(acton_ai::config::from_str(&toml).expect("the config must parse"))
+        .expect("the config must apply")
+        .provider_client(
+            "fast",
+            ProviderConfig::chatgpt_plan("fast"),
+            Arc::new(Metered),
+        )
+        .provider_client(
+            "careful",
+            ProviderConfig::chatgpt_plan("careful"),
+            Arc::new(Metered),
+        )
+        .provider_client("other", ProviderConfig::custom("m"), Arc::new(Metered))
+        .launch()
+        .await
+}
+
+async fn asked(ai: &ActonAI, provider: &str) -> Result<(), ActonAIError> {
+    ai.prompt("hello").provider(provider).collect().await?;
+    flush_broadcasts(ai).await;
+    Ok(())
+}
+
+/// Two providers on one sign-in use one plan. The cap on it counts both,
+/// refuses both, and leaves a provider that is no plan alone.
+#[tokio::test]
+async fn a_cap_on_the_sign_in_counts_every_provider_on_it() {
+    let ai = launch_on_a_plan("[budget]\nchatgpt_tokens = 700\n")
+        .await
+        .expect("launch");
+
+    asked(&ai, "fast").await.expect("400 of 700 after it");
+    asked(&ai, "careful")
+        .await
+        .expect("under when it is checked");
+    for provider in ["fast", "careful"] {
+        let error = asked(&ai, provider).await.expect_err("800 of 700");
+        assert!(error.is_budget_exceeded(), "{error}");
+        assert!(
+            matches!(
+                error.kind,
+                ActonAIErrorKind::SignInTokenCapReached {
+                    limit_tokens: 700,
+                    spent_tokens: 800,
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.cap_setting().expect("a cap"),
+            ["budget", "chatgpt_tokens"]
+        );
+        assert!(error.to_string().contains("`budget.chatgpt_tokens`"));
+    }
+    asked(&ai, "other").await.expect("it is on no sign-in");
+
+    let usage = ai.usage().await.expect("usage");
+    let together = usage.sign_in_use(["fast", "careful"]);
+    assert_eq!(
+        (together.used_tokens, together.cap_tokens),
+        (800, Some(700))
+    );
+    assert_eq!(usage.plan_use(["fast"])["fast"], together);
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+/// With a ledger the count of both outlives the process, and a request
+/// whose worst case does not fit is not sent.
+#[tokio::test]
+async fn a_cap_on_the_sign_in_survives_a_restart_with_a_ledger() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let budget = format!(
+        "[budget]\nchatgpt_tokens = 100000\nledger = {:?}\n",
+        dir.path().join("spend.db").to_str().expect("a UTF-8 path")
+    );
+    let first = launch_on_a_plan(&budget).await.expect("launch");
+    asked(&first, "fast").await.expect("fits");
+    asked(&first, "careful").await.expect("fits");
+    first.shutdown().await.expect("clean shutdown");
+
+    let next = launch_on_a_plan(&budget.replace("100000", "1000"))
+        .await
+        .expect("launch");
+    let error = asked(&next, "careful")
+        .await
+        .expect_err("its worst case does not fit in what is left");
+    assert!(
+        matches!(
+            error.kind,
+            ActonAIErrorKind::SignInTokenCapWouldBeExceeded {
+                limit_tokens: 1_000,
+                committed_tokens: 800,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    next.shutdown().await.expect("clean shutdown");
+}
+
+/// Beside a cap in dollars, every plan needs a cap in tokens that counts
+/// it: its own or the one on the sign-in.
+#[tokio::test]
+async fn a_launch_takes_either_token_cap_for_a_plan_and_refuses_neither() {
+    let own = "[budget.provider_tokens]\nfast = 10\ncareful = 10\n";
+    let one = "[budget.provider_tokens]\nfast = 10\n";
+    for (caps, launches) in [
+        ("chatgpt_tokens = 1000\n".to_string(), true),
+        (format!("chatgpt_tokens = 1000\n{one}"), true),
+        (own.to_string(), true),
+        (one.to_string(), false),
+        (String::new(), false),
+    ] {
+        let launched = launch_on_a_plan(&format!("[budget]\ntotal_usd = 5.0\n{caps}")).await;
+        assert_eq!(launched.is_ok(), launches, "{caps}");
+        if let Ok(ai) = launched {
+            ai.shutdown().await.expect("clean shutdown");
+        }
+    }
+
+    // On nothing, it would never apply.
+    let nobody = ActonAI::builder()
+        .app_name("budget-no-sign-in")
+        .provider_client("mine", ProviderConfig::custom("m"), Arc::new(Metered))
+        .budget(Budget::for_chatgpt_tokens(1_000))
+        .launch()
+        .await;
+    let Err(error) = nobody else {
+        panic!("no provider is on the sign-in");
+    };
+    assert!(error.to_string().contains("chatgpt_tokens"), "{error}");
+}
+
+/// While a runtime runs, the cap is set and counts at once. A provider's
+/// own token cap may go once this one covers it. This one may not, while a
+/// cap in dollars has nothing else to count the plan with.
+#[tokio::test]
+async fn a_cap_on_the_sign_in_is_changed_while_running() {
+    use acton_ai::config::{Caller, ChangeSettings, SettingChange, SettingsOutcome};
+    let ai = launch_on_a_plan(
+        "[budget]\ntotal_usd = 5.0\n[budget.provider_tokens]\nfast = 5000\ncareful = 5000\n",
+    )
+    .await
+    .expect("launch");
+    let change = |changes: Vec<SettingChange>| {
+        ai.change_settings(ChangeSettings::for_this_run(changes, Caller::Person))
+    };
+    let without_own = || {
+        ["fast", "careful"]
+            .map(|name| SettingChange::unset(["budget", "provider_tokens", name]))
+            .to_vec()
+    };
+    let shared = ["budget", "chatgpt_tokens"];
+
+    asked(&ai, "fast").await.expect("under every cap");
+    let early = change(without_own()).await.expect("answered");
+    assert!(
+        matches!(early, SettingsOutcome::Refused { .. }),
+        "{early:?}"
+    );
+
+    let set = change(vec![SettingChange::set(shared, 400)]).await;
+    let set = set.expect("answered");
+    assert!(matches!(set, SettingsOutcome::Changed { .. }), "{set:?}");
+    let refused = asked(&ai, "careful").await.expect_err("fast used it up");
+    assert!(
+        matches!(refused.kind, ActonAIErrorKind::SignInTokenCapReached { .. }),
+        "{refused:?}"
+    );
+
+    // A cap that goes away waits for the person's word, and is let go.
+    let covered = change(without_own()).await.expect("answered");
+    let SettingsOutcome::Held { ticket, word, .. } = covered else {
+        panic!("it loosens and is allowed: {covered:?}");
+    };
+    let gone = ai.confirm_change(ticket, word).await.expect("answered");
+    assert!(matches!(gone, SettingsOutcome::Changed { .. }), "{gone:?}");
+    let last = change(vec![SettingChange::unset(shared)]).await;
+    let last = last.expect("answered");
+    let SettingsOutcome::Refused { why, .. } = &last else {
+        panic!("nothing would count the plan: {last:?}");
+    };
+    assert!(why.contains("careful and fast"), "{why}");
+    let list = ai.list_settings().await.expect("listed");
+    let row = list.get("budget.chatgpt_tokens").expect("in the list");
+    assert_eq!(
+        (row.name, row.shown.as_str()),
+        ("sign-in cap", "400 tokens")
+    );
+    ai.shutdown().await.expect("clean shutdown");
 }
 
 #[tokio::test]

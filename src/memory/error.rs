@@ -117,6 +117,12 @@ pub enum PersistenceErrorKind {
         /// How many the conversation holds
         found: usize,
     },
+    /// A session was to be created for a conversation that is in the store
+    /// already. Nothing was created
+    ConversationExists {
+        /// The conversation's ID
+        id: String,
+    },
     /// A session was to go back to a message, and what is at that position
     /// is no message of the person's
     NoMessageToGoBackTo {
@@ -300,6 +306,12 @@ impl PersistenceError {
         Self::new(PersistenceErrorKind::TurnOutOfPlace { expected, found })
     }
 
+    /// Creates an error for a conversation that is in the store already.
+    #[must_use]
+    pub fn conversation_exists(id: impl fmt::Display) -> Self {
+        Self::new(PersistenceErrorKind::ConversationExists { id: id.to_string() })
+    }
+
     /// Creates an error for a session another store has open.
     #[must_use]
     pub fn session_open_elsewhere(name: impl Into<String>) -> Self {
@@ -457,6 +469,13 @@ impl fmt::Display for PersistenceError {
                     f,
                     "the turn was to be saved after {expected} messages and the conversation \
                      holds {found}, so it was not saved: it may have been saved already"
+                )
+            }
+            PersistenceErrorKind::ConversationExists { id } => {
+                write!(
+                    f,
+                    "the store already holds the conversation {id}, so no session was created \
+                     for it"
                 )
             }
             PersistenceErrorKind::NoMessageToGoBackTo { position } => {

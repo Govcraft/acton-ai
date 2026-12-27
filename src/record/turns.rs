@@ -734,8 +734,8 @@ struct Turn {
 enum Stage {
     /// Its recorder is being started.
     Preparing,
-    /// It has its recorder.
-    Running(Recording),
+    /// It has its recorder, and ran under these settings from the start.
+    Running(Recording, Now),
     /// It is over, and its record is being finished.
     Ending,
 }
@@ -767,6 +767,7 @@ struct Opened {
 struct Began {
     began: TurnBegan,
     recording: Recording,
+    now: Now,
     asked: OutboundEnvelope,
 }
 
@@ -885,9 +886,10 @@ impl TurnRecords {
             let Began {
                 began,
                 recording,
+                now,
                 asked,
             } = ctx.message().clone();
-            let recorder = actor.model.recording(&began, &recording);
+            let recorder = actor.model.recording(&began, &recording, &now);
             let turn = began.turn;
             if recorder.is_err() {
                 actor.handle().tracker().spawn(recording.abandon());
@@ -1011,6 +1013,7 @@ impl TurnRecords {
 struct Ending {
     began: TurnBegan,
     recording: Recording,
+    now: Now,
     about: KeepConversation,
 }
 
@@ -1046,7 +1049,7 @@ impl Left {
                 ))
                 .await;
             }
-            if let Stage::Running(recording) = turn.stage {
+            if let Stage::Running(recording, _) = turn.stage {
                 recording.abandon().await;
             }
         }
@@ -1125,11 +1128,12 @@ impl Keeping {
         &mut self,
         began: &TurnBegan,
         recording: &Recording,
+        now: &Now,
     ) -> Result<RunRecorder, RecordsError> {
         let turn = self
             .turn(&began.conversation, &began.turn)
             .ok_or(RecordsError::new(RecordsErrorKind::ConversationNotKept))?;
-        turn.stage = Stage::Running(recording.clone());
+        turn.stage = Stage::Running(recording.clone(), now.clone());
         Ok(recording.recorder.clone())
     }
 
@@ -1164,12 +1168,13 @@ impl Keeping {
         let turn = kept
             .turns
             .get_mut(&over.turn)
-            .filter(|turn| matches!(turn.stage, Stage::Running(_)))
+            .filter(|turn| matches!(turn.stage, Stage::Running(..)))
             .ok_or(RecordsError::new(RecordsErrorKind::NotBegun))?;
         match std::mem::replace(&mut turn.stage, Stage::Ending) {
-            Stage::Running(recording) => Ok(Ending {
+            Stage::Running(recording, now) => Ok(Ending {
                 began: turn.began.clone(),
                 recording,
+                now,
                 about: kept.about.clone(),
             }),
             Stage::Preparing | Stage::Ending => Err(RecordsError::new(RecordsErrorKind::NotBegun)),
@@ -1349,6 +1354,7 @@ fn prepare(
         me.send(Began {
             began,
             recording,
+            now,
             asked,
         })
         .await;
@@ -1455,10 +1461,10 @@ impl Runtime {
             turn: over.turn.clone(),
         };
         let decided = records.ask(who).await.unwrap_or_default();
-        let now = self.now().await;
         let Ending {
             began,
             recording,
+            now,
             about,
         } = ending;
         let meta = self.describe(&about, &began, &now, Some(&over.ending));
@@ -1471,9 +1477,10 @@ impl Runtime {
         Ok(taken)
     }
 
-    /// The settings in force at this moment. The configuration is the
-    /// keeper's and the approval mode the desk's: either can have changed
-    /// since the runtime started.
+    /// The settings in force at this moment, read once for a turn, as it
+    /// begins. The configuration is the keeper's and the approval mode the
+    /// desk's: either can have changed since the runtime started, and
+    /// either can change again before the turn is over.
     async fn now(&self) -> Now {
         let config = self.ai.config_keeper().ask(ReadConfig).await;
         Now {

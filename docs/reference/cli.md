@@ -405,10 +405,12 @@ The same setup always has the same id, on any machine. It is made from eight par
 | `system prompt` | The system messages the model was sent: your prompt, the instruction files and, when project memory is on, the facts the chat was told. Saving a fact therefore changes it. |
 | `tools` | The name, description and input schema of every tool the model was offered, in any order. |
 | `sampling` | The settings the request was sent with, such as temperature and reasoning effort. |
-| `limits` | The tool round limit, `[defaults]`, `[context]`, and the provider's context window, `max_tokens` and timeout. |
+| `limits` | The tool round limit, `[defaults]`, `[context]`, the context window the turn was held to, also when the server or the model's name decided it, and the provider's `max_tokens` and timeout. |
 | `safety` | The approval mode, whether the sandbox is on, and the `[sandbox]` and `[tool_policy]` tables. |
 
 What you asked, the conversation so far and your API key are no part of it. The id is a [type id](https://github.com/jetify-com/typeid) made from a name-based UUID (version 5) of those parts, so it is the same wherever they are the same and cannot be turned back into them.
+
+The setup, and the configuration in the record, are what was in force when the turn began. A window you change with `/settings`, or a new value the chat takes from an edited file, is in the next turn's record. A change that waits for the next start is in none until then. A price changed in the middle of a turn counts for the whole run at once, while the turn keeps the price it began with, so the turn's cost and the run's total can differ. A new reasoning effort or temperature goes out with the next request, also in a turn that has started: the record names what each request was sent with, and the setup takes the first one's.
 
 When a turn's setup differs from that of the turn before it, the chat says which parts changed under the turn. That includes the last turn of an earlier sitting, so a chat you take up again with another model, a new tool or a newer acton-ai says so on its first turn:
 
@@ -417,9 +419,21 @@ When a turn's setup differs from that of the turn before it, the chat says which
   setup changed since the last turn: model, tools · was …9dxsxz, now …1f2ysp
 ```
 
-When another provider took over part of a turn, the line names it and its own setup, and `/receipt` lists both.
+When another provider took over part of a turn, the line names it and its own setup, and `/receipt` lists both. The record's `meta.provider` is the one the chat was on, and each entry of `rounds` names the one that served that request, with `instead_of` where it stood in for the chat's own.
 
 In a record the setup is `meta.setup`: the `id`, the `provider` it is for, and `parts`, which holds the short values as they are and a digest of each long one, so two records show which part differs. `meta.failover_setups` lists the same for every other provider that was asked. `run-job --record` writes both too.
+
+### Point at a file
+
+Type `@` and the project's files are listed under the box, those changed last first. Go on typing and the closest matches come first; the letters need not stand together, so `@clima` finds `src/cli/main.rs`.
+
+- **Up and Down** choose, **Enter** or **Tab** picks. A folder opens, and the list goes on with what is in it.
+- **Esc** closes the list for that name. A second Esc does what it always does.
+- A name with a space is put in quotes: `@"my notes.md"`.
+
+The path goes into your message, and the model reads the file with its tools. So the list has only what those tools can read: nothing that git ignores, and nothing outside the working directory. For now that holds for a picture too: its path is sent, not the picture.
+
+An `@` in a `!` or `/` command, in an earlier message you brought back or in a paste opens no list until you type at it.
 
 ### Say something while the model works
 
@@ -533,6 +547,8 @@ A switch is between `[providers.NAME]` entries. To use another model of the same
 **A cap on one provider.** `cap` holds the whole run. `/settings provider-cap 5` sets the most a run may spend on the chat's provider, in dollars, and `none` takes it away. It is kept as `[budget.providers]` under the provider's name, both caps can hold at once, and like `cap` it needs prices and asks for its word when it goes up.
 
 **A cap in tokens.** `token-cap` is the most tokens a run may use on the chat's provider, kept as `[budget.provider_tokens]` under the provider's name. It is the cap for a provider paid for by plan, which has no prices for a spend cap to count. `/settings token-cap 2,000,000` sets it and `/settings token-cap none` takes it away. Raising it or taking it away asks for the word, like the spend cap. It cannot be taken away while the configuration has a spend cap in dollars and the provider has no prices, because the next chat would refuse to start.
+
+**One cap for your ChatGPT plan.** `sign-in-cap` is the most tokens a run may use on all the providers of your ChatGPT sign-in together, kept as `chatgpt_tokens` under `[budget]`. It is listed when a provider uses the sign-in. `/settings sign-in-cap 2,000,000` sets it. A provider's `token-cap` holds beside it, and whichever is reached first stops the run. Raising it or taking it away asks for the word, and it cannot go while a cap in dollars has no other way to count a provider on the plan.
 
 **What the model knows of its settings.** An interactive chat gives the model one tool, `acton_settings`, that reads what `/settings` lists: the configuration file the chat runs on, which is the one named with `--config` when there is one and not another found in the workspace, and each setting with its value and where it came from. Reading asks you nothing, because it changes nothing, and the model is never told a key, only whether one is set.
 

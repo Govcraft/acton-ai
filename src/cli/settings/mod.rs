@@ -54,6 +54,7 @@ pub(crate) enum Id {
     SpendCap,
     ProviderCap,
     TokenCap,
+    SignInCap,
     Workspace,
     Window,
     Summaries,
@@ -238,9 +239,11 @@ impl Sheet {
     /// and caps, which later changes are checked against.
     fn learn(&mut self, fresh: &propose::Context) {
         let context = &mut self.context;
-        context.unpriced.clone_from(&fresh.unpriced);
+        context.no_price.clone_from(&fresh.no_price);
+        context.token_capped.clone_from(&fresh.token_capped);
+        context.on_sign_in.clone_from(&fresh.on_sign_in);
+        context.saved_sign_in_cap = fresh.saved_sign_in_cap;
         context.allow_unpriced = fresh.allow_unpriced;
-        context.priced = fresh.priced;
         context.capped_elsewhere = fresh.capped_elsewhere;
         context.saved_provider_cap = fresh.saved_provider_cap;
         context.saved_cap = fresh.saved_cap;
@@ -363,18 +366,27 @@ impl Sheet {
             Id::TokenCap => {
                 self.context.saved_token_cap =
                     proposal.value.as_deref().and_then(|cap| cap.parse().ok());
+                let provider = self.context.provider.clone();
+                if proposal.value.is_some() {
+                    self.context.token_capped.insert(provider);
+                } else {
+                    self.context.token_capped.remove(&provider);
+                }
+            }
+            Id::SignInCap => {
+                self.context.saved_sign_in_cap =
+                    proposal.value.as_deref().and_then(|cap| cap.parse().ok());
             }
             Id::Price => {
                 let provider = self.context.provider.clone();
-                self.context.priced = proposal.value.is_some();
                 self.context.saved_price = proposal
                     .value
                     .as_deref()
                     .and_then(crate::config::list::price_from);
-                self.context.unpriced.retain(|name| *name != provider);
-                if !self.context.priced && self.context.saved_token_cap.is_none() {
-                    self.context.unpriced.push(provider);
-                    self.context.unpriced.sort_unstable();
+                if proposal.value.is_some() {
+                    self.context.no_price.remove(&provider);
+                } else {
+                    self.context.no_price.insert(provider);
                 }
             }
             Id::Approval if keep == Keep::Saved => {

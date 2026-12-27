@@ -45,7 +45,7 @@
 
 use crate::accounting::budget::{
     self, BudgetConfig, BudgetDecision, BudgetEvent, BudgetScope, BudgetStatus, CheckBudget,
-    ReleaseBudget, ReserveBudget, Spend,
+    ReleaseBudget, ReserveBudget, Spend, CHATGPT_SIGN_IN,
 };
 use crate::accounting::journal::{BatchWritten, JournalWrite, WriteBatch, BATCH_LIMIT};
 use crate::accounting::ledger::{SpendHold, SpendLedger, SpendRecord};
@@ -55,7 +55,7 @@ use crate::config::keeper::ConfigHeld;
 use crate::messages::{RoundOutcome, RoundSettled, Usage, UsageReport};
 use acton_reactive::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -483,10 +483,20 @@ pub struct CostAccountant {
     carried: SpendCarried,
     /// Set when the caps are the configuration's, and so change when the
     /// configuration keeper says its `[budget]` section did. Prices then
-    /// follow it too, all but the ones in here, which are the program's
-    /// own. `None` for caps the program set on the builder: those are the
+    /// follow it too, all but the program's own, which are in here. `None` for caps the program set on the builder: those are the
     /// program's, and the prices stay the ones it checked them against.
-    follows: Option<PricingTable>,
+    follows: Option<Follows>,
+}
+
+/// What the program settled at launch and the configuration does not move,
+/// for an accountant that follows the configuration.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Follows {
+    /// The prices that are the program's own.
+    pub(crate) own_prices: PricingTable,
+    /// The runtime's providers that use the ChatGPT sign-in, which a cap on
+    /// it counts.
+    pub(crate) on_sign_in: BTreeSet<String>,
 }
 
 impl CostAccountant {
@@ -516,8 +526,8 @@ impl CostAccountant {
         Self::spawn_as(runtime, pricing, budget, ledger, carried, None).await
     }
 
-    /// Spawns the accountant. With `follows`, which holds the prices that
-    /// are the program's own, its caps and every other price are replaced
+    /// Spawns the accountant. With `follows`, which holds what is the
+    /// program's own, its caps and every other price are replaced
     /// whenever the configuration keeper holds others.
     pub(crate) async fn spawn_as(
         runtime: &mut ActorRuntime,
@@ -525,7 +535,7 @@ impl CostAccountant {
         budget: Option<BudgetConfig>,
         ledger: Option<DurableLedger>,
         carried: SpendCarried,
-        follows: Option<PricingTable>,
+        follows: Option<Follows>,
     ) -> ActorHandle {
         let mut builder =
             runtime.new_actor_with_name::<CostAccountant>("cost_accountant".to_string());
@@ -859,16 +869,17 @@ impl CostAccountant {
 
         // The same for a token cap: what is counted, what is set aside for
         // requests in flight, and the most this request can use.
-        let token_limit = budget.provider_token_limit(&request.provider);
-        let bound_tokens = token_limit.map_or(0, |_| {
+        let bound_tokens = if budget.is_token_capped(&request.provider) {
             let output = ledger
                 .output_limits
                 .get(&request.provider)
                 .copied()
                 .unwrap_or(0);
             request.input_tokens.saturating_add(output)
-        });
-        if let Some(limit) = token_limit {
+        } else {
+            0
+        };
+        if let Some(limit) = budget.provider_token_limit(&request.provider) {
             let committed = spend
                 .tokens_for(&request.provider)
                 .saturating_add(ledger.book.provider_held_tokens(&request.provider));
@@ -877,6 +888,27 @@ impl CostAccountant {
                     BudgetDecision::TokensWouldExceed {
                         provider: request.provider.clone(),
                         limit_tokens: limit,
+                        committed_tokens: committed,
+                        request_tokens: bound_tokens,
+                    },
+                    None,
+                );
+            }
+        }
+
+        // And for a cap the provider shares, over all who share it.
+        for (name, cap) in budget.shared_token_caps() {
+            if !cap.covers(&request.provider) {
+                continue;
+            }
+            let committed = cap.providers().fold(spend.tokens_under(cap), |sum, name| {
+                sum.saturating_add(ledger.book.provider_held_tokens(name))
+            });
+            if committed.saturating_add(bound_tokens) > cap.limit_tokens() {
+                return (
+                    BudgetDecision::SharedTokensWouldExceed {
+                        cap: name.to_string(),
+                        limit_tokens: cap.limit_tokens(),
                         committed_tokens: committed,
                         request_tokens: bound_tokens,
                     },
@@ -1211,8 +1243,8 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
         // new price counts for what was used before it as well: a price
         // that was missing or wrong is put right for the whole run. What a
         // ledger file holds keeps the cost it was written with.
-        if !prices::moved(own, &held.before, &held.after).is_empty() {
-            actor.model.pricing = prices::with_config(own, &held.after);
+        if !prices::moved(&own.own_prices, &held.before, &held.after).is_empty() {
+            actor.model.pricing = prices::with_config(&own.own_prices, &held.after);
             tracing::info!(
                 revision = held.revision,
                 "the prices follow the configuration"
@@ -1234,7 +1266,8 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
                     capped = budget.is_some(),
                     "the budget follows the configuration"
                 );
-                actor.model.budget = budget;
+                let on_sign_in = own.on_sign_in.clone();
+                actor.model.budget = budget.map(|caps| caps.shared_by(CHATGPT_SIGN_IN, on_sign_in));
             }
             // The keeper refuses a budget that cannot be built, so this
             // is one it never checked. The caps in force stay.
@@ -2387,6 +2420,54 @@ mod tests {
             ..request("d")
         };
         assert_eq!(accountant.reserve(&other, 0).1.unwrap().bound_tokens, 0);
+    }
+
+    /// Two providers on one sign-in: what is set aside for one counts for
+    /// the other, so together they cannot pass the cap.
+    #[tokio::test]
+    async fn token_holds_count_for_every_provider_on_the_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = ActonApp::launch_async().await;
+        let mut accountant = token_capped(&mut app, &dir.path().join("spend.db"), 1_000_000).await;
+        accountant.budget = Some(
+            crate::accounting::Budget::for_chatgpt_tokens(250_000)
+                .to_config()
+                .unwrap()
+                .shared_by(CHATGPT_SIGN_IN, ["claude", "careful"].map(String::from)),
+        );
+        // It has no output limit, so its hold is its input alone.
+        let careful = |key: &str| ReserveBudget {
+            provider: "careful".to_owned(),
+            ..request(key)
+        };
+
+        assert_eq!(
+            accountant.reserve(&request("a"), 0).1.unwrap().bound_tokens,
+            110_000
+        );
+        assert_eq!(
+            accountant.reserve(&careful("b"), 0).1.unwrap().bound_tokens,
+            100_000
+        );
+        for refused in [request("c"), careful("d")] {
+            let (decision, hold) = accountant.reserve(&refused, 0);
+            let BudgetDecision::SharedTokensWouldExceed {
+                limit_tokens,
+                committed_tokens,
+                ..
+            } = decision
+            else {
+                panic!("the two together are over the cap: {decision:?}");
+            };
+            assert_eq!((limit_tokens, committed_tokens), (250_000, 210_000));
+            assert!(hold.is_none());
+        }
+        let other = ReserveBudget {
+            provider: "other".to_owned(),
+            ..request("e")
+        };
+        assert_eq!(accountant.reserve(&other, 0).0, BudgetDecision::Allowed);
+        app.shutdown_all().await.unwrap();
     }
 
     #[tokio::test]

@@ -530,6 +530,7 @@ mod tests {
                 system_prompt: None,
                 metadata: None,
                 project: None,
+                conversation: None,
             })
             .await
             .expect("the store answers")
