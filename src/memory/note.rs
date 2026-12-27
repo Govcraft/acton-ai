@@ -36,7 +36,7 @@ use std::fmt;
 
 use mti::prelude::*;
 
-use super::project_memory::changes_noted;
+use super::project_memory::{changes_noted, MemoryChanges};
 use crate::messages::{Message, MessageRole};
 use crate::shell::RanCommand;
 
@@ -237,7 +237,7 @@ pub enum Noted {
     Command(RanCommand),
     /// What changed in the project's memory outside this conversation, as
     /// the model was told it. The person did not say it.
-    MemoryChanged(String),
+    MemoryChanged(MemoryChanges),
     /// Anything else given to
     /// [`Conversation::note`](crate::conversation::Conversation::note),
     /// whole.
@@ -250,7 +250,7 @@ impl Noted {
             return Self::Command(ran);
         }
         match changes_noted(body) {
-            Some(changes) => Self::MemoryChanged(changes.to_string()),
+            Some(changes) => Self::MemoryChanged(MemoryChanges::read(changes)),
             None => Self::Other(body.to_string()),
         }
     }
@@ -280,7 +280,7 @@ pub struct UserMessage {
 ///     for noted in &said.notes {
 ///         match noted {
 ///             Noted::Command(ran) => window.command(&ran.command, &ran.printed, &ran.ending),
-///             Noted::MemoryChanged(changes) => window.aside(changes),
+///             Noted::MemoryChanged(changes) => window.aside(&changes.text),
 ///             _ => {}
 ///         }
 ///     }

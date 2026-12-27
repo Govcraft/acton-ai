@@ -27,7 +27,9 @@ pub use printed::{Printed, BYTES_MAX, LINES_MAX};
 
 use super::note::{self, AnsweredBy, Ending, Kept, Note, Receipt, Tool, TurnSources};
 use crate::memory::note::{self as said_note, Noted};
+use crate::memory::MemoryChanges;
 use crate::messages::{Content, Image, Message, MessageRole};
+use crate::prompt::ImagesLeftOut;
 use crate::shell::{self, OutputLine, RanCommand};
 use crate::stream::ExecutedToolCall;
 use crate::types::{MessageId, TurnId};
@@ -55,10 +57,11 @@ impl RowId {
         Self(Self::PREFIX.create_type_id::<V7>())
     }
 
-    /// The same name for a message that goes into a running turn, which the
-    /// engine knows by a [`MessageId`]. `None` never happens: the two differ
-    /// in their prefix alone.
-    pub(super) fn as_message(&self) -> Option<MessageId> {
+    /// The name the engine has for a message of this row that goes into a
+    /// running turn, as [`Added`](crate::conversation::Added) says it.
+    /// `None` never happens: the two differ in their prefix alone.
+    #[must_use]
+    pub fn as_message(&self) -> Option<MessageId> {
         let own = self.0.to_string();
         let name = own.strip_prefix(Self::PREFIX)?;
         MessageId::parse(&format!("{}{name}", MessageId::PREFIX)).ok()
@@ -115,7 +118,11 @@ pub enum What {
     Command(Command),
     /// What changed in the project's memory outside this chat, as the model
     /// was told it. The person did not say it.
-    MemoryChanged(Arc<str>),
+    ///
+    /// It stands before the question it was told with. Another try at that
+    /// question brings no more: what changes meanwhile is told with the next
+    /// question.
+    MemoryChanged(MemoryChanges),
     /// Any other note the application added to the conversation, whole.
     Noted(Arc<str>),
 }
@@ -203,10 +210,15 @@ pub struct Answer {
     pub added: Arc<[Added]>,
     /// The web pages those calls drew on.
     pub sources: Arc<TurnSources>,
-    /// What answered, and where the turn was sent for it.
+    /// What answered, and where the turn was sent for it. The receipt is
+    /// of this model.
     pub answered_by: Option<Arc<AnsweredBy>>,
     /// What it took, for one that ran to its end.
     pub receipt: Option<Receipt>,
+    /// The images the model was not shown because its provider had refused
+    /// them. This is not saved: `None` in a chat that was opened again, and
+    /// for an answer the model saw every image for.
+    pub images_left_out: Option<Arc<ImagesLeftOut>>,
     /// The turn it was. `None` for one that was saved without a note.
     pub turn: Option<TurnId>,
 }
@@ -339,6 +351,7 @@ impl Answer {
             sources: Arc::new(sources),
             answered_by: note.answered_by.clone().map(Arc::new),
             receipt: note.receipt,
+            images_left_out: None,
             turn: Some(kept.turn_id.clone()),
         }
     }
@@ -559,7 +572,7 @@ fn join(rows: &mut Vec<What>, message: &Message, question: Option<bool>) {
     };
     rows.extend(read.notes.into_iter().map(|noted| match noted {
         Noted::Command(ran) => What::Command(Command::from(&ran)),
-        Noted::MemoryChanged(changes) => What::MemoryChanged(Arc::from(changes)),
+        Noted::MemoryChanged(changes) => What::MemoryChanged(changes),
         Noted::Other(note) => What::Noted(Arc::from(note)),
     }));
     let Some(began_a_turn) = question else {

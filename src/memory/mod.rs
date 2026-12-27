@@ -162,8 +162,8 @@ pub use facts::{
 };
 pub(crate) use project_memory::MEMORY_REPLY;
 pub use project_memory::{
-    CallLookedUp, ConversationCleared, FactInQuestion, LookUpCall, MemoryNews, MemoryTold,
-    NewsForTurn, NewsFound, NewsTold, ProjectMemory, ProjectMemoryConfig, WhatWasTold,
+    CallLookedUp, ConversationCleared, FactInQuestion, LookUpCall, MemoryChanges, MemoryNews,
+    MemoryTold, NewsForTurn, NewsFound, NewsTold, ProjectMemory, ProjectMemoryConfig, WhatWasTold,
 };
 
 // Re-export memory graph types

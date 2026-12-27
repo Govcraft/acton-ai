@@ -214,6 +214,26 @@ async fn a_stopped_answer_is_kept_and_its_question_is_tried_again_in_place() {
 }
 
 #[tokio::test]
+async fn an_answer_names_the_images_its_model_was_not_shown() {
+    let refused = Round::refused(500, "this model does not support image input");
+    let place = Place::new(vec![refused, Round::text("I see none.")]).await;
+    let session = place.open().await;
+    let mut shot = Image::from_bytes("image/png", b"not looked at");
+    shot.name = Some("shot.png".to_string());
+    let asked = Question::new("what is this?").with_images([shot]);
+    let submitted = chat(&session).await.ask(Submit::new(asked)).await;
+    assert_eq!(submitted.expect("it answers").refused, None);
+    let answered = |view: &View| view.last_turn.is_some() && at_rest(view);
+    let view = once(&session, answered).await;
+    let What::Answer(answer) = &view.rows[1].what else {
+        panic!("an answer: {:?}", view.rows);
+    };
+    let left_out = answer.images_left_out.as_ref().expect("it says so");
+    assert_eq!(left_out.images[0].name.as_deref(), Some("shot.png"));
+    close(&session).await;
+}
+
+#[tokio::test]
 async fn images_go_before_the_words_and_an_older_question_is_known_again_the_other_way_round() {
     let place = Place::new(vec![Round::text("Two bars."), Round::text("Red.")]).await;
     let image = Image::from_bytes("image/png", b"not looked at");

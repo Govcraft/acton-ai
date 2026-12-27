@@ -24,7 +24,9 @@ use crate::approval::desk::{Answer as Answers, DecidedBy};
 use crate::clock::EventTime;
 use crate::config::tool::ProposeSetting;
 use crate::input::{Goes, MessageQueue, Waiting};
+use crate::memory::MemoryChanges;
 use crate::policy::Refused;
+use crate::prompt::ImagesLeftOut;
 use crate::shell::command_in;
 use crate::types::{ProposalId, TurnId};
 use serde_json::Value;
@@ -168,7 +170,7 @@ pub enum Event {
         turn: TurnId,
         /// What changed in the project's memory, as the model is told it. It
         /// becomes a row before the question, where the history has it too.
-        memory: Option<Arc<str>>,
+        memory: Option<MemoryChanges>,
         /// What it goes without.
         without: Vec<Without>,
     },
@@ -303,6 +305,8 @@ pub struct Outcome {
     pub answered_by: Option<Arc<AnsweredBy>>,
     /// What it took, for one that ran to its end.
     pub receipt: Option<Receipt>,
+    /// The images the model was not shown.
+    pub images_left_out: Option<Arc<ImagesLeftOut>>,
 }
 
 impl Outcome {
@@ -600,6 +604,7 @@ impl LiveTurn {
             added: Arc::from(self.added),
             answered_by: outcome.answered_by,
             receipt: outcome.receipt,
+            images_left_out: outcome.images_left_out,
             turn: Some(self.turn),
             ..Answer::default()
         };
@@ -1331,7 +1336,7 @@ impl Rules {
     }
 
     /// Puts what the model hears of memory before the last question.
-    fn told_of_memory(&mut self, changes: Option<Arc<str>>) {
+    fn told_of_memory(&mut self, changes: Option<MemoryChanges>) {
         let Some(changes) = changes else { return };
         let mut rows = self.rows.to_vec();
         let question = |row: &Row| matches!(row.what, What::Question(_));

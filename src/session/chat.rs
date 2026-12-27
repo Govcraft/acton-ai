@@ -441,6 +441,7 @@ impl Ended {
         match &self.result {
             Ok(response) => Outcome {
                 receipt: self.receipt,
+                images_left_out: response.images_left_out.clone().map(Arc::new),
                 ..Outcome::answered(response.text.as_str())
             },
             Err(error) if error.is_turn_cancelled() => Outcome::stopped(),
@@ -1705,15 +1706,12 @@ mod tests {
     use crate::llm::ProviderConfig;
     use crate::messages::StopReason;
 
-    /// The supervisor here lets go of nothing, so the chat's actor runs on
-    /// after the chat has closed for as long as the test does.
-    #[tokio::test]
-    async fn nobody_waits_for_a_choice_in_a_chat_that_has_closed() {
-        let nowhere = ProviderConfig::openai_compatible("http://127.0.0.1:9/v1", "small");
-        let ai = ActonAI::builder().app_name("chat-actor").provider(nowhere);
-        let ai = ai.launch().await.expect("it launches");
+    /// A chat that is not saved and has nothing beside it. The supervisor
+    /// here lets go of nothing, so the chat's actor runs on after the chat
+    /// has closed for as long as the test does.
+    async fn at_nothing(ai: &ActonAI, view: View, stage: Stage) -> Arc<Setup> {
         let mut runtime = ai.runtime().clone();
-        let setup = Arc::new(Setup {
+        Arc::new(Setup {
             conversation: ai.conversation().build().await,
             ai: ai.clone(),
             shell: None,
@@ -1723,10 +1721,19 @@ mod tests {
             proposals: None,
             people: tokio::sync::watch::Sender::new(()),
             sessions: runtime.new_actor::<ChatSession>().start().await,
-            view: watch::Sender::new(View::default()),
+            view: watch::Sender::new(view),
             carried: watch::Sender::new(Carried::new(Ledger::default(), None)),
-            stage: watch::Sender::new(Stage::Open),
-        });
+            stage: watch::Sender::new(stage),
+        })
+    }
+
+    #[tokio::test]
+    async fn nobody_waits_for_a_choice_in_a_chat_that_has_closed() {
+        let nowhere = ProviderConfig::openai_compatible("http://127.0.0.1:9/v1", "small");
+        let ai = ActonAI::builder().app_name("chat-actor").provider(nowhere);
+        let ai = ai.launch().await.expect("it launches");
+        let mut runtime = ai.runtime().clone();
+        let setup = at_nothing(&ai, View::default(), Stage::Open).await;
         let mut stage = setup.stage.subscribe();
         let mut chat = runtime.new_actor::<ChatSession>();
         configure(&mut chat, &setup, 1);
@@ -1753,6 +1760,30 @@ mod tests {
         drop(left.expect("the chat is there"));
         let after = choose().await;
         assert_eq!(after.map_err(|error| error.to_string()), closed);
+    }
+
+    #[tokio::test]
+    async fn a_run_that_starts_while_the_chat_closes_goes_on_closing() {
+        let nowhere = ProviderConfig::openai_compatible("http://127.0.0.1:9/v1", "small");
+        let ai = ActonAI::builder().app_name("chat-actor").provider(nowhere);
+        let ai = ai.launch().await.expect("it launches");
+        // An earlier run said that the chat is over, and got no further.
+        let view = View {
+            closing: true,
+            ..View::default()
+        };
+        let setup = at_nothing(&ai, view, Stage::Leaving).await;
+        let mut stage = setup.stage.subscribe();
+        let mut chat = ai.runtime().clone().new_actor::<ChatSession>();
+        configure(&mut chat, &setup, 2);
+        chat.start().await;
+
+        let left = stage.wait_for(|stage| *stage == Stage::Left);
+        let left = tokio::time::timeout(CLOSE_LIMIT, left).await;
+        drop(
+            left.expect("it closes by itself")
+                .expect("the chat is there"),
+        );
     }
 
     #[tokio::test]
