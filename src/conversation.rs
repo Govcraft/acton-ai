@@ -47,7 +47,11 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 
 mod actor;
+mod adding;
+pub(crate) use actor::was_sent_last;
 use actor::{Asker, Dialogue, Operation, SendTurn, Settle, Settled};
+
+pub use adding::{Added, AddedMessage, Adding, Addition, AnythingToAdd};
 
 /// Type alias for input mapper functions used in [`ChatConfig`].
 type InputMapperFn = Box<dyn FnMut(&str) -> String + Send>;
@@ -230,6 +234,7 @@ pub struct TurnOptions {
     turn_id: Option<TurnId>,
     again: bool,
     context_sources: Vec<crate::audit::ContextSource>,
+    add_from: Option<crate::config::tool::Asker>,
 }
 
 impl TurnOptions {
@@ -300,6 +305,38 @@ impl TurnOptions {
         self
     }
 
+    /// Lets the person add to the turn while it runs. Each time its tool
+    /// calls have returned, and before its next request, the turn asks
+    /// `asker` whether there is [`AnythingToAdd`]. What the answer holds
+    /// goes in as the person's next messages, so the model can change
+    /// course without being stopped. The asker is told with [`Added`], and
+    /// the history holds each as a user message in its place.
+    ///
+    /// The actor needs handlers for both. Without this nobody is asked, and
+    /// a turn delegated to another agent never asks.
+    ///
+    /// A plain handle names one run of an actor. For one that a supervisor
+    /// starts again, give its
+    /// [`SupervisedChild`](acton_reactive::prelude::SupervisedChild).
+    ///
+    /// ```rust,ignore
+    /// session.mutate_on::<AnythingToAdd>(|actor, ctx| {
+    ///     let answer = ctx.message().answer(actor.model.waiting());
+    ///     let reply = ctx.reply_envelope();
+    ///     Reply::pending(async move { reply.send(answer).await })
+    /// });
+    /// session.mutate_on_sync::<Added>(|actor, ctx| {
+    ///     for message in &ctx.message().messages {
+    ///         actor.model.no_longer_waits(&message.id);
+    ///     }
+    /// });
+    /// ```
+    #[must_use]
+    pub fn add_from(mut self, asker: impl Into<crate::config::tool::Asker>) -> Self {
+        self.add_from = Some(asker.into());
+        self
+    }
+
     /// Sends a message again after its turn failed or was stopped.
     ///
     /// Such a turn leaves the message at the end of the history without an
@@ -308,6 +345,10 @@ impl TurnOptions {
     /// message that is the same as the unanswered one at the end of the
     /// history takes its place: the history holds it once, and the answer
     /// follows it. Any other message is sent as usual.
+    ///
+    /// What the failed turn had done stays too, and what the person had
+    /// added to it ([`add_from`](Self::add_from)): the model takes up where
+    /// it stopped, and reads each message once.
     ///
     /// ```rust,ignore
     /// let asked = "Summarise the report.";
@@ -501,6 +542,10 @@ pub struct TurnEnded {
     /// It is for showing or keeping what the user already read. It is not
     /// in the conversation's history, which holds only whole answers.
     pub partial: Option<String>,
+    /// The messages the person added while the turn ran, in order. See
+    /// [`TurnOptions::add_from`]. One that was handed over and is not here
+    /// was not taken, and is still to be sent.
+    pub added: Vec<crate::types::MessageId>,
 }
 
 impl TurnEnded {
@@ -512,7 +557,15 @@ impl TurnEnded {
             turn_id,
             result,
             partial: None,
+            added: Vec::new(),
         }
+    }
+
+    /// Says which messages the turn took in while it ran.
+    #[must_use]
+    pub fn with_added(mut self, added: Vec<crate::types::MessageId>) -> Self {
+        self.added = added;
+        self
     }
 
     /// Says what the turn had streamed. Kept only for a turn that did not
@@ -616,6 +669,9 @@ pub struct Conversation {
     exit_tool_enabled: Arc<AtomicBool>,
     /// Broadcast receiver for history changes.
     history_rx: watch::Receiver<Vec<Message>>,
+    /// What the person added to the last message while the model worked on
+    /// it, published by the actor.
+    added_rx: watch::Receiver<Vec<AddedMessage>>,
     /// Lock-free history length.
     history_len: Arc<AtomicUsize>,
     /// Broadcast receiver for system prompt changes.
@@ -643,6 +699,7 @@ impl Clone for Conversation {
             exit_requested: self.exit_requested.clone(),
             exit_tool_enabled: self.exit_tool_enabled.clone(),
             history_rx: self.history_rx.clone(),
+            added_rx: self.added_rx.clone(),
             history_len: self.history_len.clone(),
             system_prompt_rx: self.system_prompt_rx.clone(),
             keeps_tool_rounds: self.keeps_tool_rounds,
@@ -832,6 +889,7 @@ impl Conversation {
                 turn_id: Some(turn_id.clone()),
                 again: options.again,
                 context_sources: options.context_sources,
+                add_from: options.add_from,
                 asker: Asker::Actor(receiver),
             }))
             .await;
@@ -854,6 +912,7 @@ impl Conversation {
                 turn_id: options.turn_id,
                 again: options.again,
                 context_sources: options.context_sources,
+                add_from: options.add_from,
                 asker: Asker::Waiting(caller),
             }))
             .await;
@@ -912,6 +971,31 @@ impl Conversation {
     #[must_use]
     pub fn history(&self) -> Vec<Message> {
         self.history_rx.borrow().clone()
+    }
+
+    /// What the person added to the last message sent, while the model
+    /// worked on it, in order: see [`TurnOptions::add_from`].
+    ///
+    /// Each is in [`history`](Self::history) as a user message of its own,
+    /// so whoever looks there for the message that was sent has to look
+    /// past these. A message sent [`again`](TurnOptions::again) keeps what
+    /// was added to its earlier tries. The next message starts anew.
+    #[must_use]
+    pub fn added_while_it_worked(&self) -> Vec<Message> {
+        actor::messages_of(&self.added_rx.borrow())
+    }
+
+    /// The names of the messages in
+    /// [`added_while_it_worked`](Self::added_while_it_worked), in the same
+    /// order.
+    ///
+    /// [`Added`] says the same while the turn runs, but a turn the person
+    /// stops can be over for them before that has arrived. So before a
+    /// queue of messages goes on, take these out of it.
+    #[must_use]
+    pub fn ids_added_while_it_worked(&self) -> Vec<crate::types::MessageId> {
+        let added = self.added_rx.borrow();
+        added.iter().map(|said| said.id.clone()).collect()
     }
 
     /// Clears the conversation history.
@@ -1688,6 +1772,7 @@ impl ConversationBuilder {
 
         // Create watch channels with initial values
         let (history_tx, history_rx) = watch::channel(initial_history.clone());
+        let (added_tx, added_rx) = watch::channel(Vec::new());
         let (system_prompt_tx, system_prompt_rx) = watch::channel(self.system_prompt);
 
         let history_len = Arc::new(AtomicUsize::new(initial_history.len()));
@@ -1719,6 +1804,7 @@ impl ConversationBuilder {
             tool_history_tokens: self
                 .tool_history_tokens
                 .or_else(|| self.runtime.tool_history_tokens()),
+            added: added_tx,
             waiting: VecDeque::new(),
             running: None,
             reports: Vec::new(),
@@ -1732,6 +1818,7 @@ impl ConversationBuilder {
             exit_requested,
             exit_tool_enabled,
             history_rx,
+            added_rx,
             history_len,
             system_prompt_rx,
             keeps_tool_rounds,
@@ -1832,17 +1919,17 @@ mod tests {
 
         // As a turn that failed leaves it, with and without kept rounds.
         let mut history = vec![Message::user("Earlier"), asked.clone()];
-        assert!(actor::awaits_answer(&history, &asked));
+        assert!(was_sent_last(&history, &asked, &[]));
         history.extend(round.clone());
-        assert!(actor::awaits_answer(&history, &asked));
+        assert!(was_sent_last(&history, &asked, &[]));
 
         // An answer ends the wait, and so does a different message.
         history.push(Message::assistant("It says hello."));
-        assert!(!actor::awaits_answer(&history, &asked));
+        assert!(!was_sent_last(&history, &asked, &[]));
         let other = [Message::user("Something else")];
-        assert!(!actor::awaits_answer(&other, &asked));
-        assert!(!actor::awaits_answer(&round, &asked));
-        assert!(!actor::awaits_answer(&[], &asked));
+        assert!(!was_sent_last(&other, &asked, &[]));
+        assert!(!was_sent_last(&round, &asked, &[]));
+        assert!(!was_sent_last(&[], &asked, &[]));
     }
 
     #[test]

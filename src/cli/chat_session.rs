@@ -534,6 +534,7 @@ mod tests {
         let turn = |asked: &str, answered: &str, summaries: &[CompactionRecord]| {
             Saved::default().added(
                 &[Message::user(asked), Message::assistant(answered)],
+                &[],
                 Attempt::First,
                 summaries,
             )

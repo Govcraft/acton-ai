@@ -11,6 +11,7 @@
 use serde_json::Value;
 
 use super::{make_safe, on_one_line};
+use crate::policy::HOOK_REFUSED;
 
 /// The arguments one of which says what a call does, the most telling
 /// first. `content` comes last: a file write names its path, and a fact
@@ -241,6 +242,7 @@ pub fn outcome(arguments: &Value, success: bool, summary: &str, output: Option<&
         let reason = said
             .split_once("execution failed: ")
             .map_or(said, |(_, why)| why);
+        let reason = reason.strip_prefix(HOOK_REFUSED).unwrap_or(reason);
         return Outcome::Failed {
             reason: make_safe(reason),
         };
@@ -542,6 +544,15 @@ mod tests {
             }
         );
         assert!(failed.failed());
+        let refusal = crate::policy::DenialReason::Callback {
+            reason: "not on Fridays".to_string(),
+        };
+        assert_eq!(
+            outcome(&json!({}), false, &refusal.to_string(), None),
+            Outcome::Failed {
+                reason: "not on Fridays".to_string()
+            }
+        );
         assert!(ended(json!({ "exit_code": 2 })).failed());
         assert!(!ended(json!({ "exit_code": 0 })).failed());
         assert!(ended(json!({ "status_code": 404 })).failed());

@@ -17,14 +17,16 @@ use super::agents_md::{self, FileQuestion, Said};
 use crate::approval::desk::Answer;
 use crate::approval::make_safe;
 use crate::cli::settings::keeper::SettingQuestion;
+use crate::conversation::Addition;
 use crate::conversation::EXIT_CONVERSATION_TOOL;
-use crate::input::MessageQueue;
+use crate::input::{Goes, MessageQueue, Waiting};
 use crate::messages::TurnLifecycle;
 use crate::messages::{LLMStreamToolResult, ToolCall};
 use crate::policy::{Refused, ToolInvocation};
 use crate::shell::{self, Ending, Shared};
 use crate::tools::builtins::{setup_hint, SetupHint, WEB_SEARCH_TOOL};
 use crate::tools::plan::{Plan, PlanStepStatus};
+use crate::types::MessageId;
 use crate::types::TurnId;
 
 use super::composer::Composer;
@@ -1019,6 +1021,9 @@ impl Screen {
         if self.muted || result.tool_name == EXIT_CONVERSATION_TOOL {
             return;
         }
+        // What the model wrote travels another way than its calls, so the
+        // last words before a call can arrive after it.
+        self.flush_partial();
         let ran = self
             .running
             .iter()
@@ -1820,16 +1825,53 @@ impl Screen {
         };
         self.effects.push(Effect::Remember(text.clone()));
         if self.busy {
-            self.queued.write(text);
+            // A command is for the chat, and the model cannot take it in.
+            let goes = if text.starts_with('/') || shell::command_in(&text).is_some() {
+                Goes::AfterTheTurn
+            } else {
+                Goes::AtTheNextPause
+            };
+            self.queued
+                .push(Waiting::new(MessageId::new(), text).going(goes));
         } else {
             self.submit(text);
         }
     }
 
+    /// What the running turn may take in now. Nothing while the person is
+    /// at `/settings`, or once they have asked the turn to stop.
+    pub(crate) fn anything_to_add(&mut self) -> Vec<Addition> {
+        let stopping = self.turn.as_ref().is_none_or(|turn| turn.stopping);
+        if stopping || self.settings.holds_the_box() {
+            return Vec::new();
+        }
+        let handed = self.queued.hand_in();
+        handed
+            .into_iter()
+            .map(|one| Addition::new(one.id, one.text.trim()))
+            .collect()
+    }
+
+    /// The running turn has these messages now. They are shown where they
+    /// went in.
+    pub(crate) fn went_in(&mut self, ids: &[MessageId]) {
+        for message in self.queued.went_in(ids) {
+            self.flush_partial();
+            self.show_message(&message.text);
+        }
+    }
+
     fn submit(&mut self, text: String) {
+        self.show_message(&text);
+        self.busy = true;
+        self.effects.push(Effect::Submit(text));
+    }
+
+    /// Prints what the person sent, above.
+    fn show_message(&mut self, text: &str) {
         // A command is shown under its own mark, and what it prints follows
         // it with no gap.
-        let (mark, block, said) = match shell::command_in(&text) {
+        let (mark, block, said) = match shell::command_in(text) {
             Some(command) => (Line::of(Tone::Busy, "! "), Block::Shell, command),
             None => (Line::of(Tone::Brand, "› "), Block::User, text.trim()),
         };
@@ -1846,8 +1888,6 @@ impl Screen {
         for row in rows {
             self.print(block, Line::plain("  ").with(Tone::Strong, row), 2);
         }
-        self.busy = true;
-        self.effects.push(Effect::Submit(text));
     }
 
     fn up(&mut self) {
@@ -2061,6 +2101,11 @@ impl Screen {
         if !self.queued.is_empty() {
             let what = if self.queued.is_held() && !self.busy {
                 "  not sent, the last turn failed · enter sends · ↑ takes the last one back"
+            } else if self.turn.as_ref().is_some_and(|turn| !turn.stopping)
+                && !self.queued.is_held()
+                && self.queued.waiting()[0].goes == Goes::AtTheNextPause
+            {
+                "  queued · goes in at the next step · ↑ takes the last one back"
             } else {
                 "  queued · sends when this is done · ↑ takes the last one back"
             };
@@ -2247,6 +2292,8 @@ impl Screen {
                     Some(whole) => format!("Answer {keys}; Ctrl+O opens {whole}"),
                     None => format!("Answer the question above with {keys}"),
                 }
+            } else if self.turn.as_ref().is_some_and(|turn| !turn.stopping) {
+                "Say something while it works; it goes in at the next step".to_string()
             } else if self.busy {
                 "Type the next message; Enter queues it".to_string()
             } else {
@@ -3428,6 +3475,62 @@ mod tests {
         assert!(!shown(&screen, now).iter().any(|row| row.contains("queued")));
     }
 
+    /// Sends `text` as someone at the keyboard does.
+    fn enter_text(screen: &mut Screen, text: &str, now: Instant) {
+        type_text(screen, text, now);
+        screen.key(press(KeyCode::Enter), now);
+    }
+
+    #[test]
+    fn a_running_turn_takes_messages_in_and_they_are_shown_there() {
+        let now = Instant::now();
+        let mut screen = screen();
+        enter_text(&mut screen, "first", now);
+        screen.turn_began(now);
+        enter_text(&mut screen, "use tabs", now);
+        enter_text(&mut screen, "!git status", now);
+        enter_text(&mut screen, "then commit", now);
+        screen.take_effects();
+        let next_step = |screen: &Screen| {
+            let rows = shown(screen, now);
+            rows.iter().any(|row| row.contains("queued · goes in"))
+        };
+        assert!(next_step(&screen));
+
+        // A command is the chat's, and nothing overtakes it.
+        let handed = screen.anything_to_add();
+        assert_eq!(handed.len(), 1);
+        assert!(screen.take_effects().is_empty(), "not shown until it is in");
+        screen.went_in(&[handed[0].id.clone()]);
+        assert_eq!(printed(&screen.take_effects()), ["› use tabs"]);
+        assert!(!next_step(&screen));
+        assert!(screen.anything_to_add().is_empty());
+
+        screen.turn_over(Ended::Completed, now);
+        screen.ready();
+        assert!(screen
+            .take_effects()
+            .contains(&Effect::Submit("!git status".to_string())));
+    }
+
+    #[test]
+    fn a_message_the_turn_never_took_is_the_next_one() {
+        let now = Instant::now();
+        let mut screen = screen();
+        enter_text(&mut screen, "first", now);
+        screen.turn_began(now);
+        enter_text(&mut screen, "use tabs", now);
+        assert_eq!(screen.anything_to_add().len(), 1);
+        screen.take_effects();
+
+        screen.turn_over(Ended::Completed, now);
+        screen.ready();
+        assert!(screen
+            .take_effects()
+            .contains(&Effect::Submit("use tabs".to_string())));
+        assert!(screen.anything_to_add().is_empty(), "no turn is running");
+    }
+
     #[test]
     fn the_up_arrow_takes_a_queued_message_back() {
         let now = Instant::now();
@@ -3690,6 +3793,19 @@ mod tests {
             printed(&screen.take_effects()),
             ["● One.", "", "  Two.", "", "  0s"]
         );
+    }
+
+    #[test]
+    fn words_that_arrive_after_the_call_they_came_before_stand_above_it() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(now);
+        screen.tool_called(&call("c1", "bash"), now);
+        screen.token("I run the tests.", now);
+        screen.tool_finished(&finished("c1", "bash", None), now);
+        let lines = printed(&screen.take_effects());
+        assert_eq!(lines[0], "● I run the tests.");
+        assert!(lines[2].starts_with("  ✓ bash"), "{lines:?}");
     }
 
     #[test]

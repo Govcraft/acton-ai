@@ -235,12 +235,25 @@ impl Cleaning {
     }
 }
 
+/// Whether the person said something to the model while the run went on.
+fn heard_more_while_it_ran(record: &Value) -> bool {
+    let rounds = record["rounds"].as_array();
+    rounds.into_iter().flatten().any(|round| {
+        round["said_meanwhile"]
+            .as_array()
+            .is_some_and(|said| !said.is_empty())
+    })
+}
+
 /// Makes a case from a run record.
 fn make(record: &Value, options: CaseOptions) -> Result<MadeCase, CaseError> {
     let meta = &record["meta"];
     let (Some(job), Some(input)) = (meta["job"].as_str(), meta["input"].as_object()) else {
         return Err(CaseError::new(CaseErrorKind::NotAJobsRecord));
     };
+    if heard_more_while_it_ran(record) {
+        return Err(CaseError::new(CaseErrorKind::SaidWhileItRan));
+    }
     // A turn of a chat answers a conversation. Run alone, its message
     // would be a different test, so the case takes what was said before it.
     let chat = meta["command"].as_str() == Some("chat");
@@ -708,6 +721,14 @@ mod tests {
             .cases;
 
         assert_eq!(read, [made.case]);
+    }
+
+    #[test]
+    fn a_run_that_heard_more_while_it_ran_is_no_case() {
+        let mut record = record();
+        record["rounds"] = json!([{}, {"said_meanwhile": ["use tabs"]}]);
+        let refused = Case::from_json(&record, CaseOptions::new()).unwrap_err();
+        assert_eq!(refused.kind, CaseErrorKind::SaidWhileItRan);
     }
 
     #[test]

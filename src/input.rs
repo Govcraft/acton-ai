@@ -4,7 +4,8 @@
 //! or screen in them:
 //!
 //! - [`MessageQueue`]: messages written while the model works wait here and
-//!   go in turn. A failed answer holds them.
+//!   go in turn, or into the running turn at its next pause. A failed
+//!   answer holds them.
 //! - [`Recall`]: the way back through the messages sent before, and down
 //!   again to what was being written.
 //!
@@ -14,5 +15,5 @@
 mod queue;
 mod recall;
 
-pub use queue::{MessageQueue, Waiting};
+pub use queue::{Goes, MessageQueue, Waiting};
 pub use recall::{add_sent, sent_list, Recall};

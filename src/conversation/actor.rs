@@ -13,7 +13,7 @@
 //! of the line. Either way the turn is answered, with an error that says it
 //! was cancelled.
 
-use super::{exit_tool_definition, TurnEnded};
+use super::{exit_tool_definition, AddedMessage, TurnEnded};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::llm::SamplingParams;
@@ -62,6 +62,8 @@ pub(super) struct SendTurn {
     pub(super) again: bool,
     /// The instruction files that steer the turn, for the audit trail.
     pub(super) context_sources: Vec<crate::audit::ContextSource>,
+    /// Who has what the person says while the turn runs.
+    pub(super) add_from: Option<crate::config::tool::Asker>,
     pub(super) asker: Asker,
 }
 
@@ -149,6 +151,9 @@ pub(super) struct Dialogue {
     pub(super) keep_tool_rounds: bool,
     /// The cap on what tool calls returned, when one was set.
     pub(super) tool_history_tokens: Option<usize>,
+    /// What the person added to the last message sent while the model worked
+    /// on it, over all its tries.
+    pub(super) added: watch::Sender<Vec<AddedMessage>>,
     /// What arrived while a turn was running.
     pub(super) waiting: VecDeque<Operation>,
     pub(super) running: Option<Running>,
@@ -255,7 +260,10 @@ impl Dialogue {
                     let note = crate::memory::note::wrap_within(&text, cap);
                     self.change_history(|history| history.push(Message::user(note)));
                 }
-                Some(Operation::Clear) => self.change_history(Vec::clear),
+                Some(Operation::Clear) => {
+                    self.added.send_replace(Vec::new());
+                    self.change_history(Vec::clear);
+                }
                 Some(Operation::SetSystemPrompt(prompt)) => {
                     self.system_prompt.send_replace(prompt);
                 }
@@ -280,6 +288,7 @@ impl Dialogue {
             turn_id,
             again,
             context_sources,
+            add_from,
             asker,
         } = send;
         // Gave up while waiting in line, so there is nobody to spend money for.
@@ -287,11 +296,10 @@ impl Dialogue {
             return;
         }
         let asked = Message::user(content);
-        self.change_history(|history| {
-            if !(again && awaits_answer(history, &asked)) {
-                history.push(asked);
-            }
-        });
+        if !(again && was_sent_last(&self.history.borrow(), &asked, &self.said_meanwhile())) {
+            self.added.send_replace(Vec::new());
+            self.change_history(|history| history.push(asked));
+        }
 
         let turn_id = turn_id.unwrap_or_default();
         let (turn, sent) = self.prompt(token_target);
@@ -305,15 +313,22 @@ impl Dialogue {
             turn = turn.record(recorder);
         }
         // Only an actor is told what a stopped turn had streamed.
-        let (turn, mut heard) = match &asker {
+        let (mut turn, mut heard) = match &asker {
             Asker::Actor(_) => {
                 let (turn, heard) = turn.hearing();
                 (turn, Some(heard))
             }
             Asker::Waiting(_) => (turn, None),
         };
+        let can_be_added_to = add_from.is_some();
+        if let Some(add_from) = add_from {
+            turn = turn.add_from(add_from);
+        }
         let (turn, mut kept) = if self.keep_tool_rounds {
             let (turn, kept) = turn.keeping_rounds();
+            (turn, Some(kept))
+        } else if can_be_added_to {
+            let (turn, kept) = turn.keeping_what_is_said();
             (turn, Some(kept))
         } else {
             (turn, None)
@@ -368,9 +383,12 @@ impl Dialogue {
         let Some(mut result) = ended.result else {
             // The caller stopped waiting. What the turn had done by then
             // still happened.
-            self.keep(ended.rounds.all());
+            self.remember_added(&ended.rounds);
+            self.keep(ended.rounds);
             return;
         };
+        let added = ended.rounds.said_ids();
+        self.remember_added(&ended.rounds);
         match &mut result {
             Ok(response) => {
                 let mut answer = Message::assistant(&response.text);
@@ -380,7 +398,7 @@ impl Dialogue {
                 let rounds = if response.compactions.is_empty() {
                     ended.rounds.all()
                 } else {
-                    ended.rounds.since
+                    ended.rounds.beside_the_summary()
                 };
                 self.change_history(|history| {
                     fold_summaries(history, running.sent, &mut response.compactions);
@@ -391,19 +409,36 @@ impl Dialogue {
             }
             // No summary of a turn that did not answer is kept, so all of
             // its rounds are.
-            Err(_) => self.keep(ended.rounds.all()),
+            Err(_) => self.keep(ended.rounds),
         }
-        self.answer(running.asker, running.turn_id, result, ended.streamed);
+        let over = TurnEnded::new(running.turn_id, result)
+            .with_partial(ended.streamed)
+            .with_added(added);
+        self.answer(running.asker, over);
     }
 
     /// Adds the tool work of a turn that did not answer to the history,
     /// after the message it was working on.
-    fn keep(&mut self, rounds: Vec<Message>) {
+    fn keep(&mut self, work: KeptWork) {
+        let rounds = work.all();
         if !rounds.is_empty() {
             self.change_history(|history| {
                 history.extend(rounds);
                 self.cap_tool_results(history);
             });
+        }
+    }
+
+    /// What the person added to the last message sent, as the history has it.
+    fn said_meanwhile(&self) -> Vec<Message> {
+        messages_of(&self.added.borrow())
+    }
+
+    /// Notes what the person added to a turn that is over.
+    fn remember_added(&self, work: &KeptWork) {
+        if !work.said.is_empty() {
+            let said = work.said.iter().cloned();
+            self.added.send_modify(|added| added.extend(said));
         }
     }
 
@@ -425,20 +460,11 @@ impl Dialogue {
     }
 
     /// Hands a turn's result to whoever asked for it.
-    fn answer(
-        &mut self,
-        asker: Asker,
-        turn_id: TurnId,
-        result: Result<CollectedResponse, ActonAIError>,
-        streamed: String,
-    ) {
+    fn answer(&mut self, asker: Asker, ended: TurnEnded) {
         match asker {
             // Fails only when the caller has just left, or has its answer.
-            Asker::Waiting(caller) => drop(caller.try_send(result)),
-            Asker::Actor(receiver) => {
-                let ended = TurnEnded::new(turn_id, result).with_partial(streamed);
-                self.reports.push((receiver, ended));
-            }
+            Asker::Waiting(caller) => drop(caller.try_send(ended.result)),
+            Asker::Actor(receiver) => self.reports.push((receiver, ended)),
         }
     }
 
@@ -466,9 +492,7 @@ impl Dialogue {
         if let Some(Operation::Send(send)) = in_line.and_then(|at| self.waiting.remove(at)) {
             self.answer(
                 send.asker,
-                turn_id.clone(),
-                Err(ActonAIError::turn_cancelled()),
-                String::new(),
+                TurnEnded::new(turn_id.clone(), Err(ActonAIError::turn_cancelled())),
             );
         }
     }
@@ -534,13 +558,26 @@ impl Dialogue {
     }
 }
 
+/// What was `added` to a turn, as the history has it: a user message each.
+pub(super) fn messages_of(added: &[AddedMessage]) -> Vec<Message> {
+    let said = added.iter();
+    said.map(|said| Message::user(said.content.clone()))
+        .collect()
+}
+
 /// Whether `history` ends with `asked` and no answer to it: what a turn
 /// that failed or was stopped leaves behind.
 ///
 /// Tool work that such a turn left after the message is not an answer: a
-/// message sent again takes up where that work stopped.
-pub(super) fn awaits_answer(history: &[Message], asked: &Message) -> bool {
-    history.iter().rev().find(|message| !is_tool_work(message)) == Some(asked)
+/// message sent again takes up where that work stopped. Nor is what the
+/// person `added` to the turn while it ran.
+pub(crate) fn was_sent_last(history: &[Message], asked: &Message, added: &[Message]) -> bool {
+    let mut added = added.iter().rev().peekable();
+    history
+        .iter()
+        .rev()
+        .find(|message| !is_tool_work(message) && added.next_if_eq(message).is_none())
+        == Some(asked)
 }
 
 /// Whether `message` is part of a tool round: the model's request for

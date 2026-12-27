@@ -133,6 +133,10 @@ impl ActonAI {
         recording.mutate_on_sync::<ContextNoted>(|actor, ctx| {
             actor.model.context_noted(ctx.message());
         });
+        recording.mutate_on_sync::<SaidMeanwhile>(|actor, ctx| {
+            let SaidMeanwhile { turn_id, said } = ctx.message().clone();
+            actor.model.said.entry(turn_id).or_default().extend(said);
+        });
         recording.mutate_on_sync::<Watch>(|actor, ctx| {
             actor.model.watcher = Some(ctx.message().watcher.clone());
         });
@@ -254,6 +258,12 @@ impl RunRecorder {
         self.actor.send(ContextNoted { turn_id, note }).await;
     }
 
+    /// Notes what the person said while the turn ran, which its next
+    /// request carries.
+    pub(crate) async fn added(&self, turn_id: String, said: Vec<String>) {
+        self.actor.send(SaidMeanwhile { turn_id, said }).await;
+    }
+
     /// Notes how a request ended.
     pub(crate) async fn round_finished(&self, finished: RoundFinished) {
         self.actor.send(finished).await;
@@ -316,6 +326,13 @@ struct RoundStarted {
 struct ContextNoted {
     turn_id: String,
     note: ContextNote,
+}
+
+/// The person said something while a turn ran, and the turn took it in.
+#[acton_message]
+struct SaidMeanwhile {
+    turn_id: String,
+    said: Vec<String>,
 }
 
 /// What the loop says of a turn's history before a request.
@@ -423,6 +440,8 @@ struct Recording {
     contexts: HashMap<String, Vec<Message>>,
     /// What was noted of each turn's history since its last request.
     noted: HashMap<String, RoundContext>,
+    /// What the person has said in each turn since its last request.
+    said: HashMap<String, Vec<String>>,
     tools: Vec<ToolDefinition>,
     sampling: Option<SamplingParams>,
     rounds: Vec<RoundRecord>,
@@ -439,6 +458,7 @@ impl Default for Recording {
             pricing: PricingTable::new(),
             contexts: HashMap::new(),
             noted: HashMap::new(),
+            said: HashMap::new(),
             tools: Vec::new(),
             sampling: None,
             rounds: Vec::new(),
@@ -506,6 +526,7 @@ impl Recording {
             duration_ms: 0,
             messages_carried: carried,
             messages_added: added,
+            said_meanwhile: self.said.remove(&started.turn_id).unwrap_or_default(),
             tools: started.tools.iter().map(|tool| tool.name.clone()).collect(),
             tool_choice: started.tool_choice.clone(),
             sampling: started.sampling.clone(),
@@ -807,6 +828,11 @@ pub struct RoundRecord {
     pub messages_carried: usize,
     /// The messages the request added after those.
     pub messages_added: Vec<Message>,
+    /// What the person said while the turn ran, when it went in before this
+    /// request. The messages above hold it too, unless the history was
+    /// shortened for the request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub said_meanwhile: Vec<String>,
     /// The names of the tools offered with the request.
     pub tools: Vec<String>,
     /// The tool choice sent with the request, when one was.

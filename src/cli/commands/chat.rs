@@ -698,6 +698,7 @@ pub async fn execute<'a>(
                     turn.push(Message::assistant(&response.text));
                     let added = Saved::default().at(rows_before).added(
                         &turn,
+                        &[],
                         Attempt::First,
                         &response.compactions,
                     );
