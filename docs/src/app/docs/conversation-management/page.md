@@ -620,7 +620,7 @@ let position = branched.session.message_count;
 
 Deleting a chat doesn't delete the same words in the others. Ask with `AlsoIn` which other sessions hold some of the same messages, and tell the person before they confirm.
 
-Files the tools changed are not changed back.
+Files the tools changed are not changed back. [`PutBack`](#keep-the-files-a-turn-changes) does that.
 
 ---
 
@@ -680,7 +680,9 @@ let restored = kept.ask(back).await?.result?;
 - Files the model made are removed. Folders stay.
 - Nothing goes back while a turn runs. A turn counts as running for as long as something holds its `TurnFiles`, so don't keep one yourself.
 - With `BranchSession`, put the files back in the old conversation first. Undo it there too.
-- Each file is looked at again right before it is replaced. A program that writes it in the instant after that loses what it wrote. A file that has several hard links loses its tie to the others.
+- Each file is looked at again right before it is replaced. A program that writes it in the instant after that loses what it wrote.
+- A new file takes the place of the old one, with the same permission bits and nothing beyond them. Another owner, access lists and extended attributes are not carried over, and a hard link to the old file keeps the old content.
+- A crash in the middle can leave a file named `.acton-ai-turn_…` beside the original. It may be deleted.
 
 ## Context window management
 

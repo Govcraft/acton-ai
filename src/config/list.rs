@@ -629,6 +629,8 @@ enum What {
     AgentsMd,
     ToolRounds,
     RecordsLimit,
+    KeepChanges,
+    ChangesLimit,
     Suggestions,
     Notify,
     DateLine,
@@ -648,14 +650,23 @@ impl What {
     fn effective(self, set: Option<&toml::Value>) -> Option<toml::Value> {
         match (self, set) {
             (_, Some(value)) => Some(value.clone()),
-            (Self::AgentsMd | Self::Suggestions | Self::Notify | Self::Releases, None) => {
-                Some(true.into())
-            }
+            (
+                Self::AgentsMd
+                | Self::KeepChanges
+                | Self::Suggestions
+                | Self::Notify
+                | Self::Releases,
+                None,
+            ) => Some(true.into()),
             // Off for a program that embeds the library. The `acton-ai`
             // command turns it on in a chat, and says so in its own list.
             (Self::DateLine | Self::AllowUnpriced, None) => Some(false.into()),
             (Self::RecordsLimit, None) => Some(
                 i64::try_from(crate::record::DEFAULT_RECORDS_LIMIT_MB)
+                    .map_or(toml::Value::Integer(i64::MAX), toml::Value::Integer),
+            ),
+            (Self::ChangesLimit, None) => Some(
+                i64::try_from(crate::kept_files::DEFAULT_KEPT_LIMIT_MB)
                     .map_or(toml::Value::Integer(i64::MAX), toml::Value::Integer),
             ),
             (Self::ToolRounds, None) => Some(
@@ -720,10 +731,10 @@ impl What {
                 || value.map(text).unwrap_or_default(),
                 |rounds| format!("{} a turn", grouped(rounds)),
             ),
-            Self::RecordsLimit => value
+            Self::RecordsLimit | Self::ChangesLimit => value
                 .and_then(count)
                 .map_or_else(|| value.map(text).unwrap_or_default(), mebibytes),
-            Self::Suggestions | Self::Notify | Self::Releases => {
+            Self::KeepChanges | Self::Suggestions | Self::Notify | Self::Releases => {
                 if on == Some(false) { "off" } else { "on" }.to_string()
             }
             Self::DateLine | Self::AllowUnpriced => {
@@ -1435,6 +1446,41 @@ pub(crate) fn listed(facts: &Facts<'_>) -> Vec<SettingEntry> {
             about: "The most the records of every chat's turns may take together, in \
                     MB. Past it the oldest are removed, never those of a chat that is \
                     open. 0 means no limit.",
+            kind: SettingKind::Whole {
+                least: 0,
+                most: 1_048_576,
+            },
+            when: SettingWhen::NextStart,
+            resets: true,
+        },
+        None,
+    ));
+    entries.push(facts.entry(
+        key(["cli", "keep_changes"]),
+        Described {
+            what: What::KeepChanges,
+            name: "file copies",
+            group: SettingGroup::Chat,
+            about: "Whether a chat keeps a copy of each file before a tool changes it, so \
+                    that going back can undo the change.",
+            kind: switch(
+                "the copies hold what was in the files, keys included",
+                "going back leaves the files as they are",
+            ),
+            when: SettingWhen::NextStart,
+            resets: true,
+        },
+        None,
+    ));
+    entries.push(facts.entry(
+        key(["cli", "keep_changes_max_mb"]),
+        Described {
+            what: What::ChangesLimit,
+            name: "copies limit",
+            group: SettingGroup::Chat,
+            about: "The most the file copies of every chat may take together, in MB. Past \
+                    it those of the oldest turns are removed, so a lower limit can take \
+                    away what going back would undo. 0 means no limit.",
             kind: SettingKind::Whole {
                 least: 0,
                 most: 1_048_576,
