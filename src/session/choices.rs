@@ -214,9 +214,12 @@ impl Choices {
         self.saving.is_some()
     }
 
-    /// Leaves off waiting for the store.
+    /// Leaves off waiting for the store. Whoever waits for it hears so when
+    /// the chat closes.
     pub(super) fn give_up_saving(&mut self) {
-        self.saving = None;
+        if let Some(saving) = self.saving.take() {
+            self.next.splice(..0, saving.askers);
+        }
     }
 
     /// What answers the next question.
@@ -248,6 +251,11 @@ fn on(own: &ConversationSettings, ai: &ActonAI) -> String {
 pub(super) fn handlers(chat: &mut ManagedActor<Idle, ChatSession>) {
     chat.mutate_on::<ChooseForConversation>(|actor, ctx| {
         let asked = (ctx.message().clone(), ctx.reply_envelope());
+        if !actor.model.setup().stage.borrow().is_open() {
+            let (_, asker) = asked;
+            let refused = ChoiceMade::Refused(NotChosen::Closed);
+            return Reply::pending(async move { asker.send(refused).await });
+        }
         let mut doing = apply(actor, |_| Event::Choosing).0;
         let choices = &mut actor.model.choices;
         choices.asked.push(asked);
@@ -321,6 +329,18 @@ pub(super) fn handlers(chat: &mut ManagedActor<Idle, ChatSession>) {
         }
         doing.all()
     });
+}
+
+/// The chat closes. Everybody who still waits to hear about a choice is
+/// told, because nothing this actor waits for reaches it any more.
+pub(super) fn over(actor: &mut Chat, doing: &mut Doing) {
+    choose_all(actor, |_, _, _| Err(NotChosen::Closed), doing);
+    for asker in std::mem::take(&mut actor.model.choices.next) {
+        let made = ChoiceMade::UntilClosed {
+            why: Some("the chat closed before it was saved".to_string()),
+        };
+        doing.then(async move { asker.send(made).await });
+    }
 }
 
 /// Has the conversation sent with the chat's choices, and looks up what the
