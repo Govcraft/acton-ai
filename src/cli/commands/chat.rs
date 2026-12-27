@@ -551,10 +551,6 @@ pub async fn execute<'a>(
                 chat: None,
                 own: own.clone(),
                 config: Some(rt.ai.config_keeper().clone()),
-                session: Some(keeper::Session {
-                    store: store.clone(),
-                    name: session_name.clone(),
-                }),
                 relist: Some(relist),
                 runtime: Some(rt.ai.clone()),
             };
