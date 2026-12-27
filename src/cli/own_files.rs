@@ -39,6 +39,9 @@ fn database(file: &Path) -> [PathBuf; 3] {
     })
 }
 
+/// What a desktop leaves in a folder that somebody opens.
+const LEFT_BY_A_DESKTOP: [&str; 3] = [".DS_Store", "Thumbs.db", "desktop.ini"];
+
 /// Whether nothing is in `folder` that the command did not make: what it
 /// makes there is named by a conversation or a turn.
 fn is_ours(folder: &Path) -> bool {
@@ -46,7 +49,9 @@ fn is_ours(folder: &Path) -> bool {
         entries.flatten().all(|entry| {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            name.starts_with("conv_") || name.starts_with("turn_")
+            name.starts_with("conv_")
+                || name.starts_with("turn_")
+                || LEFT_BY_A_DESKTOP.contains(&name.as_ref())
         })
     })
 }
@@ -63,6 +68,8 @@ mod tests {
         std::fs::create_dir(at("typed")).expect("a folder");
         std::fs::write(at("typed/index.ts"), "").expect("a file");
         std::fs::create_dir_all(at("turns/conv_1")).expect("a folder");
+        // Finder was here. That opens nothing.
+        std::fs::write(at("turns/.DS_Store"), "").expect("a file");
 
         let closed = of(at("chats.db"), Some(&at("memory.db")));
 

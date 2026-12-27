@@ -18,6 +18,7 @@ use acton_ai::memory::{
     CreateSession, DeleteSession, InitMemoryStore, MemoryStore, PersistenceConfig,
 };
 use acton_ai::prelude::*;
+use acton_ai::tools::{MayChange, ToolExecutionFuture, ToolExecutorTrait};
 use mock_llm::{MockServer, Round};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -46,6 +47,40 @@ fn edit(path: &str, old: &str, new: &str) -> Round {
 /// A command that writes `content` to `path`.
 fn run(path: &str, content: &str) -> Round {
     Round::tool_call("call_r", "run", json!({"path": path, "content": content}))
+}
+
+fn repeatable(name: &str) -> ToolDefinition {
+    let mut definition = ToolDefinition::new(name, "For this test", json!({"type": "object"}));
+    definition.idempotent = true;
+    definition
+}
+
+/// A program's own tool, which writes one whole file and says which.
+#[derive(Debug)]
+struct Whole(PathBuf);
+
+impl ToolExecutorTrait for Whole {
+    fn execute(&self, _args: Value) -> ToolExecutionFuture {
+        let file = self.0.join("a.txt");
+        Box::pin(async move {
+            std::fs::write(file, "saved").expect("the tool writes");
+            Ok(json!("saved"))
+        })
+    }
+
+    fn may_change(&self, _args: &Value) -> MayChange {
+        MayChange::File(self.0.join("a.txt"))
+    }
+}
+
+/// One that only looks, and doesn't say so.
+#[derive(Debug)]
+struct Look;
+
+impl ToolExecutorTrait for Look {
+    fn execute(&self, _args: Value) -> ToolExecutionFuture {
+        Box::pin(async { Ok(json!("seen")) })
+    }
 }
 
 fn done() -> Round {
@@ -77,6 +112,8 @@ impl Fixture {
                     Ok(json!("ran"))
                 }
             })
+            .with_tool_executor(repeatable("save"), Whole(work.clone()))
+            .with_tool_executor(repeatable("look"), Look)
             .launch()
             .await
             .expect("it launches");
@@ -355,6 +392,23 @@ async fn what_an_agent_writes_belongs_to_the_turn_that_asked() {
     chat.turn().await;
 
     assert_eq!(chat.only(0).await, (FileWas::There, FileNow::AsLeft));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tool_that_is_safe_to_repeat_can_still_name_a_file() {
+    let fixture = Fixture::new(vec![
+        Round::tool_call("call_s", "save", json!({})),
+        Round::tool_call("call_l", "look", json!({})),
+        done(),
+    ])
+    .await;
+    fixture.put("a.txt", "one");
+    let chat = fixture.chat().await;
+    chat.turn().await;
+
+    assert_eq!(chat.only(0).await, (FileWas::There, FileNow::AsLeft));
+    // One that says nothing is taken to look only.
+    assert_eq!(chat.changes().await[0].others, 0);
 }
 
 // -- When keeping fails ----------------------------------------------------

@@ -26,7 +26,7 @@ use crate::policy::{Decider, DenialReason, GateOutcome, ToolPolicy, TurnCounts};
 use crate::stream::ExecutedToolCall;
 use crate::telemetry::metrics;
 use crate::telemetry::spans::{ToolSpan, TurnSpan};
-use crate::tools::ToolError;
+use crate::tools::{MayChange, ToolError};
 use crate::types::{ConversationId, CorrelationId, TaskId, TurnId};
 use acton_reactive::prelude::*;
 use futures::future::BoxFuture;
@@ -1271,10 +1271,15 @@ impl ToolStep {
         };
         // Asked of the arguments that will run, and before they do.
         let kept = match &self.files {
-            Some(files) if !tool.idempotent => {
-                Some(files.before(tool.executor.may_change(&arguments)).await)
+            Some(files) => {
+                let may = match tool.executor.may_change(&arguments) {
+                    // It would be counted with each call that only looks.
+                    MayChange::Anything if tool.idempotent => MayChange::Nothing,
+                    may => may,
+                };
+                Some(files.before(may).await)
             }
-            _ => None,
+            None => None,
         };
         let result = match self.sent_before {
             Some(before) => tool.executor.call_again(arguments, before).await,

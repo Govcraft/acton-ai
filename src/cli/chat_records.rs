@@ -84,7 +84,8 @@ pub(super) async fn remove(db_path: &str, conversation: &ConversationId) -> Resu
         }),
         Err(error) => Err(CliError::request(format!(
             "the session is deleted, but some of what was kept of it is left: \
-             {error}. It holds what was said or what was in your files, so delete that folder yourself"
+             {error}. It holds what was said or what was in your files, so \
+             delete that folder yourself"
         ))),
     }
 }
