@@ -44,6 +44,7 @@ pub mod atif;
 mod context;
 pub(crate) mod meta;
 mod receipt;
+pub(crate) mod remover;
 pub(crate) mod setup;
 pub(crate) mod shelf;
 mod turns;
@@ -52,12 +53,13 @@ pub(crate) mod writer;
 pub use context::{ContextCarried, ContextFigures, ContextLost, HistoryRoom, PartSize};
 pub use meta::MemoryUse;
 pub use receipt::{AnsweredBy, DecidedCall, TurnReceipt};
+pub use remover::RecordsRemover;
 pub use setup::{Setup, SetupPart};
 pub use turns::{
     ConversationKept, KeepConversation, LetGo, LetGone, ListRecords, ReadRecord, RecordFile,
     RecordKept, RecordRead, Recorded, RecordsConfig, RecordsError, RecordsErrorKind, RecordsListed,
     RecordsRemoved, StoredRecord, TurnBegan, TurnEnding, TurnOver, TurnRecorded, TurnRecorder,
-    TurnRecords, WhenKept,
+    TurnRecords, WhenKept, DEFAULT_RECORDS_LIMIT_MB,
 };
 
 use crate::accounting::{CostBreakdown, PricingTable};

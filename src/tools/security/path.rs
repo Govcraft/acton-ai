@@ -3,8 +3,16 @@
 //! Provides `PathValidator` for restricting filesystem access to allowed
 //! directories and blocking paths containing denied patterns.
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
+
+/// The way up, refused as a whole part of a path.
+const PARENT: &str = "..";
+/// Git's own folder, or the file a worktree has in its place.
+const GIT: &str = ".git";
+/// Files that hold secrets by convention. See [`holds_secrets`].
+const ENV: &str = ".env";
 
 /// Error returned when path validation fails.
 ///
@@ -72,6 +80,16 @@ impl fmt::Display for PathValidationError {
                     roots.join(", ")
                 )
             }
+            Self::DeniedPattern { path, pattern } if pattern == ENV => {
+                write!(
+                    f,
+                    "path '{}' contains denied pattern '{ENV}'; a file named .env, .envrc or \
+                     .envs, or after one of them such as prod.env or .env.local, may hold \
+                     secrets and no tool may open it; only .env.example, .env.sample and \
+                     .env.template are open to them",
+                    path.display()
+                )
+            }
             Self::DeniedPattern { path, pattern } => {
                 write!(
                     f,
@@ -99,7 +117,7 @@ impl std::error::Error for PathValidationError {}
 ///
 /// `PathValidator` provides security controls for filesystem access by:
 /// - Restricting operations to allowed root directories
-/// - Blocking paths containing denied patterns (like `..` or `.env`)
+/// - Refusing denied names (`..`, `.git`, `.env` and its like)
 /// - Canonicalizing paths to prevent symlink attacks
 ///
 /// A denied pattern is looked for in the part of a path that lies inside an
@@ -108,6 +126,20 @@ impl std::error::Error for PathValidationError {}
 /// and a root at `/srv/site.github.io` does not deny everything under it
 /// for having `.git` in its own name: where the root is was the host's
 /// choice, not something a caller can steer.
+///
+/// The names refused by default are compared with each whole part of a path,
+/// in any case:
+///
+/// - `..`. A name with two dots in it, such as `[...slug].tsx`, is a name.
+/// - `.git`, as a folder and as a file, and a bare repository such as
+///   `library.git`. `.github`, `.gitignore` and
+///   `.gitattributes` are ordinary files.
+/// - `.env`, `.envrc`, `.envs`, and any name with one of them as an ending or
+///   before another ending: `prod.env`, `.env.local`, `.env-staging`. The
+///   templates `.env.example`, `.env.sample` and `.env.template` are ordinary
+///   files.
+///
+/// A pattern of your own is looked for anywhere in the path.
 ///
 /// # Example
 ///
@@ -156,7 +188,7 @@ impl PathValidator {
 
         Self {
             allowed_roots,
-            denied_patterns: vec!["..".to_string(), ".git".to_string(), ".env".to_string()],
+            denied_patterns: default_patterns(),
             kept_out: Vec::new(),
         }
     }
@@ -174,7 +206,7 @@ impl PathValidator {
     pub fn scoped(root: PathBuf) -> Self {
         Self {
             allowed_roots: vec![root],
-            denied_patterns: vec!["..".to_string(), ".git".to_string(), ".env".to_string()],
+            denied_patterns: default_patterns(),
             kept_out: Vec::new(),
         }
     }
@@ -236,6 +268,8 @@ impl PathValidator {
     ///
     /// A path is rejected when the pattern appears anywhere in the part of
     /// it that lies inside an allowed root, as written or as it resolves.
+    /// The default ones are compared with whole names instead, also when they
+    /// are added here.
     #[must_use]
     pub fn with_denied_pattern(mut self, pattern: impl Into<String>) -> Self {
         self.denied_patterns.push(pattern.into());
@@ -377,11 +411,10 @@ impl PathValidator {
     /// root. This is the one rule about names. Whatever lists files for a
     /// person or a tool asks it too.
     pub(crate) fn denied_pattern_in(&self, part: &Path) -> Option<&str> {
-        let text = part.to_string_lossy();
         self.denied_patterns
             .iter()
             .map(String::as_str)
-            .find(|pattern| text.contains(pattern))
+            .find(|pattern| denies(pattern, part))
     }
 
     /// Validates a path for directory operations.
@@ -511,6 +544,66 @@ impl PathValidator {
     }
 }
 
+fn default_patterns() -> Vec<String> {
+    [PARENT, GIT, ENV].map(str::to_string).to_vec()
+}
+
+/// Whether `pattern` refuses `path`.
+fn denies(pattern: &str, path: &Path) -> bool {
+    let path = path.to_string_lossy();
+    // Either slash parts names on some system.
+    let any_name = |refused: fn(&str) -> bool| path.split(['/', '\\']).any(refused);
+    match pattern {
+        PARENT => any_name(|name| name == PARENT),
+        GIT => any_name(is_repository),
+        ENV => any_name(holds_secrets),
+        other => path.contains(other),
+    }
+}
+
+/// Whether `name` is git's own folder, the file a worktree has instead, or
+/// a bare repository such as `library.git`. A file written into the `hooks`
+/// of any of them runs outside the sandbox the next time git is used.
+pub(crate) fn is_git_dir(name: &OsStr) -> bool {
+    is_repository(&name.to_string_lossy())
+}
+
+fn is_repository(name: &str) -> bool {
+    name_on_disk(name).ends_with(GIT)
+}
+
+/// Whether a file of this name holds secrets by convention: `.env`,
+/// `.envrc`, a folder `.envs`, and what is named after one of them, such as
+/// `prod.env`, `.env.local` or `.env-staging`. A template is made to be
+/// shared and holds none.
+///
+/// The letters behind `.env` decide, so `.environment` is another word.
+fn holds_secrets(name: &str) -> bool {
+    const TEMPLATES: [&str; 3] = [".env.example", ".env.sample", ".env.template"];
+
+    let name = name_on_disk(name);
+    if TEMPLATES.contains(&name.as_str()) {
+        return false;
+    }
+    name.match_indices(ENV).any(|(at, _)| {
+        let rest = &name[at + ENV.len()..];
+        [rest]
+            .into_iter()
+            .chain(rest.strip_prefix("rc"))
+            .chain(rest.strip_prefix('s'))
+            .any(|rest| !rest.starts_with(char::is_alphabetic))
+    })
+}
+
+/// A name as a file system may take it: without regard to case, and on
+/// Windows also without dots and spaces at the end and without the name of a
+/// stream behind a colon.
+fn name_on_disk(name: &str) -> String {
+    let name = name.to_lowercase();
+    let name = name.split(':').next().unwrap_or_default();
+    name.trim_end_matches(['.', ' ']).to_string()
+}
+
 /// A validator's allowed roots, resolved once for a call.
 struct Roots {
     /// The roots as the host named them.
@@ -579,6 +672,90 @@ mod tests {
         let validator = PathValidator::new().with_denied_pattern("secrets");
 
         assert!(validator.denied_patterns().contains(&"secrets".to_string()));
+    }
+
+    /// The first refused pattern in `path` below the root of a project.
+    fn refused(path: &str) -> Option<String> {
+        let validator = PathValidator::scoped(PathBuf::from("/project"));
+        validator
+            .denied_pattern_in(Path::new(path))
+            .map(str::to_string)
+    }
+
+    #[test]
+    fn names_that_only_look_like_a_refused_one_are_ordinary() {
+        for path in [
+            ".github/workflows/ci.yml",
+            ".gitignore",
+            ".gitattributes",
+            ".gitmodules",
+            "docs/.gitkeep",
+            ".gitlab-ci.yml",
+            "pages/[...slug].tsx",
+            "notes..old",
+            ".env.example",
+            "api/.env.sample",
+            ".ENV.Template",
+            ".environment/setup.sh",
+            "src/app.environment.ts",
+            "src/env.rs",
+            "environment.yml",
+        ] {
+            assert_eq!(refused(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn refused_names_are_refused_in_any_case_and_at_any_depth() {
+        for (path, pattern) in [
+            ("a/../b", ".."),
+            ("..", ".."),
+            ("a/..", ".."),
+            ("a\\..\\b", ".."),
+            ("..\\b", ".."),
+            ("vendor/library.git/hooks/post-receive", ".git"),
+            (".git", ".git"),
+            ("sub/.git/config", ".git"),
+            (".GIT/hooks/pre-commit", ".git"),
+            (".git./config", ".git"),
+            (".git::$INDEX_ALLOCATION/config", ".git"),
+            (".env", ".env"),
+            (".Env", ".env"),
+            ("api/.env.local", ".env"),
+            (".env.production.local", ".env"),
+            (".env-staging", ".env"),
+            (".env_old", ".env"),
+            (".env2", ".env"),
+            (".env~", ".env"),
+            (".envrc", ".env"),
+            (".envrc.local", ".env"),
+            (".envs/.production/.django", ".env"),
+            ("deploy/prod.env", ".env"),
+            ("prod.env.bak", ".env"),
+            // A folder's name does not make a template of what is in it.
+            (".env.example/.env", ".env"),
+            (".env.example.local", ".env"),
+        ] {
+            assert_eq!(refused(path).as_deref(), Some(pattern), "{path}");
+        }
+    }
+
+    #[test]
+    fn the_refusal_of_a_file_of_secrets_names_the_rule() {
+        let error = PathValidationError::DeniedPattern {
+            path: PathBuf::from("types/process.env.d.ts"),
+            pattern: ENV.to_string(),
+        };
+        let said = error.to_string();
+        assert!(said.contains("denied pattern '.env'"), "{said}");
+        assert!(said.contains("prod.env") && said.contains(".env.example"));
+    }
+
+    #[test]
+    fn a_pattern_of_ones_own_is_looked_for_anywhere() {
+        let validator = PathValidator::new().with_denied_pattern("secret");
+        let denied = validator.denied_pattern_in(Path::new("my-secrets/a.txt"));
+        assert_eq!(denied, Some("secret"));
     }
 
     #[test]
@@ -895,10 +1072,18 @@ mod tests {
         std::os::unix::fs::symlink(root.join(".git/config"), root.join("settings.txt")).unwrap();
         std::os::unix::fs::symlink(root.join(".env"), root.join("notes.txt")).unwrap();
         std::os::unix::fs::symlink(root.join(".git"), root.join("history")).unwrap();
+        // A name that is allowed says nothing about where it leads either.
+        std::os::unix::fs::symlink(root.join(".env"), root.join(".env.example")).unwrap();
 
         let validator = PathValidator::scoped(root.to_path_buf());
 
-        for name in ["settings.txt", "notes.txt", "history", "history/config"] {
+        for name in [
+            "settings.txt",
+            "notes.txt",
+            "history",
+            "history/config",
+            ".env.example",
+        ] {
             let refused = validator.validate(&root.join(name));
             assert!(
                 matches!(refused, Err(PathValidationError::DeniedPattern { .. })),

@@ -1000,7 +1000,8 @@ let recorded = records.ask(TurnOver::new(id, turn, ending)).await?;
 - **A turn that is killed** leaves its record as far as it got, with the status `running`.
 - **The limit** counts all records in the folder. The oldest go first, and never those of a conversation that this program or another one has open.
 - **`LetGo`** ends the recording of a conversation and is answered once its last record is written. Send it before you shut the runtime down.
-- **Deleting a session** with a `MemoryStore` of the same runtime removes the records of its conversation too. `RecordsRemoved` is broadcast, and says which folder is left when that fails. Keep a saved conversation under the ID of its session for this to work.
+- **Deleting a session** with a `MemoryStore` of the same runtime removes the records of its conversation too, and those of the [runs](#running-a-turn-again) made of its turns when `RecordsConfig::with_runs` names their folder. `RecordsRemoved` is broadcast, and says which folder is left when that fails. Keep a saved conversation under the ID of its session for this to work.
+- **Sessions kept in another runtime,** such as a desktop app's that outlives each engine, need a `RecordsRemover` there. `RecordsRemover::start(&store_runtime, config)` needs no `ActonAI`: it hears each deleted session and removes and tells as `TurnRecords` does. Let go of the conversation before you delete its session.
 - **`ListRecords`** and **`ReadRecord`** read the records of any conversation in the folder, open or not.
 
 ## Making a test case of a turn
@@ -1080,6 +1081,7 @@ again
 - **What is sent comes from the record:** the system prompt, the sampling settings and the limit on tool rounds. `plan.not_on_record` names what the record lacks. Give a prompt for that case with `PlanRuns::system_if_missing`.
 - **The runs' spend is on your runtime's books,** so one cap holds for the conversation and every run.
 - **To stop them,** send `StopRuns::new(plan.batch)`. The runs end as `RunEnding::Stopped`, and `RunsFinished` still comes.
+- **Records of runs** are kept until you say otherwise. `RunsConfig::with_limit_mb` removes the oldest once all of them take more, and `RunsFinished` says how many went. Deleting the session stops its runs, and `RecordsConfig::with_runs` has their records removed with it. `record::DEFAULT_RECORDS_LIMIT_MB` is the limit the CLI uses for both kinds.
 - **A client of your own** is not in a configuration. Add it to each run's runtime with `RunsConfig::building`.
 - **`main` begins with the sandbox's entry point,** as for `with_safe_defaults`: a run uses the process sandbox where your runtime does.
 

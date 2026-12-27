@@ -368,6 +368,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_projects_ordinary_dotfiles_can_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".github/workflows")).unwrap();
+        let tool = ReadFileTool::new().with_root(dir.path().to_path_buf());
+        for name in [".github/workflows/ci.yml", ".gitignore", ".env.example"] {
+            std::fs::write(dir.path().join(name), "ordinary").unwrap();
+            let read = tool.execute(json!({ "path": name })).await;
+            assert!(read.unwrap().to_string().contains("ordinary"), "{name}");
+        }
+    }
+
+    #[tokio::test]
     async fn read_file_relative_path_rejected() {
         let tool = ReadFileTool::new();
         let result = tool

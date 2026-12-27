@@ -268,12 +268,15 @@ By default, `PathValidator` allows access to:
 - The current working directory
 - The system temp directory
 
-And blocks paths containing:
-- `..` (path traversal)
-- `.git` (repository internals)
-- `.env` (environment/secrets files)
+And refuses a path when one of its parts is:
 
-A pattern is looked for in the part of a path inside an allowed directory, both as the path was written and as it resolves. A symlink named `notes.txt` that points at `.env` is blocked like `.env` itself. The allowed directory's own location is not checked, so a project under `/srv/site.github.io` works.
+- `..`, the way up. A name with dots in it, such as `[...slug].tsx`, is fine.
+- `.git`, as a folder or as the file a worktree has, or a bare repository such as `library.git`. `.github`, `.gitignore`, `.gitattributes` and `.gitmodules` are ordinary files.
+- a file of secrets by its name: `.env`, `.envrc`, `.envs`, and names built on them such as `.env.local`, `.env-staging` or `prod.env`. The templates `.env.example`, `.env.sample` and `.env.template` are ordinary files.
+
+Upper and lower case make no difference. Only the part of a path inside an allowed directory is checked, both as the path was written and as it resolves. A symlink named `notes.txt` that points at `.env` is refused like `.env` itself. The allowed directory's own location is not checked, so a project under `/srv/site.github.io` works.
+
+A pattern you add with `with_denied_pattern` is looked for anywhere in that part of the path, not only in whole names.
 
 ### Using PathValidator
 

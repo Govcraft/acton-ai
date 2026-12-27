@@ -3,26 +3,15 @@
 //! What a reasoning effort makes of a request to Anthropic, and what comes
 //! of the thinking in its replies.
 
+mod claude;
+
 use acton_llm::{
-    build_client, ClientRequest, LLMClient, LLMError, LLMErrorKind, LLMStreamEvent, Message,
-    ProviderConfig, ReasoningEffort, ReasoningState, SamplingParams, StopReason, ToolCall,
-    ToolDefinition,
+    ClientRequest, LLMClient, LLMError, LLMErrorKind, LLMStreamEvent, Message, ReasoningEffort,
+    ReasoningState, SamplingParams, StopReason, ToolCall, ToolDefinition,
 };
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
-use axum::{routing::post, Json, Router};
+use claude::Claude;
 use futures::StreamExt;
 use serde_json::{json, Value};
-use std::sync::Arc;
-use tokio::net::TcpListener;
-use tokio::sync::mpsc;
-
-/// A stand-in for Anthropic that thinks and calls a tool, in either
-/// response mode, and hands over each request it gets.
-struct Claude {
-    base: String,
-    bodies: mpsc::UnboundedReceiver<Value>,
-}
 
 fn thinking() -> Value {
     json!({"type": "thinking", "thinking": "Look first.", "signature": "c2lnbmVk"})
@@ -40,67 +29,14 @@ fn blocks() -> Vec<Value> {
     ]
 }
 
-impl Claude {
-    async fn start() -> Self {
-        Self::answering(|_| Ok(blocks())).await
-    }
-
-    /// Replies with the blocks `answer` gives, or refuses with its words.
-    async fn answering(
-        answer: impl Fn(&Value) -> Result<Vec<Value>, &'static str> + Clone + Send + Sync + 'static,
-    ) -> Self {
-        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", socket.local_addr().unwrap());
-        let (tx, bodies) = mpsc::unbounded_channel();
-        let handler = move |Json(body): Json<Value>| {
-            let streams = body["stream"] == true;
-            let answer = answer(&body);
-            tx.send(body).unwrap();
-            async move {
-                match answer {
-                    Err(message) => {
-                        let error = json!({"type": "invalid_request_error", "message": message});
-                        let body = Json(json!({"type": "error", "error": error}));
-                        (StatusCode::BAD_REQUEST, body).into_response()
-                    }
-                    Ok(blocks) if streams => {
-                        let events = as_events(&blocks);
-                        ([("content-type", "text/event-stream")], events).into_response()
-                    }
-                    Ok(blocks) => Json(json!({
-                        "id": "msg_1", "model": "claude", "stop_reason": "tool_use",
-                        "content": blocks, "usage": {"input_tokens": 1, "output_tokens": 2}
-                    }))
-                    .into_response(),
-                }
-            }
-        };
-        let router = Router::new().route("/v1/messages", post(handler));
-        tokio::spawn(async move {
-            axum::serve(socket, router).await.unwrap();
-        });
-        Self { base, bodies }
-    }
-
-    fn client(&self, model: &str) -> Arc<dyn LLMClient> {
-        self.client_with_key(model, "key")
-    }
-
-    fn client_with_key(&self, model: &str, key: &str) -> Arc<dyn LLMClient> {
-        let config = ProviderConfig::anthropic(key)
-            .with_model(model)
-            .with_base_url(&self.base);
-        build_client(&config).unwrap()
-    }
-
-    fn received(&mut self) -> Value {
-        self.bodies.try_recv().expect("a request arrived")
-    }
+/// Claude thinks and calls a tool.
+async fn claude() -> Claude {
+    Claude::answering(|_| Ok(blocks())).await
 }
 
 /// What `model` is sent for `sampling`.
 async fn sent(model: &str, sampling: SamplingParams) -> Result<Value, LLMError> {
-    let mut claude = Claude::start().await;
+    let mut claude = claude().await;
     let messages = [Message::user("Hello")];
     claude
         .client(model)
@@ -154,7 +90,7 @@ async fn a_level_the_model_lacks_is_refused_before_it_is_sent() {
             "takes no reasoning effort",
         ),
     ] {
-        let mut claude = Claude::start().await;
+        let mut claude = claude().await;
         let messages = [Message::user("Hello")];
         let sampling = effort(level);
         let refused = claude
@@ -245,7 +181,7 @@ async fn state_of(client: &dyn LLMClient, messages: &[Message]) -> ReasoningStat
 
 #[tokio::test]
 async fn both_response_modes_keep_the_blocks_as_they_came() {
-    let claude = Claude::start().await;
+    let claude = claude().await;
     let client = claude.client("claude-opus-5-6");
     let messages = [Message::system("Be brief."), Message::user("What is new?")];
     let whole = state_of(&*client, &messages).await;
@@ -276,7 +212,7 @@ async fn both_response_modes_keep_the_blocks_as_they_came() {
 
 #[tokio::test]
 async fn thinking_goes_back_with_its_call_until_what_came_before_it_changes() {
-    let mut claude = Claude::start().await;
+    let mut claude = claude().await;
     let client = claude.client("claude-opus-5-6");
     let start = vec![Message::system("Be brief."), Message::user("What is new?")];
     let first = and_a_round(&start, "call_1", state_of(&*client, &start).await);
@@ -323,7 +259,7 @@ async fn thinking_goes_back_with_its_call_until_what_came_before_it_changes() {
 
 #[tokio::test]
 async fn reasoning_from_another_provider_is_left_out() {
-    let mut claude = Claude::start().await;
+    let mut claude = claude().await;
     let client = claude.client("claude-opus-5-6");
     let theirs = ReasoningState::new("chatgpt", vec![json!({"type": "reasoning"})]);
     let messages = and_a_round(&[Message::user("What is new?")], "call_1", theirs);
@@ -345,53 +281,6 @@ fn interleaved() -> Vec<Value> {
         json!({"type": "text", "text": "twice."}),
         call("b", "two"),
     ]
-}
-
-/// `blocks` as a stream sends them.
-fn as_events(blocks: &[Value]) -> String {
-    let mut events = vec![
-        json!({"type": "message_start", "message": {"id": "m", "usage": {"input_tokens": 1}}}),
-    ];
-    for (index, block) in blocks.iter().enumerate() {
-        let (start, deltas) = match block["type"].as_str().unwrap() {
-            "thinking" => (
-                json!({"type": "thinking", "thinking": "", "signature": ""}),
-                vec![
-                    json!({"type": "thinking_delta", "thinking": block["thinking"]}),
-                    json!({"type": "signature_delta", "signature": block["signature"]}),
-                ],
-            ),
-            "redacted_thinking" => (block.clone(), Vec::new()),
-            "text" => (
-                json!({"type": "text", "text": ""}),
-                vec![json!({"type": "text_delta", "text": block["text"]})],
-            ),
-            _ => {
-                let mut start = block.clone();
-                start["input"] = json!({});
-                let input = block["input"].to_string();
-                (
-                    start,
-                    vec![json!({"type": "input_json_delta", "partial_json": input})],
-                )
-            }
-        };
-        events.push(json!({"type": "content_block_start", "index": index, "content_block": start}));
-        events.extend(
-            deltas.into_iter().map(
-                |delta| json!({"type": "content_block_delta", "index": index, "delta": delta}),
-            ),
-        );
-        events.push(json!({"type": "content_block_stop", "index": index}));
-    }
-    events.push(
-        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"},
-                       "usage": {"output_tokens": 2}}),
-    );
-    events
-        .iter()
-        .map(|event| format!("data: {event}\n\n"))
-        .collect()
 }
 
 /// The message a runtime keeps of a reply, read in either response mode.
@@ -529,7 +418,7 @@ async fn no_other_refusal_is_tried_again() {
     }
 
     // Nor one of thinking when none was sent.
-    let mut claude = Claude::answering(|_| Err(BOUND)).await;
+    let mut claude = Claude::answering::<Vec<Value>>(|_| Err(BOUND)).await;
     let messages = [Message::user("What is new?")];
     let client = claude.client("claude-opus-5-6");
     client

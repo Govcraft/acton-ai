@@ -73,6 +73,8 @@ pub(super) async fn all(
         rate: rate(&runs),
         runs,
         folder: plan.folder.clone(),
+        removed: 0,
+        removed_bytes: 0,
     }
 }
 
