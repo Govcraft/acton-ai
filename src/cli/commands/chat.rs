@@ -24,7 +24,7 @@ use crate::memory::{MemoryTools, ProjectMemoryConfig};
 use crate::messages::Message;
 use crate::record::{MemoryUse, TurnEnding};
 use crate::secrets::Secrets;
-use crate::session::turn::{Attempt, Saved};
+use crate::session::turn::Attempt;
 use acton_reactive::prelude::ActorHandleInterface as _;
 use serde::Serialize;
 use std::io::{self, Read as _};
@@ -392,7 +392,6 @@ pub async fn execute<'a>(
         None
     };
     // Each turn is saved for its own place behind these.
-    let rows_before = opened.session.message_count;
     let saved = opened.saved();
     let (session_name, conversation_id, system_prompt) = (
         opened.session.name,
@@ -693,56 +692,72 @@ pub async fn execute<'a>(
             if let Some(Ok(recorder)) = &recorder {
                 options = options.record(recorder).turn_id(turn.clone());
             }
+            // A message whose turn failed stands in the session with no
+            // answer. The same one again is answered where it stands.
+            let attempt = if saved.awaits_answer(
+                &conv.history(),
+                &conv.added_while_it_worked(),
+                &Message::user(content.clone()),
+            ) {
+                options = options.again();
+                Attempt::Again
+            } else {
+                Attempt::First
+            };
             if let Some(changes) = &changes {
                 options = changes.keep(&turn, options).await;
             }
-            let outcome = conv.send_with(content.clone(), options).await;
+            let outcome = conv.send_with(content, options).await;
+            // What the turn added is one turn of the session, saved whole
+            // or not at all: the message, the summaries the turn made, its
+            // tool work and the answer. A turn that failed keeps what it
+            // had done, as in the interactive chat: its tools ran.
+            let kept: Result<(), CliError> = async {
+                // Behind the turn in the conversation's line, so that its
+                // work is in the history.
+                conv.sync().await?;
+                let compactions = outcome
+                    .as_ref()
+                    .map_or(&[][..], |response| response.compactions.as_slice());
+                let added = saved.added(
+                    &conv.history(),
+                    &conv.added_while_it_worked(),
+                    attempt,
+                    compactions,
+                );
+                if added.is_empty() {
+                    return Ok(());
+                }
+                let secrets = rt.ai.secrets().await;
+                chat_session::save_turn(&store, &session_name, &conversation_id, added, &secrets)
+                    .await
+            }
+            .await;
             // The answer comes first: it is saved and printed before the
             // record's last write, which can wait on a slow disk or on old
             // records being cleared.
             let shown: Result<(), CliError> = match &outcome {
-                Ok(response) => {
-                    // Persist user message, any compaction summaries the
-                    // turn produced, and the assistant response, as one
-                    // turn: all of it is saved or none of it. Storing the
-                    // summary rows keeps the session transparent: a stored
-                    // conversation records that — and what — the model was
-                    // told it forgot.
-                    let mut turn = vec![Message::user(content)];
-                    turn.push(Message::assistant(&response.text));
-                    let added = Saved::default().at(rows_before).added(
-                        &turn,
-                        &[],
-                        Attempt::First,
-                        &response.compactions,
-                    );
-                    let saved = chat_session::save_turn(
-                        &store,
-                        &session_name,
-                        &conversation_id,
-                        added,
-                        &rt.ai.secrets().await,
-                    )
-                    .await;
-                    match saved {
-                        Ok(()) => match output.mode() {
-                            OutputMode::Json => output
-                                .write_json(&ChatResponse {
-                                    metadata: ResponseMetadata::from(response),
-                                    session: session_name.clone(),
-                                    role: "assistant".to_string(),
-                                    text: response.text.clone(),
-                                    token_count: response.token_count,
-                                })
-                                .map_err(CliError::from),
-                            OutputMode::Plain => {
-                                output.write_line(&response.text).map_err(CliError::from)
-                            }
-                        },
-                        Err(error) => Err(error),
+                Ok(response) => kept.and_then(|()| {
+                    match output.mode() {
+                        OutputMode::Json => output.write_json(&ChatResponse {
+                            metadata: ResponseMetadata::from(response),
+                            session: session_name.clone(),
+                            role: "assistant".to_string(),
+                            text: response.text.clone(),
+                            token_count: response.token_count,
+                        }),
+                        OutputMode::Plain => output.write_line(&response.text),
                     }
+                    .map_err(CliError::from)
+                }),
+                // The turn's own error ends the command. That its work
+                // could not be saved comes second to it.
+                Err(_) => {
+                    if let Err(error) = kept {
+                        tracing::warn!(%error, "the failed turn was not saved");
+                    }
+                    Ok(())
                 }
-                Err(_) => Ok(()),
             };
             // A turn that failed is recorded too: it is the one somebody
             // will want to read. Nothing about the record fails the

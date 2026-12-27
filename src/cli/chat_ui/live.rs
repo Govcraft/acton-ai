@@ -2349,6 +2349,9 @@ impl Chat<'_> {
         // a machine reached over SSH, whose browser is elsewhere.
         let opened = std::env::var_os("ACTON_AI_NO_BROWSER").is_none()
             && crate::cli::commands::login::open_browser(sign_in.url());
+        // From here Esc gives the sign-in up, and does not leave the chat.
+        // That holds before the words that say so are on the screen.
+        self.screen.send(Working).await;
         self.say(vec![
             Line::of(Tone::Strong, "  Continue with ChatGPT"),
             Line::dim(if opened {
@@ -2364,8 +2367,6 @@ impl Chat<'_> {
         ])
         .await;
 
-        // From here Esc gives the sign-in up, and does not leave the chat.
-        self.screen.send(Working).await;
         let cancel = sign_in.canceller();
         let finished = sign_in.finished();
         tokio::pin!(finished);
