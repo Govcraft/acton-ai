@@ -8,17 +8,20 @@ use crate::cli::chat_session;
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
 use crate::cli::run_record::{
-    ConfigMeta, EvalRef, Input, Platform, ProviderMeta, Recording, RunMeta, RunStatus, Settings,
-    Written,
+    ConfigMeta, EvalRef, Input, Platform, ProviderMeta, Recording, RunMeta, Settings, Written,
 };
 use crate::cli::runtime::CliRuntime;
 use crate::cli::ConfigSource;
+use crate::error::ActonAIError;
 use crate::extract::{AnswerSpec, StructuredSpec};
+pub(crate) use crate::job::once::Structured;
+use crate::job::once::{self, Answer, Ending, Once, Standing};
 use crate::memory::{MemoryTold, ProjectMemoryConfig};
 use crate::prompt::PromptBuilder;
 use crate::record::MemoryUse;
 use crate::stream::CollectedResponse;
 use crate::tools::builtins::BuiltinTools;
+use acton_reactive::prelude::runtime::sync::CancellationToken;
 use serde::Serialize;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
@@ -128,14 +131,6 @@ struct JobResponse<'a> {
     /// Why the exchange could not be kept in the session that was named.
     #[serde(skip_serializing_if = "Option::is_none")]
     session_error: Option<&'a str>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Answer<'a> {
-    Text(&'a str),
-    Value(serde_json::Value),
-    ToolCall(serde_json::Value),
 }
 
 /// A flag replaces the entire answer mode. Never open a shadowed file.
@@ -586,20 +581,33 @@ impl JobPlan {
     /// What the record says about one run of this job: how it ended, and
     /// the provider, settings and configuration it ran under.
     pub(in crate::cli) fn meta<'a>(&'a self, ran: Ran<'a>) -> RunMeta<'a> {
-        let (status, error, stop_reason, answer) = match ran.outcome {
-            None => (RunStatus::Running, None, None, None),
-            Some(Ok((response, structured))) => (
-                RunStatus::Completed,
-                None,
-                Some(response.stop_reason),
-                serde_json::to_value(Answer::of(response, structured.as_ref())).ok(),
-            ),
-            Some(Err(error)) => (RunStatus::Failed, Some(error.to_string()), None, None),
+        let standing = match ran.outcome {
+            None => Standing::running(),
+            Some(Ok((response, structured))) => Standing::answered(response, structured.as_ref()),
+            Some(Err(error)) => Standing::failed(error),
         };
-        RunMeta {
+        self.described(Described {
             id: ran.id,
-            acton_ai_version: env!("CARGO_PKG_VERSION"),
             command: ran.command,
+            standing,
+            input: ran.input,
+            max_tool_rounds: ran.max_tool_rounds,
+            eval: ran.eval,
+        })
+    }
+
+    /// The record's account of a run, from how it stands.
+    fn described<'a>(&'a self, run: Described<'a>) -> RunMeta<'a> {
+        let Standing {
+            status,
+            error,
+            stop_reason,
+            answer,
+        } = run.standing;
+        RunMeta {
+            id: run.id,
+            acton_ai_version: env!("CARGO_PKG_VERSION"),
+            command: run.command,
             job: &self.name,
             session: None,
             status,
@@ -610,13 +618,13 @@ impl JobPlan {
             settings: Settings::of(
                 &self.rt,
                 &self.trust,
-                ran.max_tool_rounds,
+                run.max_tool_rounds,
                 // A job is only told the facts. It has no tool to change
                 // them.
                 self.memory.as_ref().map(MemoryUse::of),
             ),
-            input: ran.input,
-            eval: ran.eval,
+            input: run.input,
+            eval: run.eval,
             config: ConfigMeta::of(&self.rt, self.config_file.as_deref()),
             platform: Platform::current(),
         }
@@ -627,7 +635,7 @@ impl JobPlan {
         &self,
         prompt: PromptBuilder,
     ) -> Result<(CollectedResponse, Option<Structured>), CliError> {
-        run(prompt, self.answer.clone()).await
+        Ok(once::answered(prompt, self.answer.clone()).await?)
     }
 }
 
@@ -698,7 +706,6 @@ pub async fn execute<'a>(
         },
     };
 
-    let mut prompt = plan.prompt(user_content.clone());
     let system_prompt = plan.system_prompt_sent();
 
     let recording = Recording::plan(
@@ -710,13 +717,19 @@ pub async fn execute<'a>(
         rt,
     )
     .await;
-    let max_tool_rounds = prompt.current_max_tool_rounds();
-    // What the record says of the run, at whatever point it is written.
-    let describe = |id: &crate::types::TurnId, outcome| {
-        plan.meta(Ran {
-            id: id.to_string(),
+    let once = Once {
+        ai: &rt.ai,
+        prompt: plan.prompt(user_content.clone()),
+        answer: plan.answer.clone(),
+        recording,
+        // Nobody stops a run of this command but by ending the process.
+        stop: CancellationToken::new(),
+    };
+    let ended = once::run(once, |moment| {
+        plan.described(Described {
+            id: moment.id.to_string(),
             command: "run-job",
-            outcome,
+            standing: moment.standing,
             input: Input {
                 params: args
                     .params
@@ -725,34 +738,19 @@ pub async fn execute<'a>(
                     .collect(),
                 stdin: stdin_input.as_deref(),
             },
-            max_tool_rounds,
+            max_tool_rounds: moment.max_tool_rounds,
             eval: None,
         })
+    })
+    .await;
+    let ran = match ended.ending {
+        Ending::Answered(response, structured) => Ok((*response, structured)),
+        Ending::Failed(error) => Err(error.into()),
+        Ending::Stopped => Err(ActonAIError::turn_cancelled().into()),
     };
-    if let Some(recording) = &recording {
-        // The run takes its turn's id, so the record, the audit trail and
-        // the lifecycle events all name the run the same way.
-        prompt = prompt
-            .record(&recording.recorder)
-            .turn_id(recording.id.clone());
-        // Written as the run goes: a run that is killed, by a task timeout
-        // for instance, is the one whose record is wanted most.
-        recording
-            .keep_as_it_goes(&describe(&recording.id, None))
-            .await;
-    }
-
-    let ran = plan.run(prompt).await;
-
     // Written before anything is reported, and whether or not the run
     // worked: a failed run is the one whose record gets read.
-    let recorded = match recording {
-        None => None,
-        Some(recording) => {
-            let meta = describe(&recording.id, Some(&ran));
-            Some(recording.finish(&meta).await)
-        }
-    };
+    let recorded = ended.kept.map(|kept| kept.map(|(written, _)| written));
 
     let result = match (ran, recorded) {
         (Err(error), written) => {
@@ -804,6 +802,16 @@ pub async fn execute<'a>(
     result.and(plan.rt.shutdown().await)
 }
 
+/// What the record of one run says besides what happened in it.
+struct Described<'a> {
+    id: String,
+    command: &'static str,
+    standing: Standing,
+    input: Input<'a>,
+    max_tool_rounds: usize,
+    eval: Option<EvalRef<'a>>,
+}
+
 /// One run of a job, as its record describes it.
 pub(in crate::cli) struct Ran<'a> {
     /// The run's id, which is also its turn's.
@@ -819,51 +827,6 @@ pub(in crate::cli) struct Ran<'a> {
     pub(in crate::cli) max_tool_rounds: usize,
     /// The evaluation trial this run was, when it was one.
     pub(in crate::cli) eval: Option<EvalRef<'a>>,
-}
-
-/// A validated answer, when the job asked for one.
-pub(crate) enum Structured {
-    Value(serde_json::Value),
-    ToolCall(serde_json::Value),
-}
-
-impl Structured {
-    /// The checked JSON, whichever kind of answer it is.
-    pub(crate) fn value(&self) -> &serde_json::Value {
-        match self {
-            Self::Value(value) | Self::ToolCall(value) => value,
-        }
-    }
-}
-
-impl<'a> Answer<'a> {
-    fn of(response: &'a CollectedResponse, structured: Option<&Structured>) -> Self {
-        match structured {
-            Some(Structured::Value(value)) => Self::Value(value.clone()),
-            Some(Structured::ToolCall(value)) => Self::ToolCall(value.clone()),
-            None => Self::Text(&response.text),
-        }
-    }
-}
-
-/// Runs the job's one turn.
-async fn run(
-    prompt: PromptBuilder,
-    spec: Option<AnswerSpec>,
-) -> Result<(CollectedResponse, Option<Structured>), CliError> {
-    let Some(spec) = spec else {
-        return Ok((prompt.collect().await?, None));
-    };
-    let proposal = spec.is_proposal();
-    let (mut response, value) = prompt.extract_with_spec(spec).await?;
-    // Plain output and session history both use the validated answer.
-    response.text = value.to_string();
-    let structured = if proposal {
-        Structured::ToolCall(value)
-    } else {
-        Structured::Value(value)
-    };
-    Ok((response, Some(structured)))
 }
 
 /// The session a run's exchange is kept in, open since before the run.

@@ -118,6 +118,8 @@ pub(crate) struct Recording {
     pub(crate) id: TurnId,
     /// The actor that owns the run's files.
     keeper: ActorHandle,
+    /// Whether the run has any files.
+    has_files: bool,
 }
 
 /// The files a finished run left behind.
@@ -133,6 +135,7 @@ impl Recording {
     /// Starts a record of the run that `id` names, written to `files`.
     pub(crate) async fn start(ai: &ActonAI, id: TurnId, files: Files) -> Self {
         Self {
+            has_files: files.record.is_some() || files.trajectory.is_some(),
             recorder: ai.record_run().await,
             id,
             keeper: keeper(&mut ai.runtime().clone(), files).await,
@@ -145,7 +148,11 @@ impl Recording {
     /// record so far being written to the files, described by `meta`. A run
     /// that is killed, by a task timeout for instance, then leaves its
     /// record and trajectory as they stood, with the status still `running`.
+    /// Does nothing for a run that has no files.
     pub(crate) async fn keep_as_it_goes(&self, meta: &impl Serialize) {
+        if !self.has_files {
+            return;
+        }
         match serde_json::to_value(meta) {
             Ok(meta) => {
                 self.keeper.send(Describe { meta }).await;
@@ -164,14 +171,9 @@ impl Recording {
     }
 
     /// Takes the record, complete or not, and writes the files that were
-    /// asked for. Returns where they went.
+    /// asked for. Returns where they went, and the record.
     ///
     /// A run that never reached a model has a record and no trajectory.
-    pub(crate) async fn finish(self, meta: &impl Serialize) -> Result<Written, RecordError> {
-        self.finish_and_keep(meta).await.map(|(written, _)| written)
-    }
-
-    /// [`finish`](Self::finish), handing back the record as well.
     pub(crate) async fn finish_and_keep(
         self,
         meta: &impl Serialize,
