@@ -273,6 +273,32 @@ pub struct ProposeSetting {
     pub conversations_own: bool,
 }
 
+impl ProposeSetting {
+    /// A proposal to give `setting` this value, with nothing else said of it.
+    /// The library makes the ones a person is asked about; a front end can
+    /// for its own tests, and fill in the fields it shows.
+    #[must_use]
+    pub fn new(setting: Proposable, value: impl Into<toml::Value>) -> Self {
+        let value = value.into();
+        Self {
+            id: ProposalId::new(),
+            setting,
+            name: setting.name(),
+            provider: None,
+            key: Vec::new(),
+            value_now: None,
+            shown_now: String::new(),
+            shown: value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_string),
+            value,
+            reason: String::new(),
+            can_save: false,
+            conversations_own: false,
+        }
+    }
+}
+
 /// What became of a proposal in front of a person.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

@@ -2546,7 +2546,9 @@ fn history_lines(messages: &[Message]) -> Vec<Line> {
                 .and_then(|said| said.notes.into_iter().next());
             let (who, text) = match noted {
                 Some(Noted::Command(ran)) => ("command".to_string(), ran.to_string()),
-                Some(Noted::MemoryChanged(changes)) => ("memory".to_string(), changes),
+                Some(Noted::MemoryChanged(changes)) => {
+                    ("memory".to_string(), changes.text.to_string())
+                }
                 Some(Noted::Other(other)) => ("note".to_string(), other),
                 None => (message.role.to_string(), text.into_owned()),
             };

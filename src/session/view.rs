@@ -57,6 +57,9 @@ pub struct View {
     pub settings: ChatSettings,
     /// What the last question went without, although the chat was opened with
     /// somebody to give it. Empty when all was well.
+    ///
+    /// It stays as it is until the next question has been prepared, so for a
+    /// moment after that one was sent it still tells of the one before.
     pub went_without: Arc<[Without]>,
     /// All that is known of the last turn that ended since the chat was
     /// opened. It is there from the moment its answer is a row.

@@ -59,7 +59,10 @@ pub struct AskedCall {
 }
 
 impl AskedCall {
-    pub(super) fn new(ticket: u64, call: ToolInvocation) -> Self {
+    /// The question `ticket` about `call`, as the approval desk asks it. The
+    /// session makes these; a front end can for its own tests.
+    #[must_use]
+    pub fn new(ticket: u64, call: ToolInvocation) -> Self {
         Self {
             ticket,
             turn: call.turn_id,

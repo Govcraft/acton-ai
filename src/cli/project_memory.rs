@@ -4,7 +4,7 @@
 //! what the model was told, as data. This module is the command's side: it
 //! says so to the person, and in the run record.
 
-use crate::memory::MemoryTold;
+use crate::memory::{MemoryChanges, MemoryTold};
 
 const fn facts(n: usize) -> &'static str {
     if n == 1 {
@@ -37,23 +37,14 @@ pub(crate) fn note(told: &MemoryTold, program: &str) -> Option<String> {
 }
 
 /// One line for the person about changes the model is told of with the
-/// message they just sent, from the changes as a chat keeps them: one on
-/// each line.
+/// message they just sent, from the changes as a chat keeps them.
 #[must_use]
-pub(crate) fn changed(changes: &str) -> String {
-    let lines = |mark: &str| {
-        let lines = changes.lines();
-        lines.filter(|line| line.starts_with(mark)).count()
-    };
-    let more = changes.lines().rev().find_map(|line| {
-        let (more, _) = line.strip_prefix('(')?.split_once(" more not shown")?;
-        more.parse().ok()
-    });
+pub(crate) fn changed(changes: &MemoryChanges) -> String {
     said_of(
-        lines("- new: "),
-        lines("- now reads: "),
-        lines("- forgotten: "),
-        more.unwrap_or(0),
+        changes.saved,
+        changes.corrected,
+        changes.forgotten,
+        changes.not_shown,
     )
 }
 
@@ -148,7 +139,7 @@ mod tests {
         let changes =
             "The project's memory has changed:\n- new: One\n- new: Two\n- forgotten: Three";
         assert_eq!(
-            changed(changes),
+            changed(&MemoryChanges::read(changes)),
             "Memory has changed: 2 facts saved, 1 fact forgotten. The model is told with your \
              message."
         );

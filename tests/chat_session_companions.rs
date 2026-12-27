@@ -152,7 +152,7 @@ fn read(rows: &[Row]) -> Vec<String> {
         .map(|row| match &row.what {
             What::Question(asked) => format!("> {}", asked.text),
             What::Answer(answer) => answer.text.to_string(),
-            What::MemoryChanged(changes) => format!("memory {changes}"),
+            What::MemoryChanged(changes) => format!("memory {}", changes.text),
             other => format!("{other:?}"),
         })
         .collect()
@@ -348,4 +348,41 @@ async fn a_question_that_waits_for_an_answer_can_be_stopped() {
     };
     assert_eq!(answer.ending, Ending::Stopped);
     assert!(app.requests().is_empty());
+}
+
+/// A question that was stopped before the model had it is taken up where it
+/// stands, and no news comes between it and its tries.
+#[tokio::test]
+async fn news_waits_for_the_next_question_when_one_was_stopped_on_its_way() {
+    let app = App::new(["One.", "Two."].map(Round::text).into()).await;
+    let files = app.instructions("Use tabs.").await;
+    let session = app.open(Some(&files)).await;
+    let _there = session.attend().await;
+    say(&session, "one").await;
+    let waits = once(&session, |view| !view.asked_files.is_empty()).await;
+    let row = waits.turn.expect("it runs").row;
+    chat(&session).await.send(Stop { row }).await;
+    at_rest(&session, 2).await;
+
+    app.learn("Deploys go to staging").await;
+    chat(&session).await.send(TryAgain).await;
+    let waits = once(&session, |view| !view.asked_files.is_empty()).await;
+    let shown = waits.asked_files[0].clone();
+    let answer = Agreed::Use;
+    let taken = files.ask(AnswerAbout { shown, answer }).await;
+    taken.expect("it answers").result.expect("it is kept");
+    let tried = ["> one", "", "One."];
+    assert_eq!(read(&at_rest(&session, 3).await.rows), tried);
+    assert!(!app.requests()[0].contains("staging"));
+
+    say(&session, "two").await;
+    let rows = at_rest(&session, 6).await.rows;
+    let What::MemoryChanged(news) = &rows[3].what else {
+        panic!("the news comes with the next question: {rows:?}");
+    };
+    let counts = (news.saved, news.corrected, news.forgotten, news.not_shown);
+    assert_eq!(counts, (1, 0, 0, 0));
+    session.close(PATIENCE).await;
+    let again = read(&app.open(None).await.view().rows);
+    assert_eq!(again, read(&rows));
 }
