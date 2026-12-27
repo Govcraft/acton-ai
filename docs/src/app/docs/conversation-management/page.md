@@ -1423,7 +1423,7 @@ let kept = cases.ask(KeepWritten::for_last(conversation, expect)).await?.result?
 
 - **A proposal has an ID,** `proposal.check`, and names its turn. It stays open while the conversation goes on, until it is kept, a newer one is asked for in the same conversation, or the session is deleted. When the dataset cannot be written it stays open too.
 - **Tool calls before the turn** would go into the case, so show `proposal.carries`: each has the tool, what the call did and its size. Then say what the person chose with `KeepCheck::earlier_calls`. Without that nothing is kept, and the answer is `CasesErrorKind::CarriesCalls` with the proposal. `KeepWritten` answers the same way and leaves a proposal open for `KeepCheck`. A program that has its own rule gives it at once with `KeepWritten::earlier_calls`.
-- **`SkipCheck`** stops asking the model. Whoever waits is answered with `CasesErrorKind::Skipped`.
+- **`SkipCheck`** stops asking the model. Whoever waits is answered with `CasesErrorKind::Skipped`. A skip can arrive when its proposal has already come and the next one is asked for. To stop one request and no other, keep the `request` of the `ProposeCheck` and send `SkipCheck::new(conversation).only(request)`. `CheckProposed::request` says which one an answer is for.
 - **A turn that makes no case,** or that still runs, is refused before a model is asked. `CasesConfig::without_suggestions` asks none at all.
 - **One dataset or several:** `KeepCheck::in_dataset` and `KeepWritten::in_dataset` name another file than the one it was started with. Cases are added one after the other, so two at once don't take the same name.
 - **Keys** the runtime knows are looked for just before the case is written, and never reach the file.
