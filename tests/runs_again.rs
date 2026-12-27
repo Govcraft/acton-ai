@@ -717,6 +717,10 @@ const HOSTED: &str = "https://api.example.com/v1";
 /// default.
 type Has<'a> = &'a [(&'a str, &'a str, &'a str)];
 
+/// What a case is about, the providers there are, the turn's one request, the
+/// configuration in its record, whom the runs ask, and the reasons for a yes.
+type Case<'a> = (&'a str, Has<'a>, Value, Value, &'a str, &'a [NeedsYes]);
+
 /// Whom the runs of a turn ask, in a runtime with the providers `has`. The
 /// turn's record names what `round` says and was written by `config`.
 async fn whom(has: Has<'_>, round: Value, config: Value) -> RunPlan {
@@ -780,7 +784,7 @@ async fn whom_the_runs_ask_is_said_and_agreed_to_where_the_turn_asked_another() 
     let written = |url: &str| json!({ "providers": { "big": { "type": "openai", "model": "large", "base_url": url } } });
     let none = || json!({});
 
-    let cases: [(&str, Has<'_>, Value, Value, &str, &[NeedsYes]); 12] = [
+    let cases: [Case<'_>; 12] = [
         (
             "as it was",
             &[("local", "small", HERE)],
