@@ -401,8 +401,22 @@ pub fn fields_text(fields: &[Field]) -> String {
 /// terminal line. [`question_parts`] draws the change instead.
 #[must_use]
 pub fn question_fields(invocation: &ToolInvocation) -> Vec<Field> {
+    call_fields(&invocation.arguments)
+}
+
+/// [`question_fields`] for a call that is known by its arguments, such as an
+/// [`AskedCall`](crate::session::asked::AskedCall).
+///
+/// ```
+/// use acton_ai::approval::{call_fields, fields_text};
+///
+/// let fields = call_fields(&serde_json::json!({ "id": 7, "tier": "gold" }));
+/// assert_eq!(fields_text(&fields), "id: 7\ntier: gold");
+/// ```
+#[must_use]
+pub fn call_fields(arguments: &serde_json::Value) -> Vec<Field> {
     let mut cutter = Cutter::new(Extent::Short, Limits::default());
-    match &invocation.arguments {
+    match arguments {
         serde_json::Value::Object(fields) => fields_of(fields, &[], &mut cutter),
         bare => vec![cutter.field(String::new(), bare)],
     }

@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 use std::os::fd::OwnedFd;
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -26,11 +27,45 @@ pub enum Then {
     Enter(&'static str),
     /// Press one key.
     Press(&'static [u8]),
+    /// Press Ctrl+C where the terminal turns it into a signal, as it does
+    /// outside raw mode.
+    Interrupt,
+}
+
+/// How a person looks for what they wait for.
+#[derive(Clone, Copy)]
+enum Look {
+    /// Anywhere in what was drawn, as in a chat that draws its box anew all
+    /// the time.
+    Anywhere,
+    /// In that order in what was drawn since they last did something, as at
+    /// a prompt that comes back after each answer.
+    InOrder,
+}
+
+impl Look {
+    fn sees(self, drawn: &[u8], since: usize, awaited: &[&str]) -> bool {
+        let mut rest = match self {
+            Self::Anywhere => return awaited.iter().all(|text| contains(drawn, text.as_bytes())),
+            Self::InOrder => &drawn[since..],
+        };
+        awaited.iter().all(|text| {
+            let at = rest
+                .windows(text.len())
+                .position(|window| window == text.as_bytes());
+            at.map(|at| rest = &rest[at + text.len()..]).is_some()
+        })
+    }
 }
 
 /// Plays the person: does each step once everything it waits for has been
 /// drawn. Returns everything the chat drew.
-fn person(terminal: &OwnedFd, steps: &[(&[&str], Then)]) -> Vec<u8> {
+fn person(
+    terminal: &OwnedFd,
+    chat: nix::unistd::Pid,
+    look: Look,
+    steps: &[(&[&str], Then)],
+) -> Vec<u8> {
     let send = |bytes: &[u8]| {
         let _ = nix::unistd::write(terminal, bytes);
     };
@@ -38,6 +73,7 @@ fn person(terminal: &OwnedFd, steps: &[(&[&str], Then)]) -> Vec<u8> {
     let mut drawn = Vec::new();
     let mut chunk = [0_u8; 4096];
     let mut told = 0;
+    let mut done = 0;
     while let Ok(read) = nix::unistd::read(terminal, &mut chunk) {
         if read == 0 {
             break;
@@ -50,15 +86,23 @@ fn person(terminal: &OwnedFd, steps: &[(&[&str], Then)]) -> Vec<u8> {
             send(format!("\x1b[{row};1R").as_bytes());
             told = asked;
         }
-        let ready = steps
-            .next_if(|(awaited, _)| awaited.iter().all(|text| contains(&drawn, text.as_bytes())));
+        let ready = steps.next_if(|(awaited, _)| look.sees(&drawn, done, awaited));
+        if ready.is_some() {
+            done = drawn.len();
+        }
         match ready {
             Some((_, Then::Enter(line))) => {
                 send(line.as_bytes());
                 std::thread::sleep(PAUSE);
                 send(b"\r");
             }
-            Some((_, Then::Press(key))) => send(key),
+            Some((_, Then::Press(key))) => {
+                std::thread::sleep(PAUSE);
+                send(key);
+            }
+            Some((_, Then::Interrupt)) => {
+                let _ = nix::sys::signal::kill(chat, nix::sys::signal::Signal::SIGINT);
+            }
             None => {}
         }
     }
@@ -68,7 +112,24 @@ fn person(terminal: &OwnedFd, steps: &[(&[&str], Then)]) -> Vec<u8> {
 /// Runs `chat` on a terminal of its own with a person who takes `steps`,
 /// and gives back everything it drew.
 pub async fn on_a_terminal(
+    chat: tokio::process::Command,
+    steps: &'static [(&'static [&'static str], Then)],
+) -> String {
+    play(chat, Look::Anywhere, steps).await
+}
+
+/// The same for a chat at its line prompt: what a step waits for has to
+/// come after the step before, in the order it is named.
+pub async fn at_a_prompt(
+    chat: tokio::process::Command,
+    steps: &'static [(&'static [&'static str], Then)],
+) -> String {
+    play(chat, Look::InOrder, steps).await
+}
+
+async fn play(
     mut chat: tokio::process::Command,
+    look: Look,
     steps: &'static [(&'static [&'static str], Then)],
 ) -> String {
     let size = nix::pty::Winsize {
@@ -97,14 +158,44 @@ pub async fn on_a_terminal(
     drop(chat);
     drop(pty.slave);
     let master = pty.master;
-    let played = tokio::task::spawn_blocking(move || person(&master, steps));
-    let drawn = match tokio::time::timeout(Duration::from_secs(60), played).await {
+    let id = running.id().and_then(|id| i32::try_from(id).ok());
+    let id = nix::unistd::Pid::from_raw(id.expect("it runs"));
+    let mut played = tokio::task::spawn_blocking(move || person(&master, id, look, steps));
+    let drawn = match tokio::time::timeout(Duration::from_secs(60), &mut played).await {
         Ok(drawn) => drawn.expect("the person does not panic"),
         Err(_) => {
             let _ = running.kill().await;
-            panic!("the chat did not finish");
+            let drawn = played.await.unwrap_or_default();
+            let drawn = String::from_utf8_lossy(&drawn).into_owned();
+            panic!("the chat did not finish: {drawn}");
         }
     };
     let _ = running.wait().await;
     String::from_utf8_lossy(&drawn).into_owned()
+}
+
+/// The words of `text`, without the codes that place and colour them.
+pub fn words(drawn: &str) -> String {
+    let mut words = String::new();
+    let mut rest = drawn.chars();
+    while let Some(one) = rest.next() {
+        if one != '\u{1b}' {
+            words.push(one);
+            continue;
+        }
+        if rest.next() == Some('[') {
+            let _ = rest.find(|end| ('@'..='~').contains(end));
+        }
+    }
+    words
+}
+
+/// Has the chat's database refuse every message from here on.
+pub async fn fill_the_disk(database: &Path) {
+    let database = libsql::Builder::new_local(database).build();
+    let database = database.await.expect("the database is there");
+    let writes = database.connect().expect("it opens");
+    let refuse = "CREATE TRIGGER full BEFORE INSERT ON messages \
+                  BEGIN SELECT RAISE(ABORT, 'the disk is full'); END";
+    writes.execute(refuse, ()).await.expect("it is refused");
 }

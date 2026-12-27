@@ -127,6 +127,25 @@ pub(crate) enum Happened {
     ErrandOver(bool),
 }
 
+/// What the person is told that the turn has to do without.
+pub(crate) fn went_without(view: &View) -> impl Iterator<Item = String> + '_ {
+    view.went_without.iter().filter_map(|without| {
+        Some(match without {
+            Without::KeptFiles(why) => format!(
+                "The files this turn changes are not kept as they were: {}",
+                super::on_one_line(why)
+            ),
+            Without::Instructions(why) => agents_md::not_looked_at(why),
+            Without::MemoryNews(why) => format!(
+                "Memory could not be checked for changes: {}",
+                super::on_one_line(why)
+            ),
+            // Said when the turn is over.
+            Without::Record(_) => return None,
+        })
+    })
+}
+
 impl Screen {
     /// These are on the terminal already, or are not to be drawn.
     #[must_use]
@@ -369,21 +388,7 @@ impl Screen {
             return;
         }
         self.chat.went_without = Some(row.clone());
-        let lines = view.went_without.iter().filter_map(|without| {
-            Some(match without {
-                Without::KeptFiles(why) => format!(
-                    "The files this turn changes are not kept as they were: {}",
-                    super::on_one_line(why)
-                ),
-                Without::Instructions(why) => agents_md::not_looked_at(why),
-                Without::MemoryNews(why) => format!(
-                    "Memory could not be checked for changes: {}",
-                    super::on_one_line(why)
-                ),
-                // Said when the turn is over.
-                Without::Record(_) => return None,
-            })
-        });
+        let lines = went_without(view);
         let lines = lines.map(|said| Line::dim(format!("  {said}"))).collect();
         self.say(lines);
     }

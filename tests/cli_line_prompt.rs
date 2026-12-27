@@ -1,0 +1,196 @@
+//! The chat at its line prompt, which a terminal gets that cannot show the
+//! pinned input box, through the real binary.
+#![cfg(target_os = "linux")]
+mod mock_llm;
+mod terminal;
+
+use mock_llm::{tool_results, MockServer, Round};
+use serde_json::json;
+use std::path::Path;
+use std::time::Duration;
+use tempfile::TempDir;
+use terminal::{at_a_prompt, fill_the_disk, words, Then};
+
+/// What a read line is asked for with.
+const PROMPT: &str = "You";
+const LEAVE: Then = Then::Press(b"\x04");
+
+fn project(server: &MockServer) -> TempDir {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let config =
+        server.provider_toml("local", "scripted") + "\n[persistence]\ndb_path = \"chats.db\"\n";
+    std::fs::write(dir.path().join("acton-ai.toml"), config).expect("config is written");
+    dir
+}
+
+fn chat(dir: &Path) -> tokio::process::Command {
+    let mut chat = tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"));
+    chat.current_dir(dir)
+        .arg("--config")
+        .arg(dir.join("acton-ai.toml"))
+        .args(["chat", "--session", "line", "--create", "--workspace"])
+        .arg(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join(".config"))
+        .env("XDG_DATA_HOME", dir.join(".data"))
+        .env("TERM", "xterm")
+        .env("ACTON_AI_CHAT_UI", "classic")
+        .kill_on_drop(true);
+    chat
+}
+
+/// The rows of `drawn` that hold something, without what surrounds it.
+fn rows(drawn: &str) -> Vec<String> {
+    let words = words(drawn);
+    let rows = words.split(['\n', '\r']).map(str::trim);
+    rows.filter(|row| !row.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Where each of `wanted` is found in `text`, each after the one before it.
+fn in_order(text: &str, wanted: &[&str]) {
+    let mut rest = text;
+    for one in wanted {
+        let Some((_, after)) = rest.split_once(one) else {
+            panic!("no {one:?} where it belongs in:\n{text}");
+        };
+        rest = after;
+    }
+}
+
+#[tokio::test]
+async fn a_turn_is_printed_in_order_and_its_call_is_asked_about() {
+    let write = json!({ "path": "made.txt", "content": "made" });
+    let mut asks = Round::tool_call("call_1", "write_file", write);
+    asks = asks.with_usage(10, 5);
+    let server = MockServer::start(vec![
+        asks,
+        Round::text_by_word("It is written now.").paced(Duration::from_millis(120)),
+    ])
+    .await;
+    let dir = project(&server);
+    let drawn = at_a_prompt(
+        chat(dir.path()),
+        &[
+            (&[PROMPT], Then::Enter("make a file")),
+            (&["Allow write_file?", "say why"], Then::Press(b"y")),
+            (&["written now.", PROMPT], LEAVE),
+        ],
+    )
+    .await;
+    let shown = words(&drawn);
+    in_order(
+        &shown,
+        &["[write_file]", "Allow write_file?", "yes", "\u{21b3} ok"],
+    );
+    assert!(
+        rows(&drawn)
+            .iter()
+            .any(|row| row.ends_with("It is written now.")),
+        "the answer stays on one row: {shown}"
+    );
+    assert_eq!(shown.matches("[write_file]").count(), 1, "{shown}");
+    let made = std::fs::read_to_string(dir.path().join("made.txt"));
+    assert_eq!(made.expect("it was written"), "made");
+}
+
+#[tokio::test]
+async fn ctrl_c_stops_the_turn_and_retry_takes_it_up_after_the_chat_was_left() {
+    let server = MockServer::start(vec![
+        Round::text_by_word("alpha beta gamma delta epsilon zeta eta theta")
+            .paced(Duration::from_millis(400)),
+        Round::text("The whole answer."),
+    ])
+    .await;
+    let dir = project(&server);
+    let drawn = at_a_prompt(
+        chat(dir.path()),
+        &[
+            (&[PROMPT], Then::Enter("count for me")),
+            (&["gamma"], Then::Interrupt),
+            (&["canceled", PROMPT], Then::Enter("/exit")),
+        ],
+    )
+    .await;
+    assert!(!words(&drawn).contains("theta"), "{drawn}");
+
+    let drawn = at_a_prompt(
+        chat(dir.path()),
+        &[
+            (&["alpha beta gamma", PROMPT], Then::Enter("/retry")),
+            (&["The whole answer.", PROMPT], LEAVE),
+        ],
+    )
+    .await;
+    in_order(&words(&drawn), &["count for me", "The whole answer."]);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "opening the chat sends nothing");
+    let sent = requests[1]["messages"].to_string();
+    assert_eq!(sent.matches("count for me").count(), 1, "{sent}");
+}
+
+#[tokio::test]
+async fn a_failed_turn_leaves_the_chat_open_and_a_goodbye_ends_it() {
+    let bye = json!({ "farewell": "See you." });
+    let server = MockServer::start(vec![
+        Round::refused(400, "it does not want to"),
+        Round::text("One."),
+        Round::text("Two."),
+        Round::tool_call("call_1", "exit_conversation", bye),
+        Round::text("Goodbye."),
+    ])
+    .await;
+    let dir = project(&server);
+    let drawn = at_a_prompt(
+        chat(dir.path()),
+        &[
+            (&[PROMPT], Then::Enter("one")),
+            (&["still in the chat", PROMPT], Then::Enter("/retry")),
+            (&["One.", PROMPT], Then::Enter("/clear")),
+            (&["history cleared", PROMPT], Then::Enter("two")),
+            (&["Two.", PROMPT], Then::Enter("bye")),
+        ],
+    )
+    .await;
+    assert!(words(&drawn).contains("it does not want to"), "{drawn}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 5, "{drawn}");
+    let after_clear = requests[2]["messages"].to_string();
+    assert!(!after_clear.contains("One."), "{after_clear}");
+    assert_eq!(tool_results(&requests[4]).len(), 1);
+}
+
+#[tokio::test]
+async fn a_chat_that_cannot_be_saved_stays_open_and_says_what_is_lost_on_leaving() {
+    let server = MockServer::start(vec![
+        Round::text("One."),
+        Round::text("Two."),
+        Round::text("Three."),
+    ])
+    .await;
+    let dir = project(&server);
+    const ONE: &[(&[&str], Then)] = &[
+        (&[PROMPT], Then::Enter("first question")),
+        (&["One.", PROMPT], Then::Enter("/exit")),
+    ];
+    at_a_prompt(chat(dir.path()), ONE).await;
+    fill_the_disk(&dir.path().join("chats.db")).await;
+    let drawn = at_a_prompt(
+        chat(dir.path()),
+        &[
+            (&["One.", PROMPT], Then::Enter("second question")),
+            (&["not saved yet", PROMPT], Then::Enter("third question")),
+            (&["Three.", PROMPT], Then::Enter("/exit")),
+        ],
+    )
+    .await;
+    let shown = words(&drawn);
+    let left = shown.rsplit("failed to save the turn").next().unwrap();
+    assert!(shown.contains("failed to save the turn"), "{shown}");
+    for said in ["the disk is full", "second question", "third question"] {
+        assert!(left.contains(said), "{left}");
+    }
+}

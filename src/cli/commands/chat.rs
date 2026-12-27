@@ -24,7 +24,6 @@ use crate::conversation::DEFAULT_SYSTEM_PROMPT;
 use crate::memory::facts::window_holds_memory;
 use crate::memory::{MemoryTools, ProjectMemoryConfig};
 use crate::record::MemoryUse;
-use crate::secrets::Secrets;
 use crate::session::row::Question;
 use crate::session::sessions::OpenSession;
 use crate::shell::ShellOptions;
@@ -389,23 +388,18 @@ pub async fn execute<'a>(
     } else {
         Source::Because("this project".to_string())
     };
-    // Whether the chat runs on the pinned screen, whose session saves it,
-    // records it and writes its prompt. The line prompt does that itself.
+    // Whether the chat runs on the pinned screen.
     let pinned = interactive && crate::cli::chat_ui::pinned();
-    let rows = if pinned {
+    let rows = if interactive {
         chat_session::rows(&opened, &store).await?
     } else {
         Default::default()
     };
     let last = if !interactive || output.is_quiet() || opened.created {
         None
-    } else if pinned {
-        crate::session::row::last_exchange(&rows)
     } else {
-        chat_session::last_exchange(&opened, &store).await
+        crate::session::row::last_exchange(&rows)
     };
-    // Each turn is saved for its own place behind these.
-    let saved = opened.saved();
     let session_name = opened.session.name.clone();
 
     // The CLI flag wins, followed by any prompt persisted
@@ -476,9 +470,6 @@ pub async fn execute<'a>(
         (None, _) => None,
     };
     let instructed = rt.system_prompt(&system);
-    let system_prompt = memory
-        .as_ref()
-        .map_or_else(|| instructed.clone(), |memory| memory.after(&instructed));
 
     // The settings keeper owns what `/settings` shows and changes. It is
     // told how to reach the two actors a change can take effect in at
@@ -559,7 +550,6 @@ pub async fn execute<'a>(
                 approvals: rt.approvals().cloned(),
                 // The conversation is built below, with a tool that asks
                 // this keeper, and is handed over once it exists.
-                conversation: None,
                 chat: None,
                 own: own.clone(),
                 config: Some(rt.ai.config_keeper().clone()),
@@ -583,19 +573,10 @@ pub async fn execute<'a>(
     // stored with the session, so editing one takes effect on the next start.
     let agents = match crate::agreements::shared_file().filter(|_| ask_about_files) {
         Some(answers) => {
-            let around = crate::cli::chat_ui::Around {
-                prompt: system.clone(),
-                memory: memory.clone(),
-            };
             let mut runtime = rt.ai.runtime().clone();
             Some(
-                crate::cli::chat_ui::AgentsDesk::open(
-                    &mut runtime,
-                    &trust.workspace,
-                    answers,
-                    around,
-                )
-                .await,
+                crate::cli::chat_ui::AgentsDesk::open(&mut runtime, &trust.workspace, answers)
+                    .await,
             )
         }
         None => None,
@@ -606,16 +587,9 @@ pub async fn execute<'a>(
     });
     // The session puts what the model is told of the project after the
     // chat's own prompt.
-    let by_the_session = message.is_some() || pinned;
     let mut conv = opened
         .conversation(&rt.ai)
-        .system(if pinned && agents.is_some() {
-            system
-        } else if by_the_session {
-            instructed
-        } else {
-            system_prompt
-        })
+        .system(if agents.is_some() { system } else { instructed })
         .sampling(sampling)
         .with_exit_tool();
     if let Some(told) = &memory {
@@ -629,11 +603,6 @@ pub async fn execute<'a>(
         // else. Each call is a request to the chat's memory actor, and is
         // checked, asked about and audited like any other tool call.
         conv = MemoryTools::new(memory.clone()).install(conv)?;
-        // A question about forgetting or correcting a fact shows what
-        // the fact says, which the id the model gives does not.
-        if let Some(approvals) = rt.approvals().filter(|_| !by_the_session) {
-            approvals.show_facts_of(memory);
-        }
     }
     if let Some(keeper) = &keeper {
         // The model can look its own settings up instead of guessing at
@@ -643,13 +612,6 @@ pub async fn execute<'a>(
     let conv = conv.build().await;
     // One ID for the chat, in the session database and everywhere else.
     let conversation_id = conv.id().clone();
-    if let Some(keeper) = &keeper {
-        keeper
-            .send(keeper::Attach {
-                conversation: conv.clone(),
-            })
-            .await;
-    }
     if let Some(own) = &own_provider {
         conv.set_provider(own.clone()).await?;
     }
@@ -783,22 +745,12 @@ pub async fn execute<'a>(
                 output.status(&format!("{}{note}{}", theme.dim_open, theme.dim_close))?;
             }
 
-            // Per-turn persistence: each finished turn (and its tool-result
-            // messages) is flushed inside the REPL. A Ctrl+C or crash
-            // therefore loses at most the current in-flight turn.
-            let persist = crate::cli::chat_ui::PersistCtx {
-                store: &store,
-                conversation_id: &conversation_id,
-                session_name: &session_name,
-                saved,
-                runtime: Some(&rt.ai),
-                secrets: Secrets::default(),
-            };
-
             // Each turn is recorded as a run is, unless that is turned
             // off: the record is what a receipt is read from. The oldest
-            // records go once together they take more than the limit.
-            let records = if defaults.record_chat.unwrap_or(true) {
+            // records go once together they take more than the limit. The
+            // line prompt has nowhere to show a receipt, and records
+            // nothing it could not show.
+            let records = if pinned && defaults.record_chat.unwrap_or(true) {
                 ChatRecords::start(&rt, &trust, defaults.record_chat_max_mb, recorded).await
             } else {
                 None
@@ -809,7 +761,7 @@ pub async fn execute<'a>(
             // allowlist in force nobody is asked, whatever the mode says.
             let allowlist =
                 rt.ai.approval_in_force() == crate::safe_defaults::ApprovalInForce::Allowlist;
-            let open = pinned.then(|| {
+            let open = {
                 let commands = ShellOptions::new().dir(&trust.workspace);
                 let mut open = OpenSession::new(&rt.ai, &conv)
                     .saved_as(&opened, &store)
@@ -830,13 +782,11 @@ pub async fn execute<'a>(
                     open = open.with_records(records.handle());
                 }
                 open
-            });
+            };
             let run_options = crate::cli::chat_ui::RunOptions {
                 open,
                 typed,
-                persist: Some(persist),
                 render_markdown: args.render,
-                approvals: rt.approvals().cloned(),
                 settings: keeper.clone().map(|keeper| {
                     crate::cli::chat_ui::SettingsDesk::new(
                         keeper,
@@ -879,7 +829,6 @@ pub async fn execute<'a>(
                 last,
                 agents,
                 records,
-                changes,
             };
             let run_result = crate::cli::chat_ui::run(&conv, &rt.ai, run_options).await;
             // The keeper was started for this chat and ends with it.
