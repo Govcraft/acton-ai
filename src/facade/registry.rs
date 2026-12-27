@@ -27,10 +27,10 @@ use crate::clock::TimeSource;
 use crate::config::keeper::{ModelSettings, ModelSettingsAre, ModelTaken};
 use crate::config::redact::Unprinted;
 use crate::config::{model_name, Caller, ModelFileConfig};
-use crate::llm::{InitLLMProvider, LLMProvider, ProviderConfig, ReasoningEffort};
+use crate::llm::{InitLLMProvider, LLMProvider, ProviderConfig, ReasoningEffort, ShareLimit};
 use crate::providers::{check_effort, ProviderFacts, ProviderLocation};
 use acton_reactive::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -123,6 +123,10 @@ pub(crate) struct Founding {
     /// application supplied: such a client serves the one model it was made
     /// for.
     pub(crate) entries: HashMap<String, ProviderConfig>,
+    /// Who counts the requests of each entry that has a rate limit.
+    pub(crate) pacers: HashMap<String, ActorHandle>,
+    /// The entries whose models ask theirs already.
+    pub(crate) shared: BTreeSet<String>,
     #[cfg(any(feature = "tls-ring", feature = "fips"))]
     pub(crate) chatgpt: Option<crate::chatgpt::ChatGpt>,
     pub(crate) limits_keeper: ActorHandle,
@@ -168,6 +172,9 @@ struct Peers {
 pub(crate) struct ProviderRegistry {
     publish: Option<watch::Sender<Arc<Roster>>>,
     entries: Unprinted<HashMap<String, ProviderConfig>>,
+    pacers: HashMap<String, ActorHandle>,
+    /// The entries with a rate limit that several models share.
+    shared: BTreeSet<String>,
     #[cfg(any(feature = "tls-ring", feature = "fips"))]
     chatgpt: Option<crate::chatgpt::ChatGpt>,
     peers: Option<Peers>,
@@ -207,6 +214,8 @@ impl ProviderRegistry {
         builder.model = Self {
             publish: Some(founding.publish),
             entries: founding.entries.into(),
+            pacers: founding.pacers,
+            shared: founding.shared,
             #[cfg(any(feature = "tls-ring", feature = "fips"))]
             chatgpt: founding.chatgpt,
             peers: Some(Peers {
@@ -568,7 +577,7 @@ fn start(actor: &mut ManagedActor<Started, ProviderRegistry>, name: String) -> D
     };
     // What a person can do about a failure is said of the entry: the key
     // and the sign-in are kept there.
-    let init = InitLLMProvider::new(name.clone(), config.clone()).with_service(entry);
+    let init = InitLLMProvider::new(name.clone(), config.clone()).with_service(&entry);
     #[cfg(any(feature = "tls-ring", feature = "fips"))]
     let init = match (&actor.model.chatgpt, config.provider_type.is_chatgpt_plan()) {
         (Some(service), true) => match service.client(&config) {
@@ -577,7 +586,26 @@ fn start(actor: &mut ManagedActor<Started, ProviderRegistry>, name: String) -> D
         },
         _ => init,
     };
+    let (init, share) = match actor.model.pacers.get(&entry).cloned() {
+        Some(pacer) => {
+            // The entry's own model counted alone until now.
+            let first = actor.model.shared.insert(entry.clone());
+            let roster = actor.model.roster();
+            let main = first.then(|| roster.get(&entry).map(|one| one.handle.clone()));
+            let share = main.flatten().map(|main| (main, ShareLimit(pacer.clone())));
+            (init.with_pacer(pacer), share)
+        }
+        None => (init, None),
+    };
     Reply::pending(async move {
+        if let Some((main, share)) = share {
+            // Asked, so that what it sent counts before the new model's first
+            // request. It never waits for this actor. One that is stopping
+            // sends nothing more, so nothing is missed without its answer.
+            if let Err(error) = main.ask(share).await {
+                tracing::debug!(%error, "a provider did not share its count");
+            }
+        }
         let handle = LLMProvider::spawn_as(&mut runtime, init).await;
         me.send(ActorStarted { name, handle }).await;
     })
