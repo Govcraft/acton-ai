@@ -337,6 +337,9 @@ pub(crate) struct Facts<'a> {
     pub(crate) capped_by_program: &'a BTreeSet<String>,
     /// The providers whose price the program set on the builder.
     pub(crate) priced_by_program: &'a BTreeSet<String>,
+    /// Whether a provider of the runtime uses the ChatGPT sign-in, which
+    /// one that the program added does without being in `config`.
+    pub(crate) on_sign_in: bool,
     /// Which of the runtime's limits follow the configuration while it
     /// runs.
     pub(crate) limits_live: LimitsLive,
@@ -1342,7 +1345,7 @@ pub(crate) fn listed(facts: &Facts<'_>) -> Vec<SettingEntry> {
         .budget
         .as_ref()
         .is_some_and(|budget| budget.chatgpt_tokens.is_some());
-    if capped || marked.iter().any(|(_, held)| held.uses_chatgpt_plan()) {
+    if capped || facts.on_sign_in || marked.iter().any(|(_, held)| held.uses_chatgpt_plan()) {
         entries.push(facts.sign_in_cap());
     }
     // It says something only of a cap in dollars, and a budget with

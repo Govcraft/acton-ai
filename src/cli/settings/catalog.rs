@@ -245,6 +245,7 @@ pub(crate) fn sheet(
         // Nor a cap.
         capped_by_program: &std::collections::BTreeSet::new(),
         priced_by_program: &std::collections::BTreeSet::new(),
+        on_sign_in: false,
         refuses_by_default: false,
         is_set: &is_set,
     };
