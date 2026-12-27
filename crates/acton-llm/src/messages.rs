@@ -474,6 +474,15 @@ impl Usage {
             && self.cache_creation_tokens == 0
     }
 
+    /// Everything the model was sent: uncached input, and what a prompt
+    /// cache served or stored.
+    #[must_use]
+    pub const fn sent_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_creation_tokens)
+    }
+
     /// Total input, cache and output tokens, counting reasoning once.
     #[must_use]
     pub const fn total_tokens(&self) -> u64 {

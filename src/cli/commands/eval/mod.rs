@@ -17,7 +17,7 @@ mod report;
 mod results;
 mod trial;
 
-pub(crate) use results::trust;
+pub(crate) use results::doubted;
 
 use super::run_job::{JobPlan, JobSetup};
 use super::sampling::SamplingArgs;

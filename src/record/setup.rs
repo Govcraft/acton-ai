@@ -63,6 +63,13 @@ impl SetupPart {
         Self::Safety,
     ];
 
+    /// Whether a setup holds the part's own value, short enough to show.
+    /// Of the others it holds a digest, good only for comparing.
+    #[must_use]
+    pub const fn is_shown(self) -> bool {
+        matches!(self, Self::Version | Self::Provider | Self::Model)
+    }
+
     /// The part's name in a record. The id is made from these names, so
     /// they never change.
     const fn name(self) -> &'static str {
@@ -245,6 +252,58 @@ impl Setup {
             .filter(|part| self.part(*part) != earlier.part(*part))
             .collect()
     }
+
+    /// What changed since `earlier`, and from what to what. `None` when it
+    /// is the same setup.
+    #[must_use]
+    pub fn change_from(&self, earlier: &Self) -> Option<SetupChange> {
+        if self.id == earlier.id {
+            return None;
+        }
+        let parts = self.changed_since(earlier).into_iter().map(|part| {
+            let shown = |setup: &Self| {
+                let value = setup.part(part).filter(|_| part.is_shown());
+                value.map(ToString::to_string)
+            };
+            ChangedPart {
+                part,
+                from: shown(earlier),
+                to: shown(self),
+            }
+        });
+        Some(SetupChange {
+            from: earlier.clone(),
+            to: self.clone(),
+            parts: parts.collect(),
+        })
+    }
+}
+
+/// How a turn's setup differs from the one before it:
+/// [`Setup::change_from`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SetupChange {
+    /// The setup before.
+    pub from: Setup,
+    /// The setup now.
+    pub to: Setup,
+    /// What differs, in the order of [`SetupPart::ALL`].
+    pub parts: Vec<ChangedPart>,
+}
+
+/// One part of a setup that changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChangedPart {
+    /// The part.
+    pub part: SetupPart,
+    /// What it was, for a part whose value can be
+    /// [shown](SetupPart::is_shown). `None` for another, and for a setup
+    /// stored before the part was kept.
+    pub from: Option<String>,
+    /// What it is now, likewise.
+    pub to: Option<String>,
 }
 
 /// The provider one setup is for, with what only its requests say.
@@ -545,6 +604,30 @@ mod tests {
             assert_ne!(changed.id, base.id, "{part}");
             assert_eq!(changed.changed_since(&base), [part]);
         }
+    }
+
+    #[test]
+    fn a_change_says_from_what_to_what_where_that_can_be_shown() {
+        let before = setup(&record());
+        let after = setup(&with(|record| {
+            record["rounds"][0]["model"] = json!("another-model");
+            record["tools"][1]["description"] = json!("Run a shell command.");
+        }));
+        assert_eq!(before.change_from(&before), None);
+        let change = after.change_from(&before).expect("it changed");
+        assert_eq!((&change.from, &change.to), (&before, &after));
+        let changed = |part, from: Option<&str>, to: Option<&str>| ChangedPart {
+            part,
+            from: from.map(ToString::to_string),
+            to: to.map(ToString::to_string),
+        };
+        assert_eq!(
+            change.parts,
+            [
+                changed(SetupPart::Model, Some("stand-in"), Some("another-model")),
+                changed(SetupPart::Tools, None, None),
+            ]
+        );
     }
 
     /// A code that a person wrote down has to name the same setup in every

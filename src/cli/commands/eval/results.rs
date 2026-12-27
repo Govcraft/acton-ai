@@ -3,7 +3,7 @@
 //!
 //! Everything here is arithmetic on finished trials. Nothing runs a model.
 
-use crate::again::rate;
+use crate::again::{rate, Doubt};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -532,18 +532,28 @@ pub(crate) fn trust(
     if of == 0 || units == 0 {
         return None;
     }
-    if passed == of {
-        let low = 100.0 * rate::as_low_as(units);
-        Some(format!(
-            "{units} {unit}: the true rate may be as low as {low:.0}%"
-        ))
+    let doubt = if passed == of {
+        Doubt::AsLowAs(rate::as_low_as(units))
     } else if passed == 0 {
-        let high = 100.0 * rate::as_high_as(units);
-        Some(format!(
-            "{units} {unit}: the true rate may be as high as {high:.0}%"
-        ))
+        Doubt::AsHighAs(rate::as_high_as(units))
     } else {
-        standard_error.map(|error| format!("standard error {:.1} points", error * 100.0))
+        Doubt::StandardError(standard_error?)
+    };
+    Some(doubted(doubt, (units, unit)))
+}
+
+/// The same for a doubt that is known, in the words of a report.
+pub(crate) fn doubted(doubt: Doubt, (units, unit): (usize, &str)) -> String {
+    match doubt {
+        Doubt::StandardError(error) => format!("standard error {:.1} points", error * 100.0),
+        Doubt::AsLowAs(low) => format!(
+            "{units} {unit}: the true rate may be as low as {:.0}%",
+            low * 100.0
+        ),
+        Doubt::AsHighAs(high) => format!(
+            "{units} {unit}: the true rate may be as high as {:.0}%",
+            high * 100.0
+        ),
     }
 }
 

@@ -524,6 +524,67 @@ pub struct RunsFinished {
     pub removed_bytes: u64,
 }
 
+impl RunsFinished {
+    /// What the runs add up to.
+    #[must_use]
+    pub fn tally(&self) -> Tally {
+        let mut tally = Tally {
+            cost_microusd: Some(0),
+            ..Tally::default()
+        };
+        let mut starts: HashMap<&str, usize> = HashMap::new();
+        for run in &self.runs {
+            match run.ending {
+                RunEnding::Answered | RunEnding::Passed | RunEnding::Failed(_) => {}
+                RunEnding::Broke { .. } => {
+                    tally.broke += 1;
+                    continue;
+                }
+                RunEnding::Stopped => {
+                    tally.stopped += 1;
+                    continue;
+                }
+            }
+            tally.answered += 1;
+            if let Some(line) = run.first_line() {
+                let alike = starts.entry(line).or_default();
+                *alike += 1;
+                tally.began_alike = tally.began_alike.max(*alike);
+            }
+            tally.usage += run.usage;
+            tally.cost_microusd = tally
+                .cost_microusd
+                .zip(run.cost_microusd)
+                .map(|(sum, cost)| sum.saturating_add(cost));
+        }
+        tally
+    }
+}
+
+/// What the runs of a batch add up to: [`RunsFinished::tally`].
+///
+/// A run that did not finish or was stopped says nothing about the answer,
+/// so it is counted apart, and what it used is in neither sum. It is on the
+/// runtime's books all the same.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Tally {
+    /// How many runs answered, whatever the check said.
+    pub answered: usize,
+    /// How many did not finish.
+    pub broke: usize,
+    /// How many were stopped.
+    pub stopped: usize,
+    /// The most answers that share their first line. Without a check, this
+    /// is what can be said of how alike the runs were.
+    pub began_alike: usize,
+    /// The tokens of the runs that answered.
+    pub usage: Usage,
+    /// What those runs cost, in millionths of a dollar. `None` when one of
+    /// them could not be priced.
+    pub cost_microusd: Option<u64>,
+}
+
 /// How one run went.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -561,6 +622,13 @@ impl Run {
             cost_microusd: None,
             record: None,
         }
+    }
+
+    /// The first line of the answer that holds anything.
+    #[must_use]
+    pub fn first_line(&self) -> Option<&str> {
+        let mut lines = self.answer.as_deref()?.lines().map(str::trim);
+        lines.find(|line| !line.is_empty())
     }
 }
 
@@ -921,9 +989,17 @@ async fn read(reads: Option<&Reads>, asked: PlanTurn) -> Result<PlanRuns, AgainE
     wanted.turn = turn;
     let read = reads.records.ask(wanted).await;
     let read = read.map_err(|error| unread(error.to_string()))?.result;
-    let StoredRecord { turn, record, .. } = read
+    let StoredRecord {
+        turn,
+        record,
+        running,
+        ..
+    } = read
         .map_err(|error| unread(error.to_string()))?
         .ok_or(AgainErrorKind::NotOnRecord)?;
+    if running {
+        return Err(AgainErrorKind::StillRuns.into());
+    }
     let workspace = record.meta["settings"]["workspace"].as_str();
     let workspace = workspace
         .map(PathBuf::from)
@@ -983,4 +1059,59 @@ fn to_start(
         return Err(AgainErrorKind::NotAgreed { missing });
     }
     planned.remove(batch).ok_or(AgainErrorKind::NoPlan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(ending: RunEnding, answer: &str, cost_microusd: Option<u64>) -> Run {
+        Run {
+            answer: Some(answer.to_string()),
+            cost_microusd,
+            usage: Usage {
+                input_tokens: 10,
+                cache_read_tokens: 5,
+                output_tokens: 1,
+                ..Usage::default()
+            },
+            ..Run::new(1, ending)
+        }
+    }
+
+    fn tally(runs: Vec<Run>) -> Tally {
+        let finished = RunsFinished {
+            batch: BatchId::new(),
+            runs,
+            rate: None,
+            folder: PathBuf::new(),
+            removed: 0,
+            removed_bytes: 0,
+        };
+        finished.tally()
+    }
+
+    #[test]
+    fn a_tally_counts_the_runs_that_say_nothing_of_the_answer_apart() {
+        let why = String::new();
+        let all = tally(vec![
+            run(RunEnding::Passed, "\n 15 lines \nmore", Some(4)),
+            run(RunEnding::Failed(Vec::new()), "16 lines", Some(4)),
+            run(RunEnding::Answered, "15 lines", Some(2)),
+            run(RunEnding::Broke { why }, "15 lines", None),
+            run(RunEnding::Stopped, "15 lines", Some(100)),
+        ]);
+        assert_eq!((all.answered, all.broke, all.stopped), (3, 1, 1));
+        assert_eq!(all.began_alike, 2);
+        assert_eq!(all.cost_microusd, Some(10));
+        assert_eq!(all.usage.sent_tokens(), 45);
+        assert_eq!(all.usage.output_tokens, 3);
+
+        // One without a price leaves the sum unknown, not smaller.
+        let unpriced = tally(vec![
+            run(RunEnding::Answered, "a", Some(4)),
+            run(RunEnding::Answered, "b", None),
+        ]);
+        assert_eq!(unpriced.cost_microusd, None);
+    }
 }
