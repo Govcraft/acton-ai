@@ -726,7 +726,7 @@ let restored = kept.ask(back).await?.result?;
 
 ### Go back in an open chat
 
-A [session](#keep-a-chat-open) does all of this itself, in the right order. Ask it where it can go, show the person the points, and send what they picked:
+A [session](#let-a-session-run-the-chat) does all of this itself, in the right order. Ask it where it can go, show the person the points, and send what they picked:
 
 ```rust
 use acton_ai::session::back::{ConversationBack, GoBack, WhereTo};
