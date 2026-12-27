@@ -651,7 +651,7 @@ fn take(actor: &mut Root, conversation: ConversationId, ask: Ask) -> BoxFuture<'
                 TurnFiles {
                     chat: open.chat.clone(),
                     turn: turn.clone(),
-                    running,
+                    _running: running,
                 }
             });
             if given.is_some() {

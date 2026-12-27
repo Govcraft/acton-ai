@@ -33,7 +33,7 @@ pub struct TurnFiles {
     pub(super) chat: SupervisedChild,
     pub(super) turn: TurnId,
     /// Held for as long as something can still change files for the turn.
-    pub(super) running: Arc<()>,
+    pub(super) _running: Arc<()>,
 }
 
 /// Who was first: the copy, which then holds the file as it was, or the
@@ -197,7 +197,7 @@ mod tests {
         let files = TurnFiles {
             chat,
             turn,
-            running,
+            _running: running,
         };
         let actor = files.chat.current().expect("it runs");
         let until = Arc::new(Notify::new());

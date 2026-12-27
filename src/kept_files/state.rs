@@ -64,13 +64,11 @@ impl Way {
         if let Found::NotKept { why } = &self.was {
             return Some(FileNow::NotKept(*why));
         }
-        if *there == Found::Absent {
-            return Some(FileNow::Gone);
-        }
         let as_left = self.last.as_ref().is_some_and(|last| last.same_as(there));
         Some(match (as_left && !self.others, self.command) {
             (true, false) => FileNow::AsLeft,
             (true, true) => FileNow::CommandToo,
+            (false, _) if *there == Found::Absent => FileNow::Gone,
             (false, _) => FileNow::ChangedSince,
         })
     }

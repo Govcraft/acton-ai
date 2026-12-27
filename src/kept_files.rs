@@ -163,11 +163,11 @@ pub enum FileNow {
     /// As the model left it.
     AsLeft,
     /// As it was when a command ended that ran after the model wrote it.
-    /// The command changed it, or somebody else did while it ran.
+    /// The command changed or removed it, or somebody else did while it ran.
     CommandToo,
     /// Somebody else changed it: the person, another chat or a program.
     ChangedSince,
-    /// It is not there any more.
+    /// Somebody else removed it.
     Gone,
     /// What it was before the turn was not kept.
     NotKept(NotKept),
