@@ -463,6 +463,46 @@ Files the tools changed are not changed back.
 
 ---
 
+## Keep the files a turn changes
+
+`KeptFiles` is an actor that copies each file before `write_file` or `edit_file` changes it. Afterwards it says what each turn changed, and whether each file is still as the model left it.
+
+```rust
+use acton_ai::kept_files::{KeepFilesOf, KeepTurnFiles, KeptFiles, KeptFilesConfig, ListChanges};
+
+let config = KeptFilesConfig::new("/home/me/app/kept")
+    .with_sessions_in(&store, "/home/me/app/sessions.db");
+let kept = KeptFiles::start(ai.runtime(), config).await;
+kept.ask(KeepFilesOf::new(conversation.clone())).await?.result?;
+
+// Before each turn
+let turn = TurnId::new();
+let files = kept.ask(KeepTurnFiles::new(conversation.clone(), turn.clone())).await?;
+let options = TurnOptions::new().turn_id(turn).keep_files(&files.result?);
+conv.send_with("Split the parser into two files.", options).await?;
+
+// When the person wants to go back
+let changes = kept.ask(ListChanges::new(conversation)).await?.result?;
+```
+
+Each `FileChange` has the path, whether the file was there before the turn, and how it is now:
+
+| `FileNow` | What it means |
+| --- | --- |
+| `AsLeft` | It is as the model left it. |
+| `CommandToo` | A command ran after the model wrote it, and it changed while that ran. The person may have saved it in that time too. |
+| `ChangedSince` | Somebody else changed it. |
+| `Gone` | It is not there any more. |
+| `NotKept(why)` | There is no copy: it was too large, say, or the disk was full. |
+
+- **Turns that are missing.** A turn that is not on the list was not kept, or the size limit removed it. Say so instead of saying that it changed nothing.
+- **Commands.** `TurnChanges::others` counts the calls that may have changed files nobody can name. A tool of your own counts as one unless its executor says otherwise in `may_change`.
+- **When keeping fails.** The turn goes on. A tool waits at most two seconds for a copy.
+- **Going back.** After `BranchSession`, send `CopyKept` so that the new conversation has the changes of the turns it took over.
+- **Deleting.** Copies go with their session when the `MemoryStore` is in the same runtime. Where it is in another, start a `RecordsRemover` there with `RecordsConfig::with_kept_files`. With `with_sessions_in`, copies of sessions that are gone from that database are removed at the start.
+
+The copies hold whatever was in the files. Close the folder to the model's file tools with `ActonAIBuilder::shield_from_tools`.
+
 ## Context window management
 
 Every turn of a `Conversation` sends the **entire accumulated history** to the LLM. Without bounds, a long-lived session eventually exceeds the provider's context window and fails at the model boundary, and token cost per turn grows linearly with session length.

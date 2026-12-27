@@ -291,6 +291,11 @@ impl CliRuntime {
             builder = builder.shield_from_tools(file);
         }
 
+        // Neither are the chats themselves, and what is kept of them.
+        for path in super::own_files::of(&db_path, fact_store.file()) {
+            builder = builder.shield_from_tools(path);
+        }
+
         if let Some(provider) = provider_override {
             builder = builder.default_provider(provider);
         }
@@ -452,6 +457,11 @@ impl CliRuntime {
     /// Where the records of chat turns are kept.
     pub(crate) fn records_directory(&self) -> PathBuf {
         super::chat_records::directory(&self.db_path)
+    }
+
+    /// The file the sessions are in.
+    pub(crate) fn session_database(&self) -> &std::path::Path {
+        std::path::Path::new(&self.db_path)
     }
 
     /// Where a session of the database keeps what is typed in it.

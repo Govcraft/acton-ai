@@ -805,6 +805,10 @@ struct Executor {
 }
 
 impl ToolExecutorTrait for Executor {
+    fn may_change(&self, _args: &serde_json::Value) -> crate::tools::MayChange {
+        crate::tools::MayChange::Nothing
+    }
+
     fn execute(&self, args: Value) -> ToolExecutionFuture {
         let proposals = self.proposals.clone();
         Box::pin(async move {

@@ -6,6 +6,7 @@
 //! can then discover them via `list_skills` / `activate_skill`.
 
 use super::sampling::{apply_completion_limit, SamplingArgs};
+use crate::cli::chat_changes::ChatChanges;
 use crate::cli::chat_records::ChatRecords;
 use crate::cli::chat_session::{self, SessionChoice};
 use crate::cli::error::CliError;
@@ -400,7 +401,7 @@ pub async fn execute<'a>(
         (s, "cli-flag")
     } else if let Some(s) = system_prompt {
         (s, "session-persisted")
-    } else if let Some(s) = defaults.default_system_prompt {
+    } else if let Some(s) = defaults.default_system_prompt.clone() {
         (s, "config-default")
     } else {
         (DEFAULT_SYSTEM_PROMPT.to_string(), "default")
@@ -639,6 +640,9 @@ pub async fn execute<'a>(
         tool_history: conv.keeps_tool_rounds(),
     };
 
+    // The files its tools change, for going back.
+    let changes = ChatChanges::start(&rt, &defaults, &store, &conversation_id).await;
+
     match message {
         Some(msg) => {
             tracing::info!(
@@ -681,6 +685,9 @@ pub async fn execute<'a>(
                 crate::conversation::TurnOptions::new().context_sources(rt.context_sources());
             if let Some(Ok(recorder)) = &recorder {
                 options = options.record(recorder).turn_id(turn.clone());
+            }
+            if let Some(changes) = &changes {
+                options = changes.keep(&turn, options).await;
             }
             let outcome = conv.send_with(content.clone(), options).await;
             // The answer comes first: it is saved and printed before the
@@ -892,6 +899,7 @@ pub async fn execute<'a>(
                 notify: defaults.notify.unwrap_or(true),
                 agents,
                 records,
+                changes,
             };
             let run_result = crate::cli::chat_ui::run(&conv, &rt.ai, run_options).await;
             // The keeper was started for this chat and ends with it.

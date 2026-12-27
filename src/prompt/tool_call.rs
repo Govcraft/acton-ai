@@ -646,6 +646,7 @@ fn hand_over(
             counts,
         },
         recorder: step.recorder.clone(),
+        files: step.files.clone(),
     };
     // Addressed from this call, so the agent's reply comes to its mailbox.
     let outbound = call.create_envelope(Some(delegate.agent().reply_address()));
@@ -940,6 +941,8 @@ pub(super) struct ToolStep {
     pub(super) started: Instant,
     /// The caller's full record of the turn, when it asked for one.
     pub(super) recorder: Option<crate::record::RunRecorder>,
+    /// What keeps the files the turn's tools change, when anything does.
+    pub(super) files: Option<crate::kept_files::TurnFiles>,
     /// The agent running the turn and the call that delegated it, if any.
     pub(super) origin: Origin,
     /// How often the turn has made this very call before, when the tool is
@@ -1263,13 +1266,25 @@ impl ToolStep {
     /// same: an approval hook may rewrite the arguments, and that difference
     /// is exactly what the gate exists to express.
     async fn execute(&self, arguments: serde_json::Value) -> Result<serde_json::Value, ToolError> {
-        match &self.tool {
-            Some(tool) => match self.sent_before {
-                Some(before) => tool.executor.call_again(arguments, before).await,
-                None => tool.executor.call(arguments).await,
-            },
-            None => Err(ToolError::not_found(&self.call.name)),
+        let Some(tool) = &self.tool else {
+            return Err(ToolError::not_found(&self.call.name));
+        };
+        // Asked of the arguments that will run, and before they do.
+        let kept = match &self.files {
+            Some(files) if !tool.idempotent => {
+                Some(files.before(tool.executor.may_change(&arguments)).await)
+            }
+            _ => None,
+        };
+        let result = match self.sent_before {
+            Some(before) => tool.executor.call_again(arguments, before).await,
+            None => tool.executor.call(arguments).await,
+        };
+        // Also after a failure: the tool may have come some of the way.
+        if let Some(kept) = kept {
+            kept.after().await;
         }
+        result
     }
 
     /// Records a call that was let through, however it ended.
@@ -1635,6 +1650,7 @@ mod tests {
             resumed: false,
             started: Instant::now(),
             recorder: None,
+            files: None,
             origin: Origin::default(),
             sent_before: None,
             refused_before: None,

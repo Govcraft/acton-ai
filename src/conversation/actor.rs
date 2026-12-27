@@ -55,6 +55,8 @@ pub(super) struct SendTurn {
     pub(super) token_target: Option<ActorHandle>,
     /// What keeps a record of this turn, when anything does.
     pub(super) recorder: Option<crate::record::RunRecorder>,
+    /// What keeps the files the turn's tools change, when anything does.
+    pub(super) files: Option<crate::kept_files::TurnFiles>,
     /// The id the caller chose for the turn, when it chose one.
     pub(super) turn_id: Option<TurnId>,
     /// Whether this is a message sent again, which takes the place of the
@@ -277,6 +279,7 @@ impl Dialogue {
             content,
             token_target,
             recorder,
+            files,
             turn_id,
             again,
             context_sources,
@@ -303,6 +306,9 @@ impl Dialogue {
         }
         if let Some(recorder) = &recorder {
             turn = turn.record(recorder);
+        }
+        if let Some(files) = &files {
+            turn = turn.keep_files(files);
         }
         // Only an actor is told what a stopped turn had streamed.
         let (turn, mut heard) = match &asker {

@@ -92,6 +92,7 @@ pub mod first_model;
 pub mod input;
 pub mod instructions;
 pub mod introspection;
+pub mod kept_files;
 pub mod launch;
 pub mod llm;
 pub mod logging;

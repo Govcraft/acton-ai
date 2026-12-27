@@ -62,6 +62,7 @@ pub(super) struct TurnDriver {
     pub(super) resumed: bool,
     /// The caller's full record of the turn, when it asked for one.
     pub(super) recorder: Option<crate::record::RunRecorder>,
+    pub(super) files: Option<crate::kept_files::TurnFiles>,
     /// Where the turn says what its tool work leaves for a history.
     pub(super) kept: Option<super::kept::Keeper>,
     /// The agent running the turn and the call that delegated it, if any.
@@ -516,6 +517,7 @@ impl TurnDriver {
             resumed: self.resumed,
             started: Instant::now(),
             recorder: self.recorder.clone(),
+            files: self.files.clone(),
             origin: self.origin.clone(),
             sent_before: None,
             refused_before: None,

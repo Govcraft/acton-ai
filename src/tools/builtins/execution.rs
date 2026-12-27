@@ -18,6 +18,7 @@ use super::{with_sent_before, EDIT_FILE_TOOL, WRITE_FILE_TOOL};
 use crate::tools::definition::BoxedToolExecutor;
 use crate::tools::sandbox::SandboxedExecution;
 use crate::tools::tool_trait::ToolFuture;
+use crate::tools::MayChange;
 
 /// A built-in tool's execution path, sandbox decision included.
 ///
@@ -121,6 +122,13 @@ impl BuiltinExecutor {
         } else {
             self.call(args)
         }
+    }
+
+    /// What a call with these arguments may change on the person's disk:
+    /// for `write_file` and `edit_file` the one file, for `bash` anything.
+    #[must_use]
+    pub fn may_change(&self, args: &Value) -> MayChange {
+        self.executor.may_change(args)
     }
 
     /// The tool's registered name.

@@ -227,6 +227,7 @@ pub struct TurnOptions {
     token_target: Option<ActorHandle>,
     report_to: Option<ActorHandle>,
     recorder: Option<RunRecorder>,
+    files: Option<crate::kept_files::TurnFiles>,
     turn_id: Option<TurnId>,
     again: bool,
     context_sources: Vec<crate::audit::ContextSource>,
@@ -271,6 +272,16 @@ impl TurnOptions {
     #[must_use]
     pub fn record(mut self, recorder: &RunRecorder) -> Self {
         self.recorder = Some(recorder.clone());
+        self
+    }
+
+    /// Keeps each file a tool of the turn is about to change, so that the
+    /// person can go back. Ask a
+    /// [`KeptFiles`](crate::kept_files::KeptFiles) for the turn's `files`
+    /// first.
+    #[must_use]
+    pub fn keep_files(mut self, files: &crate::kept_files::TurnFiles) -> Self {
+        self.files = Some(files.clone());
         self
     }
 
@@ -829,6 +840,7 @@ impl Conversation {
                 content,
                 token_target: options.token_target,
                 recorder: options.recorder,
+                files: options.files,
                 turn_id: Some(turn_id.clone()),
                 again: options.again,
                 context_sources: options.context_sources,
@@ -851,6 +863,7 @@ impl Conversation {
                 content,
                 token_target: options.token_target,
                 recorder: options.recorder,
+                files: options.files,
                 turn_id: options.turn_id,
                 again: options.again,
                 context_sources: options.context_sources,

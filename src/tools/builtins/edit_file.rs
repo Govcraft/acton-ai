@@ -7,7 +7,7 @@
 use super::edit_feedback;
 use crate::messages::Message;
 use crate::tools::security::PathValidator;
-use crate::tools::{ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
+use crate::tools::{MayChange, ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -212,6 +212,22 @@ impl EditFileTool {
 }
 
 impl ToolExecutorTrait for EditFileTool {
+    fn may_change(&self, args: &Value) -> MayChange {
+        // A call that is refused changes nothing.
+        serde_json::from_value::<EditFileArgs>(args.clone())
+            .ok()
+            .and_then(|args| {
+                super::file_to_write(
+                    "edit_file",
+                    self.root.as_deref(),
+                    &self.validator(),
+                    &args.path,
+                )
+                .ok()
+            })
+            .map_or(MayChange::Nothing, MayChange::File)
+    }
+
     fn execute(&self, args: Value) -> ToolExecutionFuture {
         // Built here, not inside the future: the block is `move` and
         // does not capture `self`.
