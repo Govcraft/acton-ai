@@ -659,6 +659,7 @@ fn take(actor: &mut Root, conversation: ConversationId, ask: Ask) -> BoxFuture<'
                 TurnFiles {
                     chat: open.chat.clone(),
                     turn: turn.clone(),
+                    folder: folder.clone(),
                     _running: running,
                 }
             });

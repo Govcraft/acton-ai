@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use super::chat::Touched;
 use super::folder::{turns_of, Folder, Found, LeftBy, Line};
 use super::{FileChange, FileNow, FileWas, KeptFilesError, TurnChanges};
 use crate::types::TurnId;
@@ -294,23 +295,17 @@ pub(super) fn as_left(folder: &Folder, lines: &[Line]) -> Vec<(PathBuf, Found)> 
         .collect()
 }
 
-/// What a command changed of the files that were `as_left` when it began. A
-/// file that was written again meanwhile, by an agent, has a line of its
-/// own for that.
-pub(super) fn touched(
-    folder: &Folder,
-    lines: &[Line],
-    turn: &TurnId,
-    as_left: Vec<(PathBuf, Found)>,
-) -> Vec<Line> {
+/// The lines for what a command changed. A file that was written again
+/// meanwhile, by an agent, has a line of its own for that.
+pub(super) fn touched(lines: &[Line], turn: &TurnId, touched: Vec<Touched>) -> Vec<Line> {
     let last = last_known(lines);
-    as_left
+    touched
         .into_iter()
-        .filter(|(path, was)| last.get(path.as_path()) == Some(&Some(was)))
-        .filter_map(|(path, was)| {
-            let now = folder.look(&path);
-            let turn = turn.clone();
-            (!now.same_as(&was)).then_some(Line::Touched { turn, path, now })
+        .filter(|one| last.get(one.path.as_path()) == Some(&Some(&one.was)))
+        .map(|Touched { path, now, .. }| Line::Touched {
+            turn: turn.clone(),
+            path,
+            now,
         })
         .collect()
 }
