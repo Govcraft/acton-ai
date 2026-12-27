@@ -863,7 +863,7 @@ impl ConfigKeeper {
                         read,
                         tell,
                     }) => {
-                        if let Some(Announced { held, changed }) = announced {
+                        if let Some(Announced { held, changed, .. }) = announced {
                             broker.broadcast(held).await;
                             broker.broadcast(changed).await;
                         }
@@ -942,7 +942,7 @@ impl ConfigKeeper {
         let Some(following) = &self.following else {
             return Ok(None);
         };
-        let (known, outstanding) = (following.known.clone(), following.outstanding.clone());
+        let (known, outstanding) = (following.known.clone(), following.outstanding());
         let was_unusable = following.unusable;
         // A budget no runtime starts with is no version to follow.
         self.budget_holds(&known, now)?;
@@ -1026,7 +1026,8 @@ impl ConfigKeeper {
             || !waits.is_disjoint(&edited);
         if let Some(following) = &mut self.following {
             following.known = now.to_string();
-            following.outstanding = waits;
+            following.next_start.clone_from(&next_start);
+            following.held.clone_from(&loosens);
             following.unusable = false;
         }
         let config = |text: &str| Arc::new(crate::config::from_str(text).unwrap_or_default());
@@ -1360,7 +1361,34 @@ impl ConfigKeeper {
             keep: change.keep,
             by: change.by,
         };
-        Announced { held, changed }
+        Announced {
+            held,
+            changed,
+            // An edit says itself what waits after it.
+            settled: (change.by != Caller::File).then(|| self.settle()).flatten(),
+        }
+    }
+
+    /// Lets go of what waited from an edit to the file and is in force by
+    /// now, and says what is left when there was any.
+    fn settle(&mut self) -> Option<ConfigReloaded> {
+        let following = self.following.as_mut()?;
+        let table = |text: &str| text.parse::<toml::Table>().unwrap_or_default();
+        let (file, run) = (table(&following.known), table(&self.text));
+        let waits = |key: &Vec<String>| match (list::lookup(&file, key), list::lookup(&run, key)) {
+            (Some(wants), Some(has)) => !list::same(wants, has),
+            (None, None) => false,
+            _ => true,
+        };
+        let before = following.next_start.len() + following.held.len();
+        following.next_start.retain(waits);
+        following.held.retain(|one| waits(&one.key));
+        (following.next_start.len() + following.held.len() < before).then(|| ConfigReloaded {
+            revision: self.revision,
+            taken: Vec::new(),
+            next_start: following.next_start.clone(),
+            held: following.held.clone(),
+        })
     }
 }
 
@@ -1459,6 +1487,9 @@ fn budget_holds(
 struct Announced {
     held: ConfigHeld,
     changed: ConfigChanged,
+    /// What still waits of the edits to the file, when the change settled
+    /// one of them.
+    settled: Option<ConfigReloaded>,
 }
 
 /// The configuration the keeper holds after a change, and the one it
@@ -1958,10 +1989,18 @@ fn answer(
     Box::pin(async move {
         // Announced before it is answered: whoever asked can then flush
         // the broker and know every listener has heard of the change.
-        if let Some(Announced { held, changed }) = announced {
+        if let Some(Announced {
+            held,
+            changed,
+            settled,
+        }) = announced
+        {
             // The actors that own a setting first, then everyone else.
             broker.broadcast(held).await;
             broker.broadcast(changed).await;
+            if let Some(settled) = settled {
+                broker.broadcast(settled).await;
+            }
         }
         asker.send(outcome).await;
     })
@@ -3270,6 +3309,12 @@ plan = 1000
             "{confirmed:?}"
         );
         assert_eq!(std::fs::read_to_string(&file).expect("read"), edited);
+        // It no longer waits, and what else did still does.
+        assert!(matches!(hears.recv().await, Some(Said::Changed(_))));
+        let left = reloaded(&mut hears).await;
+        assert_eq!(left.taken, Vec::<Vec<String>>::new());
+        assert_eq!(left.next_start, told.next_start);
+        assert_eq!(left.held, told.held[1..]);
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 

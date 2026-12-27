@@ -30,9 +30,10 @@ pub(crate) const LOOK_EVERY: Duration = Duration::from_secs(2);
 ///
 /// [`next_start`](Self::next_start) and [`held`](Self::held) are the whole
 /// of what waits now, from every edit since the runtime started, so a
-/// front end shows them in place of the ones it was told before. When an
-/// edit is taken back, or a file that could not be used is good again, the
-/// event is broadcast too, and all three lists may be empty.
+/// front end shows them in place of the ones it was told before. The event
+/// is broadcast too when an edit is taken back, when a file that could not
+/// be used is good again, and when a change made here settles something
+/// that waited. All three lists may then be empty.
 #[acton_message]
 #[non_exhaustive]
 pub struct ConfigReloaded {
@@ -212,9 +213,11 @@ pub(crate) struct Following {
     /// the run holds, so a value the run has of its own is not undone by
     /// an edit to another line.
     pub(crate) known: String,
-    /// The settings that were edited and are not in force, by the keys of
-    /// the list: they count from the next start, or are held.
-    pub(crate) outstanding: BTreeSet<Vec<String>>,
+    /// The settings that were edited and count from the next start, by the
+    /// keys of the list.
+    pub(crate) next_start: Vec<Vec<String>>,
+    /// Those that were edited and are held.
+    pub(crate) held: Vec<HeldInFile>,
     /// Whether the last that was said of the file is that it cannot be
     /// used.
     pub(crate) unusable: bool,
@@ -238,7 +241,8 @@ impl Following {
         Self {
             every,
             known,
-            outstanding: BTreeSet::new(),
+            next_start: Vec::new(),
+            held: Vec::new(),
             unusable: false,
             settled: start.version().unwrap_or(Version::Missing),
             stamp: start.stamp.clone(),
@@ -257,6 +261,12 @@ impl Following {
             self.known = text;
         }
         self.pending = None;
+    }
+
+    /// The settings that were edited and are not in force.
+    pub(crate) fn outstanding(&self) -> BTreeSet<Vec<String>> {
+        let held = self.held.iter().map(|one| &one.key);
+        self.next_start.iter().chain(held).cloned().collect()
     }
 
     /// The stamp of a version there is no need to read again. None while
