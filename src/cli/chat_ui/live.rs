@@ -51,8 +51,8 @@ use crate::memory::{
 };
 use crate::mention::{FilesFound, FindFiles, Looking, ProjectFiles, StopFinding};
 use crate::messages::{
-    LLMStreamEnd, LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message, PlanUpdated,
-    TurnLifecycle,
+    Content, LLMStreamEnd, LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message,
+    PlanUpdated, TurnLifecycle,
 };
 use crate::record::{ContextFigures, StoredRecord, TurnEnding, TurnReceipt};
 use crate::session::turn::Saved;
@@ -133,6 +133,9 @@ struct LiveScreen {
     to_ask: Vec<Ask>,
     /// Who lists the project's files for `@`.
     files: Option<ActorHandle>,
+    /// Messages that wait for a pause of the turn, as they will go in, with
+    /// what is to be said of their pictures once they have.
+    read_ahead: HashMap<MessageId, (Content, Vec<Line>)>,
     /// What the screen has for them that is not sent yet. Only the newest
     /// question matters.
     to_find: Option<Looking>,
@@ -149,6 +152,18 @@ struct LiveScreen {
     happened: Vec<Happened>,
 }
 
+impl LiveScreen {
+    /// The running turn has these messages now.
+    fn went_in(&mut self, ids: &[MessageId]) {
+        self.screen.went_in(ids);
+        for id in ids {
+            if let Some((_, said)) = self.read_ahead.remove(id) {
+                self.screen.say(said);
+            }
+        }
+    }
+}
+
 impl Default for LiveScreen {
     fn default() -> Self {
         Self {
@@ -163,6 +178,7 @@ impl Default for LiveScreen {
             opening: None,
             to_ask: Vec::new(),
             files: None,
+            read_ahead: HashMap::new(),
             to_find: None,
             command_over: None,
             about_files: HashMap::new(),
@@ -428,6 +444,14 @@ impl Request for TurnOver {
 #[acton_message]
 struct Say {
     lines: Vec<Line>,
+}
+
+/// The pictures of a message that waits for a pause of the turn are read.
+#[acton_message]
+struct ReadAhead {
+    id: MessageId,
+    content: Content,
+    said: Vec<Line>,
 }
 
 /// `/settings` was entered, with what followed it.
@@ -825,31 +849,42 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         let question = ctx.message().clone();
         let mut waiting = actor.model.screen.anything_to_add();
         actor.model.settle();
+        let mut unread = Vec::new();
+        for (at, one) in waiting.iter_mut().enumerate() {
+            match actor.model.read_ahead.get(&one.id) {
+                Some((content, _)) => one.content = content.clone(),
+                None => unread.push(at),
+            }
+        }
         let reply = ctx.reply_envelope();
         let files = actor.model.files.clone();
         let screen = actor.handle().clone();
         // Off the mailbox: a picture may take a moment to read, and the
         // screen has keys to answer meanwhile.
         actor.handle().tracker().spawn(async move {
-            let mut lines = Vec::new();
-            for one in &mut waiting {
+            for at in unread {
+                let one = &mut waiting[at];
                 let text = one.content.to_text().into_owned();
                 let (content, said) = pictures::prepared(files.as_ref(), &text).await;
-                one.content = content;
-                lines.extend(said);
+                one.content = content.clone();
+                // Kept, because the turn does not wait long. If this comes
+                // too late for it, the next pause has the answer at once.
+                let id = one.id.clone();
+                screen.send(ReadAhead { id, content, said }).await;
             }
             reply.send(question.answer(waiting)).await;
-            if !lines.is_empty() {
-                screen.send(Say { lines }).await;
-            }
         });
         Reply::ready()
+    });
+    screen.mutate_on_sync::<ReadAhead>(|actor, ctx| {
+        let ReadAhead { id, content, said } = ctx.message().clone();
+        actor.model.read_ahead.insert(id, (content, said));
     });
     screen.mutate_on::<Added>(|actor, ctx| {
         let own = actor.handle().clone();
         let messages = &ctx.message().messages;
         let ids: Vec<_> = messages.iter().map(|one| one.id.clone()).collect();
-        actor.model.screen.went_in(&ids);
+        actor.model.went_in(&ids);
         // As with a message the loop sends: the model may propose again
         // what the person had said no to before.
         let keeper = actor.model.settings.as_ref().map(|desk| {
@@ -877,9 +912,11 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             sources,
         } = ctx.message().clone();
         let now = actor.model.clock.now();
-        let screen = &mut actor.model.screen;
         // Nearly always known by now. What the turn took must not go again.
-        screen.went_in(&went_in);
+        actor.model.went_in(&went_in);
+        // The rest is sent as messages of their own, read anew.
+        actor.model.read_ahead.clear();
+        let screen = &mut actor.model.screen;
         screen.failed_because(failure);
         if let Some(brief) = brief {
             screen.recorded(brief);
@@ -2845,6 +2882,66 @@ mod tests {
     #[acton_actor]
     struct AskingTurn {
         handed: Option<mpsc::Sender<Adding>>,
+    }
+
+    #[tokio::test]
+    async fn a_waiting_messages_pictures_are_read_once_and_spoken_of_when_it_goes_in() {
+        let folder = tempfile::tempdir().expect("a folder");
+        std::fs::write(folder.path().join("a.png"), b"\x89PNG\r\n\x1a\n").expect("written");
+        std::fs::write(folder.path().join("b.png"), "text").expect("written");
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let config = crate::mention::ProjectFilesConfig::new(folder.path());
+        let files = ProjectFiles::start(&mut runtime, config).await;
+
+        let mut screen = runtime.new_actor::<LiveScreen>();
+        screen.model.files = Some(files);
+        screen.model.screen.turn_began(Instant::now());
+        handle_messages(&mut screen);
+        let (told, mut stopped) = mpsc::channel(1);
+        screen.after_stop(move |actor| {
+            let unsaid = actor.model.read_ahead.values();
+            let _ = told.try_send(unsaid.map(|(_, said)| said.len()).sum::<usize>());
+            Reply::ready()
+        });
+        let screen = screen.start().await;
+        type_text(&screen, "first").await;
+        screen.send(key(KeyCode::Enter, Instant::now())).await;
+        type_text(&screen, "see @a.png and @b.png ").await;
+        screen.send(key(KeyCode::Enter, Instant::now())).await;
+
+        let (hands, mut handed) = mpsc::channel(1);
+        let mut turn = runtime.new_actor::<AskingTurn>();
+        turn.model.handed = Some(hands);
+        turn.mutate_on_sync::<Adding>(|actor, ctx| {
+            if let Some(hands) = &actor.model.handed {
+                let _ = hands.try_send(ctx.message().clone());
+            }
+        });
+        let turn = turn.start().await;
+        let to_screen = turn.create_envelope(Some(screen.reply_address()));
+        for ask in 1..=2 {
+            // The keys and the question come from two sides, so the message
+            // may not be in the queue yet when it is first asked for.
+            let handed = loop {
+                to_screen.send(AnythingToAdd::new(TurnId::new(), ask)).await;
+                let handed = handed.recv().await.expect("the screen answers");
+                if !handed.messages.is_empty() {
+                    break handed;
+                }
+                tokio::task::yield_now().await;
+            };
+            assert_eq!(handed.messages[0].content.images().count(), 1);
+            // The second time it is not read again.
+            let _ = std::fs::remove_file(folder.path().join("a.png"));
+        }
+        screen.stop().await.expect("it stops");
+        let unsaid = stopped.recv().await;
+        assert_eq!(
+            unsaid,
+            Some(1),
+            "it has not gone in, so nothing is said yet"
+        );
+        runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
     #[tokio::test]

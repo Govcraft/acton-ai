@@ -19,9 +19,7 @@ pub(super) async fn prepared(files: Option<&ActorHandle>, text: &str) -> (Conten
     let Some(files) = files.filter(|_| text.contains('@')) else {
         return (text.into(), Vec::new());
     };
-    let question = PrepareMessage {
-        text: text.to_string(),
-    };
+    let question = PrepareMessage::new(text);
     match files.ask_with_timeout(question, READING).await {
         Ok(MessagePrepared {
             content, left_out, ..
