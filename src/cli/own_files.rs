@@ -5,7 +5,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use super::{chat_records, typed};
+use crate::record::ChatFiles;
 
 /// The files and folders kept beside the session database at `db_path`, and
 /// the `memory` that is shared by project, when it is a file.
@@ -15,14 +15,9 @@ use super::{chat_records, typed};
 /// of these stays open.
 pub(super) fn of(db_path: impl AsRef<Path>, memory: Option<&Path>) -> Vec<PathBuf> {
     let db_path = db_path.as_ref();
-    let folders = chat_records::all_folders(db_path);
-    let kept = [
-        Some(folders.folder),
-        folders.runs,
-        folders.kept_files,
-        Some(typed::directory(db_path)),
-    ];
-    let folders = kept.into_iter().flatten().filter(|folder| is_ours(folder));
+    let files = ChatFiles::beside(db_path);
+    let kept = files.all().map(Path::to_path_buf);
+    let folders = kept.into_iter().filter(|folder| is_ours(folder));
     let databases = [Some(db_path), memory].into_iter().flatten();
     // A configuration can name them from where the command was started.
     let absolute = |path: PathBuf| std::path::absolute(&path).unwrap_or(path);

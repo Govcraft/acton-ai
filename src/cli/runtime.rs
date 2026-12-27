@@ -434,23 +434,14 @@ impl CliRuntime {
         self.ai.secrets().await.to_vec()
     }
 
-    /// Where the records of chat turns are kept.
-    pub(crate) fn records_directory(&self) -> PathBuf {
-        super::chat_records::directory(&self.db_path)
+    /// Where what is kept of the chats lies.
+    pub(crate) fn chat_files(&self) -> crate::record::ChatFiles {
+        crate::record::ChatFiles::beside(&self.db_path)
     }
 
     /// The file the sessions are in.
     pub(crate) fn session_database(&self) -> &std::path::Path {
         std::path::Path::new(&self.db_path)
-    }
-
-    /// Where a session of the database keeps what is typed in it.
-    pub(crate) fn typed(
-        &self,
-        id: &crate::types::ConversationId,
-        session: &str,
-    ) -> super::typed::Typed {
-        super::typed::Typed::of(&self.db_path, id, session)
     }
 
     /// Opens a database connection and ensures the schema is initialized.

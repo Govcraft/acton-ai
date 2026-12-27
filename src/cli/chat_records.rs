@@ -4,20 +4,19 @@
 //! what only the command knows: where they go, how much room they may
 //! take, how long the person waits for a write, and what they are told.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use acton_reactive::prelude::*;
 
 use crate::audit::ContextSource;
-use crate::cli::chat_changes;
 use crate::cli::error::CliError;
 use crate::cli::runtime::CliRuntime;
 use crate::cli::trust::Trust;
 use crate::cli::turn_shelf;
 use crate::record::remover;
 use crate::record::{
-    ContextAt, KeepConversation, MemoryUse, ReadContext, ReadRecord, Recorded, RecordsConfig,
+    ChatFiles, ContextAt, KeepConversation, MemoryUse, ReadContext, ReadRecord, Recorded,
     RunRecorder, StoredRecord, TurnBegan, TurnEnding, TurnOver, TurnRecords, WhenKept, WhichTurn,
 };
 use crate::types::{ConversationId, TurnId};
@@ -26,41 +25,6 @@ use crate::types::{ConversationId, TurnId};
 /// goes on without it. The answer is already on screen by then; what waits
 /// is the next message, or the end of a one-shot command.
 const LAST_WRITE_WAIT: Duration = Duration::from_secs(30);
-
-/// Where the records of chat turns are kept: a folder per conversation,
-/// beside the session database.
-pub(super) fn directory(db_path: impl AsRef<Path>) -> PathBuf {
-    beside(db_path).join("turns")
-}
-
-/// The folder the session database is in.
-pub(super) fn beside(db_path: impl AsRef<Path>) -> PathBuf {
-    db_path
-        .as_ref()
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf()
-}
-
-/// Where `/again` keeps its runs: beside the folder of turn records, not
-/// inside it. What is in there is one folder per conversation, kept under a
-/// size limit of its own.
-fn runs_beside(turns: &Path) -> PathBuf {
-    turns.with_file_name("again")
-}
-
-/// The folders the command keeps records in, given that of the turns.
-fn folders(turns: PathBuf) -> RecordsConfig {
-    let runs = runs_beside(&turns);
-    RecordsConfig::new(turns).with_runs(runs)
-}
-
-/// Every folder in which something is kept of a conversation.
-pub(super) fn all_folders(db_path: impl AsRef<Path>) -> RecordsConfig {
-    let kept = chat_changes::directory(&db_path);
-    folders(directory(db_path)).with_kept_files(kept)
-}
 
 /// How many records went with a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +39,9 @@ pub(super) struct Gone {
 /// Removes the records of a conversation whose session was deleted, in a
 /// command that runs no [`TurnRecords`].
 pub(super) async fn remove(db_path: &str, conversation: &ConversationId) -> Result<Gone, CliError> {
-    let removed = remover::remove(&all_folders(db_path), conversation, None).await;
+    let files = ChatFiles::beside(db_path);
+    let config = files.records().with_kept_files(files.kept_files);
+    let removed = remover::remove(&config, conversation, None).await;
     match removed.result {
         Ok(turns) => Ok(Gone {
             turns,
@@ -94,8 +60,8 @@ pub(super) async fn remove(db_path: &str, conversation: &ConversationId) -> Resu
 pub(super) struct ChatRecords {
     records: ActorHandle,
     conversation: ConversationId,
-    /// Where the conversation's records are.
-    folder: PathBuf,
+    /// Where `/again` keeps its runs.
+    runs: PathBuf,
     /// The most all records may take, in MiB. 0 for no limit.
     limit_mb: u64,
 }
@@ -118,7 +84,8 @@ impl ChatRecords {
         chat: Chat<'_>,
     ) -> Option<Self> {
         let limit_mb = limit_mb.unwrap_or(turn_shelf::DEFAULT_LIMIT_MB);
-        let config = folders(rt.records_directory()).with_limit_mb(limit_mb);
+        let files = rt.chat_files();
+        let config = files.records().with_limit_mb(limit_mb);
         let records = TurnRecords::start(&rt.ai, config).await;
         let keep = KeepConversation::new(chat.conversation.clone(), &trust.workspace)
             .in_session(chat.session)
@@ -135,7 +102,7 @@ impl ChatRecords {
         Some(Self {
             records,
             conversation: kept.conversation,
-            folder: kept.folder,
+            runs: files.runs,
             limit_mb,
         })
     }
@@ -222,7 +189,7 @@ impl ChatRecords {
 
     /// Where `/again` keeps its runs.
     pub(super) fn again(&self) -> PathBuf {
-        runs_beside(self.folder.parent().unwrap_or(&self.folder))
+        self.runs.clone()
     }
 
     /// The most all records of turns may take, in MiB, and all records of

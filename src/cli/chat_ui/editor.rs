@@ -11,9 +11,7 @@ use reedline::{
 };
 
 use super::slash;
-
-/// How many of the messages typed before the up arrow goes through.
-const HISTORY_SIZE: usize = 1000;
+use crate::input::TYPED_BROUGHT_BACK;
 
 /// The name the Tab key and the menu agree on.
 const COMPLETION_MENU: &str = "completion_menu";
@@ -72,7 +70,7 @@ pub(super) fn build(earlier: Vec<String>) -> Reedline {
             ColumnarMenu::default().with_name(COMPLETION_MENU),
         )));
 
-    let history = FileBackedHistory::new(HISTORY_SIZE).and_then(|mut history| {
+    let history = FileBackedHistory::new(TYPED_BROUGHT_BACK).and_then(|mut history| {
         for text in earlier {
             history.save(HistoryItem::from_command_line(text))?;
         }

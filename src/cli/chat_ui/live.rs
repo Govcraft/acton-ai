@@ -68,7 +68,6 @@ use crate::types::{CheckId, MessageId, TurnId};
 use super::again::{Ear, Report};
 use super::ansi::line_of;
 use super::calling::{Calling, KEEP_TITLE, RESTORE_TITLE};
-use super::composer::load_history;
 use super::painter::Painter;
 use super::receipt::{Brief, Plans, Receipt, Spends};
 use super::screen::{Effect, Ended, Facts, Screen, FILES_SHOWN, TICK};
@@ -84,7 +83,7 @@ use crate::cli::settings::keeper::{
     Withdraw,
 };
 use crate::cli::settings::Sheet;
-use crate::cli::typed::{self, TypedJustNow};
+use crate::cli::typed::ChatTyped;
 use crate::clock::EventTime;
 use crate::config::ConfigFileInvalid;
 use crate::facade::{ListProviderModels, ProviderModels};
@@ -121,7 +120,7 @@ struct LiveScreen {
     signals: Option<mpsc::Sender<Signal>>,
     /// Who adds what the person sends to the session's file, when it has
     /// one.
-    writer: Option<ActorHandle>,
+    writer: Option<ChatTyped>,
     /// What was sent that it has not been told yet.
     typed: Vec<String>,
     /// Who is waiting for the answer to each question on screen.
@@ -220,7 +219,7 @@ struct Mail {
     /// Pastes to ask it about, and the envelope its answers come back in.
     pastes: Option<(OutboundEnvelope, Vec<ReadPaste>)>,
     /// What the person sent, for the actor that keeps it.
-    typed: Option<(ActorHandle, Vec<String>)>,
+    typed: Option<(ChatTyped, Vec<String>)>,
     /// What happened, for the actor that decides when to call the person
     /// back.
     happened: Option<(ActorHandle, Vec<Happened>)>,
@@ -235,7 +234,7 @@ impl Mail {
         }
         if let Some((writer, typed)) = self.typed {
             for text in typed {
-                writer.send(TypedJustNow { text }).await;
+                writer.keep(text).await;
             }
         }
         if let Some((attention, happened)) = self.happened {
@@ -666,7 +665,7 @@ pub(super) async fn run(
     options: RunOptions<'_>,
 ) -> Result<(), ActonAIError> {
     let RunOptions {
-        history_path,
+        typed,
         persist,
         // The answer is styled as it streams here, so there is nothing for
         // the option to turn on. It still means what it did at the line
@@ -689,10 +688,8 @@ pub(super) async fn run(
         Ok((width, height)) if width > 0 && height > 0 => (width, height),
         _ => (80, 24),
     };
-    let history = history_path
-        .as_deref()
-        .map(load_history)
-        .unwrap_or_default();
+    let (writer, history) = typed.unzip();
+    let history = history.unwrap_or_default();
     let (signals, mut heard) = mpsc::channel(SIGNALS);
     let (open, closed) = watch::channel(());
 
@@ -711,10 +708,6 @@ pub(super) async fn run(
     )
     .with_violet(super::painter::terminal_shows_256_colors());
     screen.model.signals = Some(signals);
-    let writer = match history_path {
-        Some(file) => Some(typed::keep_in(&mut runtime, file, ai.secret_source()).await),
-        None => None,
-    };
     screen.model.writer = writer.clone();
     screen.model.closed = Some(closed.clone());
     let keeper = settings.as_ref().map(|desk| desk.keeper.clone());
@@ -853,7 +846,7 @@ pub(super) async fn run(
     // After the screen, which tells it what was sent. It writes what it was
     // told before it stops.
     if let Some(writer) = writer {
-        let _ = writer.stop().await;
+        writer.stop().await;
     }
     if let Some(attention) = attention {
         let _ = attention.handle().stop().await;

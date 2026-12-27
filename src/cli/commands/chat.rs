@@ -777,11 +777,8 @@ pub async fn execute<'a>(
             tracing::info!(mode = "interactive", "entering chat loop");
             // Drive the richer CLI REPL: reedline line editor, persistent
             // per-session history, slash commands, styled labels + spinner.
-            let secrets = rt.ai.secrets().await;
-            let history_path = rt
-                .typed(&conversation_id, &session_name)
-                .ready(secrets)
-                .await;
+            let typed =
+                crate::cli::typed::ChatTyped::open(&rt, &conversation_id, &session_name).await;
             let theme = crate::cli::chat_ui::style::Theme::resolve();
             let provider_name = provider.clone();
             let provider_count = rt.ai.provider_names().count();
@@ -870,7 +867,7 @@ pub async fn execute<'a>(
             let allowlist =
                 rt.ai.approval_in_force() == crate::safe_defaults::ApprovalInForce::Allowlist;
             let run_options = crate::cli::chat_ui::RunOptions {
-                history_path,
+                typed,
                 persist: Some(persist),
                 render_markdown: args.render,
                 approvals: rt.approvals().cloned(),

@@ -9,11 +9,20 @@
 //! - [`Recall`]: the way back through the messages sent before, and down
 //!   again to what was being written.
 //!
-//! Both are plain values with nothing in them that waits. The actor that
-//! owns a conversation's input holds them and calls them from its handlers.
+//! - [`TypedMessages`]: keeps what was typed on the disk, so that it is
+//!   there when the conversation is opened again.
+//!
+//! The first two are plain values with nothing in them that waits. The
+//! actor that owns a conversation's input holds them and calls them from
+//! its handlers. The third is an actor of its own, one for the program.
 
 mod queue;
 mod recall;
+pub(crate) mod typed;
 
 pub use queue::{Goes, MessageQueue, Waiting};
 pub use recall::{add_sent, sent_list, Recall};
+pub use typed::{
+    KeepTyped, OpenTyped, TypedError, TypedErrorKind, TypedKept, TypedMessages, TypedOpened,
+    TYPED_BROUGHT_BACK,
+};

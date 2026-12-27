@@ -3,11 +3,8 @@
 //! The library's [`KeptFiles`] keeps them. Here is what only the command
 //! knows: where they go and how much room they may take.
 
-use std::path::{Path, PathBuf};
-
 use acton_reactive::prelude::*;
 
-use crate::cli::chat_records::beside;
 use crate::cli::runtime::CliRuntime;
 use crate::config::CliFileConfig;
 use crate::conversation::TurnOptions;
@@ -15,11 +12,6 @@ use crate::kept_files::{
     KeepFilesOf, KeepTurnFiles, KeptFiles, KeptFilesConfig, DEFAULT_KEPT_LIMIT_MB,
 };
 use crate::types::{ConversationId, TurnId};
-
-/// Where changed files are kept: beside the session database.
-pub(super) fn directory(db_path: impl AsRef<Path>) -> PathBuf {
-    beside(db_path).join("kept")
-}
 
 /// Keeps the files that the turns of one chat change.
 pub(super) struct ChatChanges {
@@ -42,7 +34,7 @@ impl ChatChanges {
             return None;
         }
         let limit = config.keep_changes_max_mb;
-        let config = KeptFilesConfig::new(directory(rt.session_database()))
+        let config = KeptFilesConfig::new(rt.chat_files().kept_files)
             .with_limit_mb(limit.unwrap_or(DEFAULT_KEPT_LIMIT_MB))
             .with_sessions_in(sessions, rt.session_database());
         let kept = KeptFiles::start(rt.ai.runtime(), config).await;
