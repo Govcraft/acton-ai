@@ -1,4 +1,4 @@
-//! A reply, read from the stream it arrives in.
+//! A reply, read from the stream it arrives in or from its one JSON body.
 
 use super::failure::in_band_failure;
 use crate::client::LLMStreamEvent;
@@ -65,7 +65,7 @@ fn usage_of(response: &Value) -> Usage {
 #[derive(Debug)]
 pub(super) struct Reply {
     /// The provider the reply's reasoning is marked with.
-    origin: &'static str,
+    origin: String,
     started: bool,
     called_a_tool: bool,
     /// The reasoning items of the reply, kept to be handed back.
@@ -77,9 +77,9 @@ pub(super) struct Reply {
 pub(super) type Event = Result<LLMStreamEvent, LLMError>;
 
 impl Reply {
-    pub(super) const fn new(origin: &'static str) -> Self {
+    pub(super) fn new(origin: &str) -> Self {
         Self {
-            origin,
+            origin: origin.to_owned(),
             started: false,
             called_a_tool: false,
             reasoning: Vec::new(),
@@ -139,8 +139,23 @@ impl Reply {
             "response.output_item.done" => {
                 self.read_item(event.get("item").unwrap_or(&Value::Null))
             }
-            "response.completed" => {
+            "response.completed" => self.ended("completed", response),
+            "response.incomplete" => self.ended("incomplete", response),
+            "response.failed" => self.ended("failed", response),
+            "error" => {
                 self.over = true;
+                vec![Err(in_band_failure(Some(event)))]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// What the end of a response means. `status` is how it ended, and
+    /// `response` the whole of it.
+    fn ended(&mut self, status: &str, response: &Value) -> Vec<Event> {
+        self.over = true;
+        match status {
+            "completed" => {
                 let stop_reason = if self.called_a_tool {
                     StopReason::ToolUse
                 } else {
@@ -152,7 +167,7 @@ impl Reply {
                 let items = std::mem::take(&mut self.reasoning);
                 if self.called_a_tool && !items.is_empty() {
                     events.push(Ok(LLMStreamEvent::ReasoningState {
-                        state: ReasoningState::new(self.origin, items),
+                        state: ReasoningState::new(&self.origin, items),
                     }));
                 }
                 events.push(Ok(LLMStreamEvent::End {
@@ -161,8 +176,7 @@ impl Reply {
                 }));
                 events
             }
-            "response.incomplete" => {
-                self.over = true;
+            "incomplete" => {
                 let reason = response
                     .pointer("/incomplete_details/reason")
                     .and_then(Value::as_str)
@@ -178,16 +192,55 @@ impl Reply {
                     )))]
                 }
             }
-            "response.failed" => {
-                self.over = true;
+            "failed" => {
                 vec![Err(in_band_failure(response.get("error")))]
             }
-            "error" => {
-                self.over = true;
-                vec![Err(in_band_failure(Some(event)))]
-            }
-            _ => Vec::new(),
+            other => vec![Err(LLMError::parse_error(format!(
+                "the response has no end this client knows: `{other}`"
+            )))],
         }
+    }
+
+    /// Reads a reply that was not streamed: the response as one object, with
+    /// everything the stream would have said of it.
+    pub(super) fn read_whole(&mut self, response: &Value) -> Vec<Event> {
+        let text = |value: &Value, name: &str| {
+            value
+                .get(name)
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        };
+        let list = |value: &Value, name: &str| {
+            value
+                .get(name)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let mut events = vec![Ok(LLMStreamEvent::Start {
+            id: text(response, "id").unwrap_or_default(),
+        })];
+        for item in list(response, "output") {
+            // A refusal is the model's answer, as it is in a stream.
+            events.extend(
+                list(&item, "content")
+                    .iter()
+                    .filter(|_| item["type"] == "message")
+                    .filter_map(|part| text(part, "text").or_else(|| text(part, "refusal")))
+                    .map(|text| Ok(LLMStreamEvent::Token { text })),
+            );
+            events.extend(
+                list(&item, "summary")
+                    .iter()
+                    .filter_map(|part| text(part, "text"))
+                    .map(|text| Ok(LLMStreamEvent::Reasoning { text })),
+            );
+            events.extend(self.read_item(&item));
+        }
+        let status = text(response, "status").unwrap_or_default();
+        events.extend(self.ended(&status, response));
+        events
     }
 
     /// A finished output item. Only a function call matters here: text

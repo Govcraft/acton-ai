@@ -449,6 +449,14 @@ impl JobPlan {
         )
         .await?;
         rt.warn_of_instructions_left_out();
+        // Before any input is read or sent: an eval with a setting its
+        // provider cannot be sent ends here and not after its first case.
+        rt.ai.check_sampling(
+            provider
+                .as_deref()
+                .unwrap_or_else(|| rt.ai.default_provider_name()),
+            &sampling,
+        )?;
 
         // A job is told what earlier chats saved only when the run asks for
         // it, and is told once: every trial of an eval gets the same facts.

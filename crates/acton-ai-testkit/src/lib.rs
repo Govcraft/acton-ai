@@ -2,6 +2,7 @@
 
 #[cfg(feature = "chatgpt")]
 pub mod chatgpt;
+mod responses;
 
 use axum::body::Body;
 use axum::extract::State;
@@ -279,11 +280,6 @@ impl Round {
         })
     }
 
-    /// Renders the round as a server-sent event stream, in one piece.
-    fn to_sse(&self) -> String {
-        self.sse_events().concat()
-    }
-
     /// The round as server-sent events, in the order they go out.
     ///
     /// Tool-call arguments travel as a JSON-encoded string. Clients emit the
@@ -523,6 +519,7 @@ impl MockServer {
 
         let app = Router::new()
             .route("/v1/chat/completions", post(chat_completions))
+            .route("/v1/responses", post(responses))
             .with_state(state.clone());
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -610,6 +607,40 @@ impl Drop for MockServer {
 }
 
 async fn chat_completions(State(state): State<MockState>, Json(body): Json<Value>) -> Response {
+    answer(
+        &state,
+        body,
+        &Shape {
+            events: Round::sse_events,
+            whole: Round::to_completion,
+        },
+    )
+}
+
+async fn responses(State(state): State<MockState>, Json(body): Json<Value>) -> Response {
+    if let Some(error) = responses::objection(&body) {
+        // It takes its round with it, as every request does.
+        state.received().push(body);
+        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+    }
+    answer(
+        &state,
+        body,
+        &Shape {
+            events: Round::response_events,
+            whole: Round::to_response,
+        },
+    )
+}
+
+/// How one of the two APIs writes a round.
+struct Shape {
+    events: fn(&Round) -> Vec<String>,
+    whole: fn(&Round) -> Value,
+}
+
+/// Records a request and answers it with its round.
+fn answer(state: &MockState, body: Value, shape: &Shape) -> Response {
     let streams = body["stream"] == Value::Bool(true);
     let index = {
         let mut received = state.received();
@@ -637,9 +668,10 @@ async fn chat_completions(State(state): State<MockState>, Json(body): Json<Value
     }
 
     if streams {
+        let events = (shape.events)(round);
         let body = match round.pace {
-            Some(pause) => paced_body(round.sse_events(), pause),
-            None => Body::from(round.to_sse()),
+            Some(pause) => paced_body(events, pause),
+            None => Body::from(events.concat()),
         };
         return ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response();
     }
@@ -648,7 +680,7 @@ async fn chat_completions(State(state): State<MockState>, Json(body): Json<Value
         Some(message) => {
             (StatusCode::INTERNAL_SERVER_ERROR, Json(error_json(message))).into_response()
         }
-        None => Json(round.to_completion()).into_response(),
+        None => Json((shape.whole)(round)).into_response(),
     }
 }
 
@@ -665,7 +697,7 @@ pub fn tool_named<'a>(request: &'a Value, name: &str) -> Option<&'a Value> {
         .get("tools")?
         .as_array()?
         .iter()
-        .find(|tool| tool["function"]["name"] == name)
+        .find(|tool| tool["function"]["name"] == name || tool["name"] == name)
 }
 
 /// What each tool call returned to the model, in the order of the messages in
@@ -675,13 +707,14 @@ pub fn tool_named<'a>(request: &'a Value, name: &str) -> Option<&'a Value> {
 /// are included.
 #[must_use]
 pub fn tool_results(request: &Value) -> Vec<&str> {
-    request["messages"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let list = |name: &str| request[name].as_array().into_iter().flatten();
+    let of_chat_completions = list("messages")
         .filter(|message| message["role"] == "tool")
-        .filter_map(|message| message["content"].as_str())
-        .collect()
+        .filter_map(|message| message["content"].as_str());
+    let of_responses = list("input")
+        .filter(|item| item["type"] == "function_call_output")
+        .filter_map(|item| item["output"].as_str());
+    of_chat_completions.chain(of_responses).collect()
 }
 
 #[cfg(test)]

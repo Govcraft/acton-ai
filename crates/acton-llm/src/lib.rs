@@ -10,6 +10,7 @@ mod error;
 mod extra_body;
 pub mod limits;
 mod messages;
+mod openai_api;
 pub mod sanitize;
 
 pub use config::{
@@ -32,6 +33,7 @@ pub use messages::{
     Message, MessageRole, ReasoningKept, ReasoningPlace, ReasoningSize, ReasoningState, ReplyPart,
     StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
+pub use openai_api::{OpenAiApi, SettingRules};
 pub use sanitize::sanitize_history;
 
 #[cfg(feature = "transport")]
@@ -70,7 +72,8 @@ use std::sync::Arc;
 /// Construct a client from a provider configuration. Reuse it across requests.
 ///
 /// [`ProviderConfig::openai_compatible`] selects the OpenAI protocol for a
-/// custom endpoint. [`ProviderConfig::anthropic`] selects the Messages API.
+/// custom endpoint. [`ProviderConfig::openai_api`] says which of OpenAI's two
+/// APIs that is. [`ProviderConfig::anthropic`] selects the Messages API.
 /// Pass [`ProviderConfig::sampling`] to each request that should use those
 /// parameters. Provider-level [`extra_body`](ProviderConfig::extra_body) fields
 /// apply to every request, even when no sampling parameters are supplied.
@@ -78,14 +81,17 @@ use std::sync::Arc;
 ///
 /// # Errors
 ///
-/// Returns an [`LLMError`] if the HTTP client cannot be initialized, or if
-/// the configuration is for a [`ProviderType::Custom`] client, which only
+/// Returns an [`LLMError`] if the HTTP client cannot be initialized, if the
+/// configuration sets something the Responses API does not take, or if the configuration is for a [`ProviderType::Custom`] client, which only
 /// the application can supply.
 #[cfg(feature = "transport")]
 pub fn build_client(config: &ProviderConfig) -> Result<Arc<dyn LLMClient>, LLMError> {
     match &config.provider_type {
         ProviderType::Anthropic => {
             AnthropicClient::new(config.clone()).map(|c| Arc::new(c) as Arc<dyn LLMClient>)
+        }
+        ProviderType::OpenAI { .. } if config.openai_api() == Some(OpenAiApi::Responses) => {
+            ResponsesClient::with_key(config).map(|c| Arc::new(c) as Arc<dyn LLMClient>)
         }
         ProviderType::OpenAI { base_url } => {
             OpenAIClient::new(base_url.clone(), config).map(|c| Arc::new(c) as Arc<dyn LLMClient>)

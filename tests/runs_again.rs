@@ -515,3 +515,55 @@ async fn older_runs_make_room_for_new_ones() {
     held.sort();
     assert_eq!(held, ["records"]);
 }
+
+/// The turn was sent a seed, and the provider that would run it again has
+/// no field for one. That is said when the runs are asked for, and nobody
+/// is asked to agree to anything first.
+#[tokio::test]
+async fn a_setting_the_provider_cannot_be_sent_is_refused_when_the_runs_are_planned() {
+    let dir = tempfile::tempdir().expect("a folder");
+    std::fs::create_dir(dir.path().join("work")).expect("a workspace");
+    // Nothing listens there, and nothing is sent.
+    let provider = ProviderConfig::openai("sk-test")
+        .with_base_url("http://127.0.0.1:1/v1")
+        .with_api(acton_ai::llm::OpenAiApi::Responses);
+    let ai = ActonAI::builder()
+        .app_name("runs-again-seed")
+        .provider_named("mine", provider)
+        .default_provider("mine")
+        .launch()
+        .await
+        .expect("the runtime launches");
+    let how = RunsConfig::new(dir.path().join("again"), ActonAIConfig::default());
+    let runs = RunsAgain::start(&ai, how).await;
+
+    let (id, record) = turn("What now?");
+    let mut record = serde_json::to_value(&*record).expect("it is written");
+    record["rounds"] = json!([{
+        "index": 0, "turn_id": id.to_string(), "correlation_id": "request_0",
+        "provider": "mine", "model": "gpt-4o", "dispatch": 1,
+        "started_at": "2026-12-26T00:00:00Z", "duration_ms": 1000,
+        "messages_carried": 0, "messages_added": record["messages"], "tools": [],
+        "tool_choice": null, "sampling": { "seed": 7 }, "text": "Now.", "tool_calls": [],
+        "stop_reason": "end_turn", "usage": Usage::default(), "cost": null, "error": null,
+    }]);
+    let record = Arc::new(serde_json::from_value(record).expect("it is a record"));
+    let asked = PlanRuns::new(
+        ConversationId::new(),
+        id,
+        record,
+        dir.path().join("work"),
+        2,
+    );
+    let refused = runs
+        .ask(asked)
+        .await
+        .expect("it is answered")
+        .result
+        .expect_err("a seed has no field");
+    assert!(
+        matches!(refused.kind, AgainErrorKind::SettingRefused(_)),
+        "{refused:?}"
+    );
+    assert!(refused.to_string().contains("`seed`"), "{refused}");
+}

@@ -5,8 +5,8 @@ use crate::content::{Content, ContentPart, Image, ImageDetail};
 use crate::messages::{Message, MessageRole, ToolChoice, ToolDefinition};
 use serde_json::{json, Value};
 
-/// The namespace every function tool is sent in.
-const TOOL_NAMESPACE: &str = "tools";
+/// The namespace every function tool is sent in on the plan route.
+pub(super) const TOOL_NAMESPACE: &str = "tools";
 
 /// What the model is told the namespace holds.
 const TOOL_NAMESPACE_DESCRIPTION: &str = "The tools available in this session.";
@@ -14,7 +14,26 @@ const TOOL_NAMESPACE_DESCRIPTION: &str = "The tools available in this session.";
 /// What a tool result says when the tool returned an image and nothing else.
 const IMAGE_ONLY_TOOL_RESULT: &str = "The tool returned an image. It follows in the next message.";
 
-/// All function tools, as the one namespace this route wants them in.
+/// The function tools one by one, as a route with an API key takes them.
+///
+/// `strict` is said, because a tool that leaves it out is held to OpenAI's
+/// strict rules for schemas, and a tool here may have any schema.
+pub(super) fn functions_of(tools: &[ToolDefinition]) -> Value {
+    tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "type": "function",
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.input_schema,
+                "strict": false,
+            })
+        })
+        .collect()
+}
+
+/// All function tools, as the one namespace the plan route wants them in.
 pub(super) fn namespace_of(tools: &[ToolDefinition]) -> Value {
     let functions: Vec<Value> = tools
         .iter()
@@ -99,8 +118,13 @@ fn flush_tool_images(input: &mut Vec<Value>, images: &mut Vec<Value>) {
 /// user message after the last result of its round, where the model sees
 /// it before it answers.
 ///
-/// `origin` is the provider whose reasoning may be handed back.
-pub(super) fn convert_messages(messages: &[Message], origin: &str) -> (Option<String>, Vec<Value>) {
+/// `origin` is the provider whose reasoning may be handed back, and
+/// `namespace` the one its tools are sent in, if any.
+pub(super) fn convert_messages(
+    messages: &[Message],
+    origin: &str,
+    namespace: Option<&str>,
+) -> (Option<String>, Vec<Value>) {
     let history = crate::sanitize::sanitize_history(messages);
     let opening = history
         .iter()
@@ -142,13 +166,16 @@ pub(super) fn convert_messages(messages: &[Message], origin: &str) -> (Option<St
                     input.push(json!({ "role": "assistant", "content": message.text() }));
                 }
                 for call in message.tool_calls.iter().flatten() {
-                    input.push(json!({
+                    let mut item = json!({
                         "type": "function_call",
                         "call_id": call.id,
-                        "namespace": TOOL_NAMESPACE,
                         "name": call.name,
                         "arguments": call.arguments.to_string(),
-                    }));
+                    });
+                    if let Some(namespace) = namespace {
+                        item["namespace"] = json!(namespace);
+                    }
+                    input.push(item);
                 }
             }
             MessageRole::Tool => {
