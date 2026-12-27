@@ -23,6 +23,12 @@ pub enum SlashAction<'a> {
     Sessions(&'a str),
     /// `/new` — change to a new chat.
     New,
+    /// `/plan` — a plan before any change, or no longer. Carries the message
+    /// to send with it, if there is one.
+    Plan(&'a str),
+    /// `/go` — yes to a plan that the model wrote as its answer. Carries
+    /// what follows the command: nothing, or `ask`.
+    Go(&'a str),
     /// `/retry` — resend the previous user message.
     Retry,
     /// `/settings`, `/config` or `/options` — show or change settings.
@@ -82,6 +88,8 @@ pub fn parse(input: &str) -> SlashAction<'_> {
         "/retry" if rest.is_empty() => SlashAction::Retry,
         "/receipt" if rest.is_empty() => SlashAction::Receipt,
         "/sessions" => SlashAction::Sessions(rest),
+        "/plan" => SlashAction::Plan(rest),
+        "/go" => SlashAction::Go(rest),
         "/new" if rest.is_empty() => SlashAction::New,
         "/new" => SlashAction::TakesNothing(NEW_USAGE),
         "/back" if rest.is_empty() => SlashAction::Back,
@@ -126,6 +134,9 @@ pub const BACK_USAGE: &str = "/back lists your messages, to go back to before on
 pub const NEW_USAGE: &str = "/new starts another chat. It takes nothing after it, and none was \
      started.";
 
+/// What `/go` is told when it is given anything else.
+pub const GO_USAGE: &str = "/go says yes to the plan, and /go ask has each change asked about.";
+
 /// What `/retry` is told when it is given anything.
 pub const RETRY_USAGE: &str = "/retry sends your previous message again. It takes nothing after \
      it, and nothing was sent.";
@@ -169,6 +180,10 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      /retry            resend the previous user message\n  \
      /back             go back to before one of your messages: the conversation,\n  \
      \x20                 the files that were changed since, or both\n  \
+     /plan             have the model show a plan before it changes anything,\n  \
+     \x20                 or no longer. /plan MESSAGE sends the message with it\n  \
+     /go               yes to a plan it wrote as its answer. /go ask has each\n  \
+     \x20                 change asked about\n  \
      /sessions         change to another chat, or see which there are\n  \
      /sessions NAME    change to that one\n  \
      /new              start another chat\n  \
@@ -220,6 +235,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/history", "list messages in the current session"),
     ("/retry", "resend the previous message"),
     ("/back", "go back to before an earlier message"),
+    ("/plan", "see a plan before anything is changed"),
+    ("/go", "go ahead with the plan"),
     ("/sessions", "change to another chat"),
     ("/new", "start another chat"),
     ("/settings", "show the settings and change one"),

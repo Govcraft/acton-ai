@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The name of the built-in tool that opens a page.
-const WEB_FETCH_TOOL: &str = "web_fetch";
+pub(crate) const WEB_FETCH_TOOL: &str = "web_fetch";
 
 /// How far a turn read a page.
 ///
@@ -404,6 +404,7 @@ mod tests {
         use crate::record::ToolDecision;
 
         ToolCallRecord {
+            in_words: None,
             turn_id: "turn_1".to_string(),
             agent: None,
             delegated_by: None,

@@ -33,6 +33,7 @@ use crate::record::MemoryUse;
 use crate::session::note::NewPlace;
 use crate::session::open::{OpenError, OpenedChat};
 use crate::session::row::Row;
+use crate::tools::present_plan::PresentPlan;
 use std::sync::Arc;
 
 /// What the chat's conversations have in common.
@@ -743,6 +744,9 @@ impl Making<'_> {
             .system(system)
             .sampling(settings.sampling())
             .with_exit_tool();
+        // Always there, so that asking for a plan changes nothing at the
+        // start of what the model is sent.
+        conv = PresentPlan::install(conv)?;
         if let Some((_, told)) = memory {
             conv = conv.restore(told.resume(opened.history.clone()));
         }

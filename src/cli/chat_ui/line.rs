@@ -22,17 +22,17 @@ use tokio::sync::watch;
 
 pub(super) use self::chats::LineChats;
 use super::agents_md::{self, AgentsDesk};
-use super::screen::{search_setup_hint, went_without, Finished};
+use super::screen::{search_setup_hint, went_without, Finished, NOT_HELD};
 use super::skills::Skills;
 use super::style::Theme;
 use super::turn_news::{Drawn, News};
 use super::{ansi, question, render, spinner, tool_render};
-use crate::approval::desk::Answered;
+use crate::approval::desk::{Answered, Guard};
 use crate::cli::project_memory;
 use crate::config::tool::ProposeSetting;
 use crate::error::ActonAIError;
 use crate::messages::{LLMStreamToolResult, PlanUpdated, ToolCall, TurnLifecycle};
-use crate::session::asked::{AnswerCall, AnswerSetting, AskedCall, SettingAnswer};
+use crate::session::asked::{AnswerCall, AnswerSetting, AskedCall, GuardChat, SettingAnswer};
 use crate::session::chat::{Stop, Submit, TryAgain};
 use crate::session::note::{Returned, Tool};
 use crate::session::row::{Question, RowId, What};
@@ -446,6 +446,21 @@ impl<'a> Turns<'a> {
             return Next::Exit;
         }
         Next::Prompt
+    }
+
+    /// Holds the model to `guard`, and says when that can't be done.
+    pub(super) async fn guard(&self, guard: Guard) -> bool {
+        let held = match self.chat.running().await {
+            Some(chat) => chat
+                .ask(GuardChat(guard))
+                .await
+                .is_ok_and(|guarded| guarded.held),
+            None => false,
+        };
+        if !held {
+            self.dim(&format!("({NOT_HELD})"));
+        }
+        held
     }
 
     async fn send(&self, ask: Ask) -> Result<(), String> {

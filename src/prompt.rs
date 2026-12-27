@@ -313,6 +313,13 @@ pub trait ToolExecutorFn: Send + Sync {
         let _ = result;
         None
     }
+
+    /// The text the model reads in place of the JSON of `result`. See
+    /// [`ToolExecutorTrait::in_words`](crate::tools::ToolExecutorTrait::in_words).
+    fn in_words(&self, result: &serde_json::Value) -> Option<String> {
+        let _ = result;
+        None
+    }
 }
 
 /// Adapter to wrap async closures as `ToolExecutorFn`.
@@ -555,6 +562,10 @@ impl ToolExecutorFn for ExecutorTraitAdapter {
 
     fn person_said(&self, result: &serde_json::Value) -> Option<PersonSaid> {
         self.executor.person_said(result)
+    }
+
+    fn in_words(&self, result: &serde_json::Value) -> Option<String> {
+        self.executor.in_words(result)
     }
 }
 

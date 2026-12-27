@@ -64,6 +64,7 @@ pub mod definition;
 pub mod error;
 pub mod output;
 pub mod plan;
+pub mod present_plan;
 pub mod sandbox;
 pub mod security;
 pub mod sources;

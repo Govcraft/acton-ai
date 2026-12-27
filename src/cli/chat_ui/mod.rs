@@ -50,6 +50,7 @@ pub(crate) use text::printable;
 use acton_reactive::prelude::*;
 use reedline::{DefaultPrompt, DefaultPromptSegment, Signal};
 
+use crate::approval::desk::Guard;
 use crate::cli::settings::keeper::{AttachChat, Confirm, Look, Outcome, Pending, Withdraw};
 use crate::cli::settings::Id;
 use crate::cli::typed::ChatTyped;
@@ -71,6 +72,7 @@ use crate::session::view::View;
 use self::chats::{Another, TakeAnother};
 use self::line::{Ask, LineChats, Next, Turns};
 pub use self::screen::Facts;
+use self::screen::{GO_AHEAD, NO_PLAN};
 use self::skills::Skills;
 use self::style::Theme;
 
@@ -477,8 +479,11 @@ pub(crate) async fn run(
             || skills.started(trimmed).is_some()
             || matches!(
                 action,
-                slash::SlashAction::NotSlash | slash::SlashAction::Retry
-            );
+                slash::SlashAction::NotSlash
+                    | slash::SlashAction::Retry
+                    | slash::SlashAction::Go(_)
+            )
+            || matches!(action, slash::SlashAction::Plan(message) if !message.is_empty());
         // A skill of the project is read by the person before the model.
         if let Some((shown, question)) = waits.filter(|_| !stayed) {
             let called = question.called.clone();
@@ -549,6 +554,43 @@ pub(crate) async fn run(
                         (None, stayed)
                     }
                 };
+            }
+            slash::SlashAction::Plan(message) => {
+                let on = session.view().guard == Guard::PlanFirst;
+                let guard = if on && message.is_empty() {
+                    Guard::Nothing
+                } else {
+                    Guard::PlanFirst
+                };
+                if !turns.guard(guard).await {
+                    continue;
+                }
+                if !message.is_empty() {
+                    if turns.take(Ask::New(Question::new(message))).await == Next::Exit {
+                        break Ok(());
+                    }
+                } else if on {
+                    println!("(no plan first any more)");
+                } else {
+                    println!("(a plan first: nothing is changed before your yes)");
+                }
+            }
+            slash::SlashAction::Go(how) => {
+                let guard = match how {
+                    "" => Guard::Nothing,
+                    "ask" => Guard::EachChange,
+                    _ => {
+                        println!("{}", slash::GO_USAGE);
+                        continue;
+                    }
+                };
+                if session.view().guard != Guard::PlanFirst {
+                    println!("({NO_PLAN})");
+                } else if turns.guard(guard).await
+                    && turns.take(Ask::New(Question::new(GO_AHEAD))).await == Next::Exit
+                {
+                    break Ok(());
+                }
             }
             slash::SlashAction::Sessions("") => others.list().await,
             action @ (slash::SlashAction::Sessions(_) | slash::SlashAction::New) => {

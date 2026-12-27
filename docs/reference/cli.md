@@ -527,6 +527,27 @@ Press Ctrl+R in the input box and type some letters of a message you sent before
 
 This chat's messages come first. Those of the other chats that `/sessions` lists follow, with the chat's name under the box: the project's and the ones that belong to no project, the 50 you used last. The last 1,000 messages of each are searched, commands included. At the line prompt Ctrl+R is the editor's own and searches this chat.
 
+### See a plan first
+
+Press Shift+Tab, or enter `/plan`, and the model shows you a plan before it changes anything. The bottom row says `plan first` for as long as that holds. Press Shift+Tab again to end it. `/plan MESSAGE` turns it on and sends the message in one go.
+
+Until you agree, the model can read files and look things up as your approval mode allows. Calls that would change something are refused, and what would be saved to the project's memory too. A shell command can do either, so you are asked about each one, also when your approval mode would let it run. Your own `!` commands are not held back.
+
+The plan stands above the question whether to go ahead:
+
+| Key | What it does |
+|---|---|
+| `y` | the model begins, and your approval mode holds again as before |
+| `a` | the model begins, and you are asked before each change |
+| `n` | the model does not begin |
+| Tab | say what should be different, and the model changes the plan |
+
+A yes to a plan is no yes to its calls: those that need your OK are still asked about.
+
+Some models write the plan as an ordinary answer. Then `/go` tells the model to go ahead, `/go ask` does so and has you asked before each change, and anything else you write is taken as what should be different. An empty Enter agrees to nothing.
+
+You can turn it on while the model works, and its next call is held to it. It stays on when you go back with `/back`. It ends with the chat: the next start does not remember it. Both commands work at the line prompt, which asks about the plan as it does about any call.
+
 ### Say something while the model works
 
 You don't have to wait for the answer, or stop it, to correct the model. Type your message and press Enter while it works:
