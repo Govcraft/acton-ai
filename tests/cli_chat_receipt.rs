@@ -1112,7 +1112,8 @@ async fn a_run_again_does_not_fetch_from_the_web_unless_the_policy_allows_it() {
         Round::tool_call(
             "call_1",
             "web_fetch",
-            json!({ "url": "http://127.0.0.1:9/never", "method": "POST" }),
+            // A name that could be fetched, and that leads nowhere.
+            json!({ "url": "http://nobody.invalid/never", "method": "POST" }),
         )
         .with_usage(1_000, 12),
         Round::text("Fetched.").with_usage(1_000, 12),
