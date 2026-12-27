@@ -554,6 +554,8 @@ pub struct SettingsTool {
     asker: Option<Asker>,
     may: Vec<Proposable>,
     words: Words,
+    how: Option<String>,
+    app: Option<String>,
     also: Vec<(String, String)>,
     check_asker_every: Duration,
 }
@@ -566,6 +568,8 @@ impl SettingsTool {
             asker: None,
             may: vec![Proposable::Effort, Proposable::Temperature],
             words: Words::default(),
+            how: None,
+            app: None,
             also: Vec::new(),
             check_asker_every: ASKER_CHECK,
         }
@@ -603,6 +607,22 @@ impl SettingsTool {
         words: impl Fn(&Unasked) -> String + Send + Sync + 'static,
     ) -> Self {
         self.words = Words(Arc::new(words));
+        self
+    }
+
+    /// What the model is told with the list about how a person changes a
+    /// setting in this front end, such as "The person changes one under
+    /// Settings." It reads this before anybody asks for a change, and
+    /// [`for_the_person`](Self::for_the_person) once somebody has.
+    pub fn how_to_change(mut self, words: impl Into<String>) -> Self {
+        self.how = Some(words.into());
+        self
+    }
+
+    /// What people call this application. A model that is asked about its
+    /// settings by that name then knows that this is the tool for them.
+    pub fn of_app(mut self, name: impl Into<String>) -> Self {
+        self.app = Some(name.into());
         self
     }
 
@@ -649,6 +669,7 @@ impl SettingsTool {
             local,
             on: ConversationOn::provider(self.runtime.default_provider_name()),
             words: self.words,
+            how: self.how,
             also: self.also,
             secrets: self.runtime.secret_source(),
             check_asker_every: self.check_asker_every,
@@ -661,6 +682,7 @@ impl SettingsTool {
         StartedSettingsTool {
             proposals: builder.start().await,
             may,
+            app: self.app,
         }
     }
 }
@@ -734,6 +756,7 @@ pub struct StartedSettingsTool {
     proposals: ActorHandle,
     /// What the model may propose. Empty without an asker.
     may: Vec<Proposable>,
+    app: Option<String>,
 }
 
 impl StartedSettingsTool {
@@ -753,7 +776,7 @@ impl StartedSettingsTool {
     /// registers tools itself.
     #[must_use]
     pub fn definition(&self) -> ToolDefinition {
-        definition(&self.may)
+        definition(&self.may, self.app.as_deref())
     }
 
     /// What runs when the model calls the tool.
@@ -784,13 +807,17 @@ impl StartedSettingsTool {
 /// The tool as the model is told about it. The settings it may propose
 /// are named one by one: a model asked to change one that is not named
 /// does not call the tool.
-fn definition(may: &[Proposable]) -> ToolDefinition {
-    let mut description = "Look up this application's own settings: the configuration file it \
-                           is running on, the provider, model, approval mode, sandbox and the \
-                           rest, each with where its value came from. Use it for any question \
-                           about the settings or the config file, instead of searching for \
-                           files: a config file in the workspace may not be the one in use."
-        .to_string();
+fn definition(may: &[Proposable], app: Option<&str>) -> ToolDefinition {
+    let whose = app.map_or_else(
+        || "this application's own settings".to_string(),
+        |app| format!("the settings of {app}, the application you run in"),
+    );
+    let mut description = format!(
+        "Look up {whose}: the configuration file it is running on, the provider, model, \
+         approval mode, sandbox and the rest, each with where its value came from. Use it for \
+         any question about the settings or the config file, instead of searching for files: a \
+         config file in the workspace may not be the one in use."
+    );
     if !may.is_empty() {
         description.push_str(&format!(
             " With `propose` it asks the person to change your {}. For any other setting they \
@@ -1018,6 +1045,7 @@ struct SettingProposals {
     /// The provider the conversation is on, and what it holds itself.
     on: ConversationOn,
     words: Words,
+    how: Option<String>,
     also: Vec<(String, String)>,
     /// Asked for what the person's words are cleaned of, each time.
     secrets: SecretSource,
@@ -1175,7 +1203,7 @@ impl SettingProposals {
                 .iter()
                 .map(|(name, value)| json!({ "name": name, "value": value })),
         );
-        let propose = if self.asker.is_some() && !self.may.is_empty() {
+        let mut propose = if self.asker.is_some() && !self.may.is_empty() {
             format!(
                 "You cannot change a setting. Call this tool with `propose` to ask the \
                  person for another {}. For anything else, tell them how to change it \
@@ -1187,6 +1215,10 @@ impl SettingProposals {
              how to change it themselves."
                 .to_string()
         };
+        if let Some(how) = &self.how {
+            propose.push(' ');
+            propose.push_str(how);
+        }
         json!({
             "config_file": match &list.file {
                 Some(file) => json!({

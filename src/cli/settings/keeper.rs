@@ -4,9 +4,9 @@
 //! where it came from. A change is a message to it. The keeper checks the
 //! change, writes the file when the change is to be saved, and then tells
 //! the actor that owns what changed: the approval desk for the approval
-//! mode, the conversation for how the model is sampled. Nothing else
+//! mode, the open chat for its provider and how the model is sampled. Nothing else
 //! writes the configuration file while the chat runs, and nothing reaches
-//! into the desk or the conversation to change them from outside.
+//! into the desk or the chat to change them from outside.
 //!
 //! A change that loosens what holds the model back is not carried out when
 //! it is asked for. The keeper keeps it, answers with a [`Pending`] that
@@ -15,13 +15,15 @@
 //! exactly what was shown, and a confirmation for anything else does
 //! nothing.
 //!
+//! What the model proposes and the person agrees to is not this keeper's:
+//! the open chat takes the value, or the configuration does, and the list
+//! here follows.
+//!
 //! Each change that takes effect is also broadcast as a
 //! [`SettingChanged`], for whoever shows or records the setup.
 
 use std::fmt;
 use std::path::PathBuf;
-
-use tokio::sync::watch;
 
 use acton_reactive::prelude::*;
 use futures::future::BoxFuture;
@@ -29,20 +31,18 @@ use futures::FutureExt as _;
 use mti::prelude::*;
 
 use super::{ConversationSettings, Id, Keep, Live, Proposal, Sheet, Source, When};
-use crate::approval::desk::{Answer, Answered, Approvals};
+use crate::approval::desk::Approvals;
 use crate::config::config_file;
 use crate::config::conversation::{ChosenProvider, ConversationChoice};
 use crate::config::keeper::{ConfigHeld, FileRead};
 use crate::config::redact::Unprinted;
-use crate::config::tool::{reason_in_full, said_back, Noes, DECLINED};
 use crate::config::{
-    ApprovalMode, Caller, ChangeSettings, ConfirmChange, SettingChange, SettingsOutcome,
-    WithdrawChange,
+    ApprovalMode, Caller, ChangeSettings, ConfigChanged, ConfirmChange, SettingChange,
+    SettingsOutcome, WithdrawChange,
 };
-use crate::conversation::Conversation;
 use crate::facade::{AddModel, ModelAdded};
 use crate::memory::{OperationCompleted, SaveSessionSettings};
-use crate::session::choices::{ChoiceMade, ChooseForConversation};
+use crate::session::choices::{ChoiceMade, ChooseForConversation, ConversationChoicesChanged};
 use crate::session::sessions::Session as OpenChat;
 use crate::types::SettingsTicket;
 
@@ -100,111 +100,6 @@ pub(crate) struct Confirm {
 
 impl Request for Confirm {
     type Response = Outcome;
-}
-
-/// The chat's model asks for one setting to change.
-///
-/// Nothing changes on this message. The keeper puts the proposal in
-/// front of the person as a [`SettingQuestion`], whatever the approval
-/// mode and whatever was approved in writing, and the answer here comes
-/// only once they have pressed a key. A proposal for anything but the
-/// few settings a model may ask about is refused without a question,
-/// with the command the person would type.
-#[acton_message]
-pub(crate) struct Propose {
-    /// The setting, as the model named it.
-    pub(crate) named: String,
-    /// The value it asks for.
-    pub(crate) value: String,
-    /// Why, in the model's own words.
-    pub(crate) reason: String,
-    /// Closes when the call is abandoned, as a stopped turn does.
-    pub(crate) leash: watch::Receiver<()>,
-}
-
-impl Request for Propose {
-    type Response = Outcome;
-}
-
-/// A model's proposal, put in front of the person.
-///
-/// Answer it by sending [`Answered`] through the reply envelope: yes
-/// keeps the change to this chat, "always" saves it where `can_save`,
-/// and no leaves everything as it was.
-#[acton_message]
-pub(crate) struct SettingQuestion {
-    /// Names the question in the answer.
-    pub(crate) ticket: u64,
-    /// The setting, and its value now and as proposed, as the list
-    /// shows them. None of the three is the model's text.
-    pub(crate) name: &'static str,
-    pub(crate) from: String,
-    pub(crate) to: String,
-    /// The model's reason, all of it: one line, nothing in it that a
-    /// terminal acts on.
-    pub(crate) reason: String,
-    /// Whether the person may save the change as the default.
-    pub(crate) can_save: bool,
-    /// Closes when the call is abandoned. The question comes down then.
-    pub(crate) leash: watch::Receiver<()>,
-}
-
-/// Who answers a model's proposals: the chat's screen.
-#[acton_message]
-pub(crate) struct Staffed {
-    pub(crate) person: ActorHandle,
-}
-
-/// The person sent a message. What they said no to may be asked again.
-#[acton_message]
-pub(crate) struct PersonSpoke;
-
-/// The settings a model may ask to have changed, each by the name the
-/// tool's description gives it.
-pub(crate) const MAY_PROPOSE: [(Id, &str); 3] = [
-    (Id::Effort, "reasoning effort"),
-    (Id::Temperature, "temperature"),
-    (Id::Provider, "provider"),
-];
-
-/// What a model is told about a setting it may not ask to have changed.
-///
-/// The command it is given is one the chat takes as typed. A setting that
-/// is read when a chat starts cannot change in this one, and a change to it
-/// that loosens something is saved only when the person asks, so that
-/// command ends in `--save`. `sheet` is the list the chat would judge it
-/// by, with `None` where there is none or nothing can be saved.
-fn for_the_person(sheet: Option<&Sheet>, id: Option<Id>, named: &str, value: &str) -> String {
-    let needs_save = sheet.is_some_and(|sheet| {
-        matches!(
-            sheet.propose(named, value, sheet.keeps(named, value)),
-            Err(super::propose::Refusal::NeedsSaving { .. })
-        )
-    });
-    let named = said_back(named);
-    let value = said_back(value);
-    let command = match id {
-        Some(Id::Provider) => format!("/model {value}"),
-        _ if needs_save => format!("/settings {named} {value} --save"),
-        _ => format!("/settings {named} {value}"),
-    };
-    format!(
-        "Only the person can change this, and they were not asked. Nothing changed. \
-         Tell them to type `{command}` in the chat."
-    )
-}
-
-/// A proposal in front of the person.
-#[derive(Debug)]
-struct Asked {
-    ticket: u64,
-    named: String,
-    value: String,
-    proposal: Proposal,
-    can_save: bool,
-    /// Who is told what became of it: the tool call that proposed it.
-    reply: OutboundEnvelope,
-    leash: watch::Receiver<()>,
 }
 
 /// Drops a change that was waiting to be confirmed.
@@ -305,10 +200,9 @@ pub(crate) struct Pending {
 pub(crate) struct Reach {
     /// The run's approvals, when calls can be asked about.
     pub(crate) approvals: Option<Approvals>,
-    /// The chat's conversation.
-    pub(crate) conversation: Option<Conversation>,
-    /// The open chat, where the library runs it. It is told each choice
-    /// instead of the conversation, and keeps it with what is saved.
+    /// The open chat, which is built after its keeper because it carries a
+    /// tool that asks the keeper. It is told each choice, and keeps it with
+    /// what is saved.
     pub(crate) chat: Option<OpenChat>,
     /// What the conversation has chosen for itself, over the
     /// configuration: what it is on, how it samples, and what of that is
@@ -367,25 +261,24 @@ struct Keeper {
     /// The change the store is asked to remember with the session: what
     /// to answer and announce once it has, and who asked.
     remembering: Option<(Outcome, Option<SettingChanged>, OutboundEnvelope)>,
+    /// What a choice the open chat has not answered yet took the place of.
+    before: Option<Before>,
     /// How many times the store has been asked, which tells a late
     /// [`Overdue`] from the one for the request that is waiting.
     asked: u64,
-    /// Who answers a model's proposals. `None` where nobody can.
-    person: Option<ActorHandle>,
-    /// The model's proposal in front of the person.
-    asking: Option<Asked>,
-    /// How many proposals have been put to the person.
-    questions: u64,
-    /// What the person said no to since their last message: the setting
-    /// and the value proposed.
-    declined: Noes<Id>,
-    /// Whether the change being saved is one a model proposed.
-    saving_for_model: bool,
     /// The model the runtime is adding, for a move that waits for it.
     adding: Option<Adding>,
     /// How many models the runtime was asked to add, which tells a late
     /// [`NotAdded`] from the one for the model that is waited for.
     added: u64,
+}
+
+/// A setting as it was before a choice the open chat has yet to answer.
+#[derive(Debug, Clone)]
+struct Before {
+    row: super::Entry,
+    provider: String,
+    own: ConversationSettings,
 }
 
 /// A move to a model the runtime does not have yet. The person picked it
@@ -426,14 +319,6 @@ struct Overdue {
 /// that is working answers in milliseconds.
 const STORE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The chat's conversation, which is built after its keeper because it
-/// carries a tool that asks the keeper. Changes to the model's sampling
-/// and provider reach the conversation from here on.
-#[acton_message]
-pub(crate) struct Attach {
-    pub(crate) conversation: Conversation,
-}
-
 /// The chat's session, which is opened after its keeper for the same reason.
 /// It answers for the conversation from here on.
 #[acton_message]
@@ -459,9 +344,6 @@ struct Step {
     remember: Option<Option<String>>,
     /// What an open chat is to be sent with from now on.
     choose: Option<ChooseForConversation>,
-    /// Whether a model proposed the change, which the configuration
-    /// keeper is told when it is saved.
-    by_model: bool,
 }
 
 impl Step {
@@ -602,108 +484,6 @@ impl Keeper {
         self.go_ahead(proposal, keep)
     }
 
-    /// Judges a model's proposal. `Ok` is one to put to the person, and
-    /// whether they may save it. `Err` is what the model is told when
-    /// nobody is asked.
-    fn propose(&mut self, ask: &Propose) -> Result<(Proposal, bool, String), String> {
-        // A proposal whose call was abandoned is nobody's any more.
-        if self
-            .asking
-            .as_ref()
-            .is_some_and(|asked| asked.leash.has_changed().is_err())
-        {
-            self.asking = None;
-        }
-        if self.asking.is_some() {
-            return Err(
-                "Another proposal is in front of the person. Nothing changed. Wait for \
-                 their answer."
-                    .to_string(),
-            );
-        }
-        if let Some(busy) = self.busy() {
-            return Err(busy.to_string());
-        }
-        let (Some(sheet), Some(_)) = (self.sheet.as_ref(), self.person.as_ref()) else {
-            return Err(self.for_the_person(None, &ask.named, &ask.value));
-        };
-        let proposal = match sheet.propose(&ask.named, &ask.value, Keep::ThisChat) {
-            Ok(proposal) => proposal,
-            // What is wrong with the name or the value helps the model
-            // ask again. Anything else is the person's to change.
-            Err(
-                refusal @ (super::propose::Refusal::NoSuchSetting { .. }
-                | super::propose::Refusal::NotAValue { .. }
-                | super::propose::Refusal::Unchanged { .. }),
-            ) => return Err(format!("{} Nothing changed.", refusal.said())),
-            Err(_) => return Err(self.for_the_person(None, &ask.named, &ask.value)),
-        };
-        let elsewhere = match &proposal.live {
-            Some(Live::Provider(name)) => sheet
-                .context
-                .providers
-                .iter()
-                .find(|provider| &provider.name == name)
-                .is_none_or(|provider| provider.hosted_at.is_some()),
-            Some(Live::Effort(_) | Live::Temperature(_)) => false,
-            Some(Live::Approval(_) | Live::Caps | Live::Limits) | None => true,
-        };
-        let asks = MAY_PROPOSE.iter().any(|(id, _)| *id == proposal.id);
-        if !asks || elsewhere || proposal.loosens.is_some() {
-            return Err(self.for_the_person(Some(proposal.id), &ask.named, &ask.value));
-        }
-        if let Some(why) = self.declined.why_not(proposal.id, &proposal.to) {
-            return Err(why.to_string());
-        }
-        let reason = reason_in_full(&ask.reason)?;
-        // A provider is where the conversation goes. The person makes
-        // one the default themselves.
-        let can_save = proposal.id != Id::Provider && self.reach.config.is_some();
-        Ok((proposal, can_save, reason))
-    }
-
-    /// What a model is told about a change that is the person's to make,
-    /// with the command this chat would take for it.
-    fn for_the_person(&self, id: Option<Id>, named: &str, value: &str) -> String {
-        // Where nothing can be saved, `--save` is no way out.
-        let sheet = self.sheet.as_ref().filter(|_| self.reach.config.is_some());
-        for_the_person(sheet, id, named, value)
-    }
-
-    /// The person answered the proposal in front of them.
-    fn answered(&mut self, asked: &Asked, answer: Answer) -> Step {
-        // The call went away and the screen took the question down. That
-        // is not the person saying no.
-        if asked.leash.has_changed().is_err() {
-            return Step::refused("The proposal was withdrawn. Nothing changed.");
-        }
-        match answer {
-            Answer::No => {
-                self.declined
-                    .add(asked.proposal.id, asked.proposal.to.clone());
-                Step::refused(DECLINED)
-            }
-            Answer::Always if asked.can_save => {
-                let Some(sheet) = self.sheet.as_ref() else {
-                    return Step::refused("The settings are not available.");
-                };
-                match sheet.propose(&asked.named, &asked.value, Keep::Saved) {
-                    Ok(proposal) if proposal.loosens.is_none() => Step {
-                        by_model: true,
-                        ..self.go_ahead(proposal, Keep::Saved)
-                    },
-                    Ok(_) => Step::refused(self.for_the_person(
-                        Some(asked.proposal.id),
-                        &asked.named,
-                        &asked.value,
-                    )),
-                    Err(refusal) => Step::refused(format!("{} Nothing changed.", refusal.said())),
-                }
-            }
-            Answer::Yes | Answer::Always => self.go_ahead(asked.proposal.clone(), Keep::ThisChat),
-        }
-    }
-
     /// Carries out the waiting change, if `ticket` names it.
     fn confirm(&mut self, ticket: &ChangeId) -> Step {
         if let Some(busy) = self.busy() {
@@ -812,6 +592,11 @@ impl Keeper {
             Keep::Saved => Some(sheet.file.clone()),
             Keep::ThisChat => None,
         };
+        let before = sheet.entry(proposal.id).map(|row| Before {
+            row: row.clone(),
+            provider: sheet.context.provider.clone(),
+            own: self.reach.own.clone(),
+        });
         sheet.accept(proposal, keep);
         if let (Keep::Saved, Some(relist)) = (keep, self.reach.relist.as_mut()) {
             relist.origins.wrote(&proposal.edits);
@@ -884,6 +669,8 @@ impl Keeper {
             }
         });
         let remember = (changed && self.reach.session.is_some()).then(|| self.reach.own.written());
+        // The chat may still say no to it.
+        self.before = before.filter(|_| choose.is_some());
         // An open chat says itself when it could not.
         let remembered = remember.is_some() || choose.is_some();
         let in_effect = live.is_some() || (!sheet.in_chat && proposal.when == When::AtOnce);
@@ -910,10 +697,70 @@ impl Keeper {
             }),
             save: None,
             confirm: None,
-            by_model: false,
             remember,
             choose,
         }
+    }
+
+    /// The open chat is sent with `now`. What of it did not come from here
+    /// is a value the model proposed, and is on the list from now on.
+    fn chat_is_sent_with(&mut self, now: &ConversationSettings) -> Vec<SettingChanged> {
+        let before = self.reach.own.clone();
+        let (was, is) = (before.sampling(), now.sampling());
+        let mut new = Vec::new();
+        if let Some(name) = now
+            .provider()
+            .filter(|name| before.provider() != Some(name))
+        {
+            new.push((Id::Provider, name.to_string()));
+        }
+        let default = || "default".to_string();
+        if was.reasoning_effort != is.reasoning_effort {
+            let level = is.reasoning_effort.map(|level| level.to_string());
+            new.push((Id::Effort, level.unwrap_or_else(default)));
+        }
+        if was.temperature != is.temperature {
+            let value = is.temperature.map(|value| value.to_string());
+            new.push((Id::Temperature, value.unwrap_or_else(default)));
+        }
+        let told = new
+            .into_iter()
+            .filter_map(|(id, value)| self.follow(id, &value, Keep::ThisChat))
+            .collect();
+        self.reach.own.clone_from(now);
+        told
+    }
+
+    /// A value the model proposed is in the file, and the chat follows it.
+    fn saved_for_the_model(&mut self, changed: &ConfigChanged) -> Vec<SettingChanged> {
+        let rows = changed.changes.iter().filter_map(|(key, value)| {
+            let entries = &self.sheet.as_ref()?.entries;
+            let row = entries
+                .iter()
+                .find(|row| row.key_shown().as_ref() == Some(key))?;
+            let value = value.as_deref().map(|value| value.trim_matches('"'));
+            Some((row.id, value.unwrap_or("default").to_string()))
+        });
+        let rows: Vec<(Id, String)> = rows.collect();
+        // The chat holds nothing of its own for it, and still does not.
+        let own = self.reach.own.clone();
+        let told = rows
+            .into_iter()
+            .filter_map(|(id, value)| self.follow(id, &value, Keep::Saved))
+            .collect();
+        self.reach.own = own;
+        told
+    }
+
+    /// Lists a value that is in force already. Nobody is told to use it,
+    /// and what the chat has yet to answer goes on waiting.
+    fn follow(&mut self, id: Id, value: &str, keep: Keep) -> Option<SettingChanged> {
+        let sheet = self.sheet.as_ref()?;
+        let proposal = sheet.propose(sheet.entry(id)?.word, value, keep).ok()?;
+        let waiting = self.before.take();
+        let step = self.carry_out(&proposal, keep, None);
+        self.before = waiting;
+        step.announce
     }
 
     /// The runtime's limits changed under the chat. What a later move to
@@ -1088,6 +935,49 @@ impl Keeper {
         }
     }
 
+    /// The open chat goes on with what it had, and so does the list. What
+    /// was saved is in the file all the same, for the next chat.
+    fn not_taken(&mut self, why: &str) -> Step {
+        let Some((outcome, announce, _)) = self.remembering.take() else {
+            return Step::default();
+        };
+        let why = format!("This chat did not take it: {why}.");
+        let changed = match outcome {
+            Outcome::Changed(changed) => Some(changed),
+            _ => None,
+        };
+        let saved = changed.filter(|changed| changed.saved_to.is_some());
+        if let Some(Before { row, provider, own }) = self.before.take() {
+            self.reach.own = own;
+            if row.id == Id::Provider {
+                self.moved_to(&provider);
+            }
+            let rows = self.sheet.iter_mut().flat_map(|sheet| &mut sheet.entries);
+            for now in rows.filter(|now| now.id == row.id) {
+                now.clone_from(&row);
+                if let Some(saved) = &saved {
+                    now.next = Some(saved.to.clone());
+                }
+            }
+        }
+        let Some(saved) = saved else {
+            return Step::refused(why);
+        };
+        Step {
+            outcome: Some(Outcome::Changed(Changed {
+                in_effect: false,
+                remembered: false,
+                note: Some(why),
+                ..saved
+            })),
+            announce: announce.map(|told| SettingChanged {
+                in_effect: false,
+                ..told
+            }),
+            ..Step::default()
+        }
+    }
+
     /// The open chat has answered for the choice it was told.
     fn chosen(&mut self, made: &ChoiceMade) -> Step {
         match made {
@@ -1099,10 +989,7 @@ impl Keeper {
                 }
                 self.remembered(None)
             }
-            ChoiceMade::Refused(why) => {
-                self.remembering = None;
-                Step::refused(format!("This chat did not take it: {why}."))
-            }
+            ChoiceMade::Refused(why) => self.not_taken(&why.to_string()),
             _ => self.remembered(None),
         }
     }
@@ -1130,7 +1017,6 @@ fn save(
     actor: &mut ManagedActor<Started, Keeper>,
     (proposal, keep): (Proposal, Keep),
     reply: OutboundEnvelope,
-    by: Caller,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
     let Some(config) = actor.model.reach.config.clone() else {
         return Reply::pending(async move {
@@ -1168,11 +1054,10 @@ fn save(
         reply,
         typed,
     });
-    actor.model.saving_for_model = by == Caller::Model;
     let request = actor.handle().create_envelope(Some(config.reply_address()));
     let change = match writes {
-        Keep::Saved => ChangeSettings::saved(changes, by),
-        Keep::ThisChat => ChangeSettings::for_this_run(changes, by),
+        Keep::Saved => ChangeSettings::saved(changes, Caller::Person),
+        Keep::ThisChat => ChangeSettings::for_this_run(changes, Caller::Person),
     };
     Reply::pending(async move { request.send(change).await })
 }
@@ -1258,15 +1143,7 @@ fn settle(
     reply: OutboundEnvelope,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
     if let Some(change) = step.save.take() {
-        // A change the person agreed to at a model's proposal is still
-        // the model's: the configuration keeper holds it to the few keys
-        // a model may ask about.
-        let by = if step.by_model {
-            Caller::Model
-        } else {
-            Caller::Person
-        };
-        return save(actor, change, reply, by);
+        return save(actor, change, reply);
     }
     if let Some((proposal, keep, ticket, word)) = step.confirm.take() {
         return confirm_held(actor, (proposal, keep), reply, ticket, word);
@@ -1323,8 +1200,10 @@ fn finish(
         _ => None,
     };
     async move {
-        match step.live {
-            Some(Live::Approval(mode)) => match (&reach.config, &reach.approvals) {
+        // The open chat takes the other choices, and the accountant hears of a
+        // saved cap from the library's keeper.
+        if let Some(Live::Approval(mode)) = step.live {
+            match (&reach.config, &reach.approvals) {
                 // The configuration keeper has announced it. Once the
                 // broker has passed that on, the desk rules on every later
                 // call by the new mode, and the person can be told so.
@@ -1337,24 +1216,7 @@ fn finish(
                     approvals.set_mode(mode).await;
                 }
                 (None, None) => {}
-            },
-            Some(Live::Effort(_) | Live::Temperature(_)) => {
-                if let Some(conversation) = &reach.conversation {
-                    conversation.set_sampling(reach.own.sampling()).await;
-                }
             }
-            Some(Live::Provider(name)) => {
-                if let Some(conversation) = &reach.conversation {
-                    // The name is one of the configuration's, which the
-                    // runtime was built from.
-                    if let Err(error) = conversation.set_provider(name).await {
-                        tracing::warn!("the chat could not move to another provider: {error}");
-                    }
-                }
-            }
-            // The accountant heard of the saved cap from the library's
-            // keeper.
-            Some(Live::Caps | Live::Limits) | None => {}
         }
         if let Some((request, name, settings)) = keeping {
             request.send(SaveSessionSettings { name, settings }).await;
@@ -1368,6 +1230,13 @@ fn finish(
         }
     }
     .boxed()
+}
+
+/// Tells whoever shows or records the setup.
+async fn announce(broker: BrokerRef, news: Vec<SettingChanged>) {
+    for changed in news {
+        broker.broadcast(changed).await;
+    }
 }
 
 /// Starts the keeper of `sheet`.
@@ -1482,23 +1351,6 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
             reply,
             typed,
         } = saving;
-        let for_model = std::mem::take(&mut actor.model.saving_for_model);
-        if let (true, SettingsOutcome::Held { ticket, .. }) = (for_model, ctx.message()) {
-            // A word is the person's to type. A model's proposal never
-            // waits for one: the change is dropped, and the model is told
-            // neither the word nor that there is one.
-            let config = actor.model.reach.config.clone();
-            let ticket = ticket.clone();
-            let why = actor
-                .model
-                .for_the_person(Some(proposal.id), proposal.name, &proposal.to);
-            return Reply::pending(async move {
-                if let Some(config) = config {
-                    config.send(WithdrawChange { ticket }).await;
-                }
-                reply.send(Outcome::Refused(why)).await;
-            });
-        }
         if let (Some(_), SettingsOutcome::Held { ticket, .. }) = (&proposal.adds, ctx.message()) {
             // The word would be for the file only, and the move does not
             // wait for that. The answer says how to have both.
@@ -1558,6 +1410,25 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
         let step = actor.model.chosen(ctx.message());
         Reply::pending(finish(actor, step, reply))
     });
+    keeper.mutate_on::<ConversationChoicesChanged>(|actor, ctx| {
+        let chat = actor.model.reach.chat.as_ref();
+        let chat = chat.filter(|chat| *chat.conversation() == ctx.message().conversation);
+        let Some(own) = chat.map(|chat| chat.view().settings.own) else {
+            return Reply::ready();
+        };
+        let news = actor.model.chat_is_sent_with(&own);
+        Reply::pending(announce(actor.broker().clone(), news))
+    });
+    keeper.mutate_on::<ConfigChanged>(|actor, ctx| {
+        let changed = ctx.message();
+        // Only the model's. This keeper knows what it had saved itself, and
+        // an edit to the file comes as a `FileRead`.
+        if changed.by != Caller::Model {
+            return Reply::ready();
+        }
+        let news = actor.model.saved_for_the_model(changed);
+        Reply::pending(announce(actor.broker().clone(), news))
+    });
     keeper.mutate_on_sync::<AttachChat>(|actor, ctx| {
         actor.model.reach.chat = Some(ctx.message().chat.clone());
     });
@@ -1589,61 +1460,6 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
             .remembered(Some("the session's store did not answer".to_string()));
         Reply::pending(finish(actor, step, reply))
     });
-    keeper.mutate_on::<Propose>(|actor, ctx| {
-        let reply = ctx.reply_envelope();
-        let ask = ctx.message();
-        let judged = actor.model.propose(ask);
-        let ((proposal, can_save, reason), person) = match (judged, actor.model.person.clone()) {
-            (Ok(judged), Some(person)) => (judged, person),
-            (Ok(_), None) => {
-                let why = actor.model.for_the_person(None, &ask.named, &ask.value);
-                return Reply::pending(async move { reply.send(Outcome::Refused(why)).await });
-            }
-            (Err(why), _) => {
-                return Reply::pending(async move { reply.send(Outcome::Refused(why)).await });
-            }
-        };
-        actor.model.questions += 1;
-        // Counted down from the top, so that no ticket is one of the
-        // approval desk's, which the screen keeps in the same place.
-        let ticket = u64::MAX - actor.model.questions;
-        let question = SettingQuestion {
-            ticket,
-            name: proposal.name,
-            from: proposal.from.clone(),
-            to: proposal.to.clone(),
-            reason,
-            can_save,
-            leash: ask.leash.clone(),
-        };
-        actor.model.asking = Some(Asked {
-            ticket,
-            named: ask.named.clone(),
-            value: ask.value.clone(),
-            proposal,
-            can_save,
-            reply,
-            leash: ask.leash.clone(),
-        });
-        // The answer comes back here as a message, and is the only thing
-        // that carries the change out.
-        let asked = actor.handle().create_envelope(Some(person.reply_address()));
-        Reply::pending(async move { asked.send(question).await })
-    });
-    keeper.mutate_on::<Answered>(|actor, ctx| {
-        let Answered { ticket, answer, .. } = ctx.message();
-        let Some(asked) = actor.model.asking.take_if(|asked| asked.ticket == *ticket) else {
-            return Reply::ready();
-        };
-        let step = actor.model.answered(&asked, *answer);
-        settle(actor, step, asked.reply)
-    });
-    keeper.mutate_on_sync::<Staffed>(|actor, ctx| {
-        actor.model.person = Some(ctx.message().person.clone());
-    });
-    keeper.mutate_on_sync::<PersonSpoke>(|actor, _| {
-        actor.model.declined.clear();
-    });
     keeper.mutate_on_sync::<SignedIn>(|actor, ctx| {
         // Only a chat with a plan lists the sign-in, and only that row
         // changes.
@@ -1655,9 +1471,6 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
         if let Some(row) = row {
             row.shown = super::catalog::sign_in_shown(ctx.message().signed_in);
         }
-    });
-    keeper.mutate_on_sync::<Attach>(|actor, ctx| {
-        actor.model.reach.conversation = Some(ctx.message().conversation.clone());
     });
     keeper.mutate_on::<Withdraw>(|actor, ctx| {
         let held = actor.model.withdraw(&ctx.message().ticket);
@@ -1674,6 +1487,13 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
             .subscribe::<crate::facade::LimitsChanged>()
             .await;
     }
+    keeper
+        .handle()
+        .subscribe::<ConversationChoicesChanged>()
+        .await;
+    if keeper.model.reach.config.is_some() {
+        keeper.handle().subscribe::<ConfigChanged>().await;
+    }
     if keeper.model.reach.relist.is_some() {
         keeper.handle().subscribe::<ConfigHeld>().await;
         keeper.handle().subscribe::<FileRead>().await;
@@ -1685,7 +1505,6 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
 pub(crate) mod tests {
     use super::super::catalog::tests::{running, sheet_of, FILE};
     use super::*;
-    use crate::config::tool::{DECLINED_ALREADY, DECLINED_TWICE, REASON_MAX_CHARS};
 
     /// The sheet of a chat, for the tests of what shows it.
     pub(crate) fn a_sheet() -> Sheet {
@@ -1765,7 +1584,6 @@ pub(crate) mod tests {
             .await;
         let reach = Reach {
             approvals: Some(approvals.clone()),
-            conversation: None,
             chat: None,
             own: ConversationSettings::default(),
             config: Some(config_keeper(runtime, &file, &folder.join("locks")).await),
@@ -1774,393 +1592,6 @@ pub(crate) mod tests {
             runtime: None,
         };
         (start(runtime, sheet, reach).await, approvals, file)
-    }
-
-    /// Stands where the screen does: sees each proposal, and answers it
-    /// when told what to say.
-    #[acton_actor]
-    struct Person {
-        seen: Option<tokio::sync::mpsc::UnboundedSender<SettingQuestion>>,
-        open: Option<(u64, OutboundEnvelope)>,
-    }
-
-    /// What the person at the screen presses.
-    #[acton_message]
-    struct Press(Answer);
-
-    type Questions = tokio::sync::mpsc::UnboundedReceiver<SettingQuestion>;
-
-    const TWO_LOCAL: &str = "\n[providers.other]\ntype = \"openai-compatible\"\nmodel = \"m\"\n\
-                             base_url = \"http://127.0.0.1:2/v1\"\n";
-
-    /// A keeper with a person at its screen, in a chat where every call
-    /// is approved unasked and the settings tool is approved in writing
-    /// besides. Also the person, the questions they are shown, and the
-    /// file.
-    async fn keeper_with_a_person(
-        runtime: &mut ActorRuntime,
-        folder: &std::path::Path,
-    ) -> (ActorHandle, ActorHandle, Questions, PathBuf) {
-        let text = format!("{FILE}{TWO_LOCAL}");
-        let file = folder.join("config.toml");
-        std::fs::write(&file, &text).expect("the person's file");
-        let mut chat = running();
-        chat.approval = ApprovalMode::Auto;
-        let mut sheet = sheet_of(&text, Some(&chat));
-        sheet.file.clone_from(&file);
-        let approvals = Approvals::new(ApprovalRules {
-            mode: ApprovalMode::Auto,
-            preapproved: vec![crate::approval::SETTINGS_TOOL.to_string()],
-        });
-        approvals
-            .open(
-                runtime,
-                approvals.named_under(&crate::config::ActonAIConfig::default()),
-                None,
-                crate::secrets::SecretSource::default(),
-            )
-            .await;
-        let config = crate::config::from_str(&text).expect("a configuration");
-        let kept = Kept {
-            turns: Some(config_file::Turns::kept_in(&folder.join("locks"))),
-            ..Kept::of(&config, Some(file.clone()))
-        };
-        let reach = Reach {
-            approvals: Some(approvals),
-            conversation: None,
-            chat: None,
-            own: ConversationSettings::default(),
-            config: Some(ConfigKeeper::spawn(runtime, kept).await),
-            session: None,
-            relist: None,
-            runtime: None,
-        };
-        let keeper = start(runtime, sheet, reach).await;
-
-        let (seen, questions) = tokio::sync::mpsc::unbounded_channel();
-        let mut person = runtime.new_actor::<Person>();
-        person.model.seen = Some(seen);
-        person.mutate_on_sync::<SettingQuestion>(|actor, ctx| {
-            let question = ctx.message().clone();
-            actor.model.open = Some((question.ticket, ctx.reply_envelope()));
-            if let Some(seen) = &actor.model.seen {
-                let _ = seen.send(question);
-            }
-        });
-        person.mutate_on::<Press>(|actor, ctx| {
-            let answer = ctx.message().0;
-            let open = actor.model.open.take();
-            Reply::pending(async move {
-                if let Some((ticket, asker)) = open {
-                    asker.send(Answered::new(ticket, answer)).await;
-                }
-            })
-        });
-        let person = person.start().await;
-        keeper
-            .send(Staffed {
-                person: person.clone(),
-            })
-            .await;
-        (keeper, person, questions, file)
-    }
-
-    /// A proposal as the tool sends it, and what keeps its call alive.
-    fn proposal(named: &str, value: &str) -> (Propose, watch::Sender<()>) {
-        let (held, leash) = watch::channel(());
-        let propose = Propose {
-            named: named.to_string(),
-            value: value.to_string(),
-            reason: "the task needs steadier answers".to_string(),
-            leash,
-        };
-        (propose, held)
-    }
-
-    async fn temperature_of(keeper: &ActorHandle) -> String {
-        let sheet = keeper.ask(Look).await.expect("the keeper answers");
-        sheet.entry(Id::Temperature).expect("listed").shown.clone()
-    }
-
-    /// The person's key is the only thing that makes a model's change.
-    /// Approving every call unasked, and the tool in writing, changes
-    /// nothing about that: the proposal is put to them, nothing happens
-    /// while it waits, and their yes is what carries it out.
-    #[tokio::test]
-    async fn a_models_proposal_changes_nothing_until_the_person_says_yes() {
-        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let folder = tempfile::tempdir().expect("a folder");
-        let (keeper, person, mut questions, file) =
-            keeper_with_a_person(&mut runtime, folder.path()).await;
-
-        let (propose, _held) = proposal("temperature", "0.2");
-        let asker = keeper.clone();
-        let asked = tokio::spawn(async move { asker.ask(propose).await });
-        let question = questions.recv().await.expect("the person is asked");
-        assert_eq!(question.name, "temperature");
-        assert_eq!(
-            (question.from.as_str(), question.to.as_str()),
-            ("0.7", "0.2")
-        );
-        assert_eq!(question.reason, "the task needs steadier answers");
-        assert!(question.can_save);
-
-        // Asked, and not answered: the value is what it was, in the chat
-        // and in the file, and the tool call is still waiting.
-        assert_eq!(temperature_of(&keeper).await, "0.7");
-        assert!(!asked.is_finished());
-        let written = std::fs::read_to_string(&file).expect("the file");
-        assert!(written.contains("temperature = 0.7"), "{written}");
-
-        person.send(Press(Answer::Yes)).await;
-        let outcome = asked.await.expect("joined").expect("answered");
-        let Outcome::Changed(changed) = outcome else {
-            panic!("the person said yes: {outcome:?}");
-        };
-        assert!(
-            changed.in_effect && changed.saved_to.is_none(),
-            "{changed:?}"
-        );
-        assert_eq!(temperature_of(&keeper).await, "0.2");
-        let written = std::fs::read_to_string(&file).expect("the file");
-        assert!(
-            written.contains("temperature = 0.7"),
-            "kept to the chat: {written}"
-        );
-        runtime.shutdown_all().await.expect("a clean shutdown");
-    }
-
-    /// "Save as the default" writes the file, as the model's change: the
-    /// configuration keeper holds it to the keys a model may ask about.
-    #[tokio::test]
-    async fn a_proposal_the_person_saves_is_written_to_the_file() {
-        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let folder = tempfile::tempdir().expect("a folder");
-        let (keeper, person, mut questions, file) =
-            keeper_with_a_person(&mut runtime, folder.path()).await;
-
-        let (propose, _held) = proposal("temperature", "0.2");
-        let asker = keeper.clone();
-        let asked = tokio::spawn(async move { asker.ask(propose).await });
-        questions.recv().await.expect("the person is asked");
-        person.send(Press(Answer::Always)).await;
-        let outcome = asked.await.expect("joined").expect("answered");
-        let Outcome::Changed(changed) = outcome else {
-            panic!("the person said to save it: {outcome:?}");
-        };
-        assert_eq!(changed.saved_to.as_deref(), Some(file.as_path()));
-        let written = std::fs::read_to_string(&file).expect("the file");
-        assert!(written.contains("temperature = 0.2"), "{written}");
-        runtime.shutdown_all().await.expect("a clean shutdown");
-    }
-
-    /// After a no the model is told so, and the same proposal is turned
-    /// away without a second question until the person has spoken.
-    #[tokio::test]
-    async fn a_declined_proposal_is_not_asked_again_until_the_person_speaks() {
-        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let folder = tempfile::tempdir().expect("a folder");
-        let (keeper, person, mut questions, _file) =
-            keeper_with_a_person(&mut runtime, folder.path()).await;
-
-        let (propose, _held) = proposal("temperature", "0.2");
-        let asker = keeper.clone();
-        let asked = tokio::spawn(async move { asker.ask(propose).await });
-        questions.recv().await.expect("the person is asked");
-        person.send(Press(Answer::No)).await;
-        let outcome = asked.await.expect("joined").expect("answered");
-        assert_eq!(outcome_text(&outcome), DECLINED);
-        assert_eq!(temperature_of(&keeper).await, "0.7");
-
-        let (again, _held) = proposal("temperature", "0.2");
-        let outcome = keeper.ask(again).await.expect("answered");
-        assert_eq!(outcome_text(&outcome), DECLINED_ALREADY);
-        assert!(questions.try_recv().is_err(), "nobody was asked");
-
-        // Another value is another proposal, once.
-        let (other, _other_held) = proposal("temperature", "0.3");
-        let asker = keeper.clone();
-        let asked = tokio::spawn(async move { asker.ask(other).await });
-        questions.recv().await.expect("asked about the other value");
-        person.send(Press(Answer::No)).await;
-        asked.await.expect("joined").expect("answered");
-
-        // After two noes no value for that setting is put to them, and
-        // another setting still is.
-        for value in ["0.21", "0.22", "1"] {
-            let (next, _held) = proposal("temperature", value);
-            let outcome = keeper.ask(next).await.expect("answered");
-            assert_eq!(outcome_text(&outcome), DECLINED_TWICE);
-        }
-        assert!(questions.try_recv().is_err(), "nobody was asked");
-        let (elsewhere, _elsewhere_held) = proposal("provider", "other");
-        let asker = keeper.clone();
-        let asked = tokio::spawn(async move { asker.ask(elsewhere).await });
-        questions.recv().await.expect("asked about another setting");
-        person.send(Press(Answer::No)).await;
-        asked.await.expect("joined").expect("answered");
-
-        keeper.send(PersonSpoke).await;
-        let (again, _held) = proposal("temperature", "0.2");
-        let asker = keeper.clone();
-        let asked = tokio::spawn(async move { asker.ask(again).await });
-        questions
-            .recv()
-            .await
-            .expect("asked again once they have spoken");
-        person.send(Press(Answer::Yes)).await;
-        let outcome = asked.await.expect("joined").expect("answered");
-        assert!(matches!(outcome, Outcome::Changed(_)), "{outcome:?}");
-        runtime.shutdown_all().await.expect("a clean shutdown");
-    }
-
-    /// Every command the model can be given for the person is one the
-    /// chat takes as typed: read by the chat's own parser and judged the
-    /// way the keeper judges a typed change, none is turned away for want
-    /// of `--save` or for carrying it.
-    #[test]
-    fn every_command_given_for_the_person_is_one_the_chat_takes() {
-        use super::super::propose::Refusal;
-        use super::super::Kind;
-        use crate::cli::chat_ui::settings_view::{parse, Ask};
-
-        let sheet = sheet_of(FILE, Some(&running()));
-        let mut saved = Vec::new();
-        for entry in &sheet.entries {
-            let mut values: Vec<String> = match &entry.kind {
-                Kind::Choice(choices) => choices.iter().map(|c| c.value.clone()).collect(),
-                Kind::Whole { least, most } => vec![least.to_string(), most.to_string()],
-                Kind::Decimal { least, most } => vec![least.to_string(), most.to_string()],
-                Kind::Dollars => vec!["0.5".to_string(), "5000".to_string()],
-                Kind::Price => vec!["3/15".to_string(), "0/0.075".to_string()],
-                Kind::Text | Kind::Fixed(_) => vec!["something".to_string()],
-            };
-            values.extend(["default", "on", "off", "none"].map(String::from));
-            for value in values {
-                let told = for_the_person(Some(&sheet), Some(entry.id), entry.word, &value);
-                let command = told.split('`').nth(1).expect("a command in backticks");
-                let Some(arguments) = command.strip_prefix("/settings ") else {
-                    assert!(command.starts_with("/model "), "{command}");
-                    continue;
-                };
-                let Ask::Change(change) = parse(arguments) else {
-                    panic!("`{command}` does not read as a change");
-                };
-                assert_eq!((change.named.as_str(), &change.value), (entry.word, &value));
-                let keep = change
-                    .keep
-                    .unwrap_or_else(|| sheet.keeps(&change.named, &change.value));
-                let judged = sheet.propose(&change.named, &change.value, keep);
-                assert!(
-                    !matches!(judged, Err(Refusal::NeedsSaving { .. })),
-                    "`{command}` is turned away: {}",
-                    judged
-                        .err()
-                        .map(|refusal| refusal.said())
-                        .unwrap_or_default()
-                );
-                if change.keep == Some(Keep::Saved) {
-                    // `--save` is there only where the chat would have
-                    // asked for it.
-                    assert!(
-                        matches!(
-                            sheet.propose(&change.named, &change.value, Keep::ThisChat),
-                            Err(Refusal::NeedsSaving { .. })
-                        ),
-                        "`{command}` needs no --save"
-                    );
-                    saved.push(command.to_string());
-                }
-            }
-        }
-        // The sandbox is read when a chat starts, and turning it off takes
-        // away something that holds the model back. Where there is none
-        // unless the file sets one up, there is nothing to turn off.
-        assert_eq!(
-            saved.contains(&"/settings sandbox off --save".to_string()),
-            crate::safe_defaults::SANDBOX_BY_DEFAULT,
-            "{saved:?}"
-        );
-        // With nothing to save to, `--save` is no way out.
-        let told = for_the_person(None, Some(Id::Sandbox), "sandbox", "off");
-        assert!(told.contains("`/settings sandbox off`"), "{told}");
-    }
-
-    fn outcome_text(outcome: &Outcome) -> &str {
-        match outcome {
-            Outcome::Refused(why) => why,
-            other => panic!("refused: {other:?}"),
-        }
-    }
-
-    /// What holds the model back, what its work costs and where the chat
-    /// is sent are the person's. No question is shown for them, and the
-    /// model is told the command the person would type.
-    #[tokio::test]
-    async fn what_is_the_persons_is_refused_without_a_question() {
-        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let folder = tempfile::tempdir().expect("a folder");
-        let (keeper, _person, mut questions, file) =
-            keeper_with_a_person(&mut runtime, folder.path()).await;
-        let before = std::fs::read_to_string(&file).expect("the file");
-
-        for (named, value, command) in [
-            ("approval", "deny", "/settings approval deny"),
-            ("approval", "ask", "/settings approval ask"),
-            ("sandbox", "off", "/settings sandbox off"),
-            ("cap", "500", "/settings cap 500"),
-            ("rounds", "900", "/settings rounds 900"),
-            ("context", "64000", "/settings context 64000"),
-            ("provider", "claude", "/model claude"),
-        ] {
-            let (propose, _held) = proposal(named, value);
-            let outcome = keeper.ask(propose).await.expect("answered");
-            let why = outcome_text(&outcome);
-            assert!(
-                why.contains("Only the person can change this"),
-                "{named}: {why}"
-            );
-            assert!(why.contains(command), "{named}: {why}");
-            assert!(!why.contains("word"), "{named}: {why}");
-        }
-        assert!(questions.try_recv().is_err(), "nobody was asked");
-        assert_eq!(std::fs::read_to_string(&file).expect("the file"), before);
-
-        // A local provider among those configured is asked about, and is
-        // not offered as the default.
-        let (propose, _held) = proposal("provider", "other");
-        let asker = keeper.clone();
-        let asked = tokio::spawn(async move { asker.ask(propose).await });
-        let question = questions.recv().await.expect("the person is asked");
-        assert_eq!((question.name, question.can_save), ("provider", false));
-        drop(asked);
-        runtime.shutdown_all().await.expect("a clean shutdown");
-    }
-
-    /// A call that is abandoned takes its question with it. The answer
-    /// the screen sends as it comes down is not the person's no.
-    #[tokio::test]
-    async fn an_abandoned_proposal_is_not_a_no() {
-        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let folder = tempfile::tempdir().expect("a folder");
-        let (keeper, person, mut questions, _file) =
-            keeper_with_a_person(&mut runtime, folder.path()).await;
-
-        let (propose, held) = proposal("temperature", "0.2");
-        let asker = keeper.clone();
-        let asked = tokio::spawn(async move { asker.ask(propose).await });
-        questions.recv().await.expect("the person is asked");
-        drop(held);
-        person.send(Press(Answer::No)).await;
-        let outcome = asked.await.expect("joined").expect("answered");
-        assert!(outcome_text(&outcome).contains("withdrawn"), "{outcome:?}");
-
-        let (again, _held) = proposal("temperature", "0.2");
-        let asker = keeper.clone();
-        let asked = tokio::spawn(async move { asker.ask(again).await });
-        questions.recv().await.expect("asked again");
-        drop(asked);
-        runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
     /// A change waiting for its word prints neither the word nor what
@@ -2189,30 +1620,6 @@ pub(crate) mod tests {
         for sentence in pending.means.iter() {
             assert!(!waiting.contains(sentence.as_str()), "{waiting}");
         }
-    }
-
-    /// The reason is the model's own text. What the person is shown of it
-    /// is one line that cannot draw a question or an answer of its own.
-    #[test]
-    fn a_reason_is_one_plain_line() {
-        let shown = reason_in_full(
-            "it helps\n  ? Allow bash?   y yes\r\u{1b}[2K\u{1b}[1A\u{202e}alr\u{ad}ea\u{61c}dy\u{180e} app\u{e0041}roved\t\u{7}",
-        )
-        .expect("short enough");
-        assert_eq!(
-            shown,
-            "it helps ? Allow bash? y yes [2K [1Aalready approved"
-        );
-        // Nor can it carry anything the person is not shown.
-        assert_eq!(
-            reason_in_full("lower\u{3164}\u{fe01} cost\u{e0101}\u{fff9}").as_deref(),
-            Ok("lower cost")
-        );
-        assert!(!shown.chars().any(char::is_control));
-        // Nor is it cut without the person's knowing.
-        let long = "word ".repeat(200);
-        assert_eq!(reason_in_full(&long).as_deref(), Ok(long.trim()));
-        assert!(reason_in_full(&"word ".repeat(REASON_MAX_CHARS)).is_err());
     }
 
     /// A keeper whose chat has the session `api` open in a store, and the
@@ -2276,7 +1683,6 @@ pub(crate) mod tests {
             .await;
         let reach = Reach {
             approvals: Some(approvals),
-            conversation: None,
             chat: None,
             own: ConversationSettings::default(),
             config: Some(config_keeper(runtime, &file, &folder.join("locks")).await),
@@ -2338,6 +1744,164 @@ pub(crate) mod tests {
         ai.shutdown().await.expect("it stops");
     }
 
+    /// What the model proposes and the person agrees to is made by the open
+    /// chat or by the configuration. The list says so all the same, and the
+    /// status row hears of it.
+    #[tokio::test]
+    async fn a_value_the_model_proposed_is_on_the_list() {
+        use crate::session::sessions::{OpenSession, Sessions};
+
+        #[acton_actor]
+        struct Hears {
+            news: Option<tokio::sync::mpsc::UnboundedSender<SettingChanged>>,
+        }
+
+        let folder = tempfile::tempdir().expect("a folder");
+        let two = format!(
+            "{PICKING}[providers.other]\ntype = \"openai-compatible\"\nmodel = \"larger\"\n\
+             base_url = \"http://127.0.0.1:2/v1\"\n"
+        );
+        let (keeper, ai, file) = keeper_of_a_runtime(folder.path(), &two).await;
+        let conversation = ai.conversation().build().await;
+        let sessions = Sessions::start(&ai).await;
+        let chat = OpenSession::new(&ai, &conversation).ask(&sessions).await;
+        let chat = chat.expect("a session");
+        keeper.send(AttachChat { chat: chat.clone() }).await;
+        let (news, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        let mut hears = ai.runtime().clone().new_actor::<Hears>();
+        hears.model.news = Some(news);
+        hears.mutate_on_sync::<SettingChanged>(|actor, ctx| {
+            if let Some(news) = &actor.model.news {
+                let _ = news.send(ctx.message().clone());
+            }
+        });
+        hears.handle().subscribe::<SettingChanged>().await;
+        let hears = hears.start().await;
+        let source_of = |sheet: &Sheet, id| {
+            let row = sheet.entry(id).expect("listed");
+            (row.shown.clone(), row.source.shown())
+        };
+
+        // Saved as the default. The chat holds nothing of its own for it.
+        let effort = ["providers", "local", "reasoning_effort"].map(String::from);
+        let high = SettingChange::set(effort.to_vec(), "high");
+        let config = ai.config_keeper();
+        let made = config.ask(ChangeSettings::saved([high], Caller::Model));
+        let made = made.await.expect("it answers");
+        assert!(matches!(made, SettingsOutcome::Changed { .. }), "{made:?}");
+        let told = heard.recv().await.expect("it is announced");
+        assert_eq!(told.key, "providers.local.reasoning_effort");
+        assert_eq!(
+            (told.value.as_deref(), told.in_effect),
+            (Some("high"), true)
+        );
+        let sheet = keeper.ask(Look).await.expect("the keeper answers");
+        assert_eq!(
+            source_of(&sheet, Id::Effort),
+            ("high".to_string(), "config file".to_string())
+        );
+        assert!(written(&file).contains("reasoning_effort = \"high\""));
+
+        // Taken by the chat, for itself.
+        let running = chat.running().await.expect("it runs");
+        let to = ConversationChoice::provider(&ai.provider_info("other").expect("there"));
+        for choice in [to, ConversationChoice::Temperature(Some(0.2))] {
+            let made = running.ask(ChooseForConversation::new(choice)).await;
+            assert_eq!(
+                made.expect("it answers"),
+                ChoiceMade::UntilClosed { why: None }
+            );
+        }
+        let told = heard.recv().await.expect("the move is announced");
+        assert_eq!(
+            (told.key.as_str(), told.value.as_deref()),
+            ("default_provider", Some("other"))
+        );
+        let told = heard.recv().await.expect("so is the temperature");
+        assert_eq!(
+            (told.key.as_str(), told.value.as_deref()),
+            ("providers.other.temperature", Some("0.2"))
+        );
+        let sheet = keeper.ask(Look).await.expect("the keeper answers");
+        assert_eq!(source_of(&sheet, Id::Provider).0, "other");
+        assert_eq!(source_of(&sheet, Id::Model).0, "larger");
+        assert_eq!(
+            source_of(&sheet, Id::Temperature),
+            ("0.2".to_string(), "this session".to_string())
+        );
+
+        // What the person changes here is announced once, by this keeper.
+        let warmer = ask(&keeper, change("temperature", "0.9", Keep::ThisChat)).await;
+        assert!(matches!(warmer, Outcome::Changed(_)), "{warmer:?}");
+        let told = heard.recv().await.expect("announced");
+        assert_eq!(told.value.as_deref(), Some("0.9"));
+        keeper.ask(Look).await.expect("the keeper answers");
+        hears.stop().await.expect("it stops");
+        assert!(heard.recv().await.is_none(), "and not twice");
+        ai.shutdown().await.expect("it stops");
+    }
+
+    /// A choice the open chat refuses is not listed as made: the row, the
+    /// provider's own rows and what the chat keeps are as they were. One that
+    /// was saved is in the file, so it waits for the next chat.
+    #[tokio::test]
+    async fn a_choice_the_open_chat_refuses_is_taken_back_from_the_list() {
+        use crate::session::sessions::{OpenSession, Sessions};
+
+        // The list knows of `claude`, and the runtime of the chat does not.
+        let alone = "default_provider = \"local\"\n[providers.local]\n\
+                     type = \"openai-compatible\"\nmodel = \"gemma\"\n\
+                     base_url = \"http://127.0.0.1:1/v1\"\n";
+        let ai = crate::facade::ActonAI::builder()
+            .app_name("keeper-of-a-refusing-chat")
+            .apply_config(crate::config::from_str(alone).expect("a configuration"))
+            .expect("it applies")
+            .launch()
+            .await
+            .expect("it launches");
+        let conversation = ai.conversation().build().await;
+        let sessions = Sessions::start(&ai).await;
+        let chat = OpenSession::new(&ai, &conversation)
+            .ask(&sessions)
+            .await
+            .expect("a session");
+        let folder = tempfile::tempdir().expect("a folder");
+        let mut runtime = ai.runtime().clone();
+        let (keeper, _store) = keeper_of_a_session(&mut runtime, folder.path(), "api").await;
+        keeper.send(AttachChat { chat }).await;
+        let before = keeper.ask(Look).await.expect("the keeper answers");
+
+        for keep in [Keep::ThisChat, Keep::Saved] {
+            let asked = ask(&keeper, change("provider", "claude", keep)).await;
+            let made = match asked {
+                Outcome::Pending(Pending { ticket, .. }) => {
+                    keeper.ask(Confirm { ticket }).await.expect("it answers")
+                }
+                made => made,
+            };
+
+            let mut after = keeper.ask(Look).await.expect("the keeper answers");
+            let row = after.entries.iter_mut().find(|row| row.id == Id::Provider);
+            let next = row.expect("listed").next.take();
+            assert_eq!(after.entries, before.entries, "{keep:?}");
+            assert_eq!(after.context.provider, "local");
+            match (keep, made) {
+                (Keep::ThisChat, Outcome::Refused(why)) => {
+                    assert!(why.starts_with("This chat did not take it"), "{why}");
+                    assert_eq!(next, None);
+                }
+                (Keep::Saved, Outcome::Changed(changed)) => {
+                    assert!(!changed.in_effect && !changed.remembered, "{changed:?}");
+                    let note = changed.note.unwrap_or_default();
+                    assert!(note.starts_with("This chat did not take it"), "{note}");
+                    assert_eq!(next.as_deref(), Some("claude"));
+                }
+                (_, made) => panic!("{keep:?}: {made:?}"),
+            }
+        }
+        ai.shutdown().await.expect("it stops");
+    }
+
     async fn kept_by(store: &ActorHandle) -> Option<String> {
         store
             .ask(crate::memory::LoadSessionSettings {
@@ -2358,7 +1922,6 @@ pub(crate) mod tests {
         chat.signed_in = Some(false);
         let reach = Reach {
             approvals: None,
-            conversation: None,
             chat: None,
             own: ConversationSettings::default(),
             config: None,
@@ -2720,7 +2283,6 @@ pub(crate) mod tests {
         sheet.file.clone_from(&file);
         let reach = Reach {
             approvals: None,
-            conversation: None,
             chat: None,
             own: ConversationSettings::default(),
             config: Some(config_keeper(&mut runtime, &file, &folder.path().join("locks")).await),
@@ -3487,35 +3049,6 @@ api_key = "sk-ant-not-a-real-key"
         };
         assert!(why.contains("PROVIDER/MODEL"), "{why}");
         assert_eq!(written(&file), capped);
-        ai.shutdown().await.expect("a clean shutdown");
-    }
-
-    /// The model behind the chat cannot have one added: its proposals are
-    /// for what is configured.
-    #[tokio::test]
-    async fn a_models_proposal_adds_no_model() {
-        let folder = tempfile::tempdir().expect("a folder");
-        let (keeper, ai, file) = keeper_of_a_runtime(folder.path(), PICKING).await;
-        let (_open, leash) = watch::channel(());
-        // Its person would be asked if it got that far. This handle is
-        // enough for the keeper to think there is one.
-        keeper
-            .send(Staffed {
-                person: keeper.clone(),
-            })
-            .await;
-        let outcome = keeper
-            .ask(Propose {
-                named: "provider".to_string(),
-                value: "local/qwen".to_string(),
-                reason: "it is faster".to_string(),
-                leash,
-            })
-            .await
-            .expect("an answer");
-        assert!(matches!(outcome, Outcome::Refused(_)), "{outcome:?}");
-        assert!(!ai.has_provider("local/qwen"));
-        assert_eq!(written(&file), PICKING);
         ai.shutdown().await.expect("a clean shutdown");
     }
 }

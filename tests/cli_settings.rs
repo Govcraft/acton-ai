@@ -781,7 +781,12 @@ mod in_a_chat {
         .expect("config is written");
 
         let named_text = named.to_str().expect("a path that is text").to_string();
-        let drawn = played_with(dir.path(), STEPS, &["--config", &named_text]).await;
+        let drawn = played_with(
+            dir.path(),
+            STEPS,
+            &["--config", &named_text, "--approval", "deny"],
+        )
+        .await;
 
         let requests = server.requests();
         assert_eq!(requests.len(), 2, "{drawn}");
@@ -796,6 +801,7 @@ mod in_a_chat {
             .unwrap_or_else(|| panic!("the tool answered: {drawn}"));
         assert!(told.contains("team.toml"), "{told}");
         assert!(!told.contains("decoy"), "{told}");
+        assert!(told.contains("refuses changes"), "the flag counts: {told}");
         assert!(!told.contains("sk-test-not-to-be-shown"), "{told}");
         assert!(told.contains("/settings NAME VALUE"), "{told}");
         // The person answered no question: the steps hold none, and the

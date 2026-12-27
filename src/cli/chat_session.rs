@@ -15,14 +15,11 @@ use crate::cli::project::Project;
 use crate::clock::TimeSource;
 use crate::memory::{
     ClaimSession, DeleteSession, InitMemoryStore, ListSessions, MemoryStore, PersistenceConfig,
-    PersistenceErrorKind, ResolveSession, SaveSessionTurn, SessionClaim, SessionInfo, TouchSession,
+    ResolveSession, SessionClaim, SessionInfo, TouchSession,
 };
-use crate::secrets::Secrets;
 pub(crate) use crate::session::open::STORE_REPLY;
 use crate::session::open::{OpenChat, OpenError, OpenErrorKind, OpenedChat};
-use crate::session::row::{self, LastExchange, Row};
-use crate::session::turn::Added;
-use crate::types::ConversationId;
+use crate::session::row::Row;
 use acton_reactive::prelude::*;
 use std::sync::Arc;
 
@@ -206,62 +203,6 @@ pub(crate) async fn list(store: &ActorHandle) -> Result<Vec<SessionInfo>, CliErr
     Ok(listed.result?)
 }
 
-/// Saves one turn of a session: what was sent, the summaries the turn made
-/// and what came back, all together, and marks the session active.
-///
-/// Every text of the turn is saved without the provider keys and sign-in
-/// tokens in `secrets`. What the person's own
-/// command printed is in what was sent, and a model can repeat a key it was
-/// shown, so it does not matter whether the turn used a tool.
-///
-/// # Errors
-///
-/// When the store does not answer or cannot save the turn. Nothing of the
-/// turn is kept then.
-pub(crate) async fn save_turn(
-    store: &ActorHandle,
-    session: &str,
-    conversation: &ConversationId,
-    added: Added,
-    secrets: &Secrets,
-) -> Result<(), CliError> {
-    let turn = added
-        .cleaned(secrets)
-        .into_session_turn(session, conversation.clone());
-    let save = || store.ask_with_timeout(SaveSessionTurn { turn: turn.clone() }, STORE_REPLY);
-    let failed = match save().await {
-        Ok(answer) => {
-            answer.result?;
-            return Ok(());
-        }
-        Err(error) => error,
-    };
-    if turn.position.is_none() {
-        return Err(unanswered("save the turn", &failed));
-    }
-    // It may have been saved all the same. The turn is for one place in the
-    // conversation, so it can be sent again: the store then saves it, or
-    // says that it already stands there.
-    let again = save()
-        .await
-        .map_err(|error| unanswered("save the turn", &error))?;
-    match again.result {
-        Err(error)
-            if matches!(
-                error.kind(),
-                PersistenceErrorKind::TurnOutOfPlace { expected, found }
-                    if *found == expected + turn.rows()
-            ) =>
-        {
-            Ok(())
-        }
-        result => {
-            result?;
-            Ok(())
-        }
-    }
-}
-
 /// Marks a session active now, on the runtime's own timeline.
 ///
 /// # Errors
@@ -350,24 +291,6 @@ fn not_opened(error: OpenError) -> CliError {
 /// When it cannot be read.
 pub(crate) async fn rows(opened: &OpenedChat, store: &ActorHandle) -> Result<Arc<[Row]>, CliError> {
     opened.rows(store).await.map_err(not_opened)
-}
-
-/// Where the opened chat stopped the last time. A chat that cannot be read
-/// for this opens all the same, without it.
-pub(crate) async fn last_exchange(
-    opened: &OpenedChat,
-    store: &ActorHandle,
-) -> Option<LastExchange> {
-    if opened.created {
-        return None;
-    }
-    match opened.rows(store).await {
-        Ok(rows) => row::last_exchange(&rows),
-        Err(error) => {
-            tracing::warn!(%error, "the end of the saved chat could not be read");
-            None
-        }
-    }
 }
 
 /// What to say, in one line, when a plain `chat` did not open the chat a
@@ -464,145 +387,13 @@ pub(crate) fn earlier_chat_note(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::CreateSession;
-    use crate::messages::Message;
-    use crate::types::AgentId;
+    use crate::types::{AgentId, ConversationId};
 
     fn named(name: &str, create_if_missing: bool) -> SessionChoice {
         SessionChoice::Named {
             name: name.to_string(),
             create_if_missing,
         }
-    }
-
-    /// A store in memory, ready to be asked.
-    async fn a_store(runtime: &mut ActorRuntime) -> ActorHandle {
-        let store = MemoryStore::spawn(runtime).await;
-        store
-            .send(InitMemoryStore {
-                config: PersistenceConfig::in_memory(),
-            })
-            .await;
-        // An answered request proves the store has its connection: the
-        // message that brings it is behind the one that asks for it.
-        store
-            .ask(crate::memory::ListConversations {
-                agent_id: AgentId::new(),
-            })
-            .await
-            .expect("the store answers once it is ready");
-        store
-    }
-
-    /// A store that saves the first turn it is sent and is not heard.
-    #[acton_actor]
-    struct Unheard {
-        sent: usize,
-    }
-
-    #[tokio::test]
-    async fn a_turn_whose_answer_was_lost_is_not_saved_twice_and_is_no_failure() {
-        use crate::actor_host::ActorHost;
-        use crate::memory::{PersistenceError, SessionTurnSaved};
-        use crate::session::turn::{Attempt, Saved};
-
-        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        // How many rows the store says it holds when it is asked again.
-        for (found, is_saved) in [(7, true), (6, false)] {
-            let mut store = runtime.new_actor::<Unheard>();
-            store.mutate_on::<SaveSessionTurn>(move |actor, envelope| {
-                actor.model.sent += 1;
-                if actor.model.sent == 1 {
-                    return Reply::ready();
-                }
-                let reply = envelope.reply_envelope();
-                let result = Err(PersistenceError::turn_out_of_place(5, found));
-                Reply::pending(async move { reply.send(SessionTurnSaved { result }).await })
-            });
-            let store = store.start().await;
-            let turn = [Message::user("one"), Message::assistant("First.")];
-            let added = Saved::default()
-                .at(5)
-                .added(&turn, &[], Attempt::First, &[]);
-            let saved = save_turn(
-                &store,
-                "api",
-                &ConversationId::new(),
-                added,
-                &Secrets::default(),
-            )
-            .await;
-            assert_eq!(saved.is_ok(), is_saved, "{saved:?}");
-        }
-        runtime.shutdown_all().await.expect("a clean shutdown");
-    }
-
-    /// A summary repeats what was said word for word, so it can hold a key
-    /// that an earlier message brought in.
-    #[tokio::test]
-    async fn a_key_is_taken_out_of_the_summary_that_is_saved_with_a_turn() {
-        use crate::actor_host::ActorHost;
-        use crate::memory::{CompactionOutcome, CompactionRecord};
-        use crate::session::turn::{Attempt, Saved};
-
-        const KEY: &str = "sk-made-up-0123456789abcdef";
-
-        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let store = a_store(&mut runtime).await;
-        let conversation = store
-            .ask(CreateSession {
-                name: "api".to_string(),
-                agent_id: AgentId::new(),
-                system_prompt: None,
-                metadata: None,
-                project: None,
-                conversation: None,
-            })
-            .await
-            .expect("the store answers")
-            .result
-            .expect("created");
-        let turn = |asked: &str, answered: &str, summaries: &[CompactionRecord]| {
-            Saved::default().added(
-                &[Message::user(asked), Message::assistant(answered)],
-                &[],
-                Attempt::First,
-                summaries,
-            )
-        };
-        let secrets = Secrets::new([KEY]);
-        let first = turn("one", "First.", &[]);
-        save_turn(&store, "api", &conversation, first, &secrets)
-            .await
-            .expect("saved");
-        let summary = CompactionRecord {
-            summary: format!("They set the key {KEY}."),
-            outcome: CompactionOutcome {
-                messages_before: 3,
-                messages_after: 2,
-                tokens_before: 30,
-                tokens_after: 20,
-                messages_elided: 2,
-            },
-            elided_prefix_len: 2,
-        };
-        let second = turn("two", "Second.", &[summary]);
-        save_turn(&store, "api", &conversation, second, &secrets)
-            .await
-            .expect("saved");
-
-        let read_back = store
-            .ask(crate::memory::LoadConversationHistory {
-                conversation_id: conversation,
-            })
-            .await
-            .expect("the store answers")
-            .result
-            .expect("loads");
-        let text: String = read_back.iter().map(Message::text).collect();
-        assert!(text.contains("They set the key [redacted]."), "{text}");
-        assert!(!text.contains(KEY), "{text}");
-        runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
     #[test]

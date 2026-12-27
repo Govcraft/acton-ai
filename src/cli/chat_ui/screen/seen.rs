@@ -13,6 +13,7 @@ use crate::cli::chat_ui::agents_md;
 use crate::cli::chat_ui::receipt::{Brief, Plans, Spends};
 use crate::cli::chat_ui::turn_news::Drawn;
 use crate::cli::project_memory;
+use crate::config::tool::ProposeSetting;
 use crate::session::note::Ending as AnswerEnding;
 use crate::session::row::{Answer, Row, RowId, What};
 use crate::session::view::{RunningTurn, Step, View, Without};
@@ -34,6 +35,8 @@ pub(super) struct Chat {
     errand: Option<RowId>,
     /// The questions about calls that were put to the person.
     asked: Vec<u64>,
+    /// The changes the model proposes that were put to them.
+    proposed: Arc<[ProposeSetting]>,
     /// The turn whose missing companions were spoken of.
     went_without: Option<RowId>,
     /// What there is to say of the pictures of a message, until it is drawn.
@@ -125,6 +128,25 @@ pub(crate) enum Happened {
     },
     /// That is over. Whether the person had stopped it.
     ErrandOver(bool),
+}
+
+/// What the person is told that the turn has to do without.
+pub(crate) fn went_without(view: &View) -> impl Iterator<Item = String> + '_ {
+    view.went_without.iter().filter_map(|without| {
+        Some(match without {
+            Without::KeptFiles(why) => format!(
+                "The files this turn changes are not kept as they were: {}",
+                super::on_one_line(why)
+            ),
+            Without::Instructions(why) => agents_md::not_looked_at(why),
+            Without::MemoryNews(why) => format!(
+                "Memory could not be checked for changes: {}",
+                super::on_one_line(why)
+            ),
+            // Said when the turn is over.
+            Without::Record(_) => return None,
+        })
+    })
 }
 
 impl Screen {
@@ -369,21 +391,7 @@ impl Screen {
             return;
         }
         self.chat.went_without = Some(row.clone());
-        let lines = view.went_without.iter().filter_map(|without| {
-            Some(match without {
-                Without::KeptFiles(why) => format!(
-                    "The files this turn changes are not kept as they were: {}",
-                    super::on_one_line(why)
-                ),
-                Without::Instructions(why) => agents_md::not_looked_at(why),
-                Without::MemoryNews(why) => format!(
-                    "Memory could not be checked for changes: {}",
-                    super::on_one_line(why)
-                ),
-                // Said when the turn is over.
-                Without::Record(_) => return None,
-            })
-        });
+        let lines = went_without(view);
         let lines = lines.map(|said| Line::dim(format!("  {said}"))).collect();
         self.say(lines);
     }
@@ -421,6 +429,18 @@ impl Screen {
                 self.asked(call, now);
                 did.push(Happened::Asked(call.ticket));
             }
+        }
+        let open = &view.asked_settings;
+        let before = std::mem::replace(&mut self.chat.proposed, Arc::clone(open));
+        for gone in before.iter().filter(|one| !open.contains(one)) {
+            let ticket = self.proposals.iter().find(|(_, id)| *id == gone.id);
+            if let Some((ticket, _)) = ticket {
+                self.withdrawn(*ticket, now);
+            }
+        }
+        for proposal in open.iter().filter(|one| !before.contains(one)) {
+            let ticket = self.asked_setting(proposal, now);
+            did.push(Happened::Asked(ticket));
         }
     }
 

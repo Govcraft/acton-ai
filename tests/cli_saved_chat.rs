@@ -9,7 +9,7 @@ use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
 use tempfile::TempDir;
-use terminal::{on_a_terminal, Then};
+use terminal::{fill_the_disk, on_a_terminal, words, Then};
 
 const CTRL_D: Then = Then::Press(b"\x04");
 
@@ -36,22 +36,6 @@ fn chat(dir: &Path) -> tokio::process::Command {
         .env("ACTON_AI_CHAT_UI", "pinned")
         .kill_on_drop(true);
     chat
-}
-
-/// The words of `text`, without the codes that place and colour them.
-fn words(drawn: &str) -> String {
-    let mut words = String::new();
-    let mut rest = drawn.chars();
-    while let Some(one) = rest.next() {
-        if one != '\u{1b}' {
-            words.push(one);
-            continue;
-        }
-        if rest.next() == Some('[') {
-            let _ = rest.find(|end| ('@'..='~').contains(end));
-        }
-    }
-    words
 }
 
 #[tokio::test]
@@ -95,16 +79,6 @@ async fn a_stopped_answer_is_there_when_the_chat_is_opened_again_and_can_be_retr
     assert_eq!(sent.matches("count for me").count(), 1, "{sent}");
 }
 
-/// Has the chat's database refuse every message from here on.
-async fn fill_the_disk(dir: &Path) {
-    let database = libsql::Builder::new_local(dir.join("chats.db")).build();
-    let database = database.await.expect("the database is there");
-    let writes = database.connect().expect("it opens");
-    let refuse = "CREATE TRIGGER full BEFORE INSERT ON messages \
-                  BEGIN SELECT RAISE(ABORT, 'the disk is full'); END";
-    writes.execute(refuse, ()).await.expect("it is refused");
-}
-
 #[tokio::test]
 async fn a_chat_that_cannot_be_saved_stays_open_and_says_what_is_lost_on_leaving() {
     let server = MockServer::start(vec![
@@ -124,7 +98,7 @@ async fn a_chat_that_cannot_be_saved_stays_open_and_says_what_is_lost_on_leaving
         ],
     )
     .await;
-    fill_the_disk(dir.path()).await;
+    fill_the_disk(&dir.path().join("chats.db")).await;
 
     let drawn = on_a_terminal(
         chat(dir.path()),

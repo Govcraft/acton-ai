@@ -17,7 +17,7 @@ use super::agents_md::{self, FileQuestion, Said};
 use super::turn_news::News;
 use crate::approval::desk::Answer;
 use crate::approval::make_safe;
-use crate::cli::settings::keeper::SettingQuestion;
+use crate::config::tool::ProposeSetting;
 use crate::conversation::EXIT_CONVERSATION_TOOL;
 use crate::input::{Goes, MessageQueue};
 use crate::mention::{Looking, ReadPaste};
@@ -30,7 +30,7 @@ use crate::session::row::RowId;
 use crate::shell::{self, Ending, Shared};
 use crate::tools::builtins::{setup_hint, SetupHint, WEB_SEARCH_TOOL};
 use crate::tools::plan::{Plan, PlanStepStatus};
-use crate::types::TurnId;
+use crate::types::{ProposalId, TurnId};
 
 use super::composer::Composer;
 use super::markdown::{Markdown, Piece};
@@ -47,7 +47,7 @@ mod settings;
 
 pub(crate) use files::FILES_SHOWN;
 use files::{is_typing, FileList};
-pub(crate) use seen::{Happened, Latest, Over};
+pub(crate) use seen::{went_without, Happened, Latest, Over};
 
 /// How long what the person entered may take to reach the chat before it is
 /// shown as on its way.
@@ -172,6 +172,13 @@ pub(crate) enum Effect {
         /// What they wrote with a no.
         words: Option<String>,
     },
+    /// The person's answer to a change the model proposes to a setting.
+    AnswerSetting {
+        /// What the question is called on the screen.
+        ticket: u64,
+        id: ProposalId,
+        answer: Answer,
+    },
     /// What the person said about an instruction file.
     SaidOfFile { ticket: u64, said: Said },
     /// Something for the settings keeper.
@@ -257,9 +264,9 @@ struct Turn {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Finished<'a> {
     call: &'a str,
-    tool: &'a str,
-    success: bool,
-    summary: &'a str,
+    pub(super) tool: &'a str,
+    pub(super) success: bool,
+    pub(super) summary: &'a str,
     output: Option<&'a serde_json::Value>,
     refused: Option<&'a Refused>,
 }
@@ -279,7 +286,7 @@ impl<'a> From<&'a LLMStreamToolResult> for Finished<'a> {
 
 impl<'a> Finished<'a> {
     /// A call of the chat's own turn, with what came of it.
-    fn of(tool: &'a Tool, returned: &'a Returned) -> Self {
+    pub(super) fn of(tool: &'a Tool, returned: &'a Returned) -> Self {
         Self {
             call: &tool.call,
             tool: &tool.name,
@@ -433,6 +440,10 @@ pub(crate) struct Screen {
     /// says something itself.
     farewell: Option<String>,
     asking: VecDeque<Asking>,
+    /// The model's proposals among them, by their tickets.
+    proposals: Vec<(u64, ProposalId)>,
+    /// How many there have been.
+    proposed: u64,
     /// The line of the answer that is still arriving, as the model wrote
     /// it.
     partial: String,
@@ -521,6 +532,8 @@ impl Screen {
             plan: None,
             farewell: None,
             asking: VecDeque::new(),
+            proposals: Vec::new(),
+            proposed: 0,
             partial: String::new(),
             partial_rows: 0,
             markdown: Markdown::new(true),
@@ -1307,8 +1320,14 @@ impl Screen {
         });
     }
 
-    /// The model proposes a change to one of its own settings.
-    pub(crate) fn asked_setting(&mut self, question: &SettingQuestion, now: Instant) {
+    /// The model proposes a change to one of its own settings. Returns what
+    /// the question is called here.
+    pub(crate) fn asked_setting(&mut self, question: &ProposeSetting, now: Instant) -> u64 {
+        // Counted down from the top, so that no ticket is one of the
+        // approval desk's, which count up.
+        self.proposed += 1;
+        let ticket = u64::MAX - self.proposed;
+        self.proposals.push((ticket, question.id.clone()));
         // A question is not asked behind a cover.
         self.viewer = None;
         self.flush_partial();
@@ -1324,14 +1343,14 @@ impl Screen {
         self.print(Block::Tool, head.clone(), 6);
         let shown = question::proposal_rows(question, room);
         let called = question::WHOLE_PROPOSAL;
-        let opens = self.keep_whole(question.ticket, called, head, shown.whole);
+        let opens = self.keep_whole(ticket, called, head, shown.whole);
         for row in shown.rows {
             let mut line = Line::plain("      ");
             line.0.extend(row.0);
             self.print(Block::Tool, line, 8);
         }
         self.asking.push_back(Asking {
-            ticket: question.ticket,
+            ticket,
             call: String::new(),
             tool: question.name.to_string(),
             asked: now,
@@ -1344,6 +1363,7 @@ impl Screen {
             saying: false,
             aside: Composer::default(),
         });
+        ticket
     }
 
     /// The project's instruction file waits for the person to say whether
@@ -1412,11 +1432,7 @@ impl Screen {
             }
         }
         self.let_go_of_whole(ticket);
-        self.effects.push(Effect::Answer {
-            ticket,
-            answer: Answer::No,
-            words: None,
-        });
+        self.answered_with(ticket, Answer::No, None);
         if at == 0 {
             // The question changed under the person's hand. A key on its
             // way to the one that left must not answer the one that took
@@ -1474,11 +1490,7 @@ impl Screen {
             None => line.push(Tone::Dim, format!(" {said}")),
         }
         self.print(Block::Tool, line, 8);
-        self.effects.push(Effect::Answer {
-            ticket: asking.ticket,
-            answer,
-            words,
-        });
+        self.answered_with(asking.ticket, answer, words);
         // A proposal is not a call, and is not counted as one approved.
         if asking.about == About::Call && answer != Answer::No {
             self.approved += 1;
@@ -1496,6 +1508,23 @@ impl Screen {
             }
         }
         self.next_question(now, false);
+    }
+
+    /// Passes an answer on to whoever asked.
+    fn answered_with(&mut self, ticket: u64, answer: Answer, words: Option<String>) {
+        let of = self.proposals.iter().position(|(of, _)| *of == ticket);
+        self.effects.push(match of {
+            Some(at) => Effect::AnswerSetting {
+                ticket,
+                id: self.proposals.remove(at).1,
+                answer,
+            },
+            None => Effect::Answer {
+                ticket,
+                answer,
+                words,
+            },
+        });
     }
 
     /// Answers a question about a project's instruction file.
@@ -4529,18 +4558,21 @@ mod tests {
         assert_eq!(printed(&effects), ["      ✓ allowed"]);
     }
 
-    fn proposal(can_save: bool) -> (SettingQuestion, tokio::sync::watch::Sender<()>) {
-        let (held, leash) = tokio::sync::watch::channel(());
-        let question = SettingQuestion {
-            ticket: u64::MAX - 1,
+    pub(super) fn proposal(can_save: bool) -> ProposeSetting {
+        ProposeSetting {
+            id: ProposalId::new(),
+            setting: crate::config::tool::Proposable::Temperature,
             name: "temperature",
-            from: "0.7".to_string(),
-            to: "0.2".to_string(),
+            provider: Some("local".to_string()),
+            key: Vec::new(),
+            value_now: Some(toml::Value::Float(0.7)),
+            value: toml::Value::Float(0.2),
+            shown_now: "0.7".to_string(),
+            shown: "0.2".to_string(),
             reason: "steadier answers for this task".to_string(),
             can_save,
-            leash,
-        };
-        (question, held)
+            conversations_own: false,
+        }
     }
 
     /// A model's proposal is asked like a call and reads as what it is:
@@ -4550,7 +4582,7 @@ mod tests {
         let start = Instant::now();
         let mut screen = wide(100);
         screen.turn_began(None, start);
-        let (question, _held) = proposal(true);
+        let question = proposal(true);
         screen.asked_setting(&question, start);
         let lines = printed(&screen.take_effects());
         assert_eq!(
@@ -4574,10 +4606,10 @@ mod tests {
         assert!(screen.take_effects().is_empty(), "not before the silence");
         settle(&mut screen, start + Duration::from_secs(3));
         let effects = screen.take_effects();
-        assert!(effects.contains(&Effect::Answer {
+        assert!(effects.contains(&Effect::AnswerSetting {
             ticket: u64::MAX - 1,
+            id: question.id,
             answer: Answer::Always,
-            words: None,
         }));
         assert_eq!(printed(&effects), ["      ✓ yes, saved as the default"]);
         // A proposal is not a call the person approved.
@@ -4590,7 +4622,7 @@ mod tests {
     fn a_proposal_that_cannot_be_saved_has_two_answers() {
         let start = Instant::now();
         let mut screen = screen();
-        let (question, _held) = proposal(false);
+        let question = proposal(false);
         screen.asked_setting(&question, start);
         screen.take_effects();
         let row = shown(&screen, start)
@@ -4600,7 +4632,7 @@ mod tests {
         assert!(row.ends_with("y this chat   n no"), "{row}");
         // A narrow terminal keeps every key and shortens the words.
         let mut narrow = wide(60);
-        narrow.asked_setting(&proposal(true).0, start);
+        narrow.asked_setting(&proposal(true), start);
         let row = shown(&narrow, start)
             .into_iter()
             .find(|row| row.contains("Change temperature?"))
@@ -4614,10 +4646,10 @@ mod tests {
         screen.key(press(KeyCode::Char('n')), start + Duration::from_secs(4));
         settle(&mut screen, start + Duration::from_secs(5));
         let effects = screen.take_effects();
-        assert!(effects.contains(&Effect::Answer {
+        assert!(effects.contains(&Effect::AnswerSetting {
             ticket: u64::MAX - 1,
+            id: question.id,
             answer: Answer::No,
-            words: None,
         }));
         assert_eq!(printed(&effects), ["      ✗ no, nothing changes"]);
     }
@@ -4635,18 +4667,18 @@ mod tests {
         };
 
         // Longer than a row and short enough to read: all of it is there.
-        let (mut question, _held) = proposal(true);
+        let mut question = proposal(true);
         question.reason = words(30);
-        screen.asked_setting(&question, start);
+        let ticket = screen.asked_setting(&question, start);
         let lines = printed(&screen.take_effects());
         assert_eq!(lines[2], format!("      its reason: {}", words(30)));
         assert_eq!(lines.len(), 3);
-        screen.withdrawn(question.ticket, start);
+        screen.withdrawn(ticket, start);
         screen.take_effects();
 
-        let (mut question, _held) = proposal(false);
+        let mut question = proposal(false);
         question.reason = words(200);
-        screen.asked_setting(&question, start);
+        let ticket = screen.asked_setting(&question, start);
         let asked = printed(&screen.take_effects()).join("\n");
         assert!(asked.contains("word000") && asked.contains("word199"));
         assert!(!asked.contains("word100") && asked.contains("characters not shown"));
@@ -4673,10 +4705,10 @@ mod tests {
         assert!(screen.take_effects().is_empty() && screen.is_asking());
         screen.key(press(KeyCode::Char('n')), at(7));
         settle(&mut screen, at(8));
-        assert!(screen.take_effects().contains(&Effect::Answer {
-            ticket: question.ticket,
+        assert!(screen.take_effects().contains(&Effect::AnswerSetting {
+            ticket,
+            id: question.id,
             answer: Answer::No,
-            words: None,
         }));
         assert!(screen.kept.is_empty());
     }
@@ -4885,7 +4917,7 @@ mod tests {
         assert!(!screen.is_saying());
 
         let mut screen = super::tests::screen();
-        screen.asked_setting(&proposal(true).0, start);
+        screen.asked_setting(&proposal(true), start);
         screen.key(press(KeyCode::Tab), start + Duration::from_secs(5));
         assert!(!screen.is_saying());
     }
