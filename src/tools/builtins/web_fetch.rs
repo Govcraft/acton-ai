@@ -50,17 +50,25 @@ const DEFAULT_MAX_BODY_CHARS: usize = 20_000;
 
 /// Reduces an HTML document to the text a model can actually read.
 ///
-/// Drops `script` and `style` element *contents* outright — they are pure
-/// noise that routinely outweighs the prose — then removes tags, decodes the
-/// handful of entities that matter, and collapses the whitespace that markup
-/// leaves behind.
+/// Leaves out what a reader never sees, such as styles, scripts and
+/// comments: it is noise that routinely outweighs the prose. Then removes
+/// the tags, decodes the handful of entities that matter, and collapses the
+/// whitespace that markup leaves behind.
 ///
 /// This is deliberately a reducer, not a parser: it never has to round-trip
 /// or preserve structure, only to stop a page of markup from consuming a
 /// context window. Malformed input degrades to "slightly worse text".
 pub(super) fn html_to_text(html: &str) -> String {
-    html_to_text_without(html, &[])
+    text_without(&pieces(html), &[])
 }
+
+/// Elements whose content is not markup, so a tag or a comment in it is
+/// neither, and which no reader is shown. Each lasts to its closing tag,
+/// or to the end of the page.
+const UNSHOWN_RAW: [&str; 5] = ["script", "style", "iframe", "noembed", "noframes"];
+
+/// Elements no reader is shown the text of, whose content is markup.
+const UNSHOWN: [&str; 3] = ["head", "svg", "template"];
 
 /// Elements that surround a page's content and are not it: menus, the
 /// site's footer, side panels. A `header` is not among them, because the
@@ -88,125 +96,233 @@ fn main_text(html: &str) -> String {
 /// and not from the page as a whole.
 fn main_content(html: &str) -> (String, bool) {
     let enough = |text: &String| text.chars().count() >= MIN_MAIN_CHARS;
+    let page = pieces(html);
     let marked = ["main", "article"]
         .iter()
-        .filter_map(|tag| element_inner(html, tag))
-        .map(|part| html_to_text_without(part, &PAGE_CHROME))
+        .filter_map(|tag| element_inner(&page, tag))
+        .map(|part| text_without(part, &PAGE_CHROME))
         .find(enough);
     if let Some(text) = marked {
         return (text, true);
     }
-    let whole = Some(html_to_text_without(html, &PAGE_CHROME)).filter(enough);
-    (whole.unwrap_or_else(|| html_to_text(html)), false)
+    let whole = Some(text_without(&page, &PAGE_CHROME)).filter(enough);
+    (whole.unwrap_or_else(|| text_without(&page, &[])), false)
 }
 
-/// What lies between the first opening `tag` and the last closing one.
-fn element_inner<'a>(html: &'a str, tag: &str) -> Option<&'a str> {
-    // Lower-casing ASCII keeps every byte position.
-    let lowered = html.to_ascii_lowercase();
-    let opening = format!("<{tag}");
-    let mut from = 0;
-    let open = loop {
-        let at = lowered.get(from..)?.find(&opening)? + from;
-        if starts_with_tag(&html[at..], tag) {
-            break at;
-        }
-        from = at + opening.len();
-    };
-    let start = open + html[open..].find('>')? + 1;
-    let end = lowered.rfind(&format!("</{tag}"))?;
-    (end >= start).then(|| &html[start..end])
+/// A page in the order it is written, without its comments and without the
+/// content of [`UNSHOWN_RAW`] elements.
+#[derive(Debug, Clone, Copy)]
+enum Piece<'a> {
+    Text(&'a str),
+    /// An opening tag's name, and whether the tag closes itself.
+    Open(&'a str, bool),
+    /// A closing tag's name.
+    Close(&'a str),
 }
 
-/// [`html_to_text`] that also leaves out the elements named in `dropped`.
-fn html_to_text_without(html: &str, dropped: &[&str]) -> String {
-    let mut text = String::with_capacity(html.len() / 4);
+/// Reads `html` into its [`Piece`]s, in one pass.
+///
+/// Comments, styles and scripts go here, before anything looks for an
+/// element: a tag named in one of them is not a tag of the page.
+fn pieces(html: &str) -> Vec<Piece<'_>> {
+    // In XML an element without content closes itself, a script too. In
+    // HTML only one inside an `svg` does.
+    let xml = html
+        .trim_start_matches('\u{feff}')
+        .trim_start()
+        .starts_with("<?xml");
+    let mut svg_depth = 0_usize;
+    let mut found = Vec::new();
     let mut rest = html;
 
     while let Some(open) = rest.find('<') {
-        text.push_str(&rest[..open]);
+        if open > 0 {
+            found.push(Piece::Text(&rest[..open]));
+        }
         let after = &rest[open..];
+
+        if let Some(comment) = after.strip_prefix("<!--") {
+            rest = after_comment(comment);
+            continue;
+        }
 
         // `2 < 3` is arithmetic, not an element. Only a name character can
         // open a tag; anything else makes the '<' ordinary text, and treating
         // it as a tag would swallow the prose up to the next '>'.
-        if !after[1..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '/' || c == '!' || c == '?')
-        {
-            text.push('<');
+        let is_tag = after[1..].starts_with(|c: char| c.is_ascii_alphabetic() || "/!?".contains(c));
+        if !is_tag {
+            found.push(Piece::Text(&after[..1]));
             rest = &after[1..];
             continue;
         }
 
-        // Elements whose content is markup for machines, not prose.
-        let skipped = ["script", "style", "head", "svg"]
-            .iter()
-            .chain(dropped)
-            .find(|tag| starts_with_tag(after, tag))
-            .and_then(|tag| skip_element(after, tag));
+        let Some(end) = tag_end(after) else {
+            // An unterminated '<' is literal text, not a tag.
+            found.push(Piece::Text(after));
+            return found;
+        };
+        let tag = &after[1..end];
+        rest = &after[end + 1..];
 
-        if let Some(remainder) = skipped {
-            rest = remainder;
+        if let Some(closing) = tag.strip_prefix('/') {
+            let name = tag_name(closing);
+            if name.eq_ignore_ascii_case("svg") {
+                svg_depth = svg_depth.saturating_sub(1);
+            }
+            found.push(Piece::Close(name));
             continue;
         }
-
-        match after.find('>') {
-            Some(close) => {
-                // A block-level tag is a word boundary; without this, text
-                // either side of it runs together into one nonsense token.
-                if is_block_tag(&after[..close]) {
-                    text.push('\n');
-                }
-                rest = &after[close + 1..];
+        let name = tag_name(tag);
+        let closes_itself = tag.ends_with('/') && (xml || svg_depth > 0);
+        if is_one_of(name, &UNSHOWN_RAW) {
+            if !closes_itself {
+                rest = after_raw(rest, name);
             }
-            // An unterminated '<' is literal text, not a tag.
-            None => {
-                text.push_str(after);
-                rest = "";
+            continue;
+        }
+        if name.eq_ignore_ascii_case("svg") && !tag.ends_with('/') {
+            svg_depth += 1;
+        }
+        found.push(Piece::Open(name, tag.ends_with('/')));
+    }
+    if !rest.is_empty() {
+        found.push(Piece::Text(rest));
+    }
+    found
+}
+
+/// The name a tag starts with.
+fn tag_name(tag: &str) -> &str {
+    let end = tag.find(|c: char| c.is_whitespace() || c == '/');
+    &tag[..end.unwrap_or(tag.len())]
+}
+
+fn is_one_of(name: &str, names: &[&str]) -> bool {
+    names.iter().any(|other| name.eq_ignore_ascii_case(other))
+}
+
+/// Where the tag that `input` starts with ends: its first '>' outside a
+/// quoted value, such as the one in `class="[&>svg]:w-4"`.
+fn tag_end(input: &str) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        at += input[at..].find(['>', '='])?;
+        if input[at..].starts_with('>') {
+            return Some(at);
+        }
+        let value = input[at + 1..].trim_start();
+        at = input.len() - value.len();
+        if let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+            // A quote that is never closed is a slip and hides nothing.
+            if let Some(length) = value[1..].find(quote) {
+                at += length + 2;
             }
         }
     }
-    text.push_str(rest);
+}
+
+/// What follows a comment, given what follows its `<!--`. One that is never
+/// closed lasts to the end of the page.
+fn after_comment(comment: &str) -> &str {
+    // `<!-->` and `<!--->` are comments with nothing in them.
+    if let Some(rest) = comment
+        .strip_prefix('>')
+        .or_else(|| comment.strip_prefix("->"))
+    {
+        return rest;
+    }
+    let mut rest = comment;
+    while let Some(dashes) = rest.find("--") {
+        let after = &rest[dashes + 2..];
+        if let Some(after) = after.strip_prefix('>').or_else(|| after.strip_prefix("!>")) {
+            return after;
+        }
+        rest = &rest[dashes + 1..];
+    }
+    ""
+}
+
+/// What follows the closing tag of the [`UNSHOWN_RAW`] element `name`, given
+/// what follows its opening tag.
+fn after_raw<'a>(content: &'a str, name: &str) -> &'a str {
+    let mut rest = content;
+    while let Some(at) = rest.find("</") {
+        rest = &rest[at + 2..];
+        let closes = rest
+            .get(..name.len())
+            .is_some_and(|found| found.eq_ignore_ascii_case(name))
+            && rest[name.len()..].starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/');
+        if closes {
+            return rest.find('>').map_or("", |end| &rest[end + 1..]);
+        }
+    }
+    ""
+}
+
+/// What lies between the first opening `tag` and the last closing one.
+fn element_inner<'p, 'a>(page: &'p [Piece<'a>], tag: &str) -> Option<&'p [Piece<'a>]> {
+    let start = page.iter().position(
+        |piece| matches!(piece, Piece::Open(name, _) if name.eq_ignore_ascii_case(tag)),
+    )? + 1;
+    let end = page
+        .iter()
+        .rposition(|piece| matches!(piece, Piece::Close(name) if name.eq_ignore_ascii_case(tag)))?;
+    page.get(start..end)
+}
+
+/// The text of `page` without its [`UNSHOWN`] elements and the ones named in
+/// `dropped`. An element that is never closed stays: where it was meant to
+/// end is not known, and the rest of the page may be in it.
+fn text_without(page: &[Piece<'_>], dropped: &[&str]) -> String {
+    // Where each element to leave out ends, found by pairing its tags, so
+    // that one inside another of its kind does not end the outer one.
+    let unwanted: Vec<&str> = UNSHOWN.iter().chain(dropped).copied().collect();
+    let mut open: Vec<Vec<usize>> = vec![Vec::new(); unwanted.len()];
+    let mut ends: HashMap<usize, usize> = HashMap::new();
+    let which = |name: &str| {
+        unwanted
+            .iter()
+            .position(|tag| name.eq_ignore_ascii_case(tag))
+    };
+    for (at, piece) in page.iter().enumerate() {
+        match piece {
+            Piece::Open(name, false) => {
+                if let Some(kind) = which(name) {
+                    open[kind].push(at);
+                }
+            }
+            Piece::Close(name) => {
+                if let Some(start) = which(name).and_then(|kind| open[kind].pop()) {
+                    ends.insert(start, at);
+                }
+            }
+            Piece::Open(_, true) | Piece::Text(_) => {}
+        }
+    }
+
+    let mut text = String::new();
+    let mut at = 0;
+    while let Some(piece) = page.get(at) {
+        match piece {
+            Piece::Text(written) => text.push_str(written),
+            Piece::Open(name, _) | Piece::Close(name) => {
+                if let Some(end) = ends.get(&at) {
+                    at = *end;
+                } else if is_block(name) {
+                    // A block-level tag is a word boundary; without this, text
+                    // either side of it runs together into one nonsense token.
+                    text.push('\n');
+                }
+            }
+        }
+        at += 1;
+    }
 
     collapse_whitespace(&decode_entities(&text))
 }
 
-/// Whether `input` opens the named element.
-fn starts_with_tag(input: &str, tag: &str) -> bool {
-    input
-        .strip_prefix('<')
-        .map(str::trim_start)
-        .is_some_and(|rest| {
-            // `get`, not an index: the bytes after '<' can be any text, and
-            // cutting it inside a character such as '·' would panic.
-            rest.get(..tag.len())
-                .is_some_and(|name| name.eq_ignore_ascii_case(tag))
-                && rest[tag.len()..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_whitespace() || c == '>' || c == '/')
-        })
-}
-
-/// Skips past the closing tag of the element `input` opens, if there is one.
-fn skip_element<'a>(input: &'a str, tag: &str) -> Option<&'a str> {
-    let closing = format!("</{tag}");
-    let lowered = input.to_ascii_lowercase();
-    let close_start = lowered.find(&closing)?;
-    let close_end = input[close_start..].find('>')?;
-    Some(&input[close_start + close_end + 1..])
-}
-
-/// Whether a tag body names an element that implies a line break.
-fn is_block_tag(tag_body: &str) -> bool {
-    let name = tag_body
-        .trim_start_matches(['<', '/'])
-        .split([' ', '\t', '\n', '/', '>'])
-        .next()
-        .unwrap_or_default();
-
+/// Whether a tag's name implies a line break.
+fn is_block(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "p" | "br"
@@ -248,7 +364,7 @@ fn decode_entities(input: &str) -> String {
         let after = &rest[start..];
 
         // Entities are short; a distant ';' belongs to something else.
-        let Some(end) = after[..after.len().min(12)].find(';') else {
+        let Some(end) = after.bytes().take(12).position(|byte| byte == b';') else {
             out.push('&');
             rest = &after[1..];
             continue;
@@ -521,6 +637,14 @@ fn page_result(fetched: Fetched, start: usize, limit: usize) -> Value {
             "This is characters {start} to {end} of {total_chars}. You have read this page in \
              part: say so if you answer from it, or call again with start = {end} for more."
         ));
+    }
+    if size_truncated {
+        let missing = "The page is larger than this tool downloads, so its end is missing and \
+                       cannot be fetched. Say so if you answer from it.";
+        result["rest"] = json!(match result["rest"].as_str() {
+            Some(rest) => format!("{rest} {missing}"),
+            None => missing.to_string(),
+        });
     }
     if let Some(note) = nearly_empty {
         result["nearly_empty"] = json!(true);
@@ -880,6 +1004,20 @@ mod tests {
         assert!(text.contains("'quotes'"));
     }
 
+    /// The page of `std::vec::Vec` has an `&` a few bytes ahead of a
+    /// microscope, and looking for the entity's end cut that in two.
+    #[test]
+    fn html_to_text_survives_wide_characters_after_an_ampersand() {
+        assert_eq!(
+            html_to_text("a & bcdefghi🔬; &amp;🔬"),
+            "a & bcdefghi🔬; &🔬"
+        );
+        for before in 0..12 {
+            let text = format!("&{}🔬", "x".repeat(before));
+            assert_eq!(html_to_text(&text), text);
+        }
+    }
+
     #[test]
     fn html_to_text_leaves_a_bare_angle_bracket_alone() {
         let text = html_to_text("<p>2 < 3 is true</p>");
@@ -1041,6 +1179,99 @@ mod tests {
         ] {
             assert!(!text.contains(chrome), "{chrome} in {text}");
         }
+    }
+
+    /// A weather page named its `main` element in a comment of its own
+    /// styles. The content was taken from there on, so 17,000 of the 20,000
+    /// characters the model was given were styles, and the end of the
+    /// forecast was cut off.
+    #[test]
+    fn a_main_element_named_in_the_styles_is_not_the_pages_content() {
+        let styles = ".wind { color: red; } ".repeat(1_000);
+        let forecast = "Tuesday: rain, wind from the north. ".repeat(30);
+        for named in [
+            format!("<style>/* <main class=\"wrap\"> */ {styles}</style>"),
+            format!("<!-- <main> goes below --><style>{styles}</style>"),
+            format!("<script>draw('<main>'); // {styles}</script>"),
+        ] {
+            let page = format!(
+                "<html><head><title>Weather</title></head><body>{named}<nav>Home</nav>\
+                 <main class=\"wrap\"><h1>Forecast</h1><p>{forecast}</p></main></body></html>"
+            );
+
+            let result = page_result(fetched("text/html", page), 0, 20_000);
+
+            let body = result["body"].as_str().expect("text");
+            assert!(body.starts_with("Forecast"), "{}", &body[..80]);
+            assert!(!body.contains("wind {"), "{}", &body[..80]);
+            assert_eq!(result["read"], "whole");
+        }
+    }
+
+    /// None of this is shown to a reader, wherever it stands.
+    #[test]
+    fn what_a_reader_never_sees_is_left_out() {
+        for (html, text) in [
+            // In the body, in capitals, and with a tag inside.
+            ("<p>One</p><STYLE>a{}</Style ><p>two</p>", "One\n\ntwo"),
+            (
+                "<p>One</p><script>'<p>no</p>'</script><p>two</p>",
+                "One\n\ntwo",
+            ),
+            // Nested.
+            ("One <svg><svg>no</svg><text>no</text></svg>two", "One two"),
+            (
+                "One <template><template>no</template>no</template>two",
+                "One two",
+            ),
+            // Never closed: the rest of the page belongs to it.
+            ("<p>One</p><style>a{} <p>no</p>", "One"),
+            ("<p>One</p><script>no()", "One"),
+            ("<p>One</p><!-- <p>no</p>", "One"),
+            // A comment ends at its own end, not at the first bracket.
+            ("One <!-- <b>no</b> no -->two", "One two"),
+            ("One <!-->two<!--->, three", "One two, three"),
+            // A bracket in an attribute does not end the tag.
+            ("<div class=\"[&>svg]:w-4 no\">One</div>", "One"),
+            ("<div title='a > no' id=x>One</div>", "One"),
+        ] {
+            assert_eq!(html_to_text(html), text, "{html}");
+        }
+    }
+
+    /// What is only badly written must not take the page's text with it.
+    #[test]
+    fn a_careless_page_keeps_its_text() {
+        for (html, text) in [
+            ("<nav>Menu <p>One</p>", "Menu\nOne"),
+            ("<svg><p>One</p>", "One"),
+            ("<svg><style/></svg>One", "One"),
+            ("<svg/>One", "One"),
+            ("<a href=\"x>One</a>", "One"),
+            (
+                "<?xml version=\"1.0\"?><script src=\"x\"/><p>One</p>",
+                "One",
+            ),
+            ("<header>One</header>", "One"),
+        ] {
+            assert_eq!(main_text(html), text, "{html}");
+        }
+    }
+
+    /// The tool reads at most so many bytes of a page. When the text of
+    /// those fits in one answer there is no `next_start`, and the model has
+    /// to be told all the same that the page went on.
+    #[test]
+    fn a_page_cut_off_by_its_download_says_so() {
+        let mut cut = fetched("text/plain", "The start of a long page.".to_string());
+        cut.size_truncated = true;
+
+        let result = page_result(cut, 0, 1_000);
+
+        assert_eq!(result["read"], "part");
+        assert!(result.get("next_start").is_none());
+        let rest = result["rest"].as_str().expect("what is missing");
+        assert!(rest.contains("end is missing"), "{rest}");
     }
 
     #[test]
