@@ -15,6 +15,7 @@ use acton_reactive::prelude::*;
 use super::shelf::{self, OpenMark};
 use super::{RecordsConfig, RecordsError, RecordsErrorKind, RecordsRemoved};
 use crate::again::kept;
+use crate::input::typed;
 use crate::memory::SessionDeleted;
 use crate::types::ConversationId;
 
@@ -31,9 +32,11 @@ const RUNS_WAIT: Duration = Duration::from_millis(200);
 /// no [`ActonAI`](crate::facade::ActonAI). It hears the
 /// [`SessionDeleted`] that a [`MemoryStore`](crate::memory::MemoryStore) of
 /// its runtime broadcasts, removes the records of that conversation, of the
-/// [runs](RecordsConfig::with_runs) made of its turns and the
-/// [files kept](RecordsConfig::with_kept_files) for it, and broadcasts a
-/// [`RecordsRemoved`].
+/// [runs](RecordsConfig::with_runs) made of its turns, the
+/// [files kept](RecordsConfig::with_kept_files) for it and what was
+/// [typed](RecordsConfig::with_typed) in it, and broadcasts a
+/// [`RecordsRemoved`]. [`ChatFiles::to_remove`](super::ChatFiles::to_remove)
+/// names all four.
 ///
 /// Whoever records the conversation has to [let go](super::LetGo) of it
 /// before the session is deleted. Records of a conversation that is still
@@ -49,11 +52,11 @@ const RUNS_WAIT: Duration = Duration::from_millis(200);
 ///
 /// ```rust,no_run
 /// use acton_ai::prelude::*;
-/// use acton_ai::record::{RecordsConfig, RecordsRemover};
+/// use acton_ai::record::{ChatFiles, RecordsRemover};
 ///
 /// # async fn example(store_runtime: ActorRuntime) {
-/// let config = RecordsConfig::new("/home/me/app/turns").with_runs("/home/me/app/again");
-/// RecordsRemover::start(&store_runtime, config).await;
+/// let files = ChatFiles::beside("/home/me/app/sessions.db");
+/// RecordsRemover::start(&store_runtime, files.to_remove()).await;
 /// # }
 /// ```
 #[derive(Debug, Clone, Copy)]
@@ -105,35 +108,56 @@ pub(super) async fn remove_and_tell(
     mark: Option<Arc<OpenMark>>,
 ) {
     let Removed {
+        turns,
         runs,
         kept_files,
-        result,
+        typed,
+        left,
     } = remove(config, &conversation, mark).await;
     broker
         .broadcast(RecordsRemoved {
             conversation,
             runs,
             kept_files,
-            result,
+            typed,
+            result: left.first().cloned().map_or(Ok(turns), Err),
+            left,
         })
         .await;
 }
 
 /// What became of a conversation's records.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct Removed {
-    /// How many records of runs are gone.
+    /// How many records of turns are gone.
+    pub(crate) turns: usize,
+    /// How many records of runs are.
     pub(crate) runs: usize,
-    /// How many turns had files kept that are gone.
+    /// How many turns had files kept that are.
     pub(crate) kept_files: usize,
-    /// How many records of turns are, or why something is left.
-    pub(crate) result: Result<usize, RecordsError>,
+    /// Whether there was a file of typed messages that is.
+    pub(crate) typed: bool,
+    /// Every folder and file that is left, and why.
+    pub(crate) left: Vec<RecordsError>,
+}
+
+impl Removed {
+    /// What `removed` says is gone. What it says is left goes on the list.
+    fn or_left<T: Default>(&mut self, removed: Result<T, RecordsError>) -> T {
+        removed.unwrap_or_else(|error| {
+            self.left.push(error);
+            T::default()
+        })
+    }
 }
 
 /// Removes what is stored of `conversation` in the folders of `config`: the
-/// records of its turns, those of the runs made of them, and the files kept
-/// for it. Each is tried whatever became of the others, so that as little
-/// as can be is left.
+/// records of its turns, those of the runs made of them, the files kept for
+/// it and what was typed in it. Each is tried whatever became of the
+/// others, so that as little as can be is left.
+///
+/// Every path is a folder of `config` and the conversation's own name in
+/// it. An ID has no character that leads out of the folder.
 ///
 /// `mark` is this program's own on the conversation's folder.
 pub(crate) async fn remove(
@@ -141,42 +165,36 @@ pub(crate) async fn remove(
     conversation: &ConversationId,
     mark: Option<Arc<OpenMark>>,
 ) -> Removed {
+    let mut gone = Removed::default();
     let folder = config.folder.join(conversation.to_string());
     // Runs made before 0.44 are kept by their turn alone. The turns are
     // known only while their records are there.
     let turns = shelf::turns_in(&folder);
     let at = folder.clone();
-    let of_turns = off_thread(folder, move || shelf::remove(&at, mark.as_deref())).await;
-
-    let mut runs = 0;
-    let mut left = None;
+    let removed = off_thread(folder, move || shelf::remove(&at, mark.as_deref())).await;
+    gone.turns = gone.or_left(removed);
     if let Some(root) = &config.runs {
         let mut folders = vec![root.join(conversation.to_string())];
         folders.extend(turns.iter().map(|turn| root.join(turn)));
         for folder in folders {
-            match remove_runs(folder).await {
-                Ok(removed) => runs += removed,
-                Err(error) => left = left.or(Some(error)),
-            }
+            let removed = remove_runs(folder).await;
+            gone.runs += gone.or_left(removed);
         }
     }
-    let mut kept_files = 0;
     if let Some(root) = &config.kept_files {
         let folder = root.join(conversation.to_string());
         let at = folder.clone();
-        match off_thread(folder, move || crate::kept_files::remove_kept(&at, None)).await {
-            Ok(removed) => kept_files = removed,
-            Err(error) => left = left.or(Some(error)),
-        }
+        let removed = off_thread(folder, move || crate::kept_files::remove_kept(&at, None)).await;
+        gone.kept_files = gone.or_left(removed);
     }
-    Removed {
-        runs,
-        kept_files,
-        result: match (of_turns, left) {
-            (Ok(_), Some(error)) => Err(error),
-            (of_turns, _) => of_turns,
-        },
+    if let Some(root) = &config.typed {
+        let file = typed::file_of(root, conversation);
+        let removed = typed::remove(file.clone())
+            .await
+            .map_err(|why| RecordsError::new(RecordsErrorKind::NotRemoved { folder: file, why }));
+        gone.typed = gone.or_left(removed);
     }
+    gone
 }
 
 /// Removes the runs in `folder`, once none of them is still out.

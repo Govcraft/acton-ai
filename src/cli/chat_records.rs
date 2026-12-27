@@ -36,24 +36,25 @@ pub(super) struct Gone {
     pub(super) kept_files: usize,
 }
 
-/// Removes the records of a conversation whose session was deleted, in a
-/// command that runs no [`TurnRecords`].
+/// Removes everything kept of a conversation whose session was deleted, in
+/// a command that runs none of the actors that write it.
 pub(super) async fn remove(db_path: &str, conversation: &ConversationId) -> Result<Gone, CliError> {
-    let files = ChatFiles::beside(db_path);
-    let config = files.records().with_kept_files(files.kept_files);
+    let config = ChatFiles::beside(db_path).to_remove();
     let removed = remover::remove(&config, conversation, None).await;
-    match removed.result {
-        Ok(turns) => Ok(Gone {
-            turns,
+    if removed.left.is_empty() {
+        return Ok(Gone {
+            turns: removed.turns,
             runs: removed.runs,
             kept_files: removed.kept_files,
-        }),
-        Err(error) => Err(CliError::request(format!(
-            "the session is deleted, but some of what was kept of it is left: \
-             {error}. It holds what was said or what was in your files, so \
-             delete that folder yourself"
-        ))),
+        });
     }
+    let left: Vec<String> = removed.left.iter().map(ToString::to_string).collect();
+    Err(CliError::request(format!(
+        "the session is deleted, but some of what was kept of it is left: {}. \
+         It holds what was said or what was in your files, so delete that \
+         yourself",
+        left.join("; ")
+    )))
 }
 
 /// Keeps a record of each turn of a chat, or of a one-shot message.

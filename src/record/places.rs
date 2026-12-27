@@ -61,6 +61,19 @@ impl ChatFiles {
         RecordsConfig::new(&self.turns).with_runs(&self.runs)
     }
 
+    /// All four, for a [`RecordsRemover`](super::RecordsRemover) that is
+    /// alone with the sessions in its runtime.
+    ///
+    /// Where a [`KeptFiles`](crate::kept_files::KeptFiles) or a
+    /// [`TypedMessages`](crate::input::TypedMessages) runs beside the
+    /// sessions, it removes its own files.
+    #[must_use]
+    pub fn to_remove(&self) -> RecordsConfig {
+        self.records()
+            .with_kept_files(&self.kept_files)
+            .with_typed(&self.typed)
+    }
+
     /// All of them.
     #[must_use]
     pub fn all(&self) -> [&Path; 4] {

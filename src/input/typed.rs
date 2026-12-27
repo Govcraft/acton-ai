@@ -1,11 +1,13 @@
 //! The messages a person typed in a conversation, kept so that they come
 //! back when it is opened again.
 
+use std::collections::HashSet;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use acton_reactive::prelude::*;
 
+use crate::memory::SessionDeleted;
 use crate::owner_only;
 use crate::secrets::{SecretSource, Secrets};
 use crate::types::ConversationId;
@@ -110,7 +112,19 @@ pub struct TypedKept {
     pub result: Result<(), TypedError>,
 }
 
-/// Why typed messages cannot be read or kept.
+/// The session of a conversation was deleted, and this became of what was
+/// typed in it. Broadcast. Tell the person when it could not be removed:
+/// the file still holds what they wrote.
+#[acton_message]
+#[non_exhaustive]
+pub struct TypedRemoved {
+    /// The conversation.
+    pub conversation: ConversationId,
+    /// Whether there was a file, or why it is left.
+    pub result: Result<bool, TypedError>,
+}
+
+/// Why typed messages cannot be read, kept or removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedError {
     /// What went wrong.
@@ -135,6 +149,16 @@ pub enum TypedErrorKind {
         /// Why.
         why: String,
     },
+    /// The conversation's session was deleted, so nothing more is kept of
+    /// it.
+    Deleted,
+    /// The file of a deleted session is left.
+    NotRemoved {
+        /// The file.
+        file: PathBuf,
+        /// Why.
+        why: String,
+    },
 }
 
 impl std::fmt::Display for TypedError {
@@ -154,11 +178,23 @@ impl std::fmt::Display for TypedError {
                     file.display()
                 )
             }
+            TypedErrorKind::Deleted => {
+                f.write_str("the conversation's session was deleted, so nothing more is kept of it")
+            }
+            TypedErrorKind::NotRemoved { file, why } => {
+                write!(f, "'{}' could not be removed: {why}", file.display())
+            }
         }
     }
 }
 
 impl std::error::Error for TypedError {}
+
+impl From<TypedErrorKind> for TypedError {
+    fn from(kind: TypedErrorKind) -> Self {
+        Self { kind }
+    }
+}
 
 // -- The actor -------------------------------------------------------------
 
@@ -170,6 +206,12 @@ impl std::error::Error for TypedError {}
 /// keys and sign-in tokens are taken out on the way to the disk. A front
 /// end that wants to bring back a message just as it was typed keeps it
 /// for as long as it runs: see [`Recall`](super::Recall).
+///
+/// When a [`MemoryStore`](crate::memory::MemoryStore) of its runtime
+/// deletes a session, the file of that conversation goes too, and
+/// [`TypedRemoved`] is broadcast. Nothing else removes one. Sessions kept
+/// in another runtime need a
+/// [`RecordsRemover`](crate::record::RecordsRemover) there.
 ///
 /// ```rust,no_run
 /// use acton_ai::input::{KeepTyped, OpenTyped, TypedMessages};
@@ -210,17 +252,20 @@ impl TypedMessages {
                 conversation,
                 starting_with,
             } = ctx.message().clone();
-            let file = file_of(&actor.model.folder, &conversation);
+            let file = actor.model.usable(&conversation);
             let secrets = actor.model.secrets.clone();
             let reply = ctx.reply_envelope();
             Reply::pending(async move {
-                let secrets = secrets.now().await;
-                let at = file.clone();
-                let result = off_thread(move || open(&at, starting_with.as_deref(), &secrets))
-                    .await
-                    .map_err(|why| TypedError {
-                        kind: TypedErrorKind::NotOpened { file, why },
-                    });
+                let result = match file {
+                    Ok(file) => {
+                        let secrets = secrets.now().await;
+                        let at = file.clone();
+                        off_thread(move || open(&at, starting_with.as_deref(), &secrets))
+                            .await
+                            .map_err(|why| TypedErrorKind::NotOpened { file, why }.into())
+                    }
+                    Err(error) => Err(error),
+                };
                 reply
                     .send(TypedOpened {
                         conversation,
@@ -231,18 +276,23 @@ impl TypedMessages {
         });
         keeper.mutate_on::<KeepTyped>(|actor, ctx| {
             let KeepTyped { conversation, text } = ctx.message().clone();
-            let file = file_of(&actor.model.folder, &conversation);
+            let file = actor.model.usable(&conversation);
             let secrets = actor.model.secrets.clone();
             let reply = ctx.reply_envelope();
             Reply::pending(async move {
-                let text = secrets.now().await.taken_out_of(&text).unwrap_or(text);
-                let at = file.clone();
-                let result = off_thread(move || add(&at, &text)).await.map_err(|why| {
-                    tracing::debug!(error = %why, "a typed message was not kept");
-                    TypedError {
-                        kind: TypedErrorKind::NotKept { file, why },
+                let result = match file {
+                    Ok(file) => {
+                        let text = secrets.now().await.taken_out_of(&text).unwrap_or(text);
+                        let at = file.clone();
+                        off_thread(move || add(&at, &text))
+                            .await
+                            .map_err(|why| TypedErrorKind::NotKept { file, why }.into())
                     }
-                });
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = &result {
+                    tracing::debug!(%error, "a typed message was not kept");
+                }
                 reply
                     .send(TypedKept {
                         conversation,
@@ -251,20 +301,67 @@ impl TypedMessages {
                     .await;
             })
         });
+        // After what was typed before it, which is written by then.
+        keeper.mutate_on::<SessionDeleted>(|actor, ctx| {
+            let conversation = ctx.message().conversation.clone();
+            let file = file_of(&actor.model.folder, &conversation);
+            actor.model.deleted.insert(conversation.clone());
+            let broker = actor.broker().clone();
+            Reply::pending(async move {
+                let result = remove(file.clone())
+                    .await
+                    .map_err(|why| TypedErrorKind::NotRemoved { file, why }.into());
+                broker
+                    .broadcast(TypedRemoved {
+                        conversation,
+                        result,
+                    })
+                    .await;
+            })
+        });
+        // Before it starts, so that no deletion is missed.
+        keeper.handle().subscribe::<SessionDeleted>().await;
         keeper.start().await
     }
 }
 
-/// The actor's state. Both are set before it starts.
+/// The actor's state. The first two are set before it starts.
 #[acton_actor]
 struct Keeper {
     folder: PathBuf,
     secrets: SecretSource,
+    /// The conversations whose session was deleted. A message on its way
+    /// meanwhile must not bring the file back.
+    deleted: HashSet<ConversationId>,
+}
+
+impl Keeper {
+    /// The file of `conversation`, unless its session was deleted.
+    fn usable(&self, conversation: &ConversationId) -> Result<PathBuf, TypedError> {
+        if self.deleted.contains(conversation) {
+            Err(TypedErrorKind::Deleted.into())
+        } else {
+            Ok(file_of(&self.folder, conversation))
+        }
+    }
 }
 
 /// The file of `conversation` in `folder`.
 pub(crate) fn file_of(folder: &Path, conversation: &ConversationId) -> PathBuf {
     folder.join(format!("{conversation}.txt"))
+}
+
+/// Removes `file`, which one deleted conversation had. Whether there was
+/// one. Whatever else has its name is left: what a link leads to is not
+/// this program's to remove.
+pub(crate) async fn remove(file: PathBuf) -> Result<bool, String> {
+    off_thread(move || match std::fs::symlink_metadata(&file) {
+        Ok(about) if about.is_file() => std::fs::remove_file(&file).map(|()| true),
+        Ok(_) => Err(io::Error::other("it is not a plain file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    })
+    .await
 }
 
 /// Runs `work` on a thread that may block.
