@@ -649,9 +649,6 @@ async fn a_window_set_while_running_is_loaded_and_named_from_the_next_request() 
     ai.shutdown().await.unwrap();
 }
 
-/// A model that joins while the runtime runs is loaded with a window before
-/// anyone can use it, and one that can't have the window set for it doesn't
-/// join.
 /// A turn cuts its history to the window it began with. Its later requests
 /// name that size too, or a server given a smaller one would cut them again.
 #[tokio::test]
@@ -705,6 +702,9 @@ async fn a_turn_names_the_window_it_began_with_until_it_ends() {
     );
 }
 
+/// A model that joins while the runtime runs is loaded with a window before
+/// anyone can use it, and one that can't have the window set for it doesn't
+/// join.
 #[tokio::test]
 async fn a_model_added_while_running_has_its_window_first_or_is_refused() {
     let (root, machine) = ollama(4_096, 16_384, vec![says("from the second")]).await;
