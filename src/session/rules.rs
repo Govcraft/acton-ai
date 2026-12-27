@@ -482,8 +482,9 @@ pub struct Rules {
     /// Whether a choice of the person's waits, which may be for another
     /// model.
     choosing: bool,
-    /// Another try at the last question, asked for while a choice waits:
-    /// the row it would be if it is asked as a new one.
+    /// Another try at the last question, asked for while a choice waits or
+    /// the store is at work: the row it would be if it is asked as a new
+    /// one.
     tries_again: Option<RowId>,
     /// Whether nothing the person sends is a command.
     questions_only: bool,
@@ -862,9 +863,15 @@ impl Rules {
                 }
             }
             Event::NextSent { at } => {
-                if !self.is_busy() && self.may_begin(self.queue.waiting().first()) {
-                    let next = self.queue.send_next();
-                    return self.send_waiting(next, at);
+                if self.may_begin(self.queue.waiting().first()) {
+                    if !self.is_busy() {
+                        let next = self.queue.send_next();
+                        return self.send_waiting(next, at);
+                    }
+                    if self.is_only_saving() {
+                        // It goes by itself once that is over.
+                        self.queue.let_go();
+                    }
                 }
             }
             Event::Retried { row, at } => return self.retried(row, at),
@@ -880,14 +887,12 @@ impl Rules {
             Event::Choosing => self.choosing = true,
             Event::Chosen { holds, at } => {
                 self.choosing = false;
-                // It was meant for the model the chat did not move to.
-                let again = self.tries_again.take().filter(|_| !holds);
                 if holds {
+                    // It was meant for the model the chat did not move to.
+                    self.tries_again = None;
                     self.queue.hold();
                 }
-                let mut effects = again.map_or_else(Vec::new, |row| self.retried(row, at));
-                effects.extend(self.go_on(at));
-                return effects;
+                return self.go_on(at);
             }
             Event::Resumed { at } => {
                 self.queue.resume();
@@ -1081,6 +1086,12 @@ impl Rules {
         self.running.is_some() || self.saving.is_some() || self.going_back != GoingBack::No
     }
 
+    /// Whether the store is all that is in the way. A person sees a chat at
+    /// rest then.
+    fn is_only_saving(&self) -> bool {
+        self.saving.is_some() && self.running.is_none() && self.going_back == GoingBack::No
+    }
+
     /// Whether it is open which model a question would go to.
     const fn has_nobody_to_ask(&self) -> bool {
         self.asks_nobody || self.choosing
@@ -1239,14 +1250,19 @@ impl Rules {
     /// is written, whatever this one does. Only a row that says no answer is
     /// on record makes way.
     fn retried(&mut self, row: RowId, at: EventTime) -> Vec<Effect> {
-        let busy = self.is_busy() && !self.is_on_an_errand();
-        // What was sent before it goes first, and is then the last question.
-        if self.choosing && !busy && self.queue.next().is_none() {
-            self.tries_again = Some(row);
+        let busy = self.is_busy() && !self.is_on_an_errand() && !self.is_only_saving();
+        if busy || self.queue.is_paused() || self.closing != Closing::Open {
             return Vec::new();
         }
-        let nobody = self.queue.is_paused() || self.has_nobody_to_ask();
-        if busy || nobody || self.closing != Closing::Open {
+        if self.choosing || self.saving.is_some() {
+            // What was sent before it goes first, and is then the last
+            // question.
+            if self.queue.next().is_none() {
+                self.tries_again = Some(row);
+            }
+            return Vec::new();
+        }
+        if self.asks_nobody {
             return Vec::new();
         }
         let asked = self.rows.iter().rev().find_map(|row| match &row.what {
@@ -1394,8 +1410,18 @@ impl Rules {
             .collect()
     }
 
-    /// Sends the next message that waits, if nothing runs and it may go.
+    /// Makes the other try that waits, or sends the next message that does,
+    /// if nothing runs and it may go.
     fn go_on(&mut self, at: EventTime) -> Vec<Effect> {
+        if !self.queue.is_paused() && !self.choosing {
+            // With no model to ask it comes to nothing.
+            if let Some(row) = self.tries_again.take() {
+                let again = self.retried(row, at);
+                if !again.is_empty() {
+                    return again;
+                }
+            }
+        }
         if self.is_busy() || !self.may_begin(self.queue.next()) || self.closing != Closing::Open {
             return Vec::new();
         }
@@ -1432,7 +1458,7 @@ impl Rules {
             NotBack::Closing
         } else if self.going_back != GoingBack::No {
             NotBack::GoingBack
-        } else if self.running.is_some() {
+        } else if self.running.is_some() || self.tries_again.is_some() {
             NotBack::Busy
         } else if !self.queue.is_empty() {
             NotBack::Waiting

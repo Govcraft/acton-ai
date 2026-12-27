@@ -401,9 +401,15 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
         if self.is_empty() || self.paused {
             return None;
         }
+        self.let_go();
+        self.pop()
+    }
+
+    /// Holds none of the messages any more. The next one goes with
+    /// [`pop`](Self::pop).
+    pub(crate) const fn let_go(&mut self) {
         self.held = 0;
         self.kept = false;
-        self.pop()
     }
 
     /// Takes the last message back, to be changed or dropped.
