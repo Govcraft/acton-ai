@@ -193,7 +193,7 @@ Use `.extract::<T>()` to get a typed result. Derive `serde::Deserialize` and `sc
 Most models can be forced to make that call. The newest Claude models refuse it: Fable 5.1 and 5.2, Opus and Sonnet 5.5 and 5.6. On those, the runtime asks for the arguments as the reply itself, through Anthropic's structured outputs, and reads the reply as the call. Your code sees no difference. Three things are worth knowing:
 
 - Anthropic takes only a part of JSON Schema. The runtime sends your schema in the form it accepts and tells the model the rest, such as a `minimum`, in the description. The answer is still checked against your own schema or type.
-- Some types have no such form: a map with free keys, a field of any type, and a type that contains itself. The model is then offered the tool and decides for itself whether to call it. Use a list of key and value pairs in place of a map to be sure of an answer.
+- Some types have no such form: a map with free keys, a field of any type, and a type that contains itself. The model is then offered the tool and decides for itself whether to call it. Use a list of key and value pairs in place of a map to be sure of an answer. The same happens when Anthropic answers that a schema is too complex: the request is sent once more, with the tool offered. Fewer optional fields and less nesting avoid it.
 - Anthropic can report that a reply did not fit the schema. That reply is discarded and the request is sent again, up to twice. You pay for each reply.
 
 Run `cargo run --example structured_output` with a suitable provider. The [complete example](../../examples/structured_output.rs) includes the types, provider setup, and extraction call.

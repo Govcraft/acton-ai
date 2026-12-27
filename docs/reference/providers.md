@@ -128,7 +128,10 @@ the Responses API, or on Chat Completions only with reasoning turned off. So a
 `type = "openai"` provider at OpenAI's own address, regional addresses such as
 `eu.api.openai.com` included, is sent Responses requests. At any other
 `base_url` it is sent Chat Completions requests. `api` chooses. An
-`openai-compatible` server that has a Responses API can be given it too.
+`openai-compatible` server that has a Responses API can be given it too. If a
+model on such a server reasons and its reasoning does not come back sealed, add
+`extra_body = { include = ["reasoning.encrypted_content"] }`. OpenAI needs no
+such line.
 
 ```toml
 [providers.openai]
