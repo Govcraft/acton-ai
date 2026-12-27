@@ -501,3 +501,30 @@ async fn a_heartbeat_does_not_take_a_chat_to_somebody_new() {
     assert_eq!(saved.as_deref(), Some("none"));
     assert_eq!(server.requests().len(), 2);
 }
+
+#[tokio::test]
+async fn a_message_of_another_chat_is_found_by_its_letters_and_sent_on_a_second_enter() {
+    let server = MockServer::start(vec![
+        Round::text("First answer."),
+        Round::text("Answer elsewhere."),
+    ])
+    .await;
+    let (_scratch, dir) = project(&server);
+    let drawn = on_a_terminal(
+        chat(&dir, "pinned", "saved"),
+        &[
+            (&["Message the model"], Then::Enter("ship the blue boat")),
+            (&["First answer.", "recorded"], Then::Enter("/new")),
+            (&["shop · scripted"], Then::Press(b"\x12")),
+            (&["Type some letters"], Then::Press(b"BLUE")),
+            (&["from saved"], ENTER),
+            // It stands in the box now, and nothing was sent.
+            (&["from saved"], ENTER),
+            (&["Answer elsewhere."], CTRL_D),
+        ],
+    )
+    .await;
+    assert_eq!(server.requests().len(), 2, "{}", words(&drawn));
+    assert!(sent(&server, 1).contains("ship the blue boat"));
+    assert!(!sent(&server, 1).contains("First answer."));
+}
