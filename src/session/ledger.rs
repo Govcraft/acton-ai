@@ -100,9 +100,9 @@ impl Ledger {
         again
     }
 
-    /// How long the history is when the turn that runs has not left its
-    /// question there. `None` for a question that stood there before.
-    pub(super) fn without_the_question(&self) -> Option<usize> {
+    /// Where in the history the turn that runs adds its question, after what
+    /// it was told with it. `None` for a question that stood there before.
+    pub(super) fn begins_at(&self) -> Option<usize> {
         (self.attempt == Some(Attempt::First)).then(|| self.saved.messages())
     }
 
@@ -196,6 +196,14 @@ impl Ledger {
             entry.sent = false;
         }
     }
+}
+
+/// Whether the question of a turn is not in `history`, where what the turn
+/// adds begins at `begins_at`. What the model is told with it goes ahead of
+/// it, and can be there alone.
+pub(super) fn is_missing(begins_at: Option<usize>, history: &[Message]) -> bool {
+    let added = begins_at.and_then(|begins_at| history.get(begins_at..));
+    added.is_some_and(|added| !added.iter().any(note::is_question))
 }
 
 /// Where a chat is saved.
@@ -300,6 +308,31 @@ mod tests {
     fn questions(count: usize) -> Vec<Row> {
         let row = || Row::new(What::Question(Question::new("asked before")));
         std::iter::repeat_with(row).take(count).collect()
+    }
+
+    #[test]
+    fn a_question_is_missing_until_it_is_there_itself() {
+        let mut history = Vec::new();
+        asked_and_answered(&mut history, "one", "1");
+        let mut ledger = Ledger::new(Saved::all_of(&history), &questions(1));
+        let asked = Message::user("two");
+        assert!(!ledger.asks(&history, &[], &asked, false));
+        let begins_at = ledger.begins_at();
+        assert!(is_missing(begins_at, &history));
+
+        // The model was told something, and the question did not follow.
+        let news = crate::memory::note::wrap("a fact is new");
+        history.push(Message::user(news));
+        assert!(is_missing(begins_at, &history));
+        history.push(asked.clone());
+        assert!(!is_missing(begins_at, &history));
+
+        // Both are the question's, and it is found again where it stands.
+        let (_, question) = turn_over(&mut ledger, &history);
+        assert_eq!(question, Some(1));
+        assert_eq!(ledger.entries[0].added.asked.len(), 2);
+        assert!(ledger.asks(&history, &[], &asked, true));
+        assert!(!is_missing(ledger.begins_at(), &history));
     }
 
     #[test]

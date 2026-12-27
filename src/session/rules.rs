@@ -657,6 +657,7 @@ impl Rules {
             asked_calls: Arc::from(self.asked.as_slice()),
             asked_settings: Arc::from(self.proposed.as_slice()),
             went_without: Arc::clone(&self.went_without),
+            last_turn: None,
             unsaved: self.unsaved.clone(),
             settings: ChatSettings::default(),
             going_back: self.going_back != GoingBack::No,

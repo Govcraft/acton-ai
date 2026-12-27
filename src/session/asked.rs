@@ -399,6 +399,20 @@ pub(super) fn staff(actor: &mut Chat, doing: &mut Doing) {
     }
 }
 
+/// Has the desk show what a fact of the chat's project says when a call is to
+/// forget or correct it.
+pub(super) fn show_facts(actor: &Chat, doing: &mut Doing) {
+    let setup = actor.model.setup();
+    if let (Some(desk), Some((memory, _))) = (
+        setup.ai.approvals().cloned(),
+        setup.companions.memory.clone(),
+    ) {
+        doing.then(async move {
+            desk.show_facts_in(setup.conversation.id(), &memory).await;
+        });
+    }
+}
+
 /// Says who puts the model's proposals to the person.
 fn ask_through(setup: &Setup, asker: Option<ActorHandle>, doing: &mut Doing) {
     if let Some(proposals) = setup.proposals.clone() {

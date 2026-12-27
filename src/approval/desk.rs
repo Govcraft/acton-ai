@@ -394,6 +394,41 @@ impl Approvals {
         let _ = self.memory.set(memory.clone());
     }
 
+    /// The same for the calls of one conversation, whose
+    /// [`ProjectMemory`](crate::memory::ProjectMemory) this is. It comes
+    /// before the one named for all of them.
+    pub async fn show_facts_in(&self, conversation: &ConversationId, memory: &ActorHandle) {
+        self.send_facts(conversation, Some(memory.clone())).await;
+    }
+
+    /// Takes back [`show_facts_in`](Self::show_facts_in), for a
+    /// conversation that is closed.
+    pub async fn show_no_facts_in(&self, conversation: &ConversationId) {
+        self.send_facts(conversation, None).await;
+    }
+
+    async fn send_facts(&self, conversation: &ConversationId, memory: Option<ActorHandle>) {
+        if let Some(desk) = self.desk.get() {
+            let conversation = conversation.clone();
+            desk.send(FactsIn {
+                conversation,
+                memory,
+            })
+            .await;
+        }
+    }
+
+    /// Who knows the facts that a call from `conversation` can name.
+    async fn facts_for(&self, conversation: Option<ConversationId>) -> Option<ActorHandle> {
+        if let (Some(desk), Some(conversation)) = (self.desk.get(), conversation) {
+            let its = desk.ask(WhoseFacts { conversation }).await;
+            if let Ok(TheirFacts(Some(memory))) = its {
+                return Some(memory);
+            }
+        }
+        self.memory.get().cloned()
+    }
+
     /// The call as the person is shown it: a call that forgets or corrects
     /// a fact also carries the fact's present text, under a name of its
     /// own beside the arguments the model gave. A correction shows the
@@ -426,7 +461,8 @@ impl Approvals {
                 shown.remove(name);
             }
         }
-        let Some(memory) = self.memory.get() else {
+        let conversation = invocation.conversation.clone();
+        let Some(memory) = self.facts_for(conversation).await else {
             return Ok(invocation);
         };
         let request = LookUpCall {
@@ -561,6 +597,23 @@ impl Approvals {
             let mode = ModeIs(actor.model.mode());
             let reply = ctx.reply_envelope();
             Reply::pending(async move { reply.send(mode).await })
+        });
+
+        desk.mutate_on_sync::<FactsIn>(|actor, ctx| {
+            let FactsIn {
+                conversation,
+                memory,
+            } = ctx.message().clone();
+            match memory {
+                Some(memory) => actor.model.facts.insert(conversation, memory),
+                None => actor.model.facts.remove(&conversation),
+            };
+        });
+        desk.mutate_on::<WhoseFacts>(|actor, ctx| {
+            let facts = actor.model.facts.get(&ctx.message().conversation);
+            let facts = TheirFacts(facts.cloned());
+            let reply = ctx.reply_envelope();
+            Reply::pending(async move { reply.send(facts).await })
         });
 
         desk.before_stop(|actor| {
@@ -776,6 +829,27 @@ impl Request for Mode {
     type Response = ModeIs;
 }
 
+/// Who knows the facts of one conversation. `None` once nobody does.
+#[acton_message]
+struct FactsIn {
+    conversation: ConversationId,
+    memory: Option<ActorHandle>,
+}
+
+/// Asks who knows the facts of a conversation.
+#[acton_message]
+struct WhoseFacts {
+    conversation: ConversationId,
+}
+
+/// Reply to [`WhoseFacts`].
+#[acton_message]
+struct TheirFacts(Option<ActorHandle>);
+
+impl Request for WhoseFacts {
+    type Response = TheirFacts;
+}
+
 /// A call waiting for a person.
 #[derive(Debug)]
 struct Open {
@@ -905,6 +979,8 @@ struct Desk {
     /// Who answers for one conversation. A post is here only while it is
     /// staffed.
     posts: HashMap<ConversationId, Post>,
+    /// Who knows the facts that one conversation can name.
+    facts: HashMap<ConversationId, ActorHandle>,
     /// How many times the desk was staffed.
     staffings: u64,
     /// Tells the tasks that hold a leash that the desk is stopping.
@@ -1554,6 +1630,37 @@ mod tests {
             assert!(!reason.contains("knows"), "{reason}");
         }
         assert_eq!(asked(&person).await, 0);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn each_conversation_is_shown_the_facts_of_its_own_project() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let (store, id) = store_with_a_fact(&mut runtime, "Only /work/api knows").await;
+        let approvals = open(&mut runtime, ApprovalMode::Ask, &[]).await;
+        let person = person(&mut runtime, Answer::No).await;
+        approvals.staff(&person).await;
+        let (api, web) = (ConversationId::new(), ConversationId::new());
+        let of_api = memory_of(&mut runtime, &store, "/work/api").await;
+        let of_web = memory_of(&mut runtime, &store, "/work/web").await;
+        approvals.show_facts_in(&api, &of_api).await;
+        approvals.show_facts_in(&web, &of_web).await;
+
+        let forget = |conversation: &ConversationId| ToolInvocation {
+            conversation: Some(conversation.clone()),
+            ..call(MEMORY_FORGET_TOOL, json!({ "id": id }))
+        };
+        approvals.decide(forget(&api)).await;
+        let shown = json!({ "id": id, "fact": "Only /work/api knows" });
+        assert_eq!(shown_to(&person).await, shown);
+        let refused = approvals.decide(forget(&web)).await;
+        assert!(matches!(refused, ApprovalDecision::Deny { .. }));
+        assert_eq!(asked(&person).await, 1);
+
+        // Once it is closed, the id is all there is.
+        approvals.show_no_facts_in(&api).await;
+        approvals.decide(forget(&api)).await;
+        assert_eq!(shown_to(&person).await, json!({ "id": id }));
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 

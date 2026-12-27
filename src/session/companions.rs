@@ -11,6 +11,7 @@ use crate::audit::ContextSource;
 use crate::instructions::{InForce, InForceNow};
 use crate::kept_files::{KeepTurnFiles, TurnFiles};
 use crate::memory::{MemoryNews, MemoryTold, NewsForTurn, MEMORY_REPLY};
+use crate::record::{RunRecorder, TurnBegan};
 use crate::types::{ConversationId, TurnId};
 use acton_reactive::prelude::*;
 use std::sync::Arc;
@@ -21,6 +22,10 @@ const FILES_REPLY: Duration = Duration::from_secs(5);
 
 /// How long a look at the instruction files may take.
 const LOOK_REPLY: Duration = Duration::from_secs(2);
+
+/// How long the one who records turns gets to begin with one. It asks the
+/// configuration, and makes a file.
+const RECORD_REPLY: Duration = Duration::from_secs(5);
 
 /// The actors beside one chat.
 #[derive(Clone, Debug, Default)]
@@ -33,8 +38,23 @@ pub(super) struct Companions {
     /// The [`ProjectMemory`](crate::memory::ProjectMemory), with what it
     /// told when the chat was opened.
     pub(super) memory: Option<(ActorHandle, Arc<MemoryTold>)>,
+    /// The [`TurnRecords`](crate::record::TurnRecords) that records the
+    /// chat's turns.
+    pub(super) records: Option<ActorHandle>,
     /// The chat's own system prompt, with nothing of theirs in it.
     pub(super) prompt: String,
+}
+
+/// A question they are asked about.
+#[derive(Clone, Debug)]
+pub(super) struct About {
+    pub(super) conversation: ConversationId,
+    pub(super) turn: TurnId,
+    pub(super) message: Arc<str>,
+    /// The provider it is put to, when that is known.
+    pub(super) provider: Option<String>,
+    /// Whether it stands at the end of the history already.
+    pub(super) again: bool,
 }
 
 /// To the session: what its companions had for a turn.
@@ -48,6 +68,8 @@ pub(super) struct Prepared {
     pub(super) sources: Vec<ContextSource>,
     /// What the model has to hear of memory before the question.
     pub(super) news: Option<MemoryNews>,
+    /// What the turn is recorded with.
+    pub(super) recorder: Option<RunRecorder>,
     /// What did not come.
     pub(super) without: Vec<Without>,
 }
@@ -55,34 +77,41 @@ pub(super) struct Prepared {
 impl Companions {
     /// Whether there is anybody to ask.
     pub(super) const fn are_there(&self) -> bool {
-        self.files.is_some() || self.instructions.is_some() || self.memory.is_some()
+        self.files.is_some()
+            || self.instructions.is_some()
+            || self.memory.is_some()
+            || self.records.is_some()
     }
 
-    /// Asks them all about `turn`. A question that is put to the model
-    /// `again` stands at the end of the history already, so no news may
-    /// follow it: it stays news until the next one.
-    pub(super) async fn prepare(
-        self,
-        conversation: ConversationId,
-        turn: TurnId,
-        again: bool,
-    ) -> Prepared {
-        let news = self.memory.as_ref().filter(|_| !again);
-        let (files, given, news) = futures::join!(
-            files_of(self.files.as_ref(), conversation, turn.clone()),
-            in_force(self.instructions.as_ref()),
+    /// Asks them all about a question. One that is put to the model again
+    /// stands at the end of the history already, so no news may follow it:
+    /// it stays news until the next one.
+    pub(super) async fn prepare(self, about: About) -> Prepared {
+        let news = self.memory.as_ref().filter(|_| !about.again);
+        let (files, (given, recorder), news) = futures::join!(
+            files_of(self.files.as_ref(), &about),
+            // A record names the instruction files the turn was given.
+            async {
+                let given = in_force(self.instructions.as_ref()).await;
+                let sources = given.as_ref().ok().and_then(Option::as_ref);
+                let sources = sources.map_or(&[][..], |given| &given.sources);
+                let recorder = recorder_of(self.records.as_ref(), &about, sources).await;
+                (given, recorder)
+            },
             news_of(news.map(|(memory, _)| memory)),
         );
         let mut without = Vec::new();
         let files = came(files, Without::KeptFiles, &mut without);
         let given = came(given, Without::Instructions, &mut without);
         let news = came(news, Without::MemoryNews, &mut without);
+        let recorder = came(recorder, Without::Record, &mut without);
         Prepared {
-            turn,
+            turn: about.turn,
             files,
             prompt: self.prompt_with(given.as_ref()),
             sources: given.map(|given| given.sources).unwrap_or_default(),
             news,
+            recorder,
             without,
         }
     }
@@ -114,15 +143,28 @@ fn came<T>(
     })
 }
 
-async fn files_of(
-    kept: Option<&ActorHandle>,
-    conversation: ConversationId,
-    turn: TurnId,
-) -> Result<Option<TurnFiles>, String> {
+async fn files_of(kept: Option<&ActorHandle>, about: &About) -> Result<Option<TurnFiles>, String> {
     let Some(kept) = kept else { return Ok(None) };
-    let begins = KeepTurnFiles::new(conversation, turn);
+    let begins = KeepTurnFiles::new(about.conversation.clone(), about.turn.clone());
     let ready = kept.ask_with_timeout(begins, FILES_REPLY).await;
     let ready = ready.map_err(|error| error.to_string())?.result;
+    ready.map(Some).map_err(|error| error.to_string())
+}
+
+async fn recorder_of(
+    records: Option<&ActorHandle>,
+    about: &About,
+    sources: &[ContextSource],
+) -> Result<Option<RunRecorder>, String> {
+    let Some(records) = records else {
+        return Ok(None);
+    };
+    let (conversation, turn) = (about.conversation.clone(), about.turn.clone());
+    let began = TurnBegan::new(conversation, turn, &*about.message)
+        .asking(about.provider.clone())
+        .context_sources(sources.iter().cloned());
+    let ready = records.ask_with_timeout(began, RECORD_REPLY).await;
+    let ready = ready.map_err(|error| error.to_string())?.recorder;
     ready.map(Some).map_err(|error| error.to_string())
 }
 

@@ -15,8 +15,11 @@ use super::note::Tool;
 use super::row::{Added, Row, RowId, What};
 use crate::clock::EventTime;
 use crate::config::tool::ProposeSetting;
+use crate::error::ActonAIError;
 use crate::input::MessageQueue;
+use crate::record::Recorded;
 use crate::session::note::Ending;
+use crate::stream::CollectedResponse;
 use crate::types::TurnId;
 use std::sync::Arc;
 
@@ -45,6 +48,9 @@ pub struct View {
     /// What the last question went without, although the chat was opened with
     /// somebody to give it. Empty when all was well.
     pub went_without: Arc<[Without]>,
+    /// All that is known of the last turn that ended since the chat was
+    /// opened. It is there from the moment its answer is a row.
+    pub last_turn: Option<Arc<EndedTurn>>,
     /// What is not in the store yet.
     pub unsaved: Unsaved,
     /// Whether the chat is [going back](super::back::GoBack) to an earlier
@@ -77,9 +83,36 @@ pub enum Without {
     /// The instruction files could not be looked at. The model was given
     /// none.
     Instructions(Arc<str>),
+    /// The turn is not recorded.
+    Record(Arc<str>),
     /// Nobody could say whether the project's memory had changed. The next
     /// question asks again.
     MemoryNews(Arc<str>),
+}
+
+/// All that is known of a turn that ended, more than is saved with it.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct EndedTurn {
+    /// The row that is its answer.
+    pub row: RowId,
+    /// The turn.
+    pub turn: TurnId,
+    /// What the engine gave back: the answer with its counts, why the model
+    /// stopped and [which images it was not
+    /// shown](CollectedResponse::images_left_out), or the error. One that
+    /// was stopped has the error of a
+    /// [cancelled turn](ActonAIError::is_turn_cancelled).
+    pub result: Result<CollectedResponse, ActonAIError>,
+    /// What its [record](crate::record) says, or why it has no end. `None`
+    /// when it is not recorded, of which [`View::went_without`] says why,
+    /// and when a tool of the turn had not let go in time: the record is
+    /// ended when it has.
+    pub record: Option<Result<Recorded, Arc<str>>>,
+    /// Whether the model ended the chat with the
+    /// [exit tool](crate::conversation::ConversationBuilder::with_exit_tool).
+    /// Whether that closes anything is for the front end to say.
+    pub said_goodbye: bool,
 }
 
 /// The turn that runs.
@@ -115,7 +148,8 @@ pub enum Step {
     Answering,
     /// At least one tool runs.
     Working,
-    /// The person asked to stop it, and it has not ended yet.
+    /// The person asked to stop it, and it has not ended yet. A tool
+    /// without a result is what it waits for, for a while.
     Stopping,
 }
 
