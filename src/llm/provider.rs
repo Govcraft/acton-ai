@@ -103,6 +103,10 @@ impl InitLLMProvider {
 #[acton_message]
 pub(crate) struct ShareLimit(pub(crate) ActorHandle);
 
+/// The pacer this provider asked is not there any more.
+#[acton_message]
+struct PacerGone;
+
 /// What the provider sent so far is with the pacer, ahead of anything a
 /// model asks it for after this.
 #[acton_message]
@@ -950,6 +954,24 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
 
     builder.mutate_on::<PermitSaid>(|actor, envelope| heard(actor, envelope.message()));
 
+    // Nobody answers those that ask, so it counts its own requests again. A
+    // limit that is not shared is better than a request that never ends.
+    builder.mutate_on::<PacerGone>(|actor, _| {
+        if actor.model.pacer.take().is_none() {
+            return Reply::ready();
+        }
+        tracing::error!(
+            provider = %actor.model.name,
+            "nobody counts the requests of this provider's models together any more; \
+             each model now keeps the rate limit on its own"
+        );
+        actor.model.rate_limiter.shared = false;
+        let mut waiting: Vec<_> = actor.model.asking.drain().map(|(_, one)| one).collect();
+        waiting.sort_by_key(|one| one.queued_at);
+        actor.model.queue.extend(waiting);
+        drain_queue(actor)
+    });
+
     builder.mutate_on::<ShareLimit>(|actor, envelope| {
         let pacer = envelope.message().0.clone();
         let limiter = &mut actor.model.rate_limiter;
@@ -1414,7 +1436,14 @@ fn ask_permit(
         wait,
     };
     actor.model.asking.insert(ask.permit.clone(), pending);
-    Reply::pending(async move { to.send(ask).await })
+    let me = actor.handle().clone();
+    Reply::pending(async move {
+        if to.try_send(ask).await.is_err() {
+            // By the scheduler, because this actor may have no room for a
+            // message while it handles this one.
+            me.send_after(PacerGone, Duration::ZERO);
+        }
+    })
 }
 
 /// Takes what became of a permit.
@@ -3893,6 +3922,7 @@ mod tests {
     /// Two models that share one request a minute, by a clock of the test's.
     struct Siblings {
         clock: ManualClock,
+        pacer: ActorHandle,
         opus: ActorHandle,
         haiku: ActorHandle,
         /// Who was asked, in order.
@@ -3919,6 +3949,7 @@ mod tests {
             let [opus, haiku] = <[ActorHandle; 2]>::try_from(started).expect("two");
             Self {
                 clock,
+                pacer,
                 opus,
                 haiku,
                 asked,
@@ -3992,6 +4023,28 @@ mod tests {
         both.clock.advance(RATE_LIMIT_WINDOW);
         assert_eq!(both.next().await, "opus");
         idle(&both.opus).await;
+        runtime.shutdown_all().await.expect("clean shutdown");
+    }
+
+    /// Nothing waits for an answer that can't come: neither what asks when
+    /// the pacer is gone nor what waited for it before.
+    #[tokio::test]
+    async fn a_model_counts_alone_when_the_pacer_is_gone() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let mut both = Siblings::start(&mut runtime, RateLimitConfig::new(2, 0)).await;
+        for prompt in ["one", "two"] {
+            both.haiku.send(LLMRequest::simple(prompt)).await;
+            assert_eq!(both.next().await, "haiku");
+        }
+        both.opus.send(LLMRequest::simple("three")).await;
+        Siblings::settled(&both.opus).await;
+        assert!(both.asked.try_recv().is_err(), "it waits");
+
+        both.pacer.stop().await.expect("the pacer stops");
+        both.opus.send(LLMRequest::simple("four")).await;
+        assert_eq!(both.next().await, "opus");
+        assert_eq!(both.next().await, "opus");
+        both.opus.ask(WhenIdle).await.expect("nothing waits");
         runtime.shutdown_all().await.expect("clean shutdown");
     }
 
