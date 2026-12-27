@@ -1,22 +1,25 @@
 //! Running trials side by side.
 //!
-//! One actor owns an evaluation while it runs: which trials are waiting,
-//! how many are out, and the scores that have come back. Each trial runs as
-//! a task off the actor's mailbox and comes home as a message, so the count
+//! One actor owns a set of trials while they run: which are waiting, how
+//! many are out, and the scores that have come back. Each trial runs as a
+//! task off the actor's mailbox and comes home as a message, so the count
 //! of what is running and the list of what has finished change in one place
 //! and in the order the trials ended.
+//!
+//! What a score is, is the caller's: an evaluation's has a verdict and a
+//! record, and the bench only needs to hand it on.
 
-use super::results::{Scored, TrialError, TrialResult};
-use crate::cli::error::CliError;
 use acton_reactive::prelude::*;
 use futures::future::BoxFuture;
 use futures::FutureExt as _;
 use std::collections::VecDeque;
+use std::fmt;
+use std::marker::PhantomData;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How long the command waits for the scores: as long as the trials take.
+/// How long the caller waits for the scores: as long as the trials take.
 ///
 /// A year stands in for "no limit". Each trial is bounded by its own run's
 /// limits, not by this.
@@ -24,25 +27,31 @@ const PATIENCE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// One run of one case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Trial {
+pub(crate) struct Trial {
     /// The case, by position in the dataset.
-    pub(super) case: usize,
+    pub(crate) case: usize,
     /// Which run of the case this is, counted from 1.
-    pub(super) number: usize,
+    pub(crate) number: usize,
 }
 
 /// What runs a trial. The bench decides when; this decides how.
-pub(super) trait Trials: Send + Sync + 'static {
+pub(crate) trait Trials: Send + Sync + 'static {
+    /// What a trial comes to.
+    type Score: Clone + fmt::Debug + Send + Sync + 'static;
+
     /// Runs one trial to its score. A run that fails is a score too.
-    fn run(self: Arc<Self>, trial: Trial) -> BoxFuture<'static, Scored>;
+    fn run(self: Arc<Self>, trial: Trial) -> BoxFuture<'static, Self::Score>;
+
+    /// The score of a trial that broke instead of finishing.
+    fn lost(&self, trial: Trial) -> Self::Score;
 
     /// Told as each trial comes in, in the order they finish.
-    fn came_in(&self, _scored: &Scored, _done: usize, _of: usize) {}
+    fn came_in(&self, _scored: &Self::Score, _done: usize, _of: usize) {}
 }
 
 /// Every case `times` over: each case once, then each case again, so the
 /// second run of a case starts after its first has had time to finish.
-pub(super) fn schedule(cases: usize, times: usize) -> Vec<Trial> {
+pub(crate) fn schedule(cases: usize, times: usize) -> Vec<Trial> {
     (1..=times)
         .flat_map(|number| (0..cases).map(move |case| Trial { case, number }))
         .collect()
@@ -50,18 +59,23 @@ pub(super) fn schedule(cases: usize, times: usize) -> Vec<Trial> {
 
 /// Runs `trials` with no more than `limit` out at once and returns their
 /// scores in the order they finished.
-pub(super) async fn run(
+///
+/// # Errors
+///
+/// When the bench stopped before the last trial was in, as it does when
+/// `runtime` shuts down.
+pub(crate) async fn run<T: Trials>(
     runtime: &ActorRuntime,
-    how: Arc<dyn Trials>,
+    how: Arc<T>,
     trials: Vec<Trial>,
     limit: usize,
-) -> Result<Vec<Scored>, CliError> {
+) -> Result<Vec<T::Score>, AskError> {
     let mut runtime = runtime.clone();
-    let mut bench = runtime.new_actor_with_name::<Bench>("eval_bench".to_string());
+    let mut bench = runtime.new_actor_with_name::<Bench<T>>("bench".to_string());
     bench.model.queue = Queue::new(limit);
     bench.model.how = Some(how);
 
-    bench.mutate_on::<Score>(|actor, ctx| {
+    bench.mutate_on::<Score<T::Score>>(|actor, ctx| {
         actor.model.asked = Some(ctx.reply_envelope());
         let next = actor.model.queue.add(ctx.message().trials.clone());
         send_out(actor.handle(), actor.model.how.as_ref(), next);
@@ -69,7 +83,7 @@ pub(super) async fn run(
         let report = actor.model.report();
         Reply::pending(deliver(report))
     });
-    bench.mutate_on::<CameIn>(|actor, ctx| {
+    bench.mutate_on::<CameIn<T::Score>>(|actor, ctx| {
         let scored = ctx.message().0.clone();
         let next = actor.model.queue.came_in(scored.clone());
         if let Some(how) = &actor.model.how {
@@ -82,53 +96,75 @@ pub(super) async fn run(
     });
 
     let bench = bench.start().await;
-    let scores = bench.ask_with_timeout(Score { trials }, PATIENCE).await;
+    let scores = bench
+        .ask_with_timeout(Score::<T::Score>::of(trials), PATIENCE)
+        .await;
     if let Err(error) = bench.stop().await {
-        tracing::debug!("the eval bench did not stop cleanly: {error}");
+        tracing::debug!("the bench did not stop cleanly: {error}");
     }
-    scores
-        .map(|Scores(scores)| scores)
-        .map_err(|error| CliError::request(format!("the evaluation did not finish: {error}")))
+    scores.map(|Scores(scores)| scores)
 }
 
 /// Run these trials and answer with their scores.
-#[acton_message]
-struct Score {
+#[derive(Clone, Debug)]
+struct Score<S> {
     trials: Vec<Trial>,
+    scored_as: PhantomData<fn() -> S>,
 }
 
-impl Request for Score {
-    type Response = Scores;
+impl<S> Score<S> {
+    fn of(trials: Vec<Trial>) -> Self {
+        Self {
+            trials,
+            scored_as: PhantomData,
+        }
+    }
+}
+
+impl<S: Clone + fmt::Debug + Send + Sync + 'static> Request for Score<S> {
+    type Response = Scores<S>;
 }
 
 /// Every trial's score, in the order they finished.
-#[acton_message]
-struct Scores(Vec<Scored>);
+#[derive(Clone, Debug)]
+struct Scores<S>(Vec<S>);
 
 /// A trial finished.
-#[acton_message]
-struct CameIn(Scored);
+#[derive(Clone, Debug)]
+struct CameIn<S>(S);
 
 /// The bench's state. Every change to it arrives as a message.
-#[acton_actor]
-struct Bench {
-    queue: Queue,
+struct Bench<T: Trials> {
+    queue: Queue<T::Score>,
     /// What runs a trial.
-    how: Option<Arc<dyn Trials>>,
+    how: Option<Arc<T>>,
     /// Who asked for the scores, held until the last trial is in.
     asked: Option<OutboundEnvelope>,
 }
 
-impl std::fmt::Debug for dyn Trials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Trials")
+// Not derived: `T` itself needs neither a default nor a way to print.
+impl<T: Trials> Default for Bench<T> {
+    fn default() -> Self {
+        Self {
+            queue: Queue::new(1),
+            how: None,
+            asked: None,
+        }
     }
 }
 
-impl Bench {
+impl<T: Trials> fmt::Debug for Bench<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Bench")
+            .field("queue", &self.queue)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: Trials> Bench<T> {
     /// The scores and who they go to, once every trial is in and someone
     /// has asked. Hands them over once.
-    fn report(&mut self) -> Option<(OutboundEnvelope, Vec<Scored>)> {
+    fn report(&mut self) -> Option<(OutboundEnvelope, Vec<T::Score>)> {
         if !self.queue.is_done() {
             return None;
         }
@@ -138,7 +174,10 @@ impl Bench {
 }
 
 /// Sends the scores to whoever asked, when there is something to send.
-async fn deliver(report: Option<(OutboundEnvelope, Vec<Scored>)>) {
+async fn deliver<S>(report: Option<(OutboundEnvelope, Vec<S>)>)
+where
+    S: Clone + fmt::Debug + Send + Sync + 'static,
+{
     if let Some((asked, scores)) = report {
         asked.send(Scores(scores)).await;
     }
@@ -146,7 +185,7 @@ async fn deliver(report: Option<(OutboundEnvelope, Vec<Scored>)>) {
 
 /// Starts each of `trials` as a task of the bench's own. The task's score
 /// comes back to the bench as a message.
-fn send_out(bench: &ActorHandle, how: Option<&Arc<dyn Trials>>, trials: Vec<Trial>) {
+fn send_out<T: Trials>(bench: &ActorHandle, how: Option<&Arc<T>>, trials: Vec<Trial>) {
     let Some(how) = how else {
         return;
     };
@@ -155,57 +194,35 @@ fn send_out(bench: &ActorHandle, how: Option<&Arc<dyn Trials>>, trials: Vec<Tria
         bench.tracker().spawn(async move {
             // A trial that panics still has to come in, or the bench would
             // wait for it for good.
-            let scored = AssertUnwindSafe(how.run(trial))
+            let scored = AssertUnwindSafe(Arc::clone(&how).run(trial))
                 .catch_unwind()
                 .await
-                .unwrap_or_else(|_| lost(trial));
+                .unwrap_or_else(|_| how.lost(trial));
             home.send(CameIn(scored)).await;
         });
     }
 }
 
-/// The score of a trial that broke instead of finishing.
-fn lost(trial: Trial) -> Scored {
-    Scored {
-        case: trial.case,
-        result: TrialResult {
-            trial: trial.number,
-            passed: false,
-            failures: Vec::new(),
-            error: Some(TrialError {
-                kind: "runtime".to_string(),
-                message: "the trial stopped unexpectedly; see the log".to_string(),
-            }),
-            answer: None,
-            record: None,
-            duration_ms: 0,
-            input_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-            output_tokens: 0,
-            cost_microusd: None,
-            tool_calls: Vec::new(),
-        },
-    }
-}
-
 /// The order of work: what waits, how much is out, what has come back.
-#[derive(Debug, Default)]
-struct Queue {
+#[derive(Debug)]
+struct Queue<S> {
     waiting: VecDeque<Trial>,
     out: usize,
     limit: usize,
-    scored: Vec<Scored>,
+    scored: Vec<S>,
     total: usize,
 }
 
-impl Queue {
+impl<S> Queue<S> {
     /// A queue that lets `limit` trials out at once, and never fewer than
     /// one.
     fn new(limit: usize) -> Self {
         Self {
+            waiting: VecDeque::new(),
+            out: 0,
             limit: limit.max(1),
-            ..Self::default()
+            scored: Vec::new(),
+            total: 0,
         }
     }
 
@@ -217,7 +234,7 @@ impl Queue {
     }
 
     /// Notes one finished trial and returns the ones to start in its place.
-    fn came_in(&mut self, scored: Scored) -> Vec<Trial> {
+    fn came_in(&mut self, scored: S) -> Vec<Trial> {
         self.out = self.out.saturating_sub(1);
         self.scored.push(scored);
         self.next()
@@ -240,7 +257,7 @@ impl Queue {
         (self.scored.len(), self.total)
     }
 
-    fn take_scores(&mut self) -> Vec<Scored> {
+    fn take_scores(&mut self) -> Vec<S> {
         std::mem::take(&mut self.scored)
     }
 }
@@ -252,11 +269,12 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Semaphore;
 
-    fn score(trial: Trial, passed: bool) -> Scored {
-        let mut scored = lost(trial);
-        scored.result.passed = passed;
-        scored.result.error = None;
-        scored
+    /// What a trial of these tests comes to.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Went {
+        Well,
+        Badly,
+        Nowhere(usize),
     }
 
     #[test]
@@ -279,15 +297,15 @@ mod tests {
         assert!(!queue.is_done());
 
         // One comes in, one goes out in its place.
-        let next = queue.came_in(score(first[0], true));
+        let next = queue.came_in(Went::Well);
         assert_eq!(next.len(), 1);
         assert_eq!(next[0].case, 2);
         assert_eq!(queue.progress(), (1, 5));
 
         // Nothing goes out while both places are still taken.
         let mut out = vec![first[1], next[0]];
-        while let Some(trial) = out.pop() {
-            out.extend(queue.came_in(score(trial, true)));
+        while out.pop().is_some() {
+            out.extend(queue.came_in(Went::Well));
             assert!(queue.out <= 2, "never more than the limit");
         }
         assert!(queue.is_done());
@@ -296,14 +314,14 @@ mod tests {
 
     #[test]
     fn a_limit_of_nothing_still_runs_one_at_a_time() {
-        let mut queue = Queue::new(0);
+        let mut queue = Queue::<Went>::new(0);
 
         assert_eq!(queue.add(schedule(3, 1)).len(), 1);
     }
 
     #[test]
     fn an_empty_queue_is_done_before_it_starts() {
-        let mut queue = Queue::new(4);
+        let mut queue = Queue::<Went>::new(4);
 
         assert!(queue.add(Vec::new()).is_empty());
         assert!(queue.is_done());
@@ -319,7 +337,9 @@ mod tests {
     }
 
     impl Trials for Held {
-        fn run(self: Arc<Self>, trial: Trial) -> BoxFuture<'static, Scored> {
+        type Score = Went;
+
+        fn run(self: Arc<Self>, trial: Trial) -> BoxFuture<'static, Went> {
             Box::pin(async move {
                 let out = self.out.fetch_add(1, Ordering::SeqCst) + 1;
                 self.most.fetch_max(out, Ordering::SeqCst);
@@ -327,11 +347,19 @@ mod tests {
                 pass.forget();
                 self.out.fetch_sub(1, Ordering::SeqCst);
                 assert!(trial.case != 3, "the fourth case breaks");
-                score(trial, trial.case.is_multiple_of(2))
+                if trial.case.is_multiple_of(2) {
+                    Went::Well
+                } else {
+                    Went::Badly
+                }
             })
         }
 
-        fn came_in(&self, _scored: &Scored, done: usize, of: usize) {
+        fn lost(&self, trial: Trial) -> Went {
+            Went::Nowhere(trial.case)
+        }
+
+        fn came_in(&self, _scored: &Went, done: usize, of: usize) {
             assert_eq!(of, 6);
             // Told in order, one at a time.
             assert_eq!(self.announced.fetch_add(1, Ordering::SeqCst) + 1, done);
@@ -362,15 +390,16 @@ mod tests {
         assert_eq!(scores.len(), 6);
         assert!(held.most.load(Ordering::SeqCst) <= 2);
         assert_eq!(held.announced.load(Ordering::SeqCst), 6);
-        let passed = scores.iter().filter(|scored| scored.result.passed).count();
-        // Cases 0, 2 and 4 pass. Case 3 broke and is reported as an error.
-        assert_eq!(passed, 3);
-        let broken: Vec<&Scored> = scores
-            .iter()
-            .filter(|scored| scored.result.error.is_some())
-            .collect();
-        assert_eq!(broken.len(), 1);
-        assert_eq!(broken[0].case, 3);
+        // Cases 0, 2 and 4 pass. Case 3 broke and is reported as such.
+        let well = scores.iter().filter(|went| **went == Went::Well).count();
+        assert_eq!(well, 3);
+        assert_eq!(
+            scores
+                .iter()
+                .filter(|went| matches!(went, Went::Nowhere(_)))
+                .collect::<Vec<_>>(),
+            [&Went::Nowhere(3)]
+        );
     }
 
     #[tokio::test]

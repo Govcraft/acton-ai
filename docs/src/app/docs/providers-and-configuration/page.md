@@ -211,7 +211,7 @@ top_k = 64
 reasoning_effort = "high"
 ```
 
-The `chat` and `run-job` commands inherit the selected provider's `reasoning_effort`. Omit the key to leave the model's default in place. Set it to `"none"` to request that a model disable reasoning. The available levels depend on the server and model. Anthropic ignores this setting.
+The `chat` and `run-job` commands inherit the selected provider's `reasoning_effort`. Omit the key to leave the model's default in place. Set it to `"none"` to request that a model disable reasoning. The available levels [depend on the model](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/providers.md#reasoning-effort). That page also says what happens with a level the model lacks.
 
 In 0.41 and later, [override sampling and configuration per call](/docs/running-jobs#change-one-invocation) with options such as `--seed 43`, `--reasoning-effort none` or `--set providers.judge.timeout_secs=90`. Jobs can supply defaults for the same sampling fields.
 
@@ -226,7 +226,7 @@ In 0.41 and later, [override sampling and configuration per call](/docs/running-
 | `presence_penalty` | `f64` | OpenAI | Penalize tokens that have appeared at all in the text so far |
 | `seed` | `u64` | OpenAI and compatible endpoints | Seed for reproducible sampling (best effort) |
 | `stop_sequences` | `Vec<String>` | All providers | Custom sequences that cause the model to stop generating |
-| `reasoning_effort` | `ReasoningEffort` | OpenAI and compatible endpoints, including Ollama | `"none"`, `"minimal"`, `"low"`, `"medium"`, or `"high"` |
+| `reasoning_effort` | `ReasoningEffort` | All providers, where the model takes it | `"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"` or `"max"` |
 
 {% callout type="note" title="Provider-specific parameters" %}
 Set `type = "openai-compatible"` for servers such as llama-server or vLLM that accept `top_k`. With `type = "openai"`, the client omits `top_k` even if you set a custom base URL. If you leave `top_k` unset, the server chooses its default.
@@ -295,7 +295,7 @@ let reasoning = response.reasoning.as_deref();
 
 For a stream, collect `LLMStreamEvent::Reasoning { text }` fragments in order, separately from answer tokens. The `End` event carries the reported usage. The high-level runtime keeps reasoning out of `on_token` and collected answer text, and sends it back to the model only as [the next section](#sending-reasoning-back) says. Treat any reasoning you store as sensitive.
 
-OpenAI-compatible servers can send `reasoning_content` or `reasoning`. The client takes the first nonempty value in that order. Anthropic can return `thinking` blocks. The client excludes signatures and redacted blocks. A provider may withhold reasoning even when it reports a token count.
+OpenAI-compatible servers can send `reasoning_content` or `reasoning`. The client takes the first nonempty value in that order. Anthropic can return `thinking` blocks. The text excludes signatures and redacted blocks. Within a turn the client sends the blocks back whole, as Anthropic requires when the model calls tools. A provider may withhold reasoning even when it reports a token count.
 
 `Usage.reasoning_tokens` defaults to zero when the provider omits the breakdown. The count is already included in `output_tokens` and `total_tokens()`. Use the totals directly for cost accounting.
 
@@ -449,7 +449,7 @@ To see what was settled, read the `context window resolved` log line, or call `A
 | `temperature`, `top_p`, `top_k`, `seed`, `stop_sequences`, `frequency_penalty`, `presence_penalty` | the same names under `options` |
 | `max_tokens` | `options.num_predict` |
 | the settled context window | `options.num_ctx` |
-| `reasoning_effort` | `think` (`false` for `none`, else `"low"`, `"medium"` or `"high"`) |
+| `reasoning_effort` | `think` (`false` for `none`, else the level by name). A level the server does not name for the model is refused before the request is sent, because Ollama would use the model's default instead without saying so. |
 | a response schema | `format` |
 | `api_key`, `api_key_env`, `api_key_file` | an `Authorization: Bearer` header, for a server behind a proxy or `https://ollama.com` |
 | `extra_body` | top-level fields as written, such as `keep_alive`. Fields under `options` are kept beside the ones above. |

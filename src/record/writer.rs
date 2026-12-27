@@ -79,6 +79,15 @@ pub(crate) struct LiveSecrets {
     chatgpt: Option<crate::chatgpt::ChatGpt>,
 }
 
+#[cfg(any(feature = "tls-ring", feature = "fips"))]
+impl From<crate::chatgpt::ChatGpt> for LiveSecrets {
+    fn from(chatgpt: crate::chatgpt::ChatGpt) -> Self {
+        Self {
+            chatgpt: Some(chatgpt),
+        }
+    }
+}
+
 impl LiveSecrets {
     /// The ones of this runtime.
     pub(crate) fn of(ai: &ActonAI) -> Self {

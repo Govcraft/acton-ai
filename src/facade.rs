@@ -515,8 +515,18 @@ impl ActonAI {
     /// such as `lm-studio` for a server on a private network.
     #[must_use = "the secrets are taken out of nothing by themselves"]
     pub async fn secrets(&self) -> crate::secrets::Secrets {
-        let live = crate::record::writer::LiveSecrets::of(self).now().await;
-        self.inner.keys.and(live)
+        self.secret_source().now().await
+    }
+
+    /// Where to ask for the [`secrets`](Self::secrets), for an actor that
+    /// writes for as long as this runtime runs, such as a
+    /// [`FactStore`](crate::memory::FactStore).
+    #[must_use]
+    pub fn secret_source(&self) -> crate::secrets::SecretSource {
+        crate::secrets::SecretSource::new(
+            self.inner.keys.clone(),
+            crate::record::writer::LiveSecrets::of(self),
+        )
     }
 
     /// The ChatGPT sign-in, when a provider is configured to use a
@@ -812,9 +822,14 @@ impl ActonAI {
         name: &str,
         request: Option<&crate::llm::SamplingParams>,
     ) -> Option<crate::llm::SamplingParams> {
-        match (self.inner.limits.borrow().sampling.get(name), request) {
+        let mut base = self.inner.limits.borrow().sampling.get(name).cloned();
+        let facts = self.inner.provider_facts.get(name);
+        if let (Some(base), true) = (&mut base, facts.is_some_and(|of| of.leaves_effort_out)) {
+            base.reasoning_effort = None;
+        }
+        match (base, request) {
             (Some(base), Some(request)) => Some(base.merge_with(request)),
-            (Some(base), None) => Some(base.clone()),
+            (base, None) => base.filter(|base| !base.is_empty()),
             (None, request) => request.cloned(),
         }
     }
@@ -1517,10 +1532,11 @@ impl ActonAI {
             .map(|(_, source)| *source)
     }
 
-    /// Returns what the launch announced about the named provider's context
-    /// window, in the order it was announced: that a smaller window was
-    /// loaded than the runtime would have liked, that the server did not
-    /// settle one in time, or that the window is small to work in.
+    /// Returns what the launch announced about the named provider, in the
+    /// order it was announced: that its reasoning effort is not sent as it
+    /// is configured, that a smaller context window was loaded than the
+    /// runtime would have liked, that the server did not settle one in
+    /// time, or that the window is small to work in.
     ///
     /// These are the texts of the launch's
     /// [`LaunchEvent::Notice`](crate::launch::LaunchEvent::Notice)s, kept
@@ -1686,6 +1702,22 @@ impl ActonAI {
     #[must_use]
     pub fn workspace(&self) -> Option<&std::path::Path> {
         self.inner.workspace.as_deref()
+    }
+
+    /// What a [`ProjectFiles`](crate::mention::ProjectFiles) needs to list
+    /// the files this runtime's file tools may read, for a person who points
+    /// at one with `@`.
+    ///
+    /// The folder is the [`workspace`](Self::workspace), or the current
+    /// directory without one. What the tools are kept out of is left out.
+    #[must_use]
+    pub fn project_files(&self) -> crate::mention::ProjectFilesConfig {
+        let folder = self.inner.workspace.clone().unwrap_or_else(|| ".".into());
+        let closed = self.inner.kept_out.iter().chain(&self.inner.shielded);
+        closed.fold(
+            crate::mention::ProjectFilesConfig::new(folder),
+            crate::mention::ProjectFilesConfig::keep_out_of,
+        )
     }
 
     /// Returns the named builtin's execution path, sandbox routing included.
@@ -2497,6 +2529,8 @@ pub struct ActonAIBuilder {
     /// Whether the program lays its own effort and temperature over what
     /// each provider was started with, so that a provider keeps that.
     sampling_stays: bool,
+    /// Set by [`follow_config_file`](Self::follow_config_file).
+    follow_config_file: Option<bool>,
     /// Whether prompts are told today's date. Builder beats TOML.
     default_date_in_prompt: Option<bool>,
     /// How long one tool call may run. Builder beats TOML.
@@ -3971,6 +4005,41 @@ impl ActonAIBuilder {
         self
     }
 
+    /// Whether the runtime follows edits made to its configuration file
+    /// while it runs. It does by default, for the file named with
+    /// [`from_config_file`](Self::from_config_file),
+    /// [`config_file`](Self::config_file) or
+    /// [`save_settings_to`](Self::save_settings_to).
+    ///
+    /// The file is looked at every two seconds. Spend caps, prices,
+    /// context windows, the summaries policy, round limits, reasoning
+    /// effort, temperature and a stricter approval mode count within a few
+    /// seconds of the edit. An edit that loosens something, such as a
+    /// higher cap, is never taken this way. Everything else counts from the
+    /// next start. [`ConfigReloaded`](crate::config::ConfigReloaded) and
+    /// [`ConfigFileInvalid`](crate::config::ConfigFileInvalid) are
+    /// broadcast about it.
+    ///
+    /// Pass `false` for a run that has to stay what it was started as, such
+    /// as an evaluation. A runtime on a
+    /// [driven time source](crate::clock::TimeSource::driven) follows its
+    /// file only when this is `true`.
+    #[must_use]
+    pub fn follow_config_file(mut self, follow: bool) -> Self {
+        self.follow_config_file = Some(follow);
+        self
+    }
+
+    /// On a time source the program drives, nothing happens that it did not
+    /// ask for.
+    fn follows_config_file(&self) -> bool {
+        let driven = self
+            .time_source
+            .as_ref()
+            .is_some_and(crate::clock::TimeSource::is_driven);
+        self.follow_config_file.unwrap_or(!driven)
+    }
+
     /// Attempts to load from config file, ignoring errors if no config exists.
     ///
     /// This is useful when config files are optional. Parse errors are still
@@ -4794,6 +4863,9 @@ impl ActonAIBuilder {
                 || self.repeated_rounds_from_file,
         };
         self.config_kept.limits_live = limits_follow;
+        self.config_kept.look_every = self
+            .follows_config_file()
+            .then_some(crate::config::LOOK_EVERY);
         // The most output each provider may be asked for. With a ledger, the
         // accountant sets a request's worst case aside before it is sent,
         // and this is the output half of that worst case.
@@ -4910,6 +4982,7 @@ impl ActonAIBuilder {
         let mut provider_models = HashMap::new();
         let mut provider_facts = HashMap::new();
         let mut provider_sampling = HashMap::new();
+        let mut effort_notices: Vec<(String, Vec<String>)> = Vec::new();
         // Only providers that actually configured a chain go in here: the
         // prompt loop treats absence as "dispatch exactly as before".
         let mut provider_failover = HashMap::new();
@@ -4989,7 +5062,14 @@ impl ActonAIBuilder {
         );
         for (name, config) in std::mem::take(&mut self.providers) {
             provider_models.insert(name.clone(), config.model.clone());
-            provider_facts.insert(name.clone(), crate::providers::ProviderFacts::of(&config));
+            let mut facts = crate::providers::ProviderFacts::of(&config);
+            // A supplied client decides for itself what it sends.
+            if !self.provider_clients.contains_key(&name) {
+                let checked = CheckedEffort::of(&name, &config)?;
+                facts.leaves_effort_out = checked.left_out;
+                effort_notices.push((name.clone(), checked.notices));
+            }
+            provider_facts.insert(name.clone(), facts);
             if !config.sampling.is_empty() {
                 provider_sampling.insert(name.clone(), config.sampling.clone());
             }
@@ -5527,6 +5607,7 @@ impl ActonAIBuilder {
             },
             window_seeds,
             &providers,
+            effort_notices,
             &announcer,
         )
         .await?;
@@ -5536,6 +5617,17 @@ impl ActonAIBuilder {
             seeds: window_seeds,
             asked: windows_asked,
         } = context_windows;
+        // A server that names its model's levels knows better than any list.
+        for (name, asked) in &windows_asked {
+            let levels = asked
+                .answer
+                .as_ref()
+                .and_then(|answer| answer.reasoning_efforts.clone());
+            if let (Some(facts), Some(levels)) = (provider_facts.get_mut(name), levels) {
+                facts.leaves_effort_out = acton_llm::takes_no_effort(&levels);
+                facts.reasoning_efforts = levels;
+            }
+        }
 
         let compaction = resolve_compaction(
             self.compaction_override.take(),
@@ -6713,6 +6805,56 @@ struct WindowSeed {
     /// Ollama's own API does. Such a provider is always asked: it is how
     /// the model comes to be loaded with the window the runtime trims to.
     sized_per_request: bool,
+    /// The fallback model.
+    fallback_model: Option<String>,
+    /// The reasoning effort the provider is configured with, which the
+    /// server may say the model lacks.
+    effort: Option<crate::llm::ReasoningEffort>,
+}
+
+/// What becomes of the reasoning effort a provider is configured with.
+#[derive(Default)]
+struct CheckedEffort {
+    /// What the person is told, where it is not sent as it is.
+    notices: Vec<String>,
+    /// Whether the model takes none, so that it is not sent at all.
+    left_out: bool,
+}
+
+impl CheckedEffort {
+    /// Checks the effort of `config` against the levels its service is
+    /// known to hold a model to.
+    fn of(provider: &str, config: &ProviderConfig) -> Result<Self, ActonAIError> {
+        let Some(effort) = config.sampling.reasoning_effort else {
+            return Ok(Self::default());
+        };
+        let known = |model| (model, config.certain_efforts(model, None));
+        let fallback = config.fallback_model.as_deref().map(known);
+        Self::against(provider, effort, known(&config.model), fallback)
+    }
+
+    fn against(
+        provider: &str,
+        effort: crate::llm::ReasoningEffort,
+        model: acton_llm::ModelEfforts<'_>,
+        fallback: Option<acton_llm::ModelEfforts<'_>>,
+    ) -> Result<Self, ActonAIError> {
+        let notices =
+            acton_llm::check_configured_effort(effort, model, fallback).map_err(|error| {
+                let reason = match error.kind {
+                    crate::llm::LLMErrorKind::InvalidConfig { reason, .. } => reason,
+                    _ => error.to_string(),
+                };
+                ActonAIError::configuration(
+                    format!("providers.{provider}.reasoning_effort"),
+                    reason,
+                )
+            })?;
+        Ok(Self {
+            notices,
+            left_out: model.1.is_some_and(acton_llm::takes_no_effort),
+        })
+    }
 }
 
 impl WindowSeed {
@@ -6729,7 +6871,28 @@ impl WindowSeed {
                 config.provider_type,
                 acton_llm::ProviderType::Ollama { .. }
             ),
+            fallback_model: config.fallback_model.clone(),
+            effort: config.sampling.reasoning_effort,
         }
+    }
+
+    /// Checks the configured reasoning effort against the levels the server
+    /// said its models take.
+    fn check_effort(
+        &self,
+        provider: &str,
+        described: &ModelDescription,
+    ) -> Result<CheckedEffort, ActonAIError> {
+        let Some(effort) = self.effort else {
+            return Ok(CheckedEffort::default());
+        };
+        let fallback = self.fallback_model.as_deref();
+        CheckedEffort::against(
+            provider,
+            effort,
+            (&self.model, described.reasoning_efforts.as_deref()),
+            fallback.map(|model| (model, described.fallback_reasoning_efforts.as_deref())),
+        )
     }
 
     /// Whether only the server can say how much this provider takes.
@@ -6839,6 +7002,7 @@ async fn resolve_context_windows(
     settings: WindowSettings<'_>,
     seeds: HashMap<String, WindowSeed>,
     providers: &HashMap<String, ActorHandle>,
+    earlier: Vec<(String, Vec<String>)>,
     announcer: &Announcer,
 ) -> Result<ResolvedWindows, ActonAIError> {
     let asked = seeds
@@ -6865,6 +7029,12 @@ async fn resolve_context_windows(
         .map(|(name, (wanted, answer))| (name, limits::Asked { wanted, answer }))
         .collect();
     let mut notices: HashMap<String, Vec<String>> = HashMap::new();
+    for (name, earlier) in earlier {
+        for notice in &earlier {
+            announcer.notice(&name, notice);
+        }
+        notices.entry(name).or_default().extend(earlier);
+    }
 
     for (name, described) in &described {
         let Some(described) = described else {
@@ -6876,7 +7046,11 @@ async fn resolve_context_windows(
                 refusal.clone(),
             ));
         }
-        for notice in &described.notices {
+        let effort = match seeds.get(name) {
+            Some(seed) => seed.check_effort(name, described)?.notices,
+            None => Vec::new(),
+        };
+        for notice in effort.iter().chain(&described.notices) {
             announcer.notice(name, notice);
             notices
                 .entry(name.clone())
@@ -8350,6 +8524,23 @@ mod tests {
 
         assert!(ai.is_budget_enforced());
         ai.shutdown().await.expect("clean shutdown");
+    }
+
+    /// Following the file is the default for a program in real time, and
+    /// something to ask for on a time source the program drives.
+    #[test]
+    fn the_file_is_followed_unless_the_program_says_otherwise() {
+        let driven = || {
+            let start =
+                crate::clock::EventTime::parse_rfc3339("2026-01-01T00:00:00Z").expect("a time");
+            ActonAI::builder().time_source(crate::clock::TimeSource::driven(start))
+        };
+        assert!(ActonAI::builder().follows_config_file());
+        assert!(!ActonAI::builder()
+            .follow_config_file(false)
+            .follows_config_file());
+        assert!(!driven().follows_config_file());
+        assert!(driven().follow_config_file(true).follows_config_file());
     }
 
     #[tokio::test]

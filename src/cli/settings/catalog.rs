@@ -322,7 +322,7 @@ pub(crate) fn sheet(
                             .find(|(of, _)| of == name)
                             .map(|(_, size)| *size),
                         hosted_at: hosted_at(held),
-                        takes_effort: !held.provider_type.eq_ignore_ascii_case("anthropic"),
+                        efforts: held.reasoning_efforts(),
                     })
                     .collect()
             }),
@@ -550,9 +550,11 @@ impl Book<'_> {
             } else {
                 self.source(&key)
             },
-            // A provider that takes no effort says so whatever file it is
-            // in.
+            // A model that takes no effort says so whatever file its
+            // provider is in. One this chat still sends can be dropped,
+            // which is what the model needs to answer again.
             kind: match &base.kind {
+                Kind::Fixed(_) if flag.is_some() || own.is_some() => Kind::Choice(Vec::new()),
                 Kind::Fixed(_) => base.kind.clone(),
                 other => self.provider_kind(other.clone()),
             },
@@ -1239,11 +1241,14 @@ approval = "ask"
 
     #[test]
     fn a_setting_that_cannot_work_says_why_instead_of_offering_a_change() {
-        // An Anthropic provider is sent no reasoning effort.
-        let sheet = sheet_of(&FILE.replace("\"local\"", "\"claude\""), None);
+        // An older model takes no reasoning effort.
+        let file = FILE
+            .replace("\"local\"", "\"claude\"")
+            .replace("claude-opus-5-6", "claude-haiku-4-5");
+        let sheet = sheet_of(&file, None);
         let effort = sheet.entry(Id::Effort).expect("listed");
         assert_eq!(effort.shown, "not used");
-        assert!(matches!(&effort.kind, Kind::Fixed(why) if why.contains("Anthropic")));
+        assert!(matches!(&effort.kind, Kind::Fixed(why) if why.contains("claude-haiku-4-5")));
     }
 
     /// An allow list decides what runs unasked, and a `deny` comes before

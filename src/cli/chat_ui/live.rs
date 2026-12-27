@@ -24,6 +24,10 @@ use crossterm::event::{Event, EventStream};
 use futures::StreamExt as _;
 use tokio::sync::{mpsc, watch};
 
+use crate::again::{
+    PlanRuns, RunPlan, RunsAgain, RunsConfig, RunsFinished, RunsPlanned, RunsStarted, StartRuns,
+    StopRuns, MOST_RUNS,
+};
 use crate::approval::desk::{Answered, Question};
 use crate::attention::{
     Attention, Happened, Happening, Notice, Presence, Standing, StandingChanged, WorkEnd,
@@ -32,13 +36,12 @@ use crate::case::suggest::{
     ProposedCheck, SkipSuggestion, Suggest, Suggested, SuggestionErrorKind, SuggestionOutcome,
     Suggestions,
 };
-use crate::case::Observed;
+use crate::case::{Expect, Observed};
 use crate::cli::chat_records::ChatRecords;
-use crate::cli::commands::eval::again;
 use crate::cli::commands::eval::case::RecordedTurn;
 use crate::cli::error::CliError;
 use crate::cli::setup;
-use crate::conversation::{Added, AnythingToAdd, Conversation, StreamToken};
+use crate::conversation::{Added, AnythingToAdd, Conversation, StreamToken, DEFAULT_SYSTEM_PROMPT};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::memory::{
@@ -56,6 +59,7 @@ use crate::shell::{
 };
 use crate::types::{MessageId, TurnId};
 
+use super::again::{Ear, Report};
 use super::ansi::line_of;
 use super::calling::{Calling, KEEP_TITLE, RESTORE_TITLE};
 use super::composer::{append_history, load_history};
@@ -81,6 +85,10 @@ const SIGNALS: usize = 32;
 /// How long a stopped turn is given to wind down before its record is
 /// taken. Stopping is nearly always immediate; this bounds the rest.
 const STOPPED_TURN_WAIT: Duration = Duration::from_secs(2);
+
+/// How long planning the runs of `/again` may take. It copies the files
+/// once, and a large repository takes its time.
+const PLANNING: Duration = Duration::from_secs(600);
 
 /// What the screen asks of the loop.
 #[derive(Debug)]
@@ -648,10 +656,24 @@ pub(super) async fn run(
         None
     };
 
+    // The runs of `/again` are made by an actor of their own, from the
+    // records of the chat's turns.
+    let again = match (&records, &cases.again) {
+        (Some(records), Some(desk)) => {
+            let mut how = RunsConfig::new(records.again(), desk.config.clone());
+            if let Some(file) = &desk.config_file {
+                how = how.config_file(file);
+            }
+            Some(RunsAgain::start(ai, how).await)
+        }
+        _ => None,
+    };
+
     let chat = Chat {
         conv,
         ai,
         cases,
+        again: again.as_ref(),
         suggestions: suggestions.as_ref(),
         screen: &screen,
         shell: &shell,
@@ -663,7 +685,6 @@ pub(super) async fn run(
         keeper: keeper.as_ref(),
         records,
         memory,
-        approvals: approvals.as_ref(),
     };
     let result = chat.run(&mut heard, agents).await;
 
@@ -673,8 +694,8 @@ pub(super) async fn run(
     drop(open);
     // A command of the person's that is still running stops with its shell.
     let _ = shell.stop().await;
-    if let Some(suggestions) = &suggestions {
-        let _ = suggestions.stop().await;
+    for helper in [&suggestions, &again].into_iter().flatten() {
+        let _ = helper.stop().await;
     }
     // The reply means the rows are off the terminal. A screen that has
     // stopped has nothing on it to take off.
@@ -1205,8 +1226,8 @@ struct Chat<'a> {
     memory: Option<ActorHandle>,
     /// The actor that asks the model for suggestions, unless they are off.
     suggestions: Option<&'a ActorHandle>,
-    /// Who rules on this chat's tool calls, when anyone has to.
-    approvals: Option<&'a crate::approval::desk::Approvals>,
+    /// The actor that runs a turn again, when turns are recorded.
+    again: Option<&'a ActorHandle>,
 }
 
 /// A check the model proposed for a turn, waiting for `/case keep`.
@@ -1223,10 +1244,9 @@ struct Carried {
     /// The last check proposed or written for a turn, by the turn's id.
     /// `/again` holds its runs to it.
     check: Option<(String, serde_json::Value)>,
-    /// Runs `/again` has described and not started: the turn's id, how
-    /// many, and how their tools were found to be ruled on. `/again go`
-    /// starts them.
-    again: Option<(String, usize, again::ToolsRun)>,
+    /// Runs `/again` has described and not started. `/again go` starts
+    /// them.
+    again: Option<RunPlan>,
     /// How far the conversation is saved.
     saved: Saved,
     /// What the last turn took, for `/receipt`.
@@ -1741,8 +1761,8 @@ impl Chat<'_> {
 
     /// `/again`: runs the conversation's last recorded turn several more
     /// times beside the chat, each on its own copy of the files, and says
-    /// how the runs went. A model that is paid for by the request is
-    /// described first and started with `/again go`.
+    /// how the runs went. Runs that need a yes are described first and
+    /// started with `/again go`.
     async fn again(
         &self,
         rest: &str,
@@ -1750,7 +1770,7 @@ impl Chat<'_> {
         carried: &mut Carried,
         leaving: &mut bool,
     ) -> Vec<Line> {
-        let (Some(records), Some(desk)) = (&self.records, &self.cases.again) else {
+        let (Some(records), Some(runs)) = (&self.records, self.again) else {
             return vec![Line::dim(
                 "  A turn is run again from its record, and turns are not recorded: \
                  record_chat is off under [cli] in your config.",
@@ -1761,181 +1781,102 @@ impl Chat<'_> {
                 "  No turn of this conversation is on record yet.",
             )];
         };
-        let (id, record) = (last.turn, last.record);
-        let turn = match RecordedTurn::of(record.clone()) {
-            Ok(turn) => turn,
-            Err(why) => {
-                return vec![refused(format!(
-                    "The turn's record could not be read: {why}"
-                ))]
-            }
-        };
-        let pending = carried.again.take();
+        let waiting = carried.again.take().filter(|plan| plan.turn == last.turn);
         let (times, go) = match rest {
             "" => (3, None),
-            "go" => match pending {
-                Some((described, times, tools)) if described == turn.id() => (times, Some(tools)),
-                _ => {
+            "go" => match waiting {
+                Some(plan) => (plan.times, Some(plan)),
+                None => {
                     return vec![Line::dim(
                         "  No runs are waiting to start. /again 5 describes five.",
                     )]
                 }
             },
             number => match number.parse::<usize>() {
-                Ok(times) if (1..=again::MOST).contains(&times) => (times, None),
+                Ok(times) if (1..=MOST_RUNS).contains(&times) => (times, None),
                 _ => {
                     return vec![refused(format!(
-                        "After /again comes how many runs, from 1 to {}, or go.",
-                        again::MOST
+                        "After /again comes how many runs, from 1 to {MOST_RUNS}, or go."
                     ))]
                 }
             },
         };
-
-        let expect = carried
+        let check = carried
             .check
             .as_ref()
-            .filter(|(checked, _)| checked == turn.id())
-            .map(|(_, expect)| expect.clone());
-        let rerun = match again::Rerun::of(&turn, expect.as_ref()) {
-            Ok(rerun) => rerun,
+            .filter(|(checked, _)| *checked == last.turn.to_string())
+            .map(|(_, expect)| expect);
+        let expect = match check.map(Expect::from_json).transpose() {
+            Ok(expect) => expect,
             Err(why) => return vec![refused(format!("This turn cannot be run again: {why}"))],
         };
-        // The runs ask the provider the turn was answered by, while this
-        // chat still has it.
-        let provider = turn
-            .provider()
-            .filter(|name| self.ai.provider_names().any(|known| known == name));
-        let asked = provider
-            .as_deref()
-            .unwrap_or(self.ai.default_provider_name());
-        let priced = self.ai.is_priced(asked);
-        let workspace = records.workspace().to_path_buf();
-        let copies = crate::cli::files_copy::can_copy(&workspace).await;
-        let launch = again::Launch {
-            config: desk.config.clone(),
-            config_dir: desk.config_dir.clone(),
-            config_file: desk.config_file.clone(),
-            provider: provider.clone(),
-            sent: turn.sent(),
-            workspace,
-            copies,
-            chat: self.ai.clone(),
+
+        // A check changed since the runs were described is the one meant.
+        let described = go.is_some();
+        let plan = match go.filter(|plan| plan.expect == expect) {
+            Some(plan) => plan,
+            None => {
+                let system = self
+                    .cases
+                    .again
+                    .as_ref()
+                    .and_then(|desk| desk.config.cli.as_ref()?.default_system_prompt.clone())
+                    .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string());
+                let asked = PlanRuns::new(
+                    self.conv.id().clone(),
+                    last.turn,
+                    last.record,
+                    records.workspace(),
+                    times,
+                )
+                .checking(expect)
+                .system_if_missing(system);
+                // Trying the sandbox takes a copy of the files, which can
+                // take a while in a large repository.
+                match runs.ask_with_timeout(asked, PLANNING).await {
+                    Ok(RunsPlanned {
+                        result: Ok(plan), ..
+                    }) => plan,
+                    Ok(RunsPlanned {
+                        result: Err(why), ..
+                    }) => return vec![refused(format!("This turn cannot be run again: {why}"))],
+                    Err(why) => {
+                        return vec![refused(format!("The runs could not be planned: {why}"))]
+                    }
+                }
+            }
         };
-        let not_on_record = super::again::not_on_record(&launch.sent);
-        let credential_replaced = launch
-            .sent
-            .system
-            .as_ref()
-            .is_some_and(|system| system.contains(crate::config::redact::REDACTED));
-        // Found out once, by a test write, and kept for `/again go`.
-        let (tools, go) = match go {
-            Some(tools) => (tools, true),
-            None => (launch.tools().await, false),
-        };
-        // Commands that run with nobody asked are said first, whatever
-        // the model costs, unless this chat already runs them so.
-        let chat_asks = match &self.approvals {
-            Some(approvals) => approvals.mode().await != Some(crate::config::ApprovalMode::Auto),
-            None => false,
-        };
-        let asks_first = priced || (tools == again::ToolsRun::Unasked && chat_asks);
-        // A model on this machine answers one request at a time.
-        let at_once = if priced { times.min(3) } else { 1 };
-        let builtin = crate::tools::builtins::BuiltinTools::available();
-        let mut left_out: Vec<String> = record
-            .tool_calls
-            .iter()
-            .filter(|call| !builtin.contains(&call.name.as_str()))
-            .map(|call| call.name.clone())
-            .collect();
-        left_out.sort();
-        left_out.dedup();
-        let short = id.to_string();
-        let brief = super::again::Brief {
-            turn: short[short.len().saturating_sub(6)..].to_string(),
-            times,
-            at_once,
-            copies,
-            tools,
-            asks_first,
-            check: expect.as_ref().map(ToString::to_string),
-            live: rerun.live.clone(),
-            left_out,
-            not_on_record,
-            credential_replaced,
-            turn_cost: record.cost.as_ref().map(|cost| cost.total_microusd),
-            left_of_cap: self.spend().await.and_then(|spend| {
-                spend
-                    .cap_microusd
-                    .map(|cap| cap.saturating_sub(spend.spent_microusd))
-            }),
-            priced,
-        };
-        if asks_first && !go {
-            carried.again = Some((turn.id().to_string(), times, tools));
-            return brief.lines();
+        let brief = super::again::brief(&plan, check.map(ToString::to_string).as_deref());
+        if !described && !plan.needs_yes.is_empty() {
+            carried.again = Some(plan);
+            return brief;
         }
-        if go {
+        if described {
             self.say(vec![Line::dim(format!(
-                "  Running, {at_once} at a time. Ctrl+C stops the runs."
+                "  Running, {} at a time. Ctrl+C stops the runs.",
+                plan.at_once
             ))])
             .await;
         } else {
-            self.say(brief.lines()).await;
+            self.say(brief).await;
         }
 
-        let out = records
-            .again()
-            .join(turn.id())
-            // Each `/again` keeps its own records, in the order they
-            // were made.
-            .join(again::batch());
         // From here Ctrl+C stops the runs, and does not leave the chat.
         self.screen.send(Working).await;
-        let (stop, stopped) = watch::channel(false);
-        let (came_in, mut comes_in) = mpsc::unbounded_channel();
-        let checked = rerun.checked;
-        let running = again::run(
-            again::Runs {
-                rerun,
-                launch,
-                tools,
-                out: out.clone(),
-                stop: stopped,
-                came_in,
-            },
-            times,
-            at_once,
-        );
-        tokio::pin!(running);
-        let mut stopping = false;
-        let finished = loop {
-            tokio::select! {
-                finished = &mut running => break finished,
-                Some(run) = comes_in.recv() => {
-                    self.say(super::again::row(&run, checked)).await;
-                }
-                signal = heard.recv(), if !stopping => match signal {
-                    Some(Signal::Interrupt) => {
-                        stopping = true;
-                        let _ = stop.send(true);
-                    }
-                    Some(Signal::Quit) | None => {
-                        stopping = true;
-                        *leaving = true;
-                        let _ = stop.send(true);
-                    }
-                    // The screen holds messages back until the loop is
-                    // ready, so none is lost here.
-                    Some(Signal::Submit(_)) => {}
-                },
+        let (ear, mut reports) = Ear::open(self.ai).await;
+        let start = StartRuns::new(plan.batch.clone(), &ear).agreeing_to(plan.needs_yes.clone());
+        let over = match runs.ask(start).await {
+            Ok(RunsStarted { result: Ok(()), .. }) => {
+                self.until_over(runs, &plan, &mut reports, heard, leaving)
+                    .await
             }
+            Ok(RunsStarted {
+                result: Err(why), ..
+            }) => Err(why.to_string()),
+            Err(why) => Err(why.to_string()),
         };
-        // Rows that came in as the last run did.
-        while let Ok(run) = comes_in.try_recv() {
-            self.say(super::again::row(&run, checked)).await;
-        }
+        // It has nothing left to hear.
+        let _ = ear.stop().await;
         // The runs' spend is on this chat's books.
         self.screen
             .send(Spent {
@@ -1943,9 +1884,44 @@ impl Chat<'_> {
                 plans: self.plans().await,
             })
             .await;
-        match finished {
-            Ok(runs) => super::again::summary(&runs, checked, &out, dirs::home_dir().as_deref()),
-            Err(error) => vec![refused(format!("The runs did not finish: {error}"))],
+        match over {
+            Ok(over) => {
+                super::again::summary(&over, plan.expect.is_some(), dirs::home_dir().as_deref())
+            }
+            Err(why) => vec![refused(format!("The runs did not finish: {why}"))],
+        }
+    }
+
+    /// Shows each run as it ends, and stops them all when the person says
+    /// so. Returns what they came to.
+    async fn until_over(
+        &self,
+        runs: &ActorHandle,
+        plan: &RunPlan,
+        reports: &mut mpsc::UnboundedReceiver<Report>,
+        heard: &mut mpsc::Receiver<Signal>,
+        leaving: &mut bool,
+    ) -> Result<RunsFinished, String> {
+        let mut stopping = false;
+        loop {
+            tokio::select! {
+                report = reports.recv() => match report {
+                    Some(Report::Ran(run)) => self.say(super::again::row(&run)).await,
+                    Some(Report::Over(over)) => return Ok(over),
+                    None => return Err("the chat is shutting down".to_string()),
+                },
+                signal = heard.recv(), if !stopping => {
+                    match signal {
+                        Some(Signal::Interrupt) => {}
+                        Some(Signal::Quit) | None => *leaving = true,
+                        // The screen holds messages back until the loop is
+                        // ready, so none is lost here.
+                        Some(Signal::Submit(_)) => continue,
+                    }
+                    stopping = true;
+                    runs.send(StopRuns::new(plan.batch.clone())).await;
+                }
+            }
         }
     }
 

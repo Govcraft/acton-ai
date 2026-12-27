@@ -866,8 +866,10 @@ impl Facts<'_> {
         mark: &SettingProvider,
     ) -> Vec<SettingEntry> {
         let of = |field: &str| key(["providers", &mark.name, field]);
-        let anthropic =
-            held.is_some_and(|held| held.provider_type.eq_ignore_ascii_case("anthropic"));
+        let levels = held.map_or_else(
+            || crate::llm::ReasoningEffort::ALL.to_vec(),
+            NamedProviderConfig::reasoning_efforts,
+        );
         let model = Described {
             what: What::Model,
             name: "model",
@@ -878,22 +880,26 @@ impl Facts<'_> {
             resets: false,
         };
         let effort = Described {
-            what: What::Effort { used: !anthropic },
+            what: What::Effort {
+                used: !levels.is_empty(),
+            },
             name: "reasoning effort",
             group: SettingGroup::Model,
             about: "How much the model reasons before it answers, on a model that takes the \
                     setting.",
-            kind: if anthropic {
+            kind: if levels.is_empty() {
+                let model = held.map_or("The model", |held| held.model.as_str());
                 SettingKind::Fixed {
-                    why: "Requests to an Anthropic provider carry no reasoning effort, so \
-                          there is nothing for this to change."
-                        .to_string(),
+                    why: format!(
+                        "{model} takes no reasoning effort, so there is nothing for this to \
+                         change."
+                    ),
                 }
             } else {
                 SettingKind::Choice(
-                    ["none", "minimal", "low", "medium", "high"]
+                    levels
                         .into_iter()
-                        .map(|level| SettingChoice::word(level, ""))
+                        .map(|level| SettingChoice::word(level.as_str(), ""))
                         .collect(),
                 )
             },

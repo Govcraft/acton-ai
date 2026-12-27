@@ -176,3 +176,69 @@ impl Bill {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_spend_cap_is_reached_at_the_cap_and_past_it() {
+        let stands = |spent, cap| Dollars::exact(spent, cap);
+        assert!(!stands(4_999_999, Some(5_000_000)).reached());
+        assert!(stands(5_000_000, Some(5_000_000)).reached());
+        assert!(stands(5_010_000, Some(5_000_000)).reached());
+        // Without a cap there is nothing to reach.
+        assert!(!stands(5_010_000, None).reached());
+    }
+
+    #[test]
+    fn a_total_goes_on_a_bill_only_against_a_cap() {
+        let stands = |cap| Dollars::exact(420_000, cap);
+        let capped = Bill::of(Cost::Micros(42_100), Some(stands(Some(5_000_000))));
+        assert_eq!(capped.spend, Some(stands(Some(5_000_000))));
+        assert_eq!(capped.cost, Cost::Micros(42_100));
+        // A total with no cap to hold it against is not on every answer.
+        assert_eq!(
+            Bill::of(Cost::Micros(42_100), Some(stands(None))).spend,
+            None
+        );
+        assert!(Bill::of(Cost::NotShown, Some(stands(None))).is_empty());
+        assert!(!Bill::of(Cost::NoPrice, None).is_empty());
+    }
+
+    #[test]
+    fn a_cap_knows_what_is_left_and_when_it_is_reached() {
+        let fresh = TokenCap::exact(0, 1_000);
+        let partly = TokenCap::exact(250, 1_000);
+        let spent = TokenCap::exact(1_000, 1_000);
+        // One request can take the count past the cap.
+        let past = TokenCap::exact(1_400, 1_000);
+
+        assert_eq!(fresh.left(), 1_000);
+        assert_eq!(partly.left(), 750);
+        assert_eq!(spent.left(), 0);
+        assert_eq!(past.left(), 0);
+        assert!(!fresh.reached());
+        assert!(!partly.reached());
+        assert!(spent.reached());
+        assert!(past.reached());
+    }
+
+    #[test]
+    fn a_cap_saved_before_estimates_were_told_apart_reads_as_exact() {
+        let saved: TokenCap = serde_json::from_str(r#"{"used":412300,"cap":2000000}"#)
+            .expect("a cap as an earlier version saved it");
+        assert_eq!(saved, TokenCap::exact(412_300, 2_000_000));
+        // And an exact count is still written that way.
+        assert_eq!(
+            serde_json::to_string(&saved).expect("a cap as text"),
+            r#"{"used":412300,"cap":2000000}"#
+        );
+        let about = serde_json::to_string(&saved.about()).expect("a cap as text");
+        assert_eq!(about, r#"{"used":412300,"cap":2000000,"estimated":true}"#);
+        assert_eq!(
+            serde_json::from_str::<TokenCap>(&about).expect("a cap read back"),
+            saved.about()
+        );
+    }
+}

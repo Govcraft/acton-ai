@@ -128,6 +128,9 @@ impl ProviderType {
     }
 }
 
+/// The name Claude's thinking goes by.
+pub(crate) const ANTHROPIC_ORIGIN: &str = "anthropic";
+
 /// The name reasoning from a ChatGPT plan goes by.
 pub(crate) const CHATGPT_ORIGIN: &str = "chatgpt";
 
@@ -145,32 +148,67 @@ fn reasoning_origin(base_url: &str, model: &str) -> String {
 /// Where OpenAI's API lives.
 const OPENAI_API_URL: &str = "https://api.openai.com/v1";
 
-/// Reasoning budget requested from a compatible OpenAI endpoint.
-/// Support depends on the model/server. Ollama maps `None` to disabled thinking.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// How much a model reasons before it answers.
+///
+/// A model takes some of these levels, and which ones differs:
+/// [`ProviderConfig::reasoning_efforts`] lists them. A level a model lacks is
+/// an error, never swapped for another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum ReasoningEffort {
-    /// Disable reasoning where supported.
+    /// No reasoning, on a model that can go without.
     None,
-    /// Minimal reasoning budget.
+    /// The least a model reasons.
     Minimal,
-    /// Low reasoning budget.
+    /// Little reasoning.
     Low,
-    /// Medium reasoning budget.
+    /// A balance of depth, time and cost.
     Medium,
-    /// High reasoning budget.
+    /// Thorough reasoning.
     High,
+    /// More than `high`, for long work.
+    XHigh,
+    /// The most the model can do.
+    Max,
 }
 
-impl std::fmt::Display for ReasoningEffort {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
+impl ReasoningEffort {
+    /// Every level, least first.
+    pub const ALL: [Self; 7] = [
+        Self::None,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::XHigh,
+        Self::Max,
+    ];
+
+    /// The level as a configuration writes it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
             Self::None => "none",
             Self::Minimal => "minimal",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
-        })
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    /// The level a configuration writes as `name`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|level| level.as_str() == name)
+    }
+}
+
+impl std::fmt::Display for ReasoningEffort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -928,7 +966,8 @@ impl ProviderConfig {
                 .reasoning_field
                 .map(|_| reasoning_origin(base_url, &self.model)),
             ProviderType::ChatGptPlan { .. } => Some(CHATGPT_ORIGIN.to_string()),
-            ProviderType::Anthropic | ProviderType::Ollama { .. } | ProviderType::Custom => None,
+            ProviderType::Anthropic => Some(ANTHROPIC_ORIGIN.to_string()),
+            ProviderType::Ollama { .. } | ProviderType::Custom => None,
         }
     }
 

@@ -370,13 +370,19 @@ async fn a_runtime_lists_its_providers_for_someone_choosing_one() {
     assert!(small.is_default);
     assert_eq!(small.model, "small-model");
     assert_eq!(small.location, ProviderLocation::ThisMachine);
-    assert_eq!(small.reasoning_efforts.len(), 5);
+    assert_eq!(small.reasoning_efforts.len(), 7);
     assert!(small.context_window.is_some());
 
     let claude = &listed[1];
     assert!(!claude.is_default);
     assert_eq!(claude.location.hosted_host(), Some("api.anthropic.com"));
-    assert!(claude.reasoning_efforts.is_empty());
+    // The model's own, not every level there is.
+    let levels: Vec<&str> = claude
+        .reasoning_efforts
+        .iter()
+        .map(|level| level.as_str())
+        .collect();
+    assert_eq!(levels, ["low", "medium", "high", "xhigh", "max"]);
     assert!(
         !format!("{listed:?}").contains("sk-ant-not-a-real-key"),
         "no key is in the list"

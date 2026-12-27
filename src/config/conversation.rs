@@ -488,7 +488,7 @@ mod tests {
     const FILE: &str = "default_provider = \"local\"\n\
         [providers.local]\ntype = \"openai-compatible\"\nmodel = \"small\"\n\
         base_url = \"http://127.0.0.1:9/v1\"\ntemperature = 0.7\n\
-        [providers.claude]\ntype = \"anthropic\"\nmodel = \"large\"\n";
+        [providers.claude]\ntype = \"anthropic\"\nmodel = \"claude-haiku-4-5\"\n";
 
     fn list() -> SettingsList {
         let config = crate::config::from_str(FILE).expect("a configuration");
@@ -633,8 +633,8 @@ mod tests {
 
         let claude = ConversationChoice::provider(&provider("claude", false, hosted()));
         assert_eq!(chosen.choose(claude, &list), Ok(true));
-        // An Anthropic request carries no effort, so there is none to set
-        // on the provider the conversation is on now.
+        // The model takes no effort, so there is none to set on the
+        // provider the conversation is on now.
         let effort = ConversationChoice::Effort(Some(ReasoningEffort::Low));
         assert!(matches!(
             chosen.choose(effort, &list),

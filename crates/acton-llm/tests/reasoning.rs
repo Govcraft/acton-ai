@@ -66,6 +66,11 @@ async fn check_both(
                 fragments.push(text);
             }
             LLMStreamEvent::Token { text } => answer.push_str(&text),
+            // Kept to send back, and the same in both response modes.
+            LLMStreamEvent::ReasoningState { state } => {
+                assert_eq!(state.text, expected_fragments.concat());
+                assert_eq!(Some(state), reply.reasoning_state);
+            }
             LLMStreamEvent::End { stop_reason, usage } => {
                 assert_eq!(fragments, expected_fragments);
                 assert_eq!(answer, reply.content);
@@ -156,7 +161,7 @@ async fn disabled_reasoning_has_no_text_or_events() -> Result<(), LLMError> {
 }
 
 #[tokio::test]
-async fn anthropic_assembles_thinking_without_signatures_or_redactions() -> Result<(), LLMError> {
+async fn anthropic_shows_thinking_without_signatures_or_redactions() -> Result<(), LLMError> {
     let usage =
         json!({"input_tokens":7,"output_tokens":5,"output_tokens_details":{"thinking_tokens":3}});
     let full = json!({
@@ -178,6 +183,7 @@ async fn anthropic_assembles_thinking_without_signatures_or_redactions() -> Resu
         json!({"type":"content_block_stop","index":1}),
         json!({"type":"content_block_start","index":2,"content_block":{"type":"thinking","thinking":""}}),
         json!({"type":"content_block_delta","index":2,"delta":{"type":"thinking_delta","thinking":"second"}}),
+        json!({"type":"content_block_delta","index":2,"delta":{"type":"signature_delta","signature":"opaque"}}),
         json!({"type":"content_block_stop","index":2}),
         json!({"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":"answer"}}),
         json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},

@@ -124,8 +124,8 @@ impl fmt::Display for CaseErrorKind {
                 "a case with history needs an input, the message the conversation goes on with",
             ),
             Self::SaidWhileItRan => f.write_str(
-                "a message was sent to the model while it worked, and a case cannot say when \
-                 the model hears it",
+                "a message was sent to the model while it worked, and in another run the model \
+                 would hear it at another point",
             ),
             Self::NoCases => f.write_str("it has no cases"),
             Self::NotRead { why } | Self::NotWritten { why } => f.write_str(why),

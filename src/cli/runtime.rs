@@ -223,7 +223,9 @@ impl CliRuntime {
             .app_name("acton-ai")
             // A chat lays its session's own effort and temperature over what
             // its provider was started with, and tells the person so.
-            .sampling_stays();
+            .sampling_stays()
+            // A command is what it was started as.
+            .follow_config_file(false);
 
         // Stage CLI-supplied skill paths before apply_config so they appear
         // first in the resulting list; config-supplied paths append.
@@ -500,7 +502,8 @@ impl CliRuntime {
     ) -> Result<acton_reactive::prelude::ActorHandle, CliError> {
         let mut runtime = self.ai.runtime().clone();
         let time = self.ai.time_source().clone();
-        FactStore::start_with_time_source(&mut runtime, &self.fact_store, time)
+        let secrets = self.ai.secret_source();
+        FactStore::start_with_time_source(&mut runtime, &self.fact_store, secrets, time)
             .await
             .map_err(|error| CliError::request(format!("project memory: {error}")))
     }

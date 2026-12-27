@@ -167,7 +167,7 @@ pub fn providers(&self) -> Vec<ProviderInfo>
 pub fn provider_info(&self, name: &str) -> Option<ProviderInfo>
 ```
 
-Every configured provider as someone choosing between them sees it, the default first and then by name. This is what a model picker lists. A `ProviderInfo` (in `acton_ai::providers`) has the provider's `name`, which `Conversation::set_provider` takes, its `model`, `is_default`, its `location`, its `context_window` with where the size came from, and `reasoning_efforts`, the efforts a request to it can carry, least first. An empty list means the client sends none, so show no effort control. That is what the client sends, not what the model honours.
+Every configured provider as someone choosing between them sees it, the default first and then by name. This is what a model picker lists. A `ProviderInfo` (in `acton_ai::providers`) has the provider's `name`, which `Conversation::set_provider` takes, its `model`, `is_default`, its `location`, its `context_window` with where the size came from, and `reasoning_efforts`, the efforts a request to it can carry, least first. An empty list means the model takes none, so show no effort control. A model the library does not know is listed with every level its provider could take. An Ollama server names its own model's levels.
 
 `location` is `ProviderLocation::ThisMachine`, `PrivateNetwork { host }` for another machine on a private network, `Hosted { host }` for anything beyond, or `Unknown` for a client the application supplied. `location.host()` names the machine for the two that have one, and `hosted_host()` only for `Hosted`. It is judged from the address alone. No key and no address is in a `ProviderInfo`.
 #### `settings()`
@@ -211,7 +211,21 @@ Every provider in the configuration has its own entries: model, reasoning effort
 
 The list holds the settings that have a control. Any other key the configuration sets is in `settings()` as `key = value`, so the two together are the whole configuration.
 
-`settings_file_differences()` reads the file when it is called and names every key the file gives another value than the one in force, or that only one of the two sets. A front end calls it when its window comes forward to say that the file was changed from outside. Nothing watches the file. When the file cannot be read as a configuration, `unreadable` says why and `keys` is empty.
+`settings_file_differences()` reads the file when it is called and names every key the file gives another value than the one in force, or that only one of the two sets. A front end calls it when its window comes forward to say that the file was changed from outside. When the file cannot be read as a configuration, `unreadable` says why and `keys` is empty.
+
+#### When the file is edited while the runtime runs
+
+A runtime that was started from a file follows it: the one named with `from_config_file(..)`, `config_file(..)` or `save_settings_to(..)`. A person edits it, or another program saves a setting in it, and within a few seconds the runtime takes what is safe to take. Nobody knows who made the edit, so a setting is taken only when all of this holds:
+
+- An actor of the runtime follows it: the spend and token caps, prices, context windows, the summaries policy, round limits, reasoning effort, temperature and the approval mode.
+- This run has no value of its own for it, neither from the builder nor from a change made for the run.
+- It loosens nothing. A higher cap, a lower price under a cap in dollars or an approval mode that asks less stays out of the run.
+
+Subscribe an actor to hear of it. `ConfigReloaded` is broadcast once for each version of the file that changed a setting. `taken` names what is in force now, `next_start` what counts from the next start, and `held` what loosens something, each with its key, the file's value and what it would mean. To take a held one, let the person make the change: send its value with `ChangeSettings::saved(.., Caller::Person)`, which is answered with `Held` and the word to type. What was taken is also broadcast as `ConfigChanged` with `by: Caller::File`.
+
+`ConfigFileInvalid` says that the file is gone or cannot be used as it is, and why. The runtime keeps what it has until the file is good again.
+
+Turn it off with `ActonAIBuilder::follow_config_file(false)` for a run that has to stay what it was started as, such as an evaluation. A runtime on a driven time source does not follow its file unless you pass `true`. An edit never counts as agreement to a project's own file: the next start still asks where it would have asked.
 
 #### What one conversation chose for itself
 
@@ -739,6 +753,35 @@ if let Some(next) = queue.pop() {
 - An application that starts another runtime to change the model calls `pause`, or `hand_over` once it moves the conversation. `carried` gives the queue to the new runtime, which calls `resume`.
 
 `Recall` is the way back through the messages sent before. `older` gives the one before, and `newer` leads down again, to what was being written. Call `forget` when the person changes the text. `sent_list` makes the list, with a message sent several times in a row in it once.
+
+### Pointing at a file with `@`
+
+`acton_ai::mention` lists a project's files while a person types, and sends the pictures they name. `ProjectFiles` is an actor for one folder. It walks and ranks beside its mailbox, so typing never waits for it:
+
+```rust
+use acton_ai::mention::{mention_at, FindFiles, PrepareMessage, ProjectFiles, StopFinding};
+
+// `panel` is your actor that draws the list. It handles `FilesFound`.
+let config = runtime.project_files().showing_to(&panel);
+let files = ProjectFiles::start(&mut actors, config).await;
+
+// After each keystroke. `cursor` is a byte offset into `text`.
+match mention_at(&text, cursor) {
+    Some(mention) => files.send(FindFiles { typed: mention.typed, at_most: 12 }).await,
+    None => files.send(StopFinding).await,
+}
+
+// Before sending.
+let ready = files.ask(PrepareMessage { text }).await?;
+conversation.send(ready.content).await?;
+```
+
+- **A match** has `shown`, which is safe to draw, and `insert`, which replaces the mention's `range`: `@src/main.rs`, or `@"my notes.md"` for a name with a space. `letters` says which characters of `shown` matched.
+- **A folder's `insert`** ends in `/` with no closing quote. Ask again after putting it in, and the list shows what is inside. After a file, close the list and add a space.
+- **Only the newest question is answered.** The answer comes again while the first walk finds more. `coverage` says whether the walk is going, is done, or stopped at its limit of 200,000 entries or 10 seconds.
+- **Left out:** what git ignores, cache folders, links to folders, and whatever the file tools refuse. A file that an ignore rule matches is left out even if git tracks it. The person can still type its path.
+- **Only the path is sent.** The model reads the file with its tools. A picture goes along as a picture, up to 20 MB, and `left_out` names each one that did not with the reason. A name with no file behind it stays text.
+- **Whether the model takes pictures** isn't known here. A provider refuses a message with a picture that its model can't take, so tell the person when that happens.
 
 ## When to call a person back
 

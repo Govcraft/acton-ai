@@ -4,8 +4,8 @@
 //! keeps the same record, so a trial that fails can be read the way any
 //! other run is.
 
-use super::bench::{Trial, Trials};
 use super::results::{Scored, TrialError, TrialResult};
+use crate::again::bench::{Trial, Trials};
 use crate::case::{Case, Observed, Speaker};
 use crate::cli::commands::run_job::{JobPlan, Ran, Structured};
 use crate::cli::error::CliError;
@@ -47,8 +47,14 @@ pub(super) struct Grader {
 }
 
 impl Trials for Work {
+    type Score = Scored;
+
     fn run(self: Arc<Self>, trial: Trial) -> BoxFuture<'static, Scored> {
         Box::pin(async move { self.score(trial).await })
+    }
+
+    fn lost(&self, trial: Trial) -> Scored {
+        lost(trial)
     }
 
     fn came_in(&self, scored: &Scored, done: usize, of: usize) {
@@ -256,18 +262,35 @@ impl Work {
     }
 }
 
+/// The score of a trial that broke instead of finishing.
+pub(super) fn lost(trial: Trial) -> Scored {
+    errored(
+        trial,
+        TrialError {
+            kind: "runtime".to_string(),
+            message: "the trial stopped unexpectedly; see the log".to_string(),
+        },
+        0,
+    )
+}
+
 /// The score of a trial whose run could not start.
 pub(super) fn unfinished(trial: Trial, error: &CliError, started: Instant) -> Scored {
+    errored(trial, describe(error), millis(started))
+}
+
+/// The score of a trial that has no answer.
+fn errored(trial: Trial, error: TrialError, duration_ms: u64) -> Scored {
     Scored {
         case: trial.case,
         result: TrialResult {
             trial: trial.number,
             passed: false,
             failures: Vec::new(),
-            error: Some(describe(error)),
+            error: Some(error),
             answer: None,
             record: None,
-            duration_ms: millis(started),
+            duration_ms,
             input_tokens: 0,
             cache_read_tokens: 0,
             cache_creation_tokens: 0,

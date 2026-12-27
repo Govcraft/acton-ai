@@ -4,6 +4,7 @@
 pub mod breaker;
 mod config;
 mod content;
+mod effort;
 mod error;
 mod extra_body;
 pub mod limits;
@@ -19,12 +20,16 @@ pub use content::{
     sniff_media_type, validate_images, Content, ContentPart, Image, ImageDetail, ImageSource,
     DEFAULT_IMAGE_TOKENS, SUPPORTED_IMAGE_MEDIA_TYPES,
 };
+pub use effort::{
+    check_configured_effort, check_effort, efforts_from_ollama_show, fallback_effort,
+    takes_no_effort, ModelEfforts,
+};
 pub use error::{describes_model_tool_fault, LLMError, LLMErrorKind};
 pub use extra_body::ExtraBody;
 pub use limits::{catalog_limits, ModelLimits};
 pub use messages::{
-    Message, MessageRole, ReasoningKept, ReasoningSize, ReasoningState, StopReason, ToolCall,
-    ToolChoice, ToolDefinition, Usage,
+    Message, MessageRole, ReasoningKept, ReasoningPlace, ReasoningSize, ReasoningState, ReplyPart,
+    StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
 pub use sanitize::sanitize_history;
 

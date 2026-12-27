@@ -11,15 +11,12 @@
 //! read by people who never saw the record.
 
 use crate::case::{
-    text_of, Case, CaseError, CaseErrorKind, CaseOptions, Dataset, Expect, KeptCase, MadeCase,
-    TakenId,
+    Case, CaseError, CaseErrorKind, CaseOptions, Dataset, Expect, KeptCase, MadeCase, TakenId,
 };
-use crate::cli::commands::run_job::AsRecorded;
 use crate::cli::error::CliError;
 use crate::cli::output::OutputWriter;
 use crate::cli::runtime::CliRuntime;
 use crate::cli::ConfigSource;
-use crate::config::redact;
 use crate::record::RunRecord;
 use crate::secrets::Secrets;
 use serde_json::Value;
@@ -137,7 +134,7 @@ fn what_helps(problem: &CaseError) -> &'static str {
     }
 }
 
-/// The record of one turn, read for the chat's `/case` and `/again`.
+/// The record of one turn, read for the chat's `/case`.
 pub(crate) struct RecordedTurn {
     turn: Arc<RunRecord>,
     /// The same as JSON, as its file holds it.
@@ -158,37 +155,16 @@ impl RecordedTurn {
         self.record["meta"]["id"].as_str().unwrap_or_default()
     }
 
-    /// The provider the turn's first request went to, when it made one.
-    pub(crate) fn provider(&self) -> Option<String> {
-        self.record["rounds"][0]["provider"]
-            .as_str()
-            .filter(|name| !name.is_empty())
-            .map(str::to_string)
-    }
-
-    /// What the turn's first request was sent with besides its messages.
-    pub(crate) fn sent(&self) -> AsRecorded {
-        sent(&self.record)
-    }
-
     /// The turn itself.
     pub(crate) fn record(&self) -> &RunRecord {
         &self.turn
     }
 
-    /// The turn as a case to run again beside the chat, with what it was
-    /// sent as recorded: the case is run and not written anywhere.
-    pub(super) fn as_a_case(&self, expect: Option<&Value>) -> Result<MadeCase, String> {
-        let mut options = CaseOptions::new().with_credentials();
-        if let Some(expect) = expect {
-            options = options.checking(Expect::from_json(expect).map_err(|e| e.to_string())?);
-        }
-        Case::from_record(&self.turn, options).map_err(|problem| problem.to_string())
-    }
-
     /// Why the turn can be made no case of, when it cannot.
     pub(crate) fn no_case(&self) -> Option<String> {
-        self.as_a_case(None).err()
+        let options = CaseOptions::new();
+        let made = Case::from_record(&self.turn, options);
+        made.err().map(|problem| problem.to_string())
     }
 
     /// Adds the turn to the dataset at `path` as a case that makes the
@@ -213,38 +189,6 @@ impl RecordedTurn {
         let kept = Dataset::keep(path, &made, TakenId::Number)
             .map_err(|problem| format!("dataset '{}': {problem}", path.display()))?;
         Ok(notes(Some((path, &kept)), &made))
-    }
-}
-
-/// What the turn's first request was sent with besides its messages.
-///
-/// A turn that reached no model has no request, so its record holds
-/// neither a prompt nor settings. Settings with a credential replaced
-/// in them are not what was sent, and count as not on record.
-fn sent(record: &Value) -> AsRecorded {
-    let first = &record["rounds"][0];
-    let messages = first["messages_added"]
-        .as_array()
-        .filter(|_| first["messages_carried"].as_u64() == Some(0));
-    let sampling = match &first["sampling"] {
-        _ if !first.is_object() => None,
-        Value::Null => Some(crate::llm::SamplingParams::default()),
-        sent if sent.to_string().contains(redact::REDACTED) => None,
-        sent => serde_json::from_value(sent.clone()).ok(),
-    };
-    AsRecorded {
-        system: messages.map(|messages| {
-            messages
-                .iter()
-                .filter(|message| message["role"].as_str() == Some("system"))
-                .map(|message| text_of(&message["content"]))
-                .collect::<Vec<_>>()
-                .join("\n\n")
-        }),
-        sampling,
-        max_rounds: record["meta"]["settings"]["max_tool_rounds"]
-            .as_u64()
-            .and_then(|rounds| usize::try_from(rounds).ok()),
     }
 }
 
@@ -362,56 +306,6 @@ fn values(count: usize) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn what_a_turn_was_sent_with_is_read_from_its_first_request() {
-        let sent = |record: Value| sent(&record);
-        let round = |messages: Value, sampling: Value| {
-            serde_json::json!({
-                "meta": { "settings": { "max_tool_rounds": 5 } },
-                "rounds": [
-                    { "messages_carried": 0, "messages_added": messages, "sampling": sampling },
-                    { "messages_carried": 2, "sampling": { "temperature": 1.0 } }
-                ]
-            })
-        };
-        let asked = serde_json::json!([
-            { "role": "system", "content": "Be brief." },
-            { "role": "user", "content": "Hi" }
-        ]);
-
-        let whole = sent(round(
-            asked.clone(),
-            serde_json::json!({ "temperature": 0.3 }),
-        ));
-        assert_eq!(whole.system.as_deref(), Some("Be brief."));
-        assert_eq!(
-            whole.sampling.and_then(|sampling| sampling.temperature),
-            Some(0.3)
-        );
-        assert_eq!(whole.max_rounds, Some(5));
-
-        // A request with no settings and no prompt was sent without them,
-        // which is on record.
-        let bare = sent(round(
-            serde_json::json!([{ "role": "user", "content": "Hi" }]),
-            Value::Null,
-        ));
-        assert_eq!(bare.system.as_deref(), Some(""));
-        assert_eq!(bare.sampling, Some(crate::llm::SamplingParams::default()));
-
-        // A replaced credential is not what was sent, and a turn that
-        // reached no model sent nothing.
-        let replaced = sent(round(
-            asked,
-            serde_json::json!({ "extra_body": { "token": "[redacted]" } }),
-        ));
-        assert_eq!(replaced.sampling, None);
-        assert_eq!(
-            sent(serde_json::json!({ "meta": {}, "rounds": [] })),
-            AsRecorded::default()
-        );
-    }
 
     #[test]
     fn a_kept_case_is_given_with_the_command_that_runs_it() {

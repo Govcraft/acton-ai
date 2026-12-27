@@ -91,6 +91,7 @@ pub(crate) mod list;
 mod loosening;
 pub(crate) mod loosening_words;
 pub(crate) mod project_config;
+mod reload;
 /// Where the `acton-ai` command keeps its chats: `[persistence] db_path`
 /// where it is set, otherwise beside a configuration file chosen by name,
 /// otherwise in the person's data folder.
@@ -127,6 +128,9 @@ pub use list::{
     CompareWithFile, FileDifferences, ListSettings, NextValue, SettingChoice, SettingEntry,
     SettingGroup, SettingKind, SettingProvider, SettingSource, SettingWhen, SettingsList,
 };
+
+pub(crate) use reload::LOOK_EVERY;
+pub use reload::{ConfigFileInvalid, ConfigReloaded, HeldInFile};
 
 pub use keeper::{
     Caller, ChangeSettings, ConfigChanged, ConfirmChange, KeepSetting, ReadSettings, Setting,
