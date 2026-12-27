@@ -1253,6 +1253,7 @@ impl ToolStep {
             decided_by,
             crate::record::ToolResult::Error(reason.to_string()),
             None,
+            None,
         )
         .await;
 
@@ -1368,6 +1369,10 @@ impl ToolStep {
             .as_ref()
             .ok()
             .map(|value| u64::try_from(value.to_string().len()).unwrap_or(u64::MAX));
+        let in_words = match (&self.tool, &result) {
+            (Some(tool), Ok(value)) => tool.executor.in_words(value),
+            _ => None,
+        };
         // The policy let the call ask. Whether anything came of it was the
         // person's to say.
         let said = match (&self.tool, &result) {
@@ -1388,6 +1393,7 @@ impl ToolStep {
                 Ok(value) => crate::record::ToolResult::Ok(value.clone()),
                 Err(error) => crate::record::ToolResult::Error(error.to_string()),
             },
+            in_words.clone(),
             said,
         )
         .await;
@@ -1414,10 +1420,6 @@ impl ToolStep {
             ),
         };
 
-        let in_words = match (&self.tool, &result) {
-            (Some(tool), Ok(value)) => tool.executor.in_words(value),
-            _ => None,
-        };
         let outcome = in_words.map_or(ToolOutcome::Ran(result), ToolOutcome::InWords);
         (outcome, executed)
     }
@@ -1436,6 +1438,7 @@ impl ToolStep {
             crate::record::ToolDecision::Refused,
             Decider::Settlement,
             crate::record::ToolResult::Error(feedback.to_string()),
+            None,
             None,
         )
         .await;
@@ -1460,6 +1463,7 @@ impl ToolStep {
         decision: crate::record::ToolDecision,
         decided_by: Decider,
         result: crate::record::ToolResult,
+        in_words: Option<String>,
         said: Option<PersonSaid>,
     ) {
         let Some(recorder) = &self.recorder else {
@@ -1477,6 +1481,7 @@ impl ToolStep {
                 decided_by: decided_by.to_string(),
                 elapsed: self.started.elapsed(),
                 result,
+                in_words,
                 said,
             })
             .await;
