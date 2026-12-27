@@ -599,6 +599,14 @@ impl Screen {
         self.spend = spend;
     }
 
+    /// The cap changed. What was spent is told again after the next turn,
+    /// and the row must not name the old cap until then.
+    pub(crate) fn cap_changed(&mut self, dollars: Option<f64>) {
+        if let Some(spend) = &mut self.spend {
+            spend.cap_microusd = dollars.map(|cap| (cap * 1_000_000.0).round() as u64);
+        }
+    }
+
     /// What each provider that is a ChatGPT plan has used so far. The row
     /// shows the one that is answering.
     pub(crate) fn plans(&mut self, plans: Plans) {

@@ -143,7 +143,8 @@ pub(crate) fn invalid_toml(text: &str, error: &toml::de::Error) -> String {
         let line = 1 + before.iter().filter(|byte| **byte == b'\n').count();
         format!(" at line {line}")
     });
-    format!("invalid TOML{line}: {}", error.message())
+    let what = error.message().replace('\n', ", ");
+    format!("invalid TOML{line}: {what}")
 }
 
 /// Returns the paths that would be searched for configuration files.

@@ -1137,25 +1137,26 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
     keeper.mutate_on::<FileRead>(|actor, ctx| {
         let read = ctx.message();
         let news = actor.model.file_read(read);
-        // The screen's status row says how calls are approved.
-        let mode = ["cli", "approval"].map(String::from).to_vec();
-        let approval = read.told.taken.contains(&mode).then(|| {
-            let row = actor
-                .model
-                .sheet
-                .as_ref()
-                .and_then(|sheet| sheet.row(&mode));
-            SettingChanged {
-                key: mode.join("."),
-                value: row
-                    .and_then(|row| row.value.clone())
-                    .or_else(|| Some(ApprovalMode::Ask.as_str().to_string())),
+        // What the chat uses from now on is announced as after a change
+        // made here: the status row follows the approval mode and the cap.
+        let sheet = actor.model.sheet.as_ref();
+        let taken: Vec<SettingChanged> = read
+            .told
+            .taken
+            .iter()
+            .filter_map(|key| sheet?.row(key))
+            .map(|row| SettingChanged {
+                key: row.key_shown().unwrap_or_default(),
+                value: row.value.clone().or_else(|| {
+                    // The mode a chat asks by when nothing names one.
+                    (row.id == Id::Approval).then(|| ApprovalMode::Ask.as_str().to_string())
+                }),
                 in_effect: true,
-            }
-        });
+            })
+            .collect();
         let broker = actor.broker().clone();
         Reply::pending(async move {
-            if let Some(changed) = approval {
+            for changed in taken {
                 broker.broadcast(changed).await;
             }
             if let Some(news) = news {

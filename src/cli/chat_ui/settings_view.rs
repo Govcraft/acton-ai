@@ -614,7 +614,7 @@ pub(crate) fn file_lines(news: &FileNews) -> Vec<Line> {
                     values.as_ref().map_or_else(
                         || "  is as it was in this chat".to_string(),
                         |(here, later)| {
-                            format!("  stays {here} in this chat, {later} from your next chat")
+                            format!("  {here} in this chat, {later} from your next chat")
                         },
                     ),
                 ));
@@ -814,7 +814,7 @@ approval = "ask"
                 "  ✓ spend cap  $5.00 → $2.00",
                 "  – model  qwen from your next chat",
                 "  – tool_policy.deny  changes with your next chat",
-                "  ! token cap  stays 1,000 tokens in this chat, 9,000 tokens from your next chat",
+                "  ! token cap  1,000 tokens in this chat, 9,000 tokens from your next chat",
                 "    The token cap goes up.",
                 "    To have it here too, type /settings token-cap 9000",
             ]

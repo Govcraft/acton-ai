@@ -7,7 +7,7 @@ use super::{Choice, ConversationSettings, Entry, Group, Id, Kind, Sheet, Source,
 use crate::cli::overrides::Origins;
 use crate::cli::trust::SANDBOX_BY_DEFAULT;
 use crate::config::list::{self, Facts};
-pub(crate) use crate::config::list::{approval_shown, dollars, grouped, number};
+pub(crate) use crate::config::list::{approval_shown, exact_dollars, grouped, number};
 use crate::config::{
     ActonAIConfig, ApprovalMode, NamedProviderConfig, SettingEntry, SettingGroup, SettingKind,
     SettingSource, SettingWhen,
@@ -941,7 +941,7 @@ fn typed(value: &toml::Value) -> String {
     match value {
         toml::Value::String(text) => text.clone(),
         toml::Value::Boolean(on) => if *on { "on" } else { "off" }.to_string(),
-        toml::Value::Float(amount) => number(*amount),
+        toml::Value::Float(amount) => amount.to_string(),
         toml::Value::Table(_) => list::price_in(value)
             .map_or_else(String::new, |(input, output)| {
                 list::price_typed(input, output)
@@ -1385,8 +1385,9 @@ approval = "ask"
         assert_eq!(number(0.7), "0.7");
         assert_eq!(number(1.0), "1");
         assert_eq!(number(0.0), "0");
-        assert_eq!(dollars(5.0), "$5.00");
-        assert_eq!(dollars(1234.5), "$1,234.50");
+        assert_eq!(exact_dollars(5.0), "$5.00");
+        assert_eq!(exact_dollars(1234.5), "$1,234.50");
+        assert_eq!(exact_dollars(0.005), "$0.005");
         if let Some(home) = dirs::home_dir() {
             assert_eq!(
                 tilde(&home.join("code")),

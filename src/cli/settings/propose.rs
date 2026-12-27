@@ -1,6 +1,6 @@
 //! Checking a change before anything is touched.
 
-use super::catalog::{approval_shown, dollars, grouped, number};
+use super::catalog::{approval_shown, exact_dollars, grouped, number};
 use super::{Entry, Id, Keep, Kind, Live, Sheet, When};
 use crate::config::config_file::Edit;
 use crate::config::list::{price_from, price_shown, price_typed, INPUT_PRICE, OUTPUT_PRICE};
@@ -586,6 +586,8 @@ impl Sheet {
             Wanted::Default => None,
             Wanted::Word(word) => Some(word.clone()),
             Wanted::Whole(count) => Some(count.to_string()),
+            // A cap is kept as it was typed, however small.
+            Wanted::Decimal(amount) if entry.id == Id::SpendCap => Some(amount.to_string()),
             Wanted::Decimal(amount) => Some(number(*amount)),
             Wanted::Price(input, output) => Some(price_typed(*input, *output)),
         };
@@ -598,7 +600,7 @@ impl Sheet {
                 if word == "on" { "read" } else { "ignored" }.to_string()
             }
             (Id::AgentsMd, Wanted::Default) => "read".to_string(),
-            (Id::SpendCap, Wanted::Decimal(amount)) => dollars(*amount),
+            (Id::SpendCap, Wanted::Decimal(amount)) => exact_dollars(*amount),
             (_, Wanted::Price(input, output)) => price_shown(*input, *output),
             (Id::SpendCap | Id::TokenCap | Id::Price, Wanted::Default) => "none".to_string(),
             (Id::Window | Id::AnswerLimit | Id::TokenCap, Wanted::Whole(count)) => {
@@ -1162,6 +1164,11 @@ mod tests {
         assert_eq!(to("context", "65,536"), "65,536 tokens");
         assert_eq!(to("context", "65_536"), "65,536 tokens");
         let priced = sheet_of(PRICED, None);
+        let small = priced
+            .propose("cap", "0.0005", Keep::Saved)
+            .expect("an amount");
+        assert_eq!(small.to, "$0.0005");
+        assert_eq!(small.value.as_deref(), Some("0.0005"));
         let cap = |raw: &str| priced.propose("cap", raw, Keep::Saved).map(|p| p.to);
         assert_eq!(cap("$2.50").as_deref(), Ok("$2.50"));
         assert_eq!(cap("7").as_deref(), Ok("$7.00"));

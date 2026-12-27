@@ -848,6 +848,12 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             }
             return;
         }
+        if changed.in_effect && changed.key == "budget.total_usd" {
+            let cap = changed.value.as_deref().and_then(|cap| cap.parse().ok());
+            actor.model.screen.cap_changed(cap);
+            actor.model.settle();
+            return;
+        }
         if !(changed.in_effect && changed.key == "cli.approval") {
             return;
         }
