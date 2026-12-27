@@ -505,6 +505,12 @@ fn extra<'a>(fields: impl IntoIterator<Item = (&'a str, Value)>) -> Extra {
         .collect()
 }
 
+/// A round that answered, for the tests of what is written.
+#[cfg(test)]
+pub(super) fn a_round_for_tests() -> RoundRecord {
+    tests::round(0, 0, Vec::new(), "Done.")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,7 +518,12 @@ mod tests {
     use crate::messages::{StopReason, Usage};
     use crate::record::RUN_RECORD_SCHEMA_VERSION;
 
-    fn round(index: usize, carried: usize, added: Vec<Message>, text: &str) -> RoundRecord {
+    pub(super) fn round(
+        index: usize,
+        carried: usize,
+        added: Vec<Message>,
+        text: &str,
+    ) -> RoundRecord {
         RoundRecord {
             index,
             turn_id: "turn_1".to_string(),

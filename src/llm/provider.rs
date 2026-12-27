@@ -7,7 +7,8 @@ use crate::llm::describe::{DescribeModel, HoldWindow, ModelDescription, TakeSamp
 use crate::llm::failover::{CheckHealth, FailoverEvent, ProviderHealth};
 use crate::messages::{
     CancelRequest, LLMRequest, LLMResponse, LLMStreamEnd, LLMStreamStart, LLMStreamToken,
-    LLMStreamToolCall, RoundOutcome, RoundSettled, StopReason, SystemEvent, Usage, UsageReport,
+    LLMStreamToolCall, RequestSent, RoundOutcome, RoundSettled, StopReason, SystemEvent, Usage,
+    UsageReport,
 };
 use crate::types::CorrelationId;
 use acton_llm::breaker::{next_state, phase, BreakerPhase, BreakerState};
@@ -1283,6 +1284,13 @@ fn dispatch_request(
         if let Some(event) = ctx.pending_event.clone() {
             ctx.broker.broadcast(event).await;
         }
+
+        ctx.broker
+            .broadcast(RequestSent {
+                correlation_id: request.correlation_id.clone(),
+                model: ctx.model.clone(),
+            })
+            .await;
 
         if streaming {
             process_streaming_request(&ctx, &request, &mut cancelled).await;

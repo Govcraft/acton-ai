@@ -13,7 +13,7 @@
 //! of the line. Either way the turn is answered, with an error that says it
 //! was cancelled.
 
-use super::{exit_tool_definition, TurnEnded};
+use super::{exit_tool_definition, AddedMessage, TurnEnded};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::llm::SamplingParams;
@@ -153,7 +153,7 @@ pub(super) struct Dialogue {
     pub(super) tool_history_tokens: Option<usize>,
     /// What the person added to the last message sent while the model worked
     /// on it, over all its tries.
-    pub(super) added: watch::Sender<Vec<Message>>,
+    pub(super) added: watch::Sender<Vec<AddedMessage>>,
     /// What arrived while a turn was running.
     pub(super) waiting: VecDeque<Operation>,
     pub(super) running: Option<Running>,
@@ -296,7 +296,7 @@ impl Dialogue {
             return;
         }
         let asked = Message::user(content);
-        if !(again && was_sent_last(&self.history.borrow(), &asked, &self.added.borrow())) {
+        if !(again && was_sent_last(&self.history.borrow(), &asked, &self.said_meanwhile())) {
             self.added.send_replace(Vec::new());
             self.change_history(|history| history.push(asked));
         }
@@ -429,11 +429,15 @@ impl Dialogue {
         }
     }
 
+    /// What the person added to the last message sent, as the history has it.
+    fn said_meanwhile(&self) -> Vec<Message> {
+        messages_of(&self.added.borrow())
+    }
+
     /// Notes what the person added to a turn that is over.
     fn remember_added(&self, work: &KeptWork) {
         if !work.said.is_empty() {
-            let said = work.said.iter();
-            let said = said.map(|said| Message::user(said.content.clone()));
+            let said = work.said.iter().cloned();
             self.added.send_modify(|added| added.extend(said));
         }
     }
@@ -552,6 +556,13 @@ impl Dialogue {
         }
         (prompt, sent)
     }
+}
+
+/// What was `added` to a turn, as the history has it: a user message each.
+pub(super) fn messages_of(added: &[AddedMessage]) -> Vec<Message> {
+    let said = added.iter();
+    said.map(|said| Message::user(said.content.clone()))
+        .collect()
 }
 
 /// Whether `history` ends with `asked` and no answer to it: what a turn

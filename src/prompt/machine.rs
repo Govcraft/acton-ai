@@ -1443,12 +1443,8 @@ fn put_back(
     added: &[Message],
 ) -> Option<usize> {
     let held = |said: &Message| {
-        let words = said.text();
         messages.iter().any(|message| {
-            message == said
-                || (message.role == MessageRole::User
-                    && !words.trim().is_empty()
-                    && message.text().contains(words.as_ref()))
+            message == said || (message.role == MessageRole::User && joined(message, said))
         })
     };
     let lost: Vec<&Message> = added.iter().filter(|said| !held(said)).collect();
@@ -1468,7 +1464,7 @@ fn put_back(
         })?;
     let content = &mut messages[at].content;
     for said in lost {
-        let mut apart = "\n\n";
+        let mut apart = APART;
         for part in said.content.parts() {
             match part {
                 ContentPart::Text(text) => {
@@ -1481,6 +1477,30 @@ fn put_back(
         }
     }
     Some(at)
+}
+
+/// What stands between a message and one that was joined to it.
+const APART: &str = "\n\n";
+
+/// Whether `said` was joined to `message` by [`put_back`] before: all its
+/// words are there as paragraphs of their own, and its pictures too.
+///
+/// Its words inside a sentence don't count. A person who says "stop" has not
+/// said it already because the request is about a stopped clock.
+fn joined(message: &Message, said: &Message) -> bool {
+    let words = said.text();
+    let pictures = |of: &Message| -> Vec<_> { of.content.images().cloned().collect() };
+    let held = pictures(message);
+    if !pictures(said).iter().all(|picture| held.contains(picture)) {
+        return false;
+    }
+    let text = message.text();
+    words.trim().is_empty()
+        || text.match_indices(words.as_ref()).any(|(at, _)| {
+            let (before, after) = (&text[..at], &text[at + words.len()..]);
+            (before.is_empty() || before.ends_with(APART))
+                && (after.is_empty() || after.starts_with(APART))
+        })
 }
 
 /// Whether a provider wants this reasoning back after the turn as well.
@@ -2946,5 +2966,34 @@ mod tests {
         assert!(error.contains("while admitting"), "{error}");
         let error = failure(machine.step(Event::Started));
         assert!(error.contains("while finished"), "{error}");
+    }
+
+    #[test]
+    fn a_short_correction_is_put_back_though_its_letters_are_in_the_request() {
+        let request = Message::user("Why does the clock stop?\n\nLook at src/clock.rs.");
+        let mut messages = vec![request.clone()];
+        let added = [Message::user("stop"), Message::user("no tabs")];
+
+        let at = put_back(&mut messages, Some(&request), &added);
+
+        assert_eq!(at, Some(0));
+        let whole = "Why does the clock stop?\n\nLook at src/clock.rs.\n\nstop\n\nno tabs";
+        assert_eq!(messages[0].text(), whole);
+        // Once there, they are not put back a second time.
+        assert_eq!(put_back(&mut messages, Some(&request), &added), None);
+    }
+
+    #[test]
+    fn a_picture_is_put_back_once() {
+        let request = Message::user("Draw it");
+        let picture = acton_llm::Image::from_base64("image/png", "iVBORw0KGgo=");
+        let added = [Message::user(
+            crate::messages::Content::new().image(picture),
+        )];
+        let mut messages = vec![request.clone()];
+
+        assert_eq!(put_back(&mut messages, Some(&request), &added), Some(0));
+        assert_eq!(messages[0].content.images().count(), 1);
+        assert_eq!(put_back(&mut messages, Some(&request), &added), None);
     }
 }

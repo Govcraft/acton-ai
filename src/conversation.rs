@@ -671,7 +671,7 @@ pub struct Conversation {
     history_rx: watch::Receiver<Vec<Message>>,
     /// What the person added to the last message while the model worked on
     /// it, published by the actor.
-    added_rx: watch::Receiver<Vec<Message>>,
+    added_rx: watch::Receiver<Vec<AddedMessage>>,
     /// Lock-free history length.
     history_len: Arc<AtomicUsize>,
     /// Broadcast receiver for system prompt changes.
@@ -982,7 +982,20 @@ impl Conversation {
     /// was added to its earlier tries. The next message starts anew.
     #[must_use]
     pub fn added_while_it_worked(&self) -> Vec<Message> {
-        self.added_rx.borrow().clone()
+        actor::messages_of(&self.added_rx.borrow())
+    }
+
+    /// The names of the messages in
+    /// [`added_while_it_worked`](Self::added_while_it_worked), in the same
+    /// order.
+    ///
+    /// [`Added`] says the same while the turn runs, but a turn the person
+    /// stops can be over for them before that has arrived. So before a
+    /// queue of messages goes on, take these out of it.
+    #[must_use]
+    pub fn ids_added_while_it_worked(&self) -> Vec<crate::types::MessageId> {
+        let added = self.added_rx.borrow();
+        added.iter().map(|said| said.id.clone()).collect()
     }
 
     /// Clears the conversation history.

@@ -19,6 +19,7 @@
 
 use crate::llm::{ProviderConfig, ProviderType, ReasoningEffort};
 use crate::memory::ContextWindowSource;
+use crate::messages::Message;
 
 /// A configured provider, as someone choosing between providers sees it.
 ///
@@ -196,29 +197,60 @@ pub(crate) struct ProviderFacts {
 /// Which model's reasoning a provider is sent back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ReasoningTaken {
-    /// What goes by this name, or none at all.
-    From(Option<String>),
+    /// What goes by the name its model has here. A model that is not listed
+    /// is sent none.
+    From(Vec<(String, String)>),
     /// A client the application supplied decides that itself.
     ByItsClient,
 }
 
 impl ProviderFacts {
-    /// Whether a request to this provider carries `state` with its message.
+    /// Whether a model of this provider is sent `state` with its message:
+    /// the configured one, or the fallback for a rate limit.
     pub(crate) fn takes_reasoning(&self, state: &acton_llm::ReasoningState) -> bool {
         match &self.reasoning {
-            ReasoningTaken::From(origin) => origin.as_ref() == Some(&state.provider),
+            ReasoningTaken::From(origins) => {
+                origins.iter().any(|(_, origin)| *origin == state.provider)
+            }
             ReasoningTaken::ByItsClient => true,
         }
     }
 
+    /// `messages` as a request to `model` carries them: with the reasoning
+    /// that goes back to that model, and no other.
+    pub(crate) fn messages_for(&self, model: &str, mut messages: Vec<Message>) -> Vec<Message> {
+        if let ReasoningTaken::From(origins) = &self.reasoning {
+            for message in &mut messages {
+                message.reasoning_state.take_if(|state| {
+                    !origins
+                        .iter()
+                        .any(|(name, origin)| name == model && *origin == state.provider)
+                });
+            }
+        }
+        messages
+    }
+
     pub(crate) fn of(config: &ProviderConfig) -> Self {
+        let configured = std::iter::once(config.clone());
+        let fallback = config
+            .fallback_model
+            .iter()
+            .map(|model| config.clone().with_model(model));
+        let origins = configured
+            .chain(fallback)
+            .filter_map(|config| {
+                let origin = config.reasoning_origin()?;
+                Some((config.model, origin))
+            })
+            .collect();
         Self {
             location: ProviderLocation::of(config),
             reasoning_efforts: reasoning_efforts(&config.provider_type),
             chatgpt_plan: config.provider_type.is_chatgpt_plan(),
             reasoning: match config.provider_type {
                 crate::llm::ProviderType::Custom => ReasoningTaken::ByItsClient,
-                _ => ReasoningTaken::From(config.reasoning_origin()),
+                _ => ReasoningTaken::From(origins),
             },
         }
     }

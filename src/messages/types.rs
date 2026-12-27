@@ -410,6 +410,20 @@ pub struct LLMResponse {
 // Streaming LLM Messages
 // =============================================================================
 
+/// A provider hands a request to a client, bound to this model.
+///
+/// Broadcast right before the request goes out, for a streamed answer and a
+/// whole one. A request that was refused for a rate limit goes out again
+/// under the same correlation ID, possibly to the provider's fallback model,
+/// and is announced again.
+#[acton_message]
+pub(crate) struct RequestSent {
+    /// Correlation ID of the request.
+    pub(crate) correlation_id: CorrelationId,
+    /// The model it is sent to.
+    pub(crate) model: String,
+}
+
 /// Indicates the start of a streaming LLM response.
 #[acton_message]
 #[derive(Serialize, Deserialize)]

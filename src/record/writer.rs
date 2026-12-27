@@ -662,4 +662,32 @@ mod tests {
         assert_eq!(read["other"], "[redacted]");
         assert_eq!(read["kept"], "a short word");
     }
+
+    #[test]
+    fn a_key_the_person_wrote_into_a_running_turn_is_not_in_the_files() {
+        let key = "sk-live-0123456789";
+        let folder = tempfile::tempdir().expect("a folder");
+        let files = Files {
+            record: Some(folder.path().join("turn.json")),
+            trajectory: Some(folder.path().join("turn.atif.json")),
+            secrets: vec![key.to_string()],
+            live: LiveSecrets::default(),
+        };
+        let mut heard = crate::record::atif::a_round_for_tests();
+        let said = format!("use the key {key}");
+        heard
+            .messages_added
+            .push(crate::messages::Message::user(said.as_str()));
+        heard.said_meanwhile.push(said);
+        let mut record = record(1);
+        record.rounds.push(heard);
+
+        let written = write_files(&files, record).expect("written");
+
+        for path in [written.record, written.trajectory] {
+            let text = std::fs::read_to_string(path.expect("a file")).expect("read");
+            assert!(!text.contains(key), "{text}");
+            assert!(text.contains("use the key [redacted]"), "{text}");
+        }
+    }
 }

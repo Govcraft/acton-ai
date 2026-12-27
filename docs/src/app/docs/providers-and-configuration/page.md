@@ -335,7 +335,7 @@ What happens to the reasoning:
 - A conversation with `keep_tool_rounds(false)` keeps it for one turn only.
 - A [run record](/docs/running-jobs#keep-a-record-of-each-attempt) shows what was sent: the text, and for entries only the provider can read, how many there were and their size.
 
-A request served by a provider's `fallback_model` goes without the reasoning of the main model, although a record of it shows that reasoning.
+A request served by a provider's `fallback_model` goes without the reasoning of the main model, and with what the fallback model wrote itself. A record names the model each request went to and holds what that model was sent.
 
 ## Sending images
 
