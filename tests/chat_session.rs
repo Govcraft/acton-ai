@@ -870,14 +870,22 @@ async fn a_store_that_hangs_does_not_keep_a_chat_from_closing() {
     assert_eq!(left.unsaved.rows.len(), 1);
 }
 
-/// What a [`Between`] does with the first thing that is to be saved.
+/// What a [`Between`] does with one thing that is to be saved.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum First {
-    /// Has it saved, and lets nobody hear of it.
+    /// Has the first that is over saved, and lets nobody hear of it.
     #[default]
     Unheard,
-    /// Says that it cannot be saved.
+    /// The same with the first of all, which is how a turn begins.
+    BeginningUnheard,
+    /// Says that the first that is over cannot be saved.
     Refused,
+}
+
+/// Whether this tells of a turn that still runs.
+fn still_runs(turn: &SessionTurn) -> bool {
+    let note = turn.note.as_ref();
+    note.is_some_and(|note| note.text.contains("cut_off"))
 }
 
 /// Stands between a session and its store.
@@ -885,7 +893,7 @@ enum First {
 struct Between {
     store: Option<ActorHandle>,
     first: First,
-    seen: usize,
+    is_done: bool,
     /// The answer nobody hears. Whoever waits for it goes on waiting as long
     /// as it is here.
     kept_back: Option<OutboundEnvelope>,
@@ -903,18 +911,21 @@ async fn open_behind(place: &Place, first: First) -> (Session, ActorHandle, Arc<
     between.model = Between {
         store: Some(place.store.clone()),
         first,
-        seen: 0,
+        is_done: false,
         kept_back: None,
         unheard: Arc::clone(&unheard),
     };
     between
         .mutate_on::<SaveSessionTurn>(|actor, ctx| {
-            actor.model.seen += 1;
-            let first = (actor.model.seen == 1).then_some(actor.model.first);
+            let any = actor.model.first == First::BeginningUnheard;
+            let is_it = !actor.model.is_done && (any || !still_runs(&ctx.message().turn));
+            actor.model.is_done |= is_it;
+            let first = is_it.then_some(actor.model.first);
+            let unheard_of = is_it && first != Some(First::Refused);
             let store = actor.model.store.clone().expect("a store");
             let (save, unheard) = (ctx.message().clone(), Arc::clone(&actor.model.unheard));
             let reply = ctx.reply_envelope();
-            if first == Some(First::Unheard) {
+            if unheard_of {
                 actor.model.kept_back = Some(reply.clone());
             }
             Reply::pending(async move {
@@ -927,7 +938,7 @@ async fn open_behind(place: &Place, first: First) -> (Session, ActorHandle, Arc<
                     return reply.send(SessionTurnSaved { result }).await;
                 }
                 let saved = store.ask(save).await.expect("the store answers");
-                if first == Some(First::Unheard) {
+                if unheard_of {
                     unheard.notify_one();
                 } else {
                     reply.send(saved).await;
@@ -955,16 +966,18 @@ async fn open_behind(place: &Place, first: First) -> (Session, ActorHandle, Arc<
 
 #[tokio::test]
 async fn what_the_store_took_as_the_session_stopped_is_saved_once() {
-    for (sent, shown) in [
-        ("one", vec!["> one", "Complete: First."]),
-        ("!echo one", vec!["$ echo one: one"]),
+    let answered = ["> one", "Complete: First."];
+    for (first, sent, shown) in [
+        (First::Unheard, "one", answered.to_vec()),
+        (First::BeginningUnheard, "one", answered.to_vec()),
+        (First::Unheard, "!echo one", vec!["$ echo one: one"]),
     ] {
         let place = Place::new(vec![Round::text("First."), Round::text("Second.")]).await;
-        let (session, between, unheard) = open_behind(&place, First::Unheard).await;
+        let (session, between, unheard) = open_behind(&place, first).await;
         say(&session, sent).await;
         let heard = timeout(PATIENCE, unheard.notified()).await;
         heard.expect("the store took it");
-        assert_eq!(session.view().unsaved.rows.len(), 1);
+        once(&session, |view| view.unsaved.rows.len() == 1).await;
 
         chat(&session).await.stop().await.expect("it stops");
         let view = once(&session, at_rest).await;

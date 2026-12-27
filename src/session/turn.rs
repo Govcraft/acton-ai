@@ -30,7 +30,7 @@
 //! nobody anything, so they are not actors.
 
 use super::note;
-use crate::conversation::was_sent_last;
+use crate::conversation::{is_tool_work, was_sent_last};
 use crate::memory::{CompactionRecord, SessionTurn};
 use crate::messages::{Content, Message, MessageRole};
 use crate::secrets::Secrets;
@@ -112,6 +112,10 @@ impl Saved {
     /// what the person said `meanwhile`: see
     /// [`Conversation::added_while_it_worked`].
     ///
+    /// Tool work that is not saved yet does not matter either: what a
+    /// program did before it was killed is known from the turn's note, and
+    /// is saved with the next try.
+    ///
     /// [`Conversation::added_while_it_worked`]: crate::conversation::Conversation::added_while_it_worked
     #[must_use]
     pub fn awaits_answer(
@@ -120,7 +124,9 @@ impl Saved {
         meanwhile: &[Message],
         message: &Message,
     ) -> bool {
-        self.messages == history.len() && was_sent_last(history, message, meanwhile)
+        let unsaved = history.get(self.messages..);
+        unsaved.is_some_and(|unsaved| unsaved.iter().all(is_tool_work))
+            && was_sent_last(history, message, meanwhile)
     }
 
     /// What `history` holds that is not saved, when a turn has just begun:
@@ -130,9 +136,8 @@ impl Saved {
         self.adding(history, asked, &[], Vec::new())
     }
 
-    /// What a turn added since it had [`begun`](Self::begun), which is what
-    /// this counts as saved.
-    fn since_it_began(
+    /// What a turn left whose beginning was [saved](Self::begun) before.
+    pub(super) fn after_it_began(
         &self,
         history: &[Message],
         meanwhile: &[Message],
@@ -141,7 +146,7 @@ impl Saved {
     ) -> Added {
         let from = match attempt {
             _ if compactions.is_empty() => self.messages,
-            // Behind the question.
+            // The question, which is saved.
             Attempt::First => self.after_a_summary(history, meanwhile, attempt) + 1,
             Attempt::Again => self.after_a_summary(history, meanwhile, attempt),
         };
@@ -274,30 +279,16 @@ impl Added {
         self.asked.is_empty() && self.answered.is_empty()
     }
 
-    /// The whole turn, where this is what it had [`begun`](Saved::begun)
-    /// with. What went ahead of the question is in it also when a summary
-    /// has taken it up since: the summary's place in the store is counted
-    /// from it.
-    pub(super) fn and_since(
-        self,
-        history: &[Message],
-        meanwhile: &[Message],
-        attempt: Attempt,
-        compactions: &[CompactionRecord],
-    ) -> Self {
-        let begun = &self.after;
-        let since = begun.since_it_began(history, meanwhile, attempt, compactions);
-        Self {
-            asked: self.asked,
-            starting_at: self.starting_at,
-            ..since
-        }
-    }
-
     /// How many message rows saving it adds.
     #[must_use]
     pub fn rows(&self) -> usize {
         self.asked.len() + self.compactions.len() + self.answered.len()
+    }
+
+    /// How many message rows the store holds once this is saved, when that
+    /// is known.
+    pub(super) const fn ends_at(&self) -> Option<usize> {
+        self.after.position
     }
 
     /// How many of the messages in [`answered`](Self::answered) are the
@@ -468,14 +459,15 @@ mod tests {
         after.extend(round("call_1", "ls"));
         after.push(Message::user("two"));
         after.push(Message::assistant("ok"));
-        let added = begun.and_since(&after, &meanwhile, Attempt::First, &[summary("s")]);
+        let begun = begun.once_saved();
+        let added = begun.after_it_began(&after, &meanwhile, Attempt::First, &[summary("s")]);
 
-        assert_eq!(added.asked, history[1..]);
+        assert!(added.asked.is_empty());
         assert_eq!(added.answered, after[2..]);
         // Three messages, the summary and four more behind the first one.
         assert_eq!(added.once_saved(), Saved::all_of(&after).at(9));
         let turn = added.into_session_turn("main", ConversationId::new());
-        assert_eq!(turn.position, Some(1));
+        assert_eq!(turn.position, Some(4));
     }
 
     #[test]

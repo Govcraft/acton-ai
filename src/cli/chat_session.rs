@@ -463,6 +463,7 @@ mod tests {
             others: Vec::new(),
             history: Vec::new(),
             added: Vec::new(),
+            unsaved: 0,
             settings: Default::default(),
         }
     }

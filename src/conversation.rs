@@ -48,7 +48,7 @@ use tokio::sync::{mpsc, watch};
 
 mod actor;
 mod adding;
-pub(crate) use actor::{was_sent_last, TurnTaken};
+pub(crate) use actor::{is_tool_work, was_sent_last, TurnTaken};
 use actor::{Asker, Dialogue, Operation, PersonStops, SendTurn, Settle, Settled};
 
 pub use adding::{Added, AddedMessage, Adding, Addition, AnythingToAdd};

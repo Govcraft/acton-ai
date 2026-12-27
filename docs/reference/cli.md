@@ -203,6 +203,7 @@ A chat that ends prints the command that resumes it, named as the program was st
 
 - **What was chosen for a chat stays with it**: its model, effort and temperature come back when you do. An approval mode set with `--session` ends when you leave its chat, and the banner of the next one shows the mode that holds there.
 - **A chat you leave stops.** When it still works, you are told first what is cut short: the turn, a call or a command that runs, a question, messages that wait. What a call has done by then stays done, and what the turn did so far is saved. The up arrow brings back the messages that were not sent.
+- **A chat that was killed comes back.** When the program is killed or the machine loses power during an answer, open the chat again. Your message is there, with the calls the model had begun, and `/retry` tries again. What the model had written since its last call is lost, and so is a `!` command that ran. The up arrow brings back messages that waited.
 - **A chat that is open in another terminal** is in the list and cannot be opened here. For one of another project, `/sessions NAME` says which folder it belongs to.
 - **When a chat cannot be opened**, you stay in the one you are in and read why.
 

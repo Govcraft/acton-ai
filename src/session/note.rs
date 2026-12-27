@@ -61,13 +61,14 @@ pub use new_place::{new_place, NewPlace};
 pub use sources::TurnSources;
 
 use crate::memory::{note as said_note, TurnNote, COMPACTION_NOTICE, MAX_TURN_NOTE_BYTES};
-use crate::messages::{Message, MessageRole};
+use crate::messages::{Message, MessageRole, ToolCall};
 use crate::policy::Refused;
+use crate::prompt::{STOPPED_CALL_RESULT, UNDECIDED_CALL_RESULT};
 use crate::providers::{ProviderInfo, ProviderLocation};
 use crate::secrets::clean_value;
 use crate::types::TurnId;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// Whose notes these are, as they are written.
 pub const APP: &str = "acton-ai";
@@ -107,6 +108,14 @@ pub enum Ending {
     Left,
     /// It failed. The note says why.
     Failed,
+    /// The program ended while it ran: it was killed or crashed, or its
+    /// terminal was closed. The note of a turn that still runs says this too,
+    /// from when it begins. Whoever has the chat [open] knows that no other
+    /// program runs it. Anybody else has to look [where it is open].
+    ///
+    /// [open]: crate::session::open::OpenChat
+    /// [where it is open]: crate::memory::OpenIn
+    CutOff,
     /// Nothing says how.
     #[default]
     Unanswered,
@@ -119,6 +128,7 @@ impl From<String> for Ending {
             "stopped" => Self::Stopped,
             "left" => Self::Left,
             "failed" => Self::Failed,
+            "cut_off" => Self::CutOff,
             _ => Self::Unanswered,
         }
     }
@@ -131,6 +141,7 @@ impl From<Ending> for &'static str {
             Ending::Stopped => "stopped",
             Ending::Left => "left",
             Ending::Failed => "failed",
+            Ending::CutOff => "cut_off",
             Ending::Unanswered => "unanswered",
         }
     }
@@ -350,6 +361,18 @@ impl Returned {
         }
     }
 
+    /// What the model reads of it.
+    fn as_text(&self) -> String {
+        match (&self.output, &self.output_clipped) {
+            (Some(Value::String(text)), _) => text.clone(),
+            (Some(output), _) => output.to_string(),
+            (None, Some(cut)) if !cut.head.is_empty() => {
+                format!("{}\n[cut short, {} bytes in all]", cut.head, cut.bytes)
+            }
+            (None, _) => self.summary.clone(),
+        }
+    }
+
     /// The same, with everything the tool returned.
     #[must_use]
     pub fn with_output(mut self, output: Value) -> Self {
@@ -521,6 +544,12 @@ pub struct Note {
     /// above, so the list is kept apart from the calls.
     #[serde(default, skip_serializing_if = "TurnSources::is_empty")]
     pub sources: TurnSources,
+    /// How many message rows the store held of the chat when this was
+    /// written, for a turn that still ran. Nothing of what it did is among
+    /// the messages while there are no more of them than that, and only
+    /// this note tells of it. Absent once the turn is over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub so_far_at: Option<usize>,
 }
 
 /// A note as it is written: with whose it is, its version and its turn.
@@ -705,6 +734,30 @@ pub fn added_last(history: &[Message], began: &[bool]) -> Vec<Message> {
     asked.into_iter().skip(before).cloned().collect()
 }
 
+/// The tool work of a chat's last turn that only its note tells of, because
+/// the program ended while the turn ran. It reads as what a turn leaves that
+/// was stopped, so the model knows what it did and what may have partly run.
+///
+/// `rows` is how many message rows the store holds.
+pub(super) fn work_of_a_cut_turn(notes: &[Kept], questions: usize, rows: usize) -> Vec<Message> {
+    let of_the_last = notes.last().filter(|kept| {
+        let is_the_last = kept.question.checked_add(1) == Some(questions);
+        is_the_last && kept.note.so_far_at == Some(rows)
+    });
+    let Some(note) = of_the_last.map(|kept| &kept.note) else {
+        return Vec::new();
+    };
+    let mut work: Vec<Message> = note.tools.iter().flat_map(Tool::as_messages).collect();
+    if let (Some(last), Some(more)) = (work.last_mut(), note.tools_dropped) {
+        let told = format!(
+            "{}\n[{more} more calls of this turn are not on record]",
+            last.text()
+        );
+        last.content = told.into();
+    }
+    work
+}
+
 /// Whether a message of a saved chat is a question the person asked.
 ///
 /// A summary of older messages is kept among the messages, worded as a
@@ -814,6 +867,29 @@ impl Tool {
             bytes,
             head: String::new(),
         });
+    }
+
+    /// The call and what came of it, as a conversation holds them.
+    fn as_messages(&self) -> [Message; 2] {
+        let arguments = match (&self.arguments, &self.arguments_clipped) {
+            (Value::Null, Some(cut)) => json!({ "cut_short": cut.head, "bytes": cut.bytes }),
+            (Value::Null, None) => json!({}),
+            (whole, _) => whole.clone(),
+        };
+        let call = ToolCall {
+            id: self.call.clone(),
+            name: self.name.clone(),
+            arguments,
+        };
+        let result = match &self.result {
+            Some(returned) => returned.as_text(),
+            None if self.consent == Consent::Unanswered => UNDECIDED_CALL_RESULT.to_string(),
+            None => STOPPED_CALL_RESULT.to_string(),
+        };
+        [
+            Message::assistant_with_tools("", vec![call]),
+            Message::tool(&self.call, result),
+        ]
     }
 
     /// Keeps nothing of the call's arguments but how long they were.
@@ -1121,6 +1197,7 @@ mod tests {
             )],
             added_at: vec![12],
             added_after: vec![1],
+            so_far_at: None,
             sources: TurnSources::default(),
         }
     }

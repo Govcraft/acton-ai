@@ -8,6 +8,7 @@
 
 use super::note::{self, Ending};
 use super::row::{Row, What};
+use crate::conversation::Conversation;
 use crate::memory::note::{read, BrokeOff, Noted};
 use crate::messages::{Message, MessageRole};
 
@@ -36,32 +37,61 @@ impl Unfinished {
         let cause = match answer.ending {
             Ending::Stopped => BrokeOff::Stopped,
             Ending::Left => BrokeOff::Left,
+            Ending::CutOff => BrokeOff::CutOff,
             Ending::Failed if wrote_any => BrokeOff::Failed,
             _ => return None,
         };
-        let asked = history.iter().rposition(note::is_question)?;
-        let since = history.get(asked..).unwrap_or_default();
+        let since = since_it_was_asked(rows, history)?;
         if since.iter().any(is_told) {
             return None;
         }
-        // A round that called tools is there with the words it began with.
-        let works = since
-            .iter()
-            .any(|message| message.role == MessageRole::Tool);
-        let from = answer.tools.last().map_or(0, |tool| tool.at);
-        let from = if works { from } else { 0 };
+        // A round that called tools is there with the words it began with,
+        // unless none of its calls had begun.
+        let is_result = |message: &&Message| message.role == MessageRole::Tool;
+        let results = since.iter().filter(is_result).count();
+        let last_kept = results.min(answer.tools.len()).checked_sub(1);
+        let from = last_kept.map_or(0, |last| answer.tools[last].at);
         let wrote = answer.text.get(from..).unwrap_or_default().trim();
         Some(Self {
             cause,
             wrote: (!wrote.is_empty()).then(|| wrote.to_string()),
-            works,
+            works: results > 0,
         })
     }
 
+    /// Tells the model, before the next question.
+    pub(crate) async fn tell(self, conversation: &Conversation) {
+        let note = self.note();
+        if let Some(wrote) = self.wrote {
+            conversation.wrote(wrote).await;
+        }
+        conversation.note(note).await;
+    }
+
     /// The note that goes with it.
-    pub(crate) fn note(&self) -> String {
+    fn note(&self) -> String {
         self.cause.told(self.works || self.wrote.is_some())
     }
+}
+
+/// The last question of the chat that shows `rows`, and all that `history`
+/// holds since. What the person added while the model worked on it is a
+/// question among the messages too, but it did not begin an answer.
+fn since_it_was_asked<'a>(rows: &[Row], history: &'a [Message]) -> Option<&'a [Message]> {
+    let tries = rows
+        .iter()
+        .rev()
+        .take_while(|row| !matches!(row.what, What::Question(_)));
+    let added: usize = tries
+        .map(|row| match &row.what {
+            What::Answer(answer) => answer.added.len(),
+            _ => 0,
+        })
+        .sum();
+    let is_question = |(_, message): &(usize, &Message)| note::is_question(message);
+    let mut asked = history.iter().enumerate().rev().filter(is_question);
+    let (at, _) = asked.nth(added)?;
+    history.get(at..)
 }
 
 fn is_told(message: &Message) -> bool {
@@ -75,7 +105,7 @@ mod tests {
     use crate::memory::note::wrap;
     use crate::messages::ToolCall;
     use crate::session::note::{Consent, Tool};
-    use crate::session::row::{Answer, Question};
+    use crate::session::row::{Added, Answer, Question};
     use serde_json::json;
 
     fn chat(text: &str, ending: Ending, tools: Vec<Tool>) -> [Row; 2] {
@@ -118,6 +148,7 @@ mod tests {
         let of = |ending| Unfinished::of(&chat(" ", ending, Vec::new()), &history);
         assert_eq!(of(Ending::Stopped), unfinished(BrokeOff::Stopped, None));
         assert_eq!(of(Ending::Left), unfinished(BrokeOff::Left, None));
+        assert_eq!(of(Ending::CutOff), unfinished(BrokeOff::CutOff, None));
         for ending in [Ending::Failed, Ending::Unanswered, Ending::Complete] {
             assert_eq!(of(ending), None);
         }
@@ -153,6 +184,40 @@ mod tests {
         let kept = Unfinished::of(&rows("Let me look. There"), &history[..1]);
         let whole = Some("Let me look. There");
         assert_eq!(kept, unfinished(BrokeOff::Stopped, whole));
+    }
+
+    #[test]
+    fn what_was_added_while_it_worked_did_not_begin_the_answer() {
+        let mut tool = Tool::new("1", "ls", json!({}), Consent::NotAsked);
+        tool.at = "Let me look.".len();
+        let call = ToolCall {
+            id: "1".to_string(),
+            name: "ls".to_string(),
+            arguments: json!({}),
+        };
+        let history = [
+            Message::user("a story"),
+            Message::assistant_with_tools("Let me look.", vec![call]),
+            Message::tool("1", "clock.txt"),
+            Message::user("a sad one"),
+        ];
+        let rows = |text: &str| {
+            let mut answer = Answer::complete(text);
+            answer.ending = Ending::Stopped;
+            answer.tools = [tool.clone()].into();
+            let said = Question::new("a sad one");
+            answer.added = [Added::new(said, tool.at).after_calls(1)].into();
+            [
+                Row::new(What::Question(Question::new("a story"))),
+                Row::new(What::Answer(answer.into())),
+            ]
+        };
+        let after = Unfinished::of(&rows("Let me look. Once"), &history);
+        assert_eq!(after.and_then(|told| told.wrote).as_deref(), Some("Once"));
+        let before = Unfinished::of(&rows("Let me look."), &history);
+        let before = before.expect("it broke off");
+        assert_eq!(before.wrote, None);
+        assert!(before.note().contains("stands above"));
     }
 
     #[test]

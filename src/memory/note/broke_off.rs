@@ -10,10 +10,12 @@ pub enum BrokeOff {
     Left,
     /// It failed.
     Failed,
+    /// The program ended before it was finished.
+    CutOff,
 }
 
 impl BrokeOff {
-    const ALL: [Self; 3] = [Self::Stopped, Self::Left, Self::Failed];
+    const ALL: [Self; 4] = [Self::Stopped, Self::Left, Self::Failed, Self::CutOff];
 
     /// How the note begins, which is also what it is known by when it is
     /// read back. A saved note stays known only while this stays as it is.
@@ -22,11 +24,12 @@ impl BrokeOff {
             Self::Stopped => "The person stopped your last answer before it was finished.",
             Self::Left => "The person left this chat before your last answer was finished.",
             Self::Failed => "Your last answer broke off because of an error.",
+            Self::CutOff => "Your last answer was cut off, because the program ended.",
         }
     }
 
     /// What the new message means for the answer. The person ended two of
-    /// these on purpose. An error is nobody's wish, so there the message
+    /// these on purpose. The others are nobody's wish, so there the message
     /// alone decides.
     const fn what_now(self) -> &'static str {
         match self {
@@ -35,7 +38,7 @@ impl BrokeOff {
                  follows asks for it. If it asks you to go on, go on from where you stopped. \
                  Otherwise do only what it asks."
             }
-            Self::Failed => {
+            Self::Failed | Self::CutOff => {
                 "The message that follows says what to do now. If it asks you to go on, go on \
                  from where the answer broke off."
             }
@@ -83,6 +86,6 @@ mod tests {
     fn only_what_the_person_ended_is_not_to_be_taken_up_again() {
         let drops = |cause: BrokeOff| cause.told(true).contains("Do not start that task again");
         assert!(drops(BrokeOff::Stopped) && drops(BrokeOff::Left));
-        assert!(!drops(BrokeOff::Failed));
+        assert!(!drops(BrokeOff::Failed) && !drops(BrokeOff::CutOff));
     }
 }

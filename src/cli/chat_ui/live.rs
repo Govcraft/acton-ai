@@ -2715,6 +2715,7 @@ fn history_lines(rows: &[Row], messages: &[Message]) -> Vec<Line> {
                         BrokeOff::Stopped => "you stopped the answer above",
                         BrokeOff::Left => "you left before the answer above was finished",
                         BrokeOff::Failed => "the answer above failed",
+                        BrokeOff::CutOff => "the answer above was cut off when the program ended",
                     };
                     ("note".to_string(), why.to_string())
                 }

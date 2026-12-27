@@ -1030,6 +1030,24 @@ impl Rules {
         self.asks_nobody || self.choosing
     }
 
+    /// The answer of the turn that runs, as it would be if the program ended
+    /// now. What the person added to it is left out, because no message of
+    /// the turn is saved yet.
+    pub(super) fn so_far(&self) -> Option<Answer> {
+        let Some(Running::Turn(live)) = &self.running else {
+            return None;
+        };
+        let live = LiveTurn {
+            added: Vec::new(),
+            ..LiveTurn::clone(live)
+        };
+        let cut = Outcome {
+            ending: Ending::CutOff,
+            ..Outcome::default()
+        };
+        Some(live.ended(cut).1)
+    }
+
     /// Whether the store can be asked to keep something now.
     fn may_save(&self) -> bool {
         self.running.is_none() && self.saving.is_none() && self.going_back != GoingBack::Begun

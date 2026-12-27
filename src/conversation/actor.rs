@@ -665,7 +665,7 @@ pub(crate) fn was_sent_last(history: &[Message], asked: &Message, added: &[Messa
 
 /// Whether `message` is part of a tool round: the model's request for
 /// calls, or the result of one.
-fn is_tool_work(message: &Message) -> bool {
+pub(crate) fn is_tool_work(message: &Message) -> bool {
     match message.role {
         MessageRole::Tool => true,
         MessageRole::Assistant => message
