@@ -16,6 +16,7 @@ pub mod session;
 pub mod settings;
 
 use crate::mention::{Attached, WhyLeftOut, MAX_PICTURE_BYTES};
+use crate::messages::Image;
 
 /// Builds the user's message from its text and the files given with
 /// `--image`.
@@ -49,16 +50,14 @@ fn attached(
 ) -> Result<crate::messages::Content, crate::cli::error::CliError> {
     let mut content = crate::messages::Content::new();
     for path in images {
-        let picture = Attached::file(path);
-        let image = picture.read().map_err(|why| {
-            let shown = picture.shown();
+        let image = picture_at(path).map_err(|why| {
+            let shown = Attached::file(path).shown();
             crate::cli::error::CliError::request(match why {
                 WhyLeftOut::Unreadable { reason } => {
                     format!("--image: cannot read '{shown}': {reason}")
                 }
-                WhyLeftOut::TooLarge { bytes } => format!(
-                    "--image: '{shown}' is {} MB large; at most {} MB can be sent",
-                    bytes.div_ceil(1 << 20),
+                WhyLeftOut::TooLarge { .. } => format!(
+                    "--image: '{shown}' is larger than the {} MB that can be sent",
                     MAX_PICTURE_BYTES >> 20
                 ),
                 _ => format!("--image: '{shown}' is not a JPEG, PNG, GIF or WebP image"),
@@ -67,6 +66,29 @@ fn attached(
         content.push_image(image);
     }
     Ok(content)
+}
+
+/// Reads the picture at `path`, which may be a pipe, as in
+/// `--image <(command)`.
+///
+/// The library takes no pipes, because reading one can wait for ever and an
+/// actor's task must not. Here nothing else runs yet, and whoever typed the
+/// command waits for it.
+fn picture_at(path: &std::path::Path) -> Result<Image, WhyLeftOut> {
+    use std::io::Read as _;
+
+    let kind = std::fs::metadata(path).map(|found| found.file_type());
+    if !kind.is_ok_and(|kind| !kind.is_file() && !kind.is_dir()) {
+        return Attached::file(path).read();
+    }
+    let mut data = Vec::new();
+    std::fs::File::open(path)
+        // One byte more than is taken, so that too much is seen to be.
+        .and_then(|pipe| pipe.take(MAX_PICTURE_BYTES + 1).read_to_end(&mut data))
+        .map_err(|error| WhyLeftOut::Unreadable {
+            reason: error.to_string(),
+        })?;
+    Attached::bytes("a piped picture", data).read()
 }
 
 /// Use the same object and reserved-field checks for both commands and TOML.
@@ -125,5 +147,34 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("gone.png"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_picture_can_come_through_a_pipe() {
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd as _;
+
+        let piped = |data: Vec<u8>| {
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            // As a shell names the pipe of `<(command)`.
+            let path = format!("/dev/fd/{}", reader.as_raw_fd());
+            let writing = std::thread::spawn(move || {
+                // It breaks off when the reader has had enough.
+                let _ = writer.write_all(&data);
+            });
+            let content = message_with_images("x", &[path.into()]);
+            drop(reader);
+            writing.join().unwrap();
+            content
+        };
+
+        let content = piped(PNG_SIGNATURE.to_vec()).unwrap();
+        let image = content.images().next().expect("a picture");
+        assert_eq!(image.media_type(), Some("image/png"));
+
+        let too_much = vec![0; usize::try_from(super::MAX_PICTURE_BYTES).unwrap() + 2];
+        let error = piped(too_much).unwrap_err().to_string();
+        assert!(error.contains("larger than the 20 MB"), "{error}");
     }
 }

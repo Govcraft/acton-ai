@@ -767,20 +767,17 @@ mod tests {
         let prepared = place.files.ask(message).await.expect("a message");
 
         let names: Vec<_> = prepared.content.images().map(|i| i.name.clone()).collect();
-        let shown = |name: &str| Some(at(name).display().to_string());
+        let names: Vec<_> = names.iter().flatten().map(String::as_str).collect();
         assert_eq!(
             names,
-            [
-                shown("outside.png"),
-                Some("pasted".to_string()),
-                shown("project/in.png")
-            ],
-            "the one that is named too goes once"
+            ["outside.png", "pasted", "in.png"],
+            "the one that is named too goes once, and none with its folders"
         );
         let [notes, folder, broken] = &prepared.left_out[..] else {
             panic!("three are left out: {:?}", prepared.left_out);
         };
         assert_eq!(notes.why, WhyLeftOut::NotAPicture);
+        assert_eq!(notes.shown, at("notes.txt").display().to_string());
         assert!(matches!(folder.why, WhyLeftOut::Unreadable { .. }));
         assert_eq!(broken.why, WhyLeftOut::NotAPicture);
     }

@@ -101,10 +101,22 @@ impl Attached {
                 read_open(&mut std::fs::File::open(path).map_err(unreadable)?)
             }
         }
-        .map(|image| image.with_name(self.shown()))
+        .map(|image| image.with_name(self.name()))
     }
 
-    /// Its name, safe to show.
+    /// What the picture is called where the model may read it: without the
+    /// folders of a file, which say things about the person's disk.
+    fn name(&self) -> String {
+        match self {
+            Self::File(path) => path
+                .file_name()
+                .map_or_else(|| self.shown(), |name| shown(&name.to_string_lossy())),
+            Self::Bytes { .. } => self.shown(),
+        }
+    }
+
+    /// What to call it to the person, safe to show: a file by its whole
+    /// path.
     #[must_use]
     pub fn shown(&self) -> String {
         match self {
