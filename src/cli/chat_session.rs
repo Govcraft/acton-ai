@@ -13,27 +13,20 @@
 use crate::cli::error::CliError;
 use crate::cli::project::Project;
 use crate::clock::TimeSource;
-use crate::memory::persistence::BUSY_WAIT;
 use crate::memory::{
-    ClaimSession, CreateSession, DeleteSession, InitMemoryStore, ListSessions,
-    LoadConversationHistory, MemoryStore, NewProjectSession, OpenProjectSession, PersistenceConfig,
-    ReleaseSession, ResolveSession, SaveSessionTurn, SessionClaim, SessionInfo, TouchSession,
+    ClaimSession, DeleteSession, InitMemoryStore, ListSessions, MemoryStore, PersistenceConfig,
+    PersistenceErrorKind, ResolveSession, SaveSessionTurn, SessionClaim, SessionInfo, TouchSession,
 };
-use crate::messages::Message;
 use crate::secrets::Secrets;
+pub(crate) use crate::session::open::STORE_REPLY;
+use crate::session::open::{OpenChat, OpenError, OpenErrorKind, OpenedChat};
 use crate::session::turn::Added;
-use crate::types::{AgentId, ConversationId};
+use crate::types::ConversationId;
 use acton_reactive::prelude::*;
-use std::time::Duration;
 
 /// The session `chat` opened before each project had its own, and the one
 /// name that is created without `--create`.
 pub(crate) const LEGACY_DEFAULT_SESSION: &str = "main";
-
-/// How long the store gets to answer. A write waits up to [`BUSY_WAIT`] for
-/// another process to finish with the database, and the answer that says so
-/// has to arrive before the question is given up on.
-pub(crate) const STORE_REPLY: Duration = Duration::from_secs(BUSY_WAIT.as_secs().saturating_add(5));
 
 /// What a `chat` invocation asked to talk in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,38 +68,6 @@ impl SessionChoice {
             (None, None) => Self::Project,
         }
     }
-}
-
-/// The session a `chat` invocation talks in.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OpenedSession {
-    /// The session's name.
-    pub(crate) name: String,
-    /// The conversation behind it.
-    pub(crate) conversation_id: ConversationId,
-    /// The system prompt stored with the session.
-    pub(crate) system_prompt: Option<String>,
-    /// Whether this invocation created the session.
-    pub(crate) created: bool,
-    /// Whether the session is the chat of the project the command runs in.
-    pub(crate) of_project: bool,
-    /// The project's chats that were passed over because they are open in
-    /// another terminal, in the order they were tried.
-    pub(crate) open_elsewhere: Vec<String>,
-    /// The project's other chats, the one used last first. Those open
-    /// elsewhere are among them.
-    pub(crate) others: Vec<String>,
-}
-
-/// A session this chat has open. The store has it claimed until the store
-/// stops, so no other process writes to it.
-#[derive(Debug)]
-pub(crate) struct Held {
-    /// The session.
-    pub(crate) session: OpenedSession,
-    /// Why the session is not protected from a second process, when it is
-    /// not.
-    pub(crate) unprotected: Option<String>,
 }
 
 /// A session this process may write to.
@@ -188,57 +149,6 @@ pub(crate) async fn delete(store: &ActorHandle, name: &str) -> Result<(), CliErr
     })
 }
 
-/// Lets go of a session that turned out not to be the one to open.
-async fn release(store: &ActorHandle, name: &str) -> Result<(), CliError> {
-    store
-        .ask_with_timeout(
-            ReleaseSession {
-                name: name.to_string(),
-            },
-            STORE_REPLY,
-        )
-        .await
-        .map_err(|error| unanswered("let the session go", &error))?;
-    Ok(())
-}
-
-/// How many of a project's chats a start passes over before it gives up.
-/// Each one is a chat open in another terminal.
-const MOST_PASSED_OVER: usize = 64;
-
-/// What a session remembers of the settings changed in it, for a chat
-/// that is opening it. A job or an evaluation never asks: what it runs
-/// with is what its command and the configuration say.
-pub(crate) async fn remembered(
-    store: &ActorHandle,
-    session: &str,
-) -> Result<crate::config::conversation::ConversationSettings, CliError> {
-    let text = store
-        .ask_with_timeout(
-            crate::memory::LoadSessionSettings {
-                name: session.to_string(),
-            },
-            STORE_REPLY,
-        )
-        .await
-        .map_err(|error| unanswered("read the session's settings", &error))?
-        .result?;
-    Ok(crate::config::conversation::ConversationSettings::read(
-        text.as_deref(),
-    ))
-}
-
-/// How often a start finds that the chat it was given has been deleted
-/// before it gives up.
-const MOST_GONE: usize = 3;
-
-/// Whether the session this process now holds is still the one the store
-/// answered with: there, and with the same conversation.
-async fn still_there(store: &ActorHandle, held: &OpenedSession) -> Result<bool, CliError> {
-    let now = find(store, &held.name).await?;
-    Ok(now.is_some_and(|session| session.conversation_id == held.conversation_id))
-}
-
 /// The refusal for a session that was asked for by name and is open in
 /// another process.
 pub(crate) fn open_elsewhere(name: &str, program: &str) -> CliError {
@@ -246,30 +156,6 @@ pub(crate) fn open_elsewhere(name: &str, program: &str) -> CliError {
         "session '{name}' is open in another terminal, and a session takes one writer at a \
          time. Close it there, or start another one here: {program} chat --session NAME --create"
     ))
-}
-
-impl OpenedSession {
-    /// `created` or `resumed`, for the banner and the log.
-    #[must_use]
-    pub(crate) const fn origin(&self) -> &'static str {
-        if self.created {
-            "created"
-        } else {
-            "resumed"
-        }
-    }
-
-    fn found(session: SessionInfo, created: bool, of_project: bool) -> Self {
-        Self {
-            name: session.name,
-            conversation_id: session.conversation_id,
-            system_prompt: session.system_prompt,
-            created,
-            of_project,
-            open_elsewhere: Vec::new(),
-            others: Vec::new(),
-        }
-    }
 }
 
 /// Starts the actor that owns the session database at `db_path`, and
@@ -318,28 +204,6 @@ pub(crate) async fn list(store: &ActorHandle) -> Result<Vec<SessionInfo>, CliErr
     Ok(listed.result?)
 }
 
-/// The session's conversation as it was left, to continue it: each summary
-/// stands in for the messages it covers.
-///
-/// # Errors
-///
-/// When the store does not answer or cannot read the conversation.
-pub(crate) async fn history(
-    store: &ActorHandle,
-    conversation_id: &ConversationId,
-) -> Result<Vec<Message>, CliError> {
-    let loaded = store
-        .ask_with_timeout(
-            LoadConversationHistory {
-                conversation_id: conversation_id.clone(),
-            },
-            STORE_REPLY,
-        )
-        .await
-        .map_err(|error| unanswered("load the session", &error))?;
-    Ok(loaded.result?)
-}
-
 /// Saves one turn of a session: what was sent, the summaries the turn made
 /// and what came back, all together, and marks the session active.
 ///
@@ -362,12 +226,38 @@ pub(crate) async fn save_turn(
     let turn = added
         .cleaned(secrets)
         .into_session_turn(session, conversation.clone());
-    store
-        .ask_with_timeout(SaveSessionTurn { turn }, STORE_REPLY)
+    let save = || store.ask_with_timeout(SaveSessionTurn { turn: turn.clone() }, STORE_REPLY);
+    let failed = match save().await {
+        Ok(answer) => {
+            answer.result?;
+            return Ok(());
+        }
+        Err(error) => error,
+    };
+    if turn.position.is_none() {
+        return Err(unanswered("save the turn", &failed));
+    }
+    // It may have been saved all the same. The turn is for one place in the
+    // conversation, so it can be sent again: the store then saves it, or
+    // says that it already stands there.
+    let again = save()
         .await
-        .map_err(|error| unanswered("save the turn", &error))?
-        .result?;
-    Ok(())
+        .map_err(|error| unanswered("save the turn", &error))?;
+    match again.result {
+        Err(error)
+            if matches!(
+                error.kind(),
+                PersistenceErrorKind::TurnOutOfPlace { expected, found }
+                    if *found == expected + turn.rows()
+            ) =>
+        {
+            Ok(())
+        }
+        result => {
+            result?;
+            Ok(())
+        }
+    }
 }
 
 /// Marks a session active now, on the runtime's own timeline.
@@ -390,15 +280,12 @@ pub(crate) async fn touch(store: &ActorHandle, name: &str) -> Result<(), CliErro
 }
 
 /// Opens the session `choice` names for this process alone, creating it
-/// where `choice` allows.
+/// where `choice` allows, and reads what it held.
 ///
 /// `system_prompt` is what a session created here runs under. A session that
 /// already exists keeps the prompt it was created with.
 ///
-/// A session is open in one process at a time. A named session that
-/// another process has open is refused. A project's chat that is open
-/// elsewhere is passed over for the project's next one, which is created
-/// when there is none: the answer says which were passed over.
+/// What is opened and what is passed over is [`OpenChat`]'s to say.
 ///
 /// # Errors
 ///
@@ -410,120 +297,46 @@ pub(crate) async fn open(
     choice: &SessionChoice,
     project: &Project,
     system_prompt: &str,
-) -> Result<Held, CliError> {
-    match choice {
-        SessionChoice::Project => {
-            // Which chat is free is not in the database. The store is
-            // asked for one that is not among those found open elsewhere,
-            // and claiming it then settles whether this process has it:
-            // another may have taken it in between, and then the store is
-            // asked again.
-            let mut open_elsewhere = Vec::new();
-            let mut gone = 0;
-            while open_elsewhere.len() < MOST_PASSED_OVER {
-                let opened = store
-                    .ask_with_timeout(
-                        OpenProjectSession {
-                            request: NewProjectSession {
-                                project: project.key(),
-                                preferred_name: project.session_name(),
-                                agent_id: AgentId::new(),
-                                system_prompt: Some(system_prompt.to_string()),
-                                open_elsewhere: open_elsewhere.clone(),
-                            },
-                        },
-                        STORE_REPLY,
-                    )
-                    .await
-                    .map_err(|error| unanswered("open this project's chat", &error))?
-                    .result?;
-                let claimed = claim(store, &opened.session.name).await?;
-                let session = OpenedSession {
-                    open_elsewhere: open_elsewhere.clone(),
-                    others: opened.others,
-                    ..OpenedSession::found(opened.session, opened.created, true)
-                };
-                match claimed {
-                    Some(Writable { unprotected }) => {
-                        // Between the store's answer and the claim, the
-                        // session may have been deleted, and a session of
-                        // the same name made anew. What is held is then
-                        // not what was answered with, and its saves would
-                        // go to a conversation that is gone. The store is
-                        // asked again, with the claim let go.
-                        if still_there(store, &session).await? {
-                            return Ok(Held {
-                                session,
-                                unprotected,
-                            });
-                        }
-                        release(store, &session.name).await?;
-                        gone += 1;
-                        if gone > MOST_GONE {
-                            return Err(CliError::request(
-                                "this project's chat keeps being deleted while it is opened. \
-                                 Try again, or name a session with --session",
-                            ));
-                        }
-                    }
-                    None => open_elsewhere.push(session.name),
-                }
-            }
-            Err(CliError::request(format!(
-                "this project has {MOST_PASSED_OVER} chats open in other terminals. Close one, \
-                 or name a session with --session"
-            )))
-        }
+) -> Result<OpenedChat, CliError> {
+    let wanted = match choice {
+        SessionChoice::Project => OpenChat::of_project(project.key(), project.session_name()),
         SessionChoice::Named {
             name,
             create_if_missing,
         } => {
-            // The claim is on the name, so it is made before the session
-            // is looked up or made: nothing is created that cannot be had.
-            let Some(Writable { unprotected }) = claim(store, name).await? else {
-                return Err(open_elsewhere(name, &crate::cli::program_name()));
-            };
-            if let Some(session) = find(store, name).await? {
-                let of_project = session.project.as_deref() == Some(project.key().as_str());
-                return Ok(Held {
-                    session: OpenedSession::found(session, false, of_project),
-                    unprotected,
-                });
+            let named = OpenChat::named(name);
+            if *create_if_missing {
+                named.or_create()
+            } else {
+                named
             }
-            if !create_if_missing {
-                release(store, name).await?;
-                let available = list(store)
-                    .await
-                    .map(|sessions| sessions.into_iter().map(|s| s.name).collect())
-                    .unwrap_or_default();
-                return Err(CliError::session_not_found(name, available));
-            }
-            let conversation_id = store
-                .ask_with_timeout(
-                    CreateSession {
-                        name: name.clone(),
-                        agent_id: AgentId::new(),
-                        system_prompt: Some(system_prompt.to_string()),
-                        metadata: None,
-                        project: None,
-                    },
-                    STORE_REPLY,
-                )
-                .await
-                .map_err(|error| unanswered("create the session", &error))?
-                .result?;
-            Ok(Held {
-                session: OpenedSession {
-                    name: name.clone(),
-                    conversation_id,
-                    system_prompt: Some(system_prompt.to_string()),
-                    created: true,
-                    of_project: false,
-                    open_elsewhere: Vec::new(),
-                    others: Vec::new(),
-                },
-                unprotected,
-            })
+        }
+    };
+    wanted
+        .with_system_prompt(system_prompt)
+        .ask(store)
+        .await
+        .map_err(not_opened)
+}
+
+/// Why no chat was opened, with what the person can do about it here.
+fn not_opened(error: OpenError) -> CliError {
+    match *error.kind {
+        OpenErrorKind::NotFound { name, sessions } => CliError::session_not_found(&name, sessions),
+        // A command has a store of its own and opens one session in it, so
+        // it is always another process that has it.
+        OpenErrorKind::Open { name, .. } => open_elsewhere(&name, &crate::cli::program_name()),
+        OpenErrorKind::AllOpen { tried } => CliError::request(format!(
+            "this project has {tried} chats open in other terminals. Close one, or name a \
+             session with --session"
+        )),
+        OpenErrorKind::KeptBeingDeleted => CliError::request(
+            "this project's chat keeps being deleted while it is opened. Try again, or name a \
+             session with --session",
+        ),
+        OpenErrorKind::Store(error) => error.into(),
+        kind @ OpenErrorKind::NoAnswer { .. } => {
+            CliError::request(OpenError::from(kind).to_string())
         }
     }
 }
@@ -532,21 +345,18 @@ pub(crate) async fn open(
 /// person would expect: another terminal has it, or the project has more
 /// than one.
 #[must_use]
-pub(crate) fn which_chat_note(opened: &OpenedSession, program: &str) -> Option<String> {
-    if !opened.of_project {
-        return None;
-    }
+pub(crate) fn which_chat_note(opened: &OpenedChat, program: &str) -> Option<String> {
     let listed = format!("{program} session list shows them all");
-    match opened.open_elsewhere.as_slice() {
+    match opened.passed_over.as_slice() {
         [] if opened.others.is_empty() => None,
         [] => Some(format!(
             "This project has {} chats. This is '{}', the one used last; {listed}.",
             opened.others.len() + 1,
-            opened.name
+            opened.session.name
         )),
         [one] => Some(format!(
             "'{one}' is open in another terminal, so this is '{}', {}; {listed}.",
-            opened.name,
+            opened.session.name,
             if opened.created {
                 "a new chat"
             } else {
@@ -557,7 +367,7 @@ pub(crate) fn which_chat_note(opened: &OpenedSession, program: &str) -> Option<S
             Some(format!(
             "{} chats of this project are open in other terminals, so this is '{}', {}; {listed}.",
             several.len(),
-            opened.name,
+            opened.session.name,
             if opened.created { "a new chat" } else { "the project's next chat" },
         ))
         }
@@ -577,11 +387,12 @@ pub(crate) fn which_chat_note(opened: &OpenedSession, program: &str) -> Option<S
 /// says so when there are others.
 #[must_use]
 pub(crate) fn earlier_chat_note(
-    opened: &OpenedSession,
+    opened: &OpenedChat,
     sessions: &[SessionInfo],
     program: &str,
 ) -> Option<String> {
-    if !(opened.created && opened.of_project) {
+    // Only a project's own chat is made with a project.
+    if !(opened.created && opened.session.project.is_some()) {
         return None;
     }
     if sessions.iter().filter(|s| s.project.is_some()).count() != 1 {
@@ -617,13 +428,16 @@ pub(crate) fn earlier_chat_note(
     Some(format!(
         "This project now has its own chat, '{}'. Your earlier chat is still saved: {program} \
          chat --session {}{others}",
-        opened.name, latest.name
+        opened.session.name, latest.name
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::CreateSession;
+    use crate::messages::Message;
+    use crate::types::AgentId;
 
     fn named(name: &str, create_if_missing: bool) -> SessionChoice {
         SessionChoice::Named {
@@ -651,48 +465,44 @@ mod tests {
         store
     }
 
-    /// A session deleted between the store's answer and the lock, and one
-    /// of the same name made in its place, are not the session answered
-    /// with: its conversation is gone.
+    /// A store that saves the first turn it is sent and is not heard.
+    #[acton_actor]
+    struct Unheard {
+        sent: usize,
+    }
+
     #[tokio::test]
-    async fn a_session_deleted_and_made_again_is_not_the_one_that_was_opened() {
+    async fn a_turn_whose_answer_was_lost_is_not_saved_twice_and_is_no_failure() {
         use crate::actor_host::ActorHost;
+        use crate::memory::{PersistenceError, SessionTurnSaved};
+        use crate::session::turn::{Attempt, Saved};
 
         let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let store = a_store(&mut runtime).await;
-        let create = || CreateSession {
-            name: "api".to_string(),
-            agent_id: AgentId::new(),
-            system_prompt: None,
-            metadata: None,
-            project: None,
-        };
-        let made = |reply: crate::memory::SessionCreated| OpenedSession {
-            name: "api".to_string(),
-            conversation_id: reply.result.expect("created"),
-            system_prompt: None,
-            created: true,
-            of_project: true,
-            open_elsewhere: Vec::new(),
-            others: Vec::new(),
-        };
-
-        let first = made(store.ask(create()).await.expect("the store answers"));
-        assert!(still_there(&store, &first).await.expect("looked up"));
-
-        store
-            .ask(DeleteSession {
-                name: "api".to_string(),
-            })
-            .await
-            .expect("the store answers")
-            .result
-            .expect("deleted");
-        assert!(!still_there(&store, &first).await.expect("looked up"));
-
-        let second = made(store.ask(create()).await.expect("the store answers"));
-        assert!(!still_there(&store, &first).await.expect("looked up"));
-        assert!(still_there(&store, &second).await.expect("looked up"));
+        // How many rows the store says it holds when it is asked again.
+        for (found, is_saved) in [(7, true), (6, false)] {
+            let mut store = runtime.new_actor::<Unheard>();
+            store.mutate_on::<SaveSessionTurn>(move |actor, envelope| {
+                actor.model.sent += 1;
+                if actor.model.sent == 1 {
+                    return Reply::ready();
+                }
+                let reply = envelope.reply_envelope();
+                let result = Err(PersistenceError::turn_out_of_place(5, found));
+                Reply::pending(async move { reply.send(SessionTurnSaved { result }).await })
+            });
+            let store = store.start().await;
+            let turn = [Message::user("one"), Message::assistant("First.")];
+            let added = Saved::default().at(5).added(&turn, Attempt::First, &[]);
+            let saved = save_turn(
+                &store,
+                "api",
+                &ConversationId::new(),
+                added,
+                &Secrets::default(),
+            )
+            .await;
+            assert_eq!(saved.is_ok(), is_saved, "{saved:?}");
+        }
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
@@ -715,6 +525,7 @@ mod tests {
                 system_prompt: None,
                 metadata: None,
                 project: None,
+                conversation: None,
             })
             .await
             .expect("the store answers")
@@ -748,7 +559,14 @@ mod tests {
             .await
             .expect("saved");
 
-        let read_back = history(&store, &conversation).await.expect("loads");
+        let read_back = store
+            .ask(crate::memory::LoadConversationHistory {
+                conversation_id: conversation,
+            })
+            .await
+            .expect("the store answers")
+            .result
+            .expect("loads");
         let text: String = read_back.iter().map(Message::text).collect();
         assert!(text.contains("They set the key [redacted]."), "{text}");
         assert!(!text.contains(KEY), "{text}");
@@ -812,15 +630,15 @@ mod tests {
         }
     }
 
-    fn opened(name: &str, created: bool, of_project: bool) -> OpenedSession {
-        OpenedSession {
-            name: name.to_string(),
-            conversation_id: ConversationId::new(),
-            system_prompt: None,
+    fn opened(name: &str, created: bool, of_project: bool) -> OpenedChat {
+        OpenedChat {
+            session: session(name, of_project.then_some("/w/api"), 0),
             created,
-            of_project,
-            open_elsewhere: Vec::new(),
+            unprotected: None,
+            passed_over: Vec::new(),
             others: Vec::new(),
+            history: Vec::new(),
+            settings: Default::default(),
         }
     }
 

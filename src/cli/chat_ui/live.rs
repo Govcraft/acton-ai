@@ -70,8 +70,8 @@ use super::settings_view::{self, Ask};
 use super::text::{Line, Tone};
 use super::{
     agents_md::{AgentsDesk, FileQuestion, Said, NOT_USED, NO_FILES},
-    flush_new_messages, question, slash, tell_memory_news, PersistCtx, RunOptions, Sent,
-    SettingsDesk, Turn,
+    flush_new_messages, question, saved_so_far, slash, tell_memory_news, PersistCtx, RunOptions,
+    Sent, SettingsDesk, Turn,
 };
 use crate::cli::settings::keeper::{
     Confirm, Look, Outcome, PersonSpoke, SettingChanged, SettingQuestion, Staffed, Withdraw,
@@ -1234,7 +1234,7 @@ impl Chat<'_> {
             proposed: None,
             check: None,
             again: None,
-            saved: Saved::all_of(&self.conv.history()),
+            saved: saved_so_far(self.conv, &self.persist),
             receipt: None,
             agents,
         };
