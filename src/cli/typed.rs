@@ -31,8 +31,8 @@ impl ChatTyped {
     /// Starts keeping it for the session `name`, whose conversation is
     /// `id`, and gives what was typed in it before, the oldest first.
     /// A conversation that `went_on_from` another begins with what was typed
-    /// in that one. `None` when its file cannot be used: the chat then forgets what was
-    /// typed when it ends.
+    /// in that one. `None` when its file cannot be used: the chat then
+    /// forgets what was typed when it ends.
     pub(crate) async fn open(
         rt: &CliRuntime,
         id: &ConversationId,

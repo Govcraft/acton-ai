@@ -1,333 +1,185 @@
-//! The tool a chat's model looks the chat's own settings up with.
+//! The tool a chat's model looks the chat's own settings up with, and
+//! proposes a change to a few of them.
 //!
-//! A model asked "where is your config file?" has only the files it can
-//! see to go by, and the one in the workspace is not always the one the
-//! chat was started with. This tool asks the settings keeper, which knows:
-//! the file a chat runs on, every setting, its value and where the value
-//! came from. A key is never in the answer, only whether one is set.
-//!
-//! The same tool lets the model propose a change to a few settings: how
-//! hard it thinks, how freely it samples, and a move to another local
-//! provider. The proposal goes to the keeper, which asks the person on
-//! the screen, whatever the approval mode. The tool changes nothing and
-//! could not: the person's key is what the keeper acts on. Everything
-//! else a person changes with `/settings` or `/model`, and the answer
-//! says so.
+//! The tool and its rules are the library's, in
+//! [`crate::config::tool`]: what may be proposed, that a person is always
+//! asked, and what a no means. The open chat puts a proposal to the person,
+//! and makes the change they agree to. What is here is what only the
+//! command line knows: the words a person types for a change that is
+//! theirs to make.
 
-use std::time::Duration;
+use super::{Id, Sheet};
+use crate::config::tool::{Asker, Proposable, SettingsTool, StartedSettingsTool, Unasked};
+use crate::facade::ActonAI;
 
-use acton_reactive::prelude::*;
-use serde_json::{json, Value};
-use tokio::sync::watch;
+/// The settings a model may ask to have changed.
+const MAY_PROPOSE: [Proposable; 3] = [
+    Proposable::Effort,
+    Proposable::Temperature,
+    Proposable::Provider,
+];
 
-use super::keeper::{Look, Outcome, Propose};
-use super::{Entry, Kind, Sheet, When};
-use crate::approval::SETTINGS_TOOL;
-use crate::config::tool::{proposal_in, PERSON_REPLY};
-use crate::conversation::ConversationBuilder;
-use crate::error::ActonAIError;
-use crate::messages::ToolDefinition;
-use crate::tools::{ToolError, ToolExecutionFuture, ToolExecutorTrait};
+/// How a setting is changed at the prompt, said with the list.
+const HOW_TO_CHANGE: &str =
+    "The person changes a setting by typing `/settings NAME VALUE` in the chat, which writes it \
+     to the config file, with `--session` to keep it to this session, or `/model NAME` for \
+     another model. A change that loosens safety is kept to the chat unless they add `--save`, \
+     and one to a setting that is read when a chat starts needs `--save` then.";
 
-/// How long the keeper has to answer. It answers from memory.
-const KEEPER_REPLY: Duration = Duration::from_secs(5);
-
-/// Gives `builder`'s conversation the tool, answered by `keeper`.
-pub(crate) fn install(
-    builder: ConversationBuilder,
-    keeper: ActorHandle,
-) -> Result<ConversationBuilder, ActonAIError> {
-    builder.with_tool_executor(definition(), SettingsTool { keeper })
-}
-
-fn definition() -> ToolDefinition {
-    ToolDefinition {
-        name: SETTINGS_TOOL.to_string(),
-        description: "Look up this chat's own settings: the configuration file acton-ai is \
-                      running on, the session, provider, model, approval mode, sandbox and the \
-                      rest, each with where its value came from. Use it for any question about \
-                      acton-ai's settings or its config file, instead of searching for files: \
-                      a config file in the workspace may not be the one in use. With \
-                      `propose` it asks the person to change your reasoning effort, \
-                      temperature or provider. For any other setting they want changed, \
-                      such as the sandbox or the approval mode, call it with `propose` too: \
-                      it tells you the command for them to type."
-            .to_string(),
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "propose": {
-                    "type": "object",
-                    "description": "Leave out to read. The person is asked and may say no.",
-                    "properties": {
-                        "setting": {"type": "string", "description": "Its `name` in the list."},
-                        "value": {"type": "string"},
-                        "reason": {"type": "string", "description": "One short sentence."}
-                    },
-                    "required": ["setting", "value", "reason"]
-                }
-            },
-            "required": []
-        }),
-        // A proposal asks a person something, so a call is not repeated
-        // for free and two are not put to them side by side.
-        idempotent: false,
-        parallel: false,
-    }
-}
-
-#[derive(Debug)]
-struct SettingsTool {
-    keeper: ActorHandle,
-}
-
-impl ToolExecutorTrait for SettingsTool {
-    fn may_change(&self, _args: &serde_json::Value) -> crate::tools::MayChange {
-        crate::tools::MayChange::Nothing
-    }
-
-    fn execute(&self, args: Value) -> ToolExecutionFuture {
-        let keeper = self.keeper.clone();
-        Box::pin(async move {
-            if let Some(asked) = proposal_in(&args) {
-                let (named, value, reason) = asked?;
-                // Held until the keeper answers. A stopped turn drops
-                // this future, and with it the question on the screen.
-                let (_held, leash) = watch::channel(());
-                let outcome = keeper
-                    .ask_with_timeout(
-                        Propose {
-                            named,
-                            value,
-                            reason,
-                            leash,
-                        },
-                        PERSON_REPLY,
-                    )
-                    .await
-                    .map_err(|error| {
-                        ToolError::execution_failed(
-                            SETTINGS_TOOL,
-                            format!("the proposal could not be made: {error}"),
-                        )
-                    })?;
-                return Ok(proposed(&outcome));
-            }
-            let sheet = keeper
-                .ask_with_timeout(Look, KEEPER_REPLY)
-                .await
-                .map_err(|error| {
-                    ToolError::execution_failed(
-                        SETTINGS_TOOL,
-                        format!("the settings could not be read: {error}"),
-                    )
-                })?;
-            Ok(told(&sheet))
-        })
-    }
-
-    fn validate_args(&self, args: &Value) -> Result<(), ToolError> {
-        proposal_in(args).map_or(Ok(()), |asked| asked.map(|_| ()))
-    }
-
-    /// A proposal waits for the person's key, for as long as they take.
-    /// A read is answered from memory and keeps the turn's limit.
-    fn waits_for_person(&self, args: &Value) -> bool {
-        proposal_in(args).is_some()
-    }
-}
-
-/// What became of a proposal, as the model reads it. A word a person
-/// would have to type is never part of it.
-fn proposed(outcome: &Outcome) -> Value {
-    match outcome {
-        Outcome::Changed(changed) => {
-            let kept = match &changed.saved_to {
-                Some(file) => format!("saved to {} as the default", super::tilde(file)),
-                None => "for this chat".to_string(),
-            };
-            json!({
-                "changed": true,
-                "answer": format!(
-                    "The person agreed. {} is now {} (it was {}), {kept}. It counts from \
-                     their next message.",
-                    changed.name, changed.to, changed.from
-                ),
-            })
+/// Starts the tool of the chat that `sheet` lists the settings of. Its
+/// proposals are for whoever is there to answer in the open chat.
+pub(crate) async fn start(ai: &ActonAI, sheet: Sheet) -> StartedSettingsTool {
+    let mut tool = SettingsTool::for_runtime(ai)
+        .asker(Asker::of_the_chat())
+        .may_propose(MAY_PROPOSE)
+        .of_app("acton-ai")
+        .how_to_change(HOW_TO_CHANGE);
+    // Rows of the chat's, which the configuration does not hold.
+    for id in [Id::Session, Id::Workspace] {
+        if let Some(row) = sheet.entry(id) {
+            tool = tool.also_tell(row.name, row.shown.as_str());
         }
-        Outcome::Refused(why) => json!({ "changed": false, "answer": why }),
-        // The keeper never answers a proposal this way. If it did, the
-        // word stays with the person.
-        Outcome::Pending(_) => json!({
-            "changed": false,
-            "answer": "Only the person can change this. Nothing changed. They change a \
-                       setting with `/settings NAME VALUE`.",
-        }),
     }
+    tool.for_the_person(move |unasked| for_the_person(&sheet, unasked))
+        .start()
+        .await
 }
 
-/// The settings as the model reads them.
-fn told(sheet: &Sheet) -> Value {
-    let file = super::tilde(&sheet.file);
-    json!({
-        "config_file": {
-            // The whole path is the one a file tool takes; the short form
-            // is the one the person sees in `/settings`.
-            "path": sheet.file.display().to_string(),
-            "shown_as": file,
-            "exists": sheet.file_exists,
-            "note": "The file this chat was started with and the one a saved change is \
-                     written to. Another config file in the workspace is not in use.",
-        },
-        "settings": sheet.entries.iter().map(setting).collect::<Vec<_>>(),
-        "to_change": "The person changes a setting by typing `/settings NAME VALUE` in the \
-                      chat, which writes it to the config file, with `--session` to keep \
-                      it to this session, or `/model NAME` for another model. A change \
-                      that loosens safety is kept to the chat unless they add `--save`, and \
-                      one to a setting that is read when a chat starts needs `--save` then. \
-                      You cannot change one. Call this tool with `propose` to ask them for \
-                      another reasoning effort, temperature or local provider. For anything \
-                      else, tell them the command.",
-    })
-}
-
-fn setting(entry: &Entry) -> Value {
-    let mut told = json!({
-        "name": entry.word,
-        "is": entry.name,
-        // What the list shows. For an API key that is whether one is set,
-        // never the key.
-        "value": entry.shown,
-        "from": entry.source.shown(),
-    });
-    if let Value::Object(map) = &mut told {
-        if let Some(key) = entry.key_shown() {
-            map.insert("config_key".to_string(), json!(key));
-        }
-        if let Some(next) = &entry.next {
-            map.insert("saved_for_next_chat".to_string(), json!(next));
-        }
-        let changes = match (&entry.kind, entry.changes(), entry.when) {
-            (Kind::Fixed(why), _, _) => why.clone(),
-            (_, false, _) => "not changed from the chat".to_string(),
-            (_, true, When::AtOnce) => "can change in this chat".to_string(),
-            (_, true, When::NextChat) => "a saved change starts with the next chat".to_string(),
-        };
-        map.insert("changes".to_string(), json!(changes));
-    }
-    told
+/// What a model is told about a setting it may not ask to have changed.
+///
+/// The command it is given is one the chat takes as typed. A setting that
+/// is read when a chat starts cannot change in this one, and a change to it
+/// that loosens something is saved only when the person asks, so that
+/// command ends in `--save`. `sheet` is the list as the chat began. Where a
+/// value has changed since and makes the difference, the chat itself says
+/// that `--save` is wanted.
+fn for_the_person(sheet: &Sheet, unasked: &Unasked) -> String {
+    let row = match &unasked.key {
+        Some(key) => sheet.row(key),
+        None => sheet.find(&unasked.setting),
+    };
+    let named = row.map_or(unasked.setting.as_str(), |row| row.word);
+    let value = &unasked.value;
+    let needs_save = matches!(
+        sheet.propose(named, value, sheet.keeps(named, value)),
+        Err(super::propose::Refusal::NeedsSaving { .. })
+    );
+    let command = match row.map(|row| row.id) {
+        Some(Id::Provider) => format!("/model {value}"),
+        _ if needs_save => format!("/settings {named} {value} --save"),
+        _ => format!("/settings {named} {value}"),
+    };
+    format!("Tell them to type `{command}` in the chat.")
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::catalog::tests::{running, sheet_of, FILE};
+    use super::super::propose::Refusal;
+    use super::super::{Keep, Kind};
     use super::*;
+    use crate::cli::chat_ui::settings_view::{parse, Ask};
+    use crate::tools::ToolExecutorTrait as _;
 
+    /// Every command the model can be given for the person is one the
+    /// chat takes as typed: read by the chat's own parser and judged the
+    /// way the keeper judges a typed change, none is turned away for want
+    /// of `--save` or for carrying it.
     #[test]
-    fn the_answer_names_the_file_in_use_and_never_a_key() {
+    fn every_command_given_for_the_person_is_one_the_chat_takes() {
         let sheet = sheet_of(FILE, Some(&running()));
-        let told = told(&sheet);
-        assert_eq!(told["config_file"]["path"], "/somewhere/acton-ai.toml");
-        let text = told.to_string();
-        assert!(!text.contains("sk-ant-not-a-real-key"), "{text}");
-        assert!(text.contains("/settings NAME VALUE"));
-
-        let settings = told["settings"].as_array().expect("a list");
-        let named = |name: &str| {
-            settings
-                .iter()
-                .find(|setting| setting["name"] == name)
-                .unwrap_or_else(|| panic!("{name} is listed"))
-        };
-        assert_eq!(named("provider")["value"], "local");
-        assert_eq!(named("provider")["from"], "config file");
-        assert_eq!(
-            named("temperature")["config_key"],
-            "providers.local.temperature"
-        );
-        assert_eq!(named("session")["value"], "stats");
-        assert_eq!(
-            named("context")["changes"],
-            "a saved change starts with the next chat"
-        );
-    }
-
-    /// No listed value is a provider's address, so a credential written
-    /// into one stays out of what the model is told.
-    #[test]
-    fn a_credential_inside_an_address_is_not_told() {
-        let file = FILE.replace(
-            "[providers.local]",
-            "[providers.elsewhere]\ntype = \"openai-compatible\"\nmodel = \"m\"\n\
-             base_url = \"https://someone:hunter2-in-the-address@api.example.com/v1\"\n\n\
-             [providers.local]",
-        );
-        assert!(file.contains("hunter2-in-the-address"), "the file names it");
-        let told = told(&sheet_of(&file, Some(&running()))).to_string();
-        assert!(!told.contains("hunter2-in-the-address"), "{told}");
-        assert!(!told.contains("someone:"), "{told}");
-    }
-
-    /// A call with nothing in it reads, as it always did. A proposal
-    /// needs all three parts, and a temperature may come as a number.
-    #[test]
-    fn a_call_is_a_proposal_only_when_it_carries_one() {
-        assert!(proposal_in(&json!({})).is_none());
-        assert!(proposal_in(&json!({ "propose": null })).is_none());
-        let whole = json!({ "propose": {
-            "setting": " temperature ", "value": 0.2, "reason": "steadier"
-        }});
-        let asked = proposal_in(&whole).expect("a proposal").expect("whole");
-        assert_eq!(asked.0, "temperature");
-        assert_eq!(asked.1, "0.2");
-        let tool = SettingsTool {
-            keeper: ActorHandle::default(),
-        };
-        assert!(tool.validate_args(&whole).is_ok());
-        let short = json!({ "propose": { "setting": "temperature", "value": "0.2" } });
-        assert!(tool.validate_args(&short).is_err());
-    }
-
-    /// What the model reads of an outcome never holds a word a person
-    /// would have to type, and says plainly whether anything changed.
-    #[test]
-    fn the_model_is_told_what_became_of_its_proposal() {
-        use super::super::keeper::tests::a_pending_change;
-
-        let held = proposed(&a_pending_change());
-        assert_eq!(held["changed"], false);
-        let Outcome::Pending(pending) = a_pending_change() else {
-            panic!("a change that waits for its word");
-        };
-        assert!(!held.to_string().contains(pending.word.as_str()), "{held}");
-
-        let no = proposed(&Outcome::Refused("The person said no.".to_string()));
-        assert_eq!(no["changed"], false);
-        assert_eq!(no["answer"], "The person said no.");
-    }
-
-    /// Without a setting's name here, a model asked to change that setting
-    /// did not call the tool at all.
-    #[test]
-    fn the_description_names_every_setting_the_model_may_propose() {
-        let description = definition().description;
-        for (_, name) in super::super::keeper::MAY_PROPOSE {
-            assert!(
-                description.contains(name),
-                "`{name}` is missing from: {description}"
-            );
+        let mut saved = Vec::new();
+        for entry in &sheet.entries {
+            let mut values: Vec<String> = match &entry.kind {
+                Kind::Choice(choices) => choices.iter().map(|c| c.value.clone()).collect(),
+                Kind::Whole { least, most } => vec![least.to_string(), most.to_string()],
+                Kind::Decimal { least, most } => vec![least.to_string(), most.to_string()],
+                Kind::Dollars => vec!["0.5".to_string(), "5000".to_string()],
+                Kind::Price => vec!["3/15".to_string(), "0/0.075".to_string()],
+                Kind::Text | Kind::Fixed(_) => vec!["something".to_string()],
+            };
+            values.extend(["default", "on", "off", "none"].map(String::from));
+            for value in values {
+                let unasked = Unasked {
+                    // The model names it as the library's list does.
+                    setting: entry.name.to_string(),
+                    value: value.clone(),
+                    key: entry.key.clone(),
+                };
+                let told = for_the_person(&sheet, &unasked);
+                let command = told.split('`').nth(1).expect("a command in backticks");
+                let Some(arguments) = command.strip_prefix("/settings ") else {
+                    assert!(command.starts_with("/model "), "{command}");
+                    continue;
+                };
+                let Ask::Change(change) = parse(arguments) else {
+                    panic!("`{command}` does not read as a change");
+                };
+                assert_eq!((change.named.as_str(), &change.value), (entry.word, &value));
+                let keep = change
+                    .keep
+                    .unwrap_or_else(|| sheet.keeps(&change.named, &change.value));
+                let judged = sheet.propose(&change.named, &change.value, keep);
+                assert!(
+                    !matches!(judged, Err(Refusal::NeedsSaving { .. })),
+                    "`{command}` is turned away: {}",
+                    judged
+                        .err()
+                        .map(|refusal| refusal.said())
+                        .unwrap_or_default()
+                );
+                if change.keep == Some(Keep::Saved) {
+                    // `--save` is there only where the chat would have
+                    // asked for it.
+                    assert!(
+                        matches!(
+                            sheet.propose(&change.named, &change.value, Keep::ThisChat),
+                            Err(Refusal::NeedsSaving { .. })
+                        ),
+                        "`{command}` needs no --save"
+                    );
+                    saved.push(command.to_string());
+                }
+            }
         }
+        // The sandbox is read when a chat starts, and turning it off takes
+        // away something that holds the model back. Where there is none
+        // unless the file sets one up, there is nothing to turn off.
+        assert_eq!(
+            saved.contains(&"/settings sandbox off --save".to_string()),
+            crate::safe_defaults::SANDBOX_BY_DEFAULT,
+            "{saved:?}"
+        );
     }
 
-    #[test]
-    fn the_description_is_small_enough_to_send_with_every_request() {
-        let definition = definition();
-        assert!(
-            definition.description.len() < 720,
-            "{}",
-            definition.description.len()
-        );
-        assert!(crate::approval::needs_approval("bash"));
-        assert!(!crate::approval::needs_approval(SETTINGS_TOOL));
+    /// Without a setting's name in the description, a model asked to change
+    /// that setting did not call the tool at all. It is sent with every
+    /// request, so it stays short.
+    #[tokio::test]
+    async fn the_tool_names_what_may_be_proposed_and_the_commands_for_the_rest() {
+        let ai = ActonAI::builder()
+            .app_name("the-chats-settings-tool")
+            .apply_config(crate::config::from_str(FILE).expect("a configuration"))
+            .expect("it applies")
+            .launch()
+            .await
+            .expect("it launches");
+        let sheet = sheet_of(FILE, Some(&running()));
+        let tool = start(&ai, sheet).await;
+        let description = tool.definition().description;
+        for setting in MAY_PROPOSE {
+            assert!(description.contains(setting.name()), "{description}");
+        }
+        assert!(description.contains("acton-ai"), "{description}");
+        assert!(description.len() < 720, "{}", description.len());
+
+        let told = tool.executor().execute(serde_json::json!({})).await;
+        let told = told.expect("it reads").to_string();
+        for wanted in ["/settings NAME VALUE", "/model NAME", "--save", "stats"] {
+            assert!(told.contains(wanted), "{wanted}: {told}");
+        }
+        assert!(!told.contains("sk-ant-not-a-real-key"), "{told}");
+        tool.stop().await;
+        ai.shutdown().await.expect("it stops");
     }
 }

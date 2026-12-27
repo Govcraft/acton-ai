@@ -8,7 +8,7 @@
 mod making;
 mod one_message;
 
-use self::making::Making;
+use self::making::{Making, OpenAgain};
 use super::sampling::SamplingArgs;
 use crate::cli::chat_changes::ChatChanges;
 use crate::cli::chat_session::{self, SessionChoice};
@@ -24,7 +24,6 @@ use crate::cli::typed::ChatTyped;
 use crate::cli::ConfigSource;
 use crate::config::conversation::OpensOn;
 use crate::conversation::DEFAULT_SYSTEM_PROMPT;
-use crate::memory::facts::window_holds_memory;
 use crate::session::row::Question;
 use crate::session::sessions::OpenSession;
 use crate::shell::ShellOptions;
@@ -446,6 +445,7 @@ pub async fn execute<'a>(
     // files, the facts are read fresh on every run and never stored with
     // the session, so one that is corrected or forgotten is gone from the
     // next start.
+    let memory_wanted = !(args.no_memory || defaults.memory == Some(false));
     let making = Making {
         rt: &rt,
         args,
@@ -453,18 +453,10 @@ pub async fn execute<'a>(
         project: &project,
         store: &store,
         session: &session_name,
+        memory_wanted,
     };
-    let window_of = |provider: &str| {
-        let window = rt.ai.context_window_for(provider);
-        window.map(|window| window.config().max_tokens)
-    };
-    let window_tokens = window_of(&provider);
-    let memory_wanted = !(args.no_memory || defaults.memory == Some(false));
-    let mut memory = if memory_wanted && window_holds_memory(window_tokens) {
-        Some(making.memory(&provider).await?)
-    } else {
-        None
-    };
+    let window_tokens = making.window_of(&provider);
+    let mut memory = making.memory(&provider).await?;
     let memory_note = match (&memory, window_tokens) {
         (Some((_, told)), _) => crate::cli::project_memory::note(told, &crate::cli::program_name()),
         // Left out for want of room, not because anyone turned it off:
@@ -480,7 +472,7 @@ pub async fn execute<'a>(
     // The settings keeper owns what `/settings` shows and changes. It is
     // told how to reach the two actors a change can take effect in at
     // once: the approval desk and this conversation.
-    let keeper = match &listed {
+    let (keeper, sheet) = match &listed {
         Some((config, origins, provider_from)) => {
             let ready: Vec<Ready> = rt
                 .ai
@@ -554,8 +546,8 @@ pub async fn execute<'a>(
             )?;
             let reach = Reach {
                 approvals: rt.approvals().cloned(),
-                // The conversation is built below, with a tool that asks
-                // this keeper, and is handed over once it exists.
+                // The conversation is built below, and is handed over once
+                // it exists.
                 chat: None,
                 own: own.clone(),
                 config: Some(rt.ai.config_keeper().clone()),
@@ -567,9 +559,10 @@ pub async fn execute<'a>(
                 runtime: Some(rt.ai.clone()),
             };
             let mut runtime = rt.ai.runtime().clone();
-            Some(keeper::start(&mut runtime, sheet, reach).await)
+            let keeper = keeper::start(&mut runtime, sheet.clone(), reach).await;
+            (Some(keeper), Some(sheet))
         }
-        None => None,
+        None => (None, None),
     };
 
     // The project's AGENTS.md files are read fresh on every run and never
@@ -591,14 +584,14 @@ pub async fn execute<'a>(
     // The session puts what the model is told of the project after the
     // chat's own prompt.
     let system = if agents.is_some() { system } else { instructed };
-    let mut conv = making
+    let (mut conv, mut settings_tool) = making
         .conversation(
             &opened,
             &system,
             sampling,
             own_provider.as_deref(),
             memory.as_ref(),
-            keeper.as_ref(),
+            sheet.as_ref(),
         )
         .await?;
     // One ID for the chat, in the session database and everywhere else.
@@ -768,6 +761,9 @@ pub async fn execute<'a>(
                     if let Some((memory, told)) = &memory {
                         open = open.with_memory(memory, told.clone());
                     }
+                    if let Some(tool) = &settings_tool {
+                        open = open.with_settings_tool(tool);
+                    }
                     if let Some(changes) = &changes {
                         open = open.keeping_files(changes.handle());
                     }
@@ -832,45 +828,38 @@ pub async fn execute<'a>(
                 let (went, settings) = match left {
                     Ok(Left::WentBack { went, settings }) => (went, settings),
                     Ok(Left::Over) => break Ok(()),
-                    Err(error) => break Err(error),
+                    Err(error) => break Err(CliError::from(error)),
                 };
 
                 // The session is another conversation now. What belongs to
                 // one conversation is made anew for it, and everything else
                 // goes on: the runtime, the settings with what was changed
                 // in them, and the answers about the project's files.
-                opened = match making.open_again().await {
-                    Ok(opened) => opened,
-                    Err(error) => {
-                        // What went back is known only here.
-                        for line in outcome_lines(&went, &trust.workspace) {
-                            output.status(&line.text())?;
-                        }
-                        return Err(error);
-                    }
-                };
-                chosen = std::sync::Arc::unwrap_or_clone(settings);
-                let own_provider = making.own_provider(&chosen);
-                provider_name = own_provider
-                    .clone()
-                    .unwrap_or_else(|| rt.ai.default_provider_name().to_string());
                 if let Some((before, _)) = memory.take() {
                     let _ = before.stop().await;
                 }
-                if memory_wanted && window_holds_memory(window_of(&provider_name)) {
-                    memory = Some(making.memory(&provider_name).await?);
-                }
+                chosen = std::sync::Arc::unwrap_or_clone(settings);
+                let again = making.open_again(&system, &chosen, sheet.as_ref());
+                let again = match again.await {
+                    Ok(again) => again,
+                    Err(error) => {
+                        // What went back is known only here, and files may
+                        // have.
+                        for line in outcome_lines(&went, &trust.workspace) {
+                            let _ = output.status(&line.text());
+                        }
+                        break Err(error);
+                    }
+                };
                 let went_on_from = conv.id().clone();
-                conv = making
-                    .conversation(
-                        &opened,
-                        &system,
-                        chosen.sampling(),
-                        own_provider.as_deref(),
-                        memory.as_ref(),
-                        keeper.as_ref(),
-                    )
-                    .await?;
+                OpenAgain {
+                    opened,
+                    conv,
+                    memory,
+                    settings_tool,
+                    rows,
+                    provider: provider_name,
+                } = again;
                 changes = match changes {
                     Some(changes) => changes.on_to(conv.id()).await,
                     None => None,
@@ -885,7 +874,6 @@ pub async fn execute<'a>(
                     None => None,
                 };
                 typed = ChatTyped::open(&rt, conv.id(), &session_name, Some(&went_on_from)).await;
-                rows = chat_session::rows(&opened, &store).await?;
                 last = crate::session::row::last_exchange(&rows);
                 went_back = Some(*went);
                 crate::cli::chat_ui::start_on_an_empty_window();

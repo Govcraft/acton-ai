@@ -23,6 +23,8 @@ pub(super) struct Back {
     panel: Option<Panel>,
     /// Since when the chat goes back.
     going: Option<Instant>,
+    /// Whether the person leaves without waiting for that.
+    leaving: bool,
     /// When Esc was pressed on an empty box with nothing to stop.
     armed: Option<Instant>,
 }
@@ -111,8 +113,9 @@ impl Screen {
         // It is done in a moment, and stopping halfway would leave some
         // files back and others not. Leaving waits for it, for a while.
         if self.back.going.is_some() {
-            return !(key.code == KeyCode::Char('d')
-                && key.modifiers.contains(KeyModifiers::CONTROL));
+            let control = key.modifiers.contains(KeyModifiers::CONTROL);
+            self.back.leaving |= control && key.code == KeyCode::Char('d');
+            return !self.back.leaving;
         }
         let Some(panel) = self.back.panel.as_mut() else {
             return false;
@@ -145,11 +148,13 @@ impl Screen {
                 ConversationBack::GoesOn { .. } | ConversationBack::Unknown { .. }
             ))
         );
-        if !over {
+        // Nobody opens it again for a person who left.
+        let again = over && !self.back.leaving;
+        if !again {
             self.back.going = None;
             self.say_of_going_back(went);
         }
-        over
+        again
     }
 
     /// The chat was opened again after it went back. The person has their
@@ -169,5 +174,78 @@ impl Screen {
         let workspace = self.facts.workspace.clone();
         let workspace = workspace.as_deref().unwrap_or_else(|| Path::new(""));
         self.say(back_view::outcome_lines(went, workspace));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{press, printed, screen, shown, type_text};
+    use super::*;
+    use crate::session::back::GoneBack;
+    use crate::session::row::Question;
+    use crate::types::ConversationId;
+
+    fn gone_back() -> WentBack {
+        let conversation = ConversationBack::GoesOn {
+            conversation: ConversationId::new(),
+            set_aside: "main-before-1432".to_string(),
+        };
+        WentBack {
+            result: Ok(GoneBack {
+                message: Some(Question::new("make one")),
+                conversation: Some(conversation),
+                ..GoneBack::default()
+            }),
+        }
+    }
+
+    fn submitted(screen: &mut Screen) -> bool {
+        let effects = screen.take_effects();
+        effects
+            .iter()
+            .any(|effect| *effect == Effect::Submit("/back".to_string()))
+    }
+
+    #[test]
+    fn a_second_escape_soon_after_the_first_opens_the_list() {
+        let mut screen = screen();
+        let now = Instant::now();
+        let esc = press(KeyCode::Esc);
+        screen.key(esc, now);
+        assert!(shown(&screen, now).join("\n").contains("Press Esc again"));
+        screen.key(esc, now + ESC_WINDOW * 2);
+        assert!(!submitted(&mut screen), "that was too long after");
+        // Something else was done in between, so it is a first one again.
+        type_text(&mut screen, "a", now + ESC_WINDOW * 2);
+        screen.key(press(KeyCode::Backspace), now + ESC_WINDOW * 2);
+        screen.key(esc, now + ESC_WINDOW * 2);
+        assert!(!submitted(&mut screen));
+        screen.key(esc, now + ESC_WINDOW * 2);
+        assert!(submitted(&mut screen));
+    }
+
+    #[test]
+    fn what_went_back_is_said_where_the_chat_is_opened_again_or_was_left() {
+        let now = Instant::now();
+        let leave = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        for leaves in [false, true] {
+            let mut screen = screen();
+            screen.back.going = Some(now);
+            type_text(&mut screen, "lost", now);
+            assert!(screen.composer.is_empty(), "the box takes nothing");
+            if leaves {
+                screen.key(leave, now);
+                assert!(screen.take_effects().contains(&Effect::Quit));
+            }
+            assert_eq!(screen.went_back(&gone_back()), !leaves);
+            let said = printed(&screen.take_effects()).join("\n");
+            assert_eq!(said.contains("main-before-1432"), leaves, "{said}");
+        }
+
+        let mut again = screen();
+        again.came_back(&gone_back());
+        let said = printed(&again.take_effects()).join("\n");
+        assert!(said.contains("main-before-1432"), "{said}");
+        assert_eq!(again.composer.text(), "make one");
     }
 }

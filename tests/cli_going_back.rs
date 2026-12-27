@@ -149,3 +149,38 @@ async fn escape_twice_opens_the_list_and_files_that_went_back_can_be_had_again()
     assert!(dir.path().join("one.txt").exists(), "{}", words(&drawn));
     assert_eq!(server.requests().len(), 2, "going back sends nothing");
 }
+
+/// The chat that is opened again has the settings tool too, and a change the
+/// model proposes there is put to the person.
+#[tokio::test]
+async fn after_going_back_the_model_still_reads_the_settings_and_proposes_a_change() {
+    let propose = json!({ "setting": "effort", "value": "low", "reason": "It is easy." });
+    let server = MockServer::start(vec![
+        Round::text("First answer."),
+        Round::tool_call("call_1", "acton_settings", json!({})),
+        Round::tool_call("call_2", "acton_settings", json!({ "propose": propose })),
+        Round::text("Changed."),
+        Round::text("Quickly."),
+    ])
+    .await;
+    let dir = project(&server);
+    let drawn = on_a_terminal(
+        new_chat(dir.path()),
+        &[
+            (&["Message the model"], Then::Enter("think")),
+            (&["First answer.", "recorded"], Then::Enter("/back")),
+            (&["Go back to before"], ENTER),
+            (&["comes back into the box"], ENTER),
+            (&["The conversation went back."], Then::Enter(" less")),
+            (&["It is easy.", " 1s"], Then::Press(b"y")),
+            (&["Changed."], Then::Enter("and now")),
+            (&["Quickly."], CTRL_D),
+        ],
+    )
+    .await;
+    let requests = server.requests();
+    assert_eq!(requests.len(), 5, "{}", words(&drawn));
+    let read = requests[2]["messages"].to_string();
+    assert!(read.contains("reasoning effort"), "{read}");
+    assert_eq!(requests[4]["reasoning_effort"].as_str(), Some("low"));
+}

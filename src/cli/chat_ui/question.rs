@@ -20,8 +20,8 @@ use crate::approval::{
     call_fields, call_parts, fields_text, make_safe, ChangeKind, ChangeRow, Extent, Limits,
     QuestionParts, Showing,
 };
-use crate::cli::settings::keeper::SettingQuestion;
-use crate::config::tool::{proposal_parts, ProposalPart, ProposalParts};
+use crate::config::tool::{ProposalPart, ProposalParts, ProposeSetting};
+use crate::session::asked::SettingAnswer;
 
 /// What the person is shown: every argument of the call, by name.
 ///
@@ -84,21 +84,13 @@ const PROPOSAL_ROWS: usize = 4;
 /// A change the model proposes to a setting: from what, to what, and the
 /// reason it gives. `room` is how many columns a row has.
 #[must_use]
-pub(super) fn proposal_rows(question: &SettingQuestion, room: usize) -> Shown {
+pub(super) fn proposal_rows(question: &ProposeSetting, room: usize) -> Shown {
     let limits = Limits {
         value_chars: PROPOSAL_ROWS * room,
         value_tail_chars: room,
         ..Limits::default()
     };
-    let parts = |extent| {
-        proposal_parts(
-            &question.from,
-            &question.to,
-            &question.reason,
-            extent,
-            &limits,
-        )
-    };
+    let parts = |extent| question.parts(extent, &limits);
     let short = parts(Extent::Short);
     let mut rows = drawn_proposal(&short);
     let whole = short
@@ -196,6 +188,16 @@ fn drawn(row: &ChangeRow) -> Line {
     line
 }
 
+/// What a key says to a change the model proposes to a setting. "Always" is
+/// the key that saves it.
+pub(super) const fn setting_answer(answer: Answer) -> SettingAnswer {
+    match answer {
+        Answer::Yes => SettingAnswer::ForChat,
+        Answer::Always => SettingAnswer::AsDefault,
+        Answer::No => SettingAnswer::No,
+    }
+}
+
 /// What the person answered, and what they wrote with a no.
 pub(super) type WithWords = (Answer, Option<String>);
 
@@ -204,32 +206,80 @@ pub(super) type WithWords = (Answer, Option<String>);
 /// Returns as soon as `leash` closes, which is how an abandoned call takes
 /// its question down. The terminal is back in its normal mode by the time
 /// this returns, whichever way it ends.
-pub(super) async fn ask(
-    tool: &str,
-    arguments: &Value,
-    mut leash: watch::Receiver<()>,
-) -> WithWords {
-    let preview = describe(arguments);
+pub(super) async fn ask(tool: &str, arguments: &Value, leash: watch::Receiver<()>) -> WithWords {
     let whole = whole_text(tool, arguments);
     let tool = make_safe(tool).replace('\n', " ");
-    // Tells the reading thread to give the terminal back. Set when the call
-    // is abandoned, and when this future is dropped mid-question.
-    let stop = Arc::new(AtomicBool::new(false));
-    let _release = StopOnDrop(Arc::clone(&stop));
-    let reader = Arc::clone(&stop);
-    let mut read = tokio::task::spawn_blocking(move || {
-        read_answer(&tool, &preview, whole.as_deref(), &reader)
-    });
+    let put = Put {
+        head: format!("Allow {tool}?"),
+        preview: describe(arguments),
+        keys: choices(whole.is_some()),
+        whole,
+        called: "whole call",
+        always: Some("always"),
+        takes_words: true,
+    };
+    put.on_the_terminal(leash).await
+}
 
-    tokio::select! {
-        biased;
-        _ = leash.changed() => {}
-        answer = &mut read => return answer.unwrap_or((Answer::No, None)),
+/// Shows a change the model proposes to a setting, and waits for a key, as
+/// [`ask`] does.
+pub(super) async fn ask_about_setting(
+    proposal: &ProposeSetting,
+    leash: watch::Receiver<()>,
+) -> SettingAnswer {
+    // A row of the window, near enough: what is longer is shown by its ends.
+    let shown = proposal_rows(proposal, 72);
+    let text = |rows: &[Line]| {
+        let rows: Vec<String> = rows.iter().map(Line::text).collect();
+        rows.join("\n")
+    };
+    let whole = shown.whole.as_deref().map(text);
+    let put = Put {
+        head: format!("The model asks to change {}. Allow it?", proposal.name),
+        // Without the line that names a key of the pinned chat.
+        preview: text(&shown.rows[..shown.rows.len() - usize::from(whole.is_some())]),
+        keys: setting_choices(proposal.can_save, whole.is_some()),
+        whole,
+        called: "whole request",
+        always: proposal.can_save.then_some("yes, saved as the default"),
+        takes_words: false,
+    };
+    setting_answer(put.on_the_terminal(leash).await.0)
+}
+
+/// A question as it is put on the terminal.
+struct Put {
+    head: String,
+    preview: String,
+    keys: &'static str,
+    /// All of it, when the preview leaves some of it out.
+    whole: Option<String>,
+    called: &'static str,
+    /// What the third answer is called, where there is one.
+    always: Option<&'static str>,
+    /// Whether the person may say why with a no.
+    takes_words: bool,
+}
+
+impl Put {
+    async fn on_the_terminal(self, mut leash: watch::Receiver<()>) -> WithWords {
+        // Tells the reading thread to give the terminal back. Set when the call
+        // is abandoned, and when this future is dropped mid-question.
+        let stop = Arc::new(AtomicBool::new(false));
+        let _release = StopOnDrop(Arc::clone(&stop));
+        let reader = Arc::clone(&stop);
+        let mut read = tokio::task::spawn_blocking(move || read_answer(&self, &reader));
+
+        tokio::select! {
+            biased;
+            _ = leash.changed() => {}
+            answer = &mut read => return answer.unwrap_or((Answer::No, None)),
+        }
+        stop.store(true, Ordering::Relaxed);
+        // Wait for the thread to leave raw mode before anything else draws.
+        let _ = read.await;
+        (Answer::No, None)
     }
-    stop.store(true, Ordering::Relaxed);
-    // Wait for the thread to leave raw mode before anything else draws.
-    let _ = read.await;
-    (Answer::No, None)
 }
 
 struct StopOnDrop(Arc<AtomicBool>);
@@ -334,13 +384,28 @@ fn choices(shortened: bool) -> &'static str {
     }
 }
 
-fn read_answer(tool: &str, preview: &str, whole: Option<&str>, stop: &AtomicBool) -> WithWords {
+/// The same for a change the model proposes to a setting.
+const fn setting_choices(can_save: bool, shortened: bool) -> &'static str {
+    match (can_save, shortened) {
+        (true, false) => "  [y] for this chat   [a] save as the default   [n] no  ",
+        (true, true) => {
+            "  [y] for this chat   [a] save as the default   [n] no   \
+             [w] show the whole request  "
+        }
+        (false, false) => "  [y] for this chat   [n] no  ",
+        (false, true) => "  [y] for this chat   [n] no   [w] show the whole request  ",
+    }
+}
+
+fn read_answer(put: &Put, stop: &AtomicBool) -> WithWords {
     use crossterm::event::{KeyCode, KeyModifiers};
 
     let mut stderr = std::io::stderr();
-    let indented = preview.replace('\n', "\n    ");
-    let choices = choices(whole.is_some());
-    let _ = write!(stderr, "\n  Allow {tool}?\n    {indented}\n{choices}");
+    let Put {
+        head, keys, called, ..
+    } = put;
+    let indented = put.preview.replace('\n', "\n    ");
+    let _ = write!(stderr, "\n  {head}\n    {indented}\n{keys}");
     let _ = stderr.flush();
 
     if crossterm::terminal::enable_raw_mode().is_err() {
@@ -356,9 +421,9 @@ fn read_answer(tool: &str, preview: &str, whole: Option<&str>, stop: &AtomicBool
         match key.code {
             KeyCode::Char('c' | 'd') if control => break Answer::No,
             KeyCode::Char('y' | 'Y') => break Answer::Yes,
-            KeyCode::Char('a' | 'A') => break Answer::Always,
+            KeyCode::Char('a' | 'A') if put.always.is_some() => break Answer::Always,
             KeyCode::Char('n' | 'N') | KeyCode::Esc => break Answer::No,
-            KeyCode::Tab => {
+            KeyCode::Tab if put.takes_words => {
                 let _ = write!(stderr, "no\r\n  What should the model do instead?  ");
                 let _ = stderr.flush();
                 let words = read_words(&mut stderr, stop);
@@ -367,14 +432,11 @@ fn read_answer(tool: &str, preview: &str, whole: Option<&str>, stop: &AtomicBool
                 return (Answer::No, words);
             }
             KeyCode::Char('w' | 'W') if !control => {
-                let Some(whole) = whole else { continue };
+                let Some(whole) = &put.whole else { continue };
                 // Raw mode would leave each line where the last one ended.
                 let _ = crossterm::terminal::disable_raw_mode();
                 let indented = whole.replace('\n', "\n    ");
-                let _ = write!(
-                    stderr,
-                    "whole call\n\n    {indented}\n\n  Allow {tool}?\n{choices}"
-                );
+                let _ = write!(stderr, "{called}\n\n    {indented}\n\n  {head}\n{keys}");
                 let _ = stderr.flush();
                 if crossterm::terminal::enable_raw_mode().is_err() {
                     let _ = writeln!(stderr, "no (cannot read the terminal)");
@@ -392,7 +454,7 @@ fn read_answer(tool: &str, preview: &str, whole: Option<&str>, stop: &AtomicBool
         "{}",
         match answer {
             Answer::Yes => "yes",
-            Answer::Always => "always",
+            Answer::Always => put.always.unwrap_or("always"),
             Answer::No => "no",
         }
     );
