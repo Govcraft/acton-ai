@@ -26,6 +26,7 @@
 //! bounds how long it may work. [`Progress`] stops it sooner when the rounds
 //! have stopped changing anything: see [`TurnMachine::close_round`].
 
+use super::images::{self, ImagesLeftOut, RefusedImages, RequestRefused, Served};
 use super::kept::Kept;
 use super::progress::{repeat_note, Progress, Verdict};
 use super::{
@@ -40,7 +41,9 @@ use crate::conversation::{AddedMessage, Addition};
 use crate::error::{ActonAIError, ProviderAttempt};
 use crate::extract::{repairs_exhausted_error, AnswerSpec, Capture, MAX_VALIDATION_REPAIRS};
 use crate::memory::{is_request, CompactionRecord, ContextWindow};
-use crate::messages::{ContentPart, Message, MessageRole, StopReason, ToolCall, ToolChoice, Usage};
+use crate::messages::{
+    ContentPart, Image, Message, MessageRole, StopReason, ToolCall, ToolChoice, Usage,
+};
 use crate::stream::{CollectedResponse, ExecutedToolCall};
 use crate::tools::builtins::{
     inject_context_state, mark_unchanged_plan, sent_before, EDIT_FILE_TOOL,
@@ -92,6 +95,23 @@ pub(super) struct TurnConfig {
     /// Whether there is anyone to ask, between two rounds, what the person
     /// has said meanwhile.
     pub(super) can_be_added_to: bool,
+    /// The model each provider is configured with, in the order of
+    /// `providers`.
+    pub(super) models: Vec<String>,
+    /// The images known to be refused, for a turn that goes on without
+    /// such. `None` for one that fails instead.
+    pub(super) refused_images: Option<RefusedImages>,
+}
+
+/// A request that was refused and is sent once more without its images.
+#[derive(Debug)]
+struct WithoutImages {
+    /// The images it was refused with.
+    images: Vec<Image>,
+    /// Whether the refusal said that the model takes none.
+    takes_none: bool,
+    /// Why it was refused, for the caller, should this be refused too.
+    failure_reason: Option<String>,
 }
 
 /// Where the turn starts: a fresh prompt, or an earlier attempt's progress.
@@ -342,6 +362,8 @@ pub(super) enum Command {
         /// The most the reply may take beside this prompt, where the
         /// provider's window is known.
         reply_limit: Option<usize>,
+        /// How many images the request goes without.
+        images_left_out: usize,
     },
     /// Let this much time pass.
     BackOff(Duration),
@@ -504,6 +526,16 @@ pub(super) struct TurnMachine {
     /// The providers, by their place in the chain, whose model refused a
     /// message from the user right after tool results.
     wants_roles_in_turn: BTreeSet<usize>,
+    /// The providers that are being sent a refused request without its
+    /// images, until one is answered.
+    without_images: BTreeMap<usize, WithoutImages>,
+    /// The providers that refused it without them as well. They are not
+    /// asked that way again in this turn.
+    refused_anyway: BTreeSet<usize>,
+    /// What this turn learned: the models that refused images during it.
+    refused_now: BTreeSet<Served>,
+    /// The images the last answer was given without.
+    images_left_out: Option<ImagesLeftOut>,
     /// Whether the rounds are still changing anything.
     progress: Progress,
     /// Replies in a row that said nothing and asked for nothing.
@@ -538,6 +570,10 @@ impl TurnMachine {
             nudged: false,
             repairs: 0,
             wants_roles_in_turn: BTreeSet::new(),
+            without_images: BTreeMap::new(),
+            refused_anyway: BTreeSet::new(),
+            refused_now: BTreeSet::new(),
+            images_left_out: None,
         }
     }
 
@@ -741,22 +777,124 @@ impl TurnMachine {
         Step::perform(Command::Admit { candidate })
     }
 
-    /// The messages to send the provider at `candidate`, in an order of
-    /// roles it takes.
-    fn messages_to_send(&self, candidate: usize) -> Vec<Message> {
+    /// The provider at `candidate` and its model.
+    fn served_by(&self, candidate: usize) -> Served {
+        let model = self.config.models.get(candidate);
+        (self.provider(candidate), model.cloned().unwrap_or_default())
+    }
+
+    /// The images the provider at `candidate` is not sent, of those in
+    /// `messages`, each with the place of its message.
+    fn withheld(&self, candidate: usize, messages: &[Message]) -> Vec<(usize, Image)> {
+        let Some(known) = &self.config.refused_images else {
+            return Vec::new();
+        };
+        let served = self.served_by(candidate);
+        let all = self.without_images.contains_key(&candidate);
+        let placed = messages.iter().enumerate();
+        placed
+            .flat_map(|(at, message)| message.content.images().map(move |image| (at, image)))
+            .filter(|(_, image)| all || known.covers(&served, image))
+            .map(|(at, image)| (at, image.clone()))
+            .collect()
+    }
+
+    /// Sends a refused request once more without its images, when it held
+    /// any and the turn is to go on without them.
+    fn try_without_images(&mut self, walk: &Walk, result: &RoundResult) -> bool {
+        let candidate = walk.candidate;
+        let Some(refused) = result.request_refused else {
+            return false;
+        };
+        if self.config.refused_images.is_none()
+            || self.refused_anyway.contains(&candidate)
+            || self.without_images.contains_key(&candidate)
+        {
+            return false;
+        }
+        let (messages, _) = self.messages_to_send(candidate);
+        let images: Vec<Image> = images::in_messages(&messages).cloned().collect();
+        if images.is_empty() {
+            return false;
+        }
+        tracing::warn!(
+            provider = %self.provider(candidate),
+            images = images.len(),
+            "the request was refused; sending it once more without its images"
+        );
+        self.without_images.insert(
+            candidate,
+            WithoutImages {
+                images,
+                takes_none: refused == RequestRefused::TakesNoImages,
+                failure_reason: result.failure_reason.clone(),
+            },
+        );
+        true
+    }
+
+    /// Notes which images the provider at `candidate` answered without.
+    /// If that was tried in this turn, the answer shows that they were why
+    /// the request was refused, and that is remembered.
+    fn answered_without_images(&mut self, candidate: usize) -> Vec<Notice> {
         let messages = self.messages_for(candidate);
-        if self.wants_roles_in_turn.contains(&candidate) {
+        let withheld = self.withheld(candidate, &messages);
+        let served = self.served_by(candidate);
+        let Some(known) = &mut self.config.refused_images else {
+            return Vec::new();
+        };
+        let mut notices = Vec::new();
+        if let Some(proven) = self.without_images.remove(&candidate) {
+            known.learn(served.clone(), proven.takes_none, proven.images);
+            self.refused_now.insert(served.clone());
+            notices.push(Notice::Kept(Kept::Refused(known.clone())));
+        }
+        if withheld.is_empty() {
+            self.images_left_out = None;
+            return notices;
+        }
+        let began = self
+            .request
+            .as_ref()
+            .and_then(|request| messages.iter().rposition(|message| message == request))
+            .unwrap_or_default();
+        let (earlier, own): (Vec<_>, Vec<_>) =
+            withheld.into_iter().partition(|(at, _)| *at < began);
+        self.images_left_out = Some(ImagesLeftOut {
+            provider: served.0.clone(),
+            takes_none: known.takes_none(&served),
+            known_before: !self.refused_now.contains(&served),
+            images: own.into_iter().map(|(_, image)| image).collect(),
+            earlier: earlier.len(),
+        });
+        notices
+    }
+
+    /// The messages to send the provider at `candidate`, in an order of
+    /// roles it takes and without images it refused, and how many those are.
+    fn messages_to_send(&self, candidate: usize) -> (Vec<Message>, usize) {
+        let messages = self.messages_for(candidate);
+        let withheld = self.withheld(candidate, &messages);
+        let messages = if withheld.is_empty() {
+            messages
+        } else {
+            images::without(messages, |image| {
+                withheld.iter().any(|(_, withheld)| withheld == image)
+            })
+        };
+        let messages = if self.wants_roles_in_turn.contains(&candidate) {
             answering_tools_first(messages)
         } else {
             messages
-        }
+        };
+        (messages, withheld.len())
     }
 
     fn dispatch(&mut self, walk: Walk) -> Step {
         // Counted here so a turn refused by its budget reports only the
         // requests that went out.
         self.dispatches += 1;
-        let messages = self.messages_to_send(walk.candidate);
+        let (messages, images_left_out) = self.messages_to_send(walk.candidate);
         // The reply gets what this prompt leaves of the window. Early in a
         // session that is the provider's whole limit; beside a full history
         // it is the share the window keeps for it.
@@ -768,6 +906,7 @@ impl TurnMachine {
             dispatch: self.dispatches,
             messages,
             reply_limit,
+            images_left_out,
             // Constrained only while extracting: a plain prompt sends no
             // `tool_choice` at all.
             tool_choice: self
@@ -822,7 +961,7 @@ impl TurnMachine {
         &mut self,
         walk: Walk,
         correlation_id: CorrelationId,
-        result: RoundResult,
+        mut result: RoundResult,
     ) -> Step {
         // Spent whether or not the answer is usable.
         self.token_count += result.token_count;
@@ -842,6 +981,22 @@ impl TurnMachine {
                 );
                 return self.dispatch(walk);
             }
+            // A tool call the provider rejected is not about images.
+            let about_a_call = result
+                .transient_error
+                .as_deref()
+                .is_some_and(|reason| tool_call_correction(reason).is_some());
+            if !about_a_call && result.request_refused.is_some() {
+                if self.try_without_images(&walk, &result) {
+                    return self.dispatch(walk);
+                }
+                // Refused without them as well, so they were not the
+                // reason. The first refusal was of what the user sent.
+                if let Some(first) = self.without_images.remove(&walk.candidate) {
+                    self.refused_anyway.insert(walk.candidate);
+                    result.failure_reason = first.failure_reason;
+                }
+            }
             return self.round_failed(
                 walk,
                 result.transient_error,
@@ -856,7 +1011,8 @@ impl TurnMachine {
                 "round served by a failover provider",
             );
         }
-        self.round_served(correlation_id, result)
+        let learned = self.answered_without_images(walk.candidate);
+        self.round_served(correlation_id, result).after(learned)
     }
 
     /// Retries a failed round when another request could succeed.
@@ -1326,7 +1482,8 @@ impl TurnMachine {
         )
         .with_usage(self.usage)
         .with_plan(self.plan.take())
-        .with_compactions(std::mem::take(&mut self.compactions));
+        .with_compactions(std::mem::take(&mut self.compactions))
+        .with_images_left_out(self.images_left_out.take());
         let completion = Box::new(Completion {
             response,
             structured_output,
@@ -1529,6 +1686,8 @@ mod tests {
             checkpointed: false,
             keeps_rounds: false,
             can_be_added_to: false,
+            models: vec!["model".to_string()],
+            refused_images: None,
         }
     }
 
@@ -1565,6 +1724,7 @@ mod tests {
                 failure_reason: None,
                 sign_in_required: false,
                 user_after_tools_refused: false,
+                request_refused: None,
                 reasoning_state: None,
             },
         }

@@ -399,6 +399,10 @@ pub struct Image {
     /// How closely an OpenAI-compatible model should look. Anthropic has no
     /// such setting and ignores it. `None` leaves the provider's default.
     pub detail: Option<ImageDetail>,
+    /// What a person calls it, such as the path of its file. It is shown in
+    /// the image's [`placeholder`](Self::placeholder) and stored with the
+    /// image. No provider is sent it.
+    pub name: Option<String>,
 }
 
 /// Where an [`Image`] is.
@@ -473,6 +477,7 @@ impl Image {
         Self {
             source: ImageSource::Url(url.into()),
             detail: None,
+            name: None,
         }
     }
 
@@ -485,6 +490,7 @@ impl Image {
                 data: data.into(),
             },
             detail: None,
+            name: None,
         }
     }
 
@@ -521,6 +527,21 @@ impl Image {
     #[must_use]
     pub const fn with_detail(mut self, detail: ImageDetail) -> Self {
         self.detail = Some(detail);
+        self
+    }
+
+    /// Names the image for whoever reads about it later.
+    ///
+    /// ```
+    /// use acton_llm::Image;
+    ///
+    /// let image = Image::from_bytes("image/png", &[0x89, b'P', b'N', b'G'])
+    ///     .with_name("docs/shot.png");
+    /// assert_eq!(image.placeholder(), "[image: docs/shot.png, image/png, 1 KB]");
+    /// ```
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
         self
     }
 
@@ -563,12 +584,16 @@ impl Image {
     /// session listings, logs and compaction summaries.
     #[must_use]
     pub fn placeholder(&self) -> String {
+        let name = match &self.name {
+            Some(name) => format!("{name}, "),
+            None => String::new(),
+        };
         match &self.source {
             ImageSource::Base64 { media_type, data } => {
                 let kilobytes = (data.len() / 4 * 3).div_ceil(1024);
-                format!("[image: {media_type}, {kilobytes} KB]")
+                format!("[image: {name}{media_type}, {kilobytes} KB]")
             }
-            ImageSource::Url(url) => format!("[image: {}]", address_origin(url)),
+            ImageSource::Url(url) => format!("[image: {name}{}]", address_origin(url)),
         }
     }
 
@@ -687,6 +712,8 @@ enum WirePart<'a> {
         source: WireSource<'a>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<ImageDetail>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<Cow<'a, str>>,
     },
 }
 
@@ -719,6 +746,7 @@ impl<'a> From<&'a ContentPart> for WirePart<'a> {
                     },
                 },
                 detail: image.detail,
+                name: image.name.as_deref().map(Cow::Borrowed),
             },
         }
     }
@@ -728,7 +756,11 @@ impl From<WirePart<'_>> for ContentPart {
     fn from(part: WirePart<'_>) -> Self {
         match part {
             WirePart::Text { text } => Self::Text(text.into_owned()),
-            WirePart::Image { source, detail } => Self::Image(Image {
+            WirePart::Image {
+                source,
+                detail,
+                name,
+            } => Self::Image(Image {
                 source: match source {
                     WireSource::Base64 { media_type, data } => ImageSource::Base64 {
                         media_type: media_type.into_owned(),
@@ -737,6 +769,7 @@ impl From<WirePart<'_>> for ContentPart {
                     WireSource::Url { url } => ImageSource::Url(url.into_owned()),
                 },
                 detail,
+                name: name.map(Cow::into_owned),
             }),
         }
     }

@@ -230,6 +230,27 @@ conv.start("Fix the build", TurnOptions::new().report_to(&session).add_from(&ses
 
 A single prompt has the same, as `runtime.prompt("...").add_from(&session)`. A turn that is delegated to another agent asks nobody.
 
+### Go on without images a model refuses
+
+A provider that does not take an image refuses the whole request. The image stays in the history, so every later message would be refused as well. In a chat with a person in it, let the turn go on:
+
+```rust
+let look = Content::from("What is wrong here?")
+    .image(Image::from_file("docs/shot.png")?.with_name("docs/shot.png"));
+let answer = conv
+    .send_with(look, TurnOptions::new().leave_out_refused_images())
+    .await?;
+if let Some(left_out) = &answer.images_left_out {
+    // Tell the person which images the model was not shown.
+}
+```
+
+The turn sends the request once more with a short text in the place of each image, which names it. If that is answered, the images were the reason. The conversation remembers it for that model: it leaves out those images from then on, or all of them when the provider said that its model takes none. If the second request is refused too, the turn fails with the reason of the first.
+
+The history keeps the images, so another model gets them after `set_provider`. Images that tools return are treated the same way. Nothing is left out after a rate limit, an outage, a refused key or a cap.
+
+Without the option the turn fails, which is what a test of a model needs: an answer about an image the model never got is no result.
+
 ### Let the person run a command
 
 A chat often lets the person run a command of their own from where they type, as `!git status` does in the CLI. `acton_ai::shell` runs it for any front end. Start one shell for each chat, and hand it what the person entered:

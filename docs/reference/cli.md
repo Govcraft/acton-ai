@@ -410,7 +410,15 @@ Type `@` and the project's files are listed under the box, those changed last fi
 - **Esc** closes the list for that name. A second Esc does what it always does.
 - A name with a space is put in quotes: `@"my notes.md"`.
 
-The path goes into your message, and the model reads the file with its tools. So the list has only what those tools can read: nothing that git ignores, and nothing outside the working directory. For now that holds for a picture too: its path is sent, not the picture.
+The path goes into your message, and the model reads the file with its tools. So the list has only what those tools can read: nothing that git ignores, and nothing outside the working directory.
+
+A picture goes along as a picture: a PNG, JPEG, GIF or WebP file of up to 20 MB that you name with `@`. If one can't be sent, the chat says why. If the provider refuses the message because of its pictures, the chat sends it once more without them, and the line under the answer says which the model was not shown:
+
+```text
+  This model takes no pictures, so it answered without them: docs/shot.png.
+```
+
+They stay in the conversation, so a model that takes pictures sees them after you change to it in `/settings`. `/retry` sends a message with the pictures it had. The line prompt, `chat -m` and `run-job` send only the path.
 
 An `@` in a `!` or `/` command, in an earlier message you brought back or in a paste opens no list until you type at it.
 

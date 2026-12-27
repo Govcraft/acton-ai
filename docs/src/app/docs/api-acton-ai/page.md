@@ -796,7 +796,7 @@ conversation.send(ready.content).await?;
 - **Only the newest question is answered.** The answer comes again while the first walk finds more. `coverage` says whether the walk is going, is done, or stopped at its limit of 200,000 entries or 10 seconds.
 - **Left out:** what git ignores, cache folders, links to folders, and whatever the file tools refuse. A file that an ignore rule matches is left out even if git tracks it. The person can still type its path.
 - **Only the path is sent.** The model reads the file with its tools. A picture goes along as a picture, up to 20 MB, and `left_out` names each one that did not with the reason. A name with no file behind it stays text.
-- **Whether the model takes pictures** isn't known here. A provider refuses a message with a picture that its model can't take, so tell the person when that happens.
+- **Whether the model takes pictures** isn't known here. A provider refuses a message with a picture that its model can't take. Send it with `TurnOptions::leave_out_refused_images()` and the turn goes on without the refused ones; `CollectedResponse::images_left_out` names them, so tell the person.
 
 ## When to call a person back
 

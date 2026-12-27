@@ -511,6 +511,15 @@ pub struct LLMStreamEnd {
     /// that way by itself.
     #[serde(default)]
     pub user_after_tools_refused: bool,
+    /// Whether the provider refused the request itself, and what that says
+    /// about the images in it.
+    ///
+    /// `Some` only alongside [`StopReason::Error`], and never for a rate
+    /// limit, an outage, a refused key or a cap: the same request can go
+    /// through after those. A turn can send it again without its images:
+    /// see [`TurnOptions::leave_out_refused_images`](crate::conversation::TurnOptions::leave_out_refused_images).
+    #[serde(default)]
+    pub request_refused: Option<crate::prompt::RequestRefused>,
     /// Reasoning the provider wants handed back with this round's
     /// assistant message on the next request of the turn.
     ///
@@ -538,6 +547,7 @@ impl LLMStreamEnd {
             failure_reason: None,
             sign_in_required: false,
             user_after_tools_refused: false,
+            request_refused: None,
             reasoning_state: None,
         }
     }

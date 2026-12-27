@@ -72,6 +72,7 @@ mod background;
 mod caller;
 mod collector;
 mod driver;
+mod images;
 mod kept;
 mod machine;
 mod origin;
@@ -85,6 +86,8 @@ use caller::{Answer, Line};
 use collector::run_stream_round;
 pub(crate) use collector::start_stream_collector;
 use driver::TurnDriver;
+pub(crate) use images::RefusedImages;
+pub use images::{ImagesLeftOut, RequestRefused};
 pub(crate) use kept::{rounds as kept_rounds, KeptRounds, KeptWork};
 use machine::{CompactionPass, ToolRound, TurnConfig, TurnMachine, TurnSeed};
 pub(crate) use origin::{Delegation, Origin};
@@ -619,6 +622,9 @@ pub struct PromptBuilder {
     keeps_rounds: bool,
     /// Who to ask, between two rounds, what the person has said meanwhile.
     add_from: Option<crate::config::tool::Asker>,
+    /// The images known to be refused, for a turn that goes on without
+    /// such. `None` for one that fails instead.
+    refused_images: Option<RefusedImages>,
     /// The agent running the turn and the call that delegated it, if any.
     origin: Origin,
 }
@@ -657,6 +663,7 @@ impl PromptBuilder {
             kept: None,
             keeps_rounds: false,
             add_from: None,
+            refused_images: None,
             origin: Origin::default(),
         }
     }
@@ -1380,6 +1387,22 @@ impl PromptBuilder {
         self
     }
 
+    /// Goes on without the images the provider refuses. See
+    /// [`TurnOptions::leave_out_refused_images`](crate::conversation::TurnOptions::leave_out_refused_images),
+    /// which does this for a turn of a conversation and remembers it for the
+    /// next.
+    #[must_use]
+    pub fn leave_out_refused_images(self) -> Self {
+        self.without_images(RefusedImages::default())
+    }
+
+    /// As [`leave_out_refused_images`](Self::leave_out_refused_images), with
+    /// those that are known already.
+    pub(crate) fn without_images(mut self, known: RefusedImages) -> Self {
+        self.refused_images = Some(known);
+        self
+    }
+
     /// Names the conversation this turn belongs to.
     ///
     /// Recorded on every audit entry the turn produces, so a reader of the
@@ -1910,6 +1933,7 @@ impl PromptBuilder {
             kept,
             keeps_rounds,
             add_from,
+            refused_images,
             origin,
         } = self;
 
@@ -2186,6 +2210,11 @@ impl PromptBuilder {
                 checkpointed: checkpoint.is_enabled(),
                 keeps_rounds,
                 can_be_added_to: add_from.is_some(),
+                models: candidates
+                    .iter()
+                    .map(|(name, _)| runtime.provider_model(name).unwrap_or_default().to_string())
+                    .collect(),
+                refused_images,
             },
             seed,
         );
@@ -2960,6 +2989,9 @@ pub(crate) struct RoundResult {
     /// Whether the round was refused over the order of its roles; see
     /// [`crate::messages::LLMStreamEnd::user_after_tools_refused`].
     pub(crate) user_after_tools_refused: bool,
+    /// Whether the request itself was refused; see
+    /// [`crate::messages::LLMStreamEnd::request_refused`].
+    pub(crate) request_refused: Option<RequestRefused>,
     /// Reasoning to hand back with the round's calls; see
     /// [`crate::messages::LLMStreamEnd::reasoning_state`].
     pub(crate) reasoning_state: Option<acton_llm::ReasoningState>,

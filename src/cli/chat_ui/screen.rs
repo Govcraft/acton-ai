@@ -1772,6 +1772,7 @@ impl Screen {
     /// Time has passed. Returns whether the rows may have changed.
     pub(crate) fn tick(&mut self, now: Instant) -> bool {
         self.spin = self.spin.wrapping_add(1);
+        let let_go = self.files_tick(now);
         let expired = self.notice.as_ref().is_some_and(|(_, until)| now >= *until);
         if expired {
             self.notice = None;
@@ -1789,7 +1790,7 @@ impl Screen {
         if let Some(choice) = settled {
             self.answer(choice, None, now);
         }
-        expired || self.turn.is_some() || self.command.is_some() || settled.is_some()
+        let_go || expired || self.turn.is_some() || self.command.is_some() || settled.is_some()
     }
 
     fn control_c(&mut self, at: Instant) {

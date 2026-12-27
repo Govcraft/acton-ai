@@ -242,6 +242,14 @@ impl Picker {
         }
     }
 
+    /// Whether a pick waits for an answer. A front end that hears nothing at
+    /// all for a while can [`close`](Self::close) the list and let the key
+    /// do what it does without one.
+    #[must_use]
+    pub fn waits(&self) -> bool {
+        self.pick_waits
+    }
+
     /// Picks the chosen match. `text` is what is in the box. Nothing is
     /// picked for one that no longer has the name where it was last heard of.
     ///
