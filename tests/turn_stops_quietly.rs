@@ -26,10 +26,10 @@ async fn stopped_turn(ai: &ActonAI) {
 
 /// What was logged, without the one case that is the framework's.
 ///
-/// A tool call that ends before its turn has read that it started is stopped
-/// once more by acton-reactive when the turn stops, and is not there to hear
-/// it. That takes a machine under heavy load: twice in some 17,000 turns.
-/// More than one such line in this test is something else.
+/// A tool call can end before its turn has read that it started. acton-reactive
+/// then stops it once more, and it is not there to hear it. That
+/// takes a machine under heavy load: twice in some 17,000 turns. More than one
+/// such line in this test is something else.
 fn unexpected(errors: &Errors) -> Vec<String> {
     let (calls, others): (Vec<_>, Vec<_>) = errors
         .seen()
