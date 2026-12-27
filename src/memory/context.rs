@@ -462,7 +462,7 @@ fn asks_something(message: &Message) -> bool {
 /// turn, ahead of it. That turn is the request too. The notes themselves
 /// are not looked at: what a command printed is not what the user asked,
 /// whatever it holds.
-fn is_request(message: &Message, request: &Message) -> bool {
+pub(crate) fn is_request(message: &Message, request: &Message) -> bool {
     if message == request {
         return true;
     }
@@ -590,6 +590,12 @@ impl ContextWindow {
     pub const fn with_overhead(mut self, tokens: usize) -> Self {
         self.overhead = tokens;
         self
+    }
+
+    /// This window with `tokens` more set aside.
+    pub(crate) fn less(&self, tokens: usize) -> Self {
+        let overhead = self.overhead.saturating_add(tokens);
+        self.clone().with_overhead(overhead)
     }
 
     /// The cap on the prompt alone, when the model has one.

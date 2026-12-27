@@ -6,10 +6,13 @@
 
 use super::caller::Line;
 use super::collector::{run_stream_round, RecordedRequest};
+use super::kept::Kept;
 use super::machine::{Command, CompactionPass, Event, Notice, Unserved};
 use super::tool_call::{Tool, ToolStep};
 use super::{check_budget, reserve_budget, CompactionGate, Origin, RoundResult, ToolSpec};
 use crate::checkpoint::{CheckpointSink, TurnFingerprint};
+use crate::config::tool::Asker;
+use crate::conversation::{Added, AddedMessage};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::llm::{CheckHealth, FailoverEvent, ProviderHealth, SamplingParams};
@@ -68,6 +71,10 @@ pub(super) struct TurnDriver {
     pub(super) limits: HashMap<String, crate::record::RoundLimits>,
     /// Where the turn says what its tool work leaves for a history.
     pub(super) kept: Option<super::kept::Keeper>,
+    /// Whether each kept call is named with an id of ours.
+    pub(super) keeps_rounds: bool,
+    /// Who to ask, between two rounds, what the person has said meanwhile.
+    pub(super) add_from: Option<Asker>,
     /// The agent running the turn and the call that delegated it, if any.
     pub(super) origin: Origin,
 }
@@ -79,6 +86,8 @@ pub(super) enum Done {
     Rest(Duration),
     /// Nothing yet: the turn is to make the call at this position first.
     Call(usize, Box<ToolStep>),
+    /// Nothing yet: the turn is to ask what the person has said first.
+    Ask(Asker),
     /// Nothing at all: the turn waits for the calls it is making.
     Nothing,
 }
@@ -196,6 +205,7 @@ impl TurnDriver {
                     let _ = keeper.send(kept);
                 }
             }
+            Notice::TookIn(added) => self.took_in(added).await,
             Notice::Repeating { repeats, left } => {
                 self.runtime
                     .runtime()
@@ -219,6 +229,59 @@ impl TurnDriver {
                     .await;
             }
         }
+    }
+
+    /// Says that what the person said is in the turn now.
+    ///
+    /// The history's keeper hears of it first, and without a pause. One
+    /// that has gone means the turn is over for its caller: then nobody is
+    /// told, and the messages stay where they are.
+    async fn took_in(&self, added: Vec<AddedMessage>) {
+        if let Some(keeper) = &self.kept {
+            if keeper.send(Kept::Said(added.clone())).is_err() {
+                return;
+            }
+        }
+        // On a task of its own, begun before anything is waited for: a turn
+        // stopped from here on has still said it.
+        let told = self
+            .add_from
+            .as_ref()
+            .and_then(Asker::current)
+            .map(|asker| {
+                let added = Added {
+                    turn_id: self.turn_id.clone(),
+                    messages: added.clone(),
+                };
+                asker.clone().tracker().spawn(async move {
+                    asker.send(added).await;
+                })
+            });
+        if let Some(recorder) = &self.recorder {
+            let said = added
+                .iter()
+                .map(|added| added.content.to_transcript().into_owned());
+            recorder
+                .added(self.turn_id.to_string(), said.collect())
+                .await;
+        }
+        if let Some(told) = told {
+            let _ = told.await;
+        }
+    }
+
+    /// Whether the budget lets any of the turn's providers take another
+    /// request.
+    async fn can_go_on(&self) -> bool {
+        let Some(accountant) = &self.accountant else {
+            return true;
+        };
+        for (name, _) in &self.candidates {
+            if check_budget(accountant, name).await.is_ok() {
+                return true;
+            }
+        }
+        false
     }
 
     pub(super) async fn perform(&mut self, command: Command) -> Done {
@@ -251,6 +314,10 @@ impl TurnDriver {
                 step.sent_before = sent_before;
                 return Done::Call(position, Box::new(step));
             }
+            Command::AskForMessages => match self.add_from.clone() {
+                Some(asker) if self.can_go_on().await => return Done::Ask(asker),
+                _ => Event::Heard(Vec::new()),
+            },
             Command::SaveProgress(progress) => saved(
                 self.checkpoint
                     .record_progress(self.conversation_id.as_ref(), &self.fingerprint, *progress)
@@ -353,7 +420,7 @@ impl TurnDriver {
             tool_choice,
             max_tokens: reply_limit.map(|limit| u32::try_from(limit).unwrap_or(u32::MAX)),
             // A kept call is named once, as it arrives, and never again.
-            own_call_ids: self.kept.is_some(),
+            own_call_ids: self.keeps_rounds,
         };
 
         // With a budget that keeps a ledger, the most this request can cost

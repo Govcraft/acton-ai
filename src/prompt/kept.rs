@@ -10,7 +10,9 @@
 //! end without ending: a caller that cancels it drops it where it stands,
 //! and what it had done by then still happened.
 
-use crate::messages::{Message, ReasoningState, ToolCall};
+use crate::conversation::AddedMessage;
+use crate::messages::{Message, MessageRole, ReasoningState, ToolCall};
+use crate::types::MessageId;
 use std::collections::{BTreeMap, BTreeSet};
 use tokio::sync::mpsc;
 
@@ -51,6 +53,9 @@ pub(crate) enum Kept {
         /// The round, as the next request of the turn carried it.
         messages: Vec<Message>,
     },
+    /// The person said these while the turn ran, and it took them in
+    /// between two rounds.
+    Said(Vec<AddedMessage>),
     /// The turn ends with this reply, and its provider wants the reasoning
     /// behind it back for as long as the chat goes on.
     Reasoned(ReasoningState),
@@ -115,6 +120,9 @@ pub(crate) struct KeptWork {
     /// The reasoning behind the turn's answer, when it is to be kept with
     /// it.
     pub(crate) reasoning: Option<ReasoningState>,
+    /// What the person said while the turn ran. It is in the lists above
+    /// too, in its place.
+    pub(crate) said: Vec<AddedMessage>,
 }
 
 impl KeptWork {
@@ -123,6 +131,25 @@ impl KeptWork {
         let mut all = self.summarized;
         all.extend(self.since);
         all
+    }
+
+    /// What a history that adopts the turn's last summary keeps beside it:
+    /// the rounds since, and before them what the person said. The summary
+    /// tells of that too, but a history shows what was asked where it was
+    /// asked.
+    pub(crate) fn beside_the_summary(self) -> Vec<Message> {
+        let mut kept: Vec<Message> = self
+            .summarized
+            .into_iter()
+            .filter(|message| message.role == MessageRole::User)
+            .collect();
+        kept.extend(self.since);
+        kept
+    }
+
+    /// The names of what the person said while the turn ran.
+    pub(crate) fn said_ids(&self) -> Vec<MessageId> {
+        self.said.iter().map(|said| said.id.clone()).collect()
     }
 }
 
@@ -134,7 +161,12 @@ impl KeptWork {
 /// [`STOPPED_CALL_RESULT`]. What a call did after the turn was dropped is
 /// not heard of here, so a call that finished a moment later still reads as
 /// stopped, which is the safe way round.
+///
+/// The receiver is closed first. A turn that would still take in a message
+/// then finds out that nobody will hear of it, and leaves the message with
+/// whoever has it.
 pub(crate) fn rounds(kept: &mut KeptRounds) -> KeptWork {
+    kept.close();
     let mut events = Vec::new();
     while let Ok(event) = kept.try_recv() {
         events.push(event);
@@ -147,6 +179,7 @@ fn assemble(events: impl IntoIterator<Item = Kept>) -> KeptWork {
     let mut messages = Vec::new();
     let mut open: Option<Open> = None;
     let mut reasoning = None;
+    let mut everything_said = Vec::new();
     for event in events {
         match event {
             Kept::Asked { text, calls } => {
@@ -177,6 +210,11 @@ fn assemble(events: impl IntoIterator<Item = Kept>) -> KeptWork {
                 open = None;
                 messages.extend(round);
             }
+            // Only between rounds as well.
+            Kept::Said(said) => {
+                messages.extend(said.iter().map(|said| Message::user(said.content.clone())));
+                everything_said.extend(said);
+            }
             Kept::Reasoned(state) => reasoning = Some(state),
         }
     }
@@ -187,13 +225,13 @@ fn assemble(events: impl IntoIterator<Item = Kept>) -> KeptWork {
         summarized,
         since: messages,
         reasoning,
+        said: everything_said,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::messages::MessageRole;
     use serde_json::json;
 
     fn call(id: &str, name: &str) -> ToolCall {
@@ -300,6 +338,34 @@ mod tests {
             ]
         );
         assert_eq!(kept[0].text(), "Looking.");
+    }
+
+    #[test]
+    fn what_the_person_said_stays_beside_a_summary_that_tells_of_it() {
+        let round = |id: &str| {
+            let messages = vec![
+                Message::assistant_with_tools("", vec![call(id, "read_file")]),
+                Message::tool(id, "read"),
+            ];
+            Kept::Closed { messages }
+        };
+        let said = AddedMessage::new(MessageId::new(), "use tabs");
+        let work = assemble([
+            round("call_a"),
+            Kept::Said(vec![said.clone()]),
+            Kept::Summarized,
+            round("call_b"),
+        ]);
+
+        assert_eq!(work.said_ids(), [said.id]);
+        let texts = |messages: Vec<Message>| -> Vec<String> {
+            messages.iter().map(|m| m.text().into_owned()).collect()
+        };
+        assert_eq!(
+            texts(work.clone().all()),
+            ["", "read", "use tabs", "", "read"]
+        );
+        assert_eq!(texts(work.beside_the_summary()), ["use tabs", "", "read"]);
     }
 
     #[test]
