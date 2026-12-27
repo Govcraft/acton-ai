@@ -42,6 +42,9 @@ pub struct View {
     pub asked_settings: Arc<[ProposeSetting]>,
     /// What the chat is sent with.
     pub settings: ChatSettings,
+    /// What the last question went without, although the chat was opened with
+    /// somebody to give it. Empty when all was well.
+    pub went_without: Arc<[Without]>,
     /// What is not in the store yet.
     pub unsaved: Unsaved,
     /// Whether the chat is [going back](super::back::GoBack) to an earlier
@@ -61,6 +64,22 @@ impl View {
         }
         Retry::of(&self.rows)
     }
+}
+
+/// Something a question went to the model without, each with why it was not
+/// there in time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Without {
+    /// The files the turn changes are not kept, so nobody can go back on
+    /// them.
+    KeptFiles(Arc<str>),
+    /// The instruction files could not be looked at. The model was given
+    /// none.
+    Instructions(Arc<str>),
+    /// Nobody could say whether the project's memory had changed. The next
+    /// question asks again.
+    MemoryNews(Arc<str>),
 }
 
 /// The turn that runs.

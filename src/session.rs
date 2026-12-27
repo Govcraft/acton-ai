@@ -23,6 +23,7 @@ pub mod asked;
 pub mod back;
 pub mod chat;
 pub mod choices;
+mod companions;
 mod ledger;
 pub mod note;
 pub mod open;

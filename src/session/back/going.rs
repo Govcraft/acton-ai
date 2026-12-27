@@ -497,7 +497,7 @@ fn cannot(wanted: &Wanted, actor: &Chat) -> Option<NotBack> {
     if wanted.wants_conversation() && setup.place.is_none() {
         return Some(NotBack::NoStore);
     }
-    (wanted.wants_files() && setup.files.is_none()).then_some(NotBack::NothingKept)
+    (wanted.wants_files() && setup.companions.files.is_none()).then_some(NotBack::NothingKept)
 }
 
 /// Says no to the going back that was asked for.
@@ -579,7 +579,7 @@ fn message_at<'a>(rows: &'a [Row], row: &RowId) -> Option<&'a Question> {
 
 /// What is known of the files the chat changed. `None` where none are kept.
 async fn changes_of(setup: &Setup) -> Result<Option<Vec<TurnChanges>>, Arc<str>> {
-    let Some(kept) = &setup.files else {
+    let Some(kept) = &setup.companions.files else {
         return Ok(None);
     };
     let asked = ListChanges::new(setup.conversation.id().clone());
@@ -648,7 +648,7 @@ async fn put_back(setup: &Setup, rows: &[Row], wanted: &Wanted) -> Result<Looked
     if !wanted.wants_files() {
         return Ok(looked);
     }
-    let (Some(kept), Some(before)) = (&setup.files, looked.since.before.clone()) else {
+    let (Some(kept), Some(before)) = (&setup.companions.files, looked.since.before.clone()) else {
         return Err(NotBack::NothingKept);
     };
     let mut asked = PutBack::new(setup.conversation.id().clone(), before);
@@ -838,7 +838,12 @@ async fn leave_a_note(
 /// Gives the chat that goes on what is kept for `turns`, so that it can go
 /// back further.
 async fn take_files_along(setup: &Setup, to: &ConversationId, turns: Vec<TurnId>) {
-    let Some(kept) = setup.files.as_ref().filter(|_| !turns.is_empty()) else {
+    let Some(kept) = setup
+        .companions
+        .files
+        .as_ref()
+        .filter(|_| !turns.is_empty())
+    else {
         return;
     };
     let from = setup.conversation.id().clone();
