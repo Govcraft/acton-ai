@@ -498,7 +498,7 @@ impl<'a> Turns<'a> {
                 });
             }
             proposed.retain(|id, _| view.asked_settings.iter().any(|one| one.id == *id));
-            for proposal in view.asked_settings.iter() {
+            for proposal in view.asked_settings.iter().filter(|_| !canceled) {
                 proposed.entry(proposal.id.clone()).or_insert_with(|| {
                     let (held, leash) = watch::channel(());
                     let proposal = proposal.clone();
@@ -535,6 +535,7 @@ impl<'a> Turns<'a> {
                     // may be up comes down, which says no to its call.
                     to_stop = !self.stop_turn(&self.chat.view()).await;
                     leashes.clear();
+                    proposed.clear();
                     self.say_canceled().await;
                     slow.as_mut().reset(tokio::time::Instant::now() + SLOW_STOP);
                 }

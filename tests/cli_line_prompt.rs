@@ -224,12 +224,38 @@ async fn a_chat_that_cannot_be_saved_stays_open_and_says_what_is_lost_on_leaving
     }
 }
 
+fn proposes(id: &str, value: &str) -> Round {
+    let propose = json!({ "setting": "effort", "value": value, "reason": "It is hard." });
+    Round::tool_call(id, "acton_settings", json!({ "propose": propose }))
+}
+
+#[tokio::test]
+async fn ctrl_c_at_a_proposed_setting_takes_it_down_and_stops_the_turn() {
+    let server = MockServer::start(vec![
+        proposes("call_1", "high"),
+        Round::text("Not for anyone."),
+    ])
+    .await;
+    let dir = project(&server);
+    let began = Instant::now();
+    let drawn = at_a_prompt(
+        chat(dir.path()),
+        &[
+            (&[PROMPT], Then::Enter("think")),
+            (&["change reasoning effort", "It is hard."], Then::Interrupt),
+            (&["canceled", PROMPT], Then::Enter("/exit")),
+        ],
+    )
+    .await;
+    assert!(!words(&drawn).contains("Not for anyone."), "{drawn}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1, "the turn is stopped: {drawn}");
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(25), "it took {took:?}");
+}
+
 #[tokio::test]
 async fn a_setting_the_model_proposes_is_changed_by_the_persons_key() {
-    let proposes = |id: &str, value: &str| {
-        let propose = json!({ "setting": "effort", "value": value, "reason": "It is hard." });
-        Round::tool_call(id, "acton_settings", json!({ "propose": propose }))
-    };
     let server = MockServer::start(vec![
         proposes("call_1", "high"),
         Round::text("As you were."),
