@@ -10,14 +10,16 @@ use reedline::{
     ReedlineMenu, Span, Suggestion,
 };
 
+use super::skills::Skills;
 use super::slash;
 use crate::input::TYPED_BROUGHT_BACK;
 
 /// The name the Tab key and the menu agree on.
 const COMPLETION_MENU: &str = "completion_menu";
 
-/// Offers the slash commands that start with what has been typed.
-struct SlashCompleter;
+/// Offers the slash commands and the skills that start with what has been
+/// typed.
+struct SlashCompleter(Skills);
 
 impl Completer for SlashCompleter {
     fn complete(&mut self, line: &str, pos: usize) -> Vec<Suggestion> {
@@ -26,11 +28,13 @@ impl Completer for SlashCompleter {
         if pos != line.len() {
             return Vec::new();
         }
-        slash::completions(line)
-            .into_iter()
+        let own = slash::completions(line).into_iter();
+        let own = own.map(|(name, what)| (name.to_string(), what.to_string()));
+        let skills = self.0.offered(line).into_iter();
+        own.chain(skills.map(|skill| (skill.name, skill.what)))
             .map(|(name, what)| Suggestion {
-                value: name.to_string(),
-                description: Some(what.to_string()),
+                value: name,
+                description: Some(what),
                 span: Span::new(0, pos),
                 append_whitespace: false,
                 ..Suggestion::default()
@@ -42,7 +46,7 @@ impl Completer for SlashCompleter {
 /// Builds the editor, with what was typed in the session before, oldest
 /// first. The editor writes none of it down: what is typed can hold a key,
 /// so the chat's own writer does.
-pub(super) fn build(earlier: Vec<String>) -> Reedline {
+pub(super) fn build(earlier: Vec<String>, skills: Skills) -> Reedline {
     let mut keys = default_emacs_keybindings();
     // Enter sends, so a new line needs its own key. Alt+Enter is what most
     // terminals can tell apart from Enter; Ctrl+J works in all of them.
@@ -63,7 +67,7 @@ pub(super) fn build(earlier: Vec<String>) -> Reedline {
         // every line break in it sends what came before as its own message.
         .use_bracketed_paste(true)
         .with_edit_mode(Box::new(Emacs::new(keys)))
-        .with_completer(Box::new(SlashCompleter))
+        .with_completer(Box::new(SlashCompleter(skills)))
         // A command with one match is filled in at once, with no menu.
         .with_quick_completions(true)
         .with_menu(ReedlineMenu::EngineCompleter(Box::new(
@@ -90,7 +94,7 @@ mod tests {
     use super::*;
 
     fn offered(line: &str, pos: usize) -> Vec<String> {
-        SlashCompleter
+        SlashCompleter(Skills::default())
             .complete(line, pos)
             .into_iter()
             .map(|suggestion| suggestion.value)
@@ -99,7 +103,7 @@ mod tests {
 
     #[test]
     fn a_command_prefix_is_replaced_by_the_whole_command() {
-        let suggestions = SlashCompleter.complete("/hi", 3);
+        let suggestions = SlashCompleter(Skills::default()).complete("/hi", 3);
 
         assert_eq!(suggestions.len(), 1);
         assert_eq!(suggestions[0].value, "/history");

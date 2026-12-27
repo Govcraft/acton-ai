@@ -22,9 +22,21 @@
 //!     println!("Instructions: {}", skill.instructions());
 //! }
 //! ```
+//!
+//! A person starts one by its name, with [`called`] and [`StartedSkill`]:
+//!
+//! ```rust,ignore
+//! let typed = "/release-notes since v0.43";
+//! if let Some((call, skill)) = called(typed).and_then(|call| Some((call, registry.get(call.name)?))) {
+//!     let started = StartedSkill::new(skill, call.arguments);
+//!     chat.ask(Submit::new(Question::new(typed).with_skill(started))).await?;
+//! }
+//! ```
 
 mod registry;
+mod started;
 mod types;
 
 pub use registry::SkillRegistry;
+pub use started::{called, Called, StartedSkill};
 pub use types::{LoadedSkill, SkillInfo, SkillsError, SkippedSkill};

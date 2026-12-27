@@ -25,6 +25,7 @@ use acton_ai::session::row::{Question, Row, What};
 use acton_ai::session::sessions::{FindSession, OpenSession, Session, SessionError, Sessions};
 use acton_ai::session::view::{Retry, Step, Unsaved, View};
 use acton_ai::shell::{self, CommandEnded, CommandPrinted, OutputShown, ShellOptions};
+use acton_ai::skills::{LoadedSkill, SkillInfo, StartedSkill};
 use acton_ai::tools::builtins::WriteFileTool;
 use mock_llm::{MockServer, Round};
 use serde_json::json;
@@ -254,7 +255,9 @@ async fn a_copied_picture_waits_is_taken_back_tried_again_and_opened_again() {
         read.expect("a picture")
     };
     let ask = |image: &Image| {
-        let asked = Question::new("what is this?").with_images([image.clone()]);
+        // A message that starts a skill keeps its pictures too.
+        let asked = Question::new("/notes v1").with_skill(notes("v1"));
+        let asked = asked.with_images([image.clone()]);
         Submit::new(asked).going(Goes::AfterTheTurn)
     };
 
@@ -266,7 +269,7 @@ async fn a_copied_picture_waits_is_taken_back_tried_again_and_opened_again() {
     let taken = |view: &View| view.queue.taken().is_some();
     let queue = once(&session, taken).await.queue;
     let back = queue.taken().expect("it is there");
-    let back = Question::new(back.text.clone()).with_images(back.images.clone());
+    let back = Question::from(back.clone());
     assert_eq!(back.attached(), [dog]);
 
     let sent = chat(&session).await.ask(ask(&cat)).await;
@@ -959,6 +962,83 @@ async fn what_is_sent_while_a_tool_runs_goes_into_the_turn() {
     let again = place.open().await.view();
     assert_eq!(read(&again.rows), said);
     assert_eq!(added(&again), [(text(), 1, None)]);
+}
+
+/// The skill `notes`, started with `arguments`.
+fn notes(arguments: &str) -> StartedSkill {
+    let skill = LoadedSkill {
+        info: SkillInfo {
+            name: "notes".to_string(),
+            description: "Writes release notes".to_string(),
+            path: "/skills/notes/SKILL.md".into(),
+            tags: Vec::new(),
+        },
+        content: "Write the notes since $0.".to_string(),
+        triggers: Vec::new(),
+        enabled_by_default: false,
+    };
+    StartedSkill::new(&skill, arguments)
+}
+
+#[tokio::test]
+async fn a_started_skill_goes_to_the_model_whole_and_reads_back_as_what_was_typed() {
+    let place = Place::new(vec![
+        Round::tool_call("call_1", "look", json!({})),
+        Round::text("Done."),
+        Round::text("Again."),
+        Round::text("Once more."),
+    ])
+    .await;
+    let session = place.open().await;
+    let started = [notes("v1"), notes("v2"), notes("v3")];
+    let ask = |number: usize| {
+        let typed = format!("/notes v{}", number + 1);
+        Submit::new(Question::new(typed).with_skill(started[number].clone()))
+    };
+    let chat = chat(&session).await;
+    let works = |view: &View| {
+        let turn = view.turn.as_ref();
+        turn.is_some_and(|turn| turn.step == Step::Working)
+    };
+
+    // One begins a turn, one goes into it, and one waits until it is over.
+    chat.ask(ask(0)).await.expect("it answers");
+    once(&session, works).await;
+    chat.ask(ask(1)).await.expect("it answers");
+    let last = ask(2).going(Goes::AfterTheTurn);
+    chat.ask(last).await.expect("it answers");
+    place.look.notify_one();
+
+    let view = once(&session, |view| at_rest(view) && view.rows.len() == 4).await;
+    let said = |view: &View| {
+        let of = |asked: &Question| (asked.text.to_string(), asked.skill.as_deref().cloned());
+        let rows = view.rows.iter().flat_map(|row| match &row.what {
+            What::Question(asked) => vec![of(asked)],
+            What::Answer(answer) => answer.added.iter().map(|added| of(&added.said)).collect(),
+            _ => Vec::new(),
+        });
+        rows.collect::<Vec<_>>()
+    };
+    let expected = [0, 1, 2].map(|number| {
+        let typed = format!("/notes v{}", number + 1);
+        (typed, Some(started[number].clone()))
+    });
+    assert_eq!(said(&view), expected);
+    let sent = place.last_request();
+    for number in 1..=3 {
+        assert!(sent.contains(&format!("/notes v{number}")), "{sent}");
+        assert!(sent.contains(&format!("Write the notes since v{number}.")));
+    }
+
+    close(&session).await;
+    let again = place.open().await;
+    assert_eq!(said(&again.view()), expected);
+
+    // Asked again, it is the same text, whatever the file says by now.
+    self::chat(&again).await.send(TryAgain).await;
+    once(&again, |view| at_rest(view) && view.rows.len() == 6).await;
+    let sent = place.last_request();
+    assert_eq!(sent.matches("Write the notes since v3.").count(), 2);
 }
 
 /// A chat whose model writes `a.txt`, and whose files `kept` keeps.

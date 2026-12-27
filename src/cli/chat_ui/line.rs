@@ -346,7 +346,7 @@ pub(super) enum Next {
 #[derive(Clone, Debug)]
 pub(super) enum Ask {
     /// A message the person has just entered.
-    New(String),
+    New(Question),
     /// The last question once more.
     Again,
 }
@@ -452,8 +452,8 @@ impl<'a> Turns<'a> {
         let chat = self.chat.running().await.ok_or_else(gone)?;
         match ask {
             Ask::Again => chat.send(TryAgain).await,
-            Ask::New(text) => {
-                let submitted = chat.ask(Submit::new(Question::new(text))).await;
+            Ask::New(asked) => {
+                let submitted = chat.ask(Submit::new(asked)).await;
                 match submitted.map_err(|_| gone())?.refused {
                     None => {}
                     Some(Refusal::Empty) => return Err("there is nothing in it".to_string()),

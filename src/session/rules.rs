@@ -790,8 +790,8 @@ impl Rules {
                     if let Some(live) = self.live(&turn) {
                         let (at, calls) = (live.text.len(), live.tools.len());
                         live.added.extend(gone.into_iter().map(|waited| {
-                            let said = Question::new(waited.text).with_images(waited.images);
-                            Added::new(said, at).after_calls(calls).named(waited.id)
+                            let row = waited.id.clone();
+                            Added::new(waited.into(), at).after_calls(calls).named(row)
                         }));
                     }
                 }
@@ -1053,6 +1053,7 @@ impl Rules {
                 let goes = if is_command { Goes::AfterTheTurn } else { goes };
                 let waiting = Waiting::new(row, said.text)
                     .with_images(said.images)
+                    .with_skill(said.skill)
                     .going(goes);
                 self.queue.push(waiting);
                 return Vec::new();
@@ -1320,8 +1321,7 @@ impl Rules {
             if next.errand {
                 return self.begin_errand(next.id, next.text, at);
             }
-            let said = Question::new(next.text).with_images(next.images);
-            self.send(next.id, said, at)
+            self.send(next.id.clone(), next.into(), at)
         })
     }
 

@@ -29,6 +29,7 @@ pub mod render;
 mod screen;
 pub(crate) mod settings_view;
 pub mod setup;
+pub(crate) mod skills;
 pub mod slash;
 mod sources;
 pub mod spinner;
@@ -61,13 +62,14 @@ use crate::session::back::WentBack;
 use crate::session::chat::{Clear, CLOSE_LIMIT};
 use crate::session::note::NewPlace;
 use crate::session::open::OpenedChat;
-use crate::session::row::{LastExchange, What};
+use crate::session::row::{LastExchange, Question, What};
 use crate::session::sessions::{OpenSession, Sessions};
 use crate::session::view::View;
 
 use self::chats::{Another, TakeAnother};
 use self::line::{Ask, LineChats, Next, Turns};
 pub use self::screen::Facts;
+use self::skills::Skills;
 use self::style::Theme;
 
 /// Options bag for [`run`]. Passing a struct keeps the signature stable as
@@ -357,7 +359,8 @@ pub(crate) async fn run(
 
     let (typed, earlier) = typed.unzip();
     let earlier = earlier.unwrap_or_default();
-    let mut editor = editor::build(earlier);
+    let skills = Skills::of(ai);
+    let mut editor = editor::build(earlier, skills.clone());
     let left_prompt = DefaultPrompt::new(
         DefaultPromptSegment::Basic(theme.user_prompt_label.clone()),
         DefaultPromptSegment::Empty,
@@ -466,9 +469,16 @@ pub(crate) async fn run(
             continue;
         }
 
-        match slash::parse(trimmed) {
+        let started = skills.started(trimmed);
+        let action = slash::parse(trimmed);
+        let asks = started.is_some()
+            || matches!(
+                action,
+                slash::SlashAction::NotSlash | slash::SlashAction::Retry
+            );
+        match action {
             // Typed before the person could read that the chat did not move.
-            slash::SlashAction::NotSlash | slash::SlashAction::Retry if stayed => {
+            _ if stayed && asks => {
                 let on = match &settings {
                     Some(desk) => desk.provider().await,
                     None => None,
@@ -481,11 +491,16 @@ pub(crate) async fn run(
                 );
             }
             slash::SlashAction::NotSlash => {
-                if turns.take(Ask::New(trimmed.to_string())).await == Next::Exit {
+                if turns.take(Ask::New(Question::new(trimmed))).await == Next::Exit {
                     break Ok(());
                 }
             }
-            slash::SlashAction::Help => println!("{}", slash::HELP_TEXT),
+            slash::SlashAction::Help => {
+                println!("{}", slash::HELP_TEXT);
+                for line in skills.help() {
+                    println!("{}", line.text().strip_prefix("  ").unwrap_or_default());
+                }
+            }
             slash::SlashAction::Clear => {
                 // The database still has the earlier rows; truncating would be
                 // a destructive surprise. New messages simply start afresh.
@@ -557,6 +572,16 @@ pub(crate) async fn run(
             ),
             slash::SlashAction::Retry => {
                 if turns.take(Ask::Again).await == Next::Exit {
+                    break Ok(());
+                }
+            }
+            slash::SlashAction::Unknown(_) if started.is_some() => {
+                if let Some(caution) = skills.caution(trimmed) {
+                    println!("{}{caution}{}", theme.dim_open, theme.dim_close);
+                }
+                let mut asked = Question::new(trimmed);
+                asked.skill = started.map(Arc::new);
+                if turns.take(Ask::New(asked)).await == Next::Exit {
                     break Ok(());
                 }
             }

@@ -26,14 +26,17 @@ mod printed;
 pub use printed::{Printed, BYTES_MAX, LINES_MAX};
 
 use super::note::{self, AgentCall, AnsweredBy, Ending, Kept, Note, Receipt, Tool, TurnSources};
+use crate::input::Waiting;
 use crate::memory::note::{self as said_note, Noted};
 use crate::memory::MemoryChanges;
 use crate::messages::{Content, Image, Message, MessageRole};
 use crate::prompt::ImagesLeftOut;
 use crate::shell::{self, OutputLine, RanCommand};
+use crate::skills::StartedSkill;
 use crate::stream::ExecutedToolCall;
 use crate::types::{MessageId, TurnId};
 use mti::prelude::*;
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -135,6 +138,9 @@ pub struct Question {
     pub text: Arc<str>,
     /// The images that came with them.
     pub images: Arc<[Image]>,
+    /// The skill their words started. The model is given its text behind
+    /// them.
+    pub skill: Option<Arc<StartedSkill>>,
 }
 
 impl Question {
@@ -144,6 +150,7 @@ impl Question {
         Self {
             text: text.into(),
             images: Arc::default(),
+            skill: None,
         }
     }
 
@@ -179,6 +186,36 @@ impl Question {
         crate::mention::attached_of(&self.text, &self.images)
     }
 
+    /// The same question, which started this skill.
+    #[must_use]
+    pub fn with_skill(mut self, skill: impl Into<Arc<StartedSkill>>) -> Self {
+        self.skill = Some(skill.into());
+        self
+    }
+
+    /// The question's text as the model is given it: the words, and the
+    /// text of the skill they started.
+    #[must_use]
+    pub fn sent(&self) -> Cow<'_, str> {
+        self.skill.as_ref().map_or_else(
+            || Cow::Borrowed(&*self.text),
+            |skill| Cow::Owned(skill.message(&self.text)),
+        )
+    }
+
+    /// The question whose text was [`sent`](Self::sent) so.
+    fn read(sent: &str, images: Arc<[Image]>) -> Self {
+        let (text, skill) = match StartedSkill::read(sent) {
+            Some((typed, skill)) => (typed, Some(Arc::new(skill))),
+            None => (sent, None),
+        };
+        Self {
+            text: Arc::from(text),
+            images,
+            skill,
+        }
+    }
+
     /// The question as a message holds it: the images, then the words. A
     /// model reads the question knowing what it is about.
     #[must_use]
@@ -186,7 +223,7 @@ impl Question {
         let images = self.images.iter().cloned();
         images
             .fold(Content::new(), Content::image)
-            .text(&*self.text)
+            .text(self.sent())
     }
 
     /// The question as it already stands in `history`, where another
@@ -207,9 +244,17 @@ impl Question {
 
 impl From<&Content> for Question {
     fn from(content: &Content) -> Self {
+        Self::read(&content.to_text(), content.images().cloned().collect())
+    }
+}
+
+/// The question a message asks that waited until now.
+impl<I> From<Waiting<I>> for Question {
+    fn from(waiting: Waiting<I>) -> Self {
         Self {
-            text: Arc::from(content.to_text()),
-            images: content.images().cloned().collect(),
+            text: waiting.text,
+            images: waiting.images,
+            skill: waiting.skill,
         }
     }
 }
@@ -645,10 +690,7 @@ fn join(rows: &mut Vec<What>, message: &Message, question: Option<bool>) {
     let Some(began_a_turn) = question else {
         return;
     };
-    let asked = Question {
-        text: Arc::from(read.words),
-        images: message.content.images().cloned().collect(),
-    };
+    let asked = Question::read(&read.words, message.content.images().cloned().collect());
     if !began_a_turn {
         let its_turn = rows.iter_mut().rev().find_map(|what| match what {
             What::Answer(answer) => Some(Arc::make_mut(answer)),
