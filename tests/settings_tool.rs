@@ -383,6 +383,16 @@ async fn the_description_names_what_may_be_proposed_and_reads_only_without_an_as
     for named in ["reasoning effort", "temperature"] {
         assert!(definition.description.contains(named), "{named}");
     }
+    // The model is told what each takes, and only of those it may propose.
+    let fields = &definition.input_schema["properties"]["propose"]["properties"];
+    let said = |field: &str| fields[field]["description"].as_str().expect("said");
+    for level in ReasoningEffort::ALL {
+        assert!(said("value").contains(level.as_str()), "{level:?}");
+    }
+    assert!(said("value").contains("0 to 2"), "{}", said("value"));
+    assert!(said("setting").contains("`temperature`"));
+    assert!(!said("value").contains("provider"), "{}", said("value"));
+    assert!(!said("setting").contains("provider"));
     let read_only = SettingsTool::for_runtime(&desk.ai).start().await;
     let definition = read_only.definition();
     assert!(!definition.description.contains("propose"));

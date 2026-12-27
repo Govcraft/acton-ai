@@ -197,7 +197,7 @@ impl ConversationSettings {
         };
         if kept
             .temperature
-            .is_some_and(|value| !(0.0..=2.0).contains(&value))
+            .is_some_and(|value| !super::list::TEMPERATURE.contains(&value))
         {
             tracing::warn!("the session's remembered temperature is out of range and is left out");
             kept.temperature = None;
