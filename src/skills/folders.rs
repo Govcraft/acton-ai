@@ -68,6 +68,18 @@ pub struct ProjectSkill {
     pub standing: Standing,
 }
 
+/// Where a person keeps their own skills.
+pub(crate) fn own_folder() -> Option<PathBuf> {
+    Some(dirs::home_dir()?.join(".agents").join("skills"))
+}
+
+/// The skills in `folder` that are only linked there and lie somewhere else.
+pub(crate) fn linked_in(folder: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let linked = entries.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_symlink()));
+    linked.map(|entry| entry.path()).collect()
+}
+
 /// Which folders to read skills from, besides the paths an application is
 /// given. `[skills] folders = false` in the configuration reads none of
 /// them.
@@ -87,8 +99,8 @@ impl SkillFolders {
     /// The person's own skills, in `~/.agents/skills`. Without a home folder
     /// there are none.
     pub fn with_own(self) -> Self {
-        match dirs::home_dir() {
-            Some(home) => self.with_own_in(home.join(".agents").join("skills")),
+        match own_folder() {
+            Some(folder) => self.with_own_in(folder),
             None => self,
         }
     }
@@ -106,6 +118,11 @@ impl SkillFolders {
     pub fn with_project(mut self, folder: impl Into<PathBuf>, answers: impl Into<PathBuf>) -> Self {
         self.project = Some((folder.into(), answers.into()));
         self
+    }
+
+    /// The folder of the person's own skills, when it is read.
+    pub(crate) fn own(&self) -> Option<&Path> {
+        self.personal.as_deref()
     }
 
     /// Reads the folders into `registry`, and starts the actor that takes

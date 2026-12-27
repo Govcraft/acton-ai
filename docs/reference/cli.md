@@ -145,6 +145,8 @@ Your answers are kept in `agreed/files.jsonl` under the user configuration folde
 
 The model's file tools can read your settings and can't change them: `~/.config/acton-ai/config.toml`, the desktop app's, and a file you name with `--config`. This holds for chats and jobs. The model can still propose a change through the settings tool, which asks you. Keep keys in the environment, with `api_key_env`, since what the tools can read goes to the model. This binds the file tools only. A shell command the model runs can change such a file, and the ones your answers are kept in, when you started in a folder that holds it, such as `~/.config/acton-ai` or your home folder, or with the sandbox off. Work in a project folder to avoid that.
 
+The same goes for your skills in `~/.agents/skills`: the file tools read them and don't change them, and a shell command can when you started in a folder that holds them, such as your home folder. It runs once you allow it, and with `--approval auto` nobody is asked.
+
 **Nothing else asks.** `chat -m`, a chat with piped input, `run-job` and `eval` have nobody to ask and use the files as they are, so look at a project's `AGENTS.md` before you run them in a checkout you did not make.
 
 A project file is read only when it is in the project. `AGENTS.md` may be a link to another file in the checkout, such as `CLAUDE.md`. Any link inside the checkout is followed, also one to a file that git does not track, such as `.env`, and the question names the file it leads to. A link that leads outside the checkout is not read, whatever it leads to. Your own `~/.agents/AGENTS.md` may be a link to anywhere.
@@ -505,6 +507,8 @@ A chat reads skills from three places. When two skills have one name, the first 
 | `.agents/skills` in the project, from the folder you are in up to the root of its checkout | `project` | `chat` and `chat -m` |
 
 **A project's skill asks first.** Somebody else may have written it. When you type its name for the first time, the chat shows you its text and asks. Until you say yes, the model does not learn that the skill exists. Your answer holds until the file changes, and `/agents` asks again. The answer covers `SKILL.md` alone: other files in the skill's folder are read by the model like any file of the project. `chat -m` has nobody to ask and refuses such a skill unless you agreed to it before. A link that leads out of the project is not followed.
+
+**No file tool changes your skills.** Every later chat reads `~/.agents/skills`, so `write_file` and `edit_file` refuse to write there in every command that runs a model, also to a skill that is only linked there. They can read it. Start `acton-ai chat` in a skill's own folder to work on that skill with a model.
 
 `folders = false` under `[skills]` turns the two folders off. A project's own config can turn them off for you, and not on. `eval`, `run-job` and `serve` never read them, so that a run does the same on another machine.
 
