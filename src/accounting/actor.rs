@@ -47,10 +47,12 @@ use crate::accounting::budget::{
     self, BudgetConfig, BudgetDecision, BudgetEvent, BudgetScope, BudgetStatus, CheckBudget,
     ReleaseBudget, ReserveBudget, Spend, CHATGPT_SIGN_IN,
 };
-use crate::accounting::journal::{BatchWritten, JournalWrite, WriteBatch, BATCH_LIMIT};
+use crate::accounting::journal::{
+    BatchWritten, JournalWrite, RememberService, WriteBatch, BATCH_LIMIT,
+};
 use crate::accounting::ledger::{SpendHold, SpendLedger, SpendRecord};
 use crate::accounting::prices;
-use crate::accounting::pricing::{microusd_to_usd, CostBreakdown, PricingTable};
+use crate::accounting::pricing::{microusd_to_usd, CostBreakdown, ModelPricing, PricingTable};
 use crate::config::keeper::ConfigHeld;
 use crate::messages::{RoundOutcome, RoundSettled, Usage, UsageReport};
 use acton_reactive::prelude::*;
@@ -504,7 +506,91 @@ pub(crate) struct Follows {
     pub(crate) services: BTreeMap<String, String>,
 }
 
+/// Asks the accountant to count a provider that is new to the runtime, a
+/// further model of `entry`, under the caps on that entry.
+#[acton_message]
+pub(crate) struct CountModel {
+    pub(crate) name: String,
+    pub(crate) entry: String,
+    /// What the configuration says it costs.
+    pub(crate) price: Option<ModelPricing>,
+    /// Whether it uses the ChatGPT sign-in.
+    pub(crate) on_sign_in: bool,
+    /// The most output one request may ask for, in tokens.
+    pub(crate) output_limit: u64,
+}
+
+/// Answers a [`CountModel`].
+#[acton_message]
+pub(crate) struct ModelCounted {
+    pub(crate) name: String,
+    /// Why the runtime can't have it. Nothing changed then.
+    pub(crate) refused: Option<String>,
+}
+
 impl CostAccountant {
+    /// Counts a further model from now on, or says why it can't: a cap in
+    /// dollars would not see what it spends.
+    fn take(&mut self, new: &CountModel) -> Result<(), String> {
+        let price = (new.price).or_else(|| self.pricing.get(&new.name).copied());
+        let budget = self.budget.clone().map(|caps| {
+            let service = (new.name.clone(), new.entry.clone());
+            let caps = caps.with_services([service]);
+            if !new.on_sign_in {
+                return caps;
+            }
+            let sharing: Vec<String> = caps
+                .shared_token_caps()
+                .find(|(name, _)| *name == CHATGPT_SIGN_IN)
+                .map(|(_, cap)| cap.providers().map(str::to_string).collect())
+                .unwrap_or_default();
+            caps.shared_by(
+                CHATGPT_SIGN_IN,
+                sharing.into_iter().chain([new.name.clone()]),
+            )
+        });
+        let blind = budget.as_ref().is_some_and(|caps| {
+            caps.has_dollar_cap()
+                && !caps.allow_unpriced()
+                && price.is_none()
+                && !caps.is_token_capped(&new.name)
+        });
+        if blind {
+            return Err(if new.on_sign_in {
+                format!(
+                    "There is a cap in dollars, and '{}' uses a ChatGPT plan, which has no \
+                     price, so the cap would not see it. Set a cap in tokens on the sign-in \
+                     first: chatgpt_tokens under [budget].",
+                    new.name
+                )
+            } else {
+                format!(
+                    "There is a cap in dollars and no price for '{}', so the cap would not see \
+                     what it spends. Give it a price first, under {}, or cap '{}' in tokens.",
+                    new.name,
+                    crate::config::models::price_table(&new.entry, &new.name),
+                    new.entry
+                )
+            });
+        }
+        self.budget = budget;
+        if let Some(price) = price {
+            self.pricing.insert(new.name.clone(), price);
+        }
+        if let Some(follows) = &mut self.follows {
+            follows.services.insert(new.name.clone(), new.entry.clone());
+            if new.on_sign_in {
+                follows.on_sign_in.insert(new.name.clone());
+            }
+        }
+        if let Some(ledger) = &mut self.ledger {
+            ledger
+                .output_limits
+                .insert(new.name.clone(), new.output_limit);
+        }
+        Ok(())
+    }
+
     /// Spawns the accountant and subscribes it to [`UsageReport`].
     ///
     /// Register on the builder so the first usage report is counted.
@@ -1290,6 +1376,31 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
                 "the configuration's new budget is not one, so the caps stay as they were"
             ),
         }
+    });
+
+    // A mutation, and answered: whoever adds the model lets nobody use it
+    // before it is counted.
+    builder.mutate_on::<CountModel>(|actor, envelope| {
+        let new = envelope.message().clone();
+        let reply = envelope.reply_envelope();
+        let refused = actor.model.take(&new).err();
+        // The file remembers whose the model is, so that what it spent
+        // counts under its provider's cap once it is gone.
+        let journal = (actor.model.ledger.as_ref())
+            .filter(|_| refused.is_none())
+            .map(|ledger| ledger.journal.clone());
+        Reply::pending(async move {
+            if let Some(journal) = journal {
+                let remember = RememberService(new.name.clone(), new.entry.clone());
+                journal.send(remember).await;
+            }
+            reply
+                .send(ModelCounted {
+                    name: new.name,
+                    refused,
+                })
+                .await;
+        })
     });
 
     // Pre-flight enforcement. Also a read, so a check never queues behind

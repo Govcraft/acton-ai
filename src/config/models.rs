@@ -26,7 +26,7 @@
 
 use super::types::{finite_sample, ActonAIConfig, NamedProviderConfig, PricingFileConfig};
 use crate::error::ActonAIError;
-use crate::llm::{ExtraBody, ReasoningEffort};
+use crate::llm::{ExtraBody, ReasoningEffort, SamplingParams};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -104,6 +104,21 @@ pub struct ModelFileConfig {
 }
 
 impl ModelFileConfig {
+    /// The sampling settings it names, as a request carries them.
+    pub(crate) fn sampling(&self) -> SamplingParams {
+        SamplingParams {
+            temperature: self.temperature,
+            top_k: self.top_k,
+            top_p: self.top_p,
+            frequency_penalty: self.frequency_penalty,
+            presence_penalty: self.presence_penalty,
+            seed: self.seed,
+            stop_sequences: self.stop_sequences.clone(),
+            reasoning_effort: self.reasoning_effort,
+            ..SamplingParams::default()
+        }
+    }
+
     /// Takes out every sampling default of its own.
     pub(crate) fn clear_sampling(&mut self) {
         self.temperature = None;

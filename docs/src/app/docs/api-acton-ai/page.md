@@ -137,10 +137,10 @@ Returns the name of the default provider.
 #### `provider_names()`
 
 ```rust
-pub fn provider_names(&self) -> impl Iterator<Item = &str>
+pub fn provider_names(&self) -> impl Iterator<Item = String>
 ```
 
-Returns an iterator over the names of all registered providers.
+Returns the names of the providers there are now, in alphabetical order. A model that was [added while running](#add-model) is among them.
 
 #### `change_settings()`
 
@@ -170,6 +170,28 @@ pub fn provider_info(&self, name: &str) -> Option<ProviderInfo>
 Every configured provider as someone choosing between them sees it, the default first and then by name. Each further model of a provider, from a table under `[providers.NAME.models]`, is listed after the provider's main model and is called `NAME/MODEL`. Its `service` is `NAME`, so a picker can group models by provider. Don't cut the name at the slash: an entry of the file may have one in its own name. This is what a model picker lists. A `ProviderInfo` (in `acton_ai::providers`) has the provider's `name`, which `Conversation::set_provider` takes, its `model`, `is_default`, its `location`, its `context_window` with where the size came from, and `reasoning_efforts`, the efforts a request to it can carry, least first. An empty list means the model takes none, so show no effort control: `takes_no_effort()` asks that. `check_effort(effort)` says whether a request can carry an effort, and if not, in a sentence, what the model takes instead. A model the library does not know is listed with every level its provider could take. An Ollama server names its own model's levels. For a model that is no provider yet, such as one from the list of a ChatGPT plan, `providers::check_effort(model, &levels, effort)` and `providers::takes_no_effort(&levels)` ask the same.
 
 `location` is `ProviderLocation::ThisMachine`, `PrivateNetwork { host }` for another machine on a private network, `Hosted { host }` for anything beyond, or `Unknown` for a client the application supplied. `location.host()` names the machine for the two that have one, and `hosted_host()` only for `Hosted`. It is judged from the address alone. No key and no address is in a `ProviderInfo`.
+
+#### `add_model()` {% #add-model %}
+
+```rust
+pub async fn add_model(&self, provider: &str, model: &str) -> Result<ProviderInfo, ActonAIError>
+pub fn provider_registry(&self) -> &ActorHandle
+```
+
+Adds a further model of a provider while the runtime runs, so a person can pick a model that is in no file. It is reached with the provider's address and key, or its sign-in, and is called `PROVIDER/MODEL` in every place that takes a provider's name:
+
+```rust
+let added = ai.add_model("claude", "claude-opus-5-6").await?;
+conversation.set_provider(&added.name).await?;
+```
+
+- **Caps.** What the model uses counts under the caps on its provider, and on the ChatGPT sign-in, from its first request. Under a cap in dollars, a model with no known price is refused, and the error says where the price goes. A cap in tokens on the provider, or `allow_unpriced`, lets it in.
+- **Settings.** A table the configuration has for the model is used. Everything else comes from the provider, except for its price and its context window. The provider's reasoning effort is left out when the model does not take it.
+- **Window.** The model's server is asked what the model takes, as at a launch. An Ollama server loads the model, which can take a while.
+- **Saving.** Nothing is written, so the next start does not know the model. Until this runtime ends the model stays, also when the configuration file is edited from outside, and its settings stay in `list_settings()`. To keep it, save its table, empty or not, with `change_settings()`: `SettingChange::set(["providers", "claude", "models", "claude-opus-5-6"], toml::Table::new())`.
+
+An actor sends `AddModel::new(provider, model, Caller::Person)` to `provider_registry()` instead and handles the `ModelAdded` that comes back. `ModelAdded::Added` carries notices to show, and `Refused` says why. The model behind a conversation is refused: `Caller::Model` can't add one. Every model that joins is announced with a `ProvidersChanged`, so a list of models on a screen can be drawn again. A provider whose client the application supplied takes no further models.
+
 #### `settings()`
 
 ```rust

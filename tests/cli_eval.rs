@@ -378,6 +378,27 @@ async fn a_check_can_ask_which_tools_the_run_called() {
 }
 
 #[tokio::test]
+async fn a_placeholder_inside_a_cases_input_reaches_the_model_as_written() {
+    let server = MockServer::start(vec![Round::text("ok")]).await;
+    let cases = [json!({
+        "id": "only",
+        "input": "What does {{tier}} mean?",
+        "params": { "tier": "Gold" },
+        "expect": { "contains": "ok" },
+    })];
+    let dir = project(&server, &cases);
+
+    let output = acton(dir.path(), &["eval", "support", "--dataset", "cases.jsonl"]).await;
+
+    assert!(output.status.success(), "{output:?}");
+    let sent = server.requests()[0]["messages"].to_string();
+    assert!(
+        sent.contains("Gold customer asks: What does {{tier}} mean?"),
+        "{sent}"
+    );
+}
+
+#[tokio::test]
 async fn a_provider_that_is_down_fails_the_trials_and_exits_5_not_8() {
     let server = MockServer::start(vec![Round::server_error(); 16]).await;
     let cases = [json!({

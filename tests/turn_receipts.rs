@@ -157,9 +157,10 @@ async fn a_provider_that_is_no_plan_is_never_counted_as_one() {
 
     let plans = ai
         .provider_names()
-        .filter(|name| ai.uses_chatgpt_plan(name));
+        .filter(|name| ai.uses_chatgpt_plan(name))
+        .collect::<Vec<_>>();
     let usage = ai.usage().await.expect("the books are open");
-    let none: BTreeMap<String, PlanUse> = usage.plan_use(plans);
+    let none: BTreeMap<String, PlanUse> = usage.plan_use(plans.iter().map(String::as_str));
     assert!(none.is_empty());
     assert_eq!(receipt.on_plan(&none), None);
 
