@@ -230,6 +230,27 @@ conv.start("Fix the build", TurnOptions::new().report_to(&session).add_from(&ses
 
 A single prompt has the same, as `runtime.prompt("...").add_from(&session)`. A turn that is delegated to another agent asks nobody.
 
+### Go on without images a model refuses
+
+A provider that does not take an image refuses the whole request. The image stays in the history, so every later message would be refused as well. In a chat with a person in it, let the turn go on:
+
+```rust
+let look = Content::from("What is wrong here?")
+    .image(Image::from_file("docs/shot.png")?.with_name("docs/shot.png"));
+let answer = conv
+    .send_with(look, TurnOptions::new().leave_out_refused_images())
+    .await?;
+if let Some(left_out) = &answer.images_left_out {
+    // Tell the person which images the model was not shown.
+}
+```
+
+The turn sends the request once more with a short text in the place of each image, which names it. If that is answered, the images were the reason. The conversation remembers it for that model: it leaves out those images from then on, or all of them when the provider said that its model takes none. If the second request is refused too, the turn fails with the reason of the first.
+
+The history keeps the images, so another model gets them after `set_provider`. Images that tools return are treated the same way. Nothing is left out after a rate limit, an outage, a refused key or a cap.
+
+Without the option the turn fails, which is what a test of a model needs: an answer about an image the model never got is no result.
+
 ### Let the person run a command
 
 A chat often lets the person run a command of their own from where they type, as `!git status` does in the CLI. `acton_ai::shell` runs it for any front end. Start one shell for each chat, and hand it what the person entered:
@@ -395,6 +416,29 @@ let conv = runtime.conversation().restore(chat.history).build().await;
 - `saved` goes on to [Save what a turn added](#save-what-a-turn-added). It knows how many messages the store holds, so a turn that is sent twice is saved once.
 - A chat you started without a session gets one later with `CreateSession::named(name, agent).for_conversation(conversation.id().clone())`. Then a chat in which nothing was said leaves nothing in the store, and turn records kept under the conversation's ID belong to the session. The store refuses an ID it already has.
 - The chat stays claimed until the store stops or is sent `ReleaseSession`. After an error nothing stays claimed.
+
+#### Draw what was said
+
+`chat.rows(&store)` reads everything the store holds of an opened chat as a list to draw, with one row for each question, each answer and each command the person ran:
+
+```rust
+use acton_ai::session::row::What;
+
+for row in chat.rows(&store).await?.iter() {
+    match &row.what {
+        What::Question(asked) => screen.question(&asked.text),
+        What::Answer(answer) => screen.answer(&answer.text, &answer.tools, answer.ending),
+        What::Command(ran) => screen.command(&ran.command, &ran.printed),
+        _ => {}
+    }
+}
+```
+
+- `chat.history` is for the model and `chat.rows` is for the person: it has the messages that a summary stands for in the history.
+- An answer says what the person saw when a note was saved with its turn: the tool calls, how it ended, and what it had written before it was stopped. Without a note it says what the messages hold. `answer.note(..)` makes the note for an answer you show.
+- What the person added while the turn ran is in `answer.added`, with its place in the text.
+- A tool call that was refused says why in `tool.refused`, with the words the person gave.
+- The rows are data. How a stopped answer or a missing one is worded is up to you.
 
 ### What a turn's tools returned
 
@@ -1116,7 +1160,7 @@ let recorded = records.ask(TurnOver::new(id, turn, ending)).await?;
 ```
 
 - **Nothing is recorded** for a conversation you did not name with `KeepConversation`. A record holds every tool result in full, so tell the person where the files are.
-- **The settings in a record** are those in force when its turn began, read with `TurnBegan`: the configuration with every change a running program follows, and the approval mode. A change made while the turn runs is in the next record. `RoundRecord::limits` has the window and the round limits each request was held to, and where the window came from. A price changed in the middle of a turn counts for the whole run at once, while the turn keeps the price it began with, so the turn's cost and the run's total can differ.
+- **The settings in a record** are those in force when its turn began, read with `TurnBegan`: the configuration with every change a running program follows, and the approval mode. A change made while the turn runs is in the next record. `RoundRecord::limits` has the window and the round limits each request was held to, and where the window came from. When the program gave the conversation a window of its own, or none, `limits.history` says so, because that decides which earlier messages are sent. A price changed in the middle of a turn counts for the whole run at once, while the turn keeps the price it began with, so the turn's cost and the run's total can differ.
 - **The provider** in `meta.provider` is the one the conversation was on. `RoundRecord::provider` is the one that served the request, and `instead_of` names the conversation's when another stood in for it.
 - **`TurnRecorded`** has the record and its `TurnReceipt`. It does not wait for the disk. **`RecordKept`** follows when the file is written, and says how many older records were removed to stay within the limit. Both also go to the actor named in `report_to`.
 - **Files** are `<folder>/<conversation>/<turn>.json`, readable by their owner only. The keys of your providers and of the search service are replaced with `[redacted]`. Any other secret that a tool returned is stored as it came.

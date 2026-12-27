@@ -95,6 +95,7 @@ impl RoundHost {
             // A portable turn's history is not fitted to a window here, so
             // the reply keeps the provider's own limit.
             reply_limit: None,
+            images_left_out: 0,
         };
         let Done::Event(event) = self.driver().await?.perform(command).await else {
             return Err(failed_step());

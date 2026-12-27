@@ -75,7 +75,8 @@ pub struct MessagePrepared {
     /// The pictures the text names, then the text as it was written.
     ///
     /// Whether the model takes pictures isn't known here. The provider of
-    /// one that does not refuses the message.
+    /// one that does not refuses the message, and a turn can go on without
+    /// them: see [`TurnOptions::leave_out_refused_images`](crate::conversation::TurnOptions::leave_out_refused_images).
     pub content: Content,
     /// The pictures that do not go along. A name with no file behind it is
     /// not one of them: it is only text.

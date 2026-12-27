@@ -539,6 +539,7 @@ mod tests {
             messages_carried: carried,
             messages_added: added,
             said_meanwhile: Vec::new(),
+            images_left_out: 0,
             tools: Vec::new(),
             tool_choice: None,
             sampling: None,

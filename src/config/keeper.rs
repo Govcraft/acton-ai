@@ -525,6 +525,9 @@ struct FromFile {
     /// What was taken, when something was.
     announced: Option<Announced>,
     read: FileRead,
+    /// Whether the program is told of it. Not of a version that changed
+    /// no setting, unless it ends what the program was told before.
+    tell: bool,
 }
 
 /// The file was edited, and this is what it and the run say now.
@@ -536,18 +539,14 @@ struct FromFile {
 #[acton_message]
 pub(crate) struct FileRead {
     pub(crate) told: ConfigReloaded,
+    /// The settings this version of the file changed, by the keys of the
+    /// list. What `told` names besides these was said of an earlier one.
+    pub(crate) edited: BTreeSet<Vec<String>>,
     /// The configuration the run holds.
     pub(crate) run: Arc<ActonAIConfig>,
     /// The configuration the file holds, also as it is written there.
     pub(crate) file: Arc<ActonAIConfig>,
     pub(crate) written: Arc<toml::Table>,
-}
-
-impl ConfigReloaded {
-    /// Whether the edit did anything there is to tell of.
-    pub(crate) fn has_news(&self) -> bool {
-        !(self.taken.is_empty() && self.next_start.is_empty() && self.held.is_empty())
-    }
 }
 
 /// What a change was judged against: the keeper's own text by its
@@ -862,14 +861,18 @@ impl ConfigKeeper {
             let broker = actor.broker().clone();
             Reply::pending(async move {
                 match news {
-                    Ok(FromFile { announced, read }) => {
-                        if let Some(Announced { held, changed }) = announced {
+                    Ok(FromFile {
+                        announced,
+                        read,
+                        tell,
+                    }) => {
+                        if let Some(Announced { held, changed, .. }) = announced {
                             broker.broadcast(held).await;
                             broker.broadcast(changed).await;
                         }
                         let told = read.told.clone();
                         broker.broadcast(read).await;
-                        if told.has_news() {
+                        if tell {
                             broker.broadcast(told).await;
                         }
                     }
@@ -927,6 +930,9 @@ impl ConfigKeeper {
             }
             Err(why) => {
                 tracing::warn!(%why, "the configuration file cannot be used, nothing changed");
+                if let Some(following) = &mut self.following {
+                    following.unusable = true;
+                }
                 Some(Err(ConfigFileInvalid { file: path, why }))
             }
         }
@@ -936,17 +942,22 @@ impl ConfigKeeper {
     /// runtime runs and loosens nothing. The error says why the file
     /// cannot be used, and then nothing of it was.
     fn follow(&mut self, now: &str) -> Result<Option<FromFile>, String> {
-        let Some(known) = self.following.as_ref().map(|one| one.known.clone()) else {
+        let Some(following) = &self.following else {
             return Ok(None);
         };
+        let (known, outstanding) = (following.known.clone(), following.outstanding());
+        let was_unusable = following.unusable;
         // A budget no runtime starts with is no version to follow.
         self.budget_holds(&known, now)?;
         let table = |text: &str| text.parse::<toml::Table>().unwrap_or_default();
         let (file, held) = (table(now), table(&self.text));
-        let settings: BTreeSet<Vec<String>> = list::differences(&table(&known), &file)
+        let edited: BTreeSet<Vec<String>> = list::differences(&table(&known), &file)
             .into_iter()
             .map(as_listed)
             .collect();
+        // What an earlier version left waiting is weighed again: it may
+        // still wait, or be what the run has by now.
+        let settings: BTreeSet<Vec<String>> = edited.union(&outstanding).cloned().collect();
 
         let (mut taken, mut next_start) = (Vec::new(), Vec::new());
         let mut loosens = Vec::new();
@@ -963,6 +974,10 @@ impl ConfigKeeper {
                 (None, None) => true,
                 _ => false,
             };
+            if is_so && self.awaits_start(&key) && outstanding.contains(&key) {
+                next_start.push(key);
+                continue;
+            }
             if is_so {
                 // Saved elsewhere at the value this run has already.
                 self.this_run.retain(|one| !one.starts_with(&key));
@@ -1007,13 +1022,27 @@ impl ConfigKeeper {
                 next_start.append(&mut taken);
             }
         }
+        let waits: BTreeSet<Vec<String>> = next_start
+            .iter()
+            .chain(loosens.iter().map(|one| &one.key))
+            .cloned()
+            .collect();
+        let tell = was_unusable
+            || !taken.is_empty()
+            || waits != outstanding
+            || !waits.is_disjoint(&edited);
         if let Some(following) = &mut self.following {
             following.known = now.to_string();
+            following.next_start.clone_from(&next_start);
+            following.held.clone_from(&loosens);
+            following.unusable = false;
         }
         let config = |text: &str| Arc::new(crate::config::from_str(text).unwrap_or_default());
         Ok(Some(FromFile {
             announced,
+            tell,
             read: FileRead {
+                edited,
                 told: ConfigReloaded {
                     revision: self.revision,
                     taken,
@@ -1048,6 +1077,20 @@ impl ConfigKeeper {
             .and_then(|text| crate::config::from_str(&text).ok())
             .or_else(|| crate::config::from_str(&self.launched).ok())
             .unwrap_or_default()
+    }
+
+    /// Whether what is held of `key` is no more than saved for the next
+    /// start: no actor takes it while this runtime runs, and it started
+    /// with another value.
+    fn awaits_start(&self, key: &[String]) -> bool {
+        let table = |text: &str| text.parse::<toml::Table>().unwrap_or_default();
+        let (launched, held) = (table(&self.launched), table(&self.text));
+        !self.follows(key)
+            && match (list::lookup(&launched, key), list::lookup(&held, key)) {
+                (Some(was), Some(is)) => !list::same(was, is),
+                (None, None) => false,
+                _ => true,
+            }
     }
 
     /// Whether an actor of this runtime takes a new value of `key` while
@@ -1362,7 +1405,43 @@ impl ConfigKeeper {
             keep: change.keep,
             by: change.by,
         };
-        Announced { held, changed }
+        Announced {
+            held,
+            changed,
+            // An edit says itself what waits after it.
+            settled: (change.by != Caller::File).then(|| self.settle()).flatten(),
+        }
+    }
+
+    /// Lets go of what waited from an edit to the file and is in force by
+    /// now, and says what is left when there was any.
+    fn settle(&mut self) -> Option<ConfigReloaded> {
+        let still: BTreeSet<Vec<String>> = self
+            .following
+            .iter()
+            .flat_map(|following| &following.next_start)
+            .filter(|key| self.awaits_start(key))
+            .cloned()
+            .collect();
+        let following = self.following.as_mut()?;
+        let table = |text: &str| text.parse::<toml::Table>().unwrap_or_default();
+        let (file, run) = (table(&following.known), table(&self.text));
+        let waits = |key: &Vec<String>| match (list::lookup(&file, key), list::lookup(&run, key)) {
+            (Some(wants), Some(has)) => !list::same(wants, has),
+            (None, None) => false,
+            _ => true,
+        };
+        let before = following.next_start.len() + following.held.len();
+        following
+            .next_start
+            .retain(|key| still.contains(key) || waits(key));
+        following.held.retain(|one| waits(&one.key));
+        (following.next_start.len() + following.held.len() < before).then(|| ConfigReloaded {
+            revision: self.revision,
+            taken: Vec::new(),
+            next_start: following.next_start.clone(),
+            held: following.held.clone(),
+        })
     }
 }
 
@@ -1461,6 +1540,9 @@ fn budget_holds(
 struct Announced {
     held: ConfigHeld,
     changed: ConfigChanged,
+    /// What still waits of the edits to the file, when the change settled
+    /// one of them.
+    settled: Option<ConfigReloaded>,
 }
 
 /// The configuration the keeper holds after a change, and the one it
@@ -1962,10 +2044,18 @@ fn answer(
     Box::pin(async move {
         // Announced before it is answered: whoever asked can then flush
         // the broker and know every listener has heard of the change.
-        if let Some(Announced { held, changed }) = announced {
+        if let Some(Announced {
+            held,
+            changed,
+            settled,
+        }) = announced
+        {
             // The actors that own a setting first, then everyone else.
             broker.broadcast(held).await;
             broker.broadcast(changed).await;
+            if let Some(settled) = settled {
+                broker.broadcast(settled).await;
+            }
         }
         asker.send(outcome).await;
     })
@@ -3274,6 +3364,69 @@ plan = 1000
             "{confirmed:?}"
         );
         assert_eq!(std::fs::read_to_string(&file).expect("read"), edited);
+        // It no longer waits, and what else did still does.
+        assert!(matches!(hears.recv().await, Some(Said::Changed(_))));
+        let left = reloaded(&mut hears).await;
+        assert_eq!(left.taken, Vec::<Vec<String>>::new());
+        assert_eq!(left.next_start, told.next_start);
+        assert_eq!(left.held, told.held[1..]);
+
+        // A model still waits for the next start once the person saves it
+        // here too. Nothing in the run uses it before.
+        let model = SettingChange::set(["providers", "local", "model"], "gemma-next");
+        save(&keeper, [model]).await;
+        assert!(matches!(hears.recv().await, Some(Said::Changed(_))));
+        put(&file, &edited.replace("plan = 9000", "plan = 1000"));
+        assert!(matches!(hears.recv().await, Some(Said::Changed(_))));
+        let left = reloaded(&mut hears).await;
+        assert_eq!(left.next_start, told.next_start);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// Every event says all that waits, so a front end that shows it knows
+    /// when to stop: also when an edit is taken back, and when a file that
+    /// could not be used is good again.
+    #[tokio::test]
+    async fn an_event_says_all_that_waits_and_when_nothing_does() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, file, mut hears) = following(&mut runtime, folder.path(), FOLLOWED).await;
+        let waits = |told: &ConfigReloaded| {
+            let held: Vec<_> = told.held.iter().map(|one| one.key.clone()).collect();
+            (told.next_start.clone(), held)
+        };
+        let (model, cap) = (key("providers.local.model"), key("budget.total_usd"));
+
+        let raised = FOLLOWED.replace("total_usd = 5.0", "total_usd = 9.0");
+        put(&file, &raised);
+        let told = reloaded(&mut hears).await;
+        assert_eq!(waits(&told), (vec![], vec![cap.clone()]));
+        // An edit to something else does not make the first one go away.
+        put(&file, &raised.replace("\"gemma\"", "\"gemma-next\""));
+        let told = reloaded(&mut hears).await;
+        assert_eq!(waits(&told), (vec![model.clone()], vec![cap]));
+        put(&file, &FOLLOWED.replace("\"gemma\"", "\"gemma-next\""));
+        let told = reloaded(&mut hears).await;
+        assert_eq!(waits(&told), (vec![model], vec![]));
+        put(&file, FOLLOWED);
+        let told = reloaded(&mut hears).await;
+        assert_eq!((waits(&told), told.taken), ((vec![], vec![]), vec![]));
+
+        put(&file, "[budget");
+        assert!(matches!(hears.recv().await, Some(Said::Invalid(_))));
+        put(&file, FOLLOWED);
+        let told = reloaded(&mut hears).await;
+        assert_eq!((waits(&told), told.taken), ((vec![], vec![]), vec![]));
+        assert_eq!(told.revision, 0);
+
+        // A comment changes nothing there is to tell, so the next event is
+        // of the edit after it.
+        put(&file, &format!("# Mine.\n{FOLLOWED}"));
+        put(&file, &raised.replace("total_usd = 9.0", "total_usd = 1.0"));
+        assert!(matches!(hears.recv().await, Some(Said::Changed(_))));
+        assert_eq!(reloaded(&mut hears).await.taken, [key("budget.total_usd")]);
+        let settings = keeper.ask(ReadSettings).await.expect("answered");
+        assert_eq!(settings.revision, 1);
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 

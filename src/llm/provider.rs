@@ -10,6 +10,7 @@ use crate::messages::{
     LLMStreamToolCall, RequestSent, RoundOutcome, RoundSettled, StopReason, SystemEvent, Usage,
     UsageReport,
 };
+use crate::prompt::RequestRefused;
 use crate::types::CorrelationId;
 use acton_llm::breaker::{next_state, phase, BreakerPhase, BreakerState};
 use acton_llm::{
@@ -119,7 +120,8 @@ impl Request for WhenIdle {
 #[acton_message]
 pub(crate) struct SendNothingMore;
 
-/// The provider's queue is empty and stays so.
+/// The provider's queue is empty and stays so, and no request that is over
+/// has a word left to say to it.
 #[acton_message]
 pub(crate) struct QueueClosed;
 
@@ -154,6 +156,16 @@ struct InFlight {
     /// Only the provider holds this. Dropping the actor drops it, which wakes
     /// the request too, even on a forced stop.
     cancel: Option<oneshot::Sender<()>>,
+    /// Whether it has said how it ended. What follows is only the end of its
+    /// task.
+    over: bool,
+}
+
+impl InFlight {
+    /// Whether the request ends by itself from here on, soon.
+    fn is_ending(&self) -> bool {
+        self.over || self.cancel.is_none()
+    }
 }
 
 /// Internal message reporting the outcome of a dispatched request.
@@ -163,8 +175,10 @@ struct InFlight {
 /// only what the handler managed to dispatch.
 #[acton_message]
 struct RequestOutcome {
-    /// Whether the request completed successfully
-    succeeded: bool,
+    dispatch: DispatchId,
+    /// Whether the request completed successfully, or `None` when how it
+    /// ended says nothing about the provider's health.
+    succeeded: Option<bool>,
 }
 
 /// Pending request in the queue.
@@ -328,6 +342,9 @@ pub struct LLMProvider {
     /// Everyone waiting to hear that nothing is queued or in flight. Each
     /// is told once.
     waiting_for_idle: Vec<OutboundEnvelope>,
+    /// Everyone who told the provider to send nothing more and has not been
+    /// answered.
+    closing_queue: Vec<OutboundEnvelope>,
     /// The number the next dispatch takes.
     next_dispatch: DispatchId,
     /// Whether the provider was told to send nothing more
@@ -474,6 +491,26 @@ fn answer_when_idle(
     Reply::pending(async move {
         for waiter in waiting {
             waiter.send(ProviderIdle).await;
+        }
+    })
+}
+
+/// Answers everyone who told the provider to send nothing more, once no
+/// request is about to end.
+///
+/// A request's task says that it has ended after its caller has the answer. A
+/// caller that then stops the runtime at once could close this mailbox before
+/// that word arrived.
+fn answer_when_closed(
+    actor: &mut ManagedActor<Started, LLMProvider>,
+) -> futures::future::BoxFuture<'static, ()> {
+    if actor.model.in_flight.values().any(InFlight::is_ending) {
+        return Reply::ready();
+    }
+    let waiting = std::mem::take(&mut actor.model.closing_queue);
+    Reply::pending(async move {
+        for waiter in waiting {
+            waiter.send(QueueClosed).await;
         }
     })
 }
@@ -731,6 +768,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                         failure_reason: told,
                         sign_in_required: false,
                         user_after_tools_refused: false,
+                        request_refused: None,
                         reasoning_state: None,
                     })
                     .await;
@@ -775,7 +813,11 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
 
     builder.mutate_on::<DispatchEnded>(|actor, envelope| {
         actor.model.in_flight.remove(&envelope.message().0);
-        answer_when_idle(actor)
+        let (closed, idle) = (answer_when_closed(actor), answer_when_idle(actor));
+        Reply::pending(async move {
+            closed.await;
+            idle.await;
+        })
     });
 
     builder.mutate_on::<WhenIdle>(|actor, envelope| {
@@ -787,16 +829,16 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         actor.model.shutting_down = true;
         let never_sent = std::mem::take(&mut actor.model.queue);
         let model = configured_model(actor);
-        let idle = answer_when_idle(actor);
+        actor.model.closing_queue.push(envelope.reply_envelope());
+        let (closed, idle) = (answer_when_closed(actor), answer_when_idle(actor));
         let broker = actor.broker().clone();
-        let reply = envelope.reply_envelope();
         Reply::pending(async move {
             for waiting in never_sent {
                 let end = failed_round(waiting.request.correlation_id, model.clone());
                 settle_round(&broker, &end.correlation_id, RoundOutcome::NotServed).await;
                 broker.broadcast(end).await;
             }
-            reply.send(QueueClosed).await;
+            closed.await;
             idle.await;
         })
     });
@@ -913,7 +955,16 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
 
     // Handle request outcome reports from the processing helpers
     builder.mutate_on::<RequestOutcome>(|actor, envelope| {
-        let succeeded = envelope.message().succeeded;
+        let RequestOutcome {
+            dispatch,
+            succeeded,
+        } = *envelope.message();
+        if let Some(request) = actor.model.in_flight.get_mut(&dispatch) {
+            request.over = true;
+        }
+        let Some(succeeded) = succeeded else {
+            return Reply::ready();
+        };
         if succeeded {
             actor.model.metrics.requests_success += 1;
         } else {
@@ -1280,6 +1331,7 @@ fn dispatch_request(
         InFlight {
             correlation_id: request.correlation_id.clone(),
             cancel: Some(cancel),
+            over: false,
         },
     );
 
@@ -1420,9 +1472,12 @@ async fn report_failure(ctx: &DispatchContext, request: &LLMRequest, error: &LLM
     // A plan that has run out and a sign-in that has ended are answers the
     // service gave correctly about one person's account. They are no
     // evidence that the provider is failing, so its health hears nothing.
-    if !error.is_account_state() {
-        ctx.provider.send(RequestOutcome { succeeded: false }).await;
-    }
+    ctx.provider
+        .send(RequestOutcome {
+            dispatch: ctx.dispatch,
+            succeeded: (!error.is_account_state()).then_some(false),
+        })
+        .await;
 
     let Some(retry_after) = error.retry_after() else {
         return;
@@ -1706,6 +1761,7 @@ fn failed_round(correlation_id: CorrelationId, model: String) -> LLMStreamEnd {
         failure_reason: None,
         sign_in_required: false,
         user_after_tools_refused: false,
+        request_refused: None,
         reasoning_state: None,
     }
 }
@@ -1775,6 +1831,62 @@ fn names_the_order_of_roles(said: &str) -> bool {
         || said.contains("unexpected role 'user' after role 'tool'")
 }
 
+/// Whether the provider refused the request itself, so that the same one
+/// without its images may be taken.
+///
+/// By the status, or by words about images: a llama.cpp server whose model
+/// has no projector answers with a 500, and OpenRouter with a 404.
+fn request_refusal(error: &LLMError) -> Option<RequestRefused> {
+    use acton_llm::LLMErrorKind as Kind;
+
+    match &error.kind {
+        Kind::InvalidRequest { reason } => {
+            refused_over_images(reason).or(Some(RequestRefused::AsItIs))
+        }
+        // The account, not the request.
+        Kind::ApiError {
+            status_code: 401 | 402 | 403 | 429,
+            ..
+        } => None,
+        Kind::ApiError {
+            status_code,
+            message,
+            ..
+        } => refused_over_images(message).or_else(|| {
+            matches!(status_code, 400 | 413 | 415 | 422).then_some(RequestRefused::AsItIs)
+        }),
+        Kind::StreamError { message } => refused_over_images(message),
+        _ => None,
+    }
+}
+
+/// What `said` tells about the images of a request. `None` when it does not
+/// speak of any.
+fn refused_over_images(said: &str) -> Option<RequestRefused> {
+    /// How servers say that a model takes no images at all: llama.cpp,
+    /// Ollama, vLLM, OpenRouter, OpenAI and DeepSeek. One that is missing
+    /// here costs little: then each new image is tried once.
+    const TAKES_NONE: [&str; 9] = [
+        "image input is not supported",
+        "you may need to provide the mmproj",
+        "missing data required for image input",
+        "is not a multimodal model",
+        "support image input",
+        "does not support images",
+        "does not support vision",
+        "image_url is only supported by certain models",
+        "unknown variant `image_url`",
+    ];
+    let said = said.to_ascii_lowercase();
+    if TAKES_NONE.iter().any(|words| said.contains(words)) {
+        Some(RequestRefused::TakesNoImages)
+    } else if said.contains("image") {
+        Some(RequestRefused::AsItIs)
+    } else {
+        None
+    }
+}
+
 /// What the caller of a turn is told about a failed request.
 ///
 /// Written here, never copied from the server: an error body can repeat
@@ -1811,6 +1923,12 @@ fn failure_reason(error: &LLMError, model: &str) -> Option<String> {
         Some(Size::Request) => return Some(TOO_LARGE.to_string()),
         Some(Size::Reply) => return Some(REPLY_TOO_LARGE.to_string()),
         Some(Size::Neither) | None => {}
+    }
+
+    if request_refusal(error) == Some(RequestRefused::TakesNoImages) {
+        return Some(format!(
+            "the model '{model}' takes no images, and the conversation holds one"
+        ));
     }
 
     Some(match &error.kind {
@@ -2105,6 +2223,7 @@ async fn process_streaming_request(
             let mut told: Option<String> = None;
             let mut sign_in_required = false;
             let mut user_after_tools_refused = false;
+            let mut request_refused = None;
             // Whether the provider did its work although the round failed:
             // its reply was whole, and could not be used.
             let mut answered = false;
@@ -2212,6 +2331,7 @@ async fn process_streaming_request(
                                     transient_error = Some(format!("{error_type}: {message}"));
                                 }
                                 user_after_tools_refused = names_the_order_of_roles(&message);
+                                request_refused = refused_over_images(&message);
                                 refused = true;
                                 stop_reason = StopReason::Error;
                                 break;
@@ -2250,6 +2370,7 @@ async fn process_streaming_request(
                         told = ctx.failure_reason(&e);
                         sign_in_required = needs_sign_in(&e);
                         user_after_tools_refused = wants_roles_in_turn(&e);
+                        request_refused = request_refusal(&e);
                         refused = outcome_of_failure(&e) == RoundOutcome::NotServed;
                         stop_reason = StopReason::Error;
                         break;
@@ -2295,9 +2416,12 @@ async fn process_streaming_request(
                 RoundOutcome::Served
             };
             settle_round(broker, correlation_id, outcome).await;
-            if !was_cancelled {
-                ctx.provider.send(RequestOutcome { succeeded }).await;
-            }
+            ctx.provider
+                .send(RequestOutcome {
+                    dispatch: ctx.dispatch,
+                    succeeded: (!was_cancelled).then_some(succeeded),
+                })
+                .await;
 
             broker
                 .broadcast(LLMStreamEnd {
@@ -2309,6 +2433,7 @@ async fn process_streaming_request(
                     failure_reason: told,
                     sign_in_required,
                     user_after_tools_refused,
+                    request_refused,
                     reasoning_state: reasoning_state
                         .filter(|state| reasoning_is_wanted(state, stop_reason)),
                 })
@@ -2371,6 +2496,7 @@ async fn process_streaming_request(
                         failure_reason: ctx.failure_reason(&e),
                         sign_in_required: needs_sign_in(&e),
                         user_after_tools_refused: wants_roles_in_turn(&e),
+                        request_refused: request_refusal(&e),
                         ..failed_round(correlation_id.clone(), ctx.model.clone())
                     })
                     .await;
@@ -2427,7 +2553,12 @@ async fn process_non_streaming_request(
             );
             report_usage(ctx, request, counted, estimated).await;
             settle_round(broker, correlation_id, RoundOutcome::Served).await;
-            ctx.provider.send(RequestOutcome { succeeded: true }).await;
+            ctx.provider
+                .send(RequestOutcome {
+                    dispatch: ctx.dispatch,
+                    succeeded: Some(true),
+                })
+                .await;
 
             let mut tool_calls = response.tool_calls;
             if request.own_call_ids {
@@ -2457,6 +2588,7 @@ async fn process_non_streaming_request(
                     failure_reason: told,
                     sign_in_required: false,
                     user_after_tools_refused: false,
+                    request_refused: None,
                     reasoning_state,
                 })
                 .await;
@@ -2486,6 +2618,7 @@ async fn process_non_streaming_request(
                         failure_reason: ctx.failure_reason(&e),
                         sign_in_required: needs_sign_in(&e),
                         user_after_tools_refused: wants_roles_in_turn(&e),
+                        request_refused: request_refusal(&e),
                         ..failed_round(correlation_id.clone(), ctx.model.clone())
                     })
                     .await;

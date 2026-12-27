@@ -18,6 +18,7 @@ mod highlight;
 mod live;
 mod markdown;
 mod painter;
+mod pictures;
 mod question;
 mod receipt;
 pub mod render;
@@ -49,7 +50,8 @@ use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::memory::{ConversationCleared, NewsForTurn, NewsTold, MEMORY_REPLY};
 use crate::messages::{
-    LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message, PlanUpdated,
+    Content, LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message, MessageRole,
+    PlanUpdated,
 };
 use crate::secrets::Secrets;
 use crate::session::turn::{Attempt, Saved};
@@ -622,7 +624,7 @@ pub async fn run(
                 last_user_message = Some(trimmed.to_string());
                 let sent = Sent::new(trimmed);
                 let saved = &mut saved;
-                match take_turn(&turn_ctx, sent, &persist, saved, &mut agents).await {
+                match take_turn(&turn_ctx, &sent, &persist, saved, &mut agents).await {
                     Ok(Next::Prompt) => {}
                     Ok(Next::Exit) => break Ok(()),
                     Err(error) => break Err(error),
@@ -678,7 +680,7 @@ pub async fn run(
                 Some(prev) => {
                     let sent = Sent::again(conv, &prev, &saved);
                     let saved = &mut saved;
-                    match take_turn(&turn_ctx, sent, &persist, saved, &mut agents).await {
+                    match take_turn(&turn_ctx, &sent, &persist, saved, &mut agents).await {
                         Ok(Next::Prompt) => {}
                         Ok(Next::Exit) => break Ok(()),
                         Err(error) => break Err(error),
@@ -780,9 +782,11 @@ async fn confirm_at_the_prompt(desk: &SettingsDesk, pending: &Pending, typed: &s
 
 /// A message on its way to the model: new, or sent again with `/retry`
 /// after its turn failed or was stopped.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct Sent<'a> {
     pub(crate) text: &'a str,
+    /// The message as it is sent: the text, and any pictures it names.
+    pub(crate) content: Content,
     /// Whether the message is already at the end of the conversation,
     /// saved and unanswered. It is then answered where it stands, and
     /// neither the conversation nor the database gets it a second time.
@@ -792,22 +796,34 @@ pub(crate) struct Sent<'a> {
 impl<'a> Sent<'a> {
     /// A message the person has just entered.
     pub(crate) fn new(text: &'a str) -> Self {
-        Self { text, kept: false }
+        Self {
+            text,
+            content: text.into(),
+            kept: false,
+        }
     }
 
     /// `text` sent again. `saved` is how much of the conversation has been
     /// saved: a message that is its last, and saved, is not added again.
     pub(crate) fn again(conv: &Conversation, text: &'a str, saved: &Saved) -> Self {
-        let kept = saved.awaits_answer(
-            &conv.history(),
-            &conv.added_while_it_worked(),
-            &Message::user(text),
-        );
-        Self { text, kept }
+        let history = conv.history();
+        // With the pictures it was sent with, whatever has become of their
+        // files.
+        let asked = history
+            .iter()
+            .rfind(|message| message.role == MessageRole::User && message.text() == text)
+            .cloned()
+            .unwrap_or_else(|| Message::user(text));
+        let kept = saved.awaits_answer(&history, &conv.added_while_it_worked(), &asked);
+        Self {
+            text,
+            content: if kept { asked.content } else { text.into() },
+            kept,
+        }
     }
 
     /// How the conversation is asked to take the message.
-    pub(crate) fn options(self) -> TurnOptions {
+    pub(crate) fn options(&self) -> TurnOptions {
         if self.kept {
             TurnOptions::new().again()
         } else {
@@ -816,7 +832,7 @@ impl<'a> Sent<'a> {
     }
 
     /// What the turn leaves to save, with the summaries it made.
-    pub(crate) fn turn(self, records: &[crate::memory::CompactionRecord]) -> Turn<'_> {
+    pub(crate) fn turn<'r>(&self, records: &'r [crate::memory::CompactionRecord]) -> Turn<'r> {
         Turn {
             records,
             attempt: if self.kept {
@@ -868,7 +884,7 @@ pub(crate) async fn clear(conv: &Conversation, memory: Option<&ActorHandle>) {
 async fn tell_memory_news(
     conv: &Conversation,
     memory: Option<&ActorHandle>,
-    sent: Sent<'_>,
+    sent: &Sent<'_>,
     persist: &Option<PersistCtx<'_>>,
     saved: &mut Saved,
 ) -> Result<Option<String>, ActonAIError> {
@@ -949,7 +965,7 @@ enum Next {
 /// carrying on would lose what is said from here.
 async fn take_turn(
     ctx: &TurnContext<'_>,
-    sent: Sent<'_>,
+    sent: &Sent<'_>,
     persist: &Option<PersistCtx<'_>>,
     saved: &mut Saved,
     agents: &mut Option<AgentsDesk>,
@@ -1036,7 +1052,7 @@ struct TurnContext<'a> {
 
 async fn send_turn(
     ctx: &TurnContext<'_>,
-    sent: Sent<'_>,
+    sent: &Sent<'_>,
     files: Vec<crate::audit::ContextSource>,
 ) -> Result<TurnOutcome, ActonAIError> {
     // Reset the screen for this turn: the label is due again, a previous
@@ -1056,12 +1072,12 @@ async fn send_turn(
     }
     let outcome = if ctx.render_markdown {
         tokio::select! {
-            res = ctx.conv.send_with(sent.text, options) => TurnSelectResult::Done(Box::new(res)),
+            res = ctx.conv.send_with(sent.content.clone(), options) => TurnSelectResult::Done(Box::new(res)),
             _ = tokio::signal::ctrl_c() => TurnSelectResult::Canceled,
         }
     } else {
         tokio::select! {
-            res = ctx.conv.send_with(sent.text, options.stream_to(ctx.token_handle)) => TurnSelectResult::Done(Box::new(res)),
+            res = ctx.conv.send_with(sent.content.clone(), options.stream_to(ctx.token_handle)) => TurnSelectResult::Done(Box::new(res)),
             _ = tokio::signal::ctrl_c() => TurnSelectResult::Canceled,
         }
     };

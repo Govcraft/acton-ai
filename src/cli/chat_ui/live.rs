@@ -73,8 +73,8 @@ use super::settings_view::{self, Ask};
 use super::text::{Line, Tone};
 use super::{
     agents_md::{AgentsDesk, FileQuestion, Said, NOT_USED, NO_FILES},
-    flush_new_messages, question, saved_so_far, slash, tell_memory_news, PersistCtx, RunOptions,
-    Sent, SettingsDesk, Turn,
+    flush_new_messages, pictures, question, saved_so_far, slash, tell_memory_news, PersistCtx,
+    RunOptions, Sent, SettingsDesk, Turn,
 };
 use crate::cli::settings::keeper::{
     Confirm, FileNews, Look, Outcome, PersonSpoke, SettingChanged, SettingQuestion, Staffed,
@@ -713,6 +713,7 @@ pub(super) async fn run(
         suggestions: suggestions.as_ref(),
         screen: &screen,
         shell: &shell,
+        files: &files,
         window: ai
             .context_window()
             .as_ref()
@@ -821,10 +822,28 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
     // The turn asks between two of its steps what the person has written
     // meanwhile, and says which of it is in.
     screen.mutate_on::<AnythingToAdd>(|actor, ctx| {
-        let answer = ctx.message().answer(actor.model.screen.anything_to_add());
+        let question = ctx.message().clone();
+        let mut waiting = actor.model.screen.anything_to_add();
         actor.model.settle();
         let reply = ctx.reply_envelope();
-        Reply::pending(async move { reply.send(answer).await })
+        let files = actor.model.files.clone();
+        let screen = actor.handle().clone();
+        // Off the mailbox: a picture may take a moment to read, and the
+        // screen has keys to answer meanwhile.
+        actor.handle().tracker().spawn(async move {
+            let mut lines = Vec::new();
+            for one in &mut waiting {
+                let text = one.content.to_text().into_owned();
+                let (content, said) = pictures::prepared(files.as_ref(), &text).await;
+                one.content = content;
+                lines.extend(said);
+            }
+            reply.send(question.answer(waiting)).await;
+            if !lines.is_empty() {
+                screen.send(Say { lines }).await;
+            }
+        });
+        Reply::ready()
     });
     screen.mutate_on::<Added>(|actor, ctx| {
         let own = actor.handle().clone();
@@ -1271,6 +1290,8 @@ struct Chat<'a> {
     screen: &'a ActorHandle,
     /// Runs the commands the person enters with `!`.
     shell: &'a ActorHandle,
+    /// Reads the pictures a message names.
+    files: &'a ActorHandle,
     /// How many tokens the model's window leaves for messages, when that is
     /// known.
     window: Option<usize>,
@@ -1637,11 +1658,11 @@ impl Chat<'_> {
     /// would lose what is said from here.
     async fn turn(
         &self,
-        sent: Sent<'_>,
+        mut sent: Sent<'_>,
         heard: &mut mpsc::Receiver<Signal>,
         carried: &mut Carried,
     ) -> Result<Next, ActonAIError> {
-        let content = sent.text;
+        let text = sent.text;
         // A file that changed since the last message is shown before this
         // one goes out.
         self.settle_files(&mut carried.agents).await;
@@ -1660,7 +1681,7 @@ impl Chat<'_> {
         let news = tell_memory_news(
             self.conv,
             self.memory.as_ref(),
-            sent,
+            &sent,
             &self.persist,
             &mut carried.saved,
         );
@@ -1668,13 +1689,23 @@ impl Chat<'_> {
             self.say(vec![Line::dim(format!("  {said}"))]).await;
         }
 
+        // One that is sent again has its pictures.
+        if !sent.content.has_images() {
+            let (content, said) = pictures::prepared(Some(self.files), text).await;
+            sent.content = content;
+            if !said.is_empty() {
+                self.say(said).await;
+            }
+        }
+
         let turn = TurnId::new();
         let recorder = match &self.records {
-            Some(records) => Some(records.begin(&turn, content, &files).await),
+            Some(records) => Some(records.begin(&turn, text, &files).await),
             None => None,
         };
         let mut options = sent
             .options()
+            .leave_out_refused_images()
             .stream_to(self.screen)
             .add_from(self.screen)
             .context_sources(files.iter().cloned());
@@ -1687,7 +1718,7 @@ impl Chat<'_> {
 
         let mut leaving = false;
         let outcome = {
-            let work = self.conv.send_with(content, options);
+            let work = self.conv.send_with(sent.content.clone(), options);
             tokio::pin!(work);
             loop {
                 tokio::select! {
@@ -1757,6 +1788,11 @@ impl Chat<'_> {
                 notes.push(Line::dim(format!("  {MEMORY_UNCHANGED_NOTE}")));
             }
         }
+        let went_without = match &outcome {
+            Some(Ok(response)) => response.images_left_out.as_ref(),
+            _ => None,
+        };
+        notes.extend(went_without.and_then(pictures::answered_without));
         // The pages the turn drew on, from its calls: the record's when
         // there is one, since a turn that failed or was stopped has no
         // answer to read them from.

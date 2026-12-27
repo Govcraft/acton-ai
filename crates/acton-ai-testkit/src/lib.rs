@@ -47,9 +47,12 @@ struct ScriptedUsage {
 }
 
 /// An HTTP failure a round should answer with instead of a stream.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct ScriptedFailure {
     status: u16,
+    /// What the server says about it, in the error object OpenAI uses.
+    /// `None` answers with a plain line of text.
+    message: Option<String>,
     /// Seconds for the `retry-after` header, which is what turns a 429 into a
     /// rate limit the client can honour rather than a bare error.
     retry_after_secs: Option<u64>,
@@ -158,6 +161,28 @@ impl Round {
         Self {
             failure: Some(ScriptedFailure {
                 status: 500,
+                message: None,
+                retry_after_secs: None,
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// A round the server refuses with this HTTP status, saying why.
+    ///
+    /// For a refusal whose words matter, such as a model that takes no
+    /// images. The body is the error object OpenAI uses, with `message` in
+    /// it.
+    ///
+    /// # Panics
+    ///
+    /// The server panics when it plays the round and `status` is not a
+    /// valid HTTP status.
+    pub fn refused(status: u16, message: &str) -> Self {
+        Self {
+            failure: Some(ScriptedFailure {
+                status,
+                message: Some(message.to_string()),
                 retry_after_secs: None,
             }),
             ..Self::default()
@@ -189,6 +214,7 @@ impl Round {
         Self {
             failure: Some(ScriptedFailure {
                 status: 429,
+                message: None,
                 retry_after_secs: Some(retry_after_secs),
             }),
             ..Self::default()
@@ -655,10 +681,13 @@ fn answer(state: &MockState, body: Value, shape: &Shape) -> Response {
             .into_response();
     };
 
-    if let Some(failure) = round.failure {
+    if let Some(failure) = &round.failure {
         let status = StatusCode::from_u16(failure.status)
             .expect("a scripted failure must use a real status code");
-        let mut response = (status, format!("scripted failure #{index}")).into_response();
+        let mut response = match &failure.message {
+            Some(message) => (status, Json(error_json(message))).into_response(),
+            None => (status, format!("scripted failure #{index}")).into_response(),
+        };
         if let Some(secs) = failure.retry_after_secs {
             response
                 .headers_mut()

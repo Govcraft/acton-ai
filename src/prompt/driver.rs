@@ -301,8 +301,21 @@ impl TurnDriver {
                 messages,
                 tool_choice,
                 reply_limit,
+                images_left_out,
             } => {
-                self.dispatch(candidate, dispatch, messages, tool_choice, reply_limit)
+                let provider = self.candidates[candidate].0.clone();
+                let facts = self.runtime.inner.provider_facts.get(&provider);
+                let attempt = crate::record::Attempt {
+                    instead_of: Some(&self.candidates[0].0)
+                        .filter(|own| **own != provider)
+                        .cloned(),
+                    api: facts.and_then(|facts| facts.api),
+                    dispatch,
+                    limits: self.limits[&provider],
+                    images_left_out,
+                    provider,
+                };
+                self.dispatch(candidate, attempt, messages, tool_choice, reply_limit)
                     .await
             }
             Command::BackOff(delay) => return Done::Rest(delay),
@@ -390,7 +403,7 @@ impl TurnDriver {
     async fn dispatch(
         &mut self,
         candidate: usize,
-        dispatch: usize,
+        attempt: crate::record::Attempt,
         mut messages: Vec<Message>,
         tool_choice: Option<ToolChoice>,
         reply_limit: Option<usize>,
@@ -442,7 +455,7 @@ impl TurnDriver {
             name,
             &correlation_id.to_string(),
             &agent_id.to_string(),
-            dispatch,
+            attempt.dispatch,
         );
 
         let mut noted = None;
@@ -465,15 +478,7 @@ impl TurnDriver {
             recorder
                 .round_started(
                     self.turn_id.to_string(),
-                    crate::record::Attempt {
-                        provider: name.to_string(),
-                        instead_of: Some(&self.candidates[0].0)
-                            .filter(|own| *own != name)
-                            .cloned(),
-                        api: facts.and_then(|facts| facts.api),
-                        dispatch,
-                        limits: self.limits[name],
-                    },
+                    attempt,
                     &request,
                     messages,
                     &self.origin,

@@ -10,6 +10,7 @@
 //! editor may empty the file before it writes it, or save by moving
 //! another file into its place, and neither of those moments is news.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -26,6 +27,13 @@ pub(crate) const LOOK_EVERY: Duration = Duration::from_secs(2);
 /// [`ConfigChanged`](super::ConfigChanged) for what was taken. A key of a
 /// price is given as the section, `["providers", NAME, "pricing"]`, as in
 /// the list of settings.
+///
+/// [`next_start`](Self::next_start) and [`held`](Self::held) are the whole
+/// of what waits now, from every edit since the runtime started, so a
+/// front end shows them in place of the ones it was told before. The event
+/// is broadcast too when an edit is taken back, when a file that could not
+/// be used is good again, and when a change made here settles something
+/// that waited. All three lists may then be empty.
 #[acton_message]
 #[non_exhaustive]
 pub struct ConfigReloaded {
@@ -205,6 +213,14 @@ pub(crate) struct Following {
     /// the run holds, so a value the run has of its own is not undone by
     /// an edit to another line.
     pub(crate) known: String,
+    /// The settings that were edited and count from the next start, by the
+    /// keys of the list.
+    pub(crate) next_start: Vec<Vec<String>>,
+    /// Those that were edited and are held.
+    pub(crate) held: Vec<HeldInFile>,
+    /// Whether the last that was said of the file is that it cannot be
+    /// used.
+    pub(crate) unusable: bool,
     /// The version that has been dealt with, and its stamp.
     settled: Version,
     stamp: Option<Stamp>,
@@ -225,6 +241,9 @@ impl Following {
         Self {
             every,
             known,
+            next_start: Vec::new(),
+            held: Vec::new(),
+            unusable: false,
             settled: start.version().unwrap_or(Version::Missing),
             stamp: start.stamp.clone(),
             pending: None,
@@ -242,6 +261,12 @@ impl Following {
             self.known = text;
         }
         self.pending = None;
+    }
+
+    /// The settings that were edited and are not in force.
+    pub(crate) fn outstanding(&self) -> BTreeSet<Vec<String>> {
+        let held = self.held.iter().map(|one| &one.key);
+        self.next_start.iter().chain(held).cloned().collect()
     }
 
     /// The stamp of a version there is no need to read again. None while

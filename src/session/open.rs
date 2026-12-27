@@ -22,18 +22,21 @@
 //! [`OpenChat::ask`] waits for several answers of the store, one after the
 //! other. Call it before there is an actor for the chat, not from a handler.
 
+use super::note;
+use super::row::{self, Row};
 use super::turn::Saved;
 use crate::config::conversation::ConversationSettings;
 use crate::memory::persistence::BUSY_WAIT;
 use crate::memory::{
-    ClaimSession, CreateSession, ListSessions, LoadConversationHistory, LoadSessionSettings,
-    NewProjectSession, OpenProjectSession, PersistenceError, ReleaseSession, ResolveSession,
-    SessionClaim, SessionInfo,
+    ClaimSession, CreateSession, ListSessions, LoadConversation, LoadConversationHistory,
+    LoadSessionSettings, LoadTurnNotes, NewProjectSession, OpenProjectSession, PersistenceError,
+    ReleaseSession, ResolveSession, SessionClaim, SessionInfo,
 };
 use crate::messages::Message;
 use crate::types::AgentId;
 use acton_reactive::prelude::*;
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How long the store gets to answer. A write waits up to [`BUSY_WAIT`] for
@@ -160,6 +163,27 @@ impl OpenedChat {
     #[must_use]
     pub fn saved(&self) -> Saved {
         Saved::all_of(&self.history).at(self.session.message_count)
+    }
+
+    /// The chat as a list to draw: everything `store` holds of it, with
+    /// what the notes of its turns say. Unlike
+    /// [`history`](Self::history), it has the messages that a summary
+    /// stands for.
+    ///
+    /// # Errors
+    ///
+    /// When the store does not answer or cannot read the chat. The chat
+    /// stays open.
+    pub async fn rows(&self, store: &ActorHandle) -> Result<Arc<[Row]>, OpenError> {
+        let conversation_id = self.session.conversation_id.clone();
+        let said = LoadConversation {
+            conversation_id: conversation_id.clone(),
+        };
+        let said = ask(store, "read the chat", said).await?.result?;
+        let notes = LoadTurnNotes { conversation_id };
+        let notes = ask(store, "read the chat's notes", notes).await?.result?;
+        let notes: Vec<_> = notes.iter().filter_map(note::read).collect();
+        Ok(row::rows(&said, &notes))
     }
 }
 

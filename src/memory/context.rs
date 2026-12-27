@@ -49,7 +49,8 @@ use std::sync::Arc;
 /// budget, ahead of the model's own turns: in a session the newest message is
 /// often "continue", and what it refers to is older. Where the turns around
 /// them are dropped they follow [`EARLIER_REQUESTS_NOTICE`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TruncationStrategy {
     /// Keep the most recent messages, drop oldest.
     ///

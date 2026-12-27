@@ -16,15 +16,16 @@ use std::sync::Arc;
 use acton_ai::approval::desk::{Answer, Answered, Approvals, DecidedBy, Question};
 use acton_ai::config::{ActonAIConfig, Caller, ChangeSettings, SettingChange, SettingsOutcome};
 use acton_ai::memory::{
-    CreateSession, DeleteSession, InitMemoryStore, MemoryStore, PersistenceConfig,
+    ContextWindow, ContextWindowConfig, CreateSession, DeleteSession, InitMemoryStore, MemoryStore,
+    PersistenceConfig,
 };
 use acton_ai::messages::LLMStreamToolResult;
 use acton_ai::policy::{Refused, ToolPolicy};
 use acton_ai::prelude::*;
 use acton_ai::record::{
-    KeepConversation, LetGo, ListRecords, ReadRecord, RecordKept, Recorded, RecordsConfig,
-    RecordsErrorKind, RecordsRemoved, RecordsRemover, RunRecord, SetupPart, TurnBegan, TurnEnding,
-    TurnOver, TurnRecorded, TurnRecords, WhenKept,
+    HistoryWindow, KeepConversation, LetGo, ListRecords, ReadRecord, RecordKept, Recorded,
+    RecordsConfig, RecordsErrorKind, RecordsRemoved, RecordsRemover, RunRecord, SetupPart,
+    TurnBegan, TurnEnding, TurnOver, TurnRecorded, TurnRecords, WhenKept,
 };
 use acton_ai::safe_defaults::SafeDefaults;
 use mock_llm::{MockServer, Round};
@@ -902,5 +903,44 @@ async fn a_record_names_the_conversations_provider_and_each_requests_own() {
     let last = record.rounds.last().expect("a request");
     assert_eq!(last.provider, "far");
     assert_eq!(last.instead_of, None);
+    ai.shutdown().await.expect("a clean shutdown");
+}
+
+/// A window given to one conversation decides what of its history is sent,
+/// so its records say so and its setup is another.
+#[tokio::test]
+async fn a_conversations_own_window_is_in_its_records() {
+    let near = MockServer::start(vec![Round::text("a"), Round::text("b"), Round::text("c")]).await;
+    let far = MockServer::start(vec![]).await;
+    let (gate, _begins) = Gate::new();
+    let ai = two_providers("records-own-window", &near, &far, &gate).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let records = TurnRecords::start(&ai, RecordsConfig::new(folder.path())).await;
+
+    let own = ContextWindow::new(ContextWindowConfig::with_max_tokens(4_096));
+    let cut = HistoryWindow::of(Some(&own));
+    let mut setups = Vec::new();
+    for (chat, expected) in [
+        (ai.conversation(), None),
+        (ai.conversation().context_window(own), Some(cut)),
+        (
+            ai.conversation().without_context_window(),
+            Some(HistoryWindow::Whole),
+        ),
+    ] {
+        let chat = chat.build().await;
+        keep(&records, &chat).await;
+        let (id, recorded) = turn(&records, &chat, "please").await;
+        let record = stored(&kept(&records, &chat, &id).await.result.expect("written"));
+        let limits = record.rounds[0].limits.expect("a request says its limits");
+        assert_eq!(limits.history, expected);
+        // Its requests are held to the provider's window all the same.
+        assert_eq!(limits.context_window_tokens, Some(32_768));
+        setups.push(recorded.receipt.setups[0].clone());
+    }
+    for own in &setups[1..] {
+        assert_eq!(own.changed_since(&setups[0]), [SetupPart::Limits]);
+    }
+    assert_ne!(setups[1].id(), setups[2].id());
     ai.shutdown().await.expect("a clean shutdown");
 }

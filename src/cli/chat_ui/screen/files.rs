@@ -15,6 +15,10 @@ use crate::cli::chat_ui::text::{count, truncate, width};
 use crate::mention::{Coverage, FileMatch, FilesFound, Looking, MatchKind, Pick, Picker, Put};
 use crate::shell;
 
+/// How many ticks may pass without a word from whoever lists the files before
+/// a key that waits for them goes to the message: about two seconds.
+const SILENT_TICKS: usize = 20;
+
 /// The most files the list shows.
 pub(crate) const FILES_SHOWN: usize = 8;
 
@@ -30,6 +34,10 @@ pub(super) struct FileList {
     tallest: usize,
     /// The key that picked before the files were here.
     waiting: Option<KeyEvent>,
+    /// How many ticks nothing has been heard for since it was pressed.
+    silent: usize,
+    /// Whether whoever lists the files said last that it still looks.
+    looking: bool,
 }
 
 impl FileList {
@@ -89,6 +97,8 @@ impl Screen {
 
     /// The files that match what was typed.
     pub(crate) fn files_found(&mut self, found: FilesFound, at: Instant) {
+        self.files.silent = 0;
+        self.files.looking = found.coverage == Coverage::Walking;
         match self.files.picker.found(self.composer.text(), found) {
             Some(Pick::Put(put)) => self.put_file(&put),
             // The key was the message's after all.
@@ -100,6 +110,25 @@ impl Screen {
             _ => {}
         }
         self.measure_files();
+    }
+
+    /// Lets a waiting key go to the message when nobody answers: whoever
+    /// lists the files says something at once, even while it still looks.
+    pub(super) fn files_tick(&mut self, at: Instant) -> bool {
+        if !self.files.picker.waits() || self.files.looking || !self.takes_text() {
+            return false;
+        }
+        self.files.silent += 1;
+        if self.files.silent < SILENT_TICKS {
+            return false;
+        }
+        let looking = self.files.picker.close();
+        self.tell_files(looking);
+        self.measure_files();
+        if let Some(key) = self.files.waiting.take() {
+            self.key(key, at);
+        }
+        true
     }
 
     /// A key while the list is open. Returns whether it was for the list.
@@ -123,7 +152,10 @@ impl Screen {
             KeyCode::Enter | KeyCode::Tab if plain => {
                 match self.files.picker.pick(self.composer.text()) {
                     Pick::Put(put) => self.put_file(&put),
-                    Pick::Waits => self.files.waiting = Some(key),
+                    Pick::Waits => {
+                        self.files.waiting = Some(key);
+                        self.files.silent = 0;
+                    }
                     // The name is whole, or nothing is called that. The key
                     // is the message's.
                     _ => return false,
@@ -478,5 +510,35 @@ mod tests {
         assert!(shown.len() < 9, "{shown:?}");
         assert!(shown.contains(&"  › m7".to_string()), "{shown:?}");
         assert!(shown.iter().any(|row| row.starts_with("› @m")), "{shown:?}");
+    }
+    #[test]
+    fn a_key_that_nobody_answers_goes_to_the_message() {
+        let mut screen = screen();
+        write(&mut screen, "read @ma");
+        press(&mut screen, KeyCode::Enter);
+        for _ in 1..SILENT_TICKS {
+            screen.tick(Instant::now());
+        }
+        let submitted = |screen: &mut Screen| {
+            let effects = screen.take_effects().into_iter();
+            effects
+                .filter(|effect| matches!(effect, Effect::Submit(text) if text == "read @ma"))
+                .count()
+        };
+        assert_eq!(submitted(&mut screen), 0);
+
+        screen.tick(Instant::now());
+        assert_eq!(submitted(&mut screen), 1);
+
+        // A large folder takes its time, and that is an answer.
+        write(&mut screen, "read @ma");
+        let mut walking = files("ma", &[]);
+        walking.coverage = Coverage::Walking;
+        found(&mut screen, walking);
+        press(&mut screen, KeyCode::Enter);
+        for _ in 0..2 * SILENT_TICKS {
+            screen.tick(Instant::now());
+        }
+        assert_eq!(submitted(&mut screen), 0);
     }
 }

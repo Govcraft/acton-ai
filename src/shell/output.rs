@@ -73,8 +73,8 @@ impl OutputLine {
     }
 
     /// A line with no look of its own.
-    #[cfg(test)]
-    pub(super) fn plain(text: impl Into<String>) -> Self {
+    #[must_use]
+    pub fn plain(text: impl Into<String>) -> Self {
         let mut line = Self::default();
         line.push(Paint::default(), text.into());
         line
