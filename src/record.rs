@@ -112,6 +112,11 @@ impl ActonAI {
             let changed = actor.model.changed();
             Reply::pending(async move { tell(changed).await })
         });
+        recording.mutate_on::<RoundSent>(|actor, ctx| {
+            actor.model.round_sent(ctx.message());
+            let changed = actor.model.changed();
+            Reply::pending(async move { tell(changed).await })
+        });
         recording.mutate_on::<RoundFinished>(|actor, ctx| {
             actor.model.round_finished(ctx.message());
             let changed = actor.model.changed();
@@ -197,13 +202,14 @@ impl RunRecorder {
         record
     }
 
-    /// Notes a request the loop is about to send.
+    /// Notes a request the loop is about to send, with the `messages` that
+    /// the provider's configured model is sent of it.
     pub(crate) async fn round_started(
         &self,
         turn_id: String,
-        provider: String,
-        dispatch: usize,
+        attempt: Attempt,
         request: &LLMRequest,
+        messages: Vec<Message>,
         origin: &Origin,
         sampling: Option<SamplingParams>,
     ) {
@@ -212,26 +218,31 @@ impl RunRecorder {
                 turn_id,
                 agent: origin.agent.clone(),
                 delegated_by: origin.delegated_by().map(ToString::to_string),
-                provider,
-                dispatch,
+                provider: attempt.provider,
+                dispatch: attempt.dispatch,
                 correlation_id: request.correlation_id.to_string(),
-                // Reasoning that goes back to a provider is part of what it
-                // is sent. The items only that provider reads are counted.
-                messages: request
-                    .messages
-                    .iter()
-                    .cloned()
-                    .map(|mut message| {
-                        message.reasoning_state = message
-                            .reasoning_state
-                            .as_ref()
-                            .map(acton_llm::ReasoningState::for_record);
-                        message
-                    })
-                    .collect(),
+                messages: for_record(messages),
                 tools: request.tools.clone().unwrap_or_default(),
                 sampling,
                 tool_choice: request.tool_choice.clone(),
+            })
+            .await;
+    }
+
+    /// Notes the model a request goes to, as the provider sends it, and what
+    /// that model is sent when it is not what
+    /// [`round_started`](Self::round_started) noted.
+    pub(crate) async fn round_sent(
+        &self,
+        correlation_id: String,
+        model: String,
+        messages: Option<Vec<Message>>,
+    ) {
+        self.actor
+            .send(RoundSent {
+                correlation_id,
+                model,
+                messages: messages.map(for_record),
             })
             .await;
     }
@@ -250,6 +261,36 @@ impl RunRecorder {
     pub(crate) async fn tool_call_finished(&self, finished: ToolCallFinished) {
         self.actor.send(finished).await;
     }
+}
+
+/// Where a request goes, and which try of its turn it is.
+pub(crate) struct Attempt {
+    /// The configured name of the provider.
+    pub(crate) provider: String,
+    /// Its number within the turn, counting retries and failovers.
+    pub(crate) dispatch: usize,
+}
+
+/// Messages as a record keeps them. Reasoning that goes back to a provider
+/// is part of what it is sent. The items only that provider reads are
+/// counted.
+fn for_record(mut messages: Vec<Message>) -> Vec<Message> {
+    for message in &mut messages {
+        message.reasoning_state = message
+            .reasoning_state
+            .as_ref()
+            .map(acton_llm::ReasoningState::for_record);
+    }
+    messages
+}
+
+/// A request goes out to a model.
+#[acton_message]
+struct RoundSent {
+    correlation_id: String,
+    model: String,
+    /// What the model is sent, when it is not what was noted already.
+    messages: Option<Vec<Message>>,
 }
 
 /// A request is about to be sent.
@@ -294,8 +335,10 @@ pub(crate) enum ContextNote {
 pub(crate) struct RoundFinished {
     pub(crate) correlation_id: String,
     pub(crate) elapsed: Duration,
-    /// The model that answered, or the configured one when none did.
-    pub(crate) model: String,
+    /// The model that answered, when the provider said which.
+    pub(crate) served_by: Option<String>,
+    /// The model the provider is configured with.
+    pub(crate) configured_model: String,
     pub(crate) end: RoundEnd,
 }
 
@@ -434,16 +477,7 @@ impl Recording {
 
     fn round_started(&mut self, started: &RoundStarted) {
         let context = self.contexts.remove(&started.turn_id).unwrap_or_default();
-        let carried = context
-            .iter()
-            .zip(&started.messages)
-            .take_while(|(before, now)| before == now)
-            .count();
-        // The request extends the last one, or it replaces it: a history that
-        // compaction rewrote shares a prefix with the old one and nothing
-        // more, and recording that prefix as "carried" would suggest the rest
-        // was still there.
-        let carried = if carried == context.len() { carried } else { 0 };
+        let carried = carried_from(&context, &started.messages);
         let added = started.messages[carried..].to_vec();
         self.contexts
             .insert(started.turn_id.clone(), started.messages.clone());
@@ -483,6 +517,27 @@ impl Recording {
         });
     }
 
+    fn round_sent(&mut self, sent: &RoundSent) {
+        let Some(index) = self
+            .rounds
+            .iter()
+            .rposition(|round| round.correlation_id == sent.correlation_id)
+        else {
+            return;
+        };
+        self.rounds[index].model.clone_from(&sent.model);
+        let Some(messages) = &sent.messages else {
+            return;
+        };
+        let turn_id = self.rounds[index].turn_id.clone();
+        let before = messages_carried_by(&self.rounds[..index], &turn_id);
+        let carried = carried_from(&before, messages);
+        let round = &mut self.rounds[index];
+        round.messages_carried = carried;
+        round.messages_added = messages[carried..].to_vec();
+        self.contexts.insert(turn_id, messages.clone());
+    }
+
     fn round_finished(&mut self, finished: &RoundFinished) {
         let Some(round) = self
             .rounds
@@ -493,7 +548,11 @@ impl Recording {
             return;
         };
         round.duration_ms = millis(finished.elapsed);
-        round.model.clone_from(&finished.model);
+        if let Some(model) = &finished.served_by {
+            round.model.clone_from(model);
+        } else if round.model.is_empty() {
+            round.model.clone_from(&finished.configured_model);
+        }
         match &finished.end {
             RoundEnd::Answered {
                 text,
@@ -609,6 +668,34 @@ impl Recording {
     }
 }
 
+/// How many messages of `before` a request carries on with.
+///
+/// The request extends the last one, or it replaces it: a history that
+/// compaction rewrote shares a prefix with the old one and nothing more, and
+/// recording that prefix as "carried" would suggest the rest was still
+/// there.
+fn carried_from(before: &[Message], now: &[Message]) -> usize {
+    if now.starts_with(before) {
+        before.len()
+    } else {
+        0
+    }
+}
+
+/// The messages the last request of a turn carried, rebuilt from all the
+/// turn's requests. Empty when it has made none.
+///
+/// Each turn carries its own messages forward, and the requests of a
+/// delegated turn sit between those of the turn that waits for it.
+fn messages_carried_by(rounds: &[RoundRecord], turn_id: &str) -> Vec<Message> {
+    let mut context: Vec<Message> = Vec::new();
+    for round in rounds.iter().filter(|round| round.turn_id == turn_id) {
+        context.truncate(round.messages_carried);
+        context.extend(round.messages_added.iter().cloned());
+    }
+    context
+}
+
 /// Everything a run did, in the order it did it.
 ///
 /// Serializes to plain JSON. See the [module documentation](self) for what
@@ -677,16 +764,8 @@ impl RunRecord {
     /// before it. `None` when there is no such round.
     #[must_use]
     pub fn request_messages(&self, index: usize) -> Option<Vec<Message>> {
-        let turn = &self.rounds.get(index)?.turn_id;
-        let mut context: Vec<Message> = Vec::new();
-        // Each turn carries its own messages forward, and the requests of a
-        // delegated turn sit between those of the turn that waits for it.
-        let same_turn = |round: &&RoundRecord| round.turn_id == *turn;
-        for round in self.rounds.get(..=index)?.iter().filter(same_turn) {
-            context.truncate(round.messages_carried);
-            context.extend(round.messages_added.iter().cloned());
-        }
-        Some(context)
+        let turn_id = &self.rounds.get(index)?.turn_id;
+        Some(messages_carried_by(&self.rounds[..=index], turn_id))
     }
 }
 
@@ -711,8 +790,9 @@ pub struct RoundRecord {
     pub correlation_id: String,
     /// The configured provider name the request went to.
     pub provider: String,
-    /// The model that answered, which a fallback may have changed from the
-    /// configured one.
+    /// The model the request went to, which a rate limit may have changed
+    /// from the configured one to the provider's fallback. Empty while the
+    /// request waits its turn.
     pub model: String,
     /// The request's number within its turn, counting retries and failovers.
     pub dispatch: usize,
@@ -928,7 +1008,8 @@ mod tests {
             self.round_finished(&RoundFinished {
                 correlation_id: correlation_id.to_string(),
                 elapsed: Duration::from_millis(5),
-                model: "m".to_string(),
+                served_by: Some("m".to_string()),
+                configured_model: String::new(),
                 end: RoundEnd::Answered {
                     text: text.to_string(),
                     tool_calls: Vec::new(),
@@ -1069,7 +1150,8 @@ mod tests {
         recording.round_finished(&RoundFinished {
             correlation_id: one,
             elapsed: Duration::from_millis(1),
-            model: "m".to_string(),
+            served_by: Some("m".to_string()),
+            configured_model: String::new(),
             end: RoundEnd::Failed {
                 error: "connection reset".to_string(),
             },
