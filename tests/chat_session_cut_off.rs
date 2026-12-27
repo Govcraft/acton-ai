@@ -6,6 +6,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use acton_ai::approval::desk::{ApprovalRules, Approvals, Guard};
+use acton_ai::config::{ActonAIConfig, ApprovalMode};
 use acton_ai::llm::{ClientRequest, LLMClient, LLMClientResponse, LLMError, ProviderConfig};
 use acton_ai::memory::persistence::connect;
 use acton_ai::memory::{
@@ -14,12 +16,15 @@ use acton_ai::memory::{
 };
 use acton_ai::messages::{Message, MessageRole, StopReason, ToolCall};
 use acton_ai::prelude::*;
+use acton_ai::safe_defaults::SafeDefaults;
+use acton_ai::session::asked::GuardChat;
 use acton_ai::session::chat::{Stop, Submit, TryAgain, CLOSE_LIMIT};
 use acton_ai::session::note::{Consent, Ending};
 use acton_ai::session::open::{OpenChat, OpenErrorKind, OpenedChat};
 use acton_ai::session::row::{Answer, Question, Row, What};
 use acton_ai::session::sessions::{OpenSession, Session, Sessions};
 use acton_ai::session::view::{Retry, View};
+use acton_ai::tools::present_plan::PLAN_NOTE;
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -36,6 +41,9 @@ const HOST: &str = "models.example.com";
 /// ask.
 const PLACE: &str = "ACTON_AI_TEST_CUT_OFF_PLACE";
 const ASKS: &str = "ACTON_AI_TEST_CUT_OFF_ASKS";
+
+/// Tells it, when it is there, to hold the chat to a plan first.
+const PLANS: &str = "ACTON_AI_TEST_CUT_OFF_PLANS";
 
 /// What the program that is to be killed says once the store has something.
 const SAVED: &str = "the store has: ";
@@ -116,12 +124,18 @@ struct App {
 
 impl App {
     async fn start(folder: &Path, first: First) -> Self {
+        acton_ai::tools::sandbox::process::runner::run_if_sandbox_child();
         let (asks, asked) = mpsc::unbounded_channel();
         let mut provider =
             ProviderConfig::custom("a-model").with_base_url(format!("https://{HOST}"));
         provider.api_key = KEY.to_string();
+        // Nobody is asked, and a chat can still be held to a plan.
+        let approvals = Approvals::new(ApprovalRules::new(ApprovalMode::Auto));
+        let defaults = SafeDefaults::new(folder).ask_through(&approvals);
         let ai = ActonAI::builder()
             .app_name("chat-session-cut-off")
+            .with_safe_defaults(ActonAIConfig::default(), defaults)
+            .expect("the defaults apply")
             .provider_client("far", provider, std::sync::Arc::new(Model { asked: asks }))
             .launch()
             .await
@@ -284,6 +298,12 @@ async fn say(session: &Session, text: &str) {
     tell(session, Submit::new(Question::new(text))).await;
 }
 
+async fn plan_first(session: &Session) {
+    let chat = session.running().await.expect("it runs");
+    let guarded = chat.ask(GuardChat(Guard::PlanFirst)).await;
+    assert!(guarded.expect("it answers").held);
+}
+
 async fn once(session: &Session, wanted: impl Fn(&View) -> bool + Sync) -> View {
     let mut watch = session.watch();
     let seen = timeout(PATIENCE, watch.wait_for(|view| wanted(view))).await;
@@ -316,6 +336,9 @@ async fn the_program_that_is_killed() {
     };
     let mut app = App::start(Path::new(&place), First::Kept).await;
     let session = app.open().await;
+    if std::env::var_os(PLANS).is_some() {
+        plan_first(&session).await;
+    }
     say(&session, &asks).await;
     // It is killed long before it gives up.
     while let Ok(Some(note)) = timeout(PATIENCE, app.saved.recv()).await {
@@ -328,11 +351,17 @@ async fn the_program_that_is_killed() {
 /// Has another program ask this in the chat of `folder`, and kills it once
 /// the store has a note with `wanted` in it.
 fn cut_off(folder: &Path, asks: &str, wanted: &str) {
+    cut_off_with(folder, asks, wanted, &[]);
+}
+
+/// The same, with these variables in its environment too.
+fn cut_off_with(folder: &Path, asks: &str, wanted: &str, variables: &[(&str, &str)]) {
     let this = std::env::current_exe().expect("this program");
     let mut program = Command::new(this)
         .args(["the_program_that_is_killed", "--exact", "--nocapture"])
         .env(PLACE, folder)
         .env(ASKS, asks)
+        .envs(variables.iter().copied())
         .stdout(Stdio::piped())
         .spawn()
         .expect("a process");
@@ -403,6 +432,44 @@ async fn a_chat_that_was_cut_off_before_a_word_comes_back_with_the_message() {
         "{said}"
     );
     app.close(session).await;
+}
+
+/// What the model hears of the plan goes in ahead of the question, and both
+/// are saved with the turn's beginning.
+#[tokio::test]
+async fn a_chat_held_to_a_plan_comes_back_with_the_note_before_the_message() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let mut app = App::start(folder.path(), First::Kept).await;
+    cut_off_with(folder.path(), "wait", "cut_off", &[(PLANS, "1")]);
+
+    let opened = app.opened().await;
+    assert_eq!(opened.unsaved, 0);
+    let session = app.session(&opened).await;
+    let view = session.view();
+    let [note, question, cut] = &*view.rows else {
+        panic!("a note, a question and an answer: {:#?}", view.rows);
+    };
+    assert!(matches!(&note.what, What::Noted(told) if **told == *PLAN_NOTE));
+    assert!(matches!(&question.what, What::Question(asked) if &*asked.text == "wait"));
+    assert_eq!(answer(cut).ending, Ending::CutOff);
+    assert_eq!(view.retry(), Some(Retry::TryAgain));
+
+    // Another message finds both where they were, once.
+    say(&session, "hello").await;
+    let view = at_rest(&session, 5).await;
+    assert_eq!(&*answer(&view.rows[4]).text, "That was hello.");
+    let request = app.last_request();
+    assert_eq!(request.len(), 1, "{request:?}");
+    let said = &request[0].1;
+    let place = |wanted: &str| {
+        assert_eq!(said.matches(wanted).count(), 1, "{wanted}: {said}");
+        said.find(wanted)
+    };
+    let places = [PLAN_NOTE, "\nwait", "because the program ended", "\nhello"].map(place);
+    assert!(places.is_sorted(), "{said}");
+    app.close(session).await;
+    let rows = app.opened().await.rows(&app.store).await;
+    assert_eq!(rows.expect("it is read").len(), 5);
 }
 
 #[tokio::test]

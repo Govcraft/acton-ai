@@ -46,6 +46,8 @@ struct Place {
     server: MockServer,
     /// Lets the tool `look` return, once each time.
     look: Arc<Notify>,
+    /// Hears of each call of `look` that runs.
+    looks: Arc<Notify>,
     _dir: tempfile::TempDir,
 }
 
@@ -69,6 +71,7 @@ impl Place {
             sessions,
             server,
             look: Arc::default(),
+            looks: Arc::default(),
             _dir: dir,
         }
     }
@@ -80,12 +83,13 @@ impl Place {
             .ask(&self.store)
             .await
             .expect("it opens");
-        let look = Arc::clone(&self.look);
+        let (look, looks) = (Arc::clone(&self.look), Arc::clone(&self.looks));
         let conversation = opened
             .conversation(&self.ai)
             .with_tool(look_definition(), move |_| {
-                let look = Arc::clone(&look);
+                let (look, looks) = (Arc::clone(&look), Arc::clone(&looks));
                 async move {
+                    looks.notify_one();
                     look.notified().await;
                     Ok(json!("seen"))
                 }
@@ -1041,6 +1045,9 @@ async fn the_model_is_told_that_the_person_stopped_its_tool() {
         turn.is_some_and(|turn| turn.step == Step::Working)
     };
     let row = once(&session, works).await.turn.expect("it runs").row;
+    // The turn works from the model's call on, and the tool begins later.
+    let looks = timeout(PATIENCE, place.looks.notified()).await;
+    looks.expect("the tool runs");
     chat(&session).await.send(Stop { row }).await;
     once(&session, |view| at_rest(view) && view.rows.len() == 2).await;
 
