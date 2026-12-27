@@ -9,9 +9,10 @@ use std::time::Duration;
 use acton_ai::input::Goes;
 use acton_ai::kept_files::{KeepFilesOf, KeepTurnFiles, KeptFiles, KeptFilesConfig, ListChanges};
 use acton_ai::memory::{
-    InitMemoryStore, MemoryStore, PersistenceConfig, PersistenceError, PersistenceErrorKind,
-    ReleaseSession, SaveSessionTurn, SessionTurnSaved,
+    InitMemoryStore, LoadConversation, MemoryStore, PersistenceConfig, PersistenceError,
+    PersistenceErrorKind, ReleaseSession, SaveSessionTurn, SessionTurn, SessionTurnSaved,
 };
+use acton_ai::messages::{Content, ContentPart, Image, Message, MessageRole};
 use acton_ai::prelude::*;
 use acton_ai::session::chat::{Clear, Pause, Resume, Stop, Submit, TryAgain, CLOSE_LIMIT};
 use acton_ai::session::note::Ending;
@@ -202,6 +203,58 @@ async fn a_stopped_answer_is_kept_and_its_question_is_tried_again_in_place() {
 
     close(&session).await;
     assert_eq!(read(&place.open().await.view().rows), said);
+}
+
+#[tokio::test]
+async fn images_go_before_the_words_and_an_older_question_is_known_again_the_other_way_round() {
+    let place = Place::new(vec![Round::text("Two bars."), Round::text("Red.")]).await;
+    let image = Image::from_bytes("image/png", b"not looked at");
+    let opened = OpenChat::named("main").or_create().ask(&place.store).await;
+    let conversation = opened.expect("it opens").session.conversation_id;
+    // As it was saved when the words went first, by a turn that failed.
+    let older = Message::user(Content::from("what is this?").image(image.clone()));
+    let turn = SessionTurn::new(
+        "main",
+        conversation.clone(),
+        vec![older.clone()],
+        Vec::new(),
+    );
+    let saved = place.store.ask(SaveSessionTurn { turn }).await;
+    saved.expect("it answers").result.expect("it is saved");
+    let name = "main".to_string();
+    place.store.send(ReleaseSession { name }).await;
+
+    let session = place.open().await;
+    assert_eq!(session.view().retry(), Some(Retry::TryAgain));
+    chat(&session).await.send(TryAgain).await;
+    once(&session, |view| view.last_turn.is_some() && at_rest(view)).await;
+    let color = Question::new("which color?").with_images([image]);
+    let submitted = chat(&session).await.ask(Submit::new(color)).await;
+    assert_eq!(submitted.expect("it answers").refused, None);
+    once(&session, |view| {
+        read(&view.rows)
+            .last()
+            .is_some_and(|row| row.ends_with("Red."))
+            && at_rest(view)
+    })
+    .await;
+    close(&session).await;
+
+    let store = &place.store;
+    let held = store
+        .ask(LoadConversation {
+            conversation_id: conversation,
+        })
+        .await;
+    let held = held.expect("it answers").result.expect("it is read");
+    let asked: Vec<_> = held
+        .iter()
+        .filter(|held| held.role == MessageRole::User)
+        .collect();
+    assert_eq!(asked.len(), 2, "one of them was asked twice: {asked:?}");
+    assert_eq!(asked[0].content, older.content);
+    let last = asked[1].content.parts().last();
+    assert_eq!(last, Some(&ContentPart::Text("which color?".to_string())));
 }
 
 #[tokio::test]

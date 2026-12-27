@@ -147,11 +147,21 @@ impl Question {
         self
     }
 
-    /// The question as a message holds it: the words, then the images.
+    /// The question as a message holds it: the images, then the words. A
+    /// model reads the question knowing what it is about.
     #[must_use]
     pub fn content(&self) -> Content {
-        let words = Content::new().text(&*self.text);
-        self.images.iter().cloned().fold(words, Content::image)
+        let images = self.images.iter().cloned();
+        images
+            .fold(Content::new(), Content::image)
+            .text(&*self.text)
+    }
+
+    /// The question as it already stands in `history`, where another
+    /// application may have put its words before its images.
+    pub(super) fn as_it_stands(&self, history: &[Message]) -> Option<Content> {
+        let mut held = history.iter().rev().map(|message| &message.content);
+        held.find(|content| Self::from(*content) == *self).cloned()
     }
 
     /// Why one of its images cannot be sent to any model.
