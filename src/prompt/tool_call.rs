@@ -26,7 +26,7 @@ use crate::policy::{Decider, DenialReason, GateOutcome, ToolPolicy, TurnCounts};
 use crate::stream::ExecutedToolCall;
 use crate::telemetry::metrics;
 use crate::telemetry::spans::{ToolSpan, TurnSpan};
-use crate::tools::{MayChange, ToolError};
+use crate::tools::{MayChange, PersonSaid, ToolError};
 use crate::types::{ConversationId, CorrelationId, TaskId, TurnId};
 use acton_reactive::prelude::*;
 use futures::future::BoxFuture;
@@ -1250,6 +1250,7 @@ impl ToolStep {
             crate::record::ToolDecision::Refused,
             decided_by,
             crate::record::ToolResult::Error(reason.to_string()),
+            None,
         )
         .await;
 
@@ -1365,14 +1366,27 @@ impl ToolStep {
             .as_ref()
             .ok()
             .map(|value| u64::try_from(value.to_string().len()).unwrap_or(u64::MAX));
+        // The policy let the call ask. Whether anything came of it was the
+        // person's to say.
+        let said = match (&self.tool, &result) {
+            (Some(tool), Ok(value)) => tool.executor.person_said(value),
+            _ => None,
+        };
+        let decision = match said {
+            Some(PersonSaid::No { .. } | PersonSaid::Nothing) => {
+                crate::record::ToolDecision::Refused
+            }
+            Some(PersonSaid::Yes) | None => crate::record::ToolDecision::Approved,
+        };
         self.note(
             arguments.as_ref(),
-            crate::record::ToolDecision::Approved,
+            decision,
             decided_by,
             match &result {
                 Ok(value) => crate::record::ToolResult::Ok(value.clone()),
                 Err(error) => crate::record::ToolResult::Error(error.to_string()),
             },
+            said,
         )
         .await;
         self.record(
@@ -1415,6 +1429,7 @@ impl ToolStep {
             crate::record::ToolDecision::Refused,
             Decider::Settlement,
             crate::record::ToolResult::Error(feedback.to_string()),
+            None,
         )
         .await;
         self.record(
@@ -1438,6 +1453,7 @@ impl ToolStep {
         decision: crate::record::ToolDecision,
         decided_by: Decider,
         result: crate::record::ToolResult,
+        said: Option<PersonSaid>,
     ) {
         let Some(recorder) = &self.recorder else {
             return;
@@ -1454,6 +1470,7 @@ impl ToolStep {
                 decided_by: decided_by.to_string(),
                 elapsed: self.started.elapsed(),
                 result,
+                said,
             })
             .await;
     }

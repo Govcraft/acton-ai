@@ -76,6 +76,7 @@ use crate::messages::{
     LLMRequest, Message, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
 use crate::prompt::Origin;
+use crate::tools::PersonSaid;
 use acton_reactive::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -414,6 +415,8 @@ pub(crate) struct ToolCallFinished {
     pub(crate) decided_by: String,
     pub(crate) elapsed: Duration,
     pub(crate) result: ToolResult,
+    /// What the person said, when the tool itself asked them.
+    pub(crate) said: Option<PersonSaid>,
 }
 
 /// The record as it stands after a change. Sent to the actor a recorder
@@ -641,6 +644,12 @@ impl Recording {
         let started_at = chrono::Utc::now()
             - chrono::Duration::from_std(finished.elapsed)
                 .unwrap_or_else(|_| chrono::Duration::zero());
+        let (answered, words) = match finished.said.clone() {
+            Some(PersonSaid::Yes) => (Some(DecidedBy::Person), None),
+            Some(PersonSaid::No { words }) => (Some(DecidedBy::Declined), words),
+            Some(PersonSaid::Nothing) => (Some(DecidedBy::Unanswered), None),
+            None => (None, None),
+        };
         self.tool_calls.push(ToolCallRecord {
             turn_id: finished.turn_id.clone(),
             agent: finished.agent.clone(),
@@ -655,8 +664,8 @@ impl Recording {
                 .filter(|run| *run != finished.call.arguments),
             decision: finished.decision,
             decided_by: finished.decided_by.clone(),
-            answered: None,
-            words: None,
+            answered,
+            words,
             started_at: timestamp(started_at),
             duration_ms: millis(finished.elapsed),
             result: finished.result.clone(),
@@ -1083,7 +1092,8 @@ fn is_zero(number: &u64) -> bool {
 pub enum ToolDecision {
     /// The call ran.
     Approved,
-    /// The call was stopped before it ran.
+    /// The call was stopped before it ran, or it was a question to the
+    /// person, as a proposed setting is, and they did not say yes.
     Refused,
 }
 
@@ -1128,11 +1138,13 @@ pub struct ToolCallRecord {
     pub decided_by: String,
     /// Who that was, where `decided_by` cannot say: a person, the approval
     /// mode or a tool approved in writing all are `callback` there. Kept by
-    /// [`TurnRecords`], and absent from a record made without it.
+    /// [`TurnRecords`], and absent from a record made without it, except for
+    /// a call that was itself a question to the person: their answer to
+    /// that is in every record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered: Option<DecidedBy>,
-    /// What the person said with their no, in their own words. Kept by
-    /// [`TurnRecords`], and only with a no.
+    /// What the person said with their no, in their own words. Kept where
+    /// [`answered`](Self::answered) is, and only with a no.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub words: Option<String>,
     /// When the call was taken up, approval included.
@@ -1397,6 +1409,7 @@ mod tests {
                 decided_by: "callback".to_string(),
                 elapsed: Duration::from_millis(40),
                 result: ToolResult::Ok(serde_json::json!({ "exit_code": 0 })),
+                said: None,
             });
         }
 

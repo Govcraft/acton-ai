@@ -59,7 +59,7 @@ use crate::llm::ReasoningEffort;
 use crate::messages::ToolDefinition;
 use crate::providers::ProviderLocation;
 use crate::secrets::SecretSource;
-use crate::tools::{ToolError, ToolExecutionFuture, ToolExecutorTrait};
+use crate::tools::{PersonSaid, ToolError, ToolExecutionFuture, ToolExecutorTrait};
 use crate::types::ProposalId;
 
 mod parts;
@@ -88,6 +88,9 @@ const SAID_BACK_MAX_CHARS: usize = 120;
 pub(crate) const DECLINED: &str = "The person said no. Nothing changed. Do not propose this \
                                    again unless they ask for it. Tell them that they said no \
                                    and nothing changed, not that it could not be changed.";
+
+/// What stands between [`DECLINED`] and the person's own words.
+const THEY_WROTE: &str = " They wrote: ";
 
 /// What a model is told when it proposes again what was just declined.
 pub(crate) const DECLINED_ALREADY: &str = "The person said no to this change a moment ago, so \
@@ -1058,6 +1061,26 @@ impl ToolExecutorTrait for Executor {
     fn waits_for_person(&self, args: &Value) -> bool {
         proposal_in(args).is_some()
     }
+
+    fn person_said(&self, result: &Value) -> Option<PersonSaid> {
+        said_in(result)
+    }
+}
+
+/// What the person said to a proposal, from what the model was told of it.
+/// `None` when they were not asked, or agreed to what could not be done.
+fn said_in(result: &Value) -> Option<PersonSaid> {
+    let answer = result.get("answer")?.as_str()?;
+    if result.get("changed") == Some(&Value::Bool(true)) {
+        return Some(PersonSaid::Yes);
+    }
+    if answer == WITHDRAWN {
+        return Some(PersonSaid::Nothing);
+    }
+    let words = answer.strip_prefix(DECLINED)?.strip_prefix(THEY_WROTE);
+    Some(PersonSaid::No {
+        words: words.map(ToString::to_string),
+    })
 }
 
 /// The proposal a call carries, when it carries one: the setting, the
@@ -1583,7 +1606,7 @@ fn handlers(builder: &mut ManagedActor<Idle, SettingProposals>) {
                 let secrets = actor.model.secrets.clone();
                 actor.handle().tracker().spawn(async move {
                     let answer = match said(&words, &secrets.now().await) {
-                        Some(words) => format!("{DECLINED} They wrote: {words}"),
+                        Some(words) => format!("{DECLINED}{THEY_WROTE}{words}"),
                         None => DECLINED.to_string(),
                     };
                     open.reply.send(Proposed::unchanged(answer)).await;
