@@ -1,0 +1,207 @@
+//! One message to a saved chat, answered on the way out: `chat -m`, and a
+//! message on standard input.
+//!
+//! The library's [`ChatSession`](crate::session::chat::ChatSession) asks,
+//! saves and records. Here is what only the command knows: what is written
+//! to which stream, and which error ends the program.
+
+use super::ChatResponse;
+use crate::cli::chat_changes::ChatChanges;
+use crate::cli::chat_records::ChatRecords;
+use crate::cli::error::{CliError, CliErrorKind};
+use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
+use crate::config::conversation::ConversationSettings;
+use crate::conversation::Conversation;
+use crate::facade::ActonAI;
+use crate::memory::MemoryTold;
+use crate::session::chat::{Submit, TryAgain, CLOSE_LIMIT};
+use crate::session::open::OpenedChat;
+use crate::session::row::{Question, Row, What};
+use crate::session::rules::Refusal;
+use crate::session::sessions::{OpenSession, Session, Sessions};
+use crate::session::view::{EndedTurn, Retry, View, Without};
+use acton_reactive::prelude::{ActorHandle, ActorHandleInterface as _};
+use std::sync::Arc;
+
+/// The chat a message goes to.
+pub(super) struct Chat<'a> {
+    pub(super) ai: &'a ActonAI,
+    pub(super) store: &'a ActorHandle,
+    pub(super) opened: &'a OpenedChat,
+    /// Built with the chat's own prompt and the project's instructions.
+    pub(super) conversation: &'a Conversation,
+    /// The files those instructions were read from.
+    pub(super) sources: Vec<crate::audit::ContextSource>,
+    pub(super) settings: ConversationSettings,
+    pub(super) memory: Option<(ActorHandle, MemoryTold)>,
+    pub(super) changes: Option<ChatChanges>,
+    pub(super) records: Option<ChatRecords>,
+}
+
+impl Chat<'_> {
+    /// Sends `asked`, writes the answer, and closes the chat.
+    ///
+    /// The answer is written once it is saved, and before the last of its
+    /// record is, which can wait on a slow disk.
+    ///
+    /// # Errors
+    ///
+    /// The turn's own error first. Then that its work could not be saved,
+    /// or that the answer could not be written.
+    pub(super) async fn answer(
+        self,
+        asked: Question,
+        output: &OutputWriter,
+    ) -> Result<(), CliError> {
+        let session = self.open().await?;
+        let ended = ask(&session, asked).await;
+        let written = match &ended {
+            Ok((last, view)) => self.write(last, view, output),
+            Err(_) => Ok(()),
+        };
+        if let Ok((last, view)) = &ended {
+            // Nothing about the record fails the command.
+            let said = match &self.records {
+                Some(records) => about_the_record(records, last, view).await,
+                None => None,
+            };
+            if let Some(said) = said.filter(|_| !output.is_quiet()) {
+                let _ = output.status(&said);
+            }
+        }
+        session.close(CLOSE_LIMIT).await;
+        let (last, _) = ended?;
+        // A failed turn ends the command with its own error.
+        if let Err(error) = &last.result {
+            return Err(error.clone().into());
+        }
+        written
+    }
+
+    async fn open(&self) -> Result<Session, CliError> {
+        let rows = crate::cli::chat_session::rows(self.opened, self.store).await?;
+        let sessions = Sessions::start(self.ai).await;
+        let mut open = OpenSession::new(self.ai, self.conversation)
+            .saved_as(self.opened, self.store)
+            .with_rows(rows)
+            .with_settings(self.settings.clone())
+            .with_sources(self.sources.clone())
+            // Nobody may see that the answer is about less than was sent.
+            .needing_every_image();
+        if let Some((memory, told)) = &self.memory {
+            open = open.with_memory(memory, told.clone());
+        }
+        if let Some(changes) = &self.changes {
+            open = open.keeping_files(changes.handle());
+        }
+        if let Some(records) = &self.records {
+            open = open.with_records(records.handle());
+        }
+        let opened = open.ask(&sessions).await;
+        opened.map_err(|error| CliError::request(error.to_string()))
+    }
+
+    /// Writes the answer. That it could not be saved comes before it: a
+    /// script that reads an answer can count on the chat holding it.
+    fn write(&self, last: &EndedTurn, view: &View, output: &OutputWriter) -> Result<(), CliError> {
+        let unsaved = view.unsaved.why.as_deref();
+        match &last.result {
+            Ok(response) => {
+                if let Some(why) = unsaved {
+                    return Err(not_saved(why));
+                }
+                let written = match output.mode() {
+                    OutputMode::Json => output.write_json(&ChatResponse {
+                        metadata: ResponseMetadata::from(response),
+                        session: self.opened.session.name.clone(),
+                        role: "assistant".to_string(),
+                        text: response.text.clone(),
+                        token_count: response.token_count,
+                    }),
+                    OutputMode::Plain => output.write_line(&response.text),
+                };
+                written.map_err(CliError::from)
+            }
+            // The turn's own error ends the command. That its work could
+            // not be saved comes second to it.
+            Err(_) => {
+                if let Some(error) = unsaved {
+                    tracing::warn!(%error, "the failed turn was not saved");
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Puts `asked` to the model, and waits until its answer is saved or can't
+/// be.
+///
+/// A question whose turn failed stands in the chat with no answer. The same
+/// one again is answered where it stands.
+async fn ask(session: &Session, asked: Question) -> Result<(Arc<EndedTurn>, View), CliError> {
+    let Some(chat) = session.running().await else {
+        return Err(gone());
+    };
+    let mut views = session.watch();
+    let before = session.view();
+    let stands =
+        before.retry() == Some(Retry::TryAgain) && last_question(&before.rows) == Some(&asked);
+    if stands {
+        chat.send(TryAgain).await;
+    } else {
+        let submitted = chat.ask(Submit::new(asked)).await;
+        let submitted = submitted.map_err(|_| gone())?;
+        if let Some(refused) = submitted.refused {
+            return Err(not_taken(&refused));
+        }
+    }
+    let ended = |view: &View| {
+        let kept = view.unsaved.rows.is_empty() || view.unsaved.why.is_some();
+        view.last_turn.is_some() && view.turn.is_none() && kept
+    };
+    let view = views.wait_for(ended).await.map_err(|_| gone())?.clone();
+    let last = view.last_turn.clone().ok_or_else(gone)?;
+    Ok((last, view))
+}
+
+fn last_question(rows: &[Row]) -> Option<&Question> {
+    rows.iter().rev().find_map(|row| match &row.what {
+        What::Question(asked) => Some(asked),
+        _ => None,
+    })
+}
+
+/// What there is to tell the person of the turn's record: that it could not
+/// be kept, or that older ones were removed for it. A record that was kept
+/// says nothing.
+async fn about_the_record(records: &ChatRecords, last: &EndedTurn, view: &View) -> Option<String> {
+    let without = view.went_without.iter().find_map(|without| match without {
+        Without::Record(why) => Some(why.to_string()),
+        _ => None,
+    });
+    let ended = match (&last.record, without) {
+        (_, Some(why)) => Err(why),
+        (Some(Err(why)), None) => Err(why.to_string()),
+        _ => records.kept(&last.turn).await,
+    };
+    ended.unwrap_or_else(|why| Some(format!("This turn's record was not kept: {why}")))
+}
+
+fn not_saved(why: &str) -> CliError {
+    CliError {
+        kind: CliErrorKind::Persistence(why.to_string()),
+    }
+}
+
+fn not_taken(refused: &Refusal) -> CliError {
+    CliError::request(match refused {
+        Refusal::Empty => "there is no message to send".to_string(),
+        Refusal::Image(why) => why.to_string(),
+        _ => "the chat is closing".to_string(),
+    })
+}
+
+fn gone() -> CliError {
+    CliError::request("the chat closed before the message was answered")
+}

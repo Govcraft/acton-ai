@@ -53,6 +53,11 @@ impl ChatChanges {
         None
     }
 
+    /// The actor that keeps them.
+    pub(super) const fn handle(&self) -> &ActorHandle {
+        &self.kept
+    }
+
     /// Has the turn that `options` are for keep what it changes.
     pub(super) async fn keep(&self, turn: &TurnId, options: TurnOptions) -> TurnOptions {
         let begins = KeepTurnFiles::new(self.conversation.clone(), turn.clone());

@@ -34,6 +34,7 @@ use super::open::OpenedChat;
 use super::row::{Row, RowId};
 use super::turn::Saved;
 use super::view::View;
+use crate::audit::ContextSource;
 use crate::config::conversation::{ConversationSettings, OpensOn};
 use crate::config::tool::StartedSettingsTool;
 use crate::conversation::Conversation;
@@ -181,6 +182,7 @@ pub struct OpenSession {
     companions: Companions,
     settings_tool: Option<StartedSettingsTool>,
     settings: Option<ConversationSettings>,
+    every_image: bool,
 }
 
 impl OpenSession {
@@ -198,6 +200,7 @@ impl OpenSession {
             companions: Companions::default(),
             settings_tool: None,
             settings: None,
+            every_image: false,
         }
     }
 
@@ -259,6 +262,25 @@ impl OpenSession {
     #[must_use]
     pub fn with_instructions(mut self, files: &ActorHandle) -> Self {
         self.companions.instructions = Some(files.clone());
+        self
+    }
+
+    /// Fails a turn when the provider refuses an image, as is right where
+    /// nobody sees that the model answered about one it was not shown.
+    /// Without this the turn [goes on without
+    /// it](crate::conversation::TurnOptions::leave_out_refused_images).
+    #[must_use]
+    pub const fn needing_every_image(mut self) -> Self {
+        self.every_image = true;
+        self
+    }
+
+    /// Names the files that the prompt the conversation was built with was
+    /// made from, when its front end read them itself. The audit trail and
+    /// the record of each turn name them.
+    #[must_use]
+    pub fn with_sources(mut self, sources: Vec<ContextSource>) -> Self {
+        self.companions.sources = sources;
         self
     }
 
@@ -390,6 +412,7 @@ impl OpenSession {
             shell,
             place,
             companions,
+            every_image: self.every_image,
             proposals: self.settings_tool.map(|tool| tool.proposals().clone()),
             people: tokio::sync::watch::Sender::new(()),
             sessions: sessions.clone(),

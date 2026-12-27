@@ -41,6 +41,8 @@ pub(super) struct Companions {
     /// The [`TurnRecords`](crate::record::TurnRecords) that records the
     /// chat's turns.
     pub(super) records: Option<ActorHandle>,
+    /// The files the chat's own system prompt was made from.
+    pub(super) sources: Vec<ContextSource>,
     /// The chat's own system prompt, with nothing of theirs in it.
     pub(super) prompt: String,
 }
@@ -81,6 +83,7 @@ impl Companions {
             || self.instructions.is_some()
             || self.memory.is_some()
             || self.records.is_some()
+            || !self.sources.is_empty()
     }
 
     /// Asks them all about a question. One that is put to the model again
@@ -88,15 +91,17 @@ impl Companions {
     /// it stays news until the next one.
     pub(super) async fn prepare(self, about: About) -> Prepared {
         let news = self.memory.as_ref().filter(|_| !about.again);
-        let (files, (given, recorder), news) = futures::join!(
+        let (files, (given, sources, recorder), news) = futures::join!(
             files_of(self.files.as_ref(), &about),
             // A record names the instruction files the turn was given.
             async {
                 let given = in_force(self.instructions.as_ref()).await;
-                let sources = given.as_ref().ok().and_then(Option::as_ref);
-                let sources = sources.map_or(&[][..], |given| &given.sources);
-                let recorder = recorder_of(self.records.as_ref(), &about, sources).await;
-                (given, recorder)
+                let mut sources = self.sources.clone();
+                if let Ok(Some(given)) = &given {
+                    sources.extend(given.sources.iter().cloned());
+                }
+                let recorder = recorder_of(self.records.as_ref(), &about, &sources).await;
+                (given, sources, recorder)
             },
             news_of(news.map(|(memory, _)| memory)),
         );
@@ -109,7 +114,7 @@ impl Companions {
             turn: about.turn,
             files,
             prompt: self.prompt_with(given.as_ref()),
-            sources: given.map(|given| given.sources).unwrap_or_default(),
+            sources,
             news,
             recorder,
             without,
