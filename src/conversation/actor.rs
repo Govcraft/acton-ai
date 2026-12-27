@@ -22,6 +22,7 @@ use crate::messages::{CancelTurn, Content, Message, MessageRole};
 use crate::prompt::{
     kept_rounds, streamed, BackgroundTurn, KeptWork, PromptBuilder, SharedToolSpec,
 };
+use crate::record::HistoryWindow;
 use crate::stream::CollectedResponse;
 use crate::types::{ConversationId, TurnId};
 use acton_reactive::prelude::*;
@@ -532,6 +533,9 @@ impl Dialogue {
             .conversation_id(self.conversation_id.clone())
             .with_tool_specs(self.tools.iter().map(SharedToolSpec::to_tool_spec));
 
+        if self.window_is_own {
+            prompt = prompt.history_window(HistoryWindow::of(self.context_window.as_ref()));
+        }
         if let Some(provider) = &self.provider {
             prompt = prompt.provider(provider.clone());
         }

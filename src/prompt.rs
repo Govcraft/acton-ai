@@ -592,6 +592,8 @@ pub struct PromptBuilder {
     /// does, and an auditor reading the trail needs to be able to tell which
     /// calls belonged to the same exchange.
     conversation_id: Option<crate::types::ConversationId>,
+    /// What the conversation's own window did to the history, for a record.
+    history_window: Option<crate::record::HistoryWindow>,
     /// Where this turn records its progress, and where a rerun looks for it.
     ///
     /// Empty unless [`PromptBuilder::checkpoint`] filled it in, and every call
@@ -649,6 +651,7 @@ impl PromptBuilder {
             sampling: None,
             structured: None,
             conversation_id: None,
+            history_window: None,
             checkpoint: CheckpointSink::disabled(),
             resume_seed: None,
             turn_id: None,
@@ -1392,6 +1395,13 @@ impl PromptBuilder {
         self
     }
 
+    /// Notes for the record what the conversation's own window did to the
+    /// history it hands over.
+    pub(crate) fn history_window(mut self, window: crate::record::HistoryWindow) -> Self {
+        self.history_window = Some(window);
+        self
+    }
+
     /// Makes this turn resumable, recording its progress under `id` through
     /// the given [`MemoryStore`](crate::memory::MemoryStore) handle.
     ///
@@ -1900,6 +1910,7 @@ impl PromptBuilder {
             sampling,
             structured,
             conversation_id,
+            history_window,
             checkpoint,
             resume_seed,
             // Already resolved into the `turn_id` parameter, because the turn
@@ -2158,7 +2169,9 @@ impl PromptBuilder {
         let round_limits = candidates
             .iter()
             .map(|(name, _)| {
-                let rounds = crate::record::RoundLimits::new(max_tool_rounds, max_repeated_rounds);
+                let mut rounds =
+                    crate::record::RoundLimits::new(max_tool_rounds, max_repeated_rounds);
+                rounds.history = history_window;
                 let held_to = match limits.windows.get(name) {
                     Some((window, from)) => {
                         rounds.in_window(window.config().max_tokens as u64, *from)

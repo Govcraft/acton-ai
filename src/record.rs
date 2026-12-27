@@ -67,7 +67,7 @@ use crate::approval::desk::DecidedBy;
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::llm::{OpenAiApi, SamplingParams};
-use crate::memory::ContextWindowSource;
+use crate::memory::{ContextWindow, ContextWindowSource, TruncationStrategy};
 use crate::messages::{
     LLMRequest, Message, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
@@ -908,6 +908,51 @@ pub struct RoundLimits {
     pub max_tool_rounds: usize,
     /// How many rounds in a row it may repeat itself. 0 is no limit.
     pub max_repeated_rounds: usize,
+    /// What the conversation's own window did to its history before the
+    /// turn began. Absent when the conversation has none of its own: its
+    /// history is then cut to the window above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<HistoryWindow>,
+}
+
+/// A window that a program gave one conversation, in place of the
+/// runtime's.
+///
+/// It decides which of the earlier messages a turn is sent with. The turn
+/// still holds its requests to the provider's window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum HistoryWindow {
+    /// The history is cut to fit, by
+    /// [`ConversationBuilder::context_window`](crate::conversation::ConversationBuilder::context_window).
+    #[non_exhaustive]
+    CutTo {
+        /// The size of the window, in tokens.
+        tokens: usize,
+        /// How much of it is kept free for the reply.
+        reserved_for_response: usize,
+        /// What is dropped first.
+        strategy: TruncationStrategy,
+    },
+    /// The whole history is sent, by
+    /// [`ConversationBuilder::without_context_window`](crate::conversation::ConversationBuilder::without_context_window).
+    Whole,
+}
+
+impl HistoryWindow {
+    /// What a conversation with this window of its own does.
+    #[must_use]
+    pub fn of(own: Option<&ContextWindow>) -> Self {
+        own.map_or(Self::Whole, |window| {
+            let config = window.config();
+            Self::CutTo {
+                tokens: config.max_tokens,
+                reserved_for_response: config.reserved_for_response,
+                strategy: config.truncation_strategy,
+            }
+        })
+    }
 }
 
 impl RoundLimits {
@@ -919,7 +964,15 @@ impl RoundLimits {
             context_window_from: None,
             max_tool_rounds,
             max_repeated_rounds,
+            history: None,
         }
+    }
+
+    /// In a conversation that has a window of its own.
+    #[must_use]
+    pub const fn with_history(mut self, history: HistoryWindow) -> Self {
+        self.history = Some(history);
+        self
     }
 
     /// Requests to a provider with this window.
