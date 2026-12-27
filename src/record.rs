@@ -76,6 +76,7 @@ use crate::messages::{
     LLMRequest, Message, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
 use crate::prompt::Origin;
+use crate::providers::ProviderLocation;
 use crate::tools::PersonSaid;
 use acton_reactive::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -231,6 +232,7 @@ impl RunRecorder {
                 agent: origin.agent.clone(),
                 delegated_by: origin.delegated_by().map(ToString::to_string),
                 api: attempt.api,
+                location: attempt.location,
                 provider: attempt.provider,
                 dispatch: attempt.dispatch,
                 images_left_out: attempt.images_left_out as u64,
@@ -293,6 +295,8 @@ pub(crate) struct Attempt {
     pub(crate) instead_of: Option<String>,
     /// Which of OpenAI's APIs the request goes to, when it is one of them.
     pub(crate) api: Option<OpenAiApi>,
+    /// Where the provider is, while the runtime has it.
+    pub(crate) location: Option<ProviderLocation>,
     /// Its number within the turn, counting retries and failovers.
     pub(crate) dispatch: usize,
     /// How many images the request goes without.
@@ -331,6 +335,7 @@ struct RoundStarted {
     delegated_by: Option<String>,
     provider: String,
     api: Option<OpenAiApi>,
+    location: Option<ProviderLocation>,
     dispatch: usize,
     correlation_id: String,
     messages: Vec<Message>,
@@ -547,6 +552,7 @@ impl Recording {
             correlation_id: started.correlation_id.clone(),
             provider: started.provider.clone(),
             api: started.api,
+            location: started.location.clone(),
             model: String::new(),
             dispatch: started.dispatch,
             started_at: now(),
@@ -861,6 +867,10 @@ pub struct RoundRecord {
     /// it was always Chat Completions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api: Option<OpenAiApi>,
+    /// Where the request went. Absent in records written before this was
+    /// kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<ProviderLocation>,
     /// The model the request went to, which a rate limit may have changed
     /// from the configured one to the provider's fallback. Empty while the
     /// request waits its turn.
@@ -1193,6 +1203,7 @@ mod tests {
                 agent: None,
                 delegated_by: None,
                 api: None,
+                location: None,
                 provider: provider.to_string(),
                 dispatch: self.rounds.len() + 1,
                 correlation_id: correlation_id.clone(),

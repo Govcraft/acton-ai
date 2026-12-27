@@ -4,6 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use super::launch::{Launch, Sent};
+use super::whom::Whom;
 use super::{
     files, AgainError, AgainErrorKind, NeedsYes, NotOnRecord, PlanRuns, Reads, RunPlan, RunsConfig,
     ToolsRun, MOST_RUNS,
@@ -25,6 +26,7 @@ pub(super) struct Ready {
     pub(super) plan: RunPlan,
     pub(super) case: Case,
     pub(super) launch: Launch,
+    whom: Whom,
     /// Whether the check is the turn's own, read when the plan was made.
     checked_as_kept: bool,
 }
@@ -73,14 +75,8 @@ pub(super) async fn make(
     }
     let made = Case::from_record(&record, options).map_err(AgainErrorKind::NotARecord)?;
 
-    // The runs ask the provider the turn was answered by, while the
-    // runtime still has it.
-    let provider = record
-        .rounds
-        .first()
-        .map(|round| round.provider.clone())
-        .filter(|name| ai.has_provider(name))
-        .unwrap_or_else(|| ai.default_provider_name().to_string());
+    let whom = Whom::of(ai, &record).ok_or(AgainErrorKind::NoProvider)?;
+    let provider = whom.asks.name.clone();
     let sent = Sent::of(&record);
     // A setting that would be refused when the first run asks is refused
     // here, before the person agrees to anything.
@@ -131,7 +127,7 @@ pub(super) async fn make(
     launch.tools = launch.how_tools_run().await;
 
     let priced = ai.is_priced(&provider);
-    let needs_yes = needs_yes(ai, &provider, launch.tools).await;
+    let needs_yes = needs_yes(ai, &whom, launch.tools).await;
     let plan = RunPlan {
         batch,
         turn,
@@ -143,6 +139,9 @@ pub(super) async fn make(
         needs_yes,
         expect,
         provider,
+        model: whom.asks.model.clone(),
+        location: whom.asks.location.clone(),
+        turn_asked: whom.turn.clone(),
         live_tools: made.origin.live_tools,
         left_out,
         images: made.images,
@@ -158,6 +157,7 @@ pub(super) async fn make(
         plan,
         case: made.case,
         launch,
+        whom,
         checked_as_kept,
     })
 }
@@ -165,7 +165,7 @@ pub(super) async fn make(
 impl Ready {
     /// What needs a yes at this moment.
     pub(super) async fn needs_yes_now(&self) -> Vec<NeedsYes> {
-        needs_yes(&self.launch.ai, &self.plan.provider, self.plan.tools).await
+        needs_yes(&self.launch.ai, &self.whom, self.plan.tools).await
     }
 
     /// Whether the turn has another check by now. A plan that brought its
@@ -181,11 +181,11 @@ impl Ready {
     }
 }
 
-/// What the person has to agree to before runs on `provider`, whose tools
-/// are ruled on as `tools` says, may start.
-async fn needs_yes(ai: &ActonAI, provider: &str, tools: ToolsRun) -> Vec<NeedsYes> {
-    let mut reasons = Vec::new();
-    if ai.is_priced(provider) {
+/// What the person has to agree to before runs that ask `whom`, with tools
+/// ruled on as `tools` says, may start.
+async fn needs_yes(ai: &ActonAI, whom: &Whom, tools: ToolsRun) -> Vec<NeedsYes> {
+    let mut reasons: Vec<NeedsYes> = whom.needs_yes().collect();
+    if ai.is_priced(&whom.asks.name) {
         reasons.push(NeedsYes::Cost);
     }
     if tools == ToolsRun::Unasked && asks_its_person(ai).await {
@@ -229,7 +229,27 @@ mod tests {
     use super::*;
     use crate::approval::desk::{ApprovalRules, Approvals};
     use crate::config::ActonAIConfig;
+    use crate::record::RunRecord;
     use crate::safe_defaults::SafeDefaults;
+
+    /// The record of a turn that reached no model.
+    fn never_asked() -> RunRecord {
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "started_at": "2026-12-26T00:00:00Z",
+            "finished_at": "2026-12-26T00:00:01Z",
+            "duration_ms": 1000,
+            "meta": {},
+            "usage": crate::messages::Usage::default(),
+            "cost": null,
+            "tools": [],
+            "sampling": null,
+            "messages": [],
+            "rounds": [],
+            "tool_calls": [],
+        }))
+        .expect("a record")
+    }
 
     /// A plan is made while the conversation makes changes unasked, and the
     /// person has it ask from then on, before the runs start.
@@ -250,8 +270,9 @@ mod tests {
             .launch()
             .await
             .expect("the runtime launches");
-        let provider = ai.default_provider_name().to_string();
-        let reasons = || needs_yes(&ai, &provider, ToolsRun::Unasked);
+        // Its model is on this machine, so asking it needs no yes.
+        let whom = Whom::of(&ai, &never_asked()).expect("it has a provider");
+        let reasons = || needs_yes(&ai, &whom, ToolsRun::Unasked);
         assert_eq!(reasons().await, []);
 
         let desk = ai.approvals().expect("it has a desk");
@@ -259,6 +280,6 @@ mod tests {
 
         assert_eq!(reasons().await, [NeedsYes::UnaskedCommands]);
         // Runs that refuse every change need none for it.
-        assert_eq!(needs_yes(&ai, &provider, ToolsRun::Unproven).await, []);
+        assert_eq!(needs_yes(&ai, &whom, ToolsRun::Unproven).await, []);
     }
 }

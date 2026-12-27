@@ -531,6 +531,7 @@ mod tests {
             delegated_by: None,
             correlation_id: format!("request_{index}"),
             api: None,
+            location: None,
             provider: "local".to_string(),
             model: "scripted".to_string(),
             dispatch: index + 1,

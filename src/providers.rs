@@ -20,6 +20,7 @@
 use crate::llm::{ProviderConfig, ProviderType, ReasoningEffort, ThinkingDefault};
 use crate::memory::ContextWindowSource;
 use crate::messages::Message;
+use serde::{Deserialize, Serialize};
 
 /// A configured provider, as someone choosing between providers sees it.
 ///
@@ -135,7 +136,8 @@ pub(crate) fn effort_reason(error: &crate::llm::LLMError) -> String {
 }
 
 /// Where a conversation sent to a provider goes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ProviderLocation {
     /// This machine: a loopback or unspecified address, `localhost`, or a

@@ -310,7 +310,8 @@ impl TurnDriver {
                     instead_of: Some(&self.candidates[0].0)
                         .filter(|own| **own != provider)
                         .cloned(),
-                    api: running.and_then(|one| one.facts.api),
+                    api: running.as_ref().and_then(|one| one.facts.api),
+                    location: running.map(|one| one.facts.location.clone()),
                     dispatch,
                     limits: self.limits[&provider],
                     images_left_out,
