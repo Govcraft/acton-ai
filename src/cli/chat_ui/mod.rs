@@ -9,6 +9,7 @@
 mod again;
 mod agents_md;
 mod ansi;
+mod back_view;
 pub mod banner;
 mod calling;
 pub(crate) mod composer;
@@ -37,7 +38,9 @@ mod turn_news;
 mod viewer;
 
 pub(crate) use agents_md::{left_out, AgentsDesk};
+pub(crate) use back_view::outcome_lines;
 use std::path::PathBuf;
+use std::sync::Arc;
 pub(crate) use text::printable;
 
 use acton_reactive::prelude::*;
@@ -46,10 +49,12 @@ use reedline::{DefaultPrompt, DefaultPromptSegment, Signal};
 use crate::cli::settings::keeper::{AttachChat, Confirm, Look, Outcome, Pending, Withdraw};
 use crate::cli::settings::Id;
 use crate::cli::typed::ChatTyped;
+use crate::config::conversation::ConversationSettings;
 use crate::conversation::Conversation;
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::messages::Message;
+use crate::session::back::WentBack;
 use crate::session::chat::{Clear, CLOSE_LIMIT};
 use crate::session::row::{LastExchange, What};
 use crate::session::sessions::{OpenSession, Sessions};
@@ -92,6 +97,22 @@ pub struct RunOptions {
     pub notify: bool,
     /// Where the chat stopped the last time, for one that is opened again.
     pub last: Option<LastExchange>,
+    /// What became of going back, in a chat that is opened again for it.
+    pub(crate) went_back: Option<WentBack>,
+}
+
+/// How the person left the chat.
+#[derive(Debug)]
+pub(crate) enum Left {
+    /// It is over.
+    Over,
+    /// The conversation went back, and the chat goes on as another one under
+    /// the same name. Open that again.
+    WentBack {
+        went: Box<WentBack>,
+        /// What the chat had chosen for itself.
+        settings: Arc<ConversationSettings>,
+    },
 }
 
 /// Where `/case` keeps cases, and how.
@@ -264,11 +285,11 @@ pub fn pinned() -> bool {
 ///
 /// Returns any error raised while streaming an LLM response or while driving
 /// the reedline read-loop.
-pub async fn run(
+pub(crate) async fn run(
     conv: &Conversation,
     ai: &ActonAI,
     options: RunOptions,
-) -> Result<(), ActonAIError> {
+) -> Result<Left, ActonAIError> {
     // A terminal gets the input box pinned at its bottom. Anything else,
     // and a terminal that cannot move its cursor, gets the line prompt.
     if live::usable() {
@@ -289,6 +310,8 @@ pub async fn run(
         // It cannot tell when the person leaves.
         notify: _,
         last,
+        // It has no `/back`.
+        went_back: _,
     } = options;
 
     let sessions = Sessions::start(ai).await;
@@ -434,6 +457,10 @@ pub async fn run(
                 "A turn's receipt is shown on the chat screen with the input box, which this \
                  terminal does not have."
             ),
+            slash::SlashAction::Back => println!(
+                "Going back to an earlier message is done from the chat screen with the input \
+                 box, which this terminal does not have."
+            ),
             slash::SlashAction::Case(_) => println!(
                 "A turn is kept as a case from the chat screen with the input box, which this \
                  terminal does not have. `acton-ai case RECORD` does the same from the shell."
@@ -482,7 +509,7 @@ pub async fn run(
     let left = session.close(CLOSE_LIMIT).await;
     drop(presence);
     result?;
-    not_saved(&left).map_or(Ok(()), |why| Err(ActonAIError::prompt_failed(why)))
+    not_saved(&left).map_or(Ok(Left::Over), |why| Err(ActonAIError::prompt_failed(why)))
 }
 
 /// `/settings` at the line prompt, where there is no panel: the list, one

@@ -46,6 +46,23 @@ impl ChatChanges {
         None
     }
 
+    /// The same for the conversation the chat goes on as, once it went back.
+    pub(super) async fn on_to(self, conversation: &ConversationId) -> Option<Self> {
+        let opened = self
+            .kept
+            .ask(KeepFilesOf::new(conversation.clone()))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|opened| opened.result.map_err(|error| error.to_string()));
+        match opened {
+            Ok(()) => Some(self),
+            Err(error) => {
+                tracing::warn!(%error, "files this chat changes are not kept");
+                None
+            }
+        }
+    }
+
     /// The actor that keeps them.
     pub(super) const fn handle(&self) -> &ActorHandle {
         &self.kept
