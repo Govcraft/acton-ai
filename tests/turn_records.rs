@@ -404,6 +404,20 @@ async fn a_turn_whose_program_ended_does_not_still_run() {
     let read = read.expect("it reads").expect("it is there");
     assert_eq!(read.record.meta["status"], "running");
     assert!(!read.running);
+
+    // Another program cannot know whether this one runs it.
+    let others = TurnRecords::start(&ai, RecordsConfig::new(folder.path())).await;
+    keep(&others, &chat).await;
+    assert_eq!(stored(file_of(&recorded)), cut_off);
+    // Once the conversation is free, whoever keeps it next does.
+    for records in [&records, &others] {
+        let let_go = LetGo::new(chat.id().clone());
+        records.ask(let_go).await.expect("answered");
+    }
+    let next = TurnRecords::start(&ai, RecordsConfig::new(folder.path())).await;
+    keep(&next, &chat).await;
+    cut_off.meta["status"] = json!("cut_off");
+    assert_eq!(stored(file_of(&recorded)), cut_off);
     ai.shutdown().await.expect("a clean shutdown");
 }
 
