@@ -4832,6 +4832,19 @@ impl ActonAIBuilder {
         let caps_follow_config =
             shared_spend.is_none() && self.budget.is_none() && self.usage_tracking.unwrap_or(true);
         self.config_kept.caps_live = caps_follow_config;
+        // A price in the configuration that goes down makes the same use
+        // count for less against a cap of the program's too, if not in
+        // this run then from the next start.
+        if let Some(caps) = budget.as_ref().filter(|_| !caps_follow_config) {
+            self.config_kept.capped_by_program = self
+                .providers
+                .keys()
+                .filter(|name| {
+                    caps.total_microusd().is_some() || caps.provider_limit(name).is_some()
+                })
+                .cloned()
+                .collect();
+        }
         // The prices follow it where the caps do, except the ones the
         // program gave.
         let own_prices = crate::accounting::prices::of_program(

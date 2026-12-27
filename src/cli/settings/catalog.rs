@@ -229,6 +229,8 @@ pub(crate) fn sheet(
             .map(|running| running.limits_live)
             .unwrap_or_default(),
         // The command gives a runtime no price that the file does not.
+        // Nor a cap.
+        capped_by_program: &std::collections::BTreeSet::new(),
         priced_by_program: &std::collections::BTreeSet::new(),
         refuses_by_default: false,
         is_set: &is_set,
@@ -260,6 +262,7 @@ pub(crate) fn sheet(
         book.approval(),
         book.sandbox(),
         book.spend_cap(),
+        book.provider_cap(),
         book.token_cap(),
         book.window(),
         book.summaries(),
@@ -274,8 +277,8 @@ pub(crate) fn sheet(
     if let Some(running) = running {
         // The workspace closes the rows on safety, and the session opens
         // those on the chat, after the date line that closes the context.
-        entries.insert(11, book.workspace(running));
-        entries.insert(15, book.session(running));
+        entries.insert(12, book.workspace(running));
+        entries.insert(16, book.session(running));
         // After the API key, which it stands in for on a plan. Placed
         // last, so that the two positions above are still what they say.
         if let Some(signed_in) = running.signed_in {
@@ -287,24 +290,25 @@ pub(crate) fn sheet(
     // What the file holds, which is what a saved change replaces. A flag,
     // `--set` or the session may have this run on something else.
     let origins = launch.origins;
-    let file_cap = origins.in_file(&["budget", "total_usd"]).and_then(|cap| {
-        cap.as_float()
-            .or_else(|| cap.as_integer().map(|n| n as f64))
-    });
+    let dollars_at = |key: &[&str]| {
+        origins.in_file(key).and_then(|cap| {
+            cap.as_float()
+                .or_else(|| cap.as_integer().map(|n| n as f64))
+        })
+    };
+    let file_cap = dollars_at(&["budget", "total_usd"]);
+    let file_provider_cap = dollars_at(&["budget", "providers", provider.as_str()]);
     let file_token_cap = origins
         .in_file(&["budget", "provider_tokens", provider.as_str()])
         .and_then(toml::Value::as_integer)
         .and_then(|cap| u64::try_from(cap).ok());
-    let file_caps_this_one = origins
-        .in_file(&["budget", "providers", provider.as_str()])
-        .is_some();
     let file_price = origins
         .in_file(&["providers", provider.as_str(), "pricing"])
         .and_then(list::price_in);
-    let file_caps_a_provider = origins
+    let file_caps_another = origins
         .in_file(&["budget", "providers"])
         .and_then(toml::Value::as_table)
-        .is_some_and(|providers| !providers.is_empty());
+        .is_some_and(|providers| providers.keys().any(|name| *name != provider));
     let saved_approval = origins
         .in_file(&["cli", "approval"])
         .and_then(toml::Value::as_str)
@@ -333,14 +337,14 @@ pub(crate) fn sheet(
             provider,
             unpriced,
             allow_unpriced: budget.and_then(|budget| budget.allow_unpriced) == Some(true),
-            capped: file_cap.is_some() || file_caps_a_provider,
+            capped_elsewhere: file_caps_another,
             saved_approval,
             sandboxed: running.map_or(sandbox_saved, |running| running.sandboxed),
             sandbox_saved,
             workspace: running.map(|running| tilde(&running.workspace)),
             saved_cap: file_cap,
+            saved_provider_cap: file_provider_cap,
             saved_price: file_price,
-            capped_here: file_caps_this_one,
             saved_token_cap: file_token_cap,
             priced: chosen.is_some_and(|provider| provider.pricing.is_some()),
             providers: running.map_or_else(Vec::new, |running| {
@@ -737,6 +741,17 @@ impl Book<'_> {
         Entry {
             source: self.source(&key),
             ..self.base(&key, Id::SpendCap, "cap")
+        }
+    }
+
+    /// The cap in dollars on the provider in use.
+    fn provider_cap(&self) -> Entry {
+        let key = key(["budget", "providers", self.provider]);
+        let base = self.base(&key, Id::ProviderCap, "provider-cap");
+        Entry {
+            source: self.source(&key),
+            kind: self.provider_kind(base.kind.clone()),
+            ..base
         }
     }
 

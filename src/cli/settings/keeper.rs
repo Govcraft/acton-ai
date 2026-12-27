@@ -875,7 +875,7 @@ impl Keeper {
                     old.next = next;
                 }
                 // Kept under the provider's own name.
-                Id::Price | Id::TokenCap => *old = new,
+                Id::Price | Id::ProviderCap | Id::TokenCap => *old = new,
                 Id::Effort | Id::Temperature => {
                     let own = matches!(
                         old.source,

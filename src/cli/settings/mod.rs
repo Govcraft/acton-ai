@@ -52,6 +52,7 @@ pub(crate) enum Id {
     Approval,
     Sandbox,
     SpendCap,
+    ProviderCap,
     TokenCap,
     Workspace,
     Window,
@@ -240,8 +241,8 @@ impl Sheet {
         context.unpriced.clone_from(&fresh.unpriced);
         context.allow_unpriced = fresh.allow_unpriced;
         context.priced = fresh.priced;
-        context.capped = fresh.capped;
-        context.capped_here = fresh.capped_here;
+        context.capped_elsewhere = fresh.capped_elsewhere;
+        context.saved_provider_cap = fresh.saved_provider_cap;
         context.saved_cap = fresh.saved_cap;
         context.saved_token_cap = fresh.saved_token_cap;
         context.saved_price = fresh.saved_price;
@@ -353,8 +354,11 @@ impl Sheet {
         }
         match proposal.id {
             Id::SpendCap => {
-                self.context.capped = proposal.value.is_some();
                 self.context.saved_cap = proposal.value.as_deref().and_then(|cap| cap.parse().ok());
+            }
+            Id::ProviderCap => {
+                self.context.saved_provider_cap =
+                    proposal.value.as_deref().and_then(|cap| cap.parse().ok());
             }
             Id::TokenCap => {
                 self.context.saved_token_cap =
