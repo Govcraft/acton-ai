@@ -491,6 +491,59 @@ fn no_other_try_goes_to_a_model_that_is_being_replaced() {
 }
 
 #[test]
+fn a_message_sent_after_a_failed_answer_goes_once_the_choice_is_made() {
+    // The answer fails, and the person moves to another model and asks it.
+    let failed = |rules: &mut Rules| {
+        let (turn, ..) = asked(&submit(rules, "one").1);
+        end(rules, &turn, Outcome::failed("no server"));
+    };
+    let mut rules = Rules::default().unstored();
+    failed(&mut rules);
+    rules.apply(Event::Choosing);
+    assert_eq!(submit(&mut rules, "two").1, []);
+    let holds = false;
+    let effects = rules.apply(Event::Chosen { holds, at: at(5) });
+    assert_eq!(asked(&effects).1, "two");
+
+    // The same when there was nobody to ask.
+    let mut rules = Rules::default().unstored();
+    failed(&mut rules);
+    let may = |may_ask| Event::MayAsk { may_ask, at: at(5) };
+    rules.apply(may(false));
+    assert_eq!(submit(&mut rules, "two").1, []);
+    assert_eq!(asked(&rules.apply(may(true))).1, "two");
+}
+
+#[test]
+fn another_try_waits_for_a_choice_and_not_for_one_that_is_refused() {
+    let again = || Event::Retried {
+        row: RowId::new(),
+        at: at(5),
+    };
+    let chosen = |holds| Event::Chosen { holds, at: at(6) };
+    let mut rules = Rules::default().unstored();
+    let (turn, ..) = asked(&submit(&mut rules, "one").1);
+    end(&mut rules, &turn, Outcome::failed("no server"));
+
+    rules.apply(Event::Choosing);
+    assert_eq!(rules.apply(again()), []);
+    assert_eq!(rules.apply(chosen(true)), []);
+    // It is gone, also for the next choice.
+    rules.apply(Event::Choosing);
+    assert_eq!(rules.apply(chosen(false)), []);
+
+    // One that waits goes ahead of a message that was sent after it.
+    rules.apply(Event::Choosing);
+    assert_eq!(rules.apply(again()), []);
+    assert_eq!(submit(&mut rules, "two").1, []);
+    let effects = rules.apply(chosen(false));
+    let (turn, said, _) = asked(&effects);
+    assert_eq!(said, "one");
+    let effects = end(&mut rules, &turn, Outcome::answered("1"));
+    assert_eq!(asked(&effects).1, "two");
+}
+
+#[test]
 fn nothing_goes_to_a_model_while_a_choice_waits() {
     let mut rules = Rules::default().unstored();
     let (turn, ..) = asked(&submit(&mut rules, "one").1);

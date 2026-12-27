@@ -86,6 +86,14 @@ impl ConversationChoice {
             hosted_at: info.location.hosted_host().map(str::to_string),
         }))
     }
+
+    /// The provider of this name, for an open
+    /// [chat session](crate::session), which looks up where its requests go
+    /// and refuses one that its runtime does not have.
+    #[must_use]
+    pub fn provider_named(name: impl Into<String>) -> Self {
+        Self::Provider(Some(ChosenProvider::new(name, None)))
+    }
 }
 
 /// A provider a conversation is moved to.
@@ -131,6 +139,11 @@ pub enum NotChosen {
     /// The configuration has no such setting, because the provider the
     /// conversation is on is not in it.
     NotListed,
+    /// There is no provider of this name to move to.
+    NoProvider {
+        /// The name.
+        name: String,
+    },
     /// The configuration did not say in time what the setting takes.
     NoAnswer,
     /// The chat has closed. What it keeps stays as it is.
@@ -145,6 +158,7 @@ impl fmt::Display for NotChosen {
             Self::NotListed => {
                 f.write_str("the provider this conversation is on is not in the configuration")
             }
+            Self::NoProvider { name } => write!(f, "there is no provider '{name}'"),
             Self::NoAnswer => f.write_str("the configuration did not answer"),
             Self::Closed => f.write_str("the chat has closed"),
         }
@@ -328,7 +342,12 @@ impl ConversationSettings {
         };
         let entry = key
             .and_then(|key| list.entries.iter().find(|entry| entry.key == key))
-            .ok_or(NotChosen::NotListed)?;
+            .ok_or_else(|| match choice {
+                ConversationChoice::Provider(Some(provider)) => NotChosen::NoProvider {
+                    name: provider.name.clone(),
+                },
+                _ => NotChosen::NotListed,
+            })?;
         entry.kind.takes(&value).map_err(|untaken| match untaken {
             Untaken::Takes(takes) => NotChosen::Takes {
                 setting: entry.name,

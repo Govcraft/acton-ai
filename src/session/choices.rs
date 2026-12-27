@@ -446,10 +446,7 @@ pub(super) fn take_proposed(
             .as_float()
             .map(Some)
             .map(ConversationChoice::Temperature),
-        Proposable::Provider => value
-            .as_str()
-            .and_then(|name| actor.model.setup().ai.provider_info(name))
-            .map(|provider| ConversationChoice::provider(&provider)),
+        Proposable::Provider => value.as_str().map(ConversationChoice::provider_named),
     };
     let choice = choice.ok_or(NotChosen::NotListed)?;
     take(actor, ChooseForConversation::new(choice), doing)?;
@@ -488,16 +485,18 @@ fn chosen(
     providers: &[ProviderInfo],
 ) -> Result<ConversationSettings, NotChosen> {
     let mut own = own.clone();
+    let named = |name: &str| providers.iter().find(|provider| provider.name == name);
     if choose.follows {
         own.follow(choose.choice);
     } else {
         match &choose.choice {
             // The list has the file's providers, and the runtime can have
-            // one that the application added in code.
-            ConversationChoice::Provider(Some(to))
-                if providers.iter().any(|provider| provider.name == to.name) =>
-            {
-                own.keep(choose.choice);
+            // one that the application added in code. It also knows where
+            // each sends to, for a front end that does not say.
+            ConversationChoice::Provider(Some(to)) if named(&to.name).is_some() => {
+                let known = named(&to.name).filter(|_| to.hosted_at.is_none());
+                let known = known.map(ConversationChoice::provider);
+                own.keep(known.unwrap_or(choose.choice));
             }
             _ => {
                 own.choose(choose.choice, list)?;
@@ -505,10 +504,14 @@ fn chosen(
         }
     }
     let on = match own.provider() {
-        Some(name) => providers.iter().find(|provider| provider.name == name),
-        None => providers.iter().find(|provider| provider.is_default),
+        Some(name) => named(name).ok_or_else(|| NotChosen::NoProvider {
+            name: name.to_string(),
+        })?,
+        None => {
+            let default = providers.iter().find(|provider| provider.is_default);
+            default.ok_or(NotChosen::NotListed)?
+        }
     };
-    let on = on.ok_or(NotChosen::NotListed)?;
     // The effort may have been chosen for another model.
     if let Some(effort) = own.sampling().reasoning_effort {
         on.check_effort(effort).map_err(|why| NotChosen::Fixed {

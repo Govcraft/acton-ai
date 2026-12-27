@@ -175,8 +175,10 @@ pub struct SendNext;
 
 /// To the session: put the last question to the model again.
 /// [`View::retry`] says what that would be. It does nothing after
-/// [`Pause`], when the model is about to be replaced, or while a
-/// [choice](super::choices::ChatSettings::choosing) waits.
+/// [`Pause`], when the model is about to be replaced. While a
+/// [choice](super::choices::ChatSettings::choosing) waits it waits too, and
+/// it is dropped when a move to another provider is refused: it was meant
+/// for that one.
 #[acton_message]
 pub struct TryAgain;
 
