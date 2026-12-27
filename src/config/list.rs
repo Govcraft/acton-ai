@@ -323,6 +323,8 @@ pub(crate) struct Facts<'a> {
     /// Whether the runtime's caps follow the configuration while it
     /// runs.
     pub(crate) caps_live: bool,
+    /// The providers that a cap of the program's counts in dollars.
+    pub(crate) capped_by_program: &'a BTreeSet<String>,
     /// The providers whose price the program set on the builder.
     pub(crate) priced_by_program: &'a BTreeSet<String>,
     /// Which of the runtime's limits follow the configuration while it
@@ -971,8 +973,9 @@ impl Facts<'_> {
             entry.next = None;
         } else {
             // Only one that goes down under a cap in dollars.
-            entry.loosens =
-                entry.value.is_some() && loosening::capped_in_dollars(self.held, &mark.name);
+            entry.loosens = entry.value.is_some()
+                && (self.capped_by_program.contains(&mark.name)
+                    || loosening::capped_in_dollars(self.held, &mark.name));
         }
         entry
     }

@@ -72,8 +72,14 @@ fn lowered(sentence: &str) -> String {
 
 /// Compares the configuration written as `after` with the one written as
 /// `before`, at the `keys` a change touched, and says what it loosens.
-/// `None` when it loosens nothing.
-pub(crate) fn of(before: &str, after: &str, keys: &[Vec<String>]) -> Option<Loosens> {
+/// `None` when it loosens nothing. `capped` names the providers that a cap
+/// in dollars counts which the program set, and which is in neither text.
+pub(crate) fn of(
+    before: &str,
+    after: &str,
+    keys: &[Vec<String>],
+    capped: &BTreeSet<String>,
+) -> Option<Loosens> {
     let was: toml::Table = before.parse().unwrap_or_default();
     let is: toml::Table = after.parse().unwrap_or_default();
     let mut found: Vec<(String, String)> = Vec::new();
@@ -161,7 +167,7 @@ pub(crate) fn of(before: &str, after: &str, keys: &[Vec<String>]) -> Option<Loos
     found.extend(
         cheaper
             .iter()
-            .filter_map(|name| counts_for_less(&was, &is, name)),
+            .filter_map(|name| counts_for_less(&was, &is, name, capped.contains(name))),
     );
     let word = found.first()?.0.clone();
     Some(Loosens {
@@ -181,9 +187,14 @@ pub(crate) fn capped_in_dollars(config: &toml::Table, name: &str) -> bool {
 
 /// The word and the sentence for a provider whose price goes down or is
 /// taken away while a cap in dollars counts what it uses.
-fn counts_for_less(was: &toml::Table, is: &toml::Table, name: &str) -> Option<(String, String)> {
+fn counts_for_less(
+    was: &toml::Table,
+    is: &toml::Table,
+    name: &str,
+    capped: bool,
+) -> Option<(String, String)> {
     let provider = ["providers", name].map(String::from);
-    if !capped_in_dollars(was, name) || at(is, &provider).is_none() {
+    if !(capped || capped_in_dollars(was, name)) || at(is, &provider).is_none() {
         return None;
     }
     // Input that is cached has the price of input when it has none itself.
@@ -368,6 +379,11 @@ fn hosted(config: &ActonAIConfig, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With no cap but those in the text.
+    fn of(before: &str, after: &str, keys: &[Vec<String>]) -> Option<Loosens> {
+        super::of(before, after, keys, &BTreeSet::new())
+    }
     use crate::config::config_file::{edited, Edit};
 
     const FILE: &str = r#"

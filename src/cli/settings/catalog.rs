@@ -229,6 +229,8 @@ pub(crate) fn sheet(
             .map(|running| running.limits_live)
             .unwrap_or_default(),
         // The command gives a runtime no price that the file does not.
+        // Nor a cap.
+        capped_by_program: &std::collections::BTreeSet::new(),
         priced_by_program: &std::collections::BTreeSet::new(),
         refuses_by_default: false,
         is_set: &is_set,
