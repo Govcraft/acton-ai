@@ -229,6 +229,8 @@ pub(crate) const CLASSES: &[(&str, Class, Looser)] = &[
     // Held wherever it points: a file that comes with the project could
     // hold facts nobody here saved, and each is told to the model.
     ("persistence.memory_path", Judged, Never),
+    // Which path of the same server a request goes to.
+    ("providers.*.api", Free, Never),
     // A project's own key, written in its file, is its to give.
     ("providers.*.api_key", Free, Never),
     // The three that decide where a key and the conversation go.

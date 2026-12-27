@@ -154,6 +154,7 @@ Available builder methods:
 | `.with_top_p(f64)` | Set nucleus sampling (top-p) | Provider default |
 | `.with_top_k(u32)` | Set top-k sampling (Anthropic, Ollama, OpenAI-compatible) | Provider default |
 | `.with_stop_sequences(vec)` | Set custom stop sequences | None |
+| `.with_api(api)` | [Which of OpenAI's two APIs](#responses-or-chat-completions) to use | Responses at OpenAI's own address, Chat Completions elsewhere |
 | `.with_reasoning_field(field)` | [Send the model's reasoning back](#sending-reasoning-back) in this field (OpenAI-compatible) | Not sent back |
 
 ## Sampling parameters
@@ -177,7 +178,6 @@ let config = ProviderConfig::openai("sk-...")
     .with_sampling(SamplingParams {
         temperature: Some(0.8),
         top_p: Some(0.95),
-        frequency_penalty: Some(0.5),
         ..Default::default()
     });
 ```
@@ -199,6 +199,7 @@ top_k = 40
 type = "openai"
 model = "gpt-4o"
 api_key_env = "OPENAI_API_KEY"
+api = "chat-completions"   # the penalties need it
 temperature = 0.8
 frequency_penalty = 0.5
 presence_penalty = 0.3
@@ -222,15 +223,33 @@ In 0.41 and later, [override sampling and configuration per call](/docs/running-
 | `temperature` | `f64` | All providers | Controls randomness (0.0 = deterministic, higher = more random) |
 | `top_p` | `f64` | All providers | Nucleus sampling -- consider tokens within this cumulative probability |
 | `top_k` | `u32` | Anthropic, Ollama, OpenAI-compatible | Only consider the top-k most likely tokens |
-| `frequency_penalty` | `f64` | OpenAI | Penalize tokens based on their frequency in the text so far |
-| `presence_penalty` | `f64` | OpenAI | Penalize tokens that have appeared at all in the text so far |
-| `seed` | `u64` | OpenAI and compatible endpoints | Seed for reproducible sampling (best effort) |
-| `stop_sequences` | `Vec<String>` | All providers | Custom sequences that cause the model to stop generating |
+| `frequency_penalty` | `f64` | OpenAI's [Chat Completions](#responses-or-chat-completions) and compatible endpoints | Penalize tokens based on their frequency in the text so far |
+| `presence_penalty` | `f64` | OpenAI's Chat Completions and compatible endpoints | Penalize tokens that have appeared at all in the text so far |
+| `seed` | `u64` | OpenAI's Chat Completions and compatible endpoints | Seed for reproducible sampling (best effort) |
+| `stop_sequences` | `Vec<String>` | All providers, on OpenAI only over Chat Completions | Custom sequences that cause the model to stop generating |
 | `reasoning_effort` | `ReasoningEffort` | All providers, where the model takes it | `"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"` or `"max"` |
 
 {% callout type="note" title="Provider-specific parameters" %}
 Set `type = "openai-compatible"` for servers such as llama-server or vLLM that accept `top_k`. With `type = "openai"`, the client omits `top_k` even if you set a custom base URL. If you leave `top_k` unset, the server chooses its default.
 {% /callout %}
+
+## Responses or Chat Completions
+
+OpenAI's newest models take tool calls only on its Responses API, or on Chat Completions only with reasoning turned off. An `openai` provider at OpenAI's own address, regional addresses included, therefore uses Responses. One with another `base_url` uses Chat Completions. Set `api` to choose:
+
+```toml
+[providers.openai]
+type = "openai"
+model = "gpt-4o"
+api_key_env = "OPENAI_API_KEY"
+api = "chat-completions"   # or "responses"
+```
+
+{% callout type="warning" title="Seeds, stop sequences and penalties" %}
+The Responses API has no `seed`, `stop_sequences`, `frequency_penalty` or `presence_penalty`. A provider or job that sets one is refused before any request is sent, and the error gives the line to add: `api = "chat-completions"`.
+{% /callout %}
+
+In Rust, use `ProviderConfig::with_api(OpenAiApi::ChatCompletions)`. `ActonAI::check_sampling` tells you before a run whether a provider, and those that may take over from it, have a field for every setting. A run record names the API of each request. The [provider reference](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/providers.md#responses-or-chat-completions) has the rest, such as what `extra_body` may hold.
 
 ## Model-specific request fields
 

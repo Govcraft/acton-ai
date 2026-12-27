@@ -12,7 +12,8 @@ fn scripted_rounds_render_the_wire_shape_the_client_parses() {
     let body = Round::text("hello")
         .with_tool_call("call_1", "echo", json!({"value": "hi"}))
         .with_cached_usage(100, 5, 40)
-        .to_sse();
+        .sse_events()
+        .concat();
 
     let chunks: Vec<Value> = body
         .lines()
@@ -48,7 +49,8 @@ fn scripted_rounds_render_the_wire_shape_the_client_parses() {
     let plain = Round::text("hi")
         .with_usage(7, 8)
         .with_reasoning("plan", 3)
-        .to_sse();
+        .sse_events()
+        .concat();
     assert!(plain.contains(r#""reasoning_content":"plan""#), "{plain}");
     assert!(
         plain.contains(r#""completion_tokens_details":{"reasoning_tokens":3}"#),
@@ -58,9 +60,13 @@ fn scripted_rounds_render_the_wire_shape_the_client_parses() {
     let repeated = Round::text("hi")
         .with_usage(7, 8)
         .with_usage_finish_reason("stop")
-        .to_sse();
+        .sse_events()
+        .concat();
     assert_eq!(repeated.matches(r#""finish_reason":"stop""#).count(), 2);
-    let truncated = Round::text("partial").with_finish_reason("length").to_sse();
+    let truncated = Round::text("partial")
+        .with_finish_reason("length")
+        .sse_events()
+        .concat();
     assert!(
         truncated.contains(r#""finish_reason":"length""#),
         "{truncated}"
@@ -79,7 +85,9 @@ fn scripted_rounds_render_the_wire_shape_the_client_parses() {
 /// looks after the 200 headers have already gone out.
 #[test]
 fn a_mid_stream_error_round_dies_without_finishing() {
-    let body = Round::mid_stream_error("partial ", "connection reset").to_sse();
+    let body = Round::mid_stream_error("partial ", "connection reset")
+        .sse_events()
+        .concat();
 
     assert!(body.contains(r#""content":"partial ""#), "{body}");
     assert!(
@@ -249,7 +257,10 @@ fn deltas(sse: &str) -> Vec<String> {
 fn a_chunked_answer_goes_out_one_event_a_piece() {
     let round = Round::text_chunks(["Hel", "lo, ", "world"]);
 
-    assert_eq!(deltas(&round.to_sse()), ["Hel", "lo, ", "world"]);
+    assert_eq!(
+        deltas(&round.sse_events().concat()),
+        ["Hel", "lo, ", "world"]
+    );
     // A request that asked for no stream still gets the whole answer.
     assert_eq!(
         round.to_completion()["choices"][0]["message"]["content"],
@@ -273,7 +284,7 @@ fn an_answer_by_word_joins_back_into_the_text_it_was_given() {
     }
     assert_eq!(words("one two  three"), ["one", " two", "  three"]);
     assert_eq!(
-        deltas(&Round::text_by_word("a slow answer").to_sse()),
+        deltas(&Round::text_by_word("a slow answer").sse_events().concat()),
         ["a", " slow", " answer"]
     );
 }
@@ -350,4 +361,48 @@ async fn a_looping_server_starts_its_script_again() {
 async fn a_looping_server_with_no_script_still_says_so() {
     let server = MockServer::start_looping(vec![]).await;
     assert_eq!(ask(&server, true).await.status().as_u16(), 500);
+}
+
+#[test]
+fn a_round_says_the_same_over_both_apis() {
+    let round = Round::tool_call("call_1", "add", json!({"a": 1}))
+        .with_reasoning("Think.", 4)
+        .with_cached_usage(10, 6, 3);
+    let response = round.to_response();
+    assert_eq!(response["status"], "completed");
+    assert_eq!(response["output"][0]["type"], "reasoning");
+    assert_eq!(response["output"][1]["call_id"], "call_1");
+    assert_eq!(response["output"][1]["arguments"], "{\"a\":1}");
+    assert_eq!(
+        response["usage"]["input_tokens_details"]["cached_tokens"],
+        3
+    );
+
+    let events = round.response_events();
+    let last = events.last().expect("a stream has an end");
+    assert!(last.starts_with("event: response.completed\n"), "{last}");
+    let died = Round::mid_stream_error("partial", "connection reset").response_events();
+    assert!(died.concat().contains("partial"));
+    assert!(died
+        .last()
+        .is_some_and(|last| last.starts_with("event: response.failed\n")));
+    let cut_off = Round::text("partial").with_finish_reason("length");
+    assert_eq!(cut_off.to_response()["status"], "incomplete");
+}
+
+#[test]
+fn a_field_of_chat_completions_is_refused_by_name() {
+    let error = responses::objection(&json!({"input": [], "seed": 7})).expect("it is refused");
+    assert_eq!(error["error"]["param"], "seed");
+    assert_eq!(responses::objection(&json!({"input": []})), None);
+}
+
+#[test]
+fn a_recorded_request_reads_the_same_over_both_apis() {
+    let responses = json!({
+        "tools": [{"type": "function", "name": "add"}],
+        "input": [{"type": "function_call_output", "call_id": "call_1", "output": "3"}],
+    });
+    assert!(tool_named(&responses, "add").is_some());
+    assert_eq!(tool_results(&responses), ["3"]);
 }

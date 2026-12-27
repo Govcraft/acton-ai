@@ -1,6 +1,7 @@
 //! A request or a reply that failed, as the error a caller can act on.
 
 use crate::error::LLMError;
+use crate::ExtraBody;
 use serde::Deserialize;
 use serde_json::Value;
 use std::time::Duration;
@@ -10,6 +11,8 @@ pub(super) struct Failure {
     pub(super) status: u16,
     /// `error.code`, when the body is the API's error object.
     code: Option<String>,
+    /// `error.type`, the broad kind of failure.
+    kind: Option<String>,
     /// `error.param`, which names the unsupported part of a request.
     param: Option<String>,
     /// The API's message, or the body as text when it has another shape.
@@ -23,6 +26,8 @@ pub(super) struct Failure {
 struct ErrorObject {
     #[serde(default)]
     code: Option<Value>,
+    #[serde(default, rename = "type")]
+    kind: Option<Value>,
     #[serde(default)]
     param: Option<Value>,
     #[serde(default)]
@@ -30,7 +35,7 @@ struct ErrorObject {
 }
 
 impl Failure {
-    pub(super) async fn read(response: reqwest::Response, sent: &str) -> Self {
+    pub(super) async fn read(response: reqwest::Response, sent: Option<&str>) -> Self {
         let status = response.status().as_u16();
         let header = |name: &str| {
             response
@@ -45,7 +50,7 @@ impl Failure {
             .map(Duration::from_secs);
         let body = response.text().await.unwrap_or_default();
         // A server that refuses a token may quote it back.
-        let body = crate::openai::without_key(&body, Some(sent));
+        let body = crate::openai::without_key(&body, sent);
         let mut failure = Self::of_body(status, &body);
         failure.request_id = request_id;
         failure.retry_after = retry_after;
@@ -64,13 +69,19 @@ impl Failure {
             .as_ref()
             .and_then(|value| value.get("detail"))
             .and_then(Value::as_str);
-        let (code, param, message) = match error {
-            Some(error) => (text_of(error.code), text_of(error.param), error.message),
-            None => (None, None, detail.map(str::to_owned)),
+        let (code, kind, param, message) = match error {
+            Some(error) => (
+                text_of(error.code),
+                text_of(error.kind),
+                text_of(error.param),
+                error.message,
+            ),
+            None => (None, None, None, detail.map(str::to_owned)),
         };
         Self {
             status,
             code,
+            kind,
             param,
             message: message
                 .filter(|message| !message.trim().is_empty())
@@ -98,7 +109,51 @@ impl Failure {
         text
     }
 
-    pub(super) fn into_error(self) -> LLMError {
+    /// The failure of a request that was authorized with an API key and
+    /// carried the fields of `extra`.
+    ///
+    /// The kinds are those the Chat Completions client reports, so that a
+    /// caller need not know which API was used.
+    pub(super) fn into_key_error(self, extra: &ExtraBody) -> LLMError {
+        const OUT_OF_QUOTA: Option<&str> = Some("insufficient_quota");
+
+        let (code, kind) = (self.code.as_deref(), self.kind.as_deref());
+        let described = self.described();
+        if self.status == 401
+            || code == Some("invalid_api_key")
+            || matches!(kind, Some("authentication_error" | "invalid_api_key"))
+        {
+            LLMError::authentication_failed(described)
+        } else if code == OUT_OF_QUOTA || kind == OUT_OF_QUOTA {
+            LLMError::quota_exhausted(described)
+        } else if self.status == 429 {
+            LLMError::rate_limited(self.retry_after.unwrap_or(Duration::from_secs(60)))
+        } else if self.status == 400 || kind == Some("invalid_request_error") {
+            LLMError::invalid_request(match self.refused_extra(extra) {
+                Some(key) => format!(
+                    "{described}. `extra_body.{key}` is from your settings. If it is a field of \
+                     Chat Completions, move the provider to that API with \
+                     api = \"chat-completions\""
+                ),
+                None => described,
+            })
+        } else {
+            LLMError::api_error(self.status, described, self.kind.or(self.code))
+        }
+    }
+
+    /// The field of `extra` the API refused, when it named one of them.
+    fn refused_extra(&self, extra: &ExtraBody) -> Option<String> {
+        // `text.verbosity` and `items[0]` are about their first part.
+        let named = self.param.as_deref()?.split(['.', '[']).next()?;
+        extra
+            .as_object()
+            .contains_key(named)
+            .then(|| named.to_owned())
+    }
+
+    /// The failure of a request on a person's ChatGPT plan.
+    pub(super) fn into_plan_error(self) -> LLMError {
         let described = self.described();
         match (self.code.as_deref(), self.status) {
             (Some("subscription_sharing_usage_limit_exceeded"), _) => {
@@ -150,6 +205,7 @@ pub(super) fn in_band_failure(error: Option<&Value>) -> LLMError {
         // Only the code decides the kind of an in-band failure. Without
         // one it is a stream that failed, which a caller may run again.
         status: 0,
+        kind: text_of(error.kind),
         param: text_of(error.param),
         message: error
             .message
@@ -167,8 +223,10 @@ pub(super) fn in_band_failure(error: Option<&Value>) -> LLMError {
                 | "subscription_sharing_user_unavailable" => 503,
                 _ => 403,
             };
-            Failure { status, ..failure }.into_error()
+            Failure { status, ..failure }.into_plan_error()
         }
+        // Waiting does not refill an account, so it is not run again.
+        Some("insufficient_quota") => LLMError::quota_exhausted(failure.described()),
         Some(code) => LLMError::stream_error(format!(
             "the response failed: {} (code: {code})",
             failure.described()

@@ -77,6 +77,12 @@ pub(super) async fn make(
         .filter(|name| ai.has_provider(name))
         .unwrap_or_else(|| ai.default_provider_name().to_string());
     let sent = Sent::of(&record);
+    // A setting that would be refused when the first run asks is refused
+    // here, before the person agrees to anything.
+    if let Some(sampling) = &sent.sampling {
+        ai.check_sampling(&provider, sampling)
+            .map_err(|error| AgainErrorKind::SettingRefused(error.to_string()))?;
+    }
     let not_on_record = sent.missing();
     let credential_replaced = sent
         .system
