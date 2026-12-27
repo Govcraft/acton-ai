@@ -642,6 +642,7 @@ async fn words_go_with_a_no_and_with_nothing_else() {
             _ => (ApprovalDecision::Approve, None),
         };
         assert_eq!(decision, expected);
+        app.flushed().await;
         let heard = app.record.ask(WhatWasHeard).await.expect("answered").0;
         assert_eq!(heard.last().expect("announced").words, words);
     }
