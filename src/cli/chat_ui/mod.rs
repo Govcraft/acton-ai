@@ -41,6 +41,7 @@ pub(crate) use agents_md::{left_out, AgentsDesk};
 pub(crate) use back_view::outcome_lines;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 pub(crate) use text::printable;
 
 use acton_reactive::prelude::*;
@@ -170,6 +171,12 @@ impl SettingsDesk {
     pub(crate) fn with_providers_of(mut self, ai: crate::facade::ActonAI) -> Self {
         self.ai = Some(ai);
         self
+    }
+
+    /// The provider the chat is on, where the settings answer.
+    async fn provider(&self) -> Option<String> {
+        let sheet = self.keeper.ask(Look).await.ok()?;
+        Some(sheet.entry(Id::Provider)?.shown.clone())
     }
 }
 
@@ -347,6 +354,9 @@ pub(crate) async fn run(
 
     // A change to a setting that waits for the person to type its word.
     let mut awaiting_word: Option<Pending> = None;
+    // The chat was to move to another model and did not. What the person
+    // had typed before they could read so is not sent to the old one.
+    let mut stayed = false;
 
     let result = loop {
         // reedline's `read_line` is blocking — move it to a dedicated thread
@@ -354,13 +364,17 @@ pub(crate) async fn run(
         // history state persists across turns.
         let prompt = left_prompt.clone();
         let read = tokio::task::spawn_blocking(move || {
+            let typed_ahead = stayed && crossterm::event::poll(Duration::ZERO).unwrap_or(false);
             let sig = editor.read_line(&prompt);
-            (editor, sig)
+            (editor, sig, typed_ahead)
         })
         .await;
 
         let (returned, sig) = match read {
-            Ok(pair) => pair,
+            Ok((editor, sig, typed_ahead)) => {
+                stayed = typed_ahead;
+                (editor, sig)
+            }
             Err(join_err) => {
                 break Err(ActonAIError::prompt_failed(format!(
                     "reedline read thread panicked: {join_err}"
@@ -398,7 +412,8 @@ pub(crate) async fn run(
         // included, leaves the setting as it was.
         if let Some(pending) = awaiting_word.take() {
             if let Some(desk) = &settings {
-                confirm_at_the_prompt(desk, &pending, trimmed).await;
+                let still = confirm_at_the_prompt(desk, &pending, trimmed).await;
+                stayed = still || (stayed && !pending.moves);
             }
             continue;
         }
@@ -422,6 +437,19 @@ pub(crate) async fn run(
         }
 
         match slash::parse(trimmed) {
+            // Typed before the person could read that the chat did not move.
+            slash::SlashAction::NotSlash | slash::SlashAction::Retry if stayed => {
+                let on = match &settings {
+                    Some(desk) => desk.provider().await,
+                    None => None,
+                };
+                println!(
+                    "{}(not sent, the chat is on {} · ↑ and Enter send it){}",
+                    theme.dim_open,
+                    on.as_deref().unwrap_or("the model it was on"),
+                    theme.dim_close
+                );
+            }
             slash::SlashAction::NotSlash => {
                 if turns.take(Ask::New(trimmed.to_string())).await == Next::Exit {
                     break Ok(());
@@ -445,11 +473,11 @@ pub(crate) async fn run(
             slash::SlashAction::History => print_history(&conv.history(), &theme),
             action @ (slash::SlashAction::Settings(_) | slash::SlashAction::Model(_)) => {
                 let arguments = slash::settings_arguments(&action);
-                awaiting_word = match &settings {
-                    Some(desk) => settings_at_the_prompt(desk, &arguments).await,
+                (awaiting_word, stayed) = match &settings {
+                    Some(desk) => settings_at_the_prompt(desk, &arguments, stayed).await,
                     None => {
                         println!("(this chat has no settings to show)");
-                        None
+                        (None, stayed)
                     }
                 };
             }
@@ -513,11 +541,17 @@ pub(crate) async fn run(
 }
 
 /// `/settings` at the line prompt, where there is no panel: the list, one
-/// setting, or a change. Returns a change that now waits for its word.
+/// setting, or a change. Returns a change that now waits for its word, and
+/// whether the chat is still on a model the person wanted to leave, which
+/// it was before this if `stayed`.
 ///
 /// The loop is outside the actors, so it asks the keeper and waits for
 /// the answer.
-async fn settings_at_the_prompt(desk: &SettingsDesk, arguments: &str) -> Option<Pending> {
+async fn settings_at_the_prompt(
+    desk: &SettingsDesk,
+    arguments: &str,
+    stayed: bool,
+) -> (Option<Pending>, bool) {
     let print = |lines: Vec<text::Line>| {
         for line in lines {
             println!("{}", line.text());
@@ -527,7 +561,7 @@ async fn settings_at_the_prompt(desk: &SettingsDesk, arguments: &str) -> Option<
         settings_view::Ask::Look { open } => {
             let Ok(sheet) = desk.keeper.ask(Look).await else {
                 println!("(the settings did not answer)");
-                return None;
+                return (None, stayed);
             };
             match open.as_deref().map(|named| (named, sheet.find(named))) {
                 None => {
@@ -548,7 +582,7 @@ async fn settings_at_the_prompt(desk: &SettingsDesk, arguments: &str) -> Option<
                     sheet.words().join(", ")
                 ))),
             }
-            None
+            (None, stayed)
         }
         settings_view::Ask::Change(change) => match desk.keeper.ask(change).await {
             Ok(Outcome::Pending(pending)) => {
@@ -557,22 +591,23 @@ async fn settings_at_the_prompt(desk: &SettingsDesk, arguments: &str) -> Option<
                     "\n  Type {} and press Enter to confirm. Anything else leaves it as it is.",
                     pending.word.as_str()
                 );
-                Some(pending)
+                (Some(pending), stayed)
             }
             Ok(outcome) => {
                 print(settings_view::outcome_lines(&outcome));
-                None
+                let moved = matches!(&outcome, Outcome::Changed(changed) if changed.moves);
+                (None, outcome.stayed() || (stayed && !moved))
             }
             Err(_) => {
                 println!("(the settings did not answer)");
-                None
+                (None, true)
             }
         },
         // The command never asks for these: they follow a pending change,
         // or a panel that is open.
         settings_view::Ask::Confirm(_)
         | settings_view::Ask::Withdraw(_)
-        | settings_view::Ask::Models => None,
+        | settings_view::Ask::Models => (None, stayed),
     }
 }
 
@@ -598,22 +633,26 @@ async fn models_at_the_prompt(ai: &crate::facade::ActonAI, print: impl Fn(Vec<te
 }
 
 /// Carries out a change that waited for its word, when `typed` is that
-/// word, and drops it otherwise.
-async fn confirm_at_the_prompt(desk: &SettingsDesk, pending: &Pending, typed: &str) {
-    let lines = if typed == pending.word.as_str() {
-        let ticket = pending.ticket.clone();
+/// word, and drops it otherwise. Returns whether the chat is still on a
+/// model the person wanted to leave.
+async fn confirm_at_the_prompt(desk: &SettingsDesk, pending: &Pending, typed: &str) -> bool {
+    let ticket = pending.ticket.clone();
+    let (lines, stayed) = if typed == pending.word.as_str() {
         match desk.keeper.ask(Confirm { ticket }).await {
-            Ok(outcome) => settings_view::outcome_lines(&outcome),
-            Err(_) => settings_view::refused_lines("The settings did not answer."),
+            Ok(outcome) => (settings_view::outcome_lines(&outcome), outcome.stayed()),
+            Err(_) => (
+                settings_view::refused_lines("The settings did not answer."),
+                pending.moves,
+            ),
         }
     } else {
-        let ticket = pending.ticket.clone();
         desk.keeper.send(Withdraw { ticket }).await;
-        settings_view::kept_lines(pending)
+        (settings_view::kept_lines(pending), pending.moves)
     };
     for line in lines {
         println!("{}", line.text());
     }
+    stayed
 }
 
 /// What is not in the store of a chat that has closed, and why. `None` when

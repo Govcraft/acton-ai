@@ -58,7 +58,9 @@ use crate::record::{StoredRecord, WhichTurn};
 use crate::remedy::Remedy;
 use crate::session::asked::{AnswerCall, AnswerSetting};
 use crate::session::back::{GoBack, NotBack, Places, PlacesFound, WentBack, WhereTo};
-use crate::session::chat::{Clear, Pause, Resume, SendNext, Stop, TakeBack, TryAgain, CLOSE_LIMIT};
+use crate::session::chat::{
+    Clear, Hold, Pause, Resume, SendNext, Stop, TakeBack, TryAgain, CLOSE_LIMIT,
+};
 use crate::session::errand::{ErrandOver, YourTurn};
 use crate::session::row::{LastExchange, RowId};
 use crate::session::sessions::{Session, Sessions};
@@ -365,6 +367,7 @@ enum ForChat {
     Stop(RowId),
     TakeBack(RowId),
     SendNext,
+    Hold,
     Pause,
     Resume,
     Answer(AnswerCall),
@@ -408,6 +411,7 @@ impl Mail {
                         ForChat::Stop(row) => chat.send(Stop { row }).await,
                         ForChat::TakeBack(row) => chat.send(TakeBack { row }).await,
                         ForChat::SendNext => chat.send(SendNext).await,
+                        ForChat::Hold => chat.send(Hold).await,
                         ForChat::Pause => chat.send(Pause).await,
                         ForChat::Resume => chat.send(Resume).await,
                         ForChat::Answer(answer) => chat.send(answer).await,
@@ -489,6 +493,8 @@ impl LiveScreen {
                 Effect::Submit(text) => self.entered.push(Self::entered(text)),
                 Effect::TakeBack(row) => self.for_chat.push(ForChat::TakeBack(row)),
                 Effect::SendNext => self.for_chat.push(ForChat::SendNext),
+                // Ahead of the `Resume` that ends the wait for the panel.
+                Effect::Hold => self.for_chat.push(ForChat::Hold),
                 Effect::Interrupt => match self.screen.stoppable().cloned() {
                     Some(row) => self.for_chat.push(ForChat::Stop(row)),
                     None => self.signal(Signal::Interrupt),
@@ -1187,9 +1193,10 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
     });
     // The view says the same and is what the screen goes by.
     screen.mutate_on_sync::<YourTurn>(|_, _| {});
-    screen.mutate_on_sync::<Arrived>(|actor, _| {
+    screen.mutate_on::<Arrived>(|actor, _| {
+        let own = actor.handle().clone();
         actor.model.screen.arrived();
-        actor.model.settle();
+        Reply::pending(actor.model.mail(&own).send())
     });
     screen.mutate_on_sync::<AboutPictures>(|actor, ctx| {
         let AboutPictures { row, text, lines } = ctx.message().clone();
