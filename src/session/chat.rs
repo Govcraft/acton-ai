@@ -1507,13 +1507,18 @@ fn command_over(actor: &mut Chat, ended: &CommandEnded) {
     note_command(actor, ran, ended.note.clone());
 }
 
+/// Tells the conversation of a command. What the model reads of it holds no
+/// key or token of the runtime, as they are now.
 fn note_command(actor: &mut Chat, ran: Command, note: Option<String>) {
     let Some(running) = actor.model.rules.view().command else {
         return;
     };
-    let conversation = actor.model.setup().conversation.clone();
+    let setup = actor.model.setup();
     let noting = async move {
+        let conversation = &setup.conversation;
         if let Some(note) = note {
+            let secrets = setup.ai.secrets().await;
+            let note = secrets.taken_out_of(&note).unwrap_or(note);
             conversation.note(note).await;
             if let Err(error) = conversation.sync().await {
                 tracing::warn!(%error, "a command's note may be saved with a later turn");
