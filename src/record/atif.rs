@@ -526,6 +526,7 @@ mod tests {
             duration_ms: 12,
             messages_carried: carried,
             messages_added: added,
+            said_meanwhile: Vec::new(),
             tools: Vec::new(),
             tool_choice: None,
             sampling: None,

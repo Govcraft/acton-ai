@@ -113,6 +113,7 @@ pub(crate) async fn start_stream_collector(runtime: &mut ActorRuntime) -> ActorH
                 transient_error: end.transient_error.clone(),
                 failure_reason: end.failure_reason.clone(),
                 sign_in_required: end.sign_in_required,
+                user_after_tools_refused: end.user_after_tools_refused,
                 reasoning_state: end.reasoning_state.clone(),
             })));
         }
@@ -293,6 +294,7 @@ mod tests {
                 transient_error: None,
                 failure_reason: None,
                 sign_in_required: false,
+                user_after_tools_refused: false,
                 reasoning_state: None,
             })
             .await;

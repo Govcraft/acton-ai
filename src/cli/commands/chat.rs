@@ -683,7 +683,7 @@ pub async fn execute<'a>(
                     let mut turn = vec![Message::user(content)];
                     turn.push(Message::assistant(&response.text));
                     let added =
-                        Saved::default().added(&turn, Attempt::First, &response.compactions);
+                        Saved::default().added(&turn, &[], Attempt::First, &response.compactions);
                     let saved = chat_session::save_turn(
                         &store,
                         &session_name,

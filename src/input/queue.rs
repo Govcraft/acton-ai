@@ -4,6 +4,20 @@ use std::sync::Arc;
 
 use crate::types::MessageId;
 
+/// When a message that waits may go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Goes {
+    /// Into the running turn at its next pause, or as the next message when
+    /// the turn ends without one.
+    #[default]
+    AtTheNextPause,
+    /// Once what runs has ended. For something to do after the work at
+    /// hand, and for a command of the front end's own, which a turn cannot
+    /// take in.
+    AfterTheTurn,
+}
+
 /// A message that waits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -12,6 +26,8 @@ pub struct Waiting<I = MessageId> {
     pub id: I,
     /// What the person wrote.
     pub text: Arc<str>,
+    /// When it may go.
+    pub goes: Goes,
 }
 
 impl<I> Waiting<I> {
@@ -22,7 +38,14 @@ impl<I> Waiting<I> {
         Self {
             id,
             text: text.into(),
+            goes: Goes::default(),
         }
+    }
+
+    /// The same message, going when `goes` says.
+    #[must_use]
+    pub fn going(self, goes: Goes) -> Self {
+        Self { goes, ..self }
     }
 }
 
@@ -38,6 +61,15 @@ impl<I> Waiting<I> {
 ///   rest follow when it is answered.
 /// - A command of the person's own changes neither.
 /// - A message that waits can be taken back, to be changed or dropped.
+///
+/// A turn that was begun with
+/// [`TurnOptions::add_from`](crate::conversation::TurnOptions::add_from)
+/// takes messages in while it runs. When it asks,
+/// [`hand_in`](Self::hand_in) gives it what may go. Those messages stay
+/// here, on their way, until [`went_in`](Self::went_in) hears that the turn
+/// has them, so that one the turn never took is sent when it is over. No
+/// message overtakes another: one that goes after the turn holds back
+/// those behind it.
 ///
 /// An application that has to start another runtime to change the model
 /// [pauses](Self::pause) the messages between two turns, and moves them
@@ -65,6 +97,8 @@ impl<I> Waiting<I> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageQueue<I = MessageId> {
     waiting: Arc<[Waiting<I>]>,
+    /// How many of them, from the first, a running turn was handed.
+    on_the_way: usize,
     held: bool,
     paused: bool,
     handed_over: bool,
@@ -75,6 +109,7 @@ impl<I> Default for MessageQueue<I> {
     fn default() -> Self {
         Self {
             waiting: Arc::from(Vec::new()),
+            on_the_way: 0,
             held: false,
             paused: false,
             handed_over: false,
@@ -130,6 +165,7 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
     pub fn carried(&self) -> Self {
         Self {
             waiting: Arc::clone(&self.waiting),
+            on_the_way: 0,
             held: self.held,
             paused: !self.is_empty(),
             handed_over: false,
@@ -156,9 +192,59 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
         self.waiting = self.waiting.iter().cloned().chain([message]).collect();
     }
 
-    /// An answer ended. One that failed holds what waits.
+    /// What a running turn may take in now, in order, for the answer to
+    /// its [`AnythingToAdd`](crate::conversation::AnythingToAdd).
+    ///
+    /// The messages stay here until [`went_in`](Self::went_in) names them.
+    /// One that was handed in before and not named since is handed in
+    /// again: the turn had stopped waiting for the answer.
+    pub fn hand_in(&mut self) -> Vec<Waiting<I>> {
+        if self.held || self.paused {
+            return Vec::new();
+        }
+        let handed: Vec<_> = self
+            .waiting
+            .iter()
+            .take_while(|message| message.goes == Goes::AtTheNextPause)
+            .cloned()
+            .collect();
+        self.on_the_way = handed.len();
+        handed
+    }
+
+    /// The running turn has the messages named in `ids`. Gives them back,
+    /// in order, to be shown where they went in.
+    ///
+    /// Call it for each [`Added`](crate::conversation::Added), and for
+    /// [`TurnEnded::added`](crate::conversation::TurnEnded::added) before
+    /// [`answered`](Self::answered). A name that is not here any more is
+    /// passed over, so naming a message twice does no harm.
+    pub fn went_in(&mut self, ids: &[I]) -> Vec<Waiting<I>> {
+        let (gone, rest): (Vec<_>, Vec<_>) = self
+            .waiting
+            .iter()
+            .cloned()
+            .partition(|message| ids.contains(&message.id));
+        self.on_the_way = self.on_the_way.saturating_sub(gone.len());
+        self.waiting = Arc::from(rest);
+        gone
+    }
+
+    /// Whether the message named `id` was handed to the running turn, which
+    /// has not said yet that it has it. It cannot be taken back meanwhile.
+    #[must_use]
+    pub fn is_on_the_way(&self, id: &I) -> bool {
+        self.waiting
+            .iter()
+            .take(self.on_the_way)
+            .any(|message| &message.id == id)
+    }
+
+    /// An answer ended. One that failed holds what waits. What was on its
+    /// way to the turn waits again.
     pub const fn answered(&mut self, failed: bool) {
         self.held = failed;
+        self.on_the_way = 0;
     }
 
     /// Keeps the messages until another model has taken over.
@@ -191,6 +277,7 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
         let (next, rest) = self.waiting.split_first()?;
         let next = next.clone();
         self.waiting = Arc::from(rest);
+        self.on_the_way = self.on_the_way.saturating_sub(1);
         Some(next)
     }
 
@@ -209,8 +296,12 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
         self.take_back(&id)
     }
 
-    /// Takes the message named `id` back. `None` when it has gone.
+    /// Takes the message named `id` back. `None` when it has gone, or is on
+    /// its way to the running turn.
     pub fn take_back(&mut self, id: &I) -> Option<Waiting<I>> {
+        if self.is_on_the_way(id) {
+            return None;
+        }
         let found = self
             .waiting
             .iter()
@@ -232,10 +323,7 @@ mod tests {
     use super::*;
 
     fn message(text: &str) -> Waiting {
-        Waiting {
-            id: MessageId::new(),
-            text: Arc::from(text),
-        }
+        Waiting::new(MessageId::new(), text)
     }
 
     fn queue(texts: &[&str]) -> MessageQueue {
@@ -342,6 +430,51 @@ mod tests {
 
         assert_eq!(texts(&queue), ["one", "three"]);
         assert_eq!(queue.taken(), Some(&two));
+    }
+
+    #[test]
+    fn a_turn_is_handed_what_may_go_and_nothing_overtakes() {
+        let mut queue = queue(&["one", "two"]);
+        queue.push(message("!ls").going(Goes::AfterTheTurn));
+        queue.push(message("three"));
+
+        let handed: Vec<_> = queue.hand_in();
+        let ids: Vec<_> = handed.iter().map(|one| one.id.clone()).collect();
+        assert_eq!(handed.len(), 2);
+        assert_eq!(texts(&queue), ["one", "two", "!ls", "three"]);
+        // The turn did not take them in time and asks again.
+        assert_eq!(queue.hand_in(), handed);
+
+        assert_eq!(queue.went_in(&ids), handed);
+        assert_eq!(queue.went_in(&ids), []);
+        assert_eq!(texts(&queue), ["!ls", "three"]);
+        assert_eq!(queue.hand_in(), []);
+        assert_eq!(goes(queue.pop()).as_deref(), Some("!ls"));
+    }
+
+    #[test]
+    fn a_message_on_its_way_is_not_taken_back_and_waits_again_when_not_taken() {
+        let mut queue = queue(&["one"]);
+        let one = queue.hand_in().remove(0);
+        assert!(queue.is_on_the_way(&one.id));
+        assert_eq!(queue.take_back_last(), None);
+
+        // Written after the turn asked, so not on its way.
+        queue.push(message("two"));
+        assert_eq!(goes(queue.take_back_last()).as_deref(), Some("two"));
+
+        queue.answered(false);
+        assert!(!queue.is_on_the_way(&one.id));
+        assert_eq!(queue.pop(), Some(one));
+    }
+
+    #[test]
+    fn a_turn_is_handed_nothing_that_is_held_or_paused() {
+        let mut held = queue(&["one"]).held();
+        assert_eq!(held.hand_in(), []);
+        let mut paused = queue(&["one"]);
+        paused.pause();
+        assert_eq!(paused.hand_in(), []);
     }
 
     #[test]

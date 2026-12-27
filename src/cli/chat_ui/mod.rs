@@ -788,7 +788,11 @@ impl<'a> Sent<'a> {
     /// `text` sent again. `saved` is how much of the conversation has been
     /// saved: a message that is its last, and saved, is not added again.
     pub(crate) fn again(conv: &Conversation, text: &'a str, saved: &Saved) -> Self {
-        let kept = saved.awaits_answer(&conv.history(), &Message::user(text));
+        let kept = saved.awaits_answer(
+            &conv.history(),
+            &conv.added_while_it_worked(),
+            &Message::user(text),
+        );
         Self { text, kept }
     }
 
@@ -1127,7 +1131,12 @@ async fn flush_new_messages(
     // conversation's line comes after that, so what is saved here is all
     // the turn left, and the next turn starts counting behind it.
     conv.sync().await?;
-    let added = saved.added(&conv.history(), turn.attempt, turn.records);
+    let added = saved.added(
+        &conv.history(),
+        &conv.added_while_it_worked(),
+        turn.attempt,
+        turn.records,
+    );
     if added.is_empty() {
         return Ok(());
     }

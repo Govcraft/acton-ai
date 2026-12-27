@@ -489,6 +489,14 @@ pub struct LLMStreamEnd {
     /// other key helps, and the person has to be asked.
     #[serde(default)]
     pub sign_in_required: bool,
+    /// Whether the round was refused because the model's chat template
+    /// takes no message from the user right after tool results.
+    ///
+    /// `true` only alongside [`StopReason::Error`]. The same request with a
+    /// message from the assistant in between is taken, and a turn sends it
+    /// that way by itself.
+    #[serde(default)]
+    pub user_after_tools_refused: bool,
     /// Reasoning the provider wants handed back with this round's
     /// assistant message on the next request of the turn.
     ///
@@ -515,6 +523,7 @@ impl LLMStreamEnd {
             transient_error: None,
             failure_reason: None,
             sign_in_required: false,
+            user_after_tools_refused: false,
             reasoning_state: None,
         }
     }
