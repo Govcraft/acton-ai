@@ -58,6 +58,7 @@ use crate::messages::{
 use crate::record::{StoredRecord, WhichTurn};
 use crate::remedy::Remedy;
 use crate::session::asked::AnswerCall;
+use crate::session::back::{GoBack, NotBack, Places, PlacesFound, WentBack, WhereTo};
 use crate::session::chat::{Clear, Pause, Resume, SendNext, Stop, TakeBack, TryAgain, CLOSE_LIMIT};
 use crate::session::errand::{ErrandOver, YourTurn};
 use crate::session::row::{LastExchange, RowId};
@@ -76,7 +77,7 @@ use super::settings_view::{self, Ask, Offer};
 use super::text::{Line, Tone};
 use super::{
     agents_md::{FileQuestion, Said, NOT_USED, NO_FILES},
-    question, slash, RunOptions, SettingsDesk,
+    question, slash, Left, RunOptions, SettingsDesk,
 };
 use crate::cli::settings::keeper::{
     AttachChat, Confirm, FileNews, Look, Outcome, SettingChanged, SettingQuestion, Staffed,
@@ -107,6 +108,8 @@ enum Signal {
     Interrupt,
     /// Leave the chat.
     Quit,
+    /// The conversation went back, and the chat has to be opened again.
+    WentBack(WentBack),
 }
 
 /// The screen: the terminal's one owner.
@@ -160,6 +163,8 @@ struct LiveScreen {
     entered: Vec<Entered>,
     /// What the screen has for the settings keeper that is not sent yet.
     to_ask: Vec<Ask>,
+    /// Where the person wants the chat to go back to, until it was asked.
+    to_go_back: Option<GoBack>,
     /// The providers whose services are to be asked for their models.
     to_list: Vec<String>,
     /// Who lists the project's files for `@`.
@@ -347,6 +352,7 @@ impl Default for LiveScreen {
             for_chat: Vec::new(),
             entered: Vec::new(),
             to_ask: Vec::new(),
+            to_go_back: None,
             to_list: Vec::new(),
             files: None,
             to_find: None,
@@ -385,6 +391,8 @@ struct Mail {
     /// What to ask the settings keeper, and the envelope its answer comes
     /// back to this actor in.
     asks: Vec<(OutboundEnvelope, Ask)>,
+    /// Where to go back to, for the chat, and this actor for its answer.
+    going_back: Option<(Session, ActorHandle, GoBack)>,
     /// Which providers' models to ask the registry for, in the same way.
     lists: Vec<(OutboundEnvelope, ListProviderModels)>,
     /// What to ask whoever lists the project's files.
@@ -414,6 +422,19 @@ impl Mail {
                         ForChat::Resume => chat.send(Resume).await,
                         ForChat::Answer(answer) => chat.send(answer).await,
                     }
+                }
+            }
+        }
+        if let Some((chat, own, back)) = self.going_back {
+            // Its answer comes as a message: files can be on a slow disk.
+            match chat.running().await {
+                Some(chat) => {
+                    let chat = own.create_envelope(Some(chat.reply_address()));
+                    chat.send(back).await;
+                }
+                None => {
+                    let result = Err(NotBack::Closing);
+                    own.send(WentBack { result }).await;
                 }
             }
         }
@@ -530,6 +551,11 @@ impl LiveScreen {
                     }
                     self.to_ask.push(ask);
                 }
+                Effect::GoBack(wanted) => {
+                    let now = chrono::Local::now().fixed_offset();
+                    self.to_go_back = Some(wanted.asked_of(self.screen.session_name(), now));
+                }
+                Effect::UndoGoingBack(turn) => self.to_go_back = Some(GoBack::undoing(turn)),
                 Effect::Files(looking) => self.to_find = Some(looking),
                 Effect::ReadPaste(paste) => self.to_read.push(paste),
             }
@@ -603,7 +629,9 @@ impl LiveScreen {
         let typed = std::mem::take(&mut self.typed);
         let for_chat = std::mem::take(&mut self.for_chat);
         let entered = std::mem::take(&mut self.entered);
+        let going_back = self.chat.clone().zip(self.to_go_back.take());
         Mail {
+            going_back: going_back.map(|(chat, back)| (chat, own.clone(), back)),
             chat: self
                 .chat
                 .clone()
@@ -713,6 +741,27 @@ struct Say {
 #[acton_message]
 struct Reopened {
     last: LastExchange,
+}
+
+/// `/back` was entered, and this is where the chat can go. The answer means
+/// that the panel has the box.
+#[acton_message]
+struct ShowPlaces {
+    places: Places,
+}
+
+/// Reply to [`ShowPlaces`].
+#[acton_message]
+struct PlacesShown;
+
+impl Request for ShowPlaces {
+    type Response = PlacesShown;
+}
+
+/// The chat was opened again after it went back.
+#[acton_message]
+struct CameBack {
+    went: WentBack,
 }
 
 /// `/settings` was entered, with what followed it.
@@ -868,7 +917,7 @@ pub(super) async fn run(
     conv: &Conversation,
     ai: &ActonAI,
     options: RunOptions,
-) -> Result<(), ActonAIError> {
+) -> Result<Left, ActonAIError> {
     let RunOptions {
         open,
         typed,
@@ -884,6 +933,7 @@ pub(super) async fn run(
         memory,
         notify,
         last,
+        went_back,
     } = options;
 
     // A terminal that reports no size is taken to be the usual one.
@@ -969,6 +1019,9 @@ pub(super) async fn run(
     if let Some(last) = last {
         screen.send(Reopened { last }).await;
     }
+    if let Some(went) = went_back {
+        screen.send(CameBack { went }).await;
+    }
     // A change the model proposes to its own settings is asked about
     // here too, by the settings keeper and whatever the approval mode.
     if let Some(keeper) = &keeper {
@@ -1041,7 +1094,7 @@ pub(super) async fn run(
         keeper_of_cases: keeper_of_cases.as_ref(),
         sources: &sources,
     };
-    chat.run(&mut heard).await;
+    let went_back = chat.run(&mut heard).await;
 
     if let Some(ticking) = ticking {
         ticking.cancel();
@@ -1072,7 +1125,13 @@ pub(super) async fn run(
         let _ = attention.handle().stop().await;
     }
     drop(mode);
-    super::not_saved(&last).map_or(Ok(()), |why| Err(ActonAIError::prompt_failed(why)))
+    if let Some(why) = super::not_saved(&last) {
+        return Err(ActonAIError::prompt_failed(why));
+    }
+    Ok(went_back.map_or(Left::Over, |went| Left::WentBack {
+        went: Box::new(went),
+        settings: last.settings.own,
+    }))
 }
 
 /// What the shell says has come. Leaves what there is to send.
@@ -1177,6 +1236,30 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
     });
     screen.mutate_on_sync::<Say>(|actor, ctx| {
         actor.model.screen.say(ctx.message().lines.clone());
+        actor.model.settle();
+    });
+    screen.mutate_on::<ShowPlaces>(|actor, ctx| {
+        let own = actor.handle().clone();
+        actor
+            .model
+            .screen
+            .places_found(ctx.message().places.clone());
+        let mail = actor.model.mail(&own);
+        let reply = ctx.reply_envelope();
+        Reply::pending(async move {
+            mail.send().await;
+            reply.send(PlacesShown).await;
+        })
+    });
+    screen.mutate_on::<WentBack>(|actor, ctx| {
+        let own = actor.handle().clone();
+        if actor.model.screen.went_back(ctx.message()) {
+            actor.model.signal(Signal::WentBack(ctx.message().clone()));
+        }
+        Reply::pending(actor.model.mail(&own).send())
+    });
+    screen.mutate_on_sync::<CameBack>(|actor, ctx| {
+        actor.model.screen.came_back(&ctx.message().went);
         actor.model.settle();
     });
     // `/settings`: the screen asks the keeper and goes on. The sheet, or
@@ -1635,18 +1718,21 @@ fn not_kept(why: &CasesErrorKind) -> String {
 }
 
 impl Chat<'_> {
-    async fn run(&self, heard: &mut mpsc::Receiver<Signal>) {
+    /// Returns what became of going back, when the chat has to be opened
+    /// again for it.
+    async fn run(&self, heard: &mut mpsc::Receiver<Signal>) -> Option<WentBack> {
         let mut carried = Carried::default();
         loop {
             let (row, text) = match heard.recv().await {
                 Some(Signal::Errand { row, text }) => (row, text),
                 // Nothing of the chat's own is running to stop.
                 Some(Signal::Interrupt) => continue,
-                Some(Signal::Quit) | None => return,
+                Some(Signal::WentBack(went)) => return Some(went),
+                Some(Signal::Quit) | None => return None,
             };
             let next = self.errand(&text, heard, &mut carried).await;
             if matches!(next, Next::Leave) {
-                return;
+                return None;
             }
             if let Some(chat) = self.sources.chat.running().await {
                 chat.send(ErrandOver { row }).await;
@@ -1664,6 +1750,7 @@ impl Chat<'_> {
         let mut leaving = false;
         let lines = match slash::parse(text.trim()) {
             slash::SlashAction::Retry => self.retry().await,
+            slash::SlashAction::Back => self.back().await,
             slash::SlashAction::Help => help(),
             slash::SlashAction::Clear => vec![self.clear().await],
             slash::SlashAction::History => history_lines(&self.conv.history()),
@@ -1725,6 +1812,20 @@ impl Chat<'_> {
             }
             None => vec![Line::dim("  There is no message to send again.")],
         }
+    }
+
+    /// `/back`: shows where the chat can go back to.
+    async fn back(&self) -> Vec<Line> {
+        let found = match self.sources.chat.running().await {
+            Some(chat) => chat.ask(WhereTo).await.ok(),
+            None => None,
+        };
+        let Some(PlacesFound { places }) = found else {
+            return vec![refused("The chat did not answer.".to_string())];
+        };
+        // What waits stays where it is until the person is done there.
+        let _ = self.sources.screen.ask(ShowPlaces { places }).await;
+        Vec::new()
     }
 
     /// `/clear`: the model starts from an empty conversation.
@@ -1945,7 +2046,7 @@ impl Chat<'_> {
                         Some(Signal::Interrupt) => {}
                         Some(Signal::Quit) | None => *leaving = true,
                         // None begins before this one is over.
-                        Some(Signal::Errand { .. }) => continue,
+                        Some(Signal::Errand { .. } | Signal::WentBack(_)) => continue,
                     }
                     stopping = true;
                     runs.send(StopRuns::new(plan.batch.clone())).await;
@@ -2136,7 +2237,7 @@ impl Chat<'_> {
                         Some(Signal::Interrupt) => {}
                         Some(Signal::Quit) | None => *leaving = true,
                         // None begins before this one is over.
-                        Some(Signal::Errand { .. }) => continue,
+                        Some(Signal::Errand { .. } | Signal::WentBack(_)) => continue,
                     }
                     skipped = true;
                     cases.send(SkipCheck::new(conversation.clone())).await;
@@ -2241,7 +2342,7 @@ impl Chat<'_> {
                         cancel.cancel().await;
                     }
                     // None begins before this one is over.
-                    Some(Signal::Errand { .. }) => {}
+                    Some(Signal::Errand { .. } | Signal::WentBack(_)) => {}
                 },
             }
         };
@@ -2445,6 +2546,10 @@ fn help() -> Vec<Line> {
             "start a new line; so does a \\ at the end of one",
         ),
         ("Esc, Ctrl+C", "stop the turn in progress"),
+        (
+            "Esc Esc",
+            "on an empty box: go back to before an earlier message",
+        ),
         ("Ctrl+C", "clear the box; twice on an empty box leaves"),
         ("Up, Down", "earlier messages; Up takes a queued one back"),
         (

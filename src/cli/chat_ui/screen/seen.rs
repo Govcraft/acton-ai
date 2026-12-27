@@ -157,7 +157,7 @@ impl Screen {
     /// Whether the input box is `/settings`' own, so that what waits must
     /// not go.
     pub(crate) fn holds_the_box(&self) -> bool {
-        self.settings.holds_the_box()
+        self.settings.holds_the_box() || self.back.holds_the_box()
     }
 
     /// The chat has what the person entered first of what it did not have.

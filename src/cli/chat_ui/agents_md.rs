@@ -113,6 +113,7 @@ fn start_of(all: &[String]) -> Vec<String> {
 }
 
 /// The instruction files of one chat, as its loop holds them.
+#[derive(Debug, Clone)]
 pub struct AgentsDesk {
     files: ActorHandle,
 }

@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use acton_reactive::prelude::*;
 
 use crate::cli::runtime::CliRuntime;
+use crate::input::typed::file_of;
 use crate::input::{KeepTyped, OpenTyped, TypedMessages};
 use crate::record::ChatFiles;
 use crate::types::ConversationId;
@@ -29,18 +30,21 @@ pub(crate) struct ChatTyped {
 impl ChatTyped {
     /// Starts keeping it for the session `name`, whose conversation is
     /// `id`, and gives what was typed in it before, the oldest first.
-    /// `None` when its file cannot be used: the chat then forgets what was
+    /// A conversation that `went_on_from` another begins with what was typed
+    /// in that one. `None` when its file cannot be used: the chat then forgets what was
     /// typed when it ends.
     pub(crate) async fn open(
         rt: &CliRuntime,
         id: &ConversationId,
         name: &str,
+        went_on_from: Option<&ConversationId>,
     ) -> Option<(Self, Vec<String>)> {
         let folder = ChatFiles::beside(rt.session_database()).typed;
         let secrets = rt.ai.secret_source();
+        let from = went_on_from.map(|from| file_of(&folder, from));
         let keeper = TypedMessages::start(rt.ai.runtime(), folder, secrets).await;
         let mut open = OpenTyped::new(id.clone());
-        open.starting_with = earlier(name);
+        open.starting_with = from.or_else(|| earlier(name));
         let failed = match keeper.ask(open).await.map(|opened| opened.result) {
             Ok(Ok(before)) => {
                 let conversation = id.clone();

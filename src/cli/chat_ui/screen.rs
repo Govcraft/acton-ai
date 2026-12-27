@@ -37,8 +37,9 @@ use super::markdown::{Markdown, Piece};
 use super::receipt::{tokens_in_short, Brief, Plans, Spends};
 use super::text::{count, elapsed, truncate, width, Line, Tone};
 use super::viewer::{AllOf, Did, Kept, Viewer};
-use super::{question, settings_view, slash, tool_render, tool_view};
+use super::{back_view, question, settings_view, slash, tool_render, tool_view};
 
+mod back;
 mod drops;
 mod files;
 mod reopened;
@@ -176,6 +177,10 @@ pub(crate) enum Effect {
     SaidOfFile { ticket: u64, said: Said },
     /// Something for the settings keeper.
     Settings(settings_view::Ask),
+    /// The person wants the chat to go back.
+    GoBack(back_view::Wanted),
+    /// They want the last going back on files undone, which is this.
+    UndoGoingBack(TurnId),
     /// Something for whoever lists the project's files.
     Files(Looking),
     /// A paste for them to read: it may be a picture that was dropped.
@@ -471,6 +476,8 @@ pub(crate) struct Screen {
     /// `/settings`: the panel, a change waiting for its word, and whether
     /// the keeper has yet to answer.
     settings: settings::Settings,
+    /// `/back`: the panel, and whether the chat goes back.
+    back: back::Back,
     /// How many calls of this turn the person said yes to when asked.
     approved: usize,
     /// What the turn's record adds to the line under it.
@@ -538,6 +545,7 @@ impl Screen {
             starts_anew: false,
             own_turn: None,
             settings: settings::Settings::default(),
+            back: back::Back::default(),
             approved: 0,
             brief: None,
             failure: Vec::new(),
@@ -1571,6 +1579,7 @@ impl Screen {
         self.asking.front().is_none_or(|asking| asking.saying)
             && self.viewer.is_none()
             && !self.settings.panel_is_open()
+            && !self.back.holds_the_box()
     }
 
     /// A key was pressed. `at` is when it was read from the terminal.
@@ -1683,8 +1692,11 @@ impl Screen {
             return;
         }
 
-        if self.settings_key(key) {
+        if self.settings_key(key) || self.back_key(key, at) {
             return;
+        }
+        if key.code != KeyCode::Esc {
+            self.back.disarm();
         }
 
         if !(control && key.code == KeyCode::Char('c')) {
@@ -1699,7 +1711,7 @@ impl Screen {
                     self.composer.delete();
                 }
             }
-            KeyCode::Esc => self.interrupt(),
+            KeyCode::Esc => self.escape(at),
             KeyCode::Enter if alt || shift || control => self.composer.insert('\n'),
             // A line break that arrives with other keys was pasted, on a
             // terminal that does not mark pastes. Text from somewhere else
@@ -2392,6 +2404,7 @@ impl Screen {
         // box, the rule and the status row.
         let spare = self.height.saturating_sub(rows.len() + 5);
         rows.extend(self.settings.panel_rows(room, spare));
+        rows.extend(self.back.panel_rows(room, spare));
 
         // The box takes the colour of the mark while it holds a command.
         let rule = if self.writing_command() {
@@ -2437,8 +2450,10 @@ impl Screen {
         let rows = rows.into_iter().map(|row| row.fit(room)).collect();
         Frame {
             rows,
-            caret: ((self.asking.is_empty() || self.is_saying()) && !self.settings.panel_is_open())
-                .then_some(caret),
+            caret: ((self.asking.is_empty() || self.is_saying())
+                && !self.settings.panel_is_open()
+                && !self.back.holds_the_box())
+            .then_some(caret),
         }
     }
 
@@ -2446,6 +2461,9 @@ impl Screen {
     fn input_rows(&self, room: usize) -> (Vec<Line>, (usize, usize)) {
         let inner = room.saturating_sub(2).max(1);
         if let Some(row) = self.settings.box_row(self.composer.is_empty(), inner) {
+            return (vec![row], (0, 2));
+        }
+        if let Some(row) = self.back.box_row(inner) {
             return (vec![row], (0, 2));
         }
         if self.composer.is_empty() {
@@ -2547,6 +2565,9 @@ impl Screen {
             return self.command_status(command, room, now);
         }
         if let Some(row) = self.settings.status_row(room) {
+            return row;
+        }
+        if let Some(row) = self.back.status_row(self.spin, now) {
             return row;
         }
         let Some(turn) = &self.turn else {

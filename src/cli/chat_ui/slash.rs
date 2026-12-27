@@ -16,6 +16,8 @@ pub enum SlashAction<'a> {
     Clear,
     /// `/history` — list recent messages.
     History,
+    /// `/back` — go back to before an earlier message.
+    Back,
     /// `/retry` — resend the previous user message.
     Retry,
     /// `/settings`, `/config` or `/options` — show or change settings.
@@ -74,6 +76,8 @@ pub fn parse(input: &str) -> SlashAction<'_> {
         "/history" if rest.is_empty() => SlashAction::History,
         "/retry" if rest.is_empty() => SlashAction::Retry,
         "/receipt" if rest.is_empty() => SlashAction::Receipt,
+        "/back" if rest.is_empty() => SlashAction::Back,
+        "/back" => SlashAction::TakesNothing(BACK_USAGE),
         "/clear" => SlashAction::TakesNothing(CLEAR_USAGE),
         "/history" => SlashAction::TakesNothing(HISTORY_USAGE),
         "/retry" => SlashAction::TakesNothing(RETRY_USAGE),
@@ -105,6 +109,10 @@ pub const CLEAR_USAGE: &str = "/clear clears the conversation history. It takes 
 /// What `/history` is told when it is given anything.
 pub const HISTORY_USAGE: &str =
     "/history lists every message in this session. It takes nothing after it.";
+
+/// What `/back` is told when it is given anything.
+pub const BACK_USAGE: &str = "/back lists your messages, to go back to before one of them. It \
+     takes nothing after it.";
 
 /// What `/retry` is told when it is given anything.
 pub const RETRY_USAGE: &str = "/retry sends your previous message again. It takes nothing after \
@@ -147,6 +155,8 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      /clear            clear the conversation history\n  \
      /history          list messages in the current session\n  \
      /retry            resend the previous user message\n  \
+     /back             go back to before one of your messages: the conversation,\n  \
+     \x20                 the files that were changed since, or both\n  \
      /settings         show the settings and change one\n  \
      /settings NAME VALUE [--session]\n  \
      \x20                 change one and save it, or keep it to this session.\n  \
@@ -194,6 +204,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/clear", "clear the conversation history"),
     ("/history", "list messages in the current session"),
     ("/retry", "resend the previous message"),
+    ("/back", "go back to before an earlier message"),
     ("/settings", "show the settings and change one"),
     ("/model", "move this session to another model"),
     ("/receipt", "show what the last turn took"),
@@ -239,6 +250,7 @@ mod tests {
         assert_eq!(parse("/?"), SlashAction::Help);
         assert_eq!(parse("/clear"), SlashAction::Clear);
         assert_eq!(parse("/history"), SlashAction::History);
+        assert_eq!(parse("/back"), SlashAction::Back);
         assert_eq!(parse("/retry"), SlashAction::Retry);
         assert_eq!(parse("/login"), SlashAction::Login);
         assert_eq!(parse("/logout"), SlashAction::Logout);
