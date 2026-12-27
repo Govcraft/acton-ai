@@ -165,6 +165,9 @@ pub(crate) struct ActonAIInner {
     /// Where each provider sends a conversation and which reasoning efforts
     /// its requests carry, keyed by provider name.
     pub(crate) provider_facts: HashMap<String, crate::providers::ProviderFacts>,
+    /// The entry that each further model of a provider belongs to, by the
+    /// name the model has here.
+    pub(crate) services: std::collections::BTreeMap<String, String>,
     /// Failover chain configured for each provider, keyed by provider name.
     ///
     /// Only providers with a non-empty `failover` list appear. Absence is
@@ -775,7 +778,17 @@ impl ActonAI {
     #[must_use]
     pub fn providers(&self) -> Vec<crate::providers::ProviderInfo> {
         let mut names: Vec<&str> = self.provider_names().collect();
-        names.sort_unstable_by_key(|name| (*name != self.default_provider_name(), *name));
+        // An entry's own name is its main model's, and comes before those
+        // of its further models.
+        names.sort_unstable_by_key(|name| {
+            let service = self.service_of(name);
+            (
+                *name != self.default_provider_name(),
+                service,
+                *name != service,
+                *name,
+            )
+        });
         names
             .into_iter()
             .filter_map(|name| self.provider_info(name))
@@ -791,6 +804,7 @@ impl ActonAI {
         Some(crate::providers::ProviderInfo {
             name: name.to_string(),
             model: model.clone(),
+            service: self.service_of(name).to_string(),
             is_default: name == self.default_provider_name(),
             location: facts.location.clone(),
             context_window: self
@@ -801,6 +815,12 @@ impl ActonAI {
             reasoning_efforts: facts.reasoning_efforts.clone(),
             uses_chatgpt_plan: facts.chatgpt_plan,
         })
+    }
+
+    /// The provider entry `name` belongs to: itself, unless it is one of an
+    /// entry's further models.
+    fn service_of<'a>(&'a self, name: &'a str) -> &'a str {
+        self.inner.services.get(name).map_or(name, String::as_str)
     }
 
     /// Whether the provider `name` is a person's ChatGPT plan. `false` for
@@ -2628,6 +2648,9 @@ pub struct ActonAIBuilder {
     /// [`apply_config`](Self::apply_config), so `.budget(..)` wins whether it
     /// is called before or after `.from_config()`.
     budget_file: Option<crate::config::BudgetFileConfig>,
+    /// The entry that each further model of a provider belongs to, by the
+    /// name the model has here.
+    services: std::collections::BTreeMap<String, String>,
     /// Another runtime's accountant and budget, set with
     /// [`spend_on`](Self::spend_on). This runtime then keeps no books of
     /// its own.
@@ -4105,6 +4128,19 @@ impl ActonAIBuilder {
             turns: kept.turns,
             ..crate::config::keeper::Kept::of(&config, kept.file)
         };
+        // A further model of a provider is a provider of its own from here
+        // on. Which entry it belongs to is kept beside it.
+        config.check_models()?;
+        for (name, effort) in config.efforts_left_out() {
+            tracing::warn!(
+                provider = %name,
+                %effort,
+                "the model does not take the reasoning effort of its provider, so none is sent"
+            );
+        }
+        self.services.extend(config.services());
+        let config = config.expanded();
+
         // Convert and add each provider
         for (name, provider_config) in config.providers {
             if let Some(tokens) = provider_config.context_window_tokens {
@@ -4872,7 +4908,7 @@ impl ActonAIBuilder {
                 .providers
                 .keys()
                 .filter(|name| {
-                    caps.total_microusd().is_some() || caps.provider_limit(name).is_some()
+                    caps.total_microusd().is_some() || caps.dollar_caps_on(name).next().is_some()
                 })
                 .cloned()
                 .collect();
@@ -4881,7 +4917,7 @@ impl ActonAIBuilder {
         // program gave.
         let own_prices = crate::accounting::prices::of_program(
             &self.pricing,
-            &self.config_kept.shown,
+            &self.config_kept.shown.clone().expanded(),
             self.providers.keys(),
         );
         // A cap in dollars that is set later is refused over a provider
@@ -5503,9 +5539,21 @@ impl ActonAIBuilder {
             // the accountant exists, so the first budget check already
             // counts what earlier processes spent. A file that cannot be
             // opened or read fails the launch.
+            let mut services = self.services.clone();
             let ledger = match budget_ledger {
                 Some(path) => {
                     let mut journal = crate::accounting::SpendJournal::open(&path).await?;
+                    // What a model spent goes on counting under a cap on
+                    // its provider when it is no longer in the
+                    // configuration, so the file remembers whose it was. A
+                    // provider that is in the configuration is where that
+                    // says it is.
+                    journal.remember(&self.services).await?;
+                    for (name, service) in &journal.services {
+                        if !self.providers.contains_key(name) {
+                            services.insert(name.clone(), service.clone());
+                        }
+                    }
                     let records = std::mem::take(&mut journal.records);
                     let writer =
                         crate::accounting::SpendJournal::spawn(&mut runtime, journal).await;
@@ -5523,7 +5571,9 @@ impl ActonAIBuilder {
             let handle = crate::accounting::CostAccountant::spawn_as(
                 &mut runtime,
                 self.pricing,
-                budget.clone(),
+                budget
+                    .clone()
+                    .map(|caps| caps.with_services(services.clone())),
                 ledger,
                 spend_carried,
                 own_prices
@@ -5531,6 +5581,7 @@ impl ActonAIBuilder {
                     .map(|own_prices| crate::accounting::Follows {
                         own_prices,
                         on_sign_in: self.config_kept.on_sign_in.clone(),
+                        services,
                     }),
             )
             .await;
@@ -5743,6 +5794,7 @@ impl ActonAIBuilder {
                 default_provider: default_provider_name,
                 provider_models,
                 provider_facts,
+                services: self.services,
                 provider_failover,
                 builtins,
                 auto_builtins: self.auto_builtins,
@@ -5918,7 +5970,11 @@ impl ActonAIBuilder {
             (None, None) => return Ok(None),
         };
         // The providers are known here and not where the cap was written.
-        Ok(Some(budget.shared_by(CHATGPT_SIGN_IN, self.on_sign_in())))
+        Ok(Some(
+            budget
+                .shared_by(CHATGPT_SIGN_IN, self.on_sign_in())
+                .with_services(self.services.clone()),
+        ))
     }
 
     /// The providers that use the ChatGPT sign-in, by name.
@@ -6108,9 +6164,14 @@ impl ActonAIBuilder {
             }));
         }
 
-        // If only one provider, use it as default
-        if self.providers.len() == 1 {
-            return Ok(self.providers.keys().next().unwrap().clone());
+        // If only one provider, use it as default. Its further models are
+        // no other provider.
+        let mut entries = self
+            .providers
+            .keys()
+            .filter(|name| !self.services.contains_key(*name));
+        if let (Some(only), None) = (entries.next(), entries.next()) {
+            return Ok(only.clone());
         }
 
         // Check if "default" provider exists (from single-provider API)
@@ -6391,7 +6452,8 @@ fn validate_budget_coverage(
     let tables = unpriced
         .iter()
         .map(|name| {
-            format!("[providers.{name}.pricing]\ninput_per_mtok = ...\noutput_per_mtok = ...")
+            let table = crate::config::models::price_table(budget.service_of(name), name);
+            format!("{table}\ninput_per_mtok = ...\noutput_per_mtok = ...")
         })
         .collect::<Vec<_>>()
         .join("\n\n");

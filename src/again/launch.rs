@@ -322,6 +322,11 @@ impl Launch {
             if !self.ai.is_priced(name) {
                 provider.pricing = None;
             }
+            for (model, own) in &mut provider.models {
+                if !self.ai.is_priced(&crate::config::model_name(name, model)) {
+                    own.pricing = None;
+                }
+            }
         }
         if self.sent.sampling.is_some() {
             // The record's settings are all the turn was sent with. A
@@ -329,6 +334,9 @@ impl Launch {
             // taken out, would be laid under them.
             for provider in config.providers.values_mut() {
                 provider.clear_sampling();
+                for own in provider.models.values_mut() {
+                    own.clear_sampling();
+                }
             }
         }
         config

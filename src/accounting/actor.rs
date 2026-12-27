@@ -498,6 +498,10 @@ pub(crate) struct Follows {
     /// The runtime's providers that use the ChatGPT sign-in, which a cap on
     /// it counts.
     pub(crate) on_sign_in: BTreeSet<String>,
+    /// The provider entry each further model belongs to, by the model's
+    /// provider name, with those a ledger file remembers. A cap on the
+    /// entry counts them.
+    pub(crate) services: BTreeMap<String, String>,
 }
 
 impl CostAccountant {
@@ -842,30 +846,34 @@ impl CostAccountant {
             return (decision, None);
         };
 
-        let provider_exposure = spend
-            .for_provider(&request.provider)
-            .saturating_add(ledger.book.provider_held_microusd(&request.provider));
         let total_exposure = spend
             .total_microusd()
             .saturating_add(ledger.book.held_microusd());
-        let over = |scope: BudgetScope, limit: Option<u64>, exposure: u64| {
-            limit
-                .filter(|limit| exposure.saturating_add(bound) > *limit)
-                .map(|limit| BudgetDecision::WouldExceed {
-                    scope,
-                    limit_microusd: limit,
-                    committed_microusd: exposure,
-                    request_microusd: bound,
-                })
-        };
-        if let Some(refused) = over(
-            BudgetScope::Provider(request.provider.clone()),
-            budget.provider_limit(&request.provider),
-            provider_exposure,
-        )
-        .or_else(|| over(BudgetScope::Total, budget.total_microusd(), total_exposure))
-        {
-            return (refused, None);
+        let caps = budget
+            .dollar_caps_on(&request.provider)
+            .map(|(name, limit)| {
+                let exposure = spend
+                    .microusd_against(&budget, name)
+                    .saturating_add(ledger.book.held_microusd_against(&budget, name));
+                (BudgetScope::Provider(name.to_string()), limit, exposure)
+            })
+            .chain(
+                budget
+                    .total_microusd()
+                    .map(|limit| (BudgetScope::Total, limit, total_exposure)),
+            );
+        for (scope, limit, exposure) in caps {
+            if exposure.saturating_add(bound) > limit {
+                return (
+                    BudgetDecision::WouldExceed {
+                        scope,
+                        limit_microusd: limit,
+                        committed_microusd: exposure,
+                        request_microusd: bound,
+                    },
+                    None,
+                );
+            }
         }
 
         // The same for a token cap: what is counted, what is set aside for
@@ -880,14 +888,14 @@ impl CostAccountant {
         } else {
             0
         };
-        if let Some(limit) = budget.provider_token_limit(&request.provider) {
+        for (name, limit) in budget.token_caps_on(&request.provider) {
             let committed = spend
-                .tokens_for(&request.provider)
-                .saturating_add(ledger.book.provider_held_tokens(&request.provider));
+                .tokens_against(&budget, name)
+                .saturating_add(ledger.book.held_tokens_against(&budget, name));
             if committed.saturating_add(bound_tokens) > limit {
                 return (
                     BudgetDecision::TokensWouldExceed {
-                        provider: request.provider.clone(),
+                        provider: name.to_string(),
                         limit_tokens: limit,
                         committed_tokens: committed,
                         request_tokens: bound_tokens,
@@ -899,12 +907,12 @@ impl CostAccountant {
 
         // And for a cap the provider shares, over all who share it.
         for (name, cap) in budget.shared_token_caps() {
-            if !cap.covers(&request.provider) {
+            if !budget.shares(cap, &request.provider) {
                 continue;
             }
-            let committed = cap.providers().fold(spend.tokens_under(cap), |sum, name| {
-                sum.saturating_add(ledger.book.provider_held_tokens(name))
-            });
+            let committed = spend
+                .tokens_under(&budget, cap)
+                .saturating_add(ledger.book.held_tokens_under(&budget, cap));
             if committed.saturating_add(bound_tokens) > cap.limit_tokens() {
                 return (
                     BudgetDecision::SharedTokensWouldExceed {
@@ -1268,7 +1276,11 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
                     "the budget follows the configuration"
                 );
                 let on_sign_in = own.on_sign_in.clone();
-                actor.model.budget = budget.map(|caps| caps.shared_by(CHATGPT_SIGN_IN, on_sign_in));
+                let services = own.services.clone();
+                actor.model.budget = budget.map(|caps| {
+                    caps.shared_by(CHATGPT_SIGN_IN, on_sign_in)
+                        .with_services(services)
+                });
             }
             // The keeper refuses a budget that cannot be built, so this
             // is one it never checked. The caps in force stay.
