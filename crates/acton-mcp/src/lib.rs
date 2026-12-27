@@ -5,6 +5,7 @@ mod config;
 mod connector;
 mod error;
 pub mod events;
+mod reason;
 
 pub use events::{
     EventDescriptor, EventError, EventMode, EventOccurrence, EventPlan, EventSubscription,
@@ -17,3 +18,4 @@ pub use connector::{
     ConnectFuture, McpConnector, McpService, TransportPlan,
 };
 pub use error::{McpError, McpErrorKind};
+pub use reason::why_request_failed;
