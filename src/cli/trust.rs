@@ -136,9 +136,9 @@ impl Trust {
     /// `None` when nothing would ever be refused or asked about, so the
     /// prompt loop keeps its no-policy fast path: the mode is `auto`, the
     /// config carries an allowlist and every call that reaches the hook has
-    /// therefore already been approved in writing. Two runs keep their approvals all the
-    /// same: one whose mode can change, and one that was told to refuse,
-    /// which comes before any list.
+    /// therefore already been approved in writing. Two runs keep their
+    /// approvals all the same: one whose mode can change, and one that was
+    /// told to refuse, which comes before any list.
     #[must_use]
     pub fn approvals(&self, config_has_allowlist: bool) -> Option<Approvals> {
         let nothing_to_ask = self.approval == ApprovalMode::Auto || config_has_allowlist;
