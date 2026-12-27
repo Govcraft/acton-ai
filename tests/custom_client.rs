@@ -193,7 +193,7 @@ async fn a_prompt_reaches_the_client_and_its_answer_comes_back() {
     assert_eq!(seen[0].messages[1].content, "say hello");
     assert_eq!(seen[0].temperature, Some(0.25));
 
-    assert_eq!(ai.provider_model("mine"), Some("scripted-model"));
+    assert_eq!(ai.provider_model("mine").as_deref(), Some("scripted-model"));
     let usage = ai.usage().await.expect("usage must be readable");
     assert_eq!(usage.providers["mine"].usage.input_tokens, 10);
     ai.shutdown().await.unwrap();

@@ -248,7 +248,7 @@ impl Launch {
         // what its run was counted at.
         let prices = parent.pricing();
         for name in parent.provider_names() {
-            if let Some(price) = prices.get(name) {
+            if let Some(price) = prices.get(&name) {
                 builder = builder.pricing(name, *price);
             }
         }

@@ -70,7 +70,8 @@ JSON object and nothing else.";
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct About {
-    /// What was said before the turn, oldest first.
+    /// What was said before the turn, oldest first. What tools were given
+    /// and returned is not in it.
     pub earlier: Vec<Said>,
     /// The turn's message.
     pub input: String,
@@ -107,7 +108,11 @@ impl About {
             })
         })?;
         Ok(Self {
-            earlier: said_before(&recorded)?,
+            earlier: said_before(&recorded)?
+                .into_iter()
+                .filter(|said| said.role != Speaker::Tool && !said.content.is_empty())
+                .map(|said| Said::new(said.role, said.content))
+                .collect(),
             input: match record.meta["input"]["stdin"].as_str() {
                 Some(input) => input.to_string(),
                 // Kept by an application that says nothing about the run.
@@ -379,9 +384,7 @@ fn handlers(actor: &mut ManagedActor<Idle, Suggesting>) {
         actor.model.waiting.insert(asked.turn.clone(), waiting);
 
         let me = actor.handle().clone();
-        let provider = asked
-            .provider
-            .filter(|name| ai.provider_names().any(|known| known == name));
+        let provider = asked.provider.filter(|name| ai.has_provider(name));
         Reply::pending(async move {
             let mut prompt = ai
                 .prompt(question(&asked.about))
@@ -479,6 +482,7 @@ fn question(about: &About) -> String {
             let role = match said.role {
                 Speaker::User => "user",
                 Speaker::Assistant => "assistant",
+                Speaker::Tool => "tool",
             };
             asked.push_str(&format!("{role}: {}\n", shortened(&said.content)));
         }

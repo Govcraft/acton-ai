@@ -35,6 +35,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use crate::facade::roster::RosterView;
 use acton_reactive::prelude::*;
 
 use crate::accounting::{GetUsage, UsageSnapshot};
@@ -63,12 +64,8 @@ const COLLABORATOR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// a borrow of the model across one.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StatusSources {
-    /// Provider handles keyed by configured name.
-    pub(crate) providers: HashMap<String, ActorHandle>,
-    /// The model each provider serves, keyed by the same name.
-    pub(crate) provider_models: HashMap<String, String>,
-    /// Failover chains, keyed by the same name. Absent means none configured.
-    pub(crate) provider_failover: HashMap<String, Vec<String>>,
+    /// Where the providers there are is read.
+    pub(crate) roster: Option<RosterView>,
     /// The cost accountant, when usage tracking is on.
     pub(crate) accountant: Option<ActorHandle>,
     /// MCP servers under supervision, keyed by configured name.
@@ -397,25 +394,19 @@ async fn assemble(snapshot: ModelSnapshot, sources: StatusSources) -> StatusRepo
 
 /// Asks every provider for its breaker health, in name order.
 async fn provider_statuses(sources: &StatusSources) -> Vec<ProviderStatus> {
-    let mut names: Vec<&String> = sources.providers.keys().collect();
-    names.sort();
-
-    let mut statuses = Vec::with_capacity(names.len());
-    for name in names {
-        let health: Option<ProviderHealth> = match sources.providers.get(name) {
-            Some(handle) => handle
-                .ask_with_timeout(CheckHealth, COLLABORATOR_TIMEOUT)
-                .await
-                .ok(),
-            None => None,
-        };
+    let Some(roster) = sources.roster.as_ref().map(RosterView::now) else {
+        return Vec::new();
+    };
+    let mut statuses = Vec::with_capacity(roster.len());
+    for (name, one) in roster.iter() {
+        let health: Option<ProviderHealth> = one
+            .handle
+            .ask_with_timeout(CheckHealth, COLLABORATOR_TIMEOUT)
+            .await
+            .ok();
         statuses.push(ProviderStatus {
             name: name.clone(),
-            model: sources
-                .provider_models
-                .get(name)
-                .cloned()
-                .unwrap_or_default(),
+            model: one.model.clone(),
             health: health.as_ref().map_or_else(
                 // Naming the silence beats an empty string: a provider that
                 // will not answer a health ask is itself the finding.
@@ -423,11 +414,7 @@ async fn provider_statuses(sources: &StatusSources) -> Vec<ProviderStatus> {
                 ProviderHealth::to_string,
             ),
             circuit_open: health.is_some_and(|health| health.is_open()),
-            failover: sources
-                .provider_failover
-                .get(name)
-                .cloned()
-                .unwrap_or_default(),
+            failover: one.failover.clone(),
         });
     }
     statuses

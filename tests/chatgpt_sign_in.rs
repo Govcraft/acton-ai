@@ -815,6 +815,82 @@ async fn one_sign_in_outlives_the_runtimes_that_use_it() {
     rig.stop().await;
 }
 
+/// A second model of the plan joins a runtime that is running. It uses the
+/// same sign-in, and the cap on it counts both from the first request.
+#[tokio::test]
+async fn a_plan_model_added_while_running_counts_under_the_sign_ins_cap() {
+    let mut rig = Rig::start().await;
+    let chatgpt = signed_in(&mut rig).await;
+    let config = acton_ai::config::from_str(
+        "[providers.plan]\ntype = \"chatgpt\"\nmodel = \"gpt-stand-in\"\n\
+         [budget]\ntotal_usd = 5.0\nchatgpt_tokens = 1\n",
+    )
+    .expect("the config must parse");
+    let ai = acton_ai::prelude::ActonAI::builder()
+        .app_name("acton-ai-tests")
+        .apply_config(config)
+        .expect("the config must apply")
+        .chatgpt_service(chatgpt.clone())
+        .launch()
+        .await
+        .expect("launch");
+
+    let added = ai
+        .add_model("plan", "gpt-other")
+        .await
+        .expect("the cap in tokens sees it beside the one in dollars");
+    let ask = |provider: &'static str| ai.prompt("Hello").provider(provider).collect();
+    assert_eq!(added.name, "plan/gpt-other");
+    ask("plan/gpt-other").await.expect("nothing is used yet");
+    ai.runtime()
+        .broker()
+        .ask(FlushBroadcasts)
+        .await
+        .expect("the broker answers a flush");
+    for provider in ["plan", "plan/gpt-other"] {
+        let error = ask(provider).await.expect_err("the plan's cap is reached");
+        assert_eq!(
+            error.cap_setting().expect("a cap"),
+            ["budget", "chatgpt_tokens"],
+            "{provider}: {error}"
+        );
+    }
+    assert_eq!(rig.stand_in.with(|service| service.bearers.len()), 1);
+    ai.shutdown().await.unwrap();
+    rig.stop().await;
+}
+
+/// An added model of the plan needs the sign-in of its provider, by that
+/// provider's name.
+#[tokio::test]
+async fn an_added_plan_model_without_a_sign_in_names_its_provider() {
+    let mut rig = Rig::start().await;
+    let chatgpt = signed_in(&mut rig).await;
+    let ai = acton_ai::prelude::ActonAI::builder()
+        .app_name("acton-ai-tests")
+        .provider_named("plan", ProviderConfig::chatgpt_plan("gpt-stand-in"))
+        .chatgpt_service(chatgpt.clone())
+        .launch()
+        .await
+        .expect("launch");
+    ai.add_model("plan", "gpt-other").await.expect("it joins");
+    chatgpt.sign_out().await.expect("signed out");
+    let error = ai
+        .prompt("Hello")
+        .provider("plan/gpt-other")
+        .collect()
+        .await
+        .expect_err("nobody is signed in");
+    let provider = "plan".to_string();
+    assert_eq!(
+        error.remedies(),
+        [acton_ai::prelude::Remedy::SignIn { provider }],
+        "{error}"
+    );
+    ai.shutdown().await.unwrap();
+    rig.stop().await;
+}
+
 #[tokio::test]
 async fn the_file_tools_refuse_the_sign_in_inside_their_workspace() {
     let mut rig = Rig::start().await;
