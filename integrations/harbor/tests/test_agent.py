@@ -55,7 +55,7 @@ class Container:
 
     async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
         self.commands.append(SimpleNamespace(command=command, env=env or {}, user=user))
-        return SimpleNamespace(return_code=0, stdout="acton-ai 0.43.0\n", stderr="")
+        return SimpleNamespace(return_code=0, stdout="acton-ai 0.44.0\n", stderr="")
 
     async def upload_file(self, source_path, target_path):
         self.uploads[target_path] = Path(source_path).read_bytes()
@@ -258,7 +258,7 @@ def test_an_old_release_is_told_apart_from_one_that_cannot_start(tmp_path, monke
 
     new = fake_acton_ai(
         tmp_path,
-        'case "$1" in --version) echo "acton-ai 0.43.0";; *) echo "--trajectory";; esac',
+        'case "$1" in --version) echo "acton-ai 0.44.0";; *) echo "--trajectory";; esac',
     )
     monkeypatch.setattr(ActonAI, "BINARY", str(new))
     assert in_a_shell(agent(tmp_path)._probe_command(), shell).returncode == 0
@@ -266,11 +266,11 @@ def test_an_old_release_is_told_apart_from_one_that_cannot_start(tmp_path, monke
 
 async def test_a_release_is_downloaded_for_the_machine_it_runs_on(tmp_path):
     container = Container()
-    await agent(tmp_path, version="0.43.0").install(container)
+    await agent(tmp_path, version="0.44.0").install(container)
 
     download = next(c for c in container.commands if "curl" in c.command and "tar" in c.command)
     assert download.user == "root"
-    assert "version=0.43.0" in download.command
+    assert "version=0.44.0" in download.command
     assert "releases/download/v${version}/${name}.tar.gz" in download.command
     assert "unknown-linux-musl" in download.command, "the build that starts in any image"
     # And the install is checked for the flag the trajectory depends on.

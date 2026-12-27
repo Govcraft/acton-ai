@@ -435,7 +435,7 @@ If you later call `run_chat()` or `run_chat_with()`, the exit tool is automatica
 pub fn keep_tool_rounds(self, keep: bool) -> Self
 ```
 
-Whether the conversation keeps each turn's tool work in its history: the model's requests for tool calls and what each call returned, between the message and its answer. On unless the runtime says otherwise, with `ActonAIBuilder::keep_tool_rounds(false)` or `keep_tool_rounds = false` under `[context]`. Off, a turn leaves its message and its final answer, as before 0.43.
+Whether the conversation keeps each turn's tool work in its history: the model's requests for tool calls and what each call returned, between the message and its answer. On unless the runtime says otherwise, with `ActonAIBuilder::keep_tool_rounds(false)` or `keep_tool_rounds = false` under `[context]`. Off, a turn leaves its message and its final answer, as before 0.44.
 
 ```rust
 let conv = runtime.conversation()
