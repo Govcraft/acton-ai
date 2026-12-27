@@ -48,6 +48,7 @@ use crate::facade::ActonAI;
 use crate::memory::{
     claims_a_change_it_did_not_make, note, note::Noted, ContextWindow, MEMORY_UNCHANGED_NOTE,
 };
+use crate::mention::{FilesFound, FindFiles, Looking, ProjectFiles, StopFinding};
 use crate::messages::{
     LLMStreamEnd, LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message, PlanUpdated,
     TurnLifecycle,
@@ -66,7 +67,7 @@ use super::calling::{Calling, KEEP_TITLE, RESTORE_TITLE};
 use super::composer::{append_history, load_history};
 use super::painter::Painter;
 use super::receipt::{Brief, Plans, Receipt, Spend};
-use super::screen::{Effect, Ended, Facts, Screen, TICK};
+use super::screen::{Effect, Ended, Facts, Screen, FILES_SHOWN, TICK};
 use super::settings_view::{self, Ask};
 use super::text::{Line, Tone};
 use super::{
@@ -129,6 +130,11 @@ struct LiveScreen {
     opening: Option<String>,
     /// What the screen has for the settings keeper that is not sent yet.
     to_ask: Vec<Ask>,
+    /// Who lists the project's files for `@`.
+    files: Option<ActorHandle>,
+    /// What the screen has for them that is not sent yet. Only the newest
+    /// question matters.
+    to_find: Option<Looking>,
     /// Where the loop waits for the end of the person's running command.
     command_over: Option<mpsc::Sender<CommandEnded>>,
     /// Where the loop waits to hear about each instruction file on screen.
@@ -155,6 +161,8 @@ impl Default for LiveScreen {
             settings: None,
             opening: None,
             to_ask: Vec::new(),
+            files: None,
+            to_find: None,
             command_over: None,
             about_files: HashMap::new(),
             files_asked: 0,
@@ -172,6 +180,8 @@ struct Mail {
     /// What to ask the settings keeper, and the envelope its answer comes
     /// back to this actor in.
     asks: Vec<(OutboundEnvelope, Ask)>,
+    /// What to ask whoever lists the project's files.
+    find: Option<(ActorHandle, Looking)>,
     /// What happened, for the actor that decides when to call the person
     /// back.
     happened: Option<(ActorHandle, Vec<Happened>)>,
@@ -189,6 +199,16 @@ impl Mail {
                 // The program holds one conversation.
                 let conversation = None;
                 attention.send(Happening { conversation, what }).await;
+            }
+        }
+        if let Some((files, looking)) = self.find {
+            match looking {
+                Looking::For(typed) => {
+                    let at_most = FILES_SHOWN;
+                    files.send(FindFiles { typed, at_most }).await;
+                }
+                Looking::Over => files.send(StopFinding).await,
+                _ => {}
             }
         }
         for (keeper, ask) in self.asks {
@@ -249,6 +269,7 @@ impl LiveScreen {
                     }
                     self.to_ask.push(ask);
                 }
+                Effect::Files(looking) => self.to_find = Some(looking),
             }
         }
         match self.screen.cover() {
@@ -287,9 +308,11 @@ impl LiveScreen {
             .as_ref()
             .filter(|_| !happened.is_empty())
             .map(|(attention, _)| (attention.clone(), happened));
+        let find = self.files.clone().zip(self.to_find.take());
         Mail {
             answers,
             asks,
+            find,
             happened,
         }
     }
@@ -595,6 +618,11 @@ pub(super) async fn run(
     screen.model.closed = Some(closed.clone());
     let keeper = settings.as_ref().map(|desk| desk.keeper.clone());
     screen.model.settings = settings;
+    // The same files the model's tools can read.
+    let files =
+        ProjectFiles::start(&mut runtime, ai.project_files().showing_to(screen.handle())).await;
+    screen.model.screen.points_at_files();
+    screen.model.files = Some(files.clone());
     handle_messages(&mut screen);
     let attention = if notify {
         let attention = Attention::start(&mut runtime).await;
@@ -703,6 +731,7 @@ pub(super) async fn run(
     for helper in [&suggestions, &again].into_iter().flatten() {
         let _ = helper.stop().await;
     }
+    let _ = files.stop().await;
     // The reply means the rows are off the terminal. A screen that has
     // stopped has nothing on it to take off.
     let _ = screen.ask(Close).await;
@@ -735,6 +764,13 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             question::discard_terminal_input();
         }
         Reply::pending(model.mail(&own).send())
+    });
+    // The project's files that match what is typed after an `@`.
+    screen.mutate_on::<FilesFound>(|actor, ctx| {
+        let own = actor.handle().clone();
+        let now = actor.model.clock.now();
+        actor.model.screen.files_found(ctx.message().clone(), now);
+        Reply::pending(actor.model.mail(&own).send())
     });
     screen.mutate_on_sync::<TerminalLost>(|actor, _ctx| {
         // Nobody is left to answer, and the loop is not to wait for it.
@@ -2507,6 +2543,10 @@ fn help() -> Vec<Line> {
         ("Esc, Ctrl+C", "stop the turn in progress"),
         ("Ctrl+C", "clear the box; twice on an empty box leaves"),
         ("Up, Down", "earlier messages; Up takes a queued one back"),
+        (
+            "@",
+            "list the project's files; Up and Down choose, Enter picks",
+        ),
         ("Tab", "complete a command"),
         ("Ctrl+D", "leave"),
     ] {

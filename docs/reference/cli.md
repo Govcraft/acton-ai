@@ -404,6 +404,18 @@ When another provider took over part of a turn, the line names it and its own se
 
 In a record the setup is `meta.setup`: the `id`, the `provider` it is for, and `parts`, which holds the short values as they are and a digest of each long one, so two records show which part differs. `meta.failover_setups` lists the same for every other provider that was asked. `run-job --record` writes both too.
 
+### Point at a file
+
+Type `@` and the project's files are listed under the box, those changed last first. Go on typing and the closest matches come first; the letters need not stand together, so `@clima` finds `src/cli/main.rs`.
+
+- **Up and Down** choose, **Enter** or **Tab** picks. A folder opens, and the list goes on with what is in it.
+- **Esc** closes the list for that name. A second Esc does what it always does.
+- A name with a space is put in quotes: `@"my notes.md"`.
+
+The path goes into your message, and the model reads the file with its tools. So the list has only what those tools can read: nothing that git ignores, and nothing outside the working directory. For now that holds for a picture too: its path is sent, not the picture.
+
+An `@` in a `!` or `/` command, in an earlier message you brought back or in a paste opens no list until you type at it.
+
 ### Say something while the model works
 
 You don't have to wait for the answer, or stop it, to correct the model. Type your message and press Enter while it works:
