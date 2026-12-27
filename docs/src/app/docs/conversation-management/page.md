@@ -665,6 +665,26 @@ Each `FileChange` has the path, whether the file was there before the turn, and 
 
 The copies hold whatever was in the files. Close the folder to the model's file tools with `ActonAIBuilder::shield_from_tools`.
 
+To let a person choose where to go back to, join the list with the chat's [rows](#draw-what-was-said):
+
+```rust
+use acton_ai::session::back;
+
+let rows = chat.rows(&store).await?;
+for point in back::points(&rows, &changes) {
+    // What the model did for this message, for a list of messages.
+    screen.point(&point.message.text, point.asked, &point.by_it);
+    // What going back to before it would undo, for the question after it.
+    let undone = &point.since;
+}
+```
+
+- **`since.before`** is the turn to go back to before. It is `None` when nothing is known of what was changed. Then only the conversation can go back.
+- **`since.files`** has each file once, as it was before the first change that is known.
+- **`since.others`** counts the commands and other calls that are not undone, and **`since.unknown`** the turns that are not on the list. Say both before the person chooses.
+- **`since.facts`** counts what those turns changed in project memory. That stays.
+- **`back::undoable(&changes)`** is the going back that can still be undone. There is none once another turn has run.
+
 To go back, name the turn whose changes go, with everything that came after it. Files that somebody else changed or removed stay, unless the person picks them from the list:
 
 ```rust
