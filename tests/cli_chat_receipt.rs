@@ -1449,3 +1449,34 @@ async fn a_turn_after_a_tool_call_is_run_again_with_the_call_before_it() {
     );
     assert_eq!(turn, run);
 }
+
+/// What an earlier turn was sent is one command away, and so is the way
+/// back. A new turn makes it the last one again.
+#[tokio::test]
+async fn the_person_goes_back_to_what_an_earlier_turn_was_sent() {
+    let server = MockServer::start(vec![
+        Round::text("first answer").with_usage(900, 12),
+        Round::text("second answer").with_usage(950, 12),
+    ])
+    .await;
+    let dir = project(&server, "");
+    let shown = on_a_terminal(dir.path(), |terminal| {
+        typing(
+            terminal,
+            &[
+                ("Message the model", b"how many lines?\r"),
+                ("recorded ", b"and words?\r"),
+                ("recorded ", b"/context\r"),
+                ("the turn before", b"/context earlier\r"),
+                ("the one after", b"/context earlier\r"),
+                ("No earlier turn", b"/context later\r"),
+                ("the turn before", b"/context later\r"),
+                ("no later one", b"\x04"),
+            ],
+        )
+    })
+    .await
+    .ever;
+    assert!(shown.contains("› how many lines?"), "{shown}");
+    assert_eq!(server.requests().len(), 2, "no model is asked for it");
+}

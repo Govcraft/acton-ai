@@ -16,6 +16,7 @@ use crate::facade::ActonAI;
 use crate::memory::SessionDeleted;
 use crate::messages::StopReason;
 use crate::policy::Decider;
+use crate::record::look::{self, ReadContext};
 use crate::record::meta::{
     ConfigMeta, Input, MemoryUse, Platform, ProviderMeta, RunMeta, RunStatus, Settings,
 };
@@ -830,9 +831,9 @@ impl Request for Unfinished {
 /// The turns of a conversation whose record is not finished.
 #[acton_message]
 #[derive(Default)]
-struct Going {
+pub(super) struct Going {
     /// Those that run.
-    running: Vec<TurnId>,
+    pub(super) running: Vec<TurnId>,
     /// Those that are over and are being written.
     ending: Vec<TurnId>,
 }
@@ -1039,6 +1040,15 @@ impl TurnRecords {
                         result,
                     })
                     .await;
+            });
+        });
+        records.act_on_sync::<ReadContext>(|actor, ctx| {
+            let wanted = ctx.message().clone();
+            let folder = actor.model.folder_of(&wanted.conversation);
+            let asked = ctx.reply_envelope();
+            let me = actor.handle().clone();
+            actor.handle().tracker().spawn(async move {
+                asked.send(look::look(&me, folder, wanted).await).await;
             });
         });
         // A conversation that is still kept is let go of here, so that one
@@ -1654,7 +1664,7 @@ fn file_of(folder: &Path, turn: &TurnId) -> PathBuf {
 }
 
 /// The records in a conversation's folder, oldest first.
-fn records_in(folder: &Path) -> Vec<RecordFile> {
+pub(super) fn records_in(folder: &Path) -> Vec<RecordFile> {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
@@ -1704,7 +1714,7 @@ fn read_record(folder: &Path, turn: Option<TurnId>) -> Result<Option<StoredRecor
     }))
 }
 
-async fn still_going(records: &ActorHandle, conversation: &ConversationId) -> Going {
+pub(super) async fn still_going(records: &ActorHandle, conversation: &ConversationId) -> Going {
     let conversation = conversation.clone();
     // An actor that is stopping answers nothing, and its turns are over.
     let going = records.ask(Unfinished { conversation }).await;
@@ -1717,7 +1727,7 @@ async fn still_going(records: &ActorHandle, conversation: &ConversationId) -> Go
 /// a moment ago, and of one whose program ended in the middle of it. Only
 /// the actor can tell the first from the others. The second is read again
 /// once it is written.
-async fn read_whole(
+pub(super) async fn read_whole(
     records: &ActorHandle,
     conversation: &ConversationId,
     folder: PathBuf,
@@ -1762,7 +1772,7 @@ fn last_setup(folder: &Path) -> Option<Setup> {
 }
 
 /// Runs work that waits on a disk where that holds up nothing else.
-async fn off_thread<T: Send + 'static>(
+pub(super) async fn off_thread<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
     runtime::task::spawn_blocking(work)
