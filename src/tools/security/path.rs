@@ -297,7 +297,7 @@ impl PathValidator {
         // 1. Check denied patterns in the path as written FIRST. This
         // catches path traversal attempts like "../../../etc/passwd" before
         // we try to canonicalize.
-        Self::refuse_denied(&self.denied_patterns, &roots, path, path)?;
+        self.refuse_denied(&roots, path, path)?;
 
         // 2. Canonicalize the path (resolves symlinks, normalizes)
         let canonical =
@@ -321,7 +321,7 @@ impl PathValidator {
 
         // 4. Check denied patterns again in what the path resolved to. The
         // name a link goes by says nothing about the file it reads.
-        Self::refuse_denied(&self.denied_patterns, &roots, &canonical, path)?;
+        self.refuse_denied(&roots, &canonical, path)?;
 
         Ok(canonical)
     }
@@ -346,26 +346,18 @@ impl PathValidator {
     /// it the host chose. A path under several roots passes if it is clean
     /// under any of them.
     fn refuse_denied(
-        denied_patterns: &[String],
+        &self,
         roots: &Roots,
         examined: &Path,
         named: &Path,
     ) -> Result<(), PathValidationError> {
-        let first_denied = |part: &Path| {
-            let text = part.to_string_lossy();
-            denied_patterns
-                .iter()
-                .find(|pattern| text.contains(pattern.as_str()))
-                .cloned()
-        };
-
         let mut inside = roots.parts_inside(examined).peekable();
         let denied = if inside.peek().is_none() {
-            first_denied(examined)
+            self.denied_pattern_in(examined)
         } else {
             let mut found = None;
             for part in inside {
-                match first_denied(part) {
+                match self.denied_pattern_in(part) {
                     None => return Ok(()),
                     Some(pattern) => found = found.or(Some(pattern)),
                 }
@@ -376,9 +368,20 @@ impl PathValidator {
         denied.map_or(Ok(()), |pattern| {
             Err(PathValidationError::DeniedPattern {
                 path: named.to_path_buf(),
-                pattern,
+                pattern: pattern.to_string(),
             })
         })
+    }
+
+    /// The first denied pattern in `part`, the part of a path below its
+    /// root. This is the one rule about names. Whatever lists files for a
+    /// person or a tool asks it too.
+    pub(crate) fn denied_pattern_in(&self, part: &Path) -> Option<&str> {
+        let text = part.to_string_lossy();
+        self.denied_patterns
+            .iter()
+            .map(String::as_str)
+            .find(|pattern| text.contains(pattern))
     }
 
     /// Validates a path for directory operations.
@@ -440,7 +443,7 @@ impl PathValidator {
         let roots = self.roots();
 
         // Check denied patterns first
-        Self::refuse_denied(&self.denied_patterns, &roots, path, path)?;
+        self.refuse_denied(&roots, path, path)?;
 
         // A symlink whose target does not exist yet looks like a file that
         // is not there, and writing to it would create the target wherever
@@ -492,7 +495,7 @@ impl PathValidator {
                     }
 
                     // The ancestor may be a link into a denied directory.
-                    Self::refuse_denied(&self.denied_patterns, &roots, &canonical_ancestor, path)?;
+                    self.refuse_denied(&roots, &canonical_ancestor, path)?;
 
                     // Parent would be created under an allowed ancestor
                     return Ok(path.to_path_buf());

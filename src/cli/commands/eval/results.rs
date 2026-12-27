@@ -3,6 +3,7 @@
 //!
 //! Everything here is arithmetic on finished trials. Nothing runs a model.
 
+use crate::again::rate;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -19,7 +20,7 @@ const Z_95: f64 = 1.96;
 
 /// One run of one case.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(super) struct TrialResult {
+pub(crate) struct TrialResult {
     /// Which run of its case this was, counted from 1.
     pub(super) trial: usize,
     /// Whether the run finished and its answer met every check.
@@ -59,7 +60,7 @@ pub(super) struct TrialResult {
 
 /// Why a run did not finish.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct TrialError {
+pub(crate) struct TrialError {
     /// The failure's class, as a failed `run-job --json` names it.
     pub(super) kind: String,
     /// What went wrong.
@@ -68,7 +69,7 @@ pub(super) struct TrialError {
 
 /// A finished trial and the case it belongs to, by position in the dataset.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct Scored {
+pub(crate) struct Scored {
     pub(super) case: usize,
     pub(super) result: TrialResult,
 }
@@ -519,16 +520,13 @@ pub(crate) fn trust(
     if of == 0 || units == 0 {
         return None;
     }
-    // z for 95%, squared.
-    let z2 = 1.96_f64.powi(2);
-    let n = count(units);
     if passed == of {
-        let low = 100.0 * n / (n + z2);
+        let low = 100.0 * rate::as_low_as(units);
         Some(format!(
             "{units} {unit}: the true rate may be as low as {low:.0}%"
         ))
     } else if passed == 0 {
-        let high = 100.0 * z2 / (n + z2);
+        let high = 100.0 * rate::as_high_as(units);
         Some(format!(
             "{units} {unit}: the true rate may be as high as {high:.0}%"
         ))

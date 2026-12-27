@@ -515,8 +515,18 @@ impl ActonAI {
     /// such as `lm-studio` for a server on a private network.
     #[must_use = "the secrets are taken out of nothing by themselves"]
     pub async fn secrets(&self) -> crate::secrets::Secrets {
-        let live = crate::record::writer::LiveSecrets::of(self).now().await;
-        self.inner.keys.and(live)
+        self.secret_source().now().await
+    }
+
+    /// Where to ask for the [`secrets`](Self::secrets), for an actor that
+    /// writes for as long as this runtime runs, such as a
+    /// [`FactStore`](crate::memory::FactStore).
+    #[must_use]
+    pub fn secret_source(&self) -> crate::secrets::SecretSource {
+        crate::secrets::SecretSource::new(
+            self.inner.keys.clone(),
+            crate::record::writer::LiveSecrets::of(self),
+        )
     }
 
     /// The ChatGPT sign-in, when a provider is configured to use a
@@ -1692,6 +1702,22 @@ impl ActonAI {
     #[must_use]
     pub fn workspace(&self) -> Option<&std::path::Path> {
         self.inner.workspace.as_deref()
+    }
+
+    /// What a [`ProjectFiles`](crate::mention::ProjectFiles) needs to list
+    /// the files this runtime's file tools may read, for a person who points
+    /// at one with `@`.
+    ///
+    /// The folder is the [`workspace`](Self::workspace), or the current
+    /// directory without one. What the tools are kept out of is left out.
+    #[must_use]
+    pub fn project_files(&self) -> crate::mention::ProjectFilesConfig {
+        let folder = self.inner.workspace.clone().unwrap_or_else(|| ".".into());
+        let closed = self.inner.kept_out.iter().chain(&self.inner.shielded);
+        closed.fold(
+            crate::mention::ProjectFilesConfig::new(folder),
+            crate::mention::ProjectFilesConfig::keep_out_of,
+        )
     }
 
     /// Returns the named builtin's execution path, sandbox routing included.

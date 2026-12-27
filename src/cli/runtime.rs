@@ -503,7 +503,8 @@ impl CliRuntime {
     ) -> Result<acton_reactive::prelude::ActorHandle, CliError> {
         let mut runtime = self.ai.runtime().clone();
         let time = self.ai.time_source().clone();
-        FactStore::start_with_time_source(&mut runtime, &self.fact_store, time)
+        let secrets = self.ai.secret_source();
+        FactStore::start_with_time_source(&mut runtime, &self.fact_store, secrets, time)
             .await
             .map_err(|error| CliError::request(format!("project memory: {error}")))
     }

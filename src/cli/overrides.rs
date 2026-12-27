@@ -6,6 +6,7 @@ use super::runtime::resolve_db_path;
 use crate::config::project_config::{self, Held};
 use crate::config::{self, ActonAIConfig};
 use crate::memory::FactStoreConfig;
+use crate::secrets::SecretSource;
 use clap::{Arg, ArgAction, ArgMatches, Args, Command, FromArgMatches};
 use serde::Deserialize;
 use std::fmt;
@@ -320,6 +321,22 @@ impl<'a> ConfigSource<'a> {
     pub(super) fn fact_store(self) -> Result<FactStoreConfig, CliError> {
         let named = self.explicit.map(PathBuf::as_path);
         Ok(FactStoreConfig::shared(&self.persistence()?, named))
+    }
+
+    /// The keys this person's runs use, for a command that writes down what
+    /// they typed, and whether one of the providers uses the ChatGPT
+    /// sign-in. Nothing is run on the settings, so those of a folder's file
+    /// that are held back do not stop it.
+    pub(super) fn secrets(self) -> Result<(SecretSource, bool), CliError> {
+        let (mut config, ..) = self.listed()?;
+        if config.providers.is_empty() {
+            crate::cli::first_run::provider_a_run_would_use(&mut config);
+        }
+        let signs_in = config
+            .providers
+            .values()
+            .any(|provider| provider.provider_type.eq_ignore_ascii_case("chatgpt"));
+        Ok((SecretSource::from_config(&config), signs_in))
     }
 
     /// The configuration's persistence table, and nothing else of it.

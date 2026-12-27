@@ -184,8 +184,6 @@ pub struct AgainDesk {
     /// The chat's configuration as it was read, credentials included: a
     /// run reaches the same providers.
     pub config: crate::config::ActonAIConfig,
-    /// The folder the configuration's relative paths are read from.
-    pub config_dir: PathBuf,
     /// The file it was read from, when there was one.
     pub config_file: Option<PathBuf>,
 }

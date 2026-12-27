@@ -315,7 +315,7 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
          the answer does not contain "16 lines"
   3 of 4 passed, pass rate 75.0% (standard error 21.7 points)
   $0.57 · counted in what you have spent
-  records in ~/.local/share/acton-ai/again/turn_01mar6580se9bbqm1t3cqxjbnk/again_01k…
+  records in ~/.local/share/acton-ai/again/conv_01k…/turn_01mar6580se9bbqm1t3cqxjbnk/again_01k…
 ```
 
 - **The check** is the one `/case` last proposed for the turn, or the one you wrote with `/case {"contains": "…"}`. Without one there is no pass or fail: each row shows the first line of the answer, and the summary says how many answers began the same way.
@@ -329,7 +329,7 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
 - **Ctrl+C** stops the runs. A run that was stopped or did not finish is counted apart and is no part of the pass rate. The request a stopped run was in the middle of counts on your budget at the most it could have cost, since the provider may still bill it.
 - **How far to trust the rate**: beside a rate that is neither 0% nor 100% stands its standard error. When every run went the same way that figure would be zero, which reads as certainty, so the line says instead how far off the true rate can still be after that many runs: `5 of 5 passed, pass rate 100.0% (5 runs: the true rate may be as low as 57%)`. That is the 95% Wilson bound, and [`eval`](#evaluate-a-job) prints the same thing, counting cases when there are several.
 - **A failed run** says why in the row when it fits and on the lines under it when it does not. The reason is never cut short.
-- Each `/again` keeps its runs' records in a folder of its own, `again/<turn id>/<again id>/records`, beside the turn records, so running a turn again a second time keeps the first runs' records. These are not removed by the size limit on turn records.
+- Each `/again` keeps its runs' records in a folder of its own, `again/<conversation id>/<turn id>/<again id>/records`, beside the turn records, so running a turn again a second time keeps the first runs' records. These are not removed by the size limit on turn records. With `[audit]` on, each run has an audit trail of its own in `audit`, beside `records`.
 
 ### What the model no longer has
 
@@ -531,6 +531,7 @@ acton-ai memory export -o memory.json
 - Saving, correcting and forgetting are tool calls like any other, so [approval](#what-a-run-may-touch) applies. An interactive chat shows you the fact and asks before it is saved, and shows what a fact says before it is forgotten, or its old and new text before it is corrected. A one-shot `chat -m` has nobody to ask and refuses the call unless you pass `--approval auto` or allow the tool in `[tool_policy]`. `memory_search` only reads and never waits.
 - `memory list` shows each fact's id, when it was saved, and who saved it: `model api:3` is the model in the session `api`, in its third turn, and `person` is you. A fact that another application saved says which, such as `model api:3 in acton-ai-desktop`. A fact that was changed says when and by whom.
 - Nothing the model does to its memory is lost. A fact it corrects or forgets keeps every earlier wording in `memory log`. Only you can remove that: `memory forget ID --erase` also takes the text out of the history and overwrites the space it took in the database file. Use it for something that should never have been saved. It does not reach what a chat has kept of the same words: the session's messages, the [records of its turns](#what-a-turn-took) and the messages you typed in it. `session delete NAME --force` removes those three together. A test case made from a turn and the runs `/again` made of it are files of their own, and stay.
+- Your provider keys, your search service's key and your ChatGPT sign-in's tokens are replaced with `[redacted]` in a fact before it is saved, whether the model, `memory add` or `memory edit` writes it. Another secret is saved as it is, and so is a key in a fact from before 0.44: take that one out with `memory forget ID --erase`. When your settings can't be read, `memory add` and `memory edit` save nothing, because they can't tell what your keys are.
 - With an [audit trail](tools.md#audit-trail) configured, each memory tool call is an entry in it, like every other tool call.
 - `chat --no-memory` leaves memory out of one chat: no facts and no memory tools. `memory = false` under `[cli]` does that for every chat.
 

@@ -66,6 +66,7 @@
 
 pub mod accounting;
 pub mod actor_host;
+pub mod again;
 pub mod agent;
 pub mod agreements;
 pub mod approval;
@@ -96,6 +97,7 @@ pub mod llm;
 pub mod logging;
 pub mod mcp;
 pub mod memory;
+pub mod mention;
 pub mod messages;
 mod owner_only;
 pub mod policy;
