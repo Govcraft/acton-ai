@@ -381,7 +381,12 @@ impl Sheet {
         // Nor one the runtime takes from the saved configuration only.
         let cap = matches!(
             entry.id,
-            Id::SpendCap | Id::ProviderCap | Id::TokenCap | Id::SignInCap | Id::Price
+            Id::SpendCap
+                | Id::ProviderCap
+                | Id::TokenCap
+                | Id::SignInCap
+                | Id::Unpriced
+                | Id::Price
         );
         // What the runtime follows from the saved configuration by itself.
         let limit = matches!(entry.id, Id::Window | Id::Summaries | Id::ToolRounds);
@@ -469,7 +474,8 @@ impl Sheet {
                 | Id::Suggestions
                 | Id::Notify
                 | Id::DateLine
-                | Id::Releases,
+                | Id::Releases
+                | Id::Unpriced,
                 Some(word),
             ) => vec![Edit::set(key, word == "on")],
             (_, Some(_)) => match wanted {
@@ -597,13 +603,12 @@ impl Sheet {
             )
         });
         let effort = effort.and_then(|entry| ReasoningEffort::from_name(entry.value.as_deref()?));
-        if let Some(Err(error)) =
-            effort.map(|level| crate::llm::check_effort(&next.model, &next.efforts, level))
+        if let Some(Err(why)) =
+            effort.map(|level| crate::providers::check_effort(&next.model, &next.efforts, level))
         {
             means.push(format!(
-                "This session's reasoning effort does not fit: {}. Your messages are refused \
-                 until you change it with /settings effort.",
-                effort_reason(error)
+                "This session's reasoning effort does not fit: {why}. Your messages are refused \
+                 until you change it with /settings effort."
             ));
         }
         if means.is_empty() {
@@ -659,6 +664,7 @@ impl Sheet {
             (Id::Suggestions | Id::Notify | Id::DateLine | Id::Releases, Wanted::Default) => {
                 "on".to_string()
             }
+            (Id::Unpriced, Wanted::Default) => "off".to_string(),
             (Id::Effort, Wanted::Default) => "the model's own".to_string(),
             (Id::Window, Wanted::Default) => "the model's own".to_string(),
             (Id::Summaries, Wanted::Default) => "on for a known window".to_string(),
@@ -707,6 +713,25 @@ impl Sheet {
                     "A cap is counted with the prices in the configuration, and {theirs} {} \
                      none, so the next chat would refuse to start. {how}",
                     if unpriced.len() == 1 { "has" } else { "have" },
+                ),
+            });
+        }
+        if entry.id == Id::Unpriced
+            && value != Some("on")
+            && context.capped()
+            && !unpriced.is_empty()
+        {
+            return Err(Refusal::WouldBreak {
+                name: entry.name,
+                why: format!(
+                    "The configuration has a cap in dollars, and {} no prices to count it with \
+                     and no cap in tokens. This setting is what lets a chat start. Give prices \
+                     or a cap in tokens first.",
+                    if unpriced.len() == 1 {
+                        format!("{} has", unpriced[0])
+                    } else {
+                        format!("{} have", unpriced.join(" and "))
+                    },
                 ),
             });
         }
@@ -856,6 +881,11 @@ impl Sheet {
                  your environment, API keys included."
                     .to_string(),
             ],
+            (Id::Unpriced, Some("on")) if !context.allow_unpriced => vec![
+                "A provider without prices may be used, and no cap in dollars counts what it \
+                 costs."
+                    .to_string(),
+            ],
             (Id::Price, _) => {
                 let capped = context.saved_cap.is_some() || context.saved_provider_cap.is_some();
                 let old = context.saved_price.filter(|_| capped)?;
@@ -946,14 +976,6 @@ fn toml_value(wanted: &Wanted) -> toml::Value {
         Wanted::Whole(count) => toml::Value::Integer(i64::try_from(*count).unwrap_or(i64::MAX)),
         Wanted::Decimal(amount) => toml::Value::Float(*amount),
         Wanted::Price(input, output) => crate::config::SettingKind::price(*input, *output),
-    }
-}
-
-/// Why an effort does not fit, without the setting's name before it.
-fn effort_reason(error: crate::llm::LLMError) -> String {
-    match error.kind {
-        crate::llm::LLMErrorKind::InvalidConfig { reason, .. } => reason,
-        _ => error.to_string(),
     }
 }
 
@@ -1687,6 +1709,42 @@ total_usd = 5.0
             .expect_err("the cap needs it")
             .said();
         assert!(refusal.contains("Take the cap away first"), "{refusal}");
+    }
+
+    /// The switch for providers without prices is listed beside a cap in
+    /// dollars. On is a loosening, and off is refused while a provider
+    /// would be left that no cap counts.
+    #[test]
+    fn providers_without_prices_are_let_past_a_cap_by_a_switch() {
+        assert!(sheet_of(FILE, None).entry(Id::Unpriced).is_none());
+
+        let priced = "[providers.local.pricing]\ninput_per_mtok = 1.0\noutput_per_mtok = 2.0\n";
+        let base = "default_provider = \"local\"\n[providers.local]\ntype = \"ollama\"\n\
+                    model = \"a\"\n";
+        let mut sheet = sheet_of(&format!("{base}{priced}[budget]\ntotal_usd = 5.0\n"), None);
+        let row = sheet.entry(Id::Unpriced).expect("listed");
+        assert_eq!((row.word, row.shown.as_str()), ("unpriced", "off"));
+        let on = sheet.propose("unpriced", "on", Keep::Saved).expect("fits");
+        let means = &on.loosens.as_ref().expect("it loosens").means;
+        assert!(means[0].contains("without prices"), "{means:?}");
+        assert_eq!(
+            on.edits,
+            [Edit::set(
+                ["budget", "allow_unpriced"].map(String::from),
+                true
+            )]
+        );
+        sheet.accept(&on, Keep::Saved);
+        let off = sheet.propose("unpriced", "off", Keep::Saved).expect("fits");
+        assert_eq!(off.loosens, None);
+
+        let open = format!("{base}[budget]\ntotal_usd = 5.0\nallow_unpriced = true\n");
+        let sheet = sheet_of(&open, None);
+        for value in ["off", "default"] {
+            let refused = sheet.propose("unpriced", value, Keep::Saved);
+            let said = refused.expect_err("the next chat could not start").said();
+            assert!(said.contains("local has no prices"), "{said}");
+        }
     }
 
     /// The cap on the sign-in is listed where a provider uses it, lets a

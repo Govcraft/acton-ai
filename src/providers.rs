@@ -57,6 +57,49 @@ pub struct ProviderInfo {
     pub uses_chatgpt_plan: bool,
 }
 
+impl ProviderInfo {
+    /// Whether a request to this provider can carry `effort`.
+    ///
+    /// Turning reasoning off fits a model that takes no effort at all:
+    /// there is nothing to turn off. A front end asks this before a person
+    /// moves a conversation with an effort of its own to another provider,
+    /// where it would otherwise fail at the next message.
+    ///
+    /// # Errors
+    ///
+    /// Says in a sentence without its full stop what the model takes
+    /// instead.
+    pub fn check_effort(&self, effort: ReasoningEffort) -> Result<(), String> {
+        check_effort(&self.model, &self.reasoning_efforts, effort)
+    }
+
+    /// Whether the model has no effort to choose, so that a front end shows
+    /// no control for it. True as well where the only choice is not to
+    /// reason.
+    #[must_use]
+    pub fn takes_no_effort(&self) -> bool {
+        acton_llm::takes_no_effort(&self.reasoning_efforts)
+    }
+}
+
+/// Whether `model`, which takes the efforts `levels`, takes `effort`. The
+/// error says why not, without naming the setting.
+pub(crate) fn check_effort(
+    model: &str,
+    levels: &[ReasoningEffort],
+    effort: ReasoningEffort,
+) -> Result<(), String> {
+    acton_llm::check_effort(model, levels, effort).map_err(|error| effort_reason(&error))
+}
+
+/// Why an effort does not fit, without the setting's name before it.
+pub(crate) fn effort_reason(error: &crate::llm::LLMError) -> String {
+    match &error.kind {
+        crate::llm::LLMErrorKind::InvalidConfig { reason, .. } => reason.clone(),
+        _ => error.to_string(),
+    }
+}
+
 /// Where a conversation sent to a provider goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -311,5 +354,31 @@ mod tests {
         let config = ProviderConfig::custom("anything");
         assert_eq!(ProviderLocation::of(&config), ProviderLocation::Unknown);
         assert!(config.reasoning_efforts().is_empty());
+    }
+
+    #[test]
+    fn a_provider_says_whether_an_effort_fits_its_model() {
+        use ReasoningEffort::{High, Low, Medium, None as Off};
+        let taking = |efforts: &[ReasoningEffort]| ProviderInfo {
+            name: "big".to_string(),
+            model: "opus".to_string(),
+            is_default: true,
+            location: ProviderLocation::Unknown,
+            context_window: None,
+            reasoning_efforts: efforts.to_vec(),
+            uses_chatgpt_plan: false,
+        };
+        let some = taking(&[Low, Medium]);
+        assert_eq!(some.check_effort(Low), Ok(()));
+        assert_eq!(
+            some.check_effort(High),
+            Err("opus has no `high`. It takes low or medium".to_string())
+        );
+        assert!(!some.takes_no_effort());
+        for none in [taking(&[]), taking(&[Off])] {
+            assert!(none.takes_no_effort());
+            assert_eq!(none.check_effort(Off), Ok(()));
+            assert!(none.check_effort(Low).is_err());
+        }
     }
 }

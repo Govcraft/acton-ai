@@ -610,6 +610,7 @@ enum What {
     /// A cap in dollars, on the run or on one provider.
     SpendCap,
     TokenCap,
+    AllowUnpriced,
     Window,
     Summaries,
     AgentsMd,
@@ -639,7 +640,7 @@ impl What {
             }
             // Off for a program that embeds the library. The `acton-ai`
             // command turns it on in a chat, and says so in its own list.
-            (Self::DateLine, None) => Some(false.into()),
+            (Self::DateLine | Self::AllowUnpriced, None) => Some(false.into()),
             (Self::RecordsLimit, None) => Some(
                 i64::try_from(crate::record::DEFAULT_RECORDS_LIMIT_MB)
                     .map_or(toml::Value::Integer(i64::MAX), toml::Value::Integer),
@@ -712,7 +713,9 @@ impl What {
             Self::Suggestions | Self::Notify | Self::Releases => {
                 if on == Some(false) { "off" } else { "on" }.to_string()
             }
-            Self::DateLine => if on == Some(true) { "on" } else { "off" }.to_string(),
+            Self::DateLine | Self::AllowUnpriced => {
+                if on == Some(true) { "on" } else { "off" }.to_string()
+            }
         }
     }
 }
@@ -1157,6 +1160,27 @@ impl Facts<'_> {
         )
     }
 
+    /// Whether a cap in dollars lets past what it cannot count.
+    fn allow_unpriced(&self) -> SettingEntry {
+        self.entry(
+            key(["budget", "allow_unpriced"]),
+            Described {
+                what: What::AllowUnpriced,
+                name: "unpriced providers",
+                group: SettingGroup::Safety,
+                about: "Whether a provider with neither prices nor a cap in tokens may be used \
+                        under a cap in dollars, which cannot count what it costs.",
+                kind: switch(
+                    "it may, and what it costs is not counted",
+                    "a run does not start with one",
+                ),
+                when: self.caps_when(),
+                resets: true,
+            },
+            None,
+        )
+    }
+
     fn window(&self, held: Option<&NamedProviderConfig>, mark: &SettingProvider) -> SettingEntry {
         let mut entry = self.entry(
             key(["providers", &mark.name, "context_window_tokens"]),
@@ -1235,6 +1259,15 @@ pub(crate) fn listed(facts: &Facts<'_>) -> Vec<SettingEntry> {
         .is_some_and(|budget| budget.chatgpt_tokens.is_some());
     if capped || marked.iter().any(|(_, held)| held.uses_chatgpt_plan()) {
         entries.push(facts.sign_in_cap());
+    }
+    // It says something only of a cap in dollars, and a budget with
+    // nothing else in it is none.
+    if config.budget.as_ref().is_some_and(|budget| {
+        budget.allow_unpriced.is_some()
+            || budget.total_usd.is_some()
+            || !budget.providers.is_empty()
+    }) {
+        entries.push(facts.allow_unpriced());
     }
     entries.extend(
         marked

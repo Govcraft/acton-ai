@@ -1783,6 +1783,8 @@ async fn a_cap_on_the_sign_in_is_changed_while_running() {
         (row.name, row.shown.as_str()),
         ("sign-in cap", "400 tokens")
     );
+    let row = list.get("budget.allow_unpriced").expect("in the list");
+    assert_eq!((row.shown.as_str(), row.loosens), ("off", true));
     ai.shutdown().await.expect("clean shutdown");
 }
 
