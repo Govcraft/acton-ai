@@ -20,6 +20,7 @@ use crate::cli::settings::keeper::SettingQuestion;
 use crate::conversation::Addition;
 use crate::conversation::EXIT_CONVERSATION_TOOL;
 use crate::input::{Goes, MessageQueue, Waiting};
+use crate::mention::Looking;
 use crate::messages::TurnLifecycle;
 use crate::messages::{LLMStreamToolResult, ToolCall};
 use crate::policy::{Refused, ToolInvocation};
@@ -36,7 +37,11 @@ use super::text::{count, elapsed, truncate, width, Line, Tone};
 use super::viewer::{AllOf, Did, Kept, Viewer};
 use super::{question, settings_view, slash, tool_render, tool_view};
 
+mod files;
 mod settings;
+
+pub(crate) use files::FILES_SHOWN;
+use files::{is_typing, FileList};
 
 /// How long the terminal has to stay silent before a key counts as an
 /// answer to an approval question. A paste arrives in bursts a few
@@ -156,6 +161,8 @@ pub(crate) enum Effect {
     SaidOfFile { ticket: u64, said: Said },
     /// Something for the settings keeper.
     Settings(settings_view::Ask),
+    /// Something for whoever lists the project's files.
+    Files(Looking),
 }
 
 /// How a turn came to its end.
@@ -420,6 +427,8 @@ pub(crate) struct Screen {
     notes: Vec<Line>,
     /// The web pages the turn that is ending drew on.
     sources: Vec<Line>,
+    /// The list of files to point at with `@`.
+    files: FileList,
     effects: Vec<Effect>,
 }
 
@@ -468,6 +477,7 @@ impl Screen {
             setup: None,
             notes: Vec::new(),
             sources: Vec::new(),
+            files: FileList::default(),
             effects: Vec::new(),
         }
     }
@@ -1425,10 +1435,17 @@ impl Screen {
         self.last_key = Some(at);
         // A paste is never an answer to a question, and it is not typed
         // into a box that is not taking input.
-        let taking = self.asking.front().is_none_or(|asking| asking.saying);
-        if taking && self.viewer.is_none() && !self.settings.panel_is_open() {
+        if self.takes_text() {
             self.composer.insert_str(text);
+            self.look_for_files(false);
         }
+    }
+
+    /// Whether what is typed goes into the box.
+    fn takes_text(&self) -> bool {
+        self.asking.front().is_none_or(|asking| asking.saying)
+            && self.viewer.is_none()
+            && !self.settings.panel_is_open()
     }
 
     /// A key was pressed. `at` is when it was read from the terminal.
@@ -1436,6 +1453,14 @@ impl Screen {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        let before = self.files.is_on().then(|| self.composer.text().to_string());
+        self.press(key, at);
+        if let Some(before) = before {
+            self.look_for_files(is_typing(key) && before != self.composer.text());
+        }
+    }
+
+    fn press(&mut self, key: KeyEvent, at: Instant) {
         let previous = self.last_key.replace(at);
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -1471,6 +1496,9 @@ impl Screen {
             return;
         }
 
+        if self.takes_text() && self.files_key(key) {
+            return;
+        }
         if self.asking.front().is_some_and(|asking| asking.saying) {
             self.saying_key(key, at);
             return;
@@ -2252,6 +2280,10 @@ impl Screen {
                     .with(Tone::Dim, truncate(what, room.saturating_sub(12))),
             );
         }
+        if self.takes_text() {
+            let spare = self.height.saturating_sub(rows.len() + 2);
+            rows.extend(self.files.rows(room, spare));
+        }
         rows.push(self.status_row(room, now));
 
         let mut caret = (input_at + caret_row, caret_col);
@@ -2296,6 +2328,8 @@ impl Screen {
                 "Say something while it works; it goes in at the next step".to_string()
             } else if self.busy {
                 "Type the next message; Enter queues it".to_string()
+            } else if self.files.is_on() {
+                "Message the model, @ for files, / for commands, ! to run a command".to_string()
             } else {
                 "Message the model, / for commands, ! to run a command yourself".to_string()
             };
