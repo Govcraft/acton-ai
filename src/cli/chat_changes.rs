@@ -7,16 +7,12 @@ use acton_reactive::prelude::*;
 
 use crate::cli::runtime::CliRuntime;
 use crate::config::CliFileConfig;
-use crate::conversation::TurnOptions;
-use crate::kept_files::{
-    KeepFilesOf, KeepTurnFiles, KeptFiles, KeptFilesConfig, DEFAULT_KEPT_LIMIT_MB,
-};
-use crate::types::{ConversationId, TurnId};
+use crate::kept_files::{KeepFilesOf, KeptFiles, KeptFilesConfig, DEFAULT_KEPT_LIMIT_MB};
+use crate::types::ConversationId;
 
 /// Keeps the files that the turns of one chat change.
 pub(super) struct ChatChanges {
     kept: ActorHandle,
-    conversation: ConversationId,
 }
 
 impl ChatChanges {
@@ -41,10 +37,7 @@ impl ChatChanges {
         let opened = kept.ask(KeepFilesOf::new(conversation.clone())).await;
         let failed = match opened.map(|opened| opened.result) {
             Ok(Ok(())) => {
-                return Some(Self {
-                    kept,
-                    conversation: conversation.clone(),
-                })
+                return Some(Self { kept });
             }
             Ok(Err(error)) => error.to_string(),
             Err(error) => error.to_string(),
@@ -56,17 +49,5 @@ impl ChatChanges {
     /// The actor that keeps them.
     pub(super) const fn handle(&self) -> &ActorHandle {
         &self.kept
-    }
-
-    /// Has the turn that `options` are for keep what it changes.
-    pub(super) async fn keep(&self, turn: &TurnId, options: TurnOptions) -> TurnOptions {
-        let begins = KeepTurnFiles::new(self.conversation.clone(), turn.clone());
-        let failed = match self.kept.ask(begins).await.map(|ready| ready.result) {
-            Ok(Ok(files)) => return options.turn_id(turn.clone()).keep_files(&files),
-            Ok(Err(error)) => error.to_string(),
-            Err(error) => error.to_string(),
-        };
-        tracing::warn!(error = %failed, "files this turn changes are not kept");
-        options
     }
 }

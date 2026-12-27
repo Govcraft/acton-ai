@@ -47,7 +47,7 @@ mod settings;
 
 pub(crate) use files::FILES_SHOWN;
 use files::{is_typing, FileList};
-pub(crate) use seen::{Happened, Latest, Over};
+pub(crate) use seen::{went_without, Happened, Latest, Over};
 
 /// How long what the person entered may take to reach the chat before it is
 /// shown as on its way.
@@ -257,9 +257,9 @@ struct Turn {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Finished<'a> {
     call: &'a str,
-    tool: &'a str,
-    success: bool,
-    summary: &'a str,
+    pub(super) tool: &'a str,
+    pub(super) success: bool,
+    pub(super) summary: &'a str,
     output: Option<&'a serde_json::Value>,
     refused: Option<&'a Refused>,
 }
@@ -279,7 +279,7 @@ impl<'a> From<&'a LLMStreamToolResult> for Finished<'a> {
 
 impl<'a> Finished<'a> {
     /// A call of the chat's own turn, with what came of it.
-    fn of(tool: &'a Tool, returned: &'a Returned) -> Self {
+    pub(super) fn of(tool: &'a Tool, returned: &'a Returned) -> Self {
         Self {
             call: &tool.call,
             tool: &tool.name,
