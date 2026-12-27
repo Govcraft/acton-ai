@@ -36,7 +36,7 @@ use super::turn::Saved;
 use super::view::View;
 use crate::audit::ContextSource;
 use crate::config::conversation::{ConversationSettings, OpensOn};
-use crate::config::tool::StartedSettingsTool;
+use crate::config::tool::{Asker, StartedSettingsTool};
 use crate::conversation::Conversation;
 use crate::facade::ActonAI;
 use crate::input::MessageQueue;
@@ -284,9 +284,13 @@ impl OpenSession {
     /// The session writes the system prompt from here on: the one the
     /// conversation was built with, then the instructions. Build it with
     /// your own text alone.
+    ///
+    /// Give it the `SupervisedChild` when a supervisor of yours starts the
+    /// actor. The session then goes on with the one that runs after a
+    /// restart, also with a question that is waiting for the person.
     #[must_use]
-    pub fn with_instructions(mut self, files: &ActorHandle) -> Self {
-        self.companions.instructions = Some(files.clone());
+    pub fn with_instructions(mut self, files: impl Into<Asker>) -> Self {
+        self.companions.instructions = Some(files.into());
         self
     }
 

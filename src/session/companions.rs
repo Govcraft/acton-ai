@@ -9,6 +9,7 @@
 use super::view::Without;
 use crate::agreements::FileShown;
 use crate::audit::ContextSource;
+use crate::config::tool::Asker;
 use crate::instructions::{InForce, InForceNow, OnceOthersWait};
 use crate::kept_files::{KeepTurnFiles, TurnFiles};
 use crate::memory::{MemoryNews, MemoryTold, NewsForTurn, MEMORY_REPLY};
@@ -39,8 +40,9 @@ pub(super) struct Companions {
     /// The [`KeptFiles`](crate::kept_files::KeptFiles) that keeps the files
     /// the chat's turns change.
     pub(super) files: Option<ActorHandle>,
-    /// The [`InstructionFiles`](crate::instructions::InstructionFiles).
-    pub(super) instructions: Option<ActorHandle>,
+    /// The [`InstructionFiles`](crate::instructions::InstructionFiles),
+    /// which its supervisor may start again.
+    pub(super) instructions: Option<Asker>,
     /// The [`ProjectMemory`](crate::memory::ProjectMemory), with what it
     /// told when the chat was opened.
     pub(super) memory: Option<(ActorHandle, Arc<MemoryTold>)>,
@@ -191,21 +193,18 @@ async fn recorder_of(
     ready.map(Some).map_err(|error| error.to_string())
 }
 
-async fn in_force(instructions: Option<&ActorHandle>) -> Result<Option<InForce>, String> {
+async fn in_force(instructions: Option<&Asker>) -> Result<Option<InForce>, String> {
     let Some(instructions) = instructions else {
         return Ok(None);
     };
-    let said = instructions.ask_with_timeout(InForceNow, LOOK_REPLY).await;
+    let said = instructions.ask(InForceNow, LOOK_REPLY).await;
     said.map(|said| Some(said.in_force))
         .map_err(|error| error.to_string())
 }
 
 /// What is in force once the person has answered about every file they are
 /// asked about, or nobody is there to answer.
-async fn agreed(
-    instructions: Option<&ActorHandle>,
-    about: &About,
-) -> Result<Option<InForce>, String> {
+async fn agreed(instructions: Option<&Asker>, about: &About) -> Result<Option<InForce>, String> {
     let mut given = in_force(instructions).await?;
     let mut shown = false;
     while let (Some(files), Some(now)) = (instructions, &given) {
@@ -215,7 +214,7 @@ async fn agreed(
         ask_about(about, now.waiting.clone()).await;
         shown = true;
         let than = now.waiting.clone();
-        let others = files.ask_with_timeout(OnceOthersWait { than }, PERSON_REPLY);
+        let others = files.ask(OnceOthersWait { than }, PERSON_REPLY);
         let goes_without = tokio::select! {
             others = others => !matches!(others, Ok(_) | Err(AskError::TimedOut { .. })),
             () = about.people.closed() => false,

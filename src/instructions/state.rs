@@ -292,6 +292,10 @@ pub(super) struct InstructionsState {
     taken: u64,
     /// The answers yet to be kept. The first is being kept now.
     answers: VecDeque<Given>,
+    /// The answers given before the first look, as after a restart: the
+    /// person was shown the files by the one before. They wait for that
+    /// look.
+    early: Vec<Event>,
     /// Why the files could not be looked at.
     unseen: Option<Arc<str>>,
     /// Why the last answer was not kept.
@@ -317,6 +321,14 @@ impl InstructionsState {
                     self.taken = look;
                     self.take(found);
                 }
+                let early = std::mem::take(&mut self.early);
+                early
+                    .into_iter()
+                    .flat_map(|said| self.apply(said))
+                    .collect()
+            }
+            said @ Event::Answered { .. } if self.taken == 0 => {
+                self.early.push(said);
                 Vec::new()
             }
             Event::Answered {
@@ -750,6 +762,33 @@ mod tests {
         assert_eq!(state.view().trouble.as_deref(), Some("the disk is full"));
         assert_eq!(state.view().asking().count(), 1);
         assert!(!state.in_force().fragment.contains("Theirs."));
+        Ok(())
+    }
+
+    #[test]
+    fn an_answer_before_the_first_look_waits_for_it() -> Outcome {
+        let folder = tempfile::tempdir()?;
+        let read = project(folder.path(), "Now.")?;
+        let mut before = InstructionsState::default();
+        before.apply(Event::LookWanted);
+        before.apply(looked(
+            1,
+            found(read.clone(), Ok(AgreementState::NeverAsked)),
+        ));
+        let shown = before.view().files[0].shown.clone();
+
+        // Started again, and answered about what the one before showed.
+        let mut state = InstructionsState::default();
+        assert_eq!(state.apply(Event::LookWanted), [Effect::Look(1)]);
+        let answer = Answer::Use;
+        let said = Event::Answered {
+            ticket: 1,
+            shown: shown.clone(),
+            answer,
+        };
+        assert_eq!(state.apply(said), []);
+        let effects = state.apply(looked(1, found(read, Ok(AgreementState::NeverAsked))));
+        assert_eq!(effects, [Effect::Keep { shown, answer }]);
         Ok(())
     }
 
