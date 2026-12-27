@@ -680,6 +680,7 @@ pub async fn execute<'a>(
                             answered: vec![Message::assistant(&response.text)],
                             note: None,
                         },
+                        &rt.record_secrets().await,
                     )
                     .await;
                     match saved {

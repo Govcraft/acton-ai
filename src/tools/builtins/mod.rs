@@ -155,10 +155,14 @@ pub struct BuiltinTools {
 /// six different boundaries. Without a root the defaults stand — the process
 /// working directory plus the system temp directory — which is what a
 /// single-workspace CLI wants and what a multi-tenant daemon must not have.
+///
+/// No file tool may touch the file that says which projects' own settings
+/// the person agreed to: a line in it is their yes.
 pub(crate) fn scoped_validator(root: Option<&std::path::PathBuf>) -> PathValidator {
     root.map_or_else(PathValidator::new, |root| {
         PathValidator::scoped(root.clone())
     })
+    .with_kept_out(crate::config::project_config::agreed_file())
 }
 
 /// What to tell the model when a command or a write is refused in a session

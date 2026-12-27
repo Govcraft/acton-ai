@@ -474,7 +474,10 @@ impl PathValidator {
                             reason: e.to_string(),
                         }
                     })?;
-                    self.refuse_kept_out(&canonical_ancestor, path)?;
+                    // Where the file would be, once the folders on the way
+                    // are made: a kept-out folder may be one of them.
+                    let below = path.strip_prefix(next_parent).unwrap_or(path);
+                    self.refuse_kept_out(&canonical_ancestor.join(below), path)?;
 
                     if !roots.contain(&canonical_ancestor) {
                         return Err(PathValidationError::OutsideAllowedRoots {
