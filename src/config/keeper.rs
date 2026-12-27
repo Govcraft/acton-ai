@@ -134,7 +134,8 @@ use super::models::{model_name, price_table, provider_of, ModelFileConfig};
 use super::project_config::is_section;
 use super::reload::{self, ConfigFileInvalid, ConfigReloaded, Following, Glance, HeldInFile};
 use super::{ActonAIConfig, ApprovalMode};
-use crate::config::config_file::{self, Edit, Saved, Turns};
+use crate::config::config_file::{self, Edit, Saved};
+use crate::config::records::ConfigRecords;
 use crate::config::redact::{is_secret_name, Unprinted};
 use crate::types::SettingsTicket;
 
@@ -426,9 +427,9 @@ pub(crate) struct Kept {
     /// configuration was read from: the file to create when there was
     /// none.
     pub(crate) save_to: Option<PathBuf>,
-    /// Where a save takes its turn behind another process. The person's
-    /// own directory of locks when unset.
-    pub(crate) turns: Option<Turns>,
+    /// Where locks and agreements are kept. The person's own places when
+    /// unset.
+    pub(crate) records: Option<ConfigRecords>,
     /// Whether the runtime's caps follow the configuration while it
     /// runs, which makes a change to one count at once.
     pub(crate) caps_live: bool,
@@ -458,7 +459,7 @@ impl Kept {
             shown: crate::config::scrub::scrub_secrets(config.clone()),
             file,
             save_to: None,
-            turns: None,
+            records: None,
             caps_live: false,
             capped_by_program: BTreeSet::new(),
             providers: BTreeMap::new(),
@@ -483,7 +484,7 @@ pub(crate) struct ConfigKeeper {
     revision: u64,
     file: Option<PathBuf>,
     save_to: Option<PathBuf>,
-    turns: Option<Turns>,
+    records: Option<ConfigRecords>,
     /// What the configuration says now, as the text of a TOML file with
     /// no credential in it. A change is tried on this text first.
     text: String,
@@ -715,7 +716,7 @@ impl ConfigKeeper {
         keeper.model.text = text;
         keeper.model.save_to = kept.save_to.or_else(|| kept.file.clone());
         keeper.model.file = kept.file;
-        keeper.model.turns = kept.turns;
+        keeper.model.records = kept.records;
         keeper.model.caps_live = kept.caps_live;
         keeper.model.capped_by_program = kept.capped_by_program;
         keeper.model.on_sign_in = kept.on_sign_in;
@@ -2081,7 +2082,7 @@ fn take_next(actor: &mut ManagedActor<Started, ConfigKeeper>) -> Doing {
                     .iter()
                     .flat_map(SettingChange::edits)
                     .collect();
-                let turns = actor.model.turns.clone().unwrap_or_else(Turns::own);
+                let records = actor.model.records.clone().unwrap_or_default();
                 let in_force = judge(&after);
                 let person = change.by == Caller::Person;
                 let changes = change.changes.clone();
@@ -2125,7 +2126,7 @@ fn take_next(actor: &mut ManagedActor<Started, ConfigKeeper>) -> Doing {
                         // someone changed it in between, and it is judged
                         // again as it is now.
                         let read = Some(judged.file.as_deref());
-                        match config_file::apply_to(&turns, &file, &edits, read).await {
+                        match config_file::apply_to(&records, &file, &edits, read).await {
                             Ok(Saved::Done(note)) => break WriteResult::Done(note),
                             Ok(Saved::Moved) if tries < MOVED_TRIES => tries += 1,
                             Ok(Saved::Moved) => {
@@ -2484,7 +2485,7 @@ temperature = 0.7   # warm on purpose
         std::fs::write(&file, text).expect("written");
         let config = crate::config::from_str(text).expect("a configuration");
         let kept = Kept {
-            turns: Some(Turns::kept_in(&folder.join("locks"))),
+            records: Some(ConfigRecords::kept_in(&folder.join("records"))),
             ..Kept::of(&config, Some(file.clone()))
         };
         (ConfigKeeper::spawn(runtime, kept).await, file)
@@ -2943,7 +2944,7 @@ temperature = 1.0
             local.temperature = Some(1.5);
         }
         let kept = Kept {
-            turns: Some(Turns::kept_in(&folder.path().join("locks"))),
+            records: Some(ConfigRecords::kept_in(&folder.path().join("records"))),
             ..Kept::of(&config, Some(file.clone()))
         };
         let keeper = ConfigKeeper::spawn(&mut runtime, kept).await;
@@ -3571,7 +3572,7 @@ pricing = { input_per_mtok = 1.0, output_per_mtok = 2.0 }
         put(&file, text);
         let config = crate::config::from_str(text).expect("a configuration");
         let kept = Kept {
-            turns: Some(Turns::kept_in(&folder.join("locks"))),
+            records: Some(ConfigRecords::kept_in(&folder.join("records"))),
             caps_live: true,
             providers: (config.clone().expanded().providers.into_keys())
                 .map(|name| (name, false))
@@ -4214,8 +4215,8 @@ plan = 1000
         let folder = tempfile::tempdir().expect("a folder");
         let asks = format!("{COMMENTED}\n[cli]\napproval = \"ask\"\n");
         let (keeper, file) = keeper_on(&mut runtime, folder.path(), &asks).await;
-        let turns = Turns::kept_in(&folder.path().join("locks"));
-        let elsewhere = turns.held_elsewhere(&file);
+        let records = ConfigRecords::kept_in(&folder.path().join("records"));
+        let elsewhere = records.held_elsewhere(&file);
 
         // The same mode the file has: nothing is loosened.
         let same = ChangeSettings::saved(

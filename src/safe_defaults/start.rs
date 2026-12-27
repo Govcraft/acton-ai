@@ -261,7 +261,7 @@ impl ActonAIBuilder {
         let agreed = crate::agreements::shared_file()
             .and_then(|file| Some(file.parent()?.to_path_buf()))
             .into_iter()
-            .chain(crate::config::project_config::agreed_file());
+            .chain(crate::config::records::ConfigRecords::own().agreed);
         for path in agreed {
             builder = builder.shield_from_tools(path);
         }

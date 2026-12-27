@@ -1564,6 +1564,7 @@ pub(crate) mod tests {
     use crate::actor_host::ActorHost;
     use crate::approval::desk::ApprovalRules;
     use crate::config::keeper::{ConfigKeeper, Kept};
+    use crate::config::records::ConfigRecords;
     use crate::policy::{ApprovalDecision, ToolInvocation};
     use crate::types::{CorrelationId, TurnId};
 
@@ -1576,7 +1577,7 @@ pub(crate) mod tests {
     ) -> ActorHandle {
         let config = crate::config::from_str(FILE).expect("a configuration");
         let kept = Kept {
-            turns: Some(config_file::Turns::kept_in(locks)),
+            records: Some(ConfigRecords::kept_in(locks)),
             ..Kept::of(&config, Some(file.to_path_buf()))
         };
         ConfigKeeper::spawn(runtime, kept).await
@@ -1624,7 +1625,7 @@ pub(crate) mod tests {
             approvals: Some(approvals.clone()),
             chat: None,
             own: ConversationSettings::default(),
-            config: Some(config_keeper(runtime, &file, &folder.join("locks")).await),
+            config: Some(config_keeper(runtime, &file, &folder.join("records")).await),
             relist: None,
             runtime: None,
         };
@@ -1680,7 +1681,7 @@ pub(crate) mod tests {
         approvals.open(&mut runtime, named, None, secrets).await;
         let reach = Reach {
             approvals: Some(approvals),
-            config: Some(config_keeper(&mut runtime, &file, &folder.join("locks")).await),
+            config: Some(config_keeper(&mut runtime, &file, &folder.join("records")).await),
             relist: Some(relist),
             ..Reach::default()
         };
@@ -2163,7 +2164,7 @@ pub(crate) mod tests {
         put(&text);
         let config = crate::config::from_str(&text).expect("a configuration");
         let kept = Kept {
-            turns: Some(config_file::Turns::kept_in(&folder.path().join("locks"))),
+            records: Some(ConfigRecords::kept_in(&folder.path().join("records"))),
             caps_live: true,
             look_every: Some(std::time::Duration::from_millis(5)),
             ..Kept::of(&config, Some(file.clone()))
@@ -2658,8 +2659,8 @@ pub(crate) mod tests {
         let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let folder = tempfile::tempdir().expect("a folder");
         let (keeper, _approvals, file) = keeper_in(&mut runtime, folder.path()).await;
-        let turns = config_file::Turns::kept_in(&folder.path().join("locks"));
-        let elsewhere = turns.held_elsewhere(&file);
+        let records = ConfigRecords::kept_in(&folder.path().join("records"));
+        let elsewhere = records.held_elsewhere(&file);
 
         let saving = ask(&keeper, change("context", "65,536", Keep::Saved));
         let meanwhile = async {
@@ -2803,6 +2804,7 @@ api_key = "sk-ant-not-a-real-key"
             .apply_config(config.clone())
             .expect("it applies")
             .config_file(&file)
+            .config_records_in(folder.join("records"))
             .launch()
             .await
             .expect("it launches");

@@ -49,12 +49,10 @@ use toml::{Table, Value};
 
 use crate::agreements::{self, Answer, FileShown};
 use crate::clock::TimeSource;
+use crate::config::records::ConfigRecords;
 
 /// The name the command line looks for in the folder it is run from.
 const LOCAL_NAME: &str = "acton-ai.toml";
-
-/// Where agreements are kept, beside the person's own config file.
-const AGREED_FILE: &str = "agreed-project-configs";
 
 /// The flag that accepts the folder's file for one run.
 pub(crate) const FLAG: &str = "--trust-project-config";
@@ -916,14 +914,12 @@ pub(crate) fn mark(path: &Path, content: &str) -> blake3::Hash {
     hasher.finalize()
 }
 
-/// The file the agreements are kept in.
-pub(crate) fn agreed_file() -> Option<PathBuf> {
-    crate::config::xdg_config_dir().map(|folder| folder.join(AGREED_FILE))
-}
-
 /// Whether the person agreed to this file as it reads now.
-pub(crate) fn is_agreed(path: &Path, content: &str) -> bool {
-    agreed_file().is_some_and(|store| is_agreed_in(&store, path, content))
+pub(crate) fn is_agreed(records: &ConfigRecords, path: &Path, content: &str) -> bool {
+    records
+        .agreed
+        .as_deref()
+        .is_some_and(|store| is_agreed_in(store, path, content))
 }
 
 fn is_agreed_in(store: &Path, path: &Path, content: &str) -> bool {
@@ -955,14 +951,14 @@ fn shown(path: &Path, content: &str) -> FileShown {
 /// # Errors
 ///
 /// When the agreement cannot be written.
-pub(crate) fn remember(path: &Path, content: &str) -> std::io::Result<()> {
-    let store = agreed_file().ok_or_else(|| {
+pub(crate) fn remember(records: &ConfigRecords, path: &Path, content: &str) -> std::io::Result<()> {
+    let store = records.agreed.as_deref().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "there is no configuration folder to keep the agreement in",
         )
     })?;
-    remember_in(&store, path, content)
+    remember_in(store, path, content)
 }
 
 fn remember_in(store: &Path, path: &Path, content: &str) -> std::io::Result<()> {
@@ -1405,7 +1401,7 @@ mod tests {
     #[test]
     fn agreement_is_for_one_file_with_one_content() {
         let folder = tempfile::tempdir().expect("a folder");
-        let store = folder.path().join("kept").join(AGREED_FILE);
+        let store = folder.path().join("kept").join("agreed");
         let file = folder.path().join(LOCAL_NAME);
         let content = "[sandbox]\nenabled = false\n";
         std::fs::write(&file, content).expect("written");
@@ -1439,7 +1435,7 @@ mod tests {
     #[test]
     fn a_mark_kept_by_an_earlier_version_still_counts() {
         let folder = tempfile::tempdir().expect("a folder");
-        let store = folder.path().join(AGREED_FILE);
+        let store = folder.path().join("agreed");
         let file = folder.path().join(LOCAL_NAME);
         let content = "[sandbox]\nenabled = false\n";
         std::fs::write(&file, content).expect("written");
@@ -1457,7 +1453,7 @@ mod tests {
     #[test]
     fn a_later_no_wins_over_a_mark_kept_by_an_earlier_version() {
         let folder = tempfile::tempdir().expect("a folder");
-        let store = folder.path().join(AGREED_FILE);
+        let store = folder.path().join("agreed");
         let file = folder.path().join(LOCAL_NAME);
         let content = "[sandbox]\nenabled = false\n";
         std::fs::write(&file, content).expect("written");
@@ -1477,7 +1473,7 @@ mod tests {
     #[test]
     fn the_text_that_was_shown_is_what_is_remembered() {
         let folder = tempfile::tempdir().expect("a folder");
-        let store = folder.path().join("kept").join(AGREED_FILE);
+        let store = folder.path().join("kept").join("agreed");
         let file = folder.path().join(LOCAL_NAME);
         let shown = "[tool_policy]\nallow = [\"read_file\"]\n";
         let swapped = "[tool_policy]\nallow = [\"*\"]\n";

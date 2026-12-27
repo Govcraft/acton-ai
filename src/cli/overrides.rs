@@ -4,6 +4,7 @@
 use super::error::CliError;
 use super::runtime::resolve_db_path;
 use crate::config::project_config::{self, Held};
+use crate::config::records::ConfigRecords;
 use crate::config::{self, ActonAIConfig};
 use crate::memory::FactStoreConfig;
 use crate::secrets::SecretSource;
@@ -25,6 +26,12 @@ pub struct ConfigOverrides {
     /// Whether the person agreed, for this run, to whatever the folder's
     /// own file says. Set from `--trust-project-config`, not by clap here.
     pub trust_project: bool,
+
+    /// The folder for locks and agreements about configuration files, for
+    /// a program that runs these commands and must stay out of the
+    /// person's own. No argument sets it. See
+    /// [`ActonAIBuilder::config_records_in`](crate::facade::ActonAIBuilder::config_records_in).
+    pub config_records: Option<PathBuf>,
 }
 
 // Clap propagates the deepest occurrence of a global argument, dropping
@@ -136,6 +143,7 @@ impl<'a> From<Option<&'a PathBuf>> for ConfigSource<'a> {
             set: Vec::new(),
             unset: Vec::new(),
             trust_project: false,
+            config_records: None,
         };
         Self::new(explicit, &EMPTY)
     }
@@ -151,6 +159,16 @@ impl<'a> ConfigSource<'a> {
             overrides,
             answered: None,
         }
+    }
+
+    /// Where locks and agreements about configuration files are kept.
+    pub(crate) fn records(self) -> ConfigRecords {
+        ConfigRecords::kept_in_or_own(self.config_records())
+    }
+
+    /// The folder named for them, if one was.
+    pub(crate) fn config_records(self) -> Option<&'a Path> {
+        self.overrides.config_records.as_deref()
     }
 
     /// Reads the selected file once. Everything a command then shows,
@@ -178,7 +196,9 @@ impl<'a> ConfigSource<'a> {
         }
         let mut kept = whole.table.clone();
         let held = project_config::hold_back(&mut kept, &project_config::folder_of(path));
-        if held.is_empty() || project_config::is_agreed(path, whole.text.as_deref().unwrap_or("")) {
+        if held.is_empty()
+            || project_config::is_agreed(&self.records(), path, whole.text.as_deref().unwrap_or(""))
+        {
             return Ok(whole);
         }
         Ok(FileRead {
@@ -203,7 +223,7 @@ impl<'a> ConfigSource<'a> {
             return Ok(self);
         }
         if project_config::ask(&read.held) {
-            project_config::remember(path, text).map_err(|error| {
+            project_config::remember(&self.records(), path, text).map_err(|error| {
                 CliError::configuration(format!("cannot remember your answer: {error}"))
             })?;
         }

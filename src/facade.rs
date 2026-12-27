@@ -4177,6 +4177,35 @@ impl ActonAIBuilder {
         self
     }
 
+    /// Keeps the locks and the agreements about configuration files in
+    /// `folder`, made when it is first needed, instead of in the person's
+    /// own data and configuration folders.
+    ///
+    /// A saved change to a setting takes a lock there, one small file for
+    /// each configuration file ever changed, and notes that the person
+    /// stands behind a file they changed themselves. The locks are not
+    /// removed: another process may be waiting on one.
+    ///
+    /// Two programs that change the same configuration file must use the
+    /// same folder. With two folders each holds a lock that the other never
+    /// looks at, and one save can undo the other. So name one only when
+    /// this program alone changes its file: in a test, or for an
+    /// application with a configuration of its own.
+    ///
+    /// The model's file tools are kept out of `folder`, as
+    /// [`shield_from_tools`](Self::shield_from_tools) does. The answers a
+    /// person gave about instruction files are not kept here: whoever
+    /// starts [`Agreements`](crate::agreements::Agreements) says where
+    /// those go.
+    #[must_use]
+    pub fn config_records_in(mut self, folder: impl Into<PathBuf>) -> Self {
+        let folder = folder.into();
+        // The process can change its folder.
+        let folder = std::path::absolute(&folder).unwrap_or(folder);
+        self.config_kept.records = Some(crate::config::records::ConfigRecords::kept_in(&folder));
+        self.shield_from_tools(folder)
+    }
+
     /// Whether the runtime follows edits made to its configuration file
     /// while it runs. It does by default, for the file named with
     /// [`from_config_file`](Self::from_config_file),
@@ -4242,7 +4271,7 @@ impl ActonAIBuilder {
         let kept = std::mem::take(&mut self.config_kept);
         self.config_kept = crate::config::keeper::Kept {
             save_to: kept.save_to,
-            turns: kept.turns,
+            records: kept.records,
             ..crate::config::keeper::Kept::of(&config, kept.file)
         };
         // A further model of a provider is a provider of its own from here
