@@ -62,6 +62,7 @@ The examples use Tokio's `#[tokio::main]` macro to start the async runtime.
 | `derive` | on | Define a tool with the `#[tool]` macro. |
 | `otel` | on | Export telemetry over OTLP. |
 | `ipc` | on | Inspect and control the runtime on Unix. |
+| `pictures` | on | Take a picture that was copied, also as BMP, TIFF or bare pixels. Pictures from files need no feature. |
 | `tls-ring` | on | Use rustls with ring for HTTPS. |
 | `fips` | off | Use the AWS-LC provider in a release build with default features disabled. |
 

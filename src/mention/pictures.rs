@@ -53,9 +53,8 @@ pub enum WhyLeftOut {
 pub enum Attached {
     /// The picture itself, as from the clipboard.
     Bytes {
-        /// What to call it, for the person and for a note to the model. One
-        /// that has no name, as when it was copied from a page or from the
-        /// screen, is called `copied picture` in every front end.
+        /// What to call it, for the person and for a note to the model.
+        /// [`COPIED`] when it has no name.
         name: String,
         /// The file's bytes: a JPEG, PNG, GIF or WebP image.
         data: Arc<[u8]>,
@@ -73,8 +72,10 @@ pub enum Attached {
     Image(Image),
 }
 
-/// What to call a picture that came without a name.
-const UNNAMED: &str = "copied picture";
+/// What a picture that has no name is called, by the person and the model
+/// alike: one that was copied from a page or from the screen. It is the same
+/// in every front end.
+pub const COPIED: &str = "copied picture";
 
 impl Attached {
     /// A picture by its bytes.
@@ -137,7 +138,7 @@ impl Attached {
         match self {
             Self::Bytes { name, .. } => shown(name),
             Self::File(path) => shown(&path.to_string_lossy()),
-            Self::Image(image) => shown(image.name.as_deref().unwrap_or(UNNAMED)),
+            Self::Image(image) => shown(image.name.as_deref().unwrap_or(COPIED)),
         }
     }
 }
