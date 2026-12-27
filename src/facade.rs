@@ -1694,6 +1694,22 @@ impl ActonAI {
         self.inner.workspace.as_deref()
     }
 
+    /// What a [`ProjectFiles`](crate::mention::ProjectFiles) needs to list
+    /// the files this runtime's file tools may read, for a person who points
+    /// at one with `@`.
+    ///
+    /// The folder is the [`workspace`](Self::workspace), or the current
+    /// directory without one. What the tools are kept out of is left out.
+    #[must_use]
+    pub fn project_files(&self) -> crate::mention::ProjectFilesConfig {
+        let folder = self.inner.workspace.clone().unwrap_or_else(|| ".".into());
+        let closed = self.inner.kept_out.iter().chain(&self.inner.shielded);
+        closed.fold(
+            crate::mention::ProjectFilesConfig::new(folder),
+            crate::mention::ProjectFilesConfig::keep_out_of,
+        )
+    }
+
     /// Returns the named builtin's execution path, sandbox routing included.
     ///
     /// `None` when builtins were not configured on this runtime or the name
