@@ -15,8 +15,10 @@
 //! - [`rules`] decides what happens in an open chat, and asks nobody.
 //! - [`turn`] is what one turn added to the conversation, ready to save.
 //! - [`note`] is what is kept with a saved turn besides its messages.
+//! - [`back`] is where a chat can be taken back to, and what that would undo.
 
 pub mod asked;
+pub mod back;
 pub mod chat;
 mod ledger;
 pub mod note;

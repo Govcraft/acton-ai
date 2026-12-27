@@ -12,6 +12,7 @@ use mti::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::str::FromStr;
+use std::time::{Duration, SystemTime};
 
 /// A validated identifier for one turn of the prompt loop.
 ///
@@ -82,6 +83,19 @@ impl TurnId {
     pub fn inner(&self) -> &MagicTypeId {
         &self.0
     }
+
+    /// When the ID was made, which is when its turn began, to the
+    /// millisecond. `None` for an ID that holds no time: one that was given
+    /// in and is no UUID of version 7.
+    #[must_use]
+    pub fn began(&self) -> Option<SystemTime> {
+        let uuid = self.0.uuid().ok()?;
+        if uuid.get_version_num() != 7 {
+            return None;
+        }
+        let (seconds, nanoseconds) = uuid.get_timestamp()?.to_unix();
+        SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, nanoseconds))
+    }
 }
 
 impl Default for TurnId {
@@ -143,6 +157,18 @@ mod tests {
     fn parse_round_trips_a_generated_id() {
         let id = TurnId::new();
         assert_eq!(TurnId::parse(&id.to_string()), Ok(id));
+    }
+
+    #[test]
+    fn an_id_says_when_its_turn_began() {
+        let millisecond = Duration::from_millis(1);
+        let before = SystemTime::now() - millisecond;
+        let began = TurnId::new().began().expect("our own IDs hold it");
+        assert!(before <= began && began <= SystemTime::now() + millisecond);
+
+        let random = "turn".create_type_id::<V4>().to_string();
+        let random = TurnId::parse(&random).expect("a valid ID");
+        assert_eq!(random.began(), None);
     }
 
     #[test]

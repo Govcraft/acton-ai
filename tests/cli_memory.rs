@@ -506,6 +506,10 @@ async fn older_database(path: &Path, project: &str, content: &str) {
 /// A second copy of the program, always started with `--config`, keeps its
 /// chats beside that file. Told where the shared memory is, it uses that,
 /// and takes there what it knew.
+///
+/// Not on Windows, where the system says which folder is the person's own,
+/// whatever the environment says.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_with_a_config_of_its_own_joins_the_shared_memory_and_brings_its_facts() {
     let root = tempfile::tempdir().unwrap();
@@ -514,9 +518,14 @@ async fn a_copy_with_a_config_of_its_own_joins_the_shared_memory_and_brings_its_
     for folder in [&api.join(".git"), &dev] {
         std::fs::create_dir_all(folder).unwrap();
     }
+    let data = if cfg!(target_os = "macos") {
+        "Library/Application Support"
+    } else {
+        "data"
+    };
     std::fs::write(
         dev.join("config.toml"),
-        "[persistence]\nmemory_path = \"~/data/acton-ai/project-memory.db\"\n",
+        format!("[persistence]\nmemory_path = \"~/{data}/acton-ai/project-memory.db\"\n"),
     )
     .unwrap();
     let chats = dev.join("acton-ai.db");
