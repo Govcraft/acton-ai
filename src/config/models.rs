@@ -362,6 +362,29 @@ impl ActonAIConfig {
         }
     }
 
+    /// Sets the most tokens per reply for one run, when there is a `limit`:
+    /// for the `provider` the run asks, or the default one, and for those
+    /// that take over from it.
+    ///
+    /// The limit is read when the provider's client and the context reserve
+    /// are built, so it is set here before the launch. Context window sizes
+    /// and other providers are left alone.
+    pub(crate) fn limit_answers_of(&mut self, provider: Option<&str>, limit: Option<u32>) {
+        let Some(limit) = limit else { return };
+        // Launch reports ambiguous defaults and unknown provider names.
+        let name = provider.or_else(|| self.effective_default());
+        let Some(name) = name.map(str::to_owned) else {
+            return;
+        };
+        let Some(selected) = self.provider_named(&name) else {
+            return;
+        };
+        self.limit_answers(&name, limit);
+        for backup in &selected.failover {
+            self.limit_answers(backup, limit);
+        }
+    }
+
     /// Refuses a `models` table that no runtime could be launched with: a
     /// model without a name, or one whose name as a provider is taken.
     ///
