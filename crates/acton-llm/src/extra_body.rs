@@ -50,6 +50,13 @@ impl ExtraBody {
     }
 
     #[cfg(feature = "transport")]
+    /// Takes a field out, for a client that writes it together with a
+    /// setting of its own.
+    #[cfg(feature = "transport")]
+    pub(crate) fn remove(&mut self, key: &str) -> Option<Value> {
+        self.0.remove(key)
+    }
+
     pub(crate) fn for_request(&self, sampling: Option<&crate::SamplingParams>) -> Self {
         match sampling {
             Some(params) => self.merge_with(&params.extra_body),

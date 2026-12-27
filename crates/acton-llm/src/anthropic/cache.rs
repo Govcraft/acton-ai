@@ -66,6 +66,12 @@ pub(super) fn mark(request: &mut MessagesRequest) {
     if !has_tools && !answered {
         return;
     }
+    // A mark can only stand on a block, and marks move from one request to
+    // the next. Written as blocks throughout, a message looks the same
+    // whether it holds one or not.
+    for message in &mut request.messages {
+        spell_as_block(message);
+    }
     let Some((last, earlier)) = request.messages.split_last_mut() else {
         return;
     };
@@ -100,14 +106,18 @@ fn asks(message: &ApiMessage) -> bool {
         }
 }
 
+/// Writes a message's text as a block. The service refuses an empty block,
+/// so blank text stays as it was.
+fn spell_as_block(message: &mut ApiMessage) {
+    if let ApiContent::Text(text) = &mut message.content {
+        if !text.trim().is_empty() {
+            message.content = ApiContent::Blocks(vec![ContentBlock::text(std::mem::take(text))]);
+        }
+    }
+}
+
 /// Marks the last block of a message that can carry a mark.
 fn mark_message(message: &mut ApiMessage) {
-    if let ApiContent::Text(text) = &mut message.content {
-        if text.trim().is_empty() {
-            return;
-        }
-        message.content = ApiContent::Blocks(vec![ContentBlock::text(std::mem::take(text))]);
-    }
     let ApiContent::Blocks(blocks) = &mut message.content else {
         return;
     };
@@ -118,6 +128,8 @@ fn mark_message(message: &mut ApiMessage) {
             | ContentBlock::ToolUse { cache_control, .. }
             | ContentBlock::ToolResult { cache_control, .. }
             | ContentBlock::Image { cache_control, .. } => cache_control,
+            // The service refuses a mark on thinking.
+            ContentBlock::Returned(_) => continue,
         };
         *mark = Some(CacheControl::Ephemeral);
         return;

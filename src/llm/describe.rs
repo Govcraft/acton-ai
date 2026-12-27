@@ -1,6 +1,6 @@
 //! Asking a provider actor what its model can take.
 
-use acton_llm::ModelLimits;
+use acton_llm::{ModelLimits, ReasoningEffort};
 use acton_reactive::prelude::*;
 
 /// Asks a provider actor to settle how much its model takes.
@@ -51,6 +51,11 @@ pub struct ModelDescription {
     pub limits: Option<ModelLimits>,
     /// The same for the provider's fallback model, when it has one.
     pub fallback_limits: Option<ModelLimits>,
+    /// The reasoning levels the server says the model takes. `None` when it
+    /// does not say.
+    pub reasoning_efforts: Option<Vec<ReasoningEffort>>,
+    /// The same for the fallback model.
+    pub fallback_reasoning_efforts: Option<Vec<ReasoningEffort>>,
     /// What the person running the model should know about the window that
     /// was settled: that a smaller one was loaded because the larger did not
     /// fit, for one.
@@ -67,7 +72,7 @@ pub struct ModelDescription {
 #[acton_message]
 pub(crate) struct TakeSampling {
     pub(crate) temperature: Option<f64>,
-    pub(crate) reasoning_effort: Option<crate::llm::ReasoningEffort>,
+    pub(crate) reasoning_effort: Option<ReasoningEffort>,
 }
 
 /// Tells a provider which context window the runtime sizes the history by,

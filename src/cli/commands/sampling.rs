@@ -40,7 +40,8 @@ pub struct SamplingArgs {
     #[arg(long = "stop-sequence", value_name = "TEXT")]
     pub stop_sequences: Option<Vec<String>>,
 
-    /// Reasoning budget for compatible models (none, minimal, low, medium, high).
+    /// How much the model reasons: none, minimal, low, medium, high, xhigh or max. Each model
+    /// takes some of these.
     #[arg(long, value_parser = parse_effort)]
     pub reasoning_effort: Option<ReasoningEffort>,
 }

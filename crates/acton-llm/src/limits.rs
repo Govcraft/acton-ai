@@ -164,7 +164,7 @@ fn parse_row(line: &str) -> Option<(&str, &str, ModelLimits)> {
 /// A model name with a trailing snapshot date removed, when it has one.
 ///
 /// Recognizes `-2024-08-06`, `-20250929` and `@20250929`.
-fn without_snapshot_date(model: &str) -> Option<&str> {
+pub(crate) fn without_snapshot_date(model: &str) -> Option<&str> {
     let digits = |text: &str, count: usize| {
         text.len() == count && text.bytes().all(|byte| byte.is_ascii_digit())
     };

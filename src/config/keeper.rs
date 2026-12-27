@@ -2073,7 +2073,9 @@ local = 1000
         assert!(!other.provider.as_ref().expect("a provider's own").in_force);
         assert!(matches!(
             &entry(&list, "providers.claude.reasoning_effort").kind,
-            SettingKind::Fixed { why } if why.contains("Anthropic")
+            SettingKind::Choice(levels)
+                if levels.first().is_some_and(|level| level.label == "low")
+                    && levels.last().is_some_and(|level| level.label == "max")
         ));
 
         // A key is said to be set, and where from. It is not in the list.
@@ -3215,8 +3217,8 @@ PATH = "/usr/bin"
                 "from 0 to",
             ),
             (
-                SettingChange::set(["providers", "claude", "reasoning_effort"], "high"),
-                "carry no reasoning effort",
+                SettingChange::set(["providers", "claude", "reasoning_effort"], "minimal"),
+                "low, medium, high, xhigh, max",
             ),
         ] {
             for keep in [KeepSetting::Saved, KeepSetting::ThisRun] {

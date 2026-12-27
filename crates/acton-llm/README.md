@@ -31,7 +31,9 @@ methods send `top_k` to OpenAI-compatible servers, Ollama and Anthropic.
 The OpenAI provider omits it, including when you override its base URL.
 Leave reasoning effort unset to accept the server default or pass
 `ReasoningEffort::None` to request that a supported model disable reasoning.
-Anthropic ignores this setting.
+`ProviderConfig::reasoning_efforts` lists the levels a model takes, and a
+request with a level it is known to lack is an `InvalidConfig` error, before
+anything is sent. For Claude the level goes in `output_config.effort`.
 
 ## Model-specific request fields
 
@@ -219,6 +221,12 @@ and others refuse it. `ProviderConfig::with_reasoning_field` names the field
 to send it in. The reply then has a `reasoning_state`: put it on the
 assistant message with `Message::with_reasoning_state`. Without the setting
 no reasoning is sent back.
+
+Anthropic wants its thinking blocks back, signatures included, while a model
+works through its tool calls. A reply that has any also has a
+`reasoning_state`, to be put on the assistant message the same way. Claude
+takes a block only in the conversation it was written in, so the client leaves
+out blocks whose tools, system prompt or earlier messages have changed since.
 
 OpenAI-compatible endpoints may use `reasoning_content` or `reasoning`.
 The first nonempty string in that order wins. Anthropic supplies `thinking`

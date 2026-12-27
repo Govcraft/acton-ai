@@ -221,7 +221,7 @@ Each `[providers.<name>]` section supports these fields:
 | `timeout_secs` | no | Request timeout in seconds. Defaults to 120 for cloud providers, 300 for local. |
 | `max_tokens` | no | Maximum tokens to generate per response. Defaults to 4096. |
 | `top_k` | no | Sample from the most likely k tokens. OpenAI omits this field. |
-| `reasoning_effort` | no | Request a reasoning level on supported OpenAI and compatible models. |
+| `reasoning_effort` | no | How much the model reasons, on a model that takes the setting. |
 | `reasoning_field` | no | Send the model's reasoning back in this field. Some OpenAI-compatible providers [need it](/docs/providers-and-configuration#sending-reasoning-back). |
 | `rate_limit` | no | Set a request cap. Ollama and OpenAI-compatible providers default to unlimited. |
 

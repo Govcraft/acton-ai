@@ -1516,6 +1516,14 @@ impl NamedProviderConfig {
         String::new()
     }
 
+    /// The reasoning levels to offer for this provider's model, least
+    /// first. Empty when it takes none. See
+    /// [`ProviderConfig::reasoning_efforts`].
+    #[must_use]
+    pub fn reasoning_efforts(&self) -> Vec<ReasoningEffort> {
+        self.to_provider_config().reasoning_efforts()
+    }
+
     /// Converts this file configuration to a runtime ProviderConfig.
     ///
     /// This resolves environment variables and applies defaults.

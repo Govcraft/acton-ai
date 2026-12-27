@@ -12,11 +12,11 @@ use crate::messages::{
 };
 use crate::types::CorrelationId;
 use acton_llm::breaker::{next_state, phase, BreakerPhase, BreakerState};
-use acton_llm::ReasoningField;
 use acton_llm::{
     build_client, ClientRequest, LLMClient, LLMError, LLMStreamEvent, ProviderConfig,
     SamplingParams, WindowSettlement,
 };
+use acton_llm::{ReasoningEffort, ReasoningField};
 use acton_reactive::prelude::*;
 use futures::{FutureExt, TryStreamExt};
 use std::collections::{HashMap, VecDeque};
@@ -309,6 +309,11 @@ pub struct LLMProvider {
     /// Whether the runtime fixed the window with [`HoldWindow`], after
     /// which a settlement that arrives late changes nothing.
     window_held: bool,
+    /// The reasoning levels the server said the model takes, named on every
+    /// request so that the client can refuse one it lacks.
+    request_efforts: Option<Vec<ReasoningEffort>>,
+    /// The same for the fallback model.
+    fallback_request_efforts: Option<Vec<ReasoningEffort>>,
     /// This provider's circuit breaker.
     ///
     /// State per actor, never a shared registry behind a lock: the actor that
@@ -1023,6 +1028,13 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
 
     builder.mutate_on::<WindowSettled>(|actor, envelope| {
         let settled = envelope.message().clone();
+        let described = &settled.description;
+        if let Some(levels) = &described.reasoning_efforts {
+            actor.model.request_efforts = Some(levels.clone());
+        }
+        if let Some(levels) = &described.fallback_reasoning_efforts {
+            actor.model.fallback_request_efforts = Some(levels.clone());
+        }
         if actor.model.window_held {
             tracing::warn!(
                 provider = %actor.model.name,
@@ -1094,18 +1106,24 @@ fn window_settled(
     let mut window_of = |settled: Result<Option<WindowSettlement>, LLMError>| match settled {
         Ok(Some(settlement)) => {
             description.notices.extend(settlement.notices);
-            (Some(settlement.limits), settlement.per_request)
+            (
+                Some(settlement.limits),
+                settlement.per_request,
+                settlement.reasoning_efforts,
+            )
         }
-        Ok(None) => (None, wanted),
+        Ok(None) => (None, wanted, None),
         Err(refusal) => {
             description.refusal.get_or_insert(refusal.to_string());
-            (None, None)
+            (None, None, None)
         }
     };
-    let (limits, window) = window_of(settled);
-    let (fallback_limits, fallback_window) = window_of(fallback_settled);
+    let (limits, window, efforts) = window_of(settled);
+    let (fallback_limits, fallback_window, fallback_efforts) = window_of(fallback_settled);
     description.limits = limits;
     description.fallback_limits = fallback_limits;
+    description.reasoning_efforts = efforts;
+    description.fallback_reasoning_efforts = fallback_efforts;
     (window, fallback_window, description)
 }
 
@@ -1202,11 +1220,20 @@ fn dispatch_request(
         (Some(retry_after), Some(client), Some(model)) => Some((client, model, retry_after)),
         _ => None,
     };
+    let sampling = actor
+        .model
+        .effort_settled(sampling, &request, degraded.is_some());
 
-    let context_window = if degraded.is_some() {
-        actor.model.fallback_request_window
+    let (context_window, reasoning_efforts) = if degraded.is_some() {
+        (
+            actor.model.fallback_request_window,
+            actor.model.fallback_request_efforts.clone(),
+        )
     } else {
-        actor.model.request_window
+        (
+            actor.model.request_window,
+            actor.model.request_efforts.clone(),
+        )
     };
     let (client, model, pending_event) = match degraded {
         Some((client, model, retry_after)) => {
@@ -1265,6 +1292,7 @@ fn dispatch_request(
         provider: actor.handle().clone(),
         sampling,
         context_window,
+        reasoning_efforts,
         reasoning_field: actor
             .model
             .config
@@ -1319,6 +1347,48 @@ fn degradation_window(
     fallback_client?;
     let until = rate_limited_until?;
     (until > now).then(|| until.saturating_duration_since(now))
+}
+
+impl LLMProvider {
+    /// `sampling` with the reasoning effort the model gets.
+    ///
+    /// The one the provider is configured with is left out for a model that
+    /// takes none, and a fallback model gets the nearest it has: launch
+    /// said both. One that a request asks for itself goes to the client as
+    /// it is, which refuses it by name when the model lacks it.
+    fn effort_settled(
+        &self,
+        mut sampling: Option<SamplingParams>,
+        request: &LLMRequest,
+        degraded: bool,
+    ) -> Option<SamplingParams> {
+        // A supplied client decides for itself what it sends.
+        let config = self.config.as_ref().filter(|_| !self.client_supplied);
+        let (Some(config), Some(asked)) = (config, sampling.as_mut()) else {
+            return sampling;
+        };
+        let Some(effort) = asked.reasoning_effort else {
+            return sampling;
+        };
+        if degraded {
+            let model = config.fallback_model.as_deref().unwrap_or_default();
+            let named = self.fallback_request_efforts.as_deref();
+            if let Some(levels) = config.certain_efforts(model, named) {
+                asked.reasoning_effort = acton_llm::fallback_effort(levels, effort);
+            }
+        } else if request
+            .sampling
+            .as_ref()
+            .is_none_or(|own| own.reasoning_effort.is_none())
+        {
+            let named = self.request_efforts.as_deref();
+            let levels = config.certain_efforts(&config.model, named);
+            if levels.is_some_and(acton_llm::takes_no_effort) {
+                asked.reasoning_effort = None;
+            }
+        }
+        sampling
+    }
 }
 
 /// Merges provider-level sampling defaults with per-request overrides.
@@ -1489,6 +1559,8 @@ struct DispatchContext {
     /// The context window to name on the request, for a server that takes
     /// one that way. The window of the model serving this dispatch.
     context_window: Option<usize>,
+    /// The reasoning levels its model takes, where its server said.
+    reasoning_efforts: Option<Vec<ReasoningEffort>>,
     /// The field this provider is configured to get reasoning back in.
     reasoning_field: Option<ReasoningField>,
     /// How many attempts this request has already used
@@ -1636,6 +1708,25 @@ fn reasoning_is_wanted(state: &acton_llm::ReasoningState, stop_reason: StopReaso
         StopReason::ToolUse => true,
         StopReason::Error => false,
         _ => state.kept == acton_llm::ReasoningKept::Chat,
+    }
+}
+
+/// Logs that the provider refused the reasoning it was sent back, and
+/// answered without it.
+fn warn_of_refusal(
+    ctx: &DispatchContext,
+    correlation_id: &CorrelationId,
+    state: &acton_llm::ReasoningState,
+) {
+    if let Some(reason) = state.earlier_refused() {
+        tracing::warn!(
+            provider = %ctx.configured_name,
+            model = %ctx.model,
+            correlation_id = %correlation_id,
+            reason = %reason,
+            "the provider refused the model's earlier reasoning, so the request was sent once \
+             more without it"
+        );
     }
 }
 
@@ -1923,6 +2014,7 @@ fn client_request<'a>(
     client_request.tool_choice = request.tool_choice.as_ref();
     client_request.max_tokens = request.max_tokens;
     client_request.context_window = ctx.context_window;
+    client_request.reasoning_efforts = ctx.reasoning_efforts.as_deref();
     client_request
 }
 
@@ -1999,6 +2091,7 @@ async fn process_streaming_request(
                             // Kept for the next request of the turn, and
                             // told to nobody but whoever runs the turn.
                             LLMStreamEvent::ReasoningState { state } => {
+                                warn_of_refusal(ctx, correlation_id, &state);
                                 // How many, and nothing of what they hold.
                                 tracing::debug!(
                                     correlation_id = %correlation_id,
@@ -2243,6 +2336,9 @@ async fn process_non_streaming_request(
         Ok(response) => {
             let usage = response.usage;
             let stop_reason = response.stop_reason;
+            if let Some(state) = &response.reasoning_state {
+                warn_of_refusal(ctx, correlation_id, state);
+            }
             let reasoning_state = response
                 .reasoning_state
                 .filter(|state| reasoning_is_wanted(state, stop_reason));
