@@ -48,12 +48,14 @@ use tokio::sync::watch;
 use super::keeper::{model_may_propose, Caller, ChangeIfStill, WithdrawChange};
 use super::list::{number, same, ListSettings, SettingEntry, SettingKind, SettingsList, Untaken};
 use super::{KeepSetting, SettingChange, SettingWhen, SettingsOutcome};
+use crate::approval::desk::said;
 use crate::approval::{cannot_be_seen, SETTINGS_TOOL};
 use crate::conversation::ConversationBuilder;
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::messages::ToolDefinition;
 use crate::providers::ProviderLocation;
+use crate::secrets::Secrets;
 use crate::tools::{ToolError, ToolExecutionFuture, ToolExecutorTrait};
 use crate::types::ProposalId;
 
@@ -236,6 +238,7 @@ impl Proposable {
 /// characters. Where you have no room for that, [`parts`](Self::parts)
 /// shortens it and says so.
 #[acton_message]
+#[derive(PartialEq)]
 #[non_exhaustive]
 pub struct ProposeSetting {
     /// Names the proposal in the answer.
@@ -303,13 +306,28 @@ pub struct ProposalAnswered {
     pub id: ProposalId,
     /// What the person decided.
     pub answer: ProposalAnswer,
+    /// What they wrote with a no, for the model to act on. It counts with
+    /// [`ProposalAnswer::Declined`] alone.
+    pub words: Option<String>,
 }
 
 impl ProposalAnswered {
     /// The answer to the proposal `id` names.
     #[must_use]
     pub const fn new(id: ProposalId, answer: ProposalAnswer) -> Self {
-        Self { id, answer }
+        Self {
+            id,
+            answer,
+            words: None,
+        }
+    }
+
+    /// Adds what the person wrote with their no. It reaches the model as
+    /// [`Answered::saying`](crate::approval::desk::Answered::saying) says.
+    #[must_use]
+    pub fn saying(mut self, words: impl Into<String>) -> Self {
+        self.words = Some(words.into());
+        self
     }
 }
 
@@ -632,6 +650,7 @@ impl SettingsTool {
             on: ConversationOn::provider(self.runtime.default_provider_name()),
             words: self.words,
             also: self.also,
+            keys: self.runtime.secrets().await,
             check_asker_every: self.check_asker_every,
             declined: Noes::default(),
             open: None,
@@ -659,15 +678,28 @@ enum Reached {
     Plain(ActorHandle),
     Child(SupervisedChild),
     Supervisor(SupervisedChild<Supervising>),
+    /// An open chat, which says itself who that is, and for how long.
+    Chat,
 }
 
 impl Asker {
+    /// Whoever is there to answer in the open chat that is given the tool,
+    /// with
+    /// [`OpenSession::with_settings_tool`](crate::session::sessions::OpenSession::with_settings_tool).
+    /// Its conversation, and so the tool, has to be there before the chat
+    /// is.
+    #[must_use]
+    pub const fn of_the_chat() -> Self {
+        Self(Reached::Chat)
+    }
+
     /// The asker that runs now, or `None` while a supervised one is down.
     pub(crate) fn current(&self) -> Option<ActorHandle> {
         match &self.0 {
             Reached::Plain(asker) => Some(asker.clone()),
             Reached::Child(child) => child.status().handle().cloned(),
             Reached::Supervisor(child) => child.status().handle().cloned(),
+            Reached::Chat => None,
         }
     }
 }
@@ -987,6 +1019,8 @@ struct SettingProposals {
     on: ConversationOn,
     words: Words,
     also: Vec<(String, String)>,
+    /// Taken out of what the person writes with a no.
+    keys: Secrets,
     check_asker_every: Duration,
     /// What the person said no to since they last spoke.
     declined: Noes<Proposable>,
@@ -1365,7 +1399,13 @@ fn handlers(builder: &mut ManagedActor<Idle, SettingProposals>) {
                     .model
                     .declined
                     .add(judged.setting, judged.shown.clone());
-                close(actor, Proposed::unchanged(DECLINED))
+                let words = answered.words.as_deref();
+                let words = words.and_then(|words| said(words, &actor.model.keys));
+                let answer = match words {
+                    Some(words) => format!("{DECLINED} They wrote: {words}"),
+                    None => DECLINED.to_string(),
+                };
+                close(actor, Proposed::unchanged(answer))
             }
             ProposalAnswer::Withdrawn => close(actor, Proposed::unchanged(WITHDRAWN)),
             ProposalAnswer::Done { saved } => {
@@ -1485,6 +1525,21 @@ fn handlers(builder: &mut ManagedActor<Idle, SettingProposals>) {
         Reply::ready()
     });
 
+    builder.mutate_on::<AskThrough>(|actor, ctx| -> Step {
+        let asker = ctx.message().0.clone();
+        actor.model.asker = Some(asker.map_or(Asker::of_the_chat(), Asker::from));
+        // Whoever had the question is not there any more.
+        let is_asked = |open: &mut Open| matches!(open.stage, Stage::Asking(..));
+        let Some(open) = actor.model.open.take_if(is_asked) else {
+            return Reply::ready();
+        };
+        let reply = open.reply.clone();
+        let taken_down = take_down(Some(open));
+        Reply::pending(async move {
+            reply.send(Proposed::unchanged(NOBODY_TO_ASK)).await;
+            taken_down.await;
+        })
+    });
     builder.mutate_on_sync::<PersonSpoke>(|actor, _| {
         actor.model.declined.clear();
     });
@@ -1512,6 +1567,11 @@ fn handlers(builder: &mut ManagedActor<Idle, SettingProposals>) {
         })
     });
 }
+
+/// From an open chat: this actor asks its person from now on, or nobody is
+/// there.
+#[acton_message]
+pub(crate) struct AskThrough(pub(crate) Option<ActorHandle>);
 
 /// The asker of the open proposal could not be reached.
 #[acton_message]

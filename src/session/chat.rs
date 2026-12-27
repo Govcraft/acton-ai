@@ -23,6 +23,7 @@ use super::rules::{Effect, Event, Outcome, Refusal, Rules};
 use super::sessions::SessionOver;
 use super::view::{Step, View};
 use crate::approval::desk::{Answered, CallAnswered};
+use crate::config::tool::PersonSpoke;
 use crate::config::{ConfigChanged, ConfigReloaded};
 use crate::conversation::{
     Added, Addition, AnythingToAdd, Conversation, RoundStarted, StreamToken, ToolEnded,
@@ -309,6 +310,9 @@ pub(super) struct Setup {
     pub(super) files: Option<ActorHandle>,
     /// Everybody who is there to answer listens to it.
     pub(super) people: tokio::sync::watch::Sender<()>,
+    /// Holds the rules for the settings a model proposes. `None` when it can
+    /// propose none.
+    pub(super) proposals: Option<ActorHandle>,
     pub(super) sessions: ActorHandle,
     /// The chat as it is shown, which is also where a new run of the actor
     /// takes it up.
@@ -528,6 +532,9 @@ fn from_a_front_end(chat: &mut ManagedActor<Idle, ChatSession>) {
         let (mut doing, heard) = apply(actor, submitted);
         if heard.refused.is_some() {
             actor.model.printers.remove(&row);
+        } else if let Some(proposals) = actor.model.setup().proposals.clone() {
+            // What they said no to may be proposed again.
+            doing.then(async move { proposals.send(PersonSpoke).await });
         }
         let (asker, refused) = (ctx.reply_envelope(), heard.refused);
         doing.then(async move { asker.send(Submitted { row, refused }).await });
@@ -870,7 +877,15 @@ fn carry_out(actor: &mut Chat, effects: Vec<Effect>, doing: &mut Doing) -> Answe
                 };
                 actor.model.asking_person.answer(answered, doing);
             }
-            Effect::NotOpen { .. } => answer.not_open = true,
+            Effect::AnswerSetting {
+                proposal,
+                answer: said,
+                words,
+            } => {
+                let done = asked::answer_setting(actor, &proposal, said, words, doing);
+                answer.not_open = !done;
+            }
+            Effect::NotOpen => answer.not_open = true,
             Effect::NotCleared => answer.not_cleared = true,
             Effect::Close => close(actor, doing),
         }
@@ -1234,6 +1249,7 @@ mod tests {
             shell: None,
             place: None,
             files: None,
+            proposals: None,
             people: tokio::sync::watch::Sender::new(()),
             sessions: runtime.new_actor::<ChatSession>().start().await,
             view: watch::Sender::new(View {

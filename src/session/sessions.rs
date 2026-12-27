@@ -34,6 +34,7 @@ use super::row::{Row, RowId};
 use super::turn::Saved;
 use super::view::View;
 use crate::config::conversation::{ConversationSettings, OpensOn};
+use crate::config::tool::StartedSettingsTool;
 use crate::conversation::Conversation;
 use crate::facade::ActonAI;
 use crate::input::MessageQueue;
@@ -78,6 +79,7 @@ pub struct Session {
     /// Each [`Presence`] listens to it, which is how they are counted.
     people: tokio::sync::watch::Sender<()>,
     shell: Option<ActorHandle>,
+    proposals: Option<ActorHandle>,
 }
 
 impl Session {
@@ -175,6 +177,7 @@ pub struct OpenSession {
     saved: Option<(OpenedChat, ActorHandle)>,
     commands: Option<ShellOptions>,
     kept_files: Option<ActorHandle>,
+    settings_tool: Option<StartedSettingsTool>,
     settings: Option<ConversationSettings>,
 }
 
@@ -191,6 +194,7 @@ impl OpenSession {
             saved: None,
             commands: None,
             kept_files: None,
+            settings_tool: None,
             settings: None,
         }
     }
@@ -239,6 +243,19 @@ impl OpenSession {
     #[must_use]
     pub fn keeping_files(mut self, kept: &ActorHandle) -> Self {
         self.kept_files = Some(kept.clone());
+        self
+    }
+
+    /// Lets the model look up and propose settings with `tool`, which was
+    /// installed in the conversation. Start it with
+    /// [`Asker::of_the_chat`](crate::config::tool::Asker::of_the_chat):
+    /// proposals are then in [`View::asked_settings`], for whoever is there
+    /// to answer.
+    ///
+    /// The tool is the chat's own from here on, and stops with it.
+    #[must_use]
+    pub fn with_settings_tool(mut self, tool: &StartedSettingsTool) -> Self {
+        self.settings_tool = Some(tool.clone());
         self
     }
 
@@ -293,6 +310,7 @@ impl OpenSession {
             .await
             .map_err(SessionError::no_answer)?;
         if let Some(session) = found.session {
+            stop(self.settings_tool.map(|tool| tool.proposals().clone())).await;
             return Ok(session);
         }
         let mut runtime = self.ai.runtime().clone();
@@ -323,6 +341,7 @@ impl OpenSession {
             shell,
             place,
             files,
+            proposals: self.settings_tool.map(|tool| tool.proposals().clone()),
             people: tokio::sync::watch::Sender::new(()),
             sessions: sessions.clone(),
             carried,
@@ -520,7 +539,7 @@ impl Sessions {
             let asker = ctx.reply_envelope();
             if let Some(session) = actor.model.open.get(&conversation).cloned() {
                 // Somebody else opened it a moment before.
-                let shell = setup.shell.clone();
+                let (shell, proposals) = (setup.shell.clone(), setup.proposals.clone());
                 return Reply::pending(async move {
                     asker
                         .send(SessionStarted {
@@ -528,11 +547,13 @@ impl Sessions {
                         })
                         .await;
                     stop(shell).await;
+                    stop(proposals).await;
                 });
             }
             let name = setup.place.as_ref().map(|place| place.session.clone());
             let (view, shell) = (setup.view.subscribe(), setup.shell.clone());
             let people = setup.people.clone();
+            let proposals = setup.proposals.clone();
             actor.model.started += 1;
             let number = actor.model.started;
             let config = ActorConfig::for_supervised_child(
@@ -556,6 +577,7 @@ impl Sessions {
                     return Reply::pending(async move {
                         asker.send(SessionStarted { session }).await;
                         stop(shell).await;
+                        stop(proposals).await;
                     });
                 }
             };
@@ -567,6 +589,7 @@ impl Sessions {
                 view,
                 people,
                 shell,
+                proposals,
             };
             actor
                 .model
@@ -603,6 +626,7 @@ impl Sessions {
                     tracing::warn!(%error, "a session that closed was gone already");
                 }
                 stop(session.shell).await;
+                stop(session.proposals).await;
                 Left { number }
             };
             let leaving = BackgroundTurn::start(actor.handle(), leaving);
@@ -615,10 +639,11 @@ impl Sessions {
     }
 }
 
-async fn stop(shell: Option<ActorHandle>) {
-    if let Some(shell) = shell {
-        if let Err(error) = shell.stop().await {
-            tracing::warn!(%error, "a session's shell did not stop");
+/// Stops an actor that is one session's own.
+async fn stop(its: Option<ActorHandle>) {
+    if let Some(its) = its {
+        if let Err(error) = its.stop().await {
+            tracing::warn!(%error, "an actor of a closed session did not stop");
         }
     }
 }

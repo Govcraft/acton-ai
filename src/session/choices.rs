@@ -11,6 +11,7 @@ use super::note::AnsweredBy;
 use super::open::STORE_REPLY;
 use super::rules::Event;
 use crate::config::conversation::{ConversationChoice, ConversationSettings, NotChosen, OpensOn};
+use crate::config::tool::{Proposable, ProposeSetting};
 use crate::config::{ConfigChanged, ConfigReloaded, ListSettings, SettingsList};
 use crate::facade::{ActonAI, ProvidersChanged};
 use crate::memory::SaveSessionSettings;
@@ -296,6 +297,34 @@ fn choose_one(
     }
 }
 
+/// Uses a value the model proposed and the person agreed to, in this chat.
+pub(super) fn take_proposed(
+    actor: &mut Chat,
+    proposal: &ProposeSetting,
+    doing: &mut Doing,
+) -> Result<(), NotChosen> {
+    let value = proposal.value.clone();
+    let choice = match proposal.setting {
+        Proposable::Effort => value
+            .try_into()
+            .ok()
+            .map(Some)
+            .map(ConversationChoice::Effort),
+        Proposable::Temperature => value
+            .as_float()
+            .map(Some)
+            .map(ConversationChoice::Temperature),
+        Proposable::Provider => value
+            .as_str()
+            .and_then(|name| actor.model.setup().ai.provider_info(name))
+            .map(|provider| ConversationChoice::provider(&provider)),
+    };
+    let choice = choice.ok_or(NotChosen::NotListed)?;
+    take(actor, ChooseForConversation::new(choice), doing)?;
+    save(actor);
+    Ok(())
+}
+
 /// Makes a choice, if it can be made. It is not saved yet.
 fn take(
     actor: &mut Chat,
@@ -355,6 +384,10 @@ fn in_force(actor: &mut Chat, doing: &mut Doing) {
     let on = on(&shown.own, &setup.ai);
     let sampling = shown.own.sampling();
     let may_ask = !matches!(shown.provider, OpensOn::AskFirst { .. });
+    if let Some(proposals) = setup.proposals.clone() {
+        let told = shown.own.as_told(&on);
+        doing.then(async move { proposals.send(told).await });
+    }
     let conversation = setup.conversation.clone();
     // Before the question that may go now.
     doing.then(async move {

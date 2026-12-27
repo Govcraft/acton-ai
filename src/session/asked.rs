@@ -4,7 +4,8 @@
 //! [`View`](super::view::View) of its chat, so every front end shows it, in
 //! whatever way it likes. Any of them answers with [`AnswerCall`]. The first
 //! answer counts, and the next one hears that the question is not open any
-//! more.
+//! more. A change to a setting that the model proposes is in the view too,
+//! and [`AnswerSetting`] answers it.
 //!
 //! Somebody has to be there to ask. A front end says so with a [`Presence`],
 //! which [`Session::attend`](super::sessions::Session::attend) gives it, and
@@ -13,12 +14,18 @@
 //! [desk](crate::approval::desk) for the whole runtime, and is refused when
 //! nobody does.
 
-use super::chat::{apply, Chat, ChatSession, Doing};
+use super::chat::{apply, Chat, ChatSession, Doing, Setup};
+use super::choices;
 use super::rules::Event;
 use crate::approval::desk::{Answer, Answered, CallAnswered, Question as CallQuestion};
+use crate::config::tool::{
+    AskThrough, ProposalAnswer, ProposalAnswered, ProposalStillOpen, ProposalWithdrawn,
+    ProposeSetting,
+};
+use crate::config::KeepSetting;
 use crate::policy::ToolInvocation;
 use crate::prompt::BackgroundTurn;
-use crate::types::TurnId;
+use crate::types::{ProposalId, TurnId};
 use acton_reactive::prelude::*;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -114,11 +121,60 @@ impl AnswerCall {
     }
 }
 
-/// Reply to [`AnswerCall`].
+/// What a person answers to a change the model proposes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingAnswer {
+    /// Leave it as it is.
+    No,
+    /// Use the value in this chat. It is kept with the saved chat.
+    ForChat,
+    /// Save it to the configuration, for every chat that has no value of its
+    /// own. Where [`ProposeSetting::can_save`] is `false` it counts as
+    /// [`ForChat`](Self::ForChat).
+    AsDefault,
+}
+
+/// To the session: the person's answer to a proposal in
+/// [`View::asked_settings`](super::view::View::asked_settings).
+///
+/// The session makes the change itself. The answer to it is
+/// [`AnswerTaken`].
+#[acton_message]
+pub struct AnswerSetting {
+    id: ProposalId,
+    answer: SettingAnswer,
+    words: Option<String>,
+}
+
+impl AnswerSetting {
+    /// This answer to the proposal `id`.
+    #[must_use]
+    pub const fn new(id: ProposalId, answer: SettingAnswer) -> Self {
+        Self {
+            id,
+            answer,
+            words: None,
+        }
+    }
+
+    /// Adds what the person wrote with a no, for the model to act on.
+    #[must_use]
+    pub fn saying(mut self, words: impl Into<String>) -> Self {
+        self.words = Some(words.into());
+        self
+    }
+}
+
+impl Request for AnswerSetting {
+    type Response = AnswerTaken;
+}
+
+/// Reply to [`AnswerCall`] and [`AnswerSetting`].
 #[acton_message]
 pub struct AnswerTaken {
     /// Whether the question was open. `false` when somebody else answered
-    /// it first, or its turn was stopped.
+    /// it first, or its turn was stopped, and for a proposed value that the
+    /// chat cannot take any more.
     pub taken: bool,
 }
 
@@ -157,6 +213,8 @@ pub(super) struct Asking {
     watching: Option<BackgroundTurn>,
     /// The questions the desk has open, by their tickets.
     calls: HashMap<u64, OpenCall>,
+    /// Who waits for the answers to the model's proposals.
+    proposals: HashMap<ProposalId, OutboundEnvelope>,
 }
 
 #[derive(Debug)]
@@ -171,6 +229,12 @@ impl Asking {
     pub(super) fn answer(&mut self, answered: Answered, doing: &mut Doing) {
         if let Some(open) = self.calls.remove(&answered.ticket) {
             doing.then(async move { open.desk.send(answered).await });
+        }
+    }
+
+    fn answer_proposal(&mut self, answered: ProposalAnswered, doing: &mut Doing) {
+        if let Some(waits) = self.proposals.remove(&answered.id) {
+            doing.then(async move { waits.send(answered).await });
         }
     }
 }
@@ -232,6 +296,27 @@ pub(super) fn handlers(chat: &mut ManagedActor<Idle, ChatSession>) {
         doing.then(async move { asker.send(AnswerTaken { taken }).await });
         doing.all()
     });
+    chat.mutate_on::<ProposeSetting>(|actor, ctx| {
+        let proposal = ctx.message().clone();
+        let proposals = &mut actor.model.asking_person.proposals;
+        proposals.insert(proposal.id.clone(), ctx.reply_envelope());
+        apply(actor, |_| Event::SettingAsked(proposal)).0.all()
+    });
+    chat.mutate_on::<ProposalWithdrawn>(|actor, ctx| {
+        let id = ctx.message().id.clone();
+        actor.model.asking_person.proposals.remove(&id);
+        apply(actor, |_| Event::SettingLetGo { id }).0.all()
+    });
+    chat.act_on::<ProposalStillOpen>(|_, _| Reply::ready());
+    chat.mutate_on::<AnswerSetting>(|actor, ctx| {
+        let AnswerSetting { id, answer, words } = ctx.message().clone();
+        let answered = |_| Event::SettingAnswered { id, answer, words };
+        let (mut doing, heard) = apply(actor, answered);
+        let asker = ctx.reply_envelope();
+        let taken = !heard.not_open;
+        doing.then(async move { asker.send(AnswerTaken { taken }).await });
+        doing.all()
+    });
     // Everybody hears of every chat's answers.
     chat.mutate_on::<CallAnswered>(|actor, ctx| {
         let decided = ctx.message();
@@ -248,6 +333,39 @@ pub(super) fn handlers(chat: &mut ManagedActor<Idle, ChatSession>) {
     });
 }
 
+/// Does what the person said to a proposal. Returns whether it could be done.
+pub(super) fn answer_setting(
+    actor: &mut Chat,
+    proposal: &ProposeSetting,
+    answer: SettingAnswer,
+    words: Option<String>,
+    doing: &mut Doing,
+) -> bool {
+    let (answer, done) = match answer {
+        SettingAnswer::No => (ProposalAnswer::Declined, true),
+        SettingAnswer::AsDefault if proposal.can_save => {
+            (ProposalAnswer::Keep(KeepSetting::Saved), true)
+        }
+        SettingAnswer::ForChat | SettingAnswer::AsDefault => {
+            match choices::take_proposed(actor, proposal, doing) {
+                Ok(()) => (ProposalAnswer::Done { saved: false }, true),
+                Err(why) => {
+                    tracing::warn!(%why, "a proposed value could not be used");
+                    (ProposalAnswer::Withdrawn, false)
+                }
+            }
+        }
+    };
+    let answered = ProposalAnswered::new(proposal.id.clone(), answer);
+    let answered = match words {
+        Some(words) => answered.saying(words),
+        None => answered,
+    };
+    let asking = &mut actor.model.asking_person;
+    asking.answer_proposal(answered, doing);
+    done
+}
+
 /// Has the desk put the chat's questions to this actor while somebody is
 /// there, and not a moment longer.
 pub(super) fn staff(actor: &mut Chat, doing: &mut Doing) {
@@ -256,6 +374,7 @@ pub(super) fn staff(actor: &mut Chat, doing: &mut Doing) {
     let asking = &mut actor.model.asking_person;
     if setup.people.receiver_count() == 0 {
         asking.staffed = None;
+        ask_through(&setup, None, doing);
         return;
     }
     if asking.watching.is_none() {
@@ -271,10 +390,18 @@ pub(super) fn staff(actor: &mut Chat, doing: &mut Doing) {
     }
     let (staffed, leash) = watch::channel(());
     asking.staffed = Some(staffed);
+    ask_through(&setup, Some(me.clone()), doing);
     if let Some(desk) = setup.ai.approvals().cloned() {
         doing.then(async move {
             desk.staff_conversation(setup.conversation.id(), &me, leash)
                 .await;
         });
+    }
+}
+
+/// Says who puts the model's proposals to the person.
+fn ask_through(setup: &Setup, asker: Option<ActorHandle>, doing: &mut Doing) {
+    if let Some(proposals) = setup.proposals.clone() {
+        doing.then(async move { proposals.send(AskThrough(asker)).await });
     }
 }

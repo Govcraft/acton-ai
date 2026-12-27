@@ -11,17 +11,18 @@
 //! fails never ends the chat: what is not saved is named in the view, and
 //! goes with the next save.
 
-use super::asked::AskedCall;
+use super::asked::{AskedCall, SettingAnswer};
 use super::choices::ChatSettings;
 use super::note::{AnsweredBy, Consent, Ending, Receipt, Returned, Tool};
 use super::row::{sources, Added, Answer, Command, Question, Row, RowId, What};
 use super::view::{Retry, RunningCommand, RunningTurn, Step, Unsaved, View};
 use crate::approval::desk::{Answer as Answers, DecidedBy};
 use crate::clock::EventTime;
+use crate::config::tool::ProposeSetting;
 use crate::input::{Goes, MessageQueue, Waiting};
 use crate::policy::Refused;
 use crate::shell::command_in;
-use crate::types::TurnId;
+use crate::types::{ProposalId, TurnId};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -142,6 +143,22 @@ pub enum Event {
         ticket: u64,
         /// What they said.
         answer: Answers,
+        /// What they wrote with it.
+        words: Option<String>,
+    },
+    /// The model proposes a change to a setting.
+    SettingAsked(ProposeSetting),
+    /// The proposal is not open any more.
+    SettingLetGo {
+        /// Which.
+        id: ProposalId,
+    },
+    /// The person answered a proposal.
+    SettingAnswered {
+        /// Which.
+        id: ProposalId,
+        /// What they said.
+        answer: SettingAnswer,
         /// What they wrote with it.
         words: Option<String>,
     },
@@ -308,11 +325,18 @@ pub enum Effect {
         /// What they wrote with it.
         words: Option<String>,
     },
-    /// The question that was answered is not open any more.
-    NotOpen {
-        /// The ticket that was named.
-        ticket: u64,
+    /// Do what the person said to a proposal, and say so to whoever waits
+    /// for it.
+    AnswerSetting {
+        /// The proposal.
+        proposal: ProposeSetting,
+        /// What they said.
+        answer: SettingAnswer,
+        /// What they wrote with it.
+        words: Option<String>,
     },
+    /// The question that was answered is not open any more.
+    NotOpen,
     /// The chat is not cleared: something runs, waits or is being saved.
     NotCleared,
     /// Nothing runs any more and the last save is answered, so the session
@@ -343,6 +367,7 @@ pub struct Rules {
     /// Whether nothing the person sends is a command.
     questions_only: bool,
     asked: Vec<AskedCall>,
+    proposed: Vec<ProposeSetting>,
     unsaved: Unsaved,
     /// The first of the unsaved, while the store is asked to keep it.
     saving: Option<RowId>,
@@ -577,6 +602,7 @@ impl Rules {
             command,
             queue: self.queue.clone(),
             asked_calls: Arc::from(self.asked.as_slice()),
+            asked_settings: Arc::from(self.proposed.as_slice()),
             unsaved: self.unsaved.clone(),
             settings: ChatSettings::default(),
             closing: self.closing != Closing::Open,
@@ -688,6 +714,21 @@ impl Rules {
                 answer,
                 words,
             } => return vec![self.call_answered(ticket, answer, words)],
+            Event::SettingAsked(proposal) => {
+                self.proposed.retain(|open| open.id != proposal.id);
+                if self.step() != Some(Step::Stopping) {
+                    self.proposed.push(proposal);
+                }
+            }
+            Event::SettingLetGo { id } => self.proposed.retain(|open| open.id != id),
+            Event::SettingAnswered { id, answer, words } => {
+                let at = self.proposed.iter().position(|open| open.id == id);
+                return vec![at.map_or(Effect::NotOpen, |at| Effect::AnswerSetting {
+                    proposal: self.proposed.remove(at),
+                    answer,
+                    words,
+                })];
+            }
             Event::CallDecided { turn, call, by } => {
                 if let Some(live) = self.live(&turn) {
                     live.consented(&call, |before| consent(by, before));
@@ -881,6 +922,7 @@ impl Rules {
                 live.step = Step::Stopping;
                 // Nobody waits for an answer now.
                 self.asked.clear();
+                self.proposed.clear();
                 vec![Effect::CancelTurn {
                     turn: live.turn.clone(),
                 }]
@@ -909,7 +951,7 @@ impl Rules {
 
     fn call_answered(&mut self, ticket: u64, answer: Answers, words: Option<String>) -> Effect {
         let Some(at) = self.asked.iter().position(|open| open.ticket == ticket) else {
-            return Effect::NotOpen { ticket };
+            return Effect::NotOpen;
         };
         let asked = self.asked.remove(at);
         if let Some(live) = self.live(&asked.turn) {

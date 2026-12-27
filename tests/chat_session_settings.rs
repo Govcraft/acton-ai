@@ -5,13 +5,16 @@ mod mock_llm;
 
 use std::time::Duration;
 
+use acton_ai::approval::SETTINGS_TOOL;
 use acton_ai::config::conversation::{
     ConversationChoice, ConversationSettings, NotChosen, OpensOn,
 };
+use acton_ai::config::tool::{Asker, Proposable, ProposeSetting, SettingsTool};
 use acton_ai::config::{from_str, SettingSource};
 use acton_ai::llm::{ReasoningEffort, SamplingParams};
 use acton_ai::memory::{InitMemoryStore, MemoryStore, PersistenceConfig};
 use acton_ai::prelude::*;
+use acton_ai::session::asked::{AnswerSetting, SettingAnswer};
 use acton_ai::session::chat::{Submit, CLOSE_LIMIT};
 use acton_ai::session::choices::{ChoiceMade, ChooseForConversation};
 use acton_ai::session::note::Sent;
@@ -20,6 +23,7 @@ use acton_ai::session::row::{Answer, Question, What};
 use acton_ai::session::sessions::{OpenSession, Session, SessionError, Sessions};
 use acton_ai::session::view::View;
 use mock_llm::{provider_toml, MockServer, Round};
+use serde_json::json;
 use tokio::time::timeout;
 
 /// Long enough for anything that is going to happen.
@@ -34,7 +38,11 @@ struct App {
 
 impl App {
     async fn new(config: &str, folder: &tempfile::TempDir) -> Self {
-        let ai = ActonAI::builder().app_name("chat-session-settings");
+        let file = folder.path().join("config.toml");
+        std::fs::write(&file, config).expect("a file");
+        let ai = ActonAI::builder()
+            .app_name("chat-session-settings")
+            .config_file(&file);
         let ai = ai.apply_config(from_str(config).expect("a configuration"));
         let ai = ai.expect("it applies").launch().await.expect("it launches");
         let store = MemoryStore::spawn(&mut ai.runtime().clone()).await;
@@ -58,10 +66,17 @@ impl App {
     async fn try_open(&self, provider: Option<&str>) -> Result<Session, SessionError> {
         let opened = OpenChat::named("main").or_create().ask(&self.store).await;
         let opened = opened.expect("it opens");
-        let conversation = opened.conversation(&self.ai).build().await;
+        let tool = SettingsTool::for_runtime(&self.ai)
+            .asker(Asker::of_the_chat())
+            .may_propose([Proposable::Effort, Proposable::Provider])
+            .start()
+            .await;
+        let conversation = tool.install(opened.conversation(&self.ai));
+        let conversation = conversation.expect("the name is free").build().await;
         let rows = opened.rows(&self.store).await.expect("it is read");
         let mut open = OpenSession::new(&self.ai, &conversation)
             .saved_as(&opened, &self.store)
+            .with_settings_tool(&tool)
             .with_rows(rows);
         if provider.is_some() {
             let provider = provider.map(ToString::to_string);
@@ -298,4 +313,167 @@ async fn a_value_saved_as_the_default_is_followed_and_not_kept() {
     let own = session.view().settings.own;
     assert_eq!(own.written(), None);
     assert_eq!(own.sampling().reasoning_effort, Some(ReasoningEffort::Low));
+}
+
+fn proposes(id: &str, setting: &str, value: &str) -> Round {
+    let reason = "It is a hard one.";
+    let propose = json!({"setting": setting, "value": value, "reason": reason});
+    Round::tool_call(id, SETTINGS_TOOL, json!({ "propose": propose }))
+}
+
+/// The proposal that is open next.
+async fn proposed(session: &Session) -> ProposeSetting {
+    let view = once(session, |view| !view.asked_settings.is_empty()).await;
+    assert_eq!(view.asked_settings.len(), 1);
+    view.asked_settings[0].clone()
+}
+
+/// Whether the answer was taken.
+async fn answer(session: &Session, answer: AnswerSetting) -> bool {
+    let chat = session.running().await.expect("it runs");
+    chat.ask(answer).await.expect("it answers").taken
+}
+
+fn last_request(server: &MockServer) -> String {
+    let requests = server.requests();
+    requests.last().map(ToString::to_string).unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_value_the_model_proposes_is_used_in_the_chat_once_the_person_agrees() {
+    let one = MockServer::start(vec![
+        proposes("call_1", "effort", "high"),
+        proposes("call_2", "provider", "other"),
+        Round::text("Done."),
+    ])
+    .await;
+    let other = MockServer::start(vec![Round::text("I am large.")]).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let app = App::new(&two(&one, &other), &folder).await;
+    let session = app.open().await;
+    let _here = session.attend().await;
+    say(&session, "think harder").await;
+
+    let effort = proposed(&session).await;
+    assert_eq!(
+        (effort.name, effort.shown.as_str()),
+        ("reasoning effort", "high")
+    );
+    assert_eq!(effort.reason, "It is a hard one.");
+    let id = effort.id;
+    assert!(
+        answer(
+            &session,
+            AnswerSetting::new(id.clone(), SettingAnswer::ForChat)
+        )
+        .await
+    );
+    assert!(!answer(&session, AnswerSetting::new(id, SettingAnswer::No)).await);
+    let provider = once(&session, |view| {
+        let next = view.asked_settings.first();
+        next.is_some_and(|open| open.setting == Proposable::Provider)
+    });
+    let id = provider.await.asked_settings[0].id.clone();
+    assert!(answer(&session, AnswerSetting::new(id, SettingAnswer::ForChat)).await);
+
+    assert_eq!(answered(&session, 2).await.text.as_ref(), "Done.");
+    assert!(last_request(&one).contains("The person agreed"));
+    let own = session.view().settings.own;
+    assert_eq!(own.sampling().reasoning_effort, Some(ReasoningEffort::High));
+    say(&session, "and now?").await;
+    assert_eq!(answered(&session, 4).await.text.as_ref(), "I am large.");
+    session.close(CLOSE_LIMIT).await;
+    assert_eq!(app.open().await.view().settings.own, own);
+}
+
+#[tokio::test]
+async fn a_no_to_a_proposal_reaches_the_model_and_holds_until_the_person_speaks() {
+    let script = vec![
+        proposes("call_1", "effort", "high"),
+        proposes("call_2", "effort", "high"),
+        Round::text("As you like."),
+        proposes("call_3", "effort", "high"),
+        Round::text("Saved."),
+    ];
+    let server = MockServer::start(script).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let app = App::new(&two(&server, &server), &folder).await;
+    let session = app.open().await;
+    let _here = session.attend().await;
+    say(&session, "think").await;
+
+    let id = proposed(&session).await.id;
+    let no = AnswerSetting::new(id, SettingAnswer::No).saying("it is too slow");
+    assert!(answer(&session, no).await);
+    // The second one is not put to them.
+    assert_eq!(answered(&session, 2).await.text.as_ref(), "As you like.");
+    let sent = last_request(&server);
+    assert!(
+        sent.contains("it is too slow") && sent.contains("a moment ago"),
+        "{sent}"
+    );
+
+    // They have spoken. This time they want it for every chat.
+    say(&session, "all right then").await;
+    let proposal = proposed(&session).await;
+    assert!(proposal.can_save);
+    assert!(
+        answer(
+            &session,
+            AnswerSetting::new(proposal.id, SettingAnswer::AsDefault)
+        )
+        .await
+    );
+    assert_eq!(answered(&session, 4).await.text.as_ref(), "Saved.");
+    let file = std::fs::read_to_string(folder.path().join("config.toml")).expect("a file");
+    assert!(file.contains("reasoning_effort = \"high\""), "{file}");
+    assert_eq!(session.view().settings.own.written(), None);
+    let shown = |view: &View| {
+        let list = view.settings.list.as_ref();
+        let effort = list.and_then(|list| list.get("providers.one.reasoning_effort"));
+        effort.is_some_and(|effort| effort.shown == "high")
+    };
+    once(&session, shown).await;
+}
+
+#[tokio::test]
+async fn a_proposal_is_put_to_nobody_when_nobody_is_there() {
+    let script = vec![
+        proposes("call_1", "effort", "high"),
+        Round::text("I could not ask."),
+        proposes("call_2", "effort", "high"),
+        Round::text("They left."),
+        proposes("call_3", "effort", "high"),
+        proposes("call_4", "effort", "high"),
+        Round::text("Thank you."),
+    ];
+    let server = MockServer::start(script).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let app = App::new(&two(&server, &server), &folder).await;
+    let session = app.open().await;
+    say(&session, "think").await;
+    assert_eq!(
+        answered(&session, 2).await.text.as_ref(),
+        "I could not ask."
+    );
+
+    let here = session.attend().await;
+    say(&session, "again").await;
+    proposed(&session).await;
+    drop(here);
+    assert_eq!(answered(&session, 4).await.text.as_ref(), "They left.");
+    assert!(session.view().asked_settings.is_empty());
+
+    // A session that starts again asks whoever is there.
+    let _here = session.attend().await;
+    say(&session, "once more").await;
+    let before = proposed(&session).await.id;
+    let chat = session.running().await.expect("it runs");
+    chat.stop().await.expect("it stops");
+    answered(&session, 6).await;
+    assert!(!answer(&session, AnswerSetting::new(before, SettingAnswer::ForChat)).await);
+    say(&session, "please").await;
+    let id = proposed(&session).await.id;
+    assert!(answer(&session, AnswerSetting::new(id, SettingAnswer::ForChat)).await);
+    assert_eq!(answered(&session, 8).await.text.as_ref(), "Thank you.");
 }
