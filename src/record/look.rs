@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use acton_reactive::prelude::*;
 
-use super::turns::{read_whole, records_in, still_going};
+use super::turns::{on_record, read_whole, OnRecord};
 use super::{ContextFigures, RunRecord, StoredRecord};
 use crate::types::{ConversationId, TurnId};
 
@@ -181,14 +181,11 @@ pub(super) async fn look(
         conversation,
         which,
     } = asked;
-    let at = folder.clone();
-    let listed = super::turns::off_thread(move || records_in(&at)).await;
-    let going = still_going(records, &conversation).await;
-    let turns: Vec<TurnId> = listed
-        .unwrap_or_default()
+    let OnRecord { files, running } = on_record(records, &conversation, &folder).await;
+    let turns: Vec<TurnId> = files
         .into_iter()
-        .map(|record| record.turn)
-        .filter(|turn| !going.running.contains(turn))
+        .filter(|file| !file.running)
+        .map(|file| file.turn)
         .collect();
     let wanted = match which {
         WhichTurn::Last => turns.last().cloned(),
@@ -203,16 +200,20 @@ pub(super) async fn look(
         };
     };
     let (earlier, later) = beside(&turn, &turns);
-    let read = read_whole(records, &conversation, folder, Some(turn.clone())).await;
-    let found = match read {
-        Ok(Some(StoredRecord { running: true, .. })) => {
-            ContextAt::without(turn, ContextSent::StillRuns)
-        }
-        Ok(Some(StoredRecord { record, .. })) => ContextAt::of(&turn, &record),
-        Ok(None) => ContextAt::without(turn, ContextSent::NotOnRecord),
-        Err(error) => {
-            let why = error.to_string();
-            ContextAt::without(turn, ContextSent::NotRead { why })
+    let found = if running.contains(&turn) {
+        // It may have no file yet.
+        ContextAt::without(turn, ContextSent::StillRuns)
+    } else {
+        match read_whole(records, &conversation, folder, Some(turn.clone())).await {
+            Ok(Some(StoredRecord { running: true, .. })) => {
+                ContextAt::without(turn, ContextSent::StillRuns)
+            }
+            Ok(Some(StoredRecord { record, .. })) => ContextAt::of(&turn, &record),
+            Ok(None) => ContextAt::without(turn, ContextSent::NotOnRecord),
+            Err(error) => {
+                let why = error.to_string();
+                ContextAt::without(turn, ContextSent::NotRead { why })
+            }
         }
     };
     ContextRead {
