@@ -615,6 +615,10 @@ pub struct PromptBuilder {
     /// Where the turn says what its tool work leaves for a history, when
     /// the caller keeps one.
     kept: Option<kept::Keeper>,
+    /// Whether the turn's tool work is part of that.
+    keeps_rounds: bool,
+    /// Who to ask, between two rounds, what the person has said meanwhile.
+    add_from: Option<crate::config::tool::Asker>,
     /// The agent running the turn and the call that delegated it, if any.
     origin: Origin,
 }
@@ -651,6 +655,8 @@ impl PromptBuilder {
             context_sources: Vec::new(),
             recorder: None,
             kept: None,
+            keeps_rounds: false,
+            add_from: None,
             origin: Origin::default(),
         }
     }
@@ -1359,6 +1365,21 @@ impl PromptBuilder {
         self
     }
 
+    /// Names the actor that has what a person says while the turn runs. The
+    /// turn asks it, between two rounds, for
+    /// [`AnythingToAdd`](crate::conversation::AnythingToAdd). See
+    /// [`TurnOptions::add_from`](crate::conversation::TurnOptions::add_from),
+    /// which does this for a turn of a conversation.
+    ///
+    /// A turn resumed from its checkpoint has the messages it had taken. Its
+    /// [`TurnEnded`](crate::conversation::TurnEnded) names only those it
+    /// took since.
+    #[must_use]
+    pub fn add_from(mut self, asker: impl Into<crate::config::tool::Asker>) -> Self {
+        self.add_from = Some(asker.into());
+        self
+    }
+
     /// Names the conversation this turn belongs to.
     ///
     /// Recorded on every audit entry the turn produces, so a reader of the
@@ -1748,7 +1769,16 @@ impl PromptBuilder {
     /// Such a turn names each tool call with an id of ours from the moment
     /// the call arrives, so the messages it leaves can be sent to any
     /// provider as they stand.
-    pub(crate) fn keeping_rounds(mut self) -> (Self, KeptRounds) {
+    pub(crate) fn keeping_rounds(self) -> (Self, KeptRounds) {
+        let (mut turn, rounds) = self.keeping_what_is_said();
+        turn.keeps_rounds = true;
+        (turn, rounds)
+    }
+
+    /// As [`keeping_rounds`](Self::keeping_rounds), for a history that keeps
+    /// no tool work: what the person says while the turn runs, and nothing
+    /// else.
+    pub(crate) fn keeping_what_is_said(mut self) -> (Self, KeptRounds) {
         let (keeper, rounds) = tokio::sync::mpsc::unbounded_channel();
         self.kept = Some(keeper);
         (self, rounds)
@@ -1814,6 +1844,7 @@ impl PromptBuilder {
         let turns = self.runtime.inner.turns.clone();
         let stopped = self.runtime.inner.turns_stopped.clone();
         let (turn, mut heard) = self.hearing();
+        let (turn, mut kept) = turn.keeping_what_is_said();
         let listener = turn.hand_over().await?;
 
         let ended = turn_id.clone();
@@ -1830,7 +1861,9 @@ impl PromptBuilder {
                 })
                 .map(|(response, _)| response);
             let settling = ended.clone();
-            let ended = TurnEnded::new(ended, result).with_partial(streamed(&mut heard));
+            let ended = TurnEnded::new(ended, result)
+                .with_partial(streamed(&mut heard))
+                .with_added(kept_rounds(&mut kept).said_ids());
             receiver.send(ended).await;
             tell_when_settled(&supervisor, &stopped, settling, &receiver).await;
         };
@@ -1875,6 +1908,8 @@ impl PromptBuilder {
             context_sources: _,
             recorder,
             kept,
+            keeps_rounds,
+            add_from,
             origin,
         } = self;
 
@@ -2149,7 +2184,8 @@ impl PromptBuilder {
                     .collect(),
                 compacts: compaction.is_some(),
                 checkpointed: checkpoint.is_enabled(),
-                keeps_rounds: kept.is_some(),
+                keeps_rounds,
+                can_be_added_to: add_from.is_some(),
             },
             seed,
         );
@@ -2183,6 +2219,8 @@ impl PromptBuilder {
             resumed,
             recorder,
             kept,
+            keeps_rounds,
+            add_from,
             origin,
         };
         Ok(Prepared::Ready(Box::new(machine), Box::new(driver)))
@@ -2919,6 +2957,9 @@ pub(crate) struct RoundResult {
     /// Whether the round failed for want of a sign-in; see
     /// [`crate::messages::LLMStreamEnd::sign_in_required`].
     pub(crate) sign_in_required: bool,
+    /// Whether the round was refused over the order of its roles; see
+    /// [`crate::messages::LLMStreamEnd::user_after_tools_refused`].
+    pub(crate) user_after_tools_refused: bool,
     /// Reasoning to hand back with the round's calls; see
     /// [`crate::messages::LLMStreamEnd::reasoning_state`].
     pub(crate) reasoning_state: Option<acton_llm::ReasoningState>,

@@ -42,7 +42,7 @@ use crate::cli::commands::eval::case::RecordedTurn;
 use crate::cli::error::CliError;
 use crate::cli::setup;
 use crate::cli::turn_shelf;
-use crate::conversation::{Conversation, StreamToken, DEFAULT_SYSTEM_PROMPT};
+use crate::conversation::{Added, AnythingToAdd, Conversation, StreamToken, DEFAULT_SYSTEM_PROMPT};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::memory::{
@@ -58,7 +58,7 @@ use crate::shell::{
     self, CommandEnded, CommandPrinted, CommandStarted, Ending, OutputShown, RunCommand, Shell,
     ShellOptions, StopCommand,
 };
-use crate::types::TurnId;
+use crate::types::{MessageId, TurnId};
 
 use super::again::{Ear, Report};
 use super::ansi::line_of;
@@ -362,6 +362,8 @@ struct TurnBegan;
 #[acton_message]
 struct TurnOver {
     ended: Ended,
+    /// The messages the turn took in while it ran.
+    went_in: Vec<MessageId>,
     /// Why the turn failed, when it did.
     failure: Vec<Line>,
     /// What the turn's record adds to the line under it, when the turn was
@@ -777,9 +779,37 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         actor.model.happened.push(Happened::WorkBegan);
         Reply::pending(actor.model.mail(&own).send())
     });
+    // The turn asks between two of its steps what the person has written
+    // meanwhile, and says which of it is in.
+    screen.mutate_on::<AnythingToAdd>(|actor, ctx| {
+        let answer = ctx.message().answer(actor.model.screen.anything_to_add());
+        actor.model.settle();
+        let reply = ctx.reply_envelope();
+        Reply::pending(async move { reply.send(answer).await })
+    });
+    screen.mutate_on::<Added>(|actor, ctx| {
+        let own = actor.handle().clone();
+        let messages = &ctx.message().messages;
+        let ids: Vec<_> = messages.iter().map(|one| one.id.clone()).collect();
+        actor.model.screen.went_in(&ids);
+        // As with a message the loop sends: the model may propose again
+        // what the person had said no to before.
+        let keeper = actor.model.settings.as_ref().map(|desk| {
+            let keeper = desk.keeper.reply_address();
+            own.create_envelope(Some(keeper))
+        });
+        let mail = actor.model.mail(&own);
+        Reply::pending(async move {
+            if let Some(keeper) = keeper {
+                keeper.send(PersonSpoke).await;
+            }
+            mail.send().await;
+        })
+    });
     screen.mutate_on::<TurnOver>(|actor, ctx| {
         let TurnOver {
             ended,
+            went_in,
             failure,
             brief,
             spend,
@@ -790,6 +820,8 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         } = ctx.message().clone();
         let now = actor.model.clock.now();
         let screen = &mut actor.model.screen;
+        // Nearly always known by now. What the turn took must not go again.
+        screen.went_in(&went_in);
         screen.failed_because(failure);
         if let Some(brief) = brief {
             screen.recorded(brief);
@@ -1603,6 +1635,7 @@ impl Chat<'_> {
         let mut options = sent
             .options()
             .stream_to(self.screen)
+            .add_from(self.screen)
             .context_sources(files.iter().cloned());
         if let Some(Ok(recorder)) = &recorder {
             options = options.record(recorder).turn_id(turn.clone());
@@ -1638,20 +1671,18 @@ impl Chat<'_> {
             ),
             None => (Ended::Stopped, TurnEnding::Stopped),
         };
+        if ending == TurnEnding::Stopped {
+            // A stopped turn is still winding down. The conversation says
+            // when it is over, so that nothing it did is missing from its
+            // record, and no message it took in is sent once more. A tool
+            // that takes its time to stop does not hold the screen: the
+            // record is then taken as it stands.
+            let _ = tokio::time::timeout(STOPPED_TURN_WAIT, self.conv.sync()).await;
+        }
         // What the turn's record says, or why there is none. `None` when
         // turns are not recorded.
         let recorded = match (&self.records, recorder) {
-            (Some(records), Some(Ok(_))) => {
-                if ending == TurnEnding::Stopped {
-                    // A stopped turn is still winding down. Its record is
-                    // taken once the conversation says it is over, so that
-                    // nothing it did is missing from it. A tool that takes
-                    // its time to stop does not hold the screen: the record
-                    // is then taken as it stands.
-                    let _ = tokio::time::timeout(STOPPED_TURN_WAIT, self.conv.sync()).await;
-                }
-                Some(records.over(&turn, ending).await)
-            }
+            (Some(records), Some(Ok(_))) => Some(records.over(&turn, ending).await),
             (_, Some(Err(why))) => Some(Err(why)),
             _ => None,
         };
@@ -1696,6 +1727,7 @@ impl Chat<'_> {
             .screen
             .ask(TurnOver {
                 ended,
+                went_in: self.conv.ids_added_while_it_worked(),
                 failure,
                 brief: receipt.as_ref().map(Receipt::brief),
                 spend: self.spend().await,
@@ -1981,6 +2013,10 @@ impl Chat<'_> {
                 ))]
             }
         };
+        // Said before anything is asked of the model for it.
+        if let Some(why) = turn.no_case() {
+            return vec![refused(format!("The last turn makes no case: {why}."))];
+        }
 
         match rest {
             "" => self.propose(turn, heard, carried, leaving).await,
@@ -2462,7 +2498,7 @@ fn help() -> Vec<Line> {
     for (key, what) in [
         (
             "Enter",
-            "send the message, or queue it while the model works",
+            "send the message; while the model works, it goes in at the next step",
         ),
         (
             "Alt+Enter, Ctrl+J",
@@ -2559,6 +2595,7 @@ mod tests {
     }
     use crate::actor_host::ActorHost;
     use crate::approval::desk::Answer;
+    use crate::conversation::Adding;
     use crate::policy::ToolInvocation;
     use crate::types::{CorrelationId, TurnId};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -2587,6 +2624,7 @@ mod tests {
     fn over(ended: Ended) -> TurnOver {
         TurnOver {
             ended,
+            went_in: Vec::new(),
             failure: Vec::new(),
             brief: None,
             spend: None,
@@ -2716,6 +2754,50 @@ mod tests {
 
         screen.send(Ready).await;
         assert!(matches!(heard.recv().await, Some(Signal::Submit(text)) if text == "second"));
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// Asks the screen what a running turn asks it.
+    #[acton_actor]
+    struct AskingTurn {
+        handed: Option<mpsc::Sender<Adding>>,
+    }
+
+    #[tokio::test]
+    async fn a_message_the_turn_took_is_not_sent_again_when_only_its_end_says_so() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let (screen, mut heard) = started(&mut runtime).await;
+
+        type_text(&screen, "first").await;
+        screen.send(key(KeyCode::Enter, Instant::now())).await;
+        assert!(matches!(heard.recv().await, Some(Signal::Submit(text)) if text == "first"));
+        screen.send(TurnBegan).await;
+        for text in ["second", "third"] {
+            type_text(&screen, text).await;
+            screen.send(key(KeyCode::Enter, Instant::now())).await;
+        }
+        let (hands, mut handed) = mpsc::channel(1);
+        let mut turn = runtime.new_actor::<AskingTurn>();
+        turn.model.handed = Some(hands);
+        turn.mutate_on_sync::<Adding>(|actor, ctx| {
+            if let Some(hands) = &actor.model.handed {
+                let _ = hands.try_send(ctx.message().clone());
+            }
+        });
+        let turn = turn.start().await;
+        turn.create_envelope(Some(screen.reply_address()))
+            .send(AnythingToAdd::new(TurnId::new(), 1))
+            .await;
+        let handed = handed.recv().await.expect("the screen answers");
+
+        // The turn was stopped right after it took the first of them, and
+        // its `Added` has not arrived.
+        let mut stopped = over(Ended::Stopped);
+        stopped.went_in = vec![handed.messages[0].id.clone()];
+        screen.ask(stopped).await.expect("the screen answers");
+        screen.send(Ready).await;
+
+        assert!(matches!(heard.recv().await, Some(Signal::Submit(text)) if text == "third"));
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 

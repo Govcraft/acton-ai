@@ -178,8 +178,9 @@ pub mod prelude {
         PricingFileConfig, RateLimitFileConfig, ToolPolicyFileConfig,
     };
     pub use crate::conversation::{
-        ChatConfig, Conversation, ConversationBuilder, RoundStarted, StreamToken, ToolEnded,
-        ToolStarted, TurnEnded, TurnOptions, TurnSettled, DEFAULT_SYSTEM_PROMPT,
+        Added, AddedMessage, Adding, Addition, AnythingToAdd, ChatConfig, Conversation,
+        ConversationBuilder, RoundStarted, StreamToken, ToolEnded, ToolStarted, TurnEnded,
+        TurnOptions, TurnSettled, DEFAULT_SYSTEM_PROMPT,
     };
     pub use crate::error::{ActonAIError, ActonAIErrorKind, ProviderAttempt};
     pub use crate::extract::STRUCTURED_OUTPUT_TOOL;
