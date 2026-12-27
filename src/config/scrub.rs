@@ -20,6 +20,9 @@ pub(crate) fn scrub_secrets(mut cfg: ActonAIConfig) -> ActonAIConfig {
             *base_url = redact::url(base_url);
         }
         provider.extra_body = scrub_extra_body(&provider.extra_body);
+        for model in provider.models.values_mut() {
+            model.extra_body = scrub_extra_body(&model.extra_body);
+        }
     }
     for job in cfg.jobs.iter_mut().flat_map(|jobs| jobs.values_mut()) {
         job.extra_body = scrub_extra_body(&job.extra_body);

@@ -144,6 +144,60 @@ async fn a_failed_primary_hands_the_round_to_the_next_provider_in_the_chain() {
     );
 }
 
+/// A provider's main model can fall back to a further model at the same
+/// address. That model takes the chain over without itself in it, so a
+/// failure there ends with every one tried once.
+#[tokio::test]
+async fn a_main_model_falls_back_to_a_further_model_of_its_provider_without_a_loop() {
+    let server = MockServer::start(vec![
+        Round::server_error(),
+        Round::text("served by the further model"),
+        Round::server_error(),
+        Round::server_error(),
+        Round::text("served by the main model"),
+        Round::server_error(),
+    ])
+    .await;
+    let log = EventLog::default();
+    let toml = format!(
+        "default_provider = \"claude\"\n\
+         {}failover = [\"claude/small\"]\n[providers.claude.circuit_breaker]\nenabled = false\n\
+         [providers.claude.models.small]\n\
+         {}failover = [\"claude/small\", \"claude\"]\n",
+        provider_toml("claude", &server, "big"),
+        provider_toml("other", &server, "other"),
+    );
+    let ai = runtime_from_toml(&toml, "failover-further-model", &log).await;
+
+    let response = ai
+        .prompt("one")
+        .collect()
+        .await
+        .expect("one of them answers");
+    assert_eq!(response.text, "served by the further model");
+
+    // From a third provider through the further model to the main one.
+    let response = ai
+        .prompt("two")
+        .provider("other")
+        .collect()
+        .await
+        .expect("one of them answers");
+    assert_eq!(response.text, "served by the main model");
+
+    // The further model has nobody left to ask.
+    ai.prompt("three")
+        .provider("claude/small")
+        .collect()
+        .await
+        .expect_err("its provider's chain is only itself");
+    assert_eq!(
+        server.models_requested(),
+        ["big", "small", "other", "small", "big", "small"]
+    );
+    ai.shutdown().await.expect("clean shutdown");
+}
+
 #[tokio::test]
 async fn the_provider_that_served_is_the_provider_that_is_billed() {
     let primary = MockServer::start(vec![Round::server_error()]).await;

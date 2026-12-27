@@ -35,6 +35,11 @@ pub struct ProviderInfo {
     pub name: String,
     /// The model it serves.
     pub model: String,
+    /// The provider entry it is reached through: another provider's name
+    /// for one of the entry's further models, and its own name for any
+    /// other. Those with the same service share an address, a key and the
+    /// caps on that name, so a picker shows them together.
+    pub service: String,
     /// Whether it is the provider a prompt goes to when none is named.
     pub is_default: bool,
     /// Where a conversation sent to it goes.
@@ -362,6 +367,7 @@ mod tests {
         let taking = |efforts: &[ReasoningEffort]| ProviderInfo {
             name: "big".to_string(),
             model: "opus".to_string(),
+            service: "big".to_string(),
             is_default: true,
             location: ProviderLocation::Unknown,
             context_window: None,

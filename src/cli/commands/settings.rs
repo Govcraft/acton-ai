@@ -248,8 +248,8 @@ fn table(sheet: &Sheet, room: Option<usize>) -> Vec<String> {
             .iter()
             .map(|entry| {
                 let key = match &entry.key {
-                    Some(key) if short && key.len() == 3 && key[0] == "providers" => {
-                        format!("….{}", key[2])
+                    Some(key) if short && key.len() >= 3 && key[0] == "providers" => {
+                        format!("….{}", key[key.len() - 1])
                     }
                     // A cap kept under the provider's name loses it the
                     // same way.

@@ -122,7 +122,8 @@ pub fn from_path(path: &Path) -> Result<ActonAIConfig, ActonAIError> {
 pub fn from_str(toml_str: &str) -> Result<ActonAIConfig, ActonAIError> {
     // No line of the source is echoed: it could hold a credential. A
     // schema error is reported by its path, and one of syntax by its line.
-    serde_path_to_error::deserialize(toml::Deserializer::new(toml_str)).map_err(|e| {
+    let read = serde_path_to_error::deserialize(toml::Deserializer::new(toml_str));
+    let config: ActonAIConfig = read.map_err(|e| {
         let reason = if e.path().iter().next().is_some() {
             format!("invalid TOML at {}: {}", e.path(), e.inner().message())
         } else {
@@ -132,7 +133,9 @@ pub fn from_str(toml_str: &str) -> Result<ActonAIConfig, ActonAIError> {
             field: "config".to_string(),
             reason,
         })
-    })
+    })?;
+    config.check_models()?;
+    Ok(config)
 }
 
 /// What is wrong with `text`, by the number of the line and not by what

@@ -320,6 +320,41 @@ cap. Anthropic and OpenAI default to 50 requests per minute. An explicit
 `rate_limit` table requires both fields. Only `requests_per_minute` controls
 queueing, and zero disables that cap. The runtime still backs off on HTTP 429.
 
+## Several models under one provider
+
+A provider's entry names its main model. Add a table under `models` for each further model you use at the same address with the same key or sign-in:
+
+```toml
+[providers.claude]
+type = "anthropic"
+model = "claude-sonnet-5-6"
+api_key_env = "ANTHROPIC_API_KEY"
+reasoning_effort = "medium"
+
+[providers.claude.models."claude-opus-5-6"]
+reasoning_effort = "high"
+
+[providers.claude.models."claude-haiku-5-5"]
+max_tokens = 4096
+```
+
+A further model is called by the provider's name, a slash and its own: `claude/claude-opus-5-6`. That name works wherever a provider's name does: `--provider`, `default_provider`, `failover`, `/model`, `[budget.providers]` and `PromptBuilder::provider`. `runtime.providers()` lists it after the main model, and its `service` is `claude`.
+
+| A further model | Fields |
+|---|---|
+| May set | `max_tokens`, `timeout_secs`, `temperature`, `top_k`, `top_p`, `frequency_penalty`, `presence_penalty`, `seed`, `stop_sequences`, `reasoning_effort`, `extra_body`, `context_window_tokens`, `pricing` |
+| Takes from the provider when it does not set them | All of those but the price and the window. `extra_body` is laid over the provider's, one top-level key at a time |
+| Never takes from the provider | `pricing` and `context_window_tokens`, which are facts about one model |
+| Can't set | `type`, `base_url`, `api_key_env`, `api`, `failover` and the rest of what belongs to the provider. The file is refused |
+
+- **Reasoning effort:** a provider's effort that a further model doesn't take is left out for that model, with a warning at the start. An effort written in the model's own table must be one it takes.
+- **Failover:** a further model uses its provider's `failover` list, without itself. The list may name another model of the same provider, such as `failover = ["claude/claude-haiku-5-5"]`.
+- **Rate limits and the circuit breaker:** each model has its own, with the provider's numbers. A `rate_limit` of 100 requests a minute lets every model of the provider send 100.
+- **Caps:** a cap on the provider covers all its models together, as described under [Capping a provider](#capping-a-provider-and-its-models). Under a cap in dollars each model needs its own `pricing`.
+- **Names:** two providers with the same name are refused, so an entry called `claude/claude-opus-5-6` can't stand beside this one.
+
+An acton-ai before 0.44 refuses a file that has a `models` table.
+
 ## Spending budgets
 
 Acton AI checks a budget before sending each request. Configure prices per million tokens for every provider. Unpriced providers prevent launch unless you opt in with `Budget::allow_unpriced()`. Requests already in flight can finish after you reach the limit.
@@ -346,6 +381,18 @@ warn_at_percent = 80        # 0 disables warnings
 [budget.providers]
 claude = 2.00               # per configured provider name
 ```
+
+### Capping a provider and its models
+
+A cap under `[budget.providers]` or, in tokens, under `[budget.provider_tokens]` that names a provider holds everything spent on it, whichever of its [models](#several-models-under-one-provider) it went to. You can cap one model as well, under its full name:
+
+```toml
+[budget.providers]
+claude = 5.00                       # all models of `claude` together
+"claude/claude-opus-5-6" = 2.00     # this one, within the 5.00
+```
+
+A request must fit under both. With a ledger file, a cap on the provider also counts what the file holds for a model you have since taken out of the configuration.
 
 ### Capping a provider in tokens
 
