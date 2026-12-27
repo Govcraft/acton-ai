@@ -55,6 +55,7 @@
 //! ```
 
 mod branch;
+mod chats;
 mod claims;
 pub mod compaction;
 mod context;
@@ -117,7 +118,9 @@ pub use persistence::{
     backup_database, list_session_summaries, load_turn_notes, schema_state, SchemaState,
     SessionSummary, TurnNote, MAX_SESSION_TITLE_BYTES, MAX_TURN_NOTE_BYTES, SESSION_OPENING_CHARS,
 };
-pub use store::{ListSessionSummaries, LoadTurnNotes, SessionSummaryList, TurnNotesLoaded};
+pub use store::{
+    ChatList, ListChats, ListSessionSummaries, LoadTurnNotes, SessionSummaryList, TurnNotesLoaded,
+};
 
 // Re-export session and heartbeat types
 pub use persistence::{
@@ -130,8 +133,9 @@ pub use persistence::{
 };
 
 pub use branch::{Branched, SessionBranch, SetAside};
+pub use chats::ListedChat;
 pub use entries::{session_entries, SessionEntry};
-pub use session_claims::SessionClaim;
+pub use session_claims::{OpenIn, SessionClaim};
 // Re-export session store messages
 pub use store::{
     AlsoIn, AlsoInFound, BranchSession, ClaimSession, ConversationHistoryLoaded, CreateSession,

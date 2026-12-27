@@ -53,9 +53,11 @@
 //! alone cannot say which turn each is about.
 
 mod bill;
+mod new_place;
 mod sources;
 
 pub use bill::{Bill, Cost, Dollars, TokenCap};
+pub use new_place::{new_place, NewPlace};
 pub use sources::TurnSources;
 
 use crate::memory::{note as said_note, TurnNote, COMPACTION_NOTICE, MAX_TURN_NOTE_BYTES};
