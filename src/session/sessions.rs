@@ -434,6 +434,7 @@ impl OpenSession {
         if let Some(kept) = companions.files.take() {
             companions.files = keep_files(kept, conversation).await;
         }
+        companions.skills = self.ai.skills_from_folders();
         companions.prompt = self.conversation.system_prompt().unwrap_or_default();
         // A chat that went back is held to what it was held to before.
         let guard = match self.ai.approvals() {

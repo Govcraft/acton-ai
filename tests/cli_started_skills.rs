@@ -310,5 +310,10 @@ async fn a_skill_that_comes_while_the_chat_is_open_can_be_started() {
         assert_eq!(server.requests().len(), 2, "{}", words(&drawn));
         assert!(!offered(&server, 0).contains("tidy"));
         assert!(asked(&server, 1).contains("Sort the shelf."), "{screen}");
+        // The model hears of it, and the person that it does.
+        let said = "Skills have changed (new: tidy). The model is told with your message.";
+        assert!(words(&drawn).contains(said), "{}", words(&drawn));
+        let request = server.requests()[1].to_string();
+        assert!(request.contains("- new: `tidy` (Tidies up)"), "{request}");
     }
 }

@@ -155,6 +155,11 @@ impl Skills {
         self.now.clone()
     }
 
+    /// Whether a look may find others.
+    pub(crate) const fn may_change(&self) -> bool {
+        self.keeper.is_some()
+    }
+
     /// Whether the model may be offered skills now or later on.
     pub(crate) fn may_have_any(&self) -> bool {
         self.keeper.is_some() || !self.now.borrow().is_empty()

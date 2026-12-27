@@ -11,6 +11,7 @@ use std::time::Instant;
 use super::{Ended, Line, Screen};
 use crate::cli::chat_ui::agents_md;
 use crate::cli::chat_ui::receipt::{Brief, Plans, Spends};
+use crate::cli::chat_ui::skills;
 use crate::cli::chat_ui::turn_news::Drawn;
 use crate::cli::project_memory;
 use crate::config::tool::ProposeSetting;
@@ -143,6 +144,10 @@ pub(crate) fn went_without(view: &View) -> impl Iterator<Item = String> + '_ {
                 "Memory could not be checked for changes: {}",
                 super::on_one_line(why)
             ),
+            Without::Skills(why) => format!(
+                "The skill folders could not be checked for changes: {}",
+                super::on_one_line(why)
+            ),
             // Said when the turn is over.
             Without::Record(_) => return None,
         })
@@ -245,6 +250,10 @@ impl Screen {
                 }
                 What::MemoryChanged(changes) => {
                     let line = Line::dim(format!("  {}", project_memory::changed(changes)));
+                    self.say(vec![line]);
+                }
+                What::SkillsChanged(changes) => {
+                    let line = Line::dim(format!("  {}", skills::told(changes)));
                     self.say(vec![line]);
                 }
                 // The status row says that a plan comes first, and the app

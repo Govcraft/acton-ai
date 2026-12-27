@@ -1645,6 +1645,12 @@ impl ActonAI {
         self.inner.skills.as_ref().map(crate::skills::Skills::watch)
     }
 
+    /// The skills, when they are read from folders and so may change.
+    pub(crate) fn skills_from_folders(&self) -> Option<crate::skills::Skills> {
+        let skills = self.inner.skills.as_ref();
+        skills.filter(|skills| skills.may_change()).cloned()
+    }
+
     /// Looks at the [folders](ActonAIBuilder::skill_folders) that skills are
     /// read from, and returns the skills as they are then. `None` as for
     /// [`skills`](Self::skills).
