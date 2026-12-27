@@ -386,10 +386,12 @@ The same setup always has the same id, on any machine. It is made from eight par
 | `system prompt` | The system messages the model was sent: your prompt, the instruction files and, when project memory is on, the facts the chat was told. Saving a fact therefore changes it. |
 | `tools` | The name, description and input schema of every tool the model was offered, in any order. |
 | `sampling` | The settings the request was sent with, such as temperature and reasoning effort. |
-| `limits` | The tool round limit, `[defaults]`, `[context]`, and the provider's context window, `max_tokens` and timeout. |
+| `limits` | The tool round limit, `[defaults]`, `[context]`, the context window the turn was held to, also when the server or the model's name decided it, and the provider's `max_tokens` and timeout. |
 | `safety` | The approval mode, whether the sandbox is on, and the `[sandbox]` and `[tool_policy]` tables. |
 
 What you asked, the conversation so far and your API key are no part of it. The id is a [type id](https://github.com/jetify-com/typeid) made from a name-based UUID (version 5) of those parts, so it is the same wherever they are the same and cannot be turned back into them.
+
+The setup, and the configuration in the record, are what was in force when the turn began. A window you change with `/settings`, or a new value the chat takes from an edited file, is in the next turn's record. A change that waits for the next start is in none until then. A price changed in the middle of a turn counts for the whole run at once, while the turn keeps the price it began with, so the turn's cost and the run's total can differ. A new reasoning effort or temperature goes out with the next request, also in a turn that has started: the record names what each request was sent with, and the setup takes the first one's.
 
 When a turn's setup differs from that of the turn before it, the chat says which parts changed under the turn. That includes the last turn of an earlier sitting, so a chat you take up again with another model, a new tool or a newer acton-ai says so on its first turn:
 
@@ -398,7 +400,7 @@ When a turn's setup differs from that of the turn before it, the chat says which
   setup changed since the last turn: model, tools · was …9dxsxz, now …1f2ysp
 ```
 
-When another provider took over part of a turn, the line names it and its own setup, and `/receipt` lists both.
+When another provider took over part of a turn, the line names it and its own setup, and `/receipt` lists both. The record's `meta.provider` is the one the chat was on, and each entry of `rounds` names the one that served that request, with `instead_of` where it stood in for the chat's own.
 
 In a record the setup is `meta.setup`: the `id`, the `provider` it is for, and `parts`, which holds the short values as they are and a digest of each long one, so two records show which part differs. `meta.failover_setups` lists the same for every other provider that was asked. `run-job --record` writes both too.
 

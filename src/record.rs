@@ -67,6 +67,7 @@ use crate::approval::desk::DecidedBy;
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::llm::{OpenAiApi, SamplingParams};
+use crate::memory::ContextWindowSource;
 use crate::messages::{
     LLMRequest, Message, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
@@ -231,6 +232,8 @@ impl RunRecorder {
                 messages: for_record(messages),
                 tools: request.tools.clone().unwrap_or_default(),
                 sampling,
+                limits: attempt.limits,
+                instead_of: attempt.instead_of,
                 tool_choice: request.tool_choice.clone(),
             })
             .await;
@@ -280,10 +283,14 @@ impl RunRecorder {
 pub(crate) struct Attempt {
     /// The configured name of the provider.
     pub(crate) provider: String,
+    /// The provider the turn is on, when this one stands in for it.
+    pub(crate) instead_of: Option<String>,
     /// Which of OpenAI's APIs the request goes to, when it is one of them.
     pub(crate) api: Option<OpenAiApi>,
     /// Its number within the turn, counting retries and failovers.
     pub(crate) dispatch: usize,
+    /// What the turn holds the request to.
+    pub(crate) limits: RoundLimits,
 }
 
 /// Messages as a record keeps them. Reasoning that goes back to a provider
@@ -321,6 +328,8 @@ struct RoundStarted {
     messages: Vec<Message>,
     tools: Vec<ToolDefinition>,
     sampling: Option<SamplingParams>,
+    limits: RoundLimits,
+    instead_of: Option<String>,
     tool_choice: Option<ToolChoice>,
 }
 
@@ -535,6 +544,8 @@ impl Recording {
             tools: started.tools.iter().map(|tool| tool.name.clone()).collect(),
             tool_choice: started.tool_choice.clone(),
             sampling: started.sampling.clone(),
+            limits: Some(started.limits),
+            instead_of: started.instead_of.clone(),
             context: self.noted.remove(&started.turn_id),
             text: String::new(),
             tool_calls: Vec::new(),
@@ -818,6 +829,11 @@ pub struct RoundRecord {
     pub correlation_id: String,
     /// The configured provider name the request went to.
     pub provider: String,
+    /// The provider the turn is on, when the request went to one that stands
+    /// in for it because it failed or could not be used. Absent when the
+    /// request went to the turn's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead_of: Option<String>,
     /// Which of OpenAI's two APIs the request went to. Absent for a provider
     /// that has only one, and in records written before this was kept, when
     /// it was always Chat Completions.
@@ -852,6 +868,11 @@ pub struct RoundRecord {
     /// neither set anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampling: Option<SamplingParams>,
+    /// The limits the request's turn ran under. A turn takes them once, as
+    /// it starts, so a setting changed while it runs is not in them. Absent
+    /// in records written before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<RoundLimits>,
     /// What was measured of the turn's history before the request, and
     /// what was taken from it so that it fit. Absent when the provider's
     /// window is not known, and in records written before this was kept.
@@ -870,6 +891,44 @@ pub struct RoundRecord {
     /// What went wrong, when the request failed. The provider's own words
     /// for a failure worth retrying; a plain statement otherwise.
     pub error: Option<String>,
+}
+
+/// The limits a turn holds one of its requests to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct RoundLimits {
+    /// The context window of the provider the request goes to, in tokens.
+    /// Absent when the runtime holds its requests to none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_tokens: Option<u64>,
+    /// Where that size came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_from: Option<ContextWindowSource>,
+    /// How many rounds the turn may take.
+    pub max_tool_rounds: usize,
+    /// How many rounds in a row it may repeat itself. 0 is no limit.
+    pub max_repeated_rounds: usize,
+}
+
+impl RoundLimits {
+    /// These limits on rounds, and no context window.
+    #[must_use]
+    pub const fn new(max_tool_rounds: usize, max_repeated_rounds: usize) -> Self {
+        Self {
+            context_window_tokens: None,
+            context_window_from: None,
+            max_tool_rounds,
+            max_repeated_rounds,
+        }
+    }
+
+    /// Requests to a provider with this window.
+    #[must_use]
+    pub const fn in_window(mut self, tokens: u64, from: ContextWindowSource) -> Self {
+        self.context_window_tokens = Some(tokens);
+        self.context_window_from = Some(from);
+        self
+    }
 }
 
 /// A turn's history as a request found it: its size, its room, and what
@@ -1038,6 +1097,8 @@ mod tests {
                 messages: messages.to_vec(),
                 tools: Vec::new(),
                 sampling: None,
+                limits: RoundLimits::new(10, 3),
+                instead_of: None,
                 tool_choice: None,
             });
             correlation_id

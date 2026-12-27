@@ -288,10 +288,7 @@ pub async fn execute<'a>(
     );
     // Claimed until the store stops: the session is this process's alone
     // for as long as it writes to it.
-    let chat_session::Held {
-        session: opened,
-        unprotected,
-    } = chat_session::open(
+    let opened = chat_session::open(
         &store,
         &choice,
         &project,
@@ -301,7 +298,7 @@ pub async fn execute<'a>(
             .unwrap_or(DEFAULT_SYSTEM_PROMPT),
     )
     .await?;
-    let earlier_chat_note = if opened.created && opened.of_project {
+    let earlier_chat_note = if opened.created && opened.session.project.is_some() {
         chat_session::earlier_chat_note(
             &opened,
             &chat_session::list(&store).await?,
@@ -312,7 +309,7 @@ pub async fn execute<'a>(
     };
     // What the session remembers of the settings changed in it comes under
     // this command's flags and over the configuration.
-    let remembered = chat_session::remembered(&store, &opened.name).await?;
+    let remembered = opened.settings.clone();
     let own = remembered.clone().asked_for(
         provider_override.map(str::to_string),
         args.sampling.params(args.extra_body.as_ref()),
@@ -335,7 +332,7 @@ pub async fn execute<'a>(
                  {host}, and until now it stayed on this machine or your own network. Nothing \
                  was sent. Name the provider to use: `{program} chat --session {} --provider \
                  NAME`. `/model NAME` in the chat then keeps the session there.",
-                opened.name, opened.name
+                opened.session.name, opened.session.name
             )));
         }
         OpensOn::DefaultInstead { gone } => Some(format!(
@@ -365,15 +362,15 @@ pub async fn execute<'a>(
         .clone()
         .unwrap_or_else(|| rt.ai.default_provider_name().to_string());
     rt.ai.check_sampling(&provider, &sampling)?;
-    let passed_over = !opened.open_elsewhere.is_empty();
+    let passed_over = !opened.passed_over.is_empty();
     let which_chat_note = chat_session::which_chat_note(&opened, &crate::cli::program_name());
-    let unprotected_note = unprotected.map(|why| {
+    let unprotected_note = opened.unprotected.as_ref().map(|why| {
         format!(
             "This session is not kept to one terminal here: {why}. Don't open it in a second \
              one while this chat runs."
         )
     });
-    let session_origin = opened.origin();
+    let session_origin = if opened.created { "created" } else { "resumed" };
     // Where the session's name came from, for `/settings`. The flag and
     // `ACTON_SESSION` arrive as one value, so the variable is named only
     // when it holds that value.
@@ -388,12 +385,15 @@ pub async fn execute<'a>(
     } else {
         Source::Because("this project".to_string())
     };
-    let (session_name, conversation_id, system_prompt) =
-        (opened.name, opened.conversation_id, opened.system_prompt);
-
-    // What the session held when it was left: a summary stands in for the
-    // messages it covers, as it did then.
-    let history = chat_session::history(&store, &conversation_id).await?;
+    // Each turn is saved for its own place behind these.
+    let rows_before = opened.session.message_count;
+    let saved = opened.saved();
+    let (session_name, conversation_id, system_prompt) = (
+        opened.session.name,
+        opened.session.conversation_id,
+        opened.session.system_prompt,
+    );
+    let history = opened.history;
 
     // The CLI flag wins, followed by any prompt persisted
     // on the session, then the configured or library default.
@@ -697,8 +697,12 @@ pub async fn execute<'a>(
                     // told it forgot.
                     let mut turn = vec![Message::user(content)];
                     turn.push(Message::assistant(&response.text));
-                    let added =
-                        Saved::default().added(&turn, &[], Attempt::First, &response.compactions);
+                    let added = Saved::default().at(rows_before).added(
+                        &turn,
+                        &[],
+                        Attempt::First,
+                        &response.compactions,
+                    );
                     let saved = chat_session::save_turn(
                         &store,
                         &session_name,
@@ -820,6 +824,7 @@ pub async fn execute<'a>(
                 store: &store,
                 conversation_id: &conversation_id,
                 session_name: &session_name,
+                saved,
                 runtime: Some(&rt.ai),
                 secrets: Secrets::default(),
             };

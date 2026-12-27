@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::llm::OpenAiApi;
-use crate::record::RunRecord;
+use crate::record::{RoundLimits, RunRecord};
 use crate::types::SetupId;
 
 /// One part of a [`Setup`]. Each is compared on its own, so that a change
@@ -134,6 +134,7 @@ impl Setup {
                 model: &round.model,
                 api: round.api,
                 sampling: serde_json::to_value(&round.sampling).unwrap_or(Value::Null),
+                limits: round.limits,
             };
             setups.push(Self::of(record, &asked));
         }
@@ -196,6 +197,15 @@ impl Setup {
             "max_tokens": provider["max_tokens"],
             "timeout_secs": provider["timeout_secs"],
         });
+        // What the turn was held to comes before what the configuration
+        // says: a window can be the server's to name, and a prompt can set
+        // its own limit. A record without it keeps the code it had.
+        if let Some(held_to) = asked.limits {
+            limits["max_tool_rounds"] = json!(held_to.max_tool_rounds);
+            if let Some(window) = held_to.context_window_tokens {
+                limits["context_window_tokens"] = json!(window);
+            }
+        }
         // Whether later turns are sent what earlier ones read decides what
         // the model is asked, and a flag can set it where the config does
         // not. Only a chat says, so a job's code is what it was.
@@ -239,6 +249,8 @@ struct Asked<'a> {
     model: &'a str,
     api: Option<OpenAiApi>,
     sampling: Value,
+    /// Absent in a record from before a request had them.
+    limits: Option<RoundLimits>,
 }
 
 /// A setup's parts as the text its id is made from: one `name=value` line
@@ -270,6 +282,7 @@ fn digest(value: &Value) -> String {
 /// `meta.setup` is the setup of the provider the run first asked. When
 /// another provider was asked as well, `meta.failover_setups` lists theirs.
 pub(crate) fn attach(record: &mut RunRecord) -> Vec<Setup> {
+    name_the_provider(record);
     let setups = Setup::of_record(record);
     let Some(meta) = record.meta.as_object_mut() else {
         return setups;
@@ -281,6 +294,37 @@ pub(crate) fn attach(record: &mut RunRecord) -> Vec<Setup> {
         }
     }
     setups
+}
+
+/// Has `meta.provider` name the provider the run's own turn was on. A
+/// conversation can be on another one than its runtime's default. One that
+/// stood in for it is named by the requests it served.
+fn name_the_provider(record: &mut RunRecord) {
+    let Some(first) = record
+        .rounds
+        .iter()
+        .find(|round| round.delegated_by.is_none())
+    else {
+        return;
+    };
+    let own = first.instead_of.as_ref().unwrap_or(&first.provider);
+    let named = &record.meta["provider"]["name"];
+    if named.is_null() || *named == own.as_str() {
+        return;
+    }
+    let configured = &record.meta["config"]["effective"]["providers"][own];
+    let model = match &configured["model"] {
+        // A program's own client is in no configuration.
+        Value::Null if first.instead_of.is_none() => json!(first.model),
+        model => model.clone(),
+    };
+    let provider = json!({
+        "name": own,
+        "type": configured["type"],
+        "model": model,
+        "base_url": configured["base_url"],
+    });
+    record.meta["provider"] = provider;
 }
 
 /// The setup a stored record says its run was made with.
@@ -539,6 +583,27 @@ mod tests {
         assert_eq!(setup(&record()).id, setup(&other_key).id);
         let said = serde_json::to_string(&setup(&other_key)).expect("a setup writes");
         assert!(!said.contains("sk-live"), "{said}");
+    }
+
+    /// A window the server named and a limit the prompt set are in no
+    /// configuration, and decide what the model was asked all the same.
+    #[test]
+    fn what_a_turn_was_held_to_is_part_of_its_setup() {
+        let held_to = |window: Option<u64>, rounds: usize| {
+            setup(&with(move |record| {
+                record["rounds"][0]["limits"] = json!({
+                    "context_window_tokens": window,
+                    "max_tool_rounds": rounds,
+                    "max_repeated_rounds": 3
+                });
+            }))
+        };
+        let base = held_to(Some(8_192), 10);
+        for other in [held_to(Some(16_384), 10), held_to(Some(8_192), 11)] {
+            assert_ne!(other.id, base.id);
+            assert_eq!(other.changed_since(&base), [SetupPart::Limits]);
+        }
+        assert_eq!(held_to(Some(8_192), 10).id, base.id);
     }
 
     #[test]
