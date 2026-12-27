@@ -100,6 +100,12 @@ impl Ledger {
         again
     }
 
+    /// How long the history is when the turn that runs has not left its
+    /// question there. `None` for a question that stood there before.
+    pub(super) fn without_the_question(&self) -> Option<usize> {
+        (self.attempt == Some(Attempt::First)).then(|| self.saved.messages())
+    }
+
     /// The turn is over and has joined `history`, with what the person said
     /// `meanwhile`.
     pub(super) fn turn_over(
