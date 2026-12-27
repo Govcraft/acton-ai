@@ -391,6 +391,102 @@ fn an_unanswered_question_is_tried_where_it_stands() {
     assert_eq!(rules.view().retry(), None);
 }
 
+/// A chat whose one question ended this way, and what the store is at.
+fn while_saving(outcome: Outcome) -> (Rules, RowId) {
+    let mut rules = Rules::default();
+    let (turn, ..) = asked(&submit(&mut rules, "one").1);
+    let row = to_save(&end(&mut rules, &turn, outcome));
+    (rules, row)
+}
+
+fn try_again() -> Event {
+    Event::Retried {
+        row: RowId::new(),
+        at: at(9),
+    }
+}
+
+#[test]
+fn another_try_waits_for_the_store() {
+    type Save = fn(&mut Rules, RowId) -> Vec<Effect>;
+    for over in [saved as Save, not_saved] {
+        let (mut rules, row) = while_saving(Outcome::failed("no server"));
+        assert_eq!(rules.view().retry(), Some(Retry::TryAgain));
+        assert_eq!(rules.apply(try_again()), []);
+        // What is sent after it stays behind it, and nobody goes back in
+        // between.
+        submit(&mut rules, "two");
+        assert_eq!(
+            rules.apply(Event::GoBackRequested),
+            [Effect::NotBack(NotBack::Busy)]
+        );
+
+        let (turn, said, again) = {
+            let effects = over(&mut rules, row);
+            let (turn, said, again) = asked(&effects);
+            (turn, said.to_string(), again)
+        };
+
+        assert_eq!((said.as_str(), again), ("one", true));
+        assert_eq!(waiting(&rules), ["two"]);
+        // It is made once: the next to go is what was sent after it.
+        let mut next = end(&mut rules, &turn, Outcome::answered("1"));
+        while let [Effect::Save { row }] = &*next {
+            let row = row.clone();
+            next = saved(&mut rules, row);
+        }
+        assert_eq!(asked(&next).1, "two");
+    }
+}
+
+#[test]
+fn another_try_waits_for_the_store_and_for_a_choice() {
+    let chosen = |holds| Event::Chosen { holds, at: at(11) };
+    for holds in [false, true] {
+        // The store is done first, and then the choice.
+        let (mut rules, row) = while_saving(Outcome::failed("no server"));
+        rules.apply(try_again());
+        rules.apply(Event::Choosing);
+        assert_eq!(saved(&mut rules, row), []);
+        assert_eq!(rules.apply(chosen(holds)).is_empty(), holds);
+
+        // And the other way around.
+        let (mut rules, row) = while_saving(Outcome::failed("no server"));
+        rules.apply(try_again());
+        rules.apply(Event::Choosing);
+        assert_eq!(rules.apply(chosen(holds)), []);
+        assert_eq!(saved(&mut rules, row).is_empty(), holds);
+    }
+}
+
+#[test]
+fn another_try_that_waits_stays_through_a_pause() {
+    let (mut rules, row) = while_saving(Outcome::failed("no server"));
+    rules.apply(try_again());
+    rules.apply(Event::Paused);
+    assert_eq!(saved(&mut rules, row), []);
+
+    let effects = rules.apply(Event::Resumed { at: at(12) });
+
+    assert_eq!(asked(&effects).1, "one");
+}
+
+#[test]
+fn a_held_message_sent_while_the_store_is_at_work_goes_after_it() {
+    let mut rules = Rules::default();
+    let (turn, ..) = asked(&submit(&mut rules, "one").1);
+    submit(&mut rules, "two");
+    submit(&mut rules, "three");
+    let row = to_save(&end(&mut rules, &turn, Outcome::failed("no server")));
+    assert!(rules.view().queue.is_held());
+
+    assert_eq!(rules.apply(Event::NextSent { at: at(9) }), []);
+    assert!(!rules.view().queue.is_held());
+
+    assert_eq!(asked(&saved(&mut rules, row)).1, "two");
+    assert_eq!(waiting(&rules), ["three"]);
+}
+
 #[test]
 fn an_answered_question_is_asked_once_more() {
     let mut rules = after(Outcome::answered("1"));

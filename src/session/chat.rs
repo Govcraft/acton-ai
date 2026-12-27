@@ -172,7 +172,8 @@ pub struct TakeBack {
 }
 
 /// To the session: send the next message that waits, although the answer
-/// before it failed.
+/// before it failed. While that answer is still being saved, the message goes
+/// right after.
 #[acton_message]
 pub struct SendNext;
 
@@ -181,7 +182,8 @@ pub struct SendNext;
 /// [`Pause`], when the model is about to be replaced. While a
 /// [choice](super::choices::ChatSettings::choosing) waits it waits too, and
 /// it is dropped when a move to another provider is refused: it was meant
-/// for that one.
+/// for that one. While the last answer is still being saved it waits for
+/// that.
 #[acton_message]
 pub struct TryAgain;
 
