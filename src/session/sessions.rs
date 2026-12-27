@@ -28,6 +28,7 @@
 use super::asked::{Attend, Presence};
 use super::chat::{configure, Carried, ChatSession, Close, Setup};
 use super::choices::ChatSettings;
+use super::companions::Companions;
 use super::ledger::{Ledger, Place};
 use super::open::OpenedChat;
 use super::row::{Row, RowId};
@@ -39,6 +40,7 @@ use crate::conversation::Conversation;
 use crate::facade::ActonAI;
 use crate::input::MessageQueue;
 use crate::kept_files::KeepFilesOf;
+use crate::memory::MemoryTold;
 use crate::prompt::BackgroundTurn;
 use crate::shell::{Shell, ShellOptions};
 use crate::types::ConversationId;
@@ -176,7 +178,7 @@ pub struct OpenSession {
     queue: MessageQueue<RowId>,
     saved: Option<(OpenedChat, ActorHandle)>,
     commands: Option<ShellOptions>,
-    kept_files: Option<ActorHandle>,
+    companions: Companions,
     settings_tool: Option<StartedSettingsTool>,
     settings: Option<ConversationSettings>,
 }
@@ -193,7 +195,7 @@ impl OpenSession {
             queue: MessageQueue::default(),
             saved: None,
             commands: None,
-            kept_files: None,
+            companions: Companions::default(),
             settings_tool: None,
             settings: None,
         }
@@ -238,11 +240,40 @@ impl OpenSession {
     /// files that each turn changes as they were, so that the person can go
     /// back. The session lets go of them when it closes.
     ///
-    /// They are kept under the conversation's ID. Where they cannot be kept, the chat goes on without, and the log says so. To know it
-    /// beforehand, ask [`KeepFilesOf`] yourself: asking twice is safe.
+    /// They are kept under the conversation's ID. Where they cannot be kept,
+    /// the chat goes on without, and the log says so. To know it beforehand, ask [`KeepFilesOf`] yourself: asking twice is safe.
     #[must_use]
     pub fn keeping_files(mut self, kept: &ActorHandle) -> Self {
-        self.kept_files = Some(kept.clone());
+        self.companions.files = Some(kept.clone());
+        self
+    }
+
+    /// Gives the model what `files`, an
+    /// [`InstructionFiles`](crate::instructions::InstructionFiles), has in
+    /// force, looked at again for each question. The front end shows the
+    /// files and answers about them, as that actor describes.
+    ///
+    /// The session writes the system prompt from here on: the one the
+    /// conversation was built with, then the instructions. Build it with
+    /// your own text alone.
+    #[must_use]
+    pub fn with_instructions(mut self, files: &ActorHandle) -> Self {
+        self.companions.instructions = Some(files.clone());
+        self
+    }
+
+    /// Tells the model of the project's facts, and before each question of
+    /// what others changed since. `memory` is the chat's
+    /// [`ProjectMemory`](crate::memory::ProjectMemory), and `told` what it
+    /// answered to [`WhatWasTold`](crate::memory::WhatWasTold). News is a
+    /// row of its own, [`What::MemoryChanged`](super::row::What::MemoryChanged).
+    ///
+    /// The facts follow the prompt the conversation was built with, and the
+    /// instructions. For a chat that goes on, build the conversation with
+    /// the history that [`MemoryTold::resume`] gives.
+    #[must_use]
+    pub fn with_memory(mut self, memory: &ActorHandle, told: MemoryTold) -> Self {
+        self.companions.memory = Some((memory.clone(), Arc::new(told)));
         self
     }
 
@@ -330,17 +361,18 @@ impl OpenSession {
             ),
             None => (Saved::all_of(&self.conversation.history()), None),
         };
-        let files = match self.kept_files {
-            Some(kept) => keep_files(kept, conversation).await,
-            None => None,
-        };
+        let mut companions = self.companions;
+        if let Some(kept) = companions.files.take() {
+            companions.files = keep_files(kept, conversation).await;
+        }
+        companions.prompt = self.conversation.system_prompt().unwrap_or_default();
         let carried = watch::Sender::new(Carried::new(Ledger::new(saved, &self.rows), written));
         let setup = Setup {
             ai: self.ai,
             conversation: self.conversation,
             shell,
             place,
-            files,
+            companions,
             proposals: self.settings_tool.map(|tool| tool.proposals().clone()),
             people: tokio::sync::watch::Sender::new(()),
             sessions: sessions.clone(),
