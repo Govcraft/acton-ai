@@ -85,7 +85,10 @@ async fn nothing_is_changed_before_the_yes_to_the_plan() {
 
 #[tokio::test]
 async fn a_plan_that_is_the_answer_is_agreed_to_with_go() {
-    for (screen, awaited) in [("pinned", "/go does it"), ("classic", "I would write it.")] {
+    for (screen, awaited) in [
+        ("pinned", "tab: go ahead"),
+        ("classic", "I would write it."),
+    ] {
         let server = MockServer::start(vec![
             Round::text("I would write it."),
             writes("late"),
@@ -96,7 +99,8 @@ async fn a_plan_that_is_the_answer_is_agreed_to_with_go() {
         let steps: &'static [(&'static [&'static str], Then)] = if screen == "pinned" {
             &[
                 (&["Message the model"], Then::Enter("/plan add a cache")),
-                (&["/go does it"], Then::Enter("/go")),
+                (&["tab: go ahead"], Then::Press(b"\t")),
+                (&["enter: go ahead"], Then::Enter("")),
                 (&["It is written.", "recorded"], CTRL_D),
             ]
         } else {
@@ -135,7 +139,7 @@ async fn a_plan_still_comes_first_after_going_back() {
         chat(dir.path(), "pinned"),
         &[
             (&["Message the model"], Then::Enter("/plan add a cache")),
-            (&["/go does it"], Then::Enter("/back")),
+            (&["tab: go ahead"], Then::Enter("/back")),
             (&["Go back to before", "add a cache"], Then::Enter("")),
             (&["comes back into the box"], Then::Enter("")),
             // The message is in the box again.

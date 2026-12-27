@@ -569,7 +569,7 @@ Nothing overtakes a choice. While `view.settings.choosing` is true, nothing goes
 
 A saved chat can name a provider that the configuration no longer has. When the default provider would send a chat away that never left the person's machine or network, `view.settings.provider` is `OpensOn::AskFirst`, and nothing is sent until they have chosen one.
 
-**Settings the model proposes.** Start a `SettingsTool` with `Asker::of_the_chat()`, install it in the conversation, and pass it to `OpenSession::with_settings_tool`. What the model proposes is then in `view.asked_settings`, and `AnswerSetting` answers it: no, for this chat, or saved as the default. The session makes the change.
+**Settings the model proposes.** Start a `SettingsTool` with `Asker::of_the_chat()`, install it in the conversation, and pass it to `OpenSession::with_settings_tool`. What the model proposes is then in `view.asked_settings`, and `AnswerSetting` answers it: no, for this chat, or saved as the default. The session makes the change. Add `.saying(words)` to a no when the person wrote something with it: the session adds the words to the running turn as their next message, so the model acts on them, and they are shown and saved as theirs.
 
 ### What a turn's tools returned
 

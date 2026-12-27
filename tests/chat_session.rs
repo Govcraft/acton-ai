@@ -46,7 +46,7 @@ struct Place {
     server: MockServer,
     /// Lets the tool `look` return, once each time.
     look: Arc<Notify>,
-    /// Hears of each call of `look` that runs.
+    /// Told by `look` that it runs, once each time.
     looks: Arc<Notify>,
     _dir: tempfile::TempDir,
 }
@@ -1045,9 +1045,10 @@ async fn the_model_is_told_that_the_person_stopped_its_tool() {
         turn.is_some_and(|turn| turn.step == Step::Working)
     };
     let row = once(&session, works).await.turn.expect("it runs").row;
-    // The turn works from the model's call on, and the tool begins later.
-    let looks = timeout(PATIENCE, place.looks.notified()).await;
-    looks.expect("the tool runs");
+    // The call shows before the tool runs, and a stop in between is told as
+    // one before it began.
+    let runs = timeout(PATIENCE, place.looks.notified()).await;
+    runs.expect("the tool runs");
     chat(&session).await.send(Stop { row }).await;
     once(&session, |view| at_rest(view) && view.rows.len() == 2).await;
 

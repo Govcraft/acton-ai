@@ -18,6 +18,10 @@ pub enum Goes {
     /// hand, and for a command of the front end's own, which a turn cannot
     /// take in.
     AfterTheTurn,
+    /// Into the running turn at its next pause, ahead of everything that
+    /// waits, also when the rest is held or paused. For an answer to what
+    /// the turn itself asked, which means little to another one.
+    IntoThisTurn,
 }
 
 /// A message that waits.
@@ -268,9 +272,33 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
         Self { held, ..self }
     }
 
-    /// Puts a message behind the others.
+    /// Puts a message behind the others, or before them when it goes
+    /// [into the running turn](Goes::IntoThisTurn).
     pub fn push(&mut self, message: Waiting<I>) {
-        self.waiting = self.waiting.iter().cloned().chain([message]).collect();
+        if message.goes != Goes::IntoThisTurn {
+            self.waiting = self.waiting.iter().cloned().chain([message]).collect();
+            return;
+        }
+        // Those that are held are counted from the first.
+        self.held += usize::from(self.held > 0);
+        let mut waiting = self.waiting.to_vec();
+        waiting.insert(self.for_this_turn(), message);
+        self.waiting = Arc::from(waiting);
+    }
+
+    /// How many of the messages, from the first, are for the running turn
+    /// alone.
+    fn for_this_turn(&self) -> usize {
+        let first = self.waiting.iter();
+        first
+            .take_while(|message| message.goes == Goes::IntoThisTurn)
+            .count()
+    }
+
+    /// The running turn was stopped, and with it what it had asked. What
+    /// was said in answer to that goes nowhere.
+    pub fn stopped(&mut self) {
+        self.take_out(|message| message.goes == Goes::IntoThisTurn);
     }
 
     /// What a running turn may take in now, in order, for the answer to
@@ -281,12 +309,22 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
     /// again: the turn had stopped waiting for the answer.
     pub fn hand_in(&mut self) -> Vec<Waiting<I>> {
         if self.is_held() || self.paused {
-            return Vec::new();
+            return self.hand_in_answers();
         }
-        let handed: Vec<_> = self
-            .waiting
-            .iter()
-            .take_while(|message| message.goes == Goes::AtTheNextPause)
+        self.handed(|goes| goes != Goes::AfterTheTurn)
+    }
+
+    /// The same, with nothing but what goes
+    /// [into this turn](Goes::IntoThisTurn). For when the rest is meant for
+    /// another model.
+    pub fn hand_in_answers(&mut self) -> Vec<Waiting<I>> {
+        self.handed(|goes| goes == Goes::IntoThisTurn)
+    }
+
+    fn handed(&mut self, may_go: impl Fn(Goes) -> bool) -> Vec<Waiting<I>> {
+        let waiting = self.waiting.iter();
+        let handed: Vec<_> = waiting
+            .take_while(|message| may_go(message.goes))
             .cloned()
             .collect();
         self.on_the_way = handed.len();
@@ -408,6 +446,44 @@ mod tests {
 
     fn goes(message: Option<Waiting>) -> Option<String> {
         message.map(|message| message.text.to_string())
+    }
+
+    /// A stop takes the question down, and what was said to it too: no turn
+    /// begins with it.
+    #[test]
+    fn words_with_a_no_go_nowhere_once_the_turn_is_stopped() {
+        let mut queue = MessageQueue::default();
+        queue.write("next");
+        let answer = message("medium is enough");
+        queue.push(answer.going(Goes::IntoThisTurn));
+        assert_eq!(&*queue.waiting()[0].text, "medium is enough");
+        queue.stopped();
+        queue.answered(false);
+        assert_eq!(&*queue.pop().expect("it goes").text, "next");
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn an_answer_for_this_turn_goes_in_though_the_rest_is_held() {
+        let mut queue = MessageQueue::default();
+        queue.push(message("two"));
+        queue.answered(true);
+        queue.push(message("medium is enough").going(Goes::IntoThisTurn));
+        queue.push(message("or low").going(Goes::IntoThisTurn));
+
+        let handed = queue.hand_in();
+        let texts: Vec<_> = handed.iter().map(|message| &*message.text).collect();
+        assert_eq!(texts, ["medium is enough", "or low"]);
+        assert!(queue.is_on_the_way(&handed[1].id));
+        queue.went_in(&[handed[0].id.clone(), handed[1].id.clone()]);
+        assert!(queue.is_held(), "the other still waits for the person");
+        assert!(queue.pop().is_none());
+
+        // One the turn never took is the first to go after it.
+        queue.push(message("low").going(Goes::IntoThisTurn));
+        queue.answered(false);
+        assert_eq!(&*queue.pop().expect("it goes").text, "low");
+        assert_eq!(&*queue.pop().expect("it goes").text, "two");
     }
 
     #[test]

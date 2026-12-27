@@ -843,8 +843,9 @@ fn from_the_turn(chat: &mut ManagedActor<Idle, ChatSession>) {
         // the chat has moved to another is for that one.
         let ai = &actor.model.setup().ai;
         let has_moved = actor.model.choices.answers(ai) != actor.model.carried.asked_of;
+        // An answer to what the turn asked is for this one all the same.
         let handed = if has_moved {
-            Vec::new()
+            actor.model.rules.hand_in_answers(&asked.turn_id)
         } else {
             actor.model.rules.hand_in(&asked.turn_id)
         };

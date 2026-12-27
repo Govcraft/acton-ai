@@ -224,6 +224,14 @@ pub enum Event {
         /// What they wrote with it.
         words: Option<String>,
     },
+    /// What the person wrote with a no to a proposal, for the running turn.
+    /// It is the message of theirs that the model reads next.
+    SaidWithNo {
+        /// The row it gets.
+        row: RowId,
+        /// Their words, cleaned.
+        words: Arc<str>,
+    },
     /// The approval desk ruled on a call, with or without the person.
     CallDecided {
         /// The turn.
@@ -774,10 +782,23 @@ impl Rules {
     /// The messages wait on until [`Event::WentIn`] says that they are in.
     /// Those that are not when the turn ends go after it.
     pub fn hand_in(&mut self, turn: &TurnId) -> Vec<Waiting<RowId>> {
-        if self.choosing || self.at_work(turn).is_none() {
+        if self.choosing {
+            return self.hand_in_answers(turn);
+        }
+        if self.at_work(turn).is_none() {
             return Vec::new();
         }
         self.queue.hand_in()
+    }
+
+    /// The same, with nothing but what the person said to a question of the
+    /// turn's own. For when the chat is on another model by now, which the
+    /// other messages are for.
+    pub fn hand_in_answers(&mut self, turn: &TurnId) -> Vec<Waiting<RowId>> {
+        if self.at_work(turn).is_none() {
+            return Vec::new();
+        }
+        self.queue.hand_in_answers()
     }
 
     /// Takes one event and says what has to be done about it, in order.
@@ -809,6 +830,15 @@ impl Rules {
                             Added::new(waited.into(), at).after_calls(calls).named(row)
                         }));
                     }
+                }
+            }
+            Event::SaidWithNo { row, words } => {
+                // A turn that was stopped meanwhile took its question along.
+                if matches!(&self.running, Some(Running::Turn(_)))
+                    && self.step() != Some(Step::Stopping)
+                {
+                    self.queue
+                        .push(Waiting::new(row, words).going(Goes::IntoThisTurn));
                 }
             }
             Event::TakenBack { row } => {
@@ -1320,6 +1350,9 @@ impl Rules {
             return Vec::new();
         };
         self.settling.push(turn.clone());
+        if outcome.ending == Ending::Stopped {
+            self.queue.stopped();
+        }
         self.queue.answered(outcome.ending == Ending::Failed);
         let (row, answer) = live.ended(outcome);
         self.push(Row::named(row.clone(), What::Answer(Arc::new(answer))));

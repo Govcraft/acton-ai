@@ -2116,8 +2116,9 @@ impl Screen {
                 *stopping = true;
                 self.effects.push(Effect::Interrupt);
             }
-        } else if self.writing_command() {
-            // Nothing is running to stop: Esc leaves the command unwritten.
+        } else if self.writing_command() || self.plan_first.tab(self.composer.text()).is_some() {
+            // Nothing is running to stop: Esc leaves the command unwritten,
+            // and takes back what Tab wrote.
             self.composer.clear();
         }
     }
@@ -2189,6 +2190,11 @@ impl Screen {
     }
 
     fn complete(&mut self) {
+        let go = self.plan_first.tab(self.composer.text());
+        if let Some(go) = go.filter(|_| !self.busy) {
+            self.composer.set(go);
+            return;
+        }
         let typed = self.composer.text();
         let own = slash::completions(typed).into_iter();
         let skills = self.skills.offered(typed).into_iter();
@@ -2565,7 +2571,7 @@ impl Screen {
             }
         }
         if front.is_none() && !self.busy {
-            rows.extend(self.plan_first.row(room));
+            rows.extend(self.plan_first.row(self.composer.text(), room));
         }
         if let Some((notice, _)) = &self.notice {
             rows.push(Line::of(

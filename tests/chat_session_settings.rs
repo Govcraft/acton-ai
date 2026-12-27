@@ -662,6 +662,83 @@ async fn a_no_to_a_proposal_reaches_the_model_and_holds_until_the_person_speaks(
     once(&session, shown).await;
 }
 
+/// What they write with a no is their next message. The model reads it
+/// behind the result, once, and acts on it.
+#[tokio::test]
+async fn words_with_a_no_to_a_proposal_are_the_persons_next_message() {
+    let script = vec![
+        proposes("call_1", "effort", "high"),
+        proposes("call_2", "effort", "medium"),
+        proposes("call_3", "effort", "none"),
+        Round::text("As you like."),
+        Round::text("Later, then."),
+    ];
+    let server = MockServer::start(script).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let app = App::new(&two(&server, &server), &folder).await;
+    let session = app.open().await;
+    let _here = session.attend().await;
+    say(&session, "think").await;
+    let read = |request: usize| -> Vec<(String, String)> {
+        let messages = server.requests()[request]["messages"].clone();
+        let messages = messages.as_array().expect("messages").iter();
+        let text = |message: &serde_json::Value, key: &str| {
+            message[key].as_str().unwrap_or_default().to_string()
+        };
+        messages
+            .map(|message| (text(message, "role"), text(message, "content")))
+            .collect()
+    };
+
+    let id = proposed(&session).await.id;
+    let no = AnswerSetting::new(id, SettingAnswer::No).saying(" medium is enough ");
+    assert!(answer(&session, no).await);
+    // A no with words asks for another value as often as not, so two of
+    // them do not close the setting.
+    let second = proposed(&session).await;
+    assert_eq!(second.shown, "medium");
+    let sent = read(1);
+    let [.., (tool, result), (user, words)] = &sent[..] else {
+        panic!("{sent:?}");
+    };
+    assert_eq!((tool.as_str(), user.as_str()), ("tool", "user"));
+    assert!(
+        result.starts_with("The person said no") && !result.contains("medium"),
+        "{result}"
+    );
+    assert_eq!(words, "medium is enough");
+
+    let no = AnswerSetting::new(second.id, SettingAnswer::No).saying("or none at all");
+    assert!(answer(&session, no).await);
+    let third = proposed(&session).await;
+    assert_eq!(third.shown, "none");
+    let no = AnswerSetting::new(third.id, SettingAnswer::No);
+    assert!(answer(&session, no).await);
+
+    let last = answered(&session, 2).await;
+    assert_eq!(last.text.as_ref(), "As you like.");
+    let said = |answer: &Answer| -> Vec<String> {
+        let added = answer.added.iter();
+        added.map(|added| added.said.text.to_string()).collect()
+    };
+    assert_eq!(said(&last), ["medium is enough", "or none at all"]);
+    assert!(session.view().queue.is_empty());
+
+    // It is saved as theirs, and is there once.
+    session.close(CLOSE_LIMIT).await;
+    let again = app.open().await;
+    assert_eq!(said(&answered(&again, 2).await), said(&last));
+    say(&again, "not today").await;
+    answered(&again, 4).await;
+    let sent = read(4);
+    let words = sent.iter().filter(|(role, _)| role == "user");
+    let words: Vec<_> = words.map(|(_, text)| text.as_str()).collect();
+    assert_eq!(
+        words,
+        ["think", "medium is enough", "or none at all", "not today"]
+    );
+}
+
 #[tokio::test]
 async fn a_proposal_is_put_to_nobody_when_nobody_is_there() {
     let script = vec![
