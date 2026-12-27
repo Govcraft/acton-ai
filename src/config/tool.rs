@@ -46,13 +46,16 @@ use serde_json::{json, Value};
 use tokio::sync::watch;
 
 use super::keeper::{model_may_propose, Caller, ChangeIfStill, WithdrawChange};
-use super::list::{number, same, ListSettings, SettingEntry, SettingKind, SettingsList, Untaken};
+use super::list::{
+    number, same, ListSettings, SettingEntry, SettingKind, SettingsList, Untaken, TEMPERATURE,
+};
 use super::{KeepSetting, SettingChange, SettingWhen, SettingsOutcome};
 use crate::approval::desk::said;
 use crate::approval::{cannot_be_seen, SETTINGS_TOOL};
 use crate::conversation::ConversationBuilder;
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
+use crate::llm::ReasoningEffort;
 use crate::messages::ToolDefinition;
 use crate::providers::ProviderLocation;
 use crate::secrets::SecretSource;
@@ -213,6 +216,37 @@ impl Proposable {
             Self::Effort => "reasoning effort",
             Self::Temperature => "temperature",
             Self::Provider => "provider",
+        }
+    }
+
+    /// What the setting does, for a person who wants that and does not
+    /// name it. Without it a model promises to do so and changes nothing.
+    fn meant(self) -> String {
+        match self {
+            Self::Effort => {
+                "`reasoning_effort`: how much you think. Lower for quicker answers, higher for \
+                 deeper ones."
+            }
+            Self::Temperature => {
+                "`temperature`: how varied your answers are. Lower for steadier ones."
+            }
+            Self::Provider => "`default_provider`: which service answers.",
+        }
+        .to_string()
+    }
+
+    /// What it takes, in the words a wrong value is refused with.
+    fn takes(self) -> String {
+        match self {
+            Self::Effort => format!(
+                "one of {}",
+                ReasoningEffort::ALL.map(ReasoningEffort::as_str).join(", ")
+            ),
+            Self::Temperature => {
+                let (least, most) = (TEMPERATURE.start(), TEMPERATURE.end());
+                format!("a number from {least} to {most}")
+            }
+            Self::Provider => "the name of a configured provider".to_string(),
         }
     }
 
@@ -833,25 +867,33 @@ impl StartedSettingsTool {
 /// The tool as the model is told about it. The settings it may propose
 /// are named one by one: a model asked to change one that is not named
 /// does not call the tool.
+///
+/// A wish in a person's own words, such as for quicker answers, was met
+/// with a promise and no call until the text began with when to propose and
+/// the schema said what each setting does and takes. This wording was
+/// chosen by trying four with a live model: a change to it needs a new try.
 fn definition(may: &[Proposable], app: Option<&str>) -> ToolDefinition {
     let whose = app.map_or_else(
         || "this application's own settings".to_string(),
         |app| format!("the settings of {app}, the application you run in"),
     );
-    let mut description = format!(
-        "Look up {whose}: the configuration file it is running on, the provider, model, \
-         approval mode, sandbox and the rest, each with where its value came from. Use it for \
-         any question about the settings or the config file, instead of searching for files: a \
-         config file in the workspace may not be the one in use."
+    let look = format!(
+        "Look up {whose}: the config file in use, provider, model, approval mode, sandbox and \
+         the rest, each with where its value came from. Use it for any question \
+         about them instead of searching for files: a config file in the workspace may not be \
+         the one in use."
     );
-    if !may.is_empty() {
-        description.push_str(&format!(
-            " With `propose` it asks the person to change your {}. For any other setting they \
-             want changed, such as the sandbox or the approval mode, call it with `propose` \
-             too: it tells you what to tell them.",
-            either(may)
-        ));
-    }
+    let description = if may.is_empty() {
+        look
+    } else {
+        format!(
+            "Call this with `propose` when the person wants you to work differently from now \
+             on, such as quicker or steadier. It asks them to change your {}. A promise in \
+             words changes nothing. Not for a wish about one task. For any other setting, such \
+             as the sandbox, call it with `propose` too: it tells you what to tell them. {look}",
+            one_of(may, |setting| setting.name().to_string())
+        )
+    };
     let mut properties = json!({});
     if !may.is_empty() {
         properties = json!({
@@ -859,8 +901,8 @@ fn definition(may: &[Proposable], app: Option<&str>) -> ToolDefinition {
                 "type": "object",
                 "description": "Leave out to read. The person is asked and may say no.",
                 "properties": {
-                    "setting": {"type": "string", "description": "Its `name` in the list."},
-                    "value": {"type": "string"},
+                    "setting": {"type": "string", "description": meanings(may)},
+                    "value": {"type": "string", "description": values(may)},
                     "reason": {"type": "string", "description": "One short sentence."}
                 },
                 "required": ["setting", "value", "reason"]
@@ -882,14 +924,29 @@ fn definition(may: &[Proposable], app: Option<&str>) -> ToolDefinition {
     }
 }
 
-/// The names of `may` as a sentence lists them: `a, b or c`.
-fn either(may: &[Proposable]) -> String {
-    let names: Vec<&str> = may.iter().map(|setting| setting.name()).collect();
-    match names.as_slice() {
+/// What `say` says of each of `may`, as a sentence lists them: `a, b or c`.
+fn one_of(may: &[Proposable], say: impl Fn(Proposable) -> String) -> String {
+    let said: Vec<String> = may.iter().copied().map(say).collect();
+    match said.as_slice() {
         [] => String::new(),
-        [one] => (*one).to_string(),
+        [one] => one.clone(),
         [first @ .., last] => format!("{} or {last}", first.join(", ")),
     }
+}
+
+/// What `value` may be for each of `may`, from what the settings take.
+fn values(may: &[Proposable]) -> String {
+    let takes: Vec<String> = may
+        .iter()
+        .map(|setting| format!("{}: {}.", setting.name(), setting.takes()))
+        .collect();
+    takes.join(" ")
+}
+
+/// What each of `may` is for, so that a wish finds its setting.
+fn meanings(may: &[Proposable]) -> String {
+    let meant: Vec<String> = may.iter().map(|setting| setting.meant()).collect();
+    format!("Its `name` in the list. {}", meant.join(" "))
 }
 
 #[derive(Debug)]
@@ -1234,7 +1291,7 @@ impl SettingProposals {
                 "You cannot change a setting. Call this tool with `propose` to ask the \
                  person for another {}. For anything else, tell them how to change it \
                  themselves.",
-                either(&self.may)
+                one_of(&self.may, |setting| setting.name().to_string())
             )
         } else {
             "You cannot change a setting, and nobody can be asked from here. Tell the person \
