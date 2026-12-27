@@ -33,10 +33,13 @@
 //! }
 //! ```
 
+mod folders;
 mod registry;
 mod started;
 mod types;
 
+pub(crate) use folders::Skills;
+pub use folders::{ProjectSkill, SkillFolders, SkillSource};
 pub use registry::SkillRegistry;
 pub use started::{called, Called, StartedSkill};
 pub use types::{LoadedSkill, SkillInfo, SkillsError, SkippedSkill};

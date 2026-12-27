@@ -23,6 +23,7 @@ use tokio::sync::watch;
 pub(super) use self::chats::LineChats;
 use super::agents_md::{self, AgentsDesk};
 use super::screen::{search_setup_hint, went_without, Finished};
+use super::skills::Skills;
 use super::style::Theme;
 use super::turn_news::{Drawn, News};
 use super::{ansi, question, render, spinner, tool_render};
@@ -674,24 +675,28 @@ impl<'a> Turns<'a> {
 
 /// `/agents` at the line prompt: asks about the project's files again,
 /// those the person has answered about included.
-pub(super) async fn ask_about_files_again(agents: &Option<AgentsDesk>) {
-    let Some(desk) = agents else {
-        println!("{}", agents_md::NOT_USED);
-        return;
-    };
-    let files = match desk.all().await {
-        Ok(files) => files,
-        Err(why) => {
-            println!("{why}");
-            return;
-        }
-    };
-    if files.is_empty() {
-        println!("{}", agents_md::NO_FILES);
+pub(super) async fn ask_about_files_again(agents: &Option<AgentsDesk>, skills: &Skills) {
+    let theirs = skills.of_project();
+    match agents {
+        None => println!("{}", agents_md::NOT_USED),
+        Some(desk) => match desk.all().await {
+            Err(why) => println!("{why}"),
+            Ok(files) if files.is_empty() && theirs.is_empty() => {
+                println!("{}", agents_md::NO_FILES);
+            }
+            Ok(files) => {
+                for (shown, file) in files {
+                    let said = question::ask_about_file(file).await;
+                    if let Some(note) = desk.answered(shown, said).await {
+                        println!("{note}");
+                    }
+                }
+            }
+        },
     }
-    for (shown, file) in files {
+    for (shown, file) in theirs {
         let said = question::ask_about_file(file).await;
-        if let Some(note) = desk.answered(shown, said).await {
+        if let Some(note) = skills.answered(shown, said).await {
             println!("{note}");
         }
     }

@@ -352,6 +352,8 @@ enum About {
     File {
         /// Whether an answer about it stands already.
         answered: bool,
+        /// Whether it is a skill the person started.
+        is_skill: bool,
     },
 }
 
@@ -1420,7 +1422,7 @@ impl Screen {
         let head = Line::plain("  ")
             .with(Tone::Busy, "?")
             .with(Tone::Plain, " ")
-            .with(Tone::Strong, AGENTS_FILE)
+            .with(Tone::Strong, question.called.clone())
             .with(Tone::Dim, format!("  {}", question.why));
         self.print(Block::Tool, head.clone(), 6);
         for place in &question.places {
@@ -1442,12 +1444,13 @@ impl Screen {
         self.asking.push_back(Asking {
             ticket,
             call: String::new(),
-            tool: AGENTS_FILE.to_string(),
+            tool: question.called.clone(),
             asked: now,
             typing,
             chosen: None,
             about: About::File {
                 answered: question.answered,
+                is_skill: question.is_skill,
             },
             opens,
             saying: false,
@@ -1505,8 +1508,9 @@ impl Screen {
         }
         self.let_go_of_whole(asking.ticket);
         let answer = match (choice, asking.about) {
-            (choice, About::File { answered }) => {
-                self.answer_about_file(asking.ticket, choice, answered, now);
+            (choice, About::File { answered, is_skill }) => {
+                let done = |said| agents_md::outcome(said, answered, is_skill);
+                self.answer_about_file(asking.ticket, choice, done, now);
                 return;
             }
             (Choice::Answer(answer), _) => answer,
@@ -1570,16 +1574,21 @@ impl Screen {
     }
 
     /// Answers a question about a project's instruction file.
-    fn answer_about_file(&mut self, ticket: u64, choice: Choice, answered: bool, now: Instant) {
+    fn answer_about_file(
+        &mut self,
+        ticket: u64,
+        choice: Choice,
+        done: impl Fn(Said) -> &'static str,
+        now: Instant,
+    ) {
         let (mark, tone, said) = match choice {
             Choice::Answer(Answer::No) => ("✗", Tone::Bad, Said::LeaveOut),
             Choice::Answer(_) => ("✓", Tone::Good, Said::Use),
             Choice::Later => ("○", Tone::Dim, Said::Later),
         };
-        let line = Line::plain("      ").with(tone, mark).with(
-            Tone::Dim,
-            format!(" {}", agents_md::outcome(said, answered)),
-        );
+        let line = Line::plain("      ")
+            .with(tone, mark)
+            .with(Tone::Dim, format!(" {}", done(said)));
         self.print(Block::Tool, line, 6);
         self.effects.push(Effect::SaidOfFile { ticket, said });
         self.next_question(now, false);
@@ -3053,9 +3062,6 @@ fn hang_of(line: &Line) -> usize {
     );
     (indent + if marked { 2 } else { 0 }).max(2)
 }
-
-/// The name every such file has.
-const AGENTS_FILE: &str = "AGENTS.md";
 
 /// The row that asks about a project's instruction file, with its keys.
 fn file_row(asking: &Asking, room: usize) -> Line {
@@ -5470,6 +5476,8 @@ mod tests {
         let all: Vec<String> = (0..lines).map(|n| format!("rule {n}")).collect();
         let text: Vec<String> = all.iter().take(20).cloned().collect();
         FileQuestion {
+            called: "AGENTS.md".to_string(),
+            is_skill: false,
             why: "from this project has instructions for the model",
             places: vec!["/work/AGENTS.md".to_string()],
             whole: (text != all).then_some(all),

@@ -252,6 +252,11 @@ const BELOW: &str = r#"# The CLI confines its file and shell tools to the direct
 # latest_release = false   # do not offer the tool that asks GitHub's public
 #                          # API for a project's latest release
 #
+# [skills]
+# paths = ["skills"]   # more folders with skills
+# folders = false      # chats do not read ~/.agents/skills and the project's
+#                      # .agents/skills
+#
 # [sandbox]
 # enabled = false      # run shell commands without the sandbox
 "#;

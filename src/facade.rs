@@ -177,7 +177,10 @@ pub(crate) struct ActonAIInner {
     /// When present, [`ActonAI::prompt`] and [`ActonAI::continue_with`]
     /// auto-register `list_skills` and `activate_skill` tools backed by this
     /// registry so skills are available without per-call wiring.
-    pub(crate) skills: Option<Arc<crate::skills::SkillRegistry>>,
+    pub(crate) skills: Option<crate::skills::Skills>,
+    /// Whether the application was given skill paths. The model is then
+    /// offered the skill tools whatever was in them.
+    pub(crate) skill_paths_given: bool,
     /// Shared sandbox factory used to wrap sandboxed builtin tool calls.
     ///
     /// `None` when no sandbox is configured; in that case sandboxed tools
@@ -1619,15 +1622,47 @@ impl ActonAI {
         self.inner.builtins.as_ref()
     }
 
-    /// Returns a reference to the loaded skill registry, if configured.
+    /// Returns the loaded skills as they are now, if any are configured.
     ///
     /// Populated when the builder was given
     /// [`with_skill_paths`](ActonAIBuilder::with_skill_paths) (or picked up
-    /// `[skills] paths = [...]` from a TOML config). Returns `None`
+    /// `[skills] paths = [...]` from a TOML config), or
+    /// [`skill_folders`](ActonAIBuilder::skill_folders). Returns `None`
     /// otherwise.
     #[must_use]
-    pub fn skills(&self) -> Option<&Arc<crate::skills::SkillRegistry>> {
-        self.inner.skills.as_ref()
+    pub fn skills(&self) -> Option<Arc<crate::skills::SkillRegistry>> {
+        self.inner.skills.as_ref().map(crate::skills::Skills::now)
+    }
+
+    /// The skills as they are now and as they change, with the person's
+    /// answers about those of a project. `None` as for
+    /// [`skills`](Self::skills).
+    #[must_use]
+    pub fn watch_skills(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<Arc<crate::skills::SkillRegistry>>> {
+        self.inner.skills.as_ref().map(crate::skills::Skills::watch)
+    }
+
+    /// Passes on what the person said about a skill of the project, which
+    /// they were shown with its text. The answer is kept, and holds until
+    /// the skill's file changes. The model is offered the skill from the
+    /// next turn on, or no longer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AnswerError`](crate::instructions::AnswerError) when no
+    /// skill of the project is what was shown, or when the answer could not
+    /// be written down. Nothing changes then.
+    pub async fn answer_about_skill(
+        &self,
+        shown: crate::agreements::FileShown,
+        answer: crate::agreements::Answer,
+    ) -> Result<(), crate::instructions::AnswerError> {
+        match &self.inner.skills {
+            Some(skills) => skills.answer(shown, answer).await,
+            None => Err(crate::instructions::AnswerError::NotAsShown),
+        }
     }
 
     /// Returns the default context window applied to every
@@ -2137,7 +2172,11 @@ impl ActonAI {
     /// turn — has the skill tools available without per-call wiring.
     #[inline]
     fn inject_skill_tools(&self, builder: PromptBuilder) -> PromptBuilder {
-        if let Some(registry) = &self.inner.skills {
+        // A registry with nothing in it is not worth two tools, unless the
+        // application asked for paths and finds out that way.
+        let registry = self.skills();
+        let registry = registry.filter(|now| !now.is_empty() || self.inner.skill_paths_given);
+        if let Some(registry) = &registry {
             use crate::tools::builtins::{ActivateSkillTool, ListSkillsTool};
             use crate::tools::ToolExecutorTrait;
             let list_tool = ListSkillsTool::new(Arc::clone(registry));
@@ -2186,7 +2225,9 @@ impl ActonAI {
         if self.inner.auto_builtins {
             names.extend(self.builtin_names());
         }
-        if self.inner.skills.is_some() {
+        let offered =
+            |skills: &crate::skills::Skills| self.inner.skill_paths_given || skills.may_have_any();
+        if self.inner.skills.as_ref().is_some_and(offered) {
             use crate::tools::builtins::{ActivateSkillTool, ListSkillsTool};
             names.push(ListSkillsTool::config().definition.name);
             names.push(ActivateSkillTool::config().definition.name);
@@ -2668,6 +2709,10 @@ pub struct ActonAIBuilder {
     /// [`with_skill_path`]. Loaded once in [`launch`](Self::launch) into a
     /// shared [`SkillRegistry`](crate::skills::SkillRegistry).
     skill_paths: Vec<PathBuf>,
+    /// The folders skills are read from by custom.
+    skill_folders: Option<crate::skills::SkillFolders>,
+    /// Whether the configuration says to read none of them.
+    no_skill_folders: bool,
     /// Framework-wide default for the agentic tool-call loop cap.
     ///
     /// `None` means "use whatever [`apply_config`](Self::apply_config) finds
@@ -4342,6 +4387,7 @@ impl ActonAIBuilder {
         // above). Builder-stage paths come first; config-stage paths append.
         if let Some(skills_cfg) = config.skills {
             self.skill_paths.extend(skills_cfg.paths);
+            self.no_skill_folders |= skills_cfg.folders == Some(false);
         }
 
         // Stash `[budget]` rather than converting it here: a `.budget(..)`
@@ -4860,6 +4906,19 @@ impl ActonAIBuilder {
     #[must_use]
     pub fn with_skill_paths(mut self, paths: &[PathBuf]) -> Self {
         self.skill_paths = paths.to_vec();
+        self
+    }
+
+    /// Reads skills from the folders where a person and a project keep them
+    /// by custom, besides the staged paths. Off unless called: what a run
+    /// does should not depend on whose machine it is on. A person's
+    /// `[skills] folders = false` wins over this.
+    ///
+    /// A project's skills wait for the person's word. See
+    /// [`SkillFolders`](crate::skills::SkillFolders).
+    #[must_use]
+    pub fn skill_folders(mut self, folders: crate::skills::SkillFolders) -> Self {
+        self.skill_folders = Some(folders);
         self
     }
 
@@ -5697,7 +5756,16 @@ impl ActonAIBuilder {
                     })?
             };
             tracing::info!(count = registry.len(), "skill registry loaded");
-            Some(Arc::new(registry))
+            Some(registry)
+        };
+        let skill_paths_given = skills.is_some();
+        let folders = self.skill_folders.take();
+        let skills = match folders.filter(|_| !self.no_skill_folders) {
+            Some(folders) => {
+                let given = skills.unwrap_or_default();
+                Some(folders.read_into(given, &mut runtime).await)
+            }
+            None => skills.map(crate::skills::Skills::fixed),
         };
 
         let budget_launch_notices: Vec<String> = budget
@@ -6087,6 +6155,7 @@ impl ActonAIBuilder {
                 builtins,
                 auto_builtins: self.auto_builtins,
                 skills,
+                skill_paths_given,
                 sandbox_factory,
                 sandbox_config,
                 workspace,
@@ -9273,7 +9342,8 @@ mod tests {
             .collect();
         let names: Vec<_> = failed.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names, ["malformed", "missing"]);
-        let skipped = ai.skills().expect("a path was given").skipped();
+        let skills = ai.skills().expect("a path was given");
+        let skipped = skills.skipped();
         assert_eq!(skipped.len(), 1);
         assert_eq!(skipped[0].path, gone);
 
@@ -9328,6 +9398,7 @@ mod tests {
         let config = crate::config::ActonAIConfig {
             skills: Some(crate::config::SkillsFileConfig {
                 paths: vec![toml_path.clone()],
+                folders: None,
             }),
             ..config
         };

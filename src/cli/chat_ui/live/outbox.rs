@@ -9,11 +9,12 @@ use std::sync::Arc;
 
 use acton_reactive::prelude::*;
 
+use super::super::agents_md::Said;
 use super::super::pictures;
 use super::super::skills::Skills;
 use super::super::slash::{self, SlashAction};
 use super::super::text::Line;
-use super::{refused, room_for_output, AboutPictures, Arrived, LiveScreen, Refused};
+use super::{refused, room_for_output, word_about, AboutPictures, Arrived, LiveScreen, Refused};
 use crate::input::Goes;
 use crate::session::chat::{Submit, Submitted};
 use crate::session::errand::Errand;
@@ -85,6 +86,19 @@ impl Way {
         if command.is_some_and(str::is_empty) {
             let why = "  Type the command after the !, as in !git status.";
             return self.say_why(None, Line::dim(why)).await;
+        }
+        // A skill of the project is read by the person before the model.
+        if let Some((shown, question)) = self.skills.waits(text.trim()) {
+            let called = question.called.clone();
+            let said = word_about(&self.screen, question).await;
+            if let Some(note) = self.skills.answered(shown, said).await {
+                let why = Line::dim(format!("  Not sent: {note}"));
+                return self.say_why(None, why).await;
+            }
+            if said != Said::Use {
+                let why = Line::dim(format!("  Not sent, because {called} is not used."));
+                return self.say_why(None, why).await;
+            }
         }
         let started = self.skills.started(text.trim());
         let is_message = started.is_some() || slash::parse(text.trim()) == SlashAction::NotSlash;

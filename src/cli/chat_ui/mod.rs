@@ -469,13 +469,26 @@ pub(crate) async fn run(
             continue;
         }
 
-        let started = skills.started(trimmed);
+        let waits = skills.waits(trimmed);
         let action = slash::parse(trimmed);
-        let asks = started.is_some()
+        let asks = waits.is_some()
+            || skills.started(trimmed).is_some()
             || matches!(
                 action,
                 slash::SlashAction::NotSlash | slash::SlashAction::Retry
             );
+        // A skill of the project is read by the person before the model.
+        if let Some((shown, question)) = waits.filter(|_| !stayed) {
+            let called = question.called.clone();
+            let said = question::ask_about_file(question).await;
+            let note = skills.answered(shown, said).await;
+            if note.is_some() || said != agents_md::Said::Use {
+                let why = note.unwrap_or_else(|| format!("{called} is not used"));
+                println!("{}(not sent: {why}){}", theme.dim_open, theme.dim_close);
+                continue;
+            }
+        }
+        let started = skills.started(trimmed);
         match action {
             // Typed before the person could read that the chat did not move.
             _ if stayed && asks => {
@@ -563,7 +576,7 @@ pub(crate) async fn run(
                  chatgpt` do the same from the shell.",
                 program = crate::cli::program_name()
             ),
-            slash::SlashAction::Agents => line::ask_about_files_again(&agents).await,
+            slash::SlashAction::Agents => line::ask_about_files_again(&agents, &skills).await,
             slash::SlashAction::TakesNothing(usage) => println!("{usage}"),
             slash::SlashAction::Exit => break Ok(()),
             slash::SlashAction::Retry if session.view().retry().is_none() => println!(
