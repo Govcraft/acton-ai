@@ -6,7 +6,7 @@ use super::pictures::looks_like_a_picture;
 use super::text::{mention_of, written};
 use acton_reactive::prelude::*;
 use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use url::Url;
 
 /// The longest paste that is looked at, in bytes. The paths of a hundred
@@ -214,10 +214,25 @@ fn words(text: &str) -> Option<Vec<String>> {
     Some(words)
 }
 
+/// Whether `path` is a full path on a disk of this computer, going by how it
+/// is written.
+///
+/// On Windows `\\host\share` names another computer. Only looking whether
+/// a file is there would contact it, and may offer it the person's sign-in.
+/// So a path there has to begin with the letter of a drive.
+fn is_on_this_computer(path: &Path) -> bool {
+    path.is_absolute()
+        && match path.components().next() {
+            Some(Component::Prefix(prefix)) => matches!(prefix.kind(), Prefix::Disk(_)),
+            _ => true,
+        }
+}
+
 /// Where the picture at `path` is, if there is one. How large it is, is
 /// looked at when it is sent, so that the person hears of it.
 fn picture_at(path: &Path) -> Option<PathBuf> {
-    if !path.is_absolute() || !looks_like_a_picture(path) {
+    // First of all, because looking at the path is what would reach out.
+    if !is_on_this_computer(path) || !looks_like_a_picture(path) {
         return None;
     }
     let file = path.canonicalize().ok()?;
@@ -235,6 +250,7 @@ fn picture_at(path: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
     fn read(text: &str, mentions: &[&str]) -> PasteRead {
@@ -362,6 +378,28 @@ mod tests {
                 expected,
                 "{pasted}"
             );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_to_another_computer_is_not_looked_at() {
+        for here in [r"C:\a b\c.png", "C:/a/c.png", "file:///C:/a/c.png"] {
+            assert!(is_on_this_computer(&path_of(here)), "{here}");
+        }
+        for elsewhere in [
+            r"\\host\share\a.png",
+            "//host/share/a.png",
+            "file://host/share/a.png",
+            r"\\?\UNC\host\share\a.png",
+            r"\\.\pipe\a.png",
+            r"\\?\C:\a.png",
+            // Not full paths.
+            r"\a\c.png",
+            r"C:a.png",
+            "/a.png",
+        ] {
+            assert!(!is_on_this_computer(&path_of(elsewhere)), "{elsewhere}");
         }
     }
 
