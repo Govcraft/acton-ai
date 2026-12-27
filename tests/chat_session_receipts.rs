@@ -7,12 +7,13 @@ use std::time::Duration;
 
 use acton_ai::memory::{InitMemoryStore, MemoryStore, PersistenceConfig};
 use acton_ai::prelude::*;
+use acton_ai::record::{KeepConversation, RecordsConfig, TurnRecords};
 use acton_ai::session::chat::{Submit, CLOSE_LIMIT};
 use acton_ai::session::note::{Cost, Dollars, Receipt, TokenCap};
 use acton_ai::session::open::OpenChat;
 use acton_ai::session::row::{Answer, Question, What};
 use acton_ai::session::sessions::{OpenSession, Session, Sessions};
-use mock_llm::{MockServer, Round};
+use mock_llm::{provider_toml, MockServer, Round};
 use tokio::time::timeout;
 
 /// Long enough for anything that is going to happen.
@@ -155,4 +156,56 @@ async fn a_runtime_that_counts_nothing_still_says_what_an_answer_used() {
     // The stand-in server is on this machine, and has no price.
     assert_eq!(took.bill.cost, Cost::NotShown);
     assert_eq!((took.cap, took.bill.spend), (None, None));
+}
+
+/// The turn began with one provider and the backup answered. Only the turn's
+/// record knows whose prices count.
+#[tokio::test]
+async fn an_answer_of_the_backup_costs_what_the_backup_takes() {
+    for is_recorded in [true, false] {
+        let down = MockServer::start(vec![Round::server_error()]).await;
+        let backup = MockServer::start(vec![Round::text("One.").with_usage(1_000, 100)]).await;
+        let config = format!(
+            "default_provider = \"{PROVIDER}\"\n{}failover = [\"backup\"]\n{}",
+            provider_toml(PROVIDER, &down, "large"),
+            provider_toml("backup", &backup, "small"),
+        );
+        let ai = ActonAI::builder()
+            .app_name("chat-session-receipts-backup")
+            .apply_config(acton_ai::config::from_str(&config).expect("it parses"))
+            .expect("it applies")
+            .pricing(PROVIDER, ModelPricing::from_dollars_per_mtok(30.0, 100.0))
+            .pricing("backup", ModelPricing::from_dollars_per_mtok(3.0, 10.0))
+            .launch()
+            .await
+            .expect("it launches");
+        let folder = tempfile::tempdir().expect("a folder");
+        let store = store(&ai, &folder).await;
+        let sessions = Sessions::start(&ai).await;
+
+        let records = TurnRecords::start(&ai, RecordsConfig::new(folder.path())).await;
+        let opened = OpenChat::named("main").or_create().ask(&store).await;
+        let opened = opened.expect("it opens");
+        let conversation = opened.conversation(&ai).build().await;
+        let keep = KeepConversation::new(conversation.id().clone(), folder.path()).in_memory();
+        records.ask(keep).await.expect("it is kept");
+        let mut session = OpenSession::new(&ai, &conversation).saved_as(&opened, &store);
+        if is_recorded {
+            session = session.with_records(&records);
+        }
+        let session = session.ask(&sessions).await.expect("the session starts");
+
+        let took = receipt(&answer(&session, "one").await);
+        let cost = if is_recorded {
+            Cost::Micros(4_000)
+        } else {
+            Cost::NotShown
+        };
+        assert_eq!(took.bill.cost, cost);
+        assert_eq!((took.input_tokens, took.output_tokens), (1_000, 100));
+
+        session.close(CLOSE_LIMIT).await;
+        let again = open(&ai, &store, &sessions).await;
+        assert_eq!(receipt(&last_answer(&again.view().rows)), took);
+    }
 }

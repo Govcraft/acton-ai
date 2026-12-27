@@ -1012,6 +1012,12 @@ fn from_the_turn(chat: &mut ManagedActor<Idle, ChatSession>) {
         let Some(mut ended) = ended.take_if(|ended| ended.turn == turn) else {
             return Reply::ready();
         };
+        if let (Some(receipt), Ok(recorded)) = (&mut ended.receipt, &result) {
+            let by = actor.model.carried.asked_of.as_ref();
+            let requests = &recorded.record.rounds;
+            let ai = &actor.model.setup().ai;
+            *receipt = took::from_the_record(ai, *receipt, by, requests);
+        }
         ended.record = Some(result);
         turn_ended(actor, ended).all()
     });
