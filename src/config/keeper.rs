@@ -511,7 +511,30 @@ struct Looked(Glance);
 struct FromFile {
     /// What was taken, when something was.
     announced: Option<Announced>,
-    told: ConfigReloaded,
+    read: FileRead,
+}
+
+/// The file was edited, and this is what it and the run say now.
+///
+/// Broadcast for every version that can be used, before the
+/// [`ConfigReloaded`] for the program: also for one that changes nothing
+/// for the run, such as an edit that is taken back. A list that shows
+/// what the next start will have goes by this. Holds no credential.
+#[acton_message]
+pub(crate) struct FileRead {
+    pub(crate) told: ConfigReloaded,
+    /// The configuration the run holds.
+    pub(crate) run: Arc<ActonAIConfig>,
+    /// The configuration the file holds, also as it is written there.
+    pub(crate) file: Arc<ActonAIConfig>,
+    pub(crate) written: Arc<toml::Table>,
+}
+
+impl ConfigReloaded {
+    /// Whether the edit did anything there is to tell of.
+    pub(crate) fn has_news(&self) -> bool {
+        !(self.taken.is_empty() && self.next_start.is_empty() && self.held.is_empty())
+    }
 }
 
 /// What a change was judged against: the keeper's own text by its
@@ -823,12 +846,16 @@ impl ConfigKeeper {
             let broker = actor.broker().clone();
             Reply::pending(async move {
                 match news {
-                    Ok(FromFile { announced, told }) => {
+                    Ok(FromFile { announced, read }) => {
                         if let Some(Announced { held, changed }) = announced {
                             broker.broadcast(held).await;
                             broker.broadcast(changed).await;
                         }
-                        broker.broadcast(told).await;
+                        let told = read.told.clone();
+                        broker.broadcast(read).await;
+                        if told.has_news() {
+                            broker.broadcast(told).await;
+                        }
                     }
                     Err(invalid) => broker.broadcast(invalid).await,
                 }
@@ -875,9 +902,9 @@ impl ConfigKeeper {
             Ok(Some(from_file)) => {
                 tracing::info!(
                     file = %path.display(),
-                    taken = from_file.told.taken.len(),
-                    next_start = from_file.told.next_start.len(),
-                    held = from_file.told.held.len(),
+                    taken = from_file.read.told.taken.len(),
+                    next_start = from_file.read.told.next_start.len(),
+                    held = from_file.read.told.held.len(),
                     "the configuration file was changed from outside"
                 );
                 Some(Ok(from_file))
@@ -967,16 +994,19 @@ impl ConfigKeeper {
         if let Some(following) = &mut self.following {
             following.known = now.to_string();
         }
-        if taken.is_empty() && next_start.is_empty() && loosens.is_empty() {
-            return Ok(None);
-        }
+        let config = |text: &str| Arc::new(crate::config::from_str(text).unwrap_or_default());
         Ok(Some(FromFile {
             announced,
-            told: ConfigReloaded {
-                revision: self.revision,
-                taken,
-                next_start,
-                held: loosens,
+            read: FileRead {
+                told: ConfigReloaded {
+                    revision: self.revision,
+                    taken,
+                    next_start,
+                    held: loosens,
+                },
+                run: config(&self.text),
+                file: config(now),
+                written: Arc::new(file),
             },
         }))
     }

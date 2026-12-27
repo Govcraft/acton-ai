@@ -219,6 +219,36 @@ impl Id {
     }
 }
 
+impl Sheet {
+    /// The row of the setting kept under `key`.
+    fn row(&self, key: &[String]) -> Option<&Entry> {
+        self.entries
+            .iter()
+            .find(|entry| entry.key.as_deref() == Some(key))
+    }
+
+    fn with_key(&mut self, key: &[String]) -> Option<&mut Entry> {
+        self.entries
+            .iter_mut()
+            .find(|entry| entry.key.as_deref() == Some(key))
+    }
+
+    /// Takes over from `fresh` what the file and the run say of prices
+    /// and caps, which later changes are checked against.
+    fn learn(&mut self, fresh: &propose::Context) {
+        let context = &mut self.context;
+        context.unpriced.clone_from(&fresh.unpriced);
+        context.allow_unpriced = fresh.allow_unpriced;
+        context.priced = fresh.priced;
+        context.capped = fresh.capped;
+        context.capped_here = fresh.capped_here;
+        context.saved_cap = fresh.saved_cap;
+        context.saved_token_cap = fresh.saved_token_cap;
+        context.saved_price = fresh.saved_price;
+        context.saved_approval.clone_from(&fresh.saved_approval);
+    }
+}
+
 /// How long a change is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Keep {

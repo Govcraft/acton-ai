@@ -683,7 +683,7 @@ impl What {
             },
             Self::SpendCap => value.map_or_else(
                 || "none".to_string(),
-                |value| amount(value).map_or_else(|| text(value), dollars),
+                |value| amount(value).map_or_else(|| text(value), exact_dollars),
             ),
             Self::TokenCap => value.map_or_else(|| "none".to_string(), tokens),
             Self::Window => value.map_or_else(|| "the model's own".to_string(), tokens),

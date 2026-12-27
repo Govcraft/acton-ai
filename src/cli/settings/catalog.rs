@@ -7,7 +7,7 @@ use super::{Choice, ConversationSettings, Entry, Group, Id, Kind, Sheet, Source,
 use crate::cli::overrides::Origins;
 use crate::cli::trust::SANDBOX_BY_DEFAULT;
 use crate::config::list::{self, Facts};
-pub(crate) use crate::config::list::{approval_shown, dollars, grouped, number};
+pub(crate) use crate::config::list::{approval_shown, exact_dollars, grouped, number};
 use crate::config::{
     ActonAIConfig, ApprovalMode, NamedProviderConfig, SettingEntry, SettingGroup, SettingKind,
     SettingSource, SettingWhen,
@@ -117,6 +117,40 @@ impl Relist {
             .filter_map(|ready| Some((ready.name.clone(), ready.window?.0)))
             .collect();
         running
+    }
+
+    /// The run's configuration changed to `run`. What the runtime follows
+    /// while it runs is taken from it. How the model is sampled is not:
+    /// a provider keeps what the chat was started with.
+    pub(crate) fn follow(&mut self, run: &ActonAIConfig) {
+        self.config.budget.clone_from(&run.budget);
+        self.config.context.clone_from(&run.context);
+        for (name, provider) in &mut self.config.providers {
+            if let Some(now) = run.providers.get(name) {
+                provider.pricing.clone_from(&now.pricing);
+                provider.context_window_tokens = now.context_window_tokens;
+            }
+        }
+    }
+
+    /// The list as `config` alone has it for `provider`: without this
+    /// chat's flags, its session, or what its runtime found out.
+    pub(crate) fn by_config(
+        &self,
+        config: &ActonAIConfig,
+        provider: &str,
+    ) -> Result<Sheet, crate::cli::error::CliError> {
+        sheet(
+            Launch {
+                config,
+                origins: &self.origins.without_overrides(),
+                provider_flag: Some(provider),
+                approval_flag: None,
+                flags: Flags::default(),
+                provider_from: self.provider_from,
+            },
+            None,
+        )
     }
 
     /// The list as it is with the chat on `provider`.
@@ -907,7 +941,7 @@ fn typed(value: &toml::Value) -> String {
     match value {
         toml::Value::String(text) => text.clone(),
         toml::Value::Boolean(on) => if *on { "on" } else { "off" }.to_string(),
-        toml::Value::Float(amount) => number(*amount),
+        toml::Value::Float(amount) => amount.to_string(),
         toml::Value::Table(_) => list::price_in(value)
             .map_or_else(String::new, |(input, output)| {
                 list::price_typed(input, output)
@@ -1351,8 +1385,9 @@ approval = "ask"
         assert_eq!(number(0.7), "0.7");
         assert_eq!(number(1.0), "1");
         assert_eq!(number(0.0), "0");
-        assert_eq!(dollars(5.0), "$5.00");
-        assert_eq!(dollars(1234.5), "$1,234.50");
+        assert_eq!(exact_dollars(5.0), "$5.00");
+        assert_eq!(exact_dollars(1234.5), "$1,234.50");
+        assert_eq!(exact_dollars(0.005), "$0.005");
         if let Some(home) = dirs::home_dir() {
             assert_eq!(
                 tilde(&home.join("code")),

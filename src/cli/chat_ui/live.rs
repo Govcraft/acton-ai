@@ -75,9 +75,11 @@ use super::{
     SettingsDesk, Turn,
 };
 use crate::cli::settings::keeper::{
-    Confirm, Look, Outcome, PersonSpoke, SettingChanged, SettingQuestion, Staffed, Withdraw,
+    Confirm, FileNews, Look, Outcome, PersonSpoke, SettingChanged, SettingQuestion, Staffed,
+    Withdraw,
 };
 use crate::cli::settings::Sheet;
+use crate::config::ConfigFileInvalid;
 
 /// How many signals from the screen the loop may have unread. One message
 /// is out at a time, so this only bounds repeated presses of a key.
@@ -613,6 +615,8 @@ pub(super) async fn run(
     screen.handle().subscribe::<PlanUpdated>().await;
     screen.handle().subscribe::<TurnLifecycle>().await;
     screen.handle().subscribe::<SettingChanged>().await;
+    screen.handle().subscribe::<FileNews>().await;
+    screen.handle().subscribe::<ConfigFileInvalid>().await;
 
     // From here the terminal belongs to the screen, and log lines written
     // to it would land in the middle of the rows it keeps.
@@ -867,6 +871,12 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             }
             return;
         }
+        if changed.in_effect && changed.key == "budget.total_usd" {
+            let cap = changed.value.as_deref().and_then(|cap| cap.parse().ok());
+            actor.model.screen.cap_changed(cap);
+            actor.model.settle();
+            return;
+        }
         if !(changed.in_effect && changed.key == "cli.approval") {
             return;
         }
@@ -876,6 +886,16 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         let safety = super::safety_summary(desk.sandboxed, mode, desk.allowlist);
         let short = super::safety_in_short(desk.sandboxed, mode, desk.allowlist);
         actor.model.screen.safety_changed(safety, short);
+        actor.model.settle();
+    });
+    screen.mutate_on_sync::<FileNews>(|actor, ctx| {
+        let lines = settings_view::file_lines(ctx.message());
+        actor.model.screen.say(lines);
+        actor.model.settle();
+    });
+    screen.mutate_on_sync::<ConfigFileInvalid>(|actor, ctx| {
+        let lines = settings_view::unusable_lines(ctx.message());
+        actor.model.screen.say(lines);
         actor.model.settle();
     });
     screen.mutate_on::<Close>(|actor, ctx| {
