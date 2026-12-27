@@ -90,9 +90,42 @@ impl SessionStatus {
     /// Whether requests can be made on a ChatGPT plan right now.
     #[must_use]
     pub fn can_use_plan(&self) -> bool {
-        self.account
-            .as_ref()
-            .is_some_and(|account| account.signed_in && account.plan_enabled)
+        self.plan_unavailable().is_none()
+    }
+
+    /// Why no request can be made on a ChatGPT plan right now, or `None`
+    /// when one can.
+    #[must_use]
+    pub fn plan_unavailable(&self) -> Option<PlanUnavailable> {
+        match &self.account {
+            None => Some(PlanUnavailable::NobodySignedIn),
+            Some(account) if !account.signed_in => Some(PlanUnavailable::SignInEnded),
+            Some(account) if !account.plan_enabled => Some(PlanUnavailable::NotIncluded),
+            Some(_) => None,
+        }
+    }
+}
+
+/// Why no request can be made on a ChatGPT plan. Signing in again is what
+/// helps in every case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PlanUnavailable {
+    /// Nobody has signed in on this machine for this app.
+    NobodySignedIn,
+    /// The sign-in ended, or the person signed out.
+    SignInEnded,
+    /// The sign-in does not include permission to use the plan.
+    NotIncluded,
+}
+
+impl std::fmt::Display for PlanUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NobodySignedIn => "nobody is signed in",
+            Self::SignInEnded => "the sign-in has ended or was signed out",
+            Self::NotIncluded => "the sign-in does not include permission to use the plan",
+        })
     }
 }
 

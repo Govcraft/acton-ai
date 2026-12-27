@@ -439,6 +439,7 @@ for row in chat.rows(&store).await?.iter() {
 - What the person added while the turn ran is in `answer.added`, with its place in the text.
 - A tool call that was refused says why in `tool.refused`, with the words the person gave.
 - The rows are data. How a stopped answer or a missing one is worded is up to you.
+- A front end that does not draw the whole chat again can show where it stopped: `session::row::last_exchange(&rows)` gives the last question with all that came after it, and how many questions and answers come before.
 
 ### What a turn's tools returned
 
@@ -509,7 +510,7 @@ if !added.is_empty() {
 
 A `FactStore` cleans project facts itself. Start it with `runtime.secret_source()`, which it asks before each write. A program without a runtime uses `SecretSource::from_config(&config)`.
 
-`acton-ai chat` saves this way. The file behind the Up key keeps what you typed as you typed it, like a shell's history, so a key you typed into the input box is in there. Only you can read the file.
+`acton-ai chat` saves this way. The file behind the Up key is cleaned the same way as you type, and only you can read it. While the chat is open, Up still brings back exactly what you typed. A line that an earlier version wrote stays as it is.
 
 ### Keep what a turn showed
 
@@ -1193,7 +1194,7 @@ let kept = tokio::task::spawn_blocking(move || {
 
 - **The checks** are held against the turn's own answer first. A turn that went wrong should miss one, and a check it passes would not have caught the mistake. Each `CheckFailure` is data to show in your own words.
 - **What stays behind:** the answer, the tool results, the system prompt and the configuration. People who never saw the record will read the dataset.
-- **Credentials** are replaced with `[redacted]` as the case is made. `MadeCase` counts them in `removed`, and in `generated` the values that could be an ID, a hash or a key and were kept. Private data is not recognised, so show the person the case before they share it.
+- **Credentials** are replaced with `[redacted]` as the case is made. A check or a name that holds one of the `secrets` you pass is refused (`CaseErrorKind::SecretInTheCheck`, `SecretInTheName`), and the error doesn't repeat it. `MadeCase` counts them in `removed`, and in `generated` the values that could be an ID, a hash or a key and were kept. Private data is not recognised, so show the person the case before they share it.
 - **What a test cannot repeat** is in `MadeCase` too: `images` the turn was sent, tools in `asks_first` that wait for a yes, and `origin.live_tools` whose answers change from day to day.
 - **`TakenId`** says what happens when the dataset has a case of that name: the new one gets a number after it, or nothing is kept.
 

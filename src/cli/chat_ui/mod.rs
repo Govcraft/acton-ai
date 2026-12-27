@@ -11,7 +11,7 @@ mod agents_md;
 mod ansi;
 pub mod banner;
 mod calling;
-mod composer;
+pub(crate) mod composer;
 mod context;
 mod editor;
 mod highlight;
@@ -54,6 +54,7 @@ use crate::messages::{
     PlanUpdated,
 };
 use crate::secrets::Secrets;
+use crate::session::row::{LastExchange, What};
 use crate::session::turn::{Attempt, Saved};
 use crate::types::{ConversationId, TurnId};
 
@@ -177,6 +178,8 @@ pub struct RunOptions<'a> {
     /// or long work is done, and its title says how the chat stands. Only
     /// the pinned chat does.
     pub notify: bool,
+    /// Where the chat stopped the last time, for one that is opened again.
+    pub last: Option<LastExchange>,
 }
 
 /// Where `/case` keeps cases, and how.
@@ -375,6 +378,7 @@ pub async fn run(
         memory,
         // It cannot tell when the person leaves.
         notify: _,
+        last,
     } = options;
 
     let theme = Theme::resolve();
@@ -525,11 +529,25 @@ pub async fn run(
         approvals.staff(&token_handle).await;
     }
 
-    let mut editor = editor::build(history_path.as_deref());
+    let earlier = history_path
+        .as_deref()
+        .map(composer::load_history)
+        .unwrap_or_default();
+    let mut editor = editor::build(earlier);
+    let writer = match history_path {
+        Some(file) => {
+            Some(crate::cli::typed::keep_in(&mut actor_runtime, file, ai.secret_source()).await)
+        }
+        None => None,
+    };
     let left_prompt = DefaultPrompt::new(
         DefaultPromptSegment::Basic(theme.user_prompt_label.clone()),
         DefaultPromptSegment::Empty,
     );
+
+    if let Some(last) = &last {
+        print_last(last, &theme);
+    }
 
     // Asked before anything is written, so that the first message goes out
     // with what the person decided.
@@ -596,6 +614,10 @@ pub async fn run(
         }
         if trimmed.is_empty() {
             continue;
+        }
+        if let Some(writer) = &writer {
+            let text = trimmed.to_string();
+            writer.send(crate::cli::typed::TypedJustNow { text }).await;
         }
 
         let turn_ctx = TurnContext {
@@ -702,6 +724,9 @@ pub async fn run(
     };
 
     let _ = token_handle.stop().await;
+    if let Some(writer) = writer {
+        let _ = writer.stop().await;
+    }
     result
 }
 
@@ -1187,6 +1212,23 @@ async fn flush_new_messages(
     .map_err(|e| ActonAIError::prompt_failed(format!("failed to save the turn: {e}")))?;
     *saved = after;
     Ok(())
+}
+
+/// Shows where a chat that is opened again stopped, a line to each.
+fn print_last(last: &LastExchange, theme: &Theme) {
+    let said = last.rows.iter().filter_map(|row| match &row.what {
+        What::Question(question) => Some(("you", &question.text)),
+        What::Answer(answer) => Some(("assistant", &answer.text)),
+        _ => None,
+    });
+    for (who, text) in said.filter(|(_, text)| !text.trim().is_empty()) {
+        println!(
+            "  {dim}{who}:{reset} {text}",
+            dim = theme.dim_open,
+            reset = theme.dim_close,
+            text = preview(&crate::approval::make_safe(text), 400),
+        );
+    }
 }
 
 fn print_history(messages: &[Message], theme: &Theme) {

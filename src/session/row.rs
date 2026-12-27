@@ -437,6 +437,40 @@ pub fn rows(said: &[Message], notes: &[Kept]) -> Arc<[Row]> {
         .collect()
 }
 
+/// The end of a chat, to show where it stopped. See [`last_exchange`].
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct LastExchange {
+    /// How many questions and answers come before it.
+    pub earlier: usize,
+    /// The last question and all that follows it: its answers, one for each
+    /// try, and what was noted or run since.
+    pub rows: Arc<[Row]>,
+}
+
+/// The last question of a chat with what came of it, for a front end that
+/// does not draw the whole chat when it is opened again. `None` when nothing
+/// was asked yet.
+#[must_use]
+pub fn last_exchange(rows: &[Row]) -> Option<LastExchange> {
+    let last = rows
+        .iter()
+        .rposition(|row| matches!(row.what, What::Question(_)))?;
+    let (before, since) = rows.split_at(last);
+    let earlier = before
+        .iter()
+        .filter(|row| match &row.what {
+            What::Question(_) => true,
+            What::Answer(answer) => !answer.text.trim().is_empty(),
+            _ => false,
+        })
+        .count();
+    Some(LastExchange {
+        earlier,
+        rows: since.into(),
+    })
+}
+
 /// For each question, whether it began a turn. One that did not was added
 /// while the turn before it ran, and counts among that turn's tries.
 fn asked_on_their_own(placed: &[Vec<Kept>]) -> Vec<bool> {

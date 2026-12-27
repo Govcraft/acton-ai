@@ -1,0 +1,869 @@
+//! What happens in an open chat, as rules that ask nobody anything.
+//!
+//! [`Rules::apply`] takes one [`Event`], changes what the rules hold and
+//! says with [`Effect`]s what has to be done about it. [`Rules::view`] is
+//! what a front end draws. There is no actor, clock or model here, so a
+//! test can play any order of events.
+//!
+//! One thing runs at a time, a turn or a command of the person's own. What
+//! is sent meanwhile waits in the queue. A turn or a command that is over is
+//! saved, and the next one starts when the store has answered. A save that
+//! fails never ends the chat: what is not saved is named in the view, and
+//! goes with the next save.
+
+use super::note::{AnsweredBy, Consent, Ending, Receipt, Returned, Tool};
+use super::row::{sources, Added, Answer, Command, Question, Row, RowId, What};
+use super::view::{Retry, RunningCommand, RunningTurn, Step, Unsaved, View};
+use crate::clock::EventTime;
+use crate::input::{Goes, MessageQueue, Waiting};
+use crate::policy::Refused;
+use crate::shell::command_in;
+use crate::types::TurnId;
+use serde_json::Value;
+use std::sync::Arc;
+
+/// Something that happened.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Event {
+    /// The person sent a question, or a command of their own: words that
+    /// begin with [`MARK`](crate::shell::MARK).
+    Submitted {
+        /// The row it will be, and its name while it waits.
+        row: RowId,
+        /// What they sent.
+        said: Question,
+        /// When it may go, should it have to wait. A command waits for the
+        /// end of the turn, whatever this says.
+        goes: Goes,
+        /// When.
+        at: EventTime,
+    },
+    /// The running turn has taken these messages in, which
+    /// [`Rules::hand_in`] gave it.
+    WentIn {
+        /// The turn.
+        turn: TurnId,
+        /// The messages.
+        rows: Vec<RowId>,
+    },
+    /// The person wants a message back that waits, to change or drop it.
+    TakenBack {
+        /// The message.
+        row: RowId,
+    },
+    /// The person sends the next message that waits, although the answer
+    /// before it failed.
+    NextSent {
+        /// When.
+        at: EventTime,
+    },
+    /// The person asked for another try at the last question.
+    Retried {
+        /// The row it will be, should it be asked as a question of its own.
+        row: RowId,
+        /// When.
+        at: EventTime,
+    },
+    /// The person asked to stop what runs. It stops nothing that began
+    /// later.
+    StopRequested {
+        /// The row the turn's answer, or the command, will be.
+        row: RowId,
+    },
+    /// What waits stays until it is let go: another model is about to take
+    /// over.
+    Paused,
+    /// The chat is about to go on behind another runtime. What waits stays,
+    /// and nothing that was sent before this is missing from it.
+    HandedOver,
+    /// What waits may go again.
+    Resumed {
+        /// When.
+        at: EventTime,
+    },
+    /// The model has taken a request of the turn.
+    RoundStarted {
+        /// The turn.
+        turn: TurnId,
+    },
+    /// The model wrote something.
+    Wrote {
+        /// The turn.
+        turn: TurnId,
+        /// What.
+        text: String,
+    },
+    /// The model called a tool.
+    ToolStarted {
+        /// The turn.
+        turn: TurnId,
+        /// The engine's name for the call.
+        call: String,
+        /// The tool.
+        name: String,
+        /// What it was called with.
+        arguments: Value,
+    },
+    /// A tool returned, failed, or was refused.
+    ToolEnded {
+        /// The turn.
+        turn: TurnId,
+        /// The engine's name for the call.
+        call: String,
+        /// What came of it.
+        returned: Returned,
+        /// Why it did not run, for one that was refused.
+        refused: Option<Refused>,
+    },
+    /// The turn is over.
+    TurnEnded {
+        /// The turn.
+        turn: TurnId,
+        /// How it went.
+        outcome: Outcome,
+        /// When.
+        at: EventTime,
+    },
+    /// Nothing of the turn runs any more, its tools included.
+    TurnSettled {
+        /// The turn.
+        turn: TurnId,
+    },
+    /// The person's own command is over.
+    CommandEnded {
+        /// The row it will be.
+        row: RowId,
+        /// What came of it.
+        ran: Command,
+        /// When.
+        at: EventTime,
+    },
+    /// The store holds what [`Effect::Save`] asked it to keep.
+    Saved {
+        /// The row that was named.
+        row: RowId,
+        /// When.
+        at: EventTime,
+    },
+    /// The store refused it, or did not answer in time.
+    NotSaved {
+        /// The row that was named.
+        row: RowId,
+        /// Why.
+        why: Arc<str>,
+        /// When.
+        at: EventTime,
+    },
+    /// The person wants to begin again under the same name.
+    ClearRequested,
+    /// The chat is to be closed.
+    CloseRequested,
+    /// Closing has taken as long as it may. The chat closes with whatever
+    /// still runs, and with what is not saved named in the view.
+    CloseOverdue,
+    /// Whoever carries these rules out has started, with the chat as
+    /// [`Rules::resumed`] gave it. What was not saved is saved now, unless
+    /// something has to end first.
+    Started,
+}
+
+/// How a turn went.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Outcome {
+    /// How it ended.
+    pub ending: Ending,
+    /// Why, for one that failed.
+    pub why: Option<Arc<str>>,
+    /// The whole answer, of a turn that has one.
+    pub text: Option<Arc<str>>,
+    /// What answered, and where the turn was sent for it.
+    pub answered_by: Option<Arc<AnsweredBy>>,
+    /// What it took, for one that ran to its end.
+    pub receipt: Option<Receipt>,
+}
+
+impl Outcome {
+    /// The model answered with `text`.
+    #[must_use]
+    pub fn answered(text: impl Into<Arc<str>>) -> Self {
+        Self {
+            ending: Ending::Complete,
+            text: Some(text.into()),
+            ..Self::default()
+        }
+    }
+
+    /// The person stopped it.
+    #[must_use]
+    pub fn stopped() -> Self {
+        Self {
+            ending: Ending::Stopped,
+            ..Self::default()
+        }
+    }
+
+    /// It failed, for this reason.
+    #[must_use]
+    pub fn failed(why: impl Into<Arc<str>>) -> Self {
+        Self {
+            ending: Ending::Failed,
+            why: Some(why.into()),
+            ..Self::default()
+        }
+    }
+}
+
+/// Something that has to be done.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Effect {
+    /// Put a question to the model.
+    Ask {
+        /// The turn it is.
+        turn: TurnId,
+        /// The question.
+        said: Question,
+        /// Whether it stands in the conversation already and had no answer.
+        again: bool,
+    },
+    /// Stop the turn. Its end follows as [`Event::TurnEnded`].
+    CancelTurn {
+        /// The turn.
+        turn: TurnId,
+    },
+    /// Run a command as the person.
+    RunCommand {
+        /// The row it will be.
+        row: RowId,
+        /// The command.
+        command: Arc<str>,
+    },
+    /// Stop that command. Its end follows as [`Event::CommandEnded`].
+    StopCommand {
+        /// The row it will be.
+        row: RowId,
+    },
+    /// Save what this turn or command left, and answer with
+    /// [`Event::Saved`] or [`Event::NotSaved`]. One is asked for at a time,
+    /// the oldest first.
+    Save {
+        /// The row of the answer or the command.
+        row: RowId,
+    },
+    /// Begin the conversation again, with nothing in it.
+    Clear,
+    /// What was sent is not taken.
+    Refused {
+        /// The row it would have been.
+        row: RowId,
+        /// Why.
+        because: Refusal,
+    },
+    /// The chat is not cleared: something runs, waits or is being saved.
+    NotCleared,
+    /// Nothing runs any more and the last save is answered, so the session
+    /// can let go of the chat. Said once.
+    Close,
+}
+
+/// Why something that was sent is not taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Refusal {
+    /// There was nothing in it.
+    Empty,
+    /// The chat is closing.
+    Closing,
+}
+
+/// An open chat, by its rules. See the [module documentation](self).
+#[derive(Clone, Debug, Default)]
+pub struct Rules {
+    rows: Arc<[Row]>,
+    running: Option<Running>,
+    queue: MessageQueue<RowId>,
+    /// Whether there is no store to save to.
+    unstored: bool,
+    /// Whether nothing the person sends is a command.
+    questions_only: bool,
+    unsaved: Unsaved,
+    /// The first of the unsaved, while the store is asked to keep it.
+    saving: Option<RowId>,
+    /// The turns that are over and may have a tool that still lets go.
+    settling: Vec<TurnId>,
+    closing: Closing,
+}
+
+/// What runs.
+#[derive(Clone, Debug)]
+enum Running {
+    Turn(LiveTurn),
+    Command(RunningCommand),
+}
+
+/// How far a chat is with closing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Closing {
+    #[default]
+    Open,
+    /// Asked for. Something still runs or is being saved.
+    Asked,
+    /// [`Effect::Close`] was given out.
+    Done,
+}
+
+/// The turn that runs.
+#[derive(Clone, Debug)]
+struct LiveTurn {
+    row: RowId,
+    turn: TurnId,
+    text: String,
+    tools: Vec<Arc<Tool>>,
+    added: Vec<Added>,
+    step: Step,
+    since: EventTime,
+}
+
+impl LiveTurn {
+    /// The call the engine names `call` that has not returned. A model
+    /// server may use a name again in a later round, so the newest counts.
+    fn calling(&mut self, call: &str) -> Option<&mut Tool> {
+        self.tools
+            .iter_mut()
+            .rev()
+            .find(|tool| tool.call == call && tool.result.is_none())
+            .map(Arc::make_mut)
+    }
+
+    fn wrote(&mut self, text: &str) {
+        self.text.push_str(text);
+        self.step = Step::Answering;
+        // The model writes nothing while it waits for its tools, so words
+        // that arrive while a call runs were written before it, and the
+        // call belongs behind them.
+        let end = self.text.len();
+        for tool in &mut self.tools {
+            if tool.result.is_none() {
+                Arc::make_mut(tool).at = end;
+            }
+        }
+    }
+
+    /// What it is doing, as a front end shows it.
+    fn step(&self) -> Step {
+        let works = self.tools.iter().any(|tool| tool.result.is_none());
+        match self.step {
+            Step::Stopping => Step::Stopping,
+            _ if works => Step::Working,
+            step => step,
+        }
+    }
+
+    fn view(&self) -> RunningTurn {
+        RunningTurn {
+            row: self.row.clone(),
+            turn: self.turn.clone(),
+            text: Arc::from(self.text.as_str()),
+            tools: self.tools.iter().cloned().collect(),
+            added: Arc::from(self.added.as_slice()),
+            step: self.step(),
+            since: self.since,
+        }
+    }
+
+    /// The answer the turn leaves.
+    fn ended(self, outcome: Outcome) -> (RowId, Answer) {
+        let tools: Arc<[Tool]> = self.tools.into_iter().map(Arc::unwrap_or_clone).collect();
+        // Each call says where in the text it was made as the text arrived,
+        // so an answer with calls keeps that text.
+        let text = match outcome.text {
+            // Where a message went in is a place in that text too.
+            Some(whole) if tools.is_empty() || self.text.is_empty() => whole,
+            _ => Arc::from(self.text),
+        };
+        let answer = Answer {
+            text,
+            ending: outcome.ending,
+            why: outcome.why,
+            sources: Arc::new(sources(&tools)),
+            tools,
+            added: Arc::from(self.added),
+            answered_by: outcome.answered_by,
+            receipt: outcome.receipt,
+            turn: Some(self.turn),
+            ..Answer::default()
+        };
+        (self.row, answer)
+    }
+}
+
+impl Rules {
+    /// A chat with these rows in it, all of them saved.
+    #[must_use]
+    pub fn new(rows: Arc<[Row]>) -> Self {
+        Self {
+            rows,
+            ..Self::default()
+        }
+    }
+
+    /// The same chat, with no store to save it to.
+    #[must_use]
+    pub const fn unstored(mut self) -> Self {
+        self.unstored = true;
+        self
+    }
+
+    /// The same chat, for a front end whose person can run no commands.
+    /// Whatever is sent is a question, also when it begins with
+    /// [`MARK`](crate::shell::MARK).
+    #[must_use]
+    pub const fn questions_only(mut self) -> Self {
+        self.questions_only = true;
+        self
+    }
+
+    /// A chat as `view` last showed it, for whoever carries on with it.
+    ///
+    /// What ran is shown as stopping: whoever carries on has to stop it, and
+    /// say so with [`Event::TurnEnded`] or [`Event::CommandEnded`].
+    #[must_use]
+    pub fn resumed(view: View) -> Self {
+        let turn = view.turn.map(|turn| {
+            Running::Turn(LiveTurn {
+                row: turn.row,
+                turn: turn.turn,
+                text: turn.text.to_string(),
+                tools: turn.tools.to_vec(),
+                added: turn.added.to_vec(),
+                step: Step::Stopping,
+                since: turn.since,
+            })
+        });
+        let command = view.command.map(|command| {
+            Running::Command(RunningCommand {
+                stopping: true,
+                ..command
+            })
+        });
+        Self {
+            rows: view.rows,
+            running: turn.or(command),
+            queue: view.queue,
+            unsaved: view.unsaved,
+            closing: if view.closing {
+                Closing::Asked
+            } else {
+                Closing::Open
+            },
+            ..Self::default()
+        }
+    }
+
+    /// The same chat, with these messages waiting. They go with
+    /// [`Event::Resumed`], or [`Event::NextSent`] when they are held.
+    #[must_use]
+    pub fn queueing(mut self, queue: MessageQueue<RowId>) -> Self {
+        self.queue = queue;
+        self
+    }
+
+    /// What the turn that runs is doing, as [`Self::view`] shows it. `None`
+    /// when none runs.
+    #[must_use]
+    pub fn step(&self) -> Option<Step> {
+        match &self.running {
+            Some(Running::Turn(live)) => Some(live.step()),
+            _ => None,
+        }
+    }
+
+    /// What a front end draws.
+    #[must_use]
+    pub fn view(&self) -> View {
+        let (turn, command) = match &self.running {
+            Some(Running::Turn(live)) => (Some(live.view()), None),
+            Some(Running::Command(command)) => (None, Some(command.clone())),
+            None => (None, None),
+        };
+        View {
+            rows: Arc::clone(&self.rows),
+            turn,
+            command,
+            queue: self.queue.clone(),
+            unsaved: self.unsaved.clone(),
+            closing: self.closing != Closing::Open,
+        }
+    }
+
+    /// What the turn may take in now, which has asked for it between two of
+    /// its requests. Nothing for a turn that is not the one at hand, or that
+    /// the person has asked to stop.
+    ///
+    /// The messages wait on until [`Event::WentIn`] says that they are in.
+    /// Those that are not when the turn ends go after it.
+    pub fn hand_in(&mut self, turn: &TurnId) -> Vec<Waiting<RowId>> {
+        if self.at_work(turn).is_none() {
+            return Vec::new();
+        }
+        self.queue.hand_in()
+    }
+
+    /// Takes one event and says what has to be done about it, in order.
+    ///
+    /// An event about a turn, a command or a save that is not the one at
+    /// hand changes nothing.
+    pub fn apply(&mut self, event: Event) -> Vec<Effect> {
+        let mut effects = self.changed_by(event);
+        effects.extend(self.closed());
+        effects
+    }
+
+    fn changed_by(&mut self, event: Event) -> Vec<Effect> {
+        match event {
+            Event::Submitted {
+                row,
+                said,
+                goes,
+                at,
+            } => return self.submitted(row, said, goes, at),
+            Event::WentIn { turn, rows } => {
+                if self.live(&turn).is_some() {
+                    let gone = self.queue.went_in(&rows);
+                    if let Some(live) = self.live(&turn) {
+                        let at = live.text.len();
+                        live.added.extend(gone.into_iter().map(|said| {
+                            Added::new(Question::new(said.text).with_images(said.images), at)
+                        }));
+                    }
+                }
+            }
+            Event::TakenBack { row } => {
+                self.queue.take_back(&row);
+            }
+            Event::NextSent { at } => {
+                if !self.is_busy() {
+                    let next = self.queue.send_next();
+                    return self.send_waiting(next, at);
+                }
+            }
+            Event::Retried { row, at } => return self.retried(row, at),
+            Event::StopRequested { row } => return self.stop(Some(&row)),
+            Event::Paused => self.queue.pause(),
+            Event::HandedOver => self.queue.hand_over(),
+            Event::Resumed { at } => {
+                self.queue.resume();
+                return self.go_on(at);
+            }
+            Event::RoundStarted { turn } => {
+                if let Some(live) = self.at_work(&turn) {
+                    live.step = Step::Thinking;
+                }
+            }
+            Event::Wrote { turn, text } => {
+                if let Some(live) = self.at_work(&turn) {
+                    live.wrote(&text);
+                }
+            }
+            Event::ToolStarted {
+                turn,
+                call,
+                name,
+                arguments,
+            } => {
+                if let Some(live) = self.live(&turn) {
+                    let mut tool = Tool::new(call, name, arguments, Consent::NotAsked);
+                    tool.at = live.text.len();
+                    live.tools.push(Arc::new(tool));
+                }
+            }
+            Event::ToolEnded {
+                turn,
+                call,
+                returned,
+                refused,
+            } => {
+                if let Some(tool) = self.live(&turn).and_then(|live| live.calling(&call)) {
+                    tool.result = Some(returned);
+                    if let Some(why) = refused {
+                        *tool = tool.clone().refused(why);
+                    }
+                }
+            }
+            Event::TurnEnded { turn, outcome, at } => return self.turn_ended(&turn, outcome, at),
+            Event::TurnSettled { turn } => self.settling.retain(|settling| *settling != turn),
+            Event::CommandEnded { row, mut ran, at } => {
+                let ours = |running: &mut Running| matches!(running, Running::Command(command) if command.row == row);
+                if let Some(Running::Command(command)) = self.running.take_if(ours) {
+                    let took = at.as_utc() - command.since.as_utc();
+                    ran.took = ran.took.or_else(|| took.to_std().ok());
+                    self.push(Row::named(row.clone(), What::Command(ran)));
+                    return self.keep(row, at);
+                }
+            }
+            Event::Saved { row, at } => {
+                if self.saving.take_if(|saving| *saving == row).is_some() {
+                    self.unsaved.rows = self.unsaved.rows.iter().skip(1).cloned().collect();
+                    self.unsaved.why = None;
+                    let next = self.save_next();
+                    return if next.is_empty() {
+                        self.go_on(at)
+                    } else {
+                        next
+                    };
+                }
+            }
+            Event::NotSaved { row, why, at } => {
+                if self.saving.take_if(|saving| *saving == row).is_some() {
+                    self.unsaved.why = Some(why);
+                    return self.go_on(at);
+                }
+            }
+            Event::ClearRequested => return self.cleared(),
+            Event::CloseRequested => {
+                if self.closing == Closing::Open {
+                    self.closing = Closing::Asked;
+                    let mut effects = self.stop(None);
+                    if self.running.is_none() && self.saving.is_none() {
+                        // What an earlier save could not keep gets a last
+                        // try.
+                        effects.extend(self.save_next());
+                    }
+                    return effects;
+                }
+            }
+            Event::CloseOverdue => {
+                if self.closing == Closing::Asked {
+                    self.closing = Closing::Done;
+                    return vec![Effect::Close];
+                }
+            }
+            Event::Started => {
+                if !self.is_busy() {
+                    return self.save_next();
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    /// The turn that runs, if it is this one.
+    fn live(&mut self, turn: &TurnId) -> Option<&mut LiveTurn> {
+        match &mut self.running {
+            Some(Running::Turn(live)) if live.turn == *turn => Some(live),
+            _ => None,
+        }
+    }
+
+    /// The same, unless the person asked to stop it. What the model writes
+    /// after that is not part of the answer.
+    fn at_work(&mut self, turn: &TurnId) -> Option<&mut LiveTurn> {
+        self.live(turn).filter(|live| live.step != Step::Stopping)
+    }
+
+    /// Whether something has to end before the next thing starts.
+    const fn is_busy(&self) -> bool {
+        self.running.is_some() || self.saving.is_some()
+    }
+
+    fn submitted(
+        &mut self,
+        row: RowId,
+        mut said: Question,
+        goes: Goes,
+        at: EventTime,
+    ) -> Vec<Effect> {
+        said.text = Arc::from(said.text.trim());
+        let nothing = said.text.is_empty() || self.command_in(&said.text) == Some("");
+        let because = if self.closing != Closing::Open {
+            Refusal::Closing
+        } else if nothing && said.images.is_empty() {
+            Refusal::Empty
+        } else {
+            // What was sent before goes first, so nothing overtakes a
+            // message that waits for its save or for another model.
+            if self.is_busy() || self.queue.is_paused() {
+                let is_command = self.command_in(&said.text).is_some() && said.images.is_empty();
+                let goes = if is_command { Goes::AfterTheTurn } else { goes };
+                let waiting = Waiting::new(row, said.text)
+                    .with_images(said.images)
+                    .going(goes);
+                self.queue.push(waiting);
+                return Vec::new();
+            }
+            return self.send(row, said, at);
+        };
+        vec![Effect::Refused { row, because }]
+    }
+
+    /// The command in what the person wrote, when it is one.
+    fn command_in<'a>(&self, entered: &'a str) -> Option<&'a str> {
+        command_in(entered).filter(|_| !self.questions_only)
+    }
+
+    /// Sends what the person wrote.
+    ///
+    /// This is the one place a command is looked for. Nothing that is read
+    /// back from a saved chat gets here.
+    fn send(&mut self, row: RowId, said: Question, at: EventTime) -> Vec<Effect> {
+        match self.command_in(&said.text) {
+            Some(command) if said.images.is_empty() => {
+                let command: Arc<str> = Arc::from(command);
+                self.running = Some(Running::Command(RunningCommand {
+                    row: row.clone(),
+                    command: Arc::clone(&command),
+                    stopping: false,
+                    since: at,
+                }));
+                vec![Effect::RunCommand { row, command }]
+            }
+            _ => self.ask(row, said, at),
+        }
+    }
+
+    /// Puts a question to the model, whatever it begins with.
+    fn ask(&mut self, row: RowId, said: Question, at: EventTime) -> Vec<Effect> {
+        self.push(Row::named(row, What::Question(said.clone())));
+        self.begin(said, false, at)
+    }
+
+    fn begin(&mut self, said: Question, again: bool, at: EventTime) -> Vec<Effect> {
+        let turn = TurnId::new();
+        self.running = Some(Running::Turn(LiveTurn {
+            row: RowId::new(),
+            turn: turn.clone(),
+            text: String::new(),
+            tools: Vec::new(),
+            added: Vec::new(),
+            step: Step::Sending,
+            since: at,
+        }));
+        vec![Effect::Ask { turn, said, again }]
+    }
+
+    /// Another try at the last question.
+    ///
+    /// One that was answered is asked once more. One that was not stays
+    /// where it is, and so does what the earlier try left: a file it wrote
+    /// is written, whatever this one does. Only a row that says no answer is
+    /// on record makes way.
+    fn retried(&mut self, row: RowId, at: EventTime) -> Vec<Effect> {
+        if self.is_busy() || self.closing != Closing::Open {
+            return Vec::new();
+        }
+        let asked = self.rows.iter().rev().find_map(|row| match &row.what {
+            What::Question(asked) => Some(asked.clone()),
+            _ => None,
+        });
+        let (Some(asked), Some(retry)) = (asked, Retry::of(&self.rows)) else {
+            return Vec::new();
+        };
+        if retry == Retry::AskAgain {
+            return self.ask(row, asked, at);
+        }
+        if let Some((last, before)) = self.rows.split_last() {
+            if matches!(&last.what, What::Answer(answer) if **answer == Answer::default()) {
+                self.rows = Arc::from(before);
+            }
+        }
+        self.begin(asked, true, at)
+    }
+
+    /// Stops what runs, if it is this one. `None` is whatever runs.
+    fn stop(&mut self, named: Option<&RowId>) -> Vec<Effect> {
+        let meant = |row: &RowId| named.is_none_or(|named| named == row);
+        match &mut self.running {
+            Some(Running::Turn(live)) if meant(&live.row) && live.step != Step::Stopping => {
+                live.step = Step::Stopping;
+                vec![Effect::CancelTurn {
+                    turn: live.turn.clone(),
+                }]
+            }
+            Some(Running::Command(command)) if meant(&command.row) && !command.stopping => {
+                command.stopping = true;
+                vec![Effect::StopCommand {
+                    row: command.row.clone(),
+                }]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn turn_ended(&mut self, turn: &TurnId, outcome: Outcome, at: EventTime) -> Vec<Effect> {
+        let ours =
+            |running: &mut Running| matches!(running, Running::Turn(live) if live.turn == *turn);
+        let Some(Running::Turn(live)) = self.running.take_if(ours) else {
+            return Vec::new();
+        };
+        self.settling.push(turn.clone());
+        self.queue.answered(outcome.ending == Ending::Failed);
+        let (row, answer) = live.ended(outcome);
+        self.push(Row::named(row.clone(), What::Answer(Arc::new(answer))));
+        self.keep(row, at)
+    }
+
+    /// Has what this row is about saved, after everything older that is
+    /// not. With no store, what waits goes at once.
+    fn keep(&mut self, row: RowId, at: EventTime) -> Vec<Effect> {
+        if self.unstored {
+            return self.go_on(at);
+        }
+        self.unsaved.rows = self.unsaved.rows.iter().cloned().chain([row]).collect();
+        self.save_next()
+    }
+
+    fn save_next(&mut self) -> Vec<Effect> {
+        self.saving = self.unsaved.rows.first().cloned();
+        self.saving
+            .clone()
+            .map(|row| Effect::Save { row })
+            .into_iter()
+            .collect()
+    }
+
+    /// Sends the next message that waits, if nothing runs and it may go.
+    fn go_on(&mut self, at: EventTime) -> Vec<Effect> {
+        if self.is_busy() || self.closing != Closing::Open {
+            return Vec::new();
+        }
+        let next = self.queue.pop();
+        self.send_waiting(next, at)
+    }
+
+    fn send_waiting(&mut self, next: Option<Waiting<RowId>>, at: EventTime) -> Vec<Effect> {
+        next.map_or_else(Vec::new, |next| {
+            let said = Question::new(next.text).with_images(next.images);
+            self.send(next.id, said, at)
+        })
+    }
+
+    fn cleared(&mut self) -> Vec<Effect> {
+        let at_rest = !self.is_busy() && self.queue.is_empty() && self.closing == Closing::Open;
+        if !at_rest {
+            return vec![Effect::NotCleared];
+        }
+        // What is not saved yet still is to be: the store keeps what was said
+        // before.
+        self.rows = Arc::default();
+        vec![Effect::Clear]
+    }
+
+    /// Says once that a chat which is closing is at rest.
+    fn closed(&mut self) -> Option<Effect> {
+        let at_rest = !self.is_busy() && self.settling.is_empty();
+        if self.closing != Closing::Asked || !at_rest {
+            return None;
+        }
+        self.closing = Closing::Done;
+        Some(Effect::Close)
+    }
+
+    fn push(&mut self, row: Row) {
+        self.rows = self.rows.iter().cloned().chain([row]).collect();
+    }
+}
+
+#[cfg(test)]
+mod tests;

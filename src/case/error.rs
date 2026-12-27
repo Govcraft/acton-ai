@@ -56,6 +56,13 @@ pub enum CaseErrorKind {
     },
     /// The case has an earlier conversation and no input to go on with.
     HistoryWithoutInput,
+    /// The checks hold a key or a sign-in token. Taking it out would leave
+    /// a check of something else, so the case is not made. The value is not
+    /// repeated here.
+    SecretInTheCheck,
+    /// The name of the case holds a key or a sign-in token. The value is
+    /// not repeated here.
+    SecretInTheName,
     /// The person said something to the model while the turn ran. A case is
     /// one message and what the answer to it must be, and in another run
     /// the model would be at another point when it hears the rest.
@@ -122,6 +129,14 @@ impl fmt::Display for CaseErrorKind {
             Self::IdTaken { id } => write!(f, "the id '{id}' is used twice"),
             Self::HistoryWithoutInput => f.write_str(
                 "a case with history needs an input, the message the conversation goes on with",
+            ),
+            Self::SecretInTheCheck => f.write_str(
+                "its check holds one of your keys or sign-in tokens, and a dataset is shared; \
+                 check for something else",
+            ),
+            Self::SecretInTheName => f.write_str(
+                "its name holds one of your keys or sign-in tokens, and a dataset is shared; \
+                 give it another",
             ),
             Self::SaidWhileItRan => f.write_str(
                 "a message was sent to the model while it worked, and in another run the model \
