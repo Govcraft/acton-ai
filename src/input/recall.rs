@@ -1,5 +1,8 @@
 //! Going back through the messages the person sent earlier.
 
+use crate::session::row::{Row, What};
+use crate::shell::MARK;
+
 /// Where the person is among their earlier messages.
 ///
 /// It is the way through the list a shell has behind its Up key: the
@@ -63,6 +66,24 @@ pub fn sent_list<T: AsRef<str>>(sent: impl IntoIterator<Item = T>) -> Vec<T> {
     list
 }
 
+/// What the person sent in the rows of a chat, the oldest first, the way
+/// they would type it: their questions, the commands they ran, with the
+/// [mark](crate::shell::MARK) in front, and what they added while the model
+/// worked. One that is only an image has nothing to type.
+#[must_use]
+pub fn sent_in(rows: &[Row]) -> Vec<String> {
+    let sent = rows.iter().flat_map(|row| match &row.what {
+        What::Question(question) => vec![question.text.to_string()],
+        What::Command(command) => vec![format!("{MARK}{}", command.command)],
+        What::Answer(answer) => {
+            let added = answer.added.iter();
+            added.map(|added| added.said.text.to_string()).collect()
+        }
+        What::MemoryChanged(_) | What::Noted(_) => Vec::new(),
+    });
+    sent.filter(|text| !text.trim().is_empty()).collect()
+}
+
 /// Adds the message that was sent last to such a list, unless it is the
 /// one before it once more.
 pub fn add_sent<T: AsRef<str>>(list: &mut Vec<T>, text: T) {
@@ -74,6 +95,9 @@ pub fn add_sent<T: AsRef<str>>(list: &mut Vec<T>, text: T) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::row::{Added, Answer, Command, Question};
+    use crate::shell::{Ending, RanCommand};
+    use std::sync::Arc;
 
     fn sent(texts: &[&str]) -> Vec<String> {
         sent_list(texts.iter().map(ToString::to_string))
@@ -129,5 +153,26 @@ mod tests {
         let all: Vec<&str> = all.iter().map(String::as_str).collect();
 
         assert_eq!(all, ["ls", "pwd", "ls"]);
+    }
+
+    #[test]
+    fn what_was_sent_in_a_chat_reads_as_it_was_typed() {
+        let question = |text: &str| Row::new(What::Question(Question::new(text)));
+        let ran = RanCommand {
+            command: "cargo test".to_string(),
+            printed: String::new(),
+            ending: Some(Ending::Exited(Some(0))),
+        };
+        let mut answer = Answer::complete("done");
+        answer.added = Arc::from([Added::new(Question::new("no tabs"), 0)]);
+        let rows = [
+            question("build it"),
+            Row::new(What::Answer(Arc::new(answer))),
+            Row::new(What::Command(Command::from(&ran))),
+            // Only a picture.
+            question(" "),
+            Row::new(What::Noted(Arc::from("a note"))),
+        ];
+        assert_eq!(sent_in(&rows), ["build it", "no tabs", "!cargo test"]);
     }
 }

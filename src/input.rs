@@ -26,8 +26,8 @@ pub(crate) mod typed;
 mod visible;
 
 pub use queue::{Goes, MessageQueue, Waiting};
-pub use recall::{add_sent, sent_list, Recall};
-pub use search::{Found, Search};
+pub use recall::{add_sent, sent_in, sent_list, Recall};
+pub use search::{chats_searched, Found, Search, Searchable, CHATS_SEARCHED};
 pub use typed::{
     KeepTyped, OpenTyped, ReadTyped, TypedError, TypedErrorKind, TypedKept, TypedMessages,
     TypedOpened, TypedRead, TypedRemoved, TYPED_BROUGHT_BACK,

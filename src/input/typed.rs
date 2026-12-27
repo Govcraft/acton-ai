@@ -24,6 +24,12 @@ const LINE_BREAK: &str = "<\\n>";
 
 /// Asks for what was typed in a conversation, and makes its file ready for
 /// more. Answered with [`TypedOpened`].
+///
+/// A conversation with no messages of its own yet begins with the first of
+/// these that has any: what was typed in the conversation it
+/// [went on from](Self::went_on_from), the file it is
+/// [starting with](Self::starting_with), and what was
+/// [sent before](Self::sent_before).
 #[acton_message]
 #[non_exhaustive]
 pub struct OpenTyped {
@@ -32,6 +38,10 @@ pub struct OpenTyped {
     /// A file to begin with a copy of when the conversation has none yet.
     /// It is only read. One that is not there is nothing to begin with.
     pub starting_with: Option<PathBuf>,
+    /// The conversation this one went on from.
+    pub went_on_from: Option<ConversationId>,
+    /// What the person is known to have sent in it, the oldest first.
+    pub sent_before: Vec<String>,
 }
 
 impl OpenTyped {
@@ -41,7 +51,26 @@ impl OpenTyped {
         Self {
             conversation,
             starting_with: None,
+            went_on_from: None,
+            sent_before: Vec::new(),
         }
+    }
+
+    /// Begins with a copy of what was typed in `conversation`, when this one
+    /// goes on from there under a new ID, as after going back.
+    #[must_use]
+    pub fn went_on_from(mut self, conversation: ConversationId) -> Self {
+        self.went_on_from = Some(conversation);
+        self
+    }
+
+    /// Begins with `messages`, the oldest first, such as those that
+    /// [`sent_in`](super::sent_in) finds in a saved chat. For a chat from
+    /// before what is typed was kept.
+    #[must_use]
+    pub fn sent_before(mut self, messages: impl IntoIterator<Item = String>) -> Self {
+        self.sent_before = messages.into_iter().collect();
+        self
     }
 
     /// Begins with a copy of `file` when the conversation has no messages
@@ -282,8 +311,15 @@ impl TypedMessages {
             let OpenTyped {
                 conversation,
                 starting_with,
+                went_on_from,
+                sent_before,
             } = ctx.message().clone();
             let file = actor.model.usable(&conversation);
+            let went_on_from = went_on_from.map(|from| file_of(&actor.model.folder, &from));
+            let start = Start {
+                files: went_on_from.into_iter().chain(starting_with).collect(),
+                sent: sent_before,
+            };
             let secrets = actor.model.secrets.clone();
             let reply = ctx.reply_envelope();
             Reply::pending(async move {
@@ -291,7 +327,7 @@ impl TypedMessages {
                     Ok(file) => {
                         let secrets = secrets.now().await;
                         let at = file.clone();
-                        off_thread(move || open(&at, starting_with.as_deref(), &secrets))
+                        off_thread(move || open(&at, &start, &secrets))
                             .await
                             .map_err(|why| TypedErrorKind::NotOpened { file, why }.into())
                     }
@@ -426,20 +462,77 @@ async fn off_thread<T: Send + 'static>(
 }
 
 /// Makes `file` ready to be added to, and gives what is in it.
-fn open(file: &Path, start: Option<&Path>, secrets: &Secrets) -> io::Result<Vec<String>> {
+fn open(file: &Path, start: &Start, secrets: &Secrets) -> io::Result<Vec<String>> {
     if let Some(folder) = file.parent() {
         owner_only::create_dir_all(folder)?;
     }
-    if let Some(start) = start.filter(|_| !file.exists()) {
-        copy(start, file, secrets)?;
-    }
     owner_only::file(file)?;
+    // One that is no text holds nothing that could be brought back, and is
+    // not written over either.
+    let Some(text) = text_of(file)? else {
+        return Ok(Vec::new());
+    };
+    let there = messages_in(&text);
+    if !there.is_empty() {
+        return Ok(there);
+    }
+    let Some(begins_with) = start.text()? else {
+        return Ok(there);
+    };
+    let text = secrets.taken_out_of(&begins_with).unwrap_or(begins_with);
+    write_to(file, &text)?;
+    Ok(messages_in(&text))
+}
+
+/// What a conversation with no messages can begin with.
+struct Start {
+    /// Files of messages, the first choice first.
+    files: Vec<PathBuf>,
+    /// Messages, when none of the files has any.
+    sent: Vec<String>,
+}
+
+impl Start {
+    /// The text of the first that has a message in it.
+    fn text(&self) -> io::Result<Option<String>> {
+        for file in &self.files {
+            let text = match text_of(file) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                text => text?,
+            };
+            if let Some(mut text) = text.filter(|text| !messages_in(text).is_empty()) {
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                return Ok(Some(text));
+            }
+        }
+        let lines: String = self.sent.iter().filter_map(|sent| line_of(sent)).collect();
+        Ok(Some(lines).filter(|lines| !lines.is_empty()))
+    }
+}
+
+/// The text of `file`, or `None` when it is no text.
+fn text_of(file: &Path) -> io::Result<Option<String>> {
     match std::fs::read_to_string(file) {
-        Ok(text) => Ok(messages_in(&text)),
-        // One that is no text holds nothing that could be brought back.
-        Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(Vec::new()),
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// A message as it stands in a file. A blank one is nothing to keep.
+fn line_of(message: &str) -> Option<String> {
+    let message = message.trim();
+    (!message.is_empty()).then(|| format!("{}\n", message.replace('\n', LINE_BREAK)))
+}
+
+fn write_to(file: &Path, text: &str) -> io::Result<()> {
+    owner_only::options()
+        .create(true)
+        .append(true)
+        .open(file)?
+        .write_all(text.as_bytes())
 }
 
 /// The messages in the text of a file, the oldest first.
@@ -454,42 +547,17 @@ fn messages_in(text: &str) -> Vec<String> {
     messages
 }
 
-/// Adds one message to `file`. A blank one is nothing to keep.
+/// Adds one message to `file`.
 fn add(file: &Path, message: &str) -> io::Result<()> {
-    let message = message.trim();
-    if message.is_empty() {
+    let Some(line) = line_of(message) else {
         return Ok(());
-    }
+    };
     if let Some(folder) = file.parent() {
         owner_only::create_dir_all(folder)?;
     }
     // What the person typed, so the owner's alone.
     owner_only::keep(file)?;
-    let line = format!("{}\n", message.replace('\n', LINE_BREAK));
-    owner_only::options()
-        .create(true)
-        .append(true)
-        .open(file)?
-        .write_all(line.as_bytes())
-}
-
-/// Copies the file at `from` to a new file at `to`, for the owner only and
-/// without `secrets`. Nothing there is nothing to copy.
-fn copy(from: &Path, to: &Path, secrets: &Secrets) -> io::Result<()> {
-    let text = match std::fs::read(from) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let text = match std::str::from_utf8(&text).map(|text| secrets.taken_out_of(text)) {
-        Ok(Some(cleaned)) => cleaned.into_bytes(),
-        _ => text,
-    };
-    owner_only::options()
-        .create_new(true)
-        .write(true)
-        .open(to)?
-        .write_all(&text)
+    write_to(file, &line)
 }
 
 #[cfg(test)]
@@ -615,6 +683,51 @@ mod tests {
         let back = messages_in(&text);
         assert_eq!(back.len(), TYPED_BROUGHT_BACK);
         assert_eq!(back.first().map(String::as_str), Some("1"));
+    }
+
+    #[tokio::test]
+    async fn an_empty_conversation_begins_with_the_first_that_has_messages() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let (mut runtime, typed) = keeper(folder.path()).await;
+        let sent = || ["!make".to_string(), " ".to_string(), format!("with\n{KEY}")];
+        let from = ConversationId::new();
+        let earlier = folder.path().join("earlier.txt");
+        let open = |id: &ConversationId| {
+            let open = OpenTyped::new(id.clone()).went_on_from(from.clone());
+            open.starting_with(&earlier).sent_before(sent())
+        };
+
+        // Neither has a file, so what was sent is all there is.
+        let first = ConversationId::new();
+        let begins = ["!make", "with\n[redacted]"];
+        assert_eq!(opened(&typed, open(&first)).await, begins);
+        // It is written once, however often the conversation is opened.
+        assert_eq!(opened(&typed, open(&first)).await, begins);
+
+        // A file with nothing in it counts for as little as none.
+        std::fs::write(&earlier, "from an earlier version").expect("written");
+        let second = ConversationId::new();
+        std::fs::write(file_of(&folder.path().join("typed"), &second), "\n").expect("written");
+        assert_eq!(
+            opened(&typed, open(&second)).await,
+            ["from an earlier version"]
+        );
+        let keep = KeepTyped::new(second.clone(), "next");
+        typed.ask(keep).await.expect("kept");
+        assert_eq!(
+            opened(&typed, open(&second)).await,
+            ["from an earlier version", "next"]
+        );
+
+        typed
+            .ask(KeepTyped::new(from.clone(), "before"))
+            .await
+            .expect("kept");
+        assert_eq!(
+            opened(&typed, open(&ConversationId::new())).await,
+            ["before"]
+        );
+        runtime.shutdown_all().await.expect("it shuts down");
     }
 
     #[tokio::test]

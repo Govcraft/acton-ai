@@ -15,6 +15,7 @@ use acton_reactive::prelude::*;
 
 use crate::cli::commands::chat::Going;
 use crate::cli::typed::ChatTyped;
+use crate::input::chats_searched;
 use crate::memory::{ListChats, ListedChat, ReleaseSession};
 use crate::session::note::NewPlace;
 use crate::session::open::{OpenChat, OpenErrorKind, OpenedChat, STORE_REPLY};
@@ -169,9 +170,6 @@ struct Held {
 /// Where a handler leaves the chat it opened. The actor takes its next
 /// message only once that is done.
 type Slot = Arc<OnceLock<Held>>;
-
-/// The most other chats that are searched.
-const CHATS_SEARCHED: usize = 50;
 
 /// The actor. See the [module](self).
 #[acton_actor(no_default)]
@@ -336,10 +334,9 @@ impl Finding {
     /// `typed` is of left out. A list that cannot be had finds nothing: this chat can still
     /// be searched.
     async fn typed_in_others(&self, typed: &ChatTyped) -> Vec<(String, Vec<String>)> {
-        let mut chats: Vec<_> = self.list().await.unwrap_or_default();
-        chats.retain(|chat| !typed.is_of(&chat.session.conversation_id));
-        chats.sort_by(|one, other| other.session.last_active.cmp(&one.session.last_active));
-        chats.truncate(CHATS_SEARCHED);
+        let (open, project) = (typed.conversation(), self.project.as_str());
+        let listed = self.list().await.unwrap_or_default();
+        let chats = chats_searched(listed, Some(open), Some(project), |chat| chat.into());
         let ids = chats
             .iter()
             .map(|chat| chat.session.conversation_id.clone());

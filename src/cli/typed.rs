@@ -15,9 +15,9 @@ use std::path::{Path, PathBuf};
 use acton_reactive::prelude::*;
 
 use crate::cli::runtime::CliRuntime;
-use crate::input::typed::file_of;
-use crate::input::{KeepTyped, OpenTyped, ReadTyped, TypedMessages};
+use crate::input::{sent_in, KeepTyped, OpenTyped, ReadTyped, TypedMessages};
 use crate::record::ChatFiles;
+use crate::session::row::Row;
 use crate::types::ConversationId;
 
 /// Keeps what is typed in the session a chat has open.
@@ -30,21 +30,24 @@ pub(crate) struct ChatTyped {
 impl ChatTyped {
     /// Starts keeping it for the session `name`, whose conversation is
     /// `id`, and gives what was typed in it before, the oldest first.
-    /// A conversation that `went_on_from` another begins with what was typed
-    /// in that one. `None` when its file cannot be used: the chat then
-    /// forgets what was typed when it ends.
+    /// One with nothing typed in it begins with what was typed in the
+    /// conversation it `went_on_from`, or else in what an earlier version
+    /// kept, or else with what the person sent in `rows`. `None` when its
+    /// file cannot be used: the chat then forgets what was typed when it
+    /// ends.
     pub(crate) async fn open(
         rt: &CliRuntime,
         id: &ConversationId,
         name: &str,
         went_on_from: Option<&ConversationId>,
+        rows: &[Row],
     ) -> Option<(Self, Vec<String>)> {
         let folder = ChatFiles::beside(rt.session_database()).typed;
         let secrets = rt.ai.secret_source();
-        let from = went_on_from.map(|from| file_of(&folder, from));
         let keeper = TypedMessages::start(rt.ai.runtime(), folder, secrets).await;
-        let mut open = OpenTyped::new(id.clone());
-        open.starting_with = from.or_else(|| earlier(name));
+        let mut open = OpenTyped::new(id.clone()).sent_before(sent_in(rows));
+        open.went_on_from = went_on_from.cloned();
+        open.starting_with = earlier(name);
         let failed = match keeper.ask(open).await.map(|opened| opened.result) {
             Ok(Ok(before)) => {
                 let conversation = id.clone();
@@ -71,9 +74,9 @@ impl ChatTyped {
             .await;
     }
 
-    /// Whether it keeps what is typed in this conversation.
-    pub(crate) fn is_of(&self, conversation: &ConversationId) -> bool {
-        self.conversation == *conversation
+    /// The conversation it keeps what is typed in.
+    pub(crate) const fn conversation(&self) -> &ConversationId {
+        &self.conversation
     }
 
     /// What was typed in other conversations. Nothing when it cannot be
