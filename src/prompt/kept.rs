@@ -17,10 +17,23 @@ use crate::types::MessageId;
 use std::collections::{BTreeMap, BTreeSet};
 use tokio::sync::mpsc;
 
-/// What stands in for the result of a call that had started when its turn
-/// was stopped. Whether it finished is not known: it may have changed a
+/// What stands in for the result of a call that ran when its turn was
+/// stopped. Whether it finished is not known: it may have changed a
 /// file and it may not, and the model must not take either for granted.
 pub(crate) const STOPPED_CALL_RESULT: &str = "stopped before it finished; it may have partly run";
+
+/// The same, when it is known that the person stopped it. A model that is
+/// not told guesses, at a time limit for one.
+const STOPPED_BY_THE_PERSON: &str =
+    "the person stopped this before it finished; it may have partly run";
+
+/// What stands in for the result of a call that its turn never let run,
+/// because it was stopped while something or somebody still decided about
+/// the call.
+const NEVER_RAN: &str = "stopped before it began; it did not run";
+
+/// The same, when it is known that the person stopped it.
+const NEVER_RAN_FOR_THE_PERSON: &str = "the person stopped this before it began; it did not run";
 
 /// One thing a turn's tool work did, in the order it happened.
 #[derive(Debug, Clone, PartialEq)]
@@ -35,6 +48,11 @@ pub(crate) enum Kept {
     /// The call at this position of the round was started: put to its gate,
     /// and run if it was let through.
     Started {
+        /// Where the call stands in its round.
+        position: usize,
+    },
+    /// The call at this position is about to run: see [`Pass`].
+    LetRun {
         /// Where the call stands in its round.
         position: usize,
     },
@@ -71,12 +89,31 @@ pub(crate) type KeptRounds = mpsc::UnboundedReceiver<Kept>;
 /// The turn's end of [`KeptRounds`].
 pub(crate) type Keeper = mpsc::UnboundedSender<Kept>;
 
+/// What a call needs to run in a turn that keeps its rounds: that whoever
+/// keeps them knows of it first. A call nobody knew of would be told to the
+/// model as one that did not run.
+#[derive(Debug, Clone)]
+pub(super) struct Pass {
+    pub(super) keeper: Keeper,
+    pub(super) position: usize,
+}
+
+impl Pass {
+    /// Says that the call is about to run. `false` when its turn is over
+    /// already, and it must not.
+    pub(super) fn is_heard(&self) -> bool {
+        let position = self.position;
+        self.keeper.send(Kept::LetRun { position }).is_ok()
+    }
+}
+
 /// A round that has not closed, and how far its calls got.
 #[derive(Debug, Default)]
 struct Open {
     text: String,
     calls: Vec<ToolCall>,
     started: BTreeSet<usize>,
+    let_run: BTreeSet<usize>,
     answered: BTreeMap<usize, Message>,
 }
 
@@ -86,7 +123,8 @@ impl Open {
     /// A call that had started is kept, with its result when it has one and
     /// with [`STOPPED_CALL_RESULT`] when it has none: it may have changed
     /// something, and a history that forgot it would let the model think
-    /// nothing was tried. A call that never started is left out, together
+    /// nothing was tried. One that was still being decided about says that it
+    /// did not run. A call that never started is left out, together
     /// with its entry in the assistant message, so no call is kept without
     /// a result. A round none of whose calls started leaves nothing.
     fn cut_short(mut self) -> Vec<Message> {
@@ -95,9 +133,10 @@ impl Open {
         for (position, call) in self.calls.into_iter().enumerate() {
             let result = match self.answered.remove(&position) {
                 Some(result) => result,
-                None if self.started.contains(&position) => {
+                None if self.let_run.contains(&position) => {
                     Message::tool(&call.id, STOPPED_CALL_RESULT)
                 }
+                None if self.started.contains(&position) => Message::tool(&call.id, NEVER_RAN),
                 None => continue,
             };
             calls.push(call);
@@ -129,9 +168,28 @@ pub(crate) struct KeptWork {
     pub(crate) said: Vec<AddedMessage>,
     /// The images known to be refused, when the turn found out about more.
     pub(crate) refused_images: Option<RefusedImages>,
+    /// Where in `since` the results stand of calls the end of the turn cut
+    /// short.
+    cut_short: Vec<usize>,
 }
 
 impl KeptWork {
+    /// Has the model read of the calls that were cut short that the person
+    /// stopped them.
+    pub(crate) fn stopped_by_the_person(&mut self) {
+        for at in std::mem::take(&mut self.cut_short) {
+            if let Some(result) = self.since.get_mut(at) {
+                let never_ran = result.text() == NEVER_RAN;
+                let told = if never_ran {
+                    NEVER_RAN_FOR_THE_PERSON
+                } else {
+                    STOPPED_BY_THE_PERSON
+                };
+                result.content = told.into();
+            }
+        }
+    }
+
     /// Every round, in order.
     pub(crate) fn all(self) -> Vec<Message> {
         let mut all = self.summarized;
@@ -206,6 +264,11 @@ fn assemble(events: impl IntoIterator<Item = Kept>) -> KeptWork {
                     open.started.insert(position);
                 }
             }
+            Kept::LetRun { position } => {
+                if let Some(open) = open.as_mut() {
+                    open.let_run.insert(position);
+                }
+            }
             Kept::Answered { position, result } => {
                 if let Some(open) = open.as_mut() {
                     open.answered.insert(position, result);
@@ -226,8 +289,20 @@ fn assemble(events: impl IntoIterator<Item = Kept>) -> KeptWork {
             Kept::Refused(known) => refused_images = Some(known),
         }
     }
+    let mut cut_short = Vec::new();
     if let Some(unclosed) = open {
-        messages.extend(unclosed.cut_short());
+        let answered: BTreeSet<String> = unclosed
+            .answered
+            .values()
+            .filter_map(|result| result.tool_call_id.clone())
+            .collect();
+        for message in unclosed.cut_short() {
+            let unanswered = |id: &String| !answered.contains(id);
+            if message.tool_call_id.as_ref().is_some_and(unanswered) {
+                cut_short.push(messages.len());
+            }
+            messages.push(message);
+        }
     }
     KeptWork {
         summarized,
@@ -235,6 +310,7 @@ fn assemble(events: impl IntoIterator<Item = Kept>) -> KeptWork {
         reasoning,
         said: everything_said,
         refused_images,
+        cut_short,
     }
 }
 
@@ -334,8 +410,10 @@ mod tests {
         let kept = all([
             asked(&calls),
             Kept::Started { position: 0 },
+            Kept::LetRun { position: 0 },
             answered(0, "call_a", "one"),
             Kept::Started { position: 1 },
+            Kept::LetRun { position: 1 },
         ]);
 
         assert_eq!(
@@ -347,6 +425,44 @@ mod tests {
             ]
         );
         assert_eq!(kept[0].text(), "Looking.");
+    }
+
+    #[test]
+    fn a_call_that_was_not_let_run_says_so_whoever_stopped_it() {
+        let calls = [
+            call("call_a", "edit_file"),
+            call("call_b", "bash"),
+            call("call_c", "bash"),
+        ];
+        let mut work = assemble([
+            asked(&calls),
+            Kept::Started { position: 0 },
+            Kept::LetRun { position: 0 },
+            Kept::Started { position: 1 },
+        ]);
+        let told = |partly: &str, never: &str| {
+            [
+                "assistant [call_a call_b]".to_string(),
+                format!("tool call_a: {partly}"),
+                format!("tool call_b: {never}"),
+            ]
+        };
+        assert_eq!(shape(&work.since), told(STOPPED_CALL_RESULT, NEVER_RAN));
+        work.stopped_by_the_person();
+        let by_them = told(STOPPED_BY_THE_PERSON, NEVER_RAN_FOR_THE_PERSON);
+        assert_eq!(shape(&work.since), by_them);
+    }
+
+    #[test]
+    fn a_call_let_through_once_its_turn_is_over_must_not_run() {
+        let (keeper, mut kept) = mpsc::unbounded_channel();
+        let pass = |position| Pass {
+            keeper: keeper.clone(),
+            position,
+        };
+        assert!(pass(0).is_heard());
+        rounds(&mut kept);
+        assert!(!pass(1).is_heard());
     }
 
     #[test]
@@ -453,6 +569,7 @@ mod tests {
         let calls = [call("call_a", "bash")];
         keeper.send(asked(&calls)).unwrap();
         keeper.send(Kept::Started { position: 0 }).unwrap();
+        keeper.send(Kept::LetRun { position: 0 }).unwrap();
         drop(keeper);
 
         assert_eq!(

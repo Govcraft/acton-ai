@@ -474,6 +474,10 @@ pub struct Note {
     /// own, which count as questions like any other.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub added_at: Vec<usize>,
+    /// How many of the answer's calls came before each of those messages.
+    /// Empty in a note from before that was kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_after: Vec<usize>,
     /// The web pages those calls drew on. What a long page returned is cut
     /// above, so the list is kept apart from the calls.
     #[serde(default, skip_serializing_if = "TurnSources::is_empty")]
@@ -1057,6 +1061,7 @@ mod tests {
             ],
             tools_dropped: None,
             added_at: vec![12],
+            added_after: vec![1],
             sources: TurnSources::default(),
         }
     }

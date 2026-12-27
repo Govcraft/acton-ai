@@ -1138,7 +1138,10 @@ fn carry_out(actor: &mut Chat, effects: Vec<Effect>, doing: &mut Doing) -> Answe
     for effect in effects {
         match effect {
             Effect::Ask { turn, said, again } => ask(actor, turn, &said, again, doing),
-            Effect::CancelTurn { turn } => {
+            Effect::CancelTurn {
+                turn,
+                by_the_person,
+            } => {
                 // One that waits for the chat's companions is not started, so
                 // that nothing of it is sent.
                 let waits = |asking: &mut Asking| asking.turn == turn;
@@ -1146,8 +1149,14 @@ fn carry_out(actor: &mut Chat, effects: Vec<Effect>, doing: &mut Doing) -> Answe
                     leave_off(actor, turn);
                     continue;
                 }
-                let ai = setup.ai.clone();
-                doing.then(async move { ai.cancel_turn(&turn).await });
+                let (ai, conversation) = (setup.ai.clone(), setup.conversation.clone());
+                doing.then(async move {
+                    if by_the_person {
+                        conversation.stop_for_the_person(&turn).await;
+                    } else {
+                        ai.cancel_turn(&turn).await;
+                    }
+                });
             }
             Effect::RunCommand { row, command } => run(actor, &row, &command, doing),
             Effect::BeginErrand { row, text } => begin_errand(actor, row, text, doing),

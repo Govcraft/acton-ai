@@ -357,6 +357,9 @@ pub enum Effect {
     CancelTurn {
         /// The turn.
         turn: TurnId,
+        /// Whether the person asked for just that, and not only the chat to
+        /// be closed.
+        by_the_person: bool,
     },
     /// Run a command as the person.
     RunCommand {
@@ -775,9 +778,10 @@ impl Rules {
                 if self.live(&turn).is_some() {
                     let gone = self.queue.went_in(&rows);
                     if let Some(live) = self.live(&turn) {
-                        let at = live.text.len();
-                        live.added.extend(gone.into_iter().map(|said| {
-                            Added::new(Question::new(said.text).with_images(said.images), at)
+                        let (at, calls) = (live.text.len(), live.tools.len());
+                        live.added.extend(gone.into_iter().map(|waited| {
+                            let said = Question::new(waited.text).with_images(waited.images);
+                            Added::new(said, at).after_calls(calls).named(waited.id)
                         }));
                     }
                 }
@@ -1162,6 +1166,7 @@ impl Rules {
                 self.asked_files = Arc::default();
                 vec![Effect::CancelTurn {
                     turn: live.turn.clone(),
+                    by_the_person: named.is_some(),
                 }]
             }
             Some(Running::Command(command)) if meant(&command.row) && !command.stopping => {

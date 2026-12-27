@@ -786,6 +786,31 @@ async fn what_was_not_saved_before_the_chat_was_cleared_is_saved_after_a_restart
 }
 
 #[tokio::test]
+async fn the_model_is_told_that_the_person_stopped_its_tool() {
+    let place = Place::new(vec![
+        Round::tool_call("call_1", "look", json!({})),
+        Round::text("You stopped me."),
+    ])
+    .await;
+    let session = place.open().await;
+    say(&session, "one").await;
+    let works = |view: &View| {
+        let turn = view.turn.as_ref();
+        turn.is_some_and(|turn| turn.step == Step::Working)
+    };
+    let row = once(&session, works).await.turn.expect("it runs").row;
+    chat(&session).await.send(Stop { row }).await;
+    once(&session, |view| at_rest(view) && view.rows.len() == 2).await;
+
+    say(&session, "what happened?").await;
+    once(&session, |view| at_rest(view) && view.rows.len() == 4).await;
+    let sent = place.last_request();
+    let told = "the person stopped this before it finished; it may have partly run";
+    assert!(sent.contains(told), "{sent}");
+    close(&session).await;
+}
+
+#[tokio::test]
 async fn what_is_sent_while_a_tool_runs_goes_into_the_turn() {
     let place = Place::new(vec![
         Round::tool_call("call_1", "look", json!({})),
@@ -801,7 +826,10 @@ async fn what_is_sent_while_a_tool_runs_goes_into_the_turn() {
     };
     once(&session, works).await;
 
-    say(&session, "use tabs").await;
+    let tabs = Submit::new(Question::new("use tabs"));
+    let name = tabs.row().clone();
+    let submitted = chat(&session).await.ask(tabs).await;
+    assert_eq!(submitted.expect("it answers").refused, None);
     let later = Submit::new(Question::new("two")).going(Goes::AfterTheTurn);
     chat(&session).await.ask(later).await.expect("it answers");
     place.look.notify_one();
@@ -817,17 +845,19 @@ async fn what_is_sent_while_a_tool_runs_goes_into_the_turn() {
     let added = |view: &View| match &view.rows[1].what {
         What::Answer(answer) => {
             assert_eq!(answer.tools.len(), 1);
-            let texts = answer.added.iter().map(|added| added.said.text.to_string());
-            texts.collect::<Vec<_>>()
+            let added = answer.added.iter();
+            let added = added.map(|one| (one.said.text.to_string(), one.calls, one.row.clone()));
+            added.collect::<Vec<_>>()
         }
         other => panic!("an answer, not {other:?}"),
     };
-    assert_eq!(added(&view), ["use tabs"]);
+    let text = || "use tabs".to_string();
+    assert_eq!(added(&view), [(text(), 1, Some(name))]);
 
     close(&session).await;
     let again = place.open().await.view();
     assert_eq!(read(&again.rows), said);
-    assert_eq!(added(&again), ["use tabs"]);
+    assert_eq!(added(&again), [(text(), 1, None)]);
 }
 
 /// A chat whose model writes `a.txt`, and whose files `kept` keeps.

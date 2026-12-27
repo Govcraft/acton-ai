@@ -107,6 +107,13 @@ impl Asker {
 #[derive(Clone, Debug)]
 pub(super) struct Settle;
 
+/// The person wants this turn stopped. The [`CancelTurn`] that stops it
+/// comes after this.
+#[acton_message]
+pub(super) struct PersonStops {
+    pub(super) turn_id: TurnId,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Settled;
 
@@ -182,6 +189,8 @@ pub(super) struct Running {
     asker: Asker,
     /// Ends the turn early, as cancelled. Used once.
     cancel: Option<oneshot::Sender<()>>,
+    /// Whether the person asked for that.
+    by_the_person: bool,
     /// Stops the turn if the conversation goes first.
     _turn: BackgroundTurn,
 }
@@ -214,6 +223,13 @@ pub(super) async fn start(dialogue: Dialogue) -> ActorHandle {
     conversation.mutate_on::<CancelTurn>(|actor, ctx| {
         let turn_id = ctx.message().turn_id.clone();
         step(actor, |dialogue| dialogue.cancel(&turn_id))
+    });
+    conversation.mutate_on_sync::<PersonStops>(|actor, ctx| {
+        let dialogue = actor.model.dialogue.as_mut();
+        let running = dialogue.and_then(|dialogue| dialogue.running.as_mut());
+        if let Some(running) = running.filter(|running| running.turn_id == ctx.message().turn_id) {
+            running.by_the_person = true;
+        }
     });
     // Before the actor starts, so it never holds a turn it could not be
     // told to cancel.
@@ -379,6 +395,7 @@ impl Dialogue {
             sent,
             asker,
             cancel: Some(cancel),
+            by_the_person: false,
             _turn: turn,
         });
     }
@@ -402,6 +419,9 @@ impl Dialogue {
         else {
             return;
         };
+        if running.by_the_person {
+            ended.rounds.stopped_by_the_person();
+        }
         // Known from now on, however the turn ended.
         if let Some(known) = ended.rounds.refused_images.take() {
             self.refused_images = known;

@@ -585,6 +585,12 @@ fn execute(
         return;
     };
     let step = Arc::clone(&run.step);
+    if step.pass.as_ref().is_some_and(|pass| !pass.is_heard()) {
+        // The turn was let go of while this was decided. Its history says
+        // that the call did not run, and the end of the turn stops this
+        // actor.
+        return;
+    }
     run.stage = Stage::Running(step.admit(&arguments, decided_by));
     run.clock.left = step.timeout;
     let (recipient, number) = (run.recipient.clone(), run.number);
@@ -953,6 +959,9 @@ pub(super) struct ToolStep {
     /// earlier in the turn, as the turn that keeps the counts remembers it.
     /// They are not asked a second time.
     pub(super) refused_before: Option<String>,
+    /// Says that the call runs to whoever keeps the turn's rounds. `None`
+    /// when nobody does.
+    pub(super) pass: Option<super::kept::Pass>,
 }
 
 /// The part of a tool a single call needs.
@@ -1659,6 +1668,7 @@ mod tests {
             origin: Origin::default(),
             sent_before: None,
             refused_before: None,
+            pass: None,
         }
     }
 

@@ -423,10 +423,32 @@ fn what_an_older_note_does_not_count_stands_behind_the_call_before_it() {
     let rows = drawn(&said, &[kept(0, &note)]);
 
     assert_eq!(rows.len(), 2);
-    assert_eq!(
-        *answer(&rows[1]).added,
-        [Added::new(Question::new("in feet"), 15)]
-    );
+    let in_feet = Added::new(Question::new("in feet"), 15).after_calls(1);
+    assert_eq!(*answer(&rows[1]).added, [in_feet]);
+}
+
+#[test]
+fn a_message_keeps_its_place_among_calls_with_no_words_between_them() {
+    let looks = |name| call(name, 0, Consent::NotAsked, returned(json!("seen")));
+    let in_feet = |calls| Added::new(Question::new("in feet"), 0).after_calls(calls);
+    let measured = Answer {
+        tools: [looks("one"), looks("two")].into(),
+        added: [in_feet(1)].into(),
+        ..Answer::complete("10 ft.")
+    };
+    let said = [
+        Message::user("how tall is it?"),
+        Message::user("in feet"),
+        Message::assistant("10 ft."),
+    ];
+    let mut note = measured.note(&said[1..]);
+    let rows = drawn(&said, &[kept(0, &note)]);
+    assert_eq!(*answer(&rows[1]).added, [in_feet(1)]);
+
+    // One from before that was kept can only go by the text.
+    note.added_after.clear();
+    let rows = drawn(&said, &[kept(0, &note)]);
+    assert_eq!(*answer(&rows[1]).added, [in_feet(2)]);
 }
 
 #[test]

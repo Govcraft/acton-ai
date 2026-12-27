@@ -264,6 +264,8 @@ async fn a_stop_takes_the_question_away_and_the_next_one_comes() {
     say(&session, "red then").await;
     let next = asked(&session).await.ticket;
     assert_ne!(next, ticket);
+    let told = "the person stopped this before it began; it did not run";
+    assert!(app.last_request().contains(told), "{}", app.last_request());
     assert!(answer(&session, AnswerCall::new(next, Answer::Yes)).await);
     let last = answered(&session, 4).await;
     assert_eq!(last.tools[0].consent, Consent::Allowed);

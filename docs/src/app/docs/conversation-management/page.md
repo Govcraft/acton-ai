@@ -483,7 +483,7 @@ for row in chat.rows(&store).await?.iter() {
 
 - `chat.history` is for the model and `chat.rows` is for the person: it has the messages that a summary stands for in the history.
 - An answer says what the person saw when a note was saved with its turn: the tool calls, how it ended, and what it had written before it was stopped. Without a note it says what the messages hold. `answer.note(..)` makes the note for an answer you show.
-- What the person added while the turn ran is in `answer.added`, with its place in the text.
+- What the person added while the turn ran is in `answer.added`, with its place in the text and how many of the calls came before it. While the chat stays open, `row` is the name the message had in the queue.
 - A tool call that was refused says why in `tool.refused`, with the words the person gave.
 - The rows are data. How a stopped answer or a missing one is worded is up to you.
 - A front end that does not draw the whole chat again can show where it stopped: `session::row::last_exchange(&rows)` gives the last question with all that came after it, and how many questions and answers come before.
@@ -576,7 +576,7 @@ A conversation keeps each turn's tool work in its history: the model's requests 
 
 **When the window fills.** What is given up, in order: what earlier turns' calls returned, oldest first; then whole earlier rounds, a request for calls together with its results; and only then what was said, as described under [Context window management](#context-window-management). The work of the turn in hand outlasts all of it.
 
-**A turn that did not finish.** A turn that fails or is cancelled leaves the tool work it had done after its message. A call that had started is kept with the result `stopped before it finished; it may have partly run`, since it may have changed something. A call that had not started is left out.
+**A turn that did not finish.** A turn that fails or is cancelled leaves the tool work it had done after its message. A call that was running is kept with the result `stopped before it finished; it may have partly run`, since it may have changed something. When the person stopped it, the result says so: `the person stopped this before it finished; it may have partly run`. A call that something or somebody was still deciding about never ran, and its result says that: `stopped before it began; it did not run`, or `the person stopped this before it began; it did not run`. A chat session does that by itself, and `Conversation::stop_for_the_person` does it for a conversation you run. A call whose turn had not come yet is left out.
 
 **What is stored.** An application that saves `history()` now saves what the tools returned, the contents of files included. `acton-ai chat` saves it in the session database with the keys and sign-in tokens it knows replaced by `[redacted]`. Any other secret a command printed or a file held is stored as the tool returned it.
 
