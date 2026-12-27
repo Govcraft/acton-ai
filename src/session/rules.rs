@@ -17,6 +17,7 @@ use super::choices::ChatSettings;
 use super::note::{AnsweredBy, Consent, Ending, Receipt, Returned, Tool};
 use super::row::{sources, Added, Answer, Command, Question, Row, RowId, What};
 use super::view::{Retry, RunningCommand, RunningTurn, Step, Unsaved, View, Without};
+use crate::agreements::FileShown;
 use crate::approval::desk::{Answer as Answers, DecidedBy};
 use crate::clock::EventTime;
 use crate::config::tool::ProposeSetting;
@@ -118,6 +119,17 @@ pub enum Event {
         name: String,
         /// What it was called with.
         arguments: Value,
+    },
+    /// The turn's question waits until the person has answered about these
+    /// instruction files.
+    FilesAsked {
+        /// The turn.
+        turn: TurnId,
+        /// The files. With none it waits no more, and its time counts from
+        /// here.
+        files: Vec<FileShown>,
+        /// When.
+        at: EventTime,
     },
     /// The turn's question goes to the model now, with what the chat's
     /// companions had for it.
@@ -403,6 +415,7 @@ pub struct Rules {
     questions_only: bool,
     asked: Vec<AskedCall>,
     proposed: Vec<ProposeSetting>,
+    asked_files: Arc<[FileShown]>,
     went_without: Arc<[Without]>,
     unsaved: Unsaved,
     /// The first of the unsaved, while the store is asked to keep it.
@@ -656,6 +669,7 @@ impl Rules {
             queue: self.queue.clone(),
             asked_calls: Arc::from(self.asked.as_slice()),
             asked_settings: Arc::from(self.proposed.as_slice()),
+            asked_files: Arc::clone(&self.asked_files),
             went_without: Arc::clone(&self.went_without),
             last_turn: None,
             unsaved: self.unsaved.clone(),
@@ -770,8 +784,15 @@ impl Rules {
                 without,
             } => {
                 if self.live(&turn).is_some() {
+                    self.asked_files = Arc::default();
                     self.went_without = Arc::from(without);
                     self.told_of_memory(memory);
+                }
+            }
+            Event::FilesAsked { turn, files, at } => {
+                if let Some(live) = self.at_work(&turn) {
+                    live.since = at;
+                    self.asked_files = Arc::from(files);
                 }
             }
             Event::CallAsked(asked) => self.call_asked(asked),
@@ -1013,6 +1034,7 @@ impl Rules {
                 // Nobody waits for an answer now.
                 self.asked.clear();
                 self.proposed.clear();
+                self.asked_files = Arc::default();
                 vec![Effect::CancelTurn {
                     turn: live.turn.clone(),
                 }]
