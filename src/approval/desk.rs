@@ -222,8 +222,10 @@ pub struct Question {
     pub ticket: u64,
     /// The call to show.
     pub invocation: ToolInvocation,
-    /// Closes when the call is abandoned, as a cancelled turn does. The
-    /// question should come down then; any answer will do.
+    /// Closes when the call is abandoned, as a cancelled turn does. Take
+    /// the question down then. It needs no answer: the desk drops it by
+    /// itself and asks the next one, and an answer that still comes for it
+    /// changes nothing.
     pub leash: watch::Receiver<()>,
 }
 
@@ -533,11 +535,15 @@ impl Approvals {
         desk.mutate_on::<Decide>(|actor, ctx| {
             let Decide { invocation, leash } = ctx.message().clone();
             let effects = actor.model.admit(invocation, leash, ctx.reply_envelope());
-            Reply::pending(deliver(actor.handle(), actor.broker(), effects))
+            Reply::pending(carry_out(actor, effects))
         });
         desk.mutate_on::<Answered>(|actor, ctx| {
             let effects = actor.model.answered(ctx.message().clone());
-            Reply::pending(deliver(actor.handle(), actor.broker(), effects))
+            Reply::pending(carry_out(actor, effects))
+        });
+        desk.mutate_on::<Abandoned>(|actor, ctx| {
+            let effects = actor.model.abandoned(ctx.message().ticket);
+            Reply::pending(carry_out(actor, effects))
         });
         desk.mutate_on::<Staffed>(|actor, ctx| {
             let Staffed {
@@ -546,26 +552,16 @@ impl Approvals {
                 leash,
             } = ctx.message().clone();
             let effects = actor.model.staffed(conversation, person);
-            if let Some(mut leash) = leash {
+            if let Some(leash) = leash {
                 let staffing = actor.model.staffings;
-                let me = actor.handle().clone();
-                let mut stopping = actor.model.stopping.subscribe();
-                actor.handle().tracker().spawn(async move {
-                    // The leash says nothing by its value, only by closing.
-                    // The desk's stop waits for this task, so the task ends
-                    // with the desk too.
-                    let gone = async { while leash.changed().await.is_ok() {} };
-                    tokio::select! {
-                        () = gone => me.send(Unstaffed { staffing }).await,
-                        _ = stopping.changed() => {}
-                    }
-                });
+                let stopping = actor.model.stopping.subscribe();
+                once_closed(actor.handle(), leash, stopping, Unstaffed { staffing });
             }
-            Reply::pending(deliver(actor.handle(), actor.broker(), effects))
+            Reply::pending(carry_out(actor, effects))
         });
         desk.mutate_on::<Unstaffed>(|actor, ctx| {
             let effects = actor.model.unstaffed(ctx.message().staffing);
-            Reply::pending(deliver(actor.handle(), actor.broker(), effects))
+            Reply::pending(carry_out(actor, effects))
         });
         desk.mutate_on_sync::<SetMode>(|actor, ctx| {
             actor.model.set_mode(Some(ctx.message().mode));
@@ -617,7 +613,7 @@ impl Approvals {
         });
 
         desk.before_stop(|actor| {
-            actor.model.stopping.send_replace(());
+            actor.model.stopping.send_replace(true);
             Reply::ready()
         });
         desk.handle().subscribe::<ConfigHeld>().await;
@@ -798,6 +794,13 @@ struct Unstaffed {
     staffing: u64,
 }
 
+/// The call behind the question `ticket` was abandoned: its turn was
+/// stopped, and nobody waits for the answer.
+#[acton_message]
+struct Abandoned {
+    ticket: u64,
+}
+
 /// The mode changes for the calls that arrive from now on.
 #[acton_message]
 struct SetMode {
@@ -857,6 +860,9 @@ struct Open {
     invocation: ToolInvocation,
     leash: watch::Receiver<()>,
     reply: OutboundEnvelope,
+    /// Whether the desk hears when the call is abandoned. It does from the
+    /// first time the call is put to a person.
+    watched: bool,
 }
 
 /// Something the desk decided to send.
@@ -898,6 +904,48 @@ fn decided(
 struct Asking {
     person: ActorHandle,
     question: Question,
+}
+
+/// Sends `desk` the message `news` once `leash` closes.
+///
+/// The desk's stop waits for this task, so the task ends with the desk too.
+fn once_closed<M: ActonMessage>(
+    desk: &ActorHandle,
+    mut leash: watch::Receiver<()>,
+    mut stopping: watch::Receiver<bool>,
+    news: M,
+) {
+    let me = desk.clone();
+    desk.tracker().spawn(async move {
+        // The leash says nothing by its value, only by closing.
+        let closed = async { while leash.changed().await.is_ok() {} };
+        let stops = async { stopping.wait_for(|stopping| *stopping).await.is_ok() };
+        tokio::select! {
+            () = closed => me.send(news).await,
+            _ = stops => {}
+        }
+    });
+}
+
+/// Watches each call that a step put to a person, and sends everything the
+/// step decided. A call's leash closes once it is answered too, which ends
+/// the watching.
+fn carry_out(
+    actor: &mut ManagedActor<Started, Desk>,
+    effects: Vec<Effect>,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    let me = actor.handle().clone();
+    let desk = &mut actor.model;
+    let open = std::iter::once(&mut desk.everyone)
+        .chain(desk.posts.values_mut())
+        .filter_map(|post| post.asking.as_mut());
+    for open in open.filter(|open| !open.watched) {
+        open.watched = true;
+        let ticket = open.ticket;
+        let stopping = desk.stopping.subscribe();
+        once_closed(&me, open.leash.clone(), stopping, Abandoned { ticket });
+    }
+    deliver(&me, actor.broker(), effects)
 }
 
 /// Sends what a step decided. The answers to questions come back to `desk`.
@@ -983,8 +1031,9 @@ struct Desk {
     facts: HashMap<ConversationId, ActorHandle>,
     /// How many times the desk was staffed.
     staffings: u64,
-    /// Tells the tasks that hold a leash that the desk is stopping.
-    stopping: watch::Sender<()>,
+    /// Tells the tasks that hold a leash that the desk is stopping. It stays
+    /// said, for a task that starts while the mailbox drains.
+    stopping: watch::Sender<bool>,
     /// Tools the person answered "always" for, by the conversation they
     /// said it in.
     remembered: HashMap<Option<ConversationId>, BTreeSet<String>>,
@@ -1219,9 +1268,30 @@ impl Desk {
                     invocation,
                     leash,
                     reply,
+                    watched: false,
                 });
                 self.advance(at.as_ref(), &mut effects);
             }
+        }
+        effects
+    }
+
+    /// Takes the question `ticket` off the desk, if it is in front of
+    /// somebody.
+    fn take_asked(&mut self, ticket: u64) -> Option<Open> {
+        std::iter::once(&mut self.everyone)
+            .chain(self.posts.values_mut())
+            .find_map(|post| post.asking.take_if(|open| open.ticket == ticket))
+    }
+
+    /// Drops the question of a call that was abandoned, then moves on.
+    /// Nobody answered it, so nothing is decided and nothing announced.
+    fn abandoned(&mut self, ticket: u64) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        // It may have been answered first.
+        if let Some(open) = self.take_asked(ticket) {
+            let at = self.post_of(open.invocation.conversation.as_ref());
+            self.advance(at.as_ref(), &mut effects);
         }
         effects
     }
@@ -1236,10 +1306,7 @@ impl Desk {
         let mut effects = Vec::new();
         // An answer to anything but an open question is one that arrived
         // after its question came down.
-        let Some(open) = std::iter::once(&mut self.everyone)
-            .chain(self.posts.values_mut())
-            .find_map(|post| post.asking.take_if(|open| open.ticket == ticket))
-        else {
+        let Some(open) = self.take_asked(ticket) else {
             return effects;
         };
         let conversation = open.invocation.conversation.clone();
@@ -2110,6 +2177,101 @@ mod tests {
         assert_eq!(approvals_in(&next), 2);
         // A different tool still gets its own question.
         assert_eq!(questions(&next), [3]);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_crosses_with_a_stop_leaves_the_next_question_alone() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let somebody = person(&mut runtime, Answer::Yes).await;
+        let tools = ["bash", "write_file", "edit_file"];
+        let (mut desk, _held, _taken) = desk_with_three_calls(&somebody, tools);
+
+        // The stop came first. Nothing is announced for a call that nobody
+        // answered.
+        let next = desk.abandoned(1);
+        assert_eq!((questions(&next), next.len()), (vec![2], 1));
+        assert!(desk.answered(Answered::new(1, Answer::Always)).is_empty());
+        assert!(desk.remembered.is_empty());
+
+        // The answer came first.
+        let next = desk.answered(Answered::new(2, Answer::Yes));
+        assert_eq!((questions(&next), approvals_in(&next)), (vec![3], 1));
+        assert!(desk.abandoned(2).is_empty());
+        let last = desk.answered(Answered::new(3, Answer::Yes));
+        assert_eq!(approvals_in(&last), 1);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// Somebody who reads every question and answers none.
+    #[acton_actor]
+    struct Silent {
+        read: Option<runtime::mpsc::Sender<(u64, String)>>,
+    }
+
+    #[tokio::test]
+    async fn a_question_whose_turn_was_stopped_makes_way_for_the_one_behind_it() {
+        const SOON: std::time::Duration = std::time::Duration::from_secs(10);
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let approvals = open(&mut runtime, ApprovalMode::Ask, &[]).await;
+        let (read, mut reads) = runtime::mpsc::channel(8);
+        let mut silent = runtime.new_actor::<Silent>();
+        silent.model.read = Some(read);
+        silent.act_on::<Question>(|actor, ctx| {
+            let Question {
+                ticket, invocation, ..
+            } = ctx.message().clone();
+            let read = actor.model.read.clone().expect("somebody reads");
+            Reply::pending(async move {
+                let _ = read.send((ticket, invocation.tool_name)).await;
+            })
+        });
+        let silent = silent.start().await;
+        let own = ConversationId::new();
+        let (_here, leash) = watch::channel(());
+        approvals.staff(&silent).await;
+        approvals.staff_conversation(&own, &silent, leash).await;
+
+        // The runtime's staff, and a conversation's own.
+        for conversation in [None, Some(own)] {
+            let ask = |tool: &str| {
+                let approvals = approvals.clone();
+                let invocation = ToolInvocation {
+                    conversation: conversation.clone(),
+                    ..call(tool, json!({}))
+                };
+                Box::pin(async move { approvals.decide(invocation).await })
+            };
+            let mut first = ask("bash");
+            let stopped = tokio::select! {
+                _ = &mut first => panic!("nobody answered"),
+                read = reads.recv() => read.expect("it is asked").0,
+            };
+            // The one behind it, as an agent it delegates to would ask.
+            let mut second = ask("write_file");
+            assert!(futures::poll!(&mut second).is_pending());
+            drop(first);
+            let (ticket, tool) = tokio::select! {
+                _ = &mut second => panic!("nobody answered"),
+                read = tokio::time::timeout(SOON, reads.recv()) => {
+                    read.expect("it comes up").expect("it is asked")
+                }
+            };
+            assert_ne!(ticket, stopped);
+            assert_eq!(tool, "write_file");
+            drop(second);
+        }
+
+        // An open question does not hold up the stop.
+        let mut last = Box::pin(approvals.decide(call("bash", json!({}))));
+        tokio::select! {
+            _ = &mut last => panic!("nobody answered"),
+            read = reads.recv() => assert!(read.is_some()),
+        }
+        let stopped = tokio::time::timeout(SOON, approvals.desk.get().expect("open").stop());
+        let (stopped, last) = tokio::join!(stopped, last);
+        stopped.expect("in time").expect("it stops");
+        assert!(matches!(last, ApprovalDecision::Deny { .. }));
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
