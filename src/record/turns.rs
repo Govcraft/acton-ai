@@ -21,7 +21,7 @@ use crate::record::meta::{
     ConfigMeta, Input, MemoryUse, Platform, ProviderMeta, RunMeta, RunStatus, Settings,
 };
 use crate::record::shelf::{self, OpenMark, Tidied};
-use crate::record::writer::{Files, LiveSecrets, Recording, Taken};
+use crate::record::writer::{write_whole, Files, LiveSecrets, Recording, Taken};
 use crate::record::{receipt, remover, setup, RunRecord, RunRecorder, Setup, TurnReceipt};
 use crate::types::{ConversationId, TurnId};
 
@@ -551,8 +551,8 @@ pub struct RecordFile {
     /// Where its record is.
     pub file: PathBuf,
     /// Whether the turn still runs, so that the file holds what it did so
-    /// far. `false` for a turn that was cut off when its program ended,
-    /// though its record says `running` too.
+    /// far. `false` for a turn that was cut off when its program ended, also
+    /// while its record still says `running`.
     pub running: bool,
 }
 
@@ -615,8 +615,8 @@ pub struct StoredRecord {
     /// Where the record is.
     pub file: PathBuf,
     /// Whether the turn still runs, so that this is what it did so far.
-    /// `false` for a turn that was cut off when its program ended, though
-    /// its record says `running` too.
+    /// `false` for a turn that was cut off when its program ended, also while
+    /// its record still says `running`.
     pub running: bool,
 }
 
@@ -754,9 +754,9 @@ impl std::error::Error for RecordsError {}
 ///
 /// A record is `<folder>/<conversation>/<turn>.json`, readable by its owner
 /// only. It is written while the turn runs, so a program that is killed
-/// leaves the record as it stood, with the status `running`. The keys the
-/// runtime calls its services with are taken out of it on the way to the
-/// disk.
+/// leaves the record as it stood, with the status `running`. That becomes
+/// `cut_off` when the conversation is kept again. The keys the runtime calls
+/// its services with are taken out of a record on the way to the disk.
 ///
 /// Once the records take more than the limit, the oldest go, whichever
 /// conversation they belong to. A conversation that is kept by this actor or
@@ -1437,7 +1437,11 @@ fn open(actor: &mut Actor, about: KeepConversation, asked: OutboundEnvelope) {
             if !looks {
                 return (None, None);
             }
-            (OpenMark::take(&at).map(Arc::new), last_setup(&at))
+            let mark = OpenMark::take(&at).map(Arc::new);
+            if mark.is_some() {
+                end_what_was_cut_off(&at);
+            }
+            (mark, last_setup(&at))
         })
         .await
         .unwrap_or((None, None));
@@ -1876,6 +1880,33 @@ pub(super) async fn read_whole(
         written(records, conversation, turn.clone()).await;
     }
     read().await
+}
+
+/// Ends the records in `folder` that say `running`. Call it with the
+/// folder's [mark](OpenMark): then nobody runs those turns, so their program
+/// ended first. Each keeps the time it was last written with as its end.
+///
+/// It goes back from the newest and no further than to one that is over,
+/// because every record before that had a program after it.
+fn end_what_was_cut_off(folder: &Path) {
+    for RecordFile { file, .. } in records_in(folder).iter().rev() {
+        let stored = std::fs::read(file).ok();
+        // Read as what it is and not as a `RunRecord`, so that nothing is
+        // lost of one that a later version wrote.
+        let record = stored.and_then(|stored| serde_json::from_slice(&stored).ok());
+        let Some(mut record) = record.filter(says_it_runs) else {
+            return;
+        };
+        record["meta"]["status"] = serde_json::json!(RunStatus::CutOff);
+        // Its secrets were taken out when it was written.
+        if let Err(error) = write_whole(file, "run record", &record, &[]) {
+            tracing::warn!(%error, "the record of a turn that was cut off still says it runs");
+        }
+    }
+}
+
+fn says_it_runs(record: &serde_json::Value) -> bool {
+    record["meta"]["status"] == serde_json::json!(RunStatus::Running)
 }
 
 /// The setup the conversation's last recorded turn was made with.
