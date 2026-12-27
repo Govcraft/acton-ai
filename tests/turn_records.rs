@@ -23,8 +23,8 @@ use acton_ai::policy::{Refused, ToolPolicy};
 use acton_ai::prelude::*;
 use acton_ai::record::{
     KeepConversation, LetGo, ListRecords, ReadRecord, RecordKept, Recorded, RecordsConfig,
-    RecordsErrorKind, RecordsRemoved, RunRecord, TurnBegan, TurnEnding, TurnOver, TurnRecorded,
-    TurnRecords, WhenKept,
+    RecordsErrorKind, RecordsRemoved, RecordsRemover, RunRecord, TurnBegan, TurnEnding, TurnOver,
+    TurnRecorded, TurnRecords, WhenKept,
 };
 use acton_ai::safe_defaults::SafeDefaults;
 use mock_llm::{MockServer, Round};
@@ -420,6 +420,60 @@ async fn older_records_make_room_but_not_those_of_a_kept_conversation() {
     assert!(files[0].exists(), "the older one is of a kept conversation");
     assert!(!files[1].exists());
     ai.shutdown().await.expect("a clean shutdown");
+}
+
+/// A program can keep its sessions in a runtime that no engine is in.
+#[tokio::test]
+async fn records_go_with_their_session_where_no_engine_runs() {
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let (seen, mut removed) = mpsc::unbounded_channel();
+    let mut removals = runtime.new_actor::<Removals>();
+    removals.model.seen = Some(seen);
+    removals.mutate_on_sync::<RecordsRemoved>(|actor, ctx| {
+        if let Some(seen) = &actor.model.seen {
+            let _ = seen.send(ctx.message().clone());
+        }
+    });
+    removals.handle().subscribe::<RecordsRemoved>().await;
+    removals.start().await;
+
+    let store = MemoryStore::spawn(&mut runtime).await;
+    let config = PersistenceConfig::in_memory();
+    let ready = store.ask(InitMemoryStore { config }).await;
+    ready.expect("answered").result.expect("the store opens");
+    let create = CreateSession::named("gone", AgentId::new());
+    let created = store.ask(create).await.expect("answered");
+    let id = created.result.expect("created");
+
+    let dir = tempfile::tempdir().expect("a folder");
+    let (turns, runs) = (dir.path().join("turns"), dir.path().join("again"));
+    let config = RecordsConfig::new(&turns).with_runs(&runs);
+    RecordsRemover::start(&runtime, config).await;
+    // Runs lie under the conversation, and before 0.44 under the turn.
+    let chat = id.to_string();
+    let (now, before) = (runs.join(&chat).join("turn_01"), runs.join("turn_01"));
+    let of_another = runs.join("turn_02").join("again_01").join("records");
+    let written = [
+        turns.join(&chat),
+        now.join("again_02").join("records"),
+        before.join("again_01").join("records"),
+        of_another.clone(),
+    ];
+    for folder in &written {
+        std::fs::create_dir_all(folder).expect("a folder");
+        std::fs::write(folder.join("turn_01.json"), "{}").expect("written");
+    }
+
+    let name = "gone".to_string();
+    let deleted = store.ask(DeleteSession { name }).await.expect("answered");
+    deleted.result.expect("deleted");
+
+    let gone = removed.recv().await.expect("told");
+    assert_eq!(gone.conversation, id);
+    assert_eq!((gone.runs, gone.result), (2, Ok(1)));
+    assert!(!turns.join(&chat).exists() && !runs.join(&chat).exists());
+    assert!(!before.exists() && of_another.exists());
+    runtime.shutdown_all().await.expect("a clean shutdown");
 }
 
 /// The records of a conversation go with its session, also one that was

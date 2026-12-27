@@ -292,10 +292,16 @@ pub struct SamplingParams {
     /// corresponding key in [`ProviderConfig::extra_body`] for this call.
     #[serde(default, skip_serializing_if = "ExtraBody::is_empty")]
     pub extra_body: ExtraBody,
-    /// Structured-output control for compatible OpenAI endpoints; ignored by Anthropic.
+    /// The JSON Schema to hold the answer to.
+    ///
+    /// Anthropic takes only a part of JSON Schema, so the schema is written
+    /// in the form it accepts and the rest is told to the model in words:
+    /// check the answer against your own schema. Ignored by a Claude model
+    /// that has no structured outputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_format: Option<ResponseFormat>,
-    /// Optional OpenAI-compatible reasoning control; ignored by Anthropic.
+    /// How much the model reasons before it answers. `None` leaves it to
+    /// the provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Controls randomness in generation.

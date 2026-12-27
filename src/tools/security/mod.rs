@@ -26,11 +26,12 @@
 //!
 //! By default, `PathValidator` blocks:
 //! - Path traversal attempts (`..`)
-//! - Git directories (`.git`)
-//! - Environment files (`.env`)
+//! - Git's own folder (`.git`), not `.github` or `.gitignore`
+//! - Files with secrets (`.env`, `.env.local`, `prod.env`), not `.env.example`
 //!
 //! And restricts access to the current working directory.
 
 mod path;
 
+pub(crate) use path::is_git_dir;
 pub use path::{PathValidationError, PathValidator};

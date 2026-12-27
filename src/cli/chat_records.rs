@@ -14,6 +14,7 @@ use crate::cli::error::CliError;
 use crate::cli::runtime::CliRuntime;
 use crate::cli::trust::Trust;
 use crate::cli::turn_shelf;
+use crate::record::remover;
 use crate::record::{
     KeepConversation, MemoryUse, ReadRecord, Recorded, RecordsConfig, RunRecorder, StoredRecord,
     TurnBegan, TurnEnding, TurnOver, TurnRecords, WhenKept,
@@ -41,25 +42,41 @@ pub(super) fn beside(db_path: impl AsRef<Path>) -> PathBuf {
         .to_path_buf()
 }
 
+/// Where `/again` keeps its runs: beside the folder of turn records, not
+/// inside it. What is in there is one folder per conversation, kept under a
+/// size limit of its own.
+fn runs_beside(turns: &Path) -> PathBuf {
+    turns.with_file_name("again")
+}
+
+/// The folders the command keeps records in, given that of the turns.
+fn folders(turns: PathBuf) -> RecordsConfig {
+    let runs = runs_beside(&turns);
+    RecordsConfig::new(turns).with_runs(runs)
+}
+
+/// How many records went with a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Gone {
+    pub(super) turns: usize,
+    /// Those of the runs that `/again` made of its turns.
+    pub(super) runs: usize,
+}
+
 /// Removes the records of a conversation whose session was deleted, in a
-/// command that runs no [`TurnRecords`]. Returns how many there were.
-pub(super) async fn remove(
-    db_path: &str,
-    conversation: &ConversationId,
-) -> Result<usize, CliError> {
-    let folder = directory(db_path).join(conversation.to_string());
-    let at = folder.clone();
-    tokio::task::spawn_blocking(move || crate::record::shelf::remove(&at, None))
-        .await
-        .map_err(std::io::Error::other)
-        .and_then(|removed| removed)
-        .map_err(|error| {
-            CliError::request(format!(
-                "the session is deleted, but the records of its turns are left in '{}': {error}. \
-                 They hold what was said, so delete that folder yourself",
-                folder.display()
-            ))
-        })
+/// command that runs no [`TurnRecords`].
+pub(super) async fn remove(db_path: &str, conversation: &ConversationId) -> Result<Gone, CliError> {
+    let removed = remover::remove(&folders(directory(db_path)), conversation, None).await;
+    match removed.result {
+        Ok(turns) => Ok(Gone {
+            turns,
+            runs: removed.runs,
+        }),
+        Err(error) => Err(CliError::request(format!(
+            "the session is deleted, but some of its records are left: {error}. \
+             They hold what was said, so delete that folder yourself"
+        ))),
+    }
 }
 
 /// Keeps a record of each turn of a chat, or of a one-shot message.
@@ -92,7 +109,7 @@ impl ChatRecords {
         chat: Chat<'_>,
     ) -> Option<Self> {
         let limit_mb = limit_mb.unwrap_or(turn_shelf::DEFAULT_LIMIT_MB);
-        let config = RecordsConfig::new(rt.records_directory()).with_limit_mb(limit_mb);
+        let config = folders(rt.records_directory()).with_limit_mb(limit_mb);
         let records = TurnRecords::start(&rt.ai, config).await;
         let keep = KeepConversation::new(chat.conversation.clone(), &trust.workspace)
             .in_session(chat.session)
@@ -179,14 +196,14 @@ impl ChatRecords {
         &self.workspace
     }
 
-    /// Where `/again` keeps its runs: beside the folder of turn records,
-    /// not inside it. What is in there is one folder per conversation, kept
-    /// under a size limit.
+    /// Where `/again` keeps its runs.
     pub(super) fn again(&self) -> PathBuf {
-        self.folder
-            .parent()
-            .and_then(Path::parent)
-            .unwrap_or(&self.folder)
-            .join("again")
+        runs_beside(self.folder.parent().unwrap_or(&self.folder))
+    }
+
+    /// The most all records of turns may take, in MiB, and all records of
+    /// runs. 0 for no limit.
+    pub(super) const fn limit_mb(&self) -> u64 {
+        self.limit_mb
     }
 }

@@ -41,6 +41,7 @@ use crate::cli::chat_records::ChatRecords;
 use crate::cli::commands::eval::case::RecordedTurn;
 use crate::cli::error::CliError;
 use crate::cli::setup;
+use crate::cli::turn_shelf;
 use crate::conversation::{Conversation, StreamToken, DEFAULT_SYSTEM_PROMPT};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
@@ -662,7 +663,8 @@ pub(super) async fn run(
     // records of the chat's turns.
     let again = match (&records, &cases.again) {
         (Some(records), Some(desk)) => {
-            let mut how = RunsConfig::new(records.again(), desk.config.clone());
+            let mut how = RunsConfig::new(records.again(), desk.config.clone())
+                .with_limit_mb(records.limit_mb());
             if let Some(file) = &desk.config_file {
                 how = how.config_file(file);
             }
@@ -1874,7 +1876,13 @@ impl Chat<'_> {
             .await;
         match over {
             Ok(over) => {
-                super::again::summary(&over, plan.expect.is_some(), dirs::home_dir().as_deref())
+                let home = dirs::home_dir();
+                let mut lines =
+                    super::again::summary(&over, plan.expect.is_some(), home.as_deref());
+                let limit = self.records.as_ref().map_or(0, ChatRecords::limit_mb);
+                let made_room = turn_shelf::said_of_runs(over.removed, over.removed_bytes, limit);
+                lines.extend(made_room.map(|said| Line::dim(format!("  {said}"))));
+                lines
             }
             Err(why) => vec![refused(format!("The runs did not finish: {why}"))],
         }

@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod breaker;
+mod claude;
 mod config;
 mod content;
 mod effort;

@@ -415,6 +415,11 @@ pub enum StopReason {
     ToolUse,
     /// User-initiated stop
     StopSequence,
+    /// The provider could not make the reply fit the schema it was held to.
+    ///
+    /// Discard the whole reply and run none of its tool calls. The same
+    /// request, sent again, can succeed. Its tokens are billed.
+    SchemaEnforcementFailed,
     /// The request failed terminally and will not be retried.
     ///
     /// Emitted by the provider when a request errors without a retry (or
