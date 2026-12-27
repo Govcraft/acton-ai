@@ -6,6 +6,7 @@
 //! - [`open`] finds a saved chat or makes a new one, and reads it.
 //! - [`sessions`] runs open chats, each in an actor of its own, and
 //!   [`chat`] is what such an actor is told and says.
+//! - [`asked`] is what a chat asks the person, and how they answer.
 //! - [`view`] is an open chat at one moment, with what runs and what waits.
 //! - [`row`] is a chat as a list to draw: questions, answers and commands.
 //!
@@ -16,6 +17,7 @@
 //! - [`note`] is what is kept with a saved turn besides its messages.
 //! - [`back`] is where a chat can be taken back to, and what that would undo.
 
+pub mod asked;
 pub mod back;
 pub mod chat;
 mod ledger;
