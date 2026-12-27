@@ -119,7 +119,8 @@ impl Request for WhenIdle {
 #[acton_message]
 pub(crate) struct SendNothingMore;
 
-/// The provider's queue is empty and stays so.
+/// The provider's queue is empty and stays so, and no request that is over
+/// has a word left to say to it.
 #[acton_message]
 pub(crate) struct QueueClosed;
 
@@ -154,6 +155,16 @@ struct InFlight {
     /// Only the provider holds this. Dropping the actor drops it, which wakes
     /// the request too, even on a forced stop.
     cancel: Option<oneshot::Sender<()>>,
+    /// Whether it has said how it ended. What follows is only the end of its
+    /// task.
+    over: bool,
+}
+
+impl InFlight {
+    /// Whether the request ends by itself from here on, soon.
+    fn is_ending(&self) -> bool {
+        self.over || self.cancel.is_none()
+    }
 }
 
 /// Internal message reporting the outcome of a dispatched request.
@@ -163,8 +174,10 @@ struct InFlight {
 /// only what the handler managed to dispatch.
 #[acton_message]
 struct RequestOutcome {
-    /// Whether the request completed successfully
-    succeeded: bool,
+    dispatch: DispatchId,
+    /// Whether the request completed successfully, or `None` when how it
+    /// ended says nothing about the provider's health.
+    succeeded: Option<bool>,
 }
 
 /// Pending request in the queue.
@@ -328,6 +341,9 @@ pub struct LLMProvider {
     /// Everyone waiting to hear that nothing is queued or in flight. Each
     /// is told once.
     waiting_for_idle: Vec<OutboundEnvelope>,
+    /// Everyone who told the provider to send nothing more and has not been
+    /// answered.
+    closing_queue: Vec<OutboundEnvelope>,
     /// The number the next dispatch takes.
     next_dispatch: DispatchId,
     /// Whether the provider was told to send nothing more
@@ -474,6 +490,26 @@ fn answer_when_idle(
     Reply::pending(async move {
         for waiter in waiting {
             waiter.send(ProviderIdle).await;
+        }
+    })
+}
+
+/// Answers everyone who told the provider to send nothing more, once no
+/// request is about to end.
+///
+/// A request's task says that it has ended after its caller has the answer. A
+/// caller that then stops the runtime at once could close this mailbox before
+/// that word arrived.
+fn answer_when_closed(
+    actor: &mut ManagedActor<Started, LLMProvider>,
+) -> futures::future::BoxFuture<'static, ()> {
+    if actor.model.in_flight.values().any(InFlight::is_ending) {
+        return Reply::ready();
+    }
+    let waiting = std::mem::take(&mut actor.model.closing_queue);
+    Reply::pending(async move {
+        for waiter in waiting {
+            waiter.send(QueueClosed).await;
         }
     })
 }
@@ -774,7 +810,11 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
 
     builder.mutate_on::<DispatchEnded>(|actor, envelope| {
         actor.model.in_flight.remove(&envelope.message().0);
-        answer_when_idle(actor)
+        let (closed, idle) = (answer_when_closed(actor), answer_when_idle(actor));
+        Reply::pending(async move {
+            closed.await;
+            idle.await;
+        })
     });
 
     builder.mutate_on::<WhenIdle>(|actor, envelope| {
@@ -786,16 +826,16 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         actor.model.shutting_down = true;
         let never_sent = std::mem::take(&mut actor.model.queue);
         let model = configured_model(actor);
-        let idle = answer_when_idle(actor);
+        actor.model.closing_queue.push(envelope.reply_envelope());
+        let (closed, idle) = (answer_when_closed(actor), answer_when_idle(actor));
         let broker = actor.broker().clone();
-        let reply = envelope.reply_envelope();
         Reply::pending(async move {
             for waiting in never_sent {
                 let end = failed_round(waiting.request.correlation_id, model.clone());
                 settle_round(&broker, &end.correlation_id, RoundOutcome::NotServed).await;
                 broker.broadcast(end).await;
             }
-            reply.send(QueueClosed).await;
+            closed.await;
             idle.await;
         })
     });
@@ -912,7 +952,16 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
 
     // Handle request outcome reports from the processing helpers
     builder.mutate_on::<RequestOutcome>(|actor, envelope| {
-        let succeeded = envelope.message().succeeded;
+        let RequestOutcome {
+            dispatch,
+            succeeded,
+        } = *envelope.message();
+        if let Some(request) = actor.model.in_flight.get_mut(&dispatch) {
+            request.over = true;
+        }
+        let Some(succeeded) = succeeded else {
+            return Reply::ready();
+        };
         if succeeded {
             actor.model.metrics.requests_success += 1;
         } else {
@@ -1279,6 +1328,7 @@ fn dispatch_request(
         InFlight {
             correlation_id: request.correlation_id.clone(),
             cancel: Some(cancel),
+            over: false,
         },
     );
 
@@ -1414,9 +1464,12 @@ async fn report_failure(ctx: &DispatchContext, request: &LLMRequest, error: &LLM
     // A plan that has run out and a sign-in that has ended are answers the
     // service gave correctly about one person's account. They are no
     // evidence that the provider is failing, so its health hears nothing.
-    if !error.is_account_state() {
-        ctx.provider.send(RequestOutcome { succeeded: false }).await;
-    }
+    ctx.provider
+        .send(RequestOutcome {
+            dispatch: ctx.dispatch,
+            succeeded: (!error.is_account_state()).then_some(false),
+        })
+        .await;
 
     let Some(retry_after) = error.retry_after() else {
         return;
@@ -2237,9 +2290,12 @@ async fn process_streaming_request(
                 RoundOutcome::Served
             };
             settle_round(broker, correlation_id, outcome).await;
-            if !was_cancelled {
-                ctx.provider.send(RequestOutcome { succeeded }).await;
-            }
+            ctx.provider
+                .send(RequestOutcome {
+                    dispatch: ctx.dispatch,
+                    succeeded: (!was_cancelled).then_some(succeeded),
+                })
+                .await;
 
             broker
                 .broadcast(LLMStreamEnd {
@@ -2356,7 +2412,12 @@ async fn process_non_streaming_request(
             );
             report_usage(ctx, request, counted, estimated).await;
             settle_round(broker, correlation_id, RoundOutcome::Served).await;
-            ctx.provider.send(RequestOutcome { succeeded: true }).await;
+            ctx.provider
+                .send(RequestOutcome {
+                    dispatch: ctx.dispatch,
+                    succeeded: Some(true),
+                })
+                .await;
 
             let mut tool_calls = response.tool_calls;
             if request.own_call_ids {

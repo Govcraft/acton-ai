@@ -160,8 +160,11 @@ impl Turns {
 
     /// Whether the supervisor can be stopped without a message of its own
     /// arriving after its mailbox has closed.
+    ///
+    /// A turn whose caller has gone, with its answer or without, stops by
+    /// itself. It is left to, since a stop from here would overtake it.
     fn quiet(&self) -> bool {
-        self.closing && self.releasing == 0
+        self.closing && self.releasing == 0 && !self.open.iter().any(|turn| turn.line.is_closed())
     }
 
     /// Tells the caller of `turn_id` that its turn was cancelled.
@@ -325,6 +328,10 @@ impl Request for Quiesce {
 #[acton_message]
 struct Released;
 
+/// The turn has settled everything it opened and told its caller.
+#[acton_message]
+struct Closed;
+
 /// Asks to be told when no turn is open.
 #[acton_message]
 struct WhenNoTurns;
@@ -361,11 +368,14 @@ pub(crate) fn nothing_left_open<T>(answer: &Result<T, AskError>) -> bool {
 
 /// Gets the turn supervisor ready for the runtime to stop.
 ///
-/// Returns once the supervisor has no message of its own in flight. It does
-/// not wait for running turns: stopping the runtime is what ends those. A
-/// supervisor that has already stopped has nothing in flight either.
+/// Returns once the supervisor has no message of its own in flight, and the
+/// turns that nobody waits for any more have stopped. It does not wait for
+/// running turns: stopping the runtime is what ends those. A supervisor that
+/// has already stopped has nothing in flight either, and one with a turn that
+/// does not stop may not hold up a shutdown.
 pub(crate) async fn quiesce(turns: &ActorHandle) {
-    let _ = turns.ask(Quiesce).await;
+    const LIMIT: Duration = Duration::from_secs(5);
+    let _ = turns.ask_with_timeout(Quiesce, LIMIT).await;
 }
 
 /// Starts the supervisor every turn in the runtime runs under.
@@ -434,7 +444,11 @@ pub(crate) async fn start_turns(runtime: &mut ActorRuntime) -> (ActorHandle, Sto
             release_and_report(actor.handle(), &ctx.message().child_id);
         }
         pay_owed(actor);
-        answer_when_none_open(actor)
+        let (none_open, quiet) = (answer_when_none_open(actor), answer_when_quiet(actor));
+        Reply::pending(async move {
+            none_open.await;
+            quiet.await;
+        })
     });
 
     turns.mutate_on_sync::<TellWhenSettled>(|actor, ctx| {
@@ -537,17 +551,26 @@ fn release_and_report(supervisor: &ActorHandle, child: &Ern) {
     });
 }
 
-/// Forgets a child that has stopped, whose record the supervisor would
+/// Forgets a tool call that has stopped, whose record the turn would
 /// otherwise keep.
-fn release(supervisor: &ActorHandle, child: &Ern) {
-    let (handle, child) = (supervisor.clone(), child.clone());
-    // Releasing waits on the supervisor's mailbox, so it cannot happen in the
+///
+/// Not once the turn is ending: its records go with it, and a request to
+/// drop one would find its mailbox closed. [`Run::stop_work`] ends the
+/// requests that are still on their way then, for the same reason.
+fn forget(actor: &mut ManagedActor<Started, Turn, Supervising>, call: &Ern) {
+    let turn = actor.handle().clone();
+    let Some(run) = actor.model.run.as_mut().filter(|run| !run.is_closing()) else {
+        return;
+    };
+    run.releasing.retain(|release| !release.is_finished());
+    let (handle, call) = (turn.clone(), call.clone());
+    // Releasing waits on the turn's mailbox, so it cannot happen in the
     // handler that asked for it.
-    supervisor.tracker().spawn(async move {
-        if let Err(error) = handle.release(&child).await {
-            tracing::debug!(%child, %error, "a stopped actor was not released");
+    run.releasing.push(turn.tracker().spawn(async move {
+        if let Err(error) = handle.release(&call).await {
+            tracing::debug!(%call, %error, "a stopped tool call was not released");
         }
-    });
+    }));
 }
 
 /// Hands a turn to the supervisor.
@@ -707,6 +730,8 @@ struct Run {
     /// The tool calls being made, and how many there have been.
     calls: Vec<OpenCall>,
     called: u64,
+    /// How many of their actors have not stopped yet.
+    running: usize,
     /// What calls reported while the turn was busy, oldest first.
     news: VecDeque<News>,
     /// How many times each tool has been called, for the caps of the tool
@@ -717,10 +742,14 @@ struct Run {
     /// delegated below it. The same call is refused again without asking.
     /// Gone with the run, so the person's next message starts afresh.
     refusals: TurnRefusals,
+    /// Stopped tool calls whose records are being forgotten.
+    releasing: Vec<runtime::task::JoinHandle<()>>,
     /// Watches for the caller hanging up.
     caller: runtime::task::JoinHandle<()>,
     /// Set by whichever comes first of an ending and a shutdown.
     closing: AtomicBool,
+    /// Everything the turn owed is settled, and its caller has been told.
+    closed: bool,
 }
 
 impl Run {
@@ -740,6 +769,9 @@ impl Run {
         }
         for open in &self.calls {
             open.call.stop();
+        }
+        for release in &self.releasing {
+            release.abort();
         }
         self.caller.abort();
     }
@@ -839,10 +871,20 @@ fn configure(turn: &mut ManagedActor<Idle, Turn, Supervising>, assignment: Optio
             run.refusals.record(&release.tool, arguments, reason);
         }
     });
-    turn.mutate_on_sync::<ChildTerminated>(|actor, ctx| {
+    turn.mutate_on::<ChildTerminated>(|actor, ctx| {
         let child = &ctx.message().child_id;
-        release(actor.handle(), child);
+        if let Some(run) = actor.model.run.as_mut() {
+            run.running = run.running.saturating_sub(1);
+        }
+        forget(actor, child);
         lost(actor, child);
+        stop_when_done(actor)
+    });
+    turn.mutate_on::<Closed>(|actor, _| {
+        if let Some(run) = actor.model.run.as_mut() {
+            run.closed = true;
+        }
+        stop_when_done(actor)
     });
     #[cfg(test)]
     turn.mutate_on::<tests::Crash>(|actor, _| {
@@ -878,6 +920,19 @@ fn awaits(actor: &ManagedActor<Started, Turn, Supervising>, step: u64) -> bool {
 fn stop(actor: &ManagedActor<Started, Turn, Supervising>) -> BoxFuture<'static, ()> {
     let turn = actor.handle().clone();
     Reply::pending(async move { turn.send(SystemSignal::Terminate).await })
+}
+
+/// Ends a turn that has settled everything, once its tool calls have stopped.
+///
+/// A call answers the turn first and then stops itself. A turn that stopped in
+/// between would take the call down with it, and the call's own word to stop
+/// would find its mailbox closed.
+fn stop_when_done(actor: &ManagedActor<Started, Turn, Supervising>) -> BoxFuture<'static, ()> {
+    let run = actor.model.run.as_ref();
+    if run.is_some_and(|run| run.closed && run.running == 0) {
+        return stop(actor);
+    }
+    Reply::ready()
 }
 
 /// Admits the turn and announces it, or refuses it.
@@ -927,11 +982,14 @@ fn begin(
         pending: None,
         calls: Vec::new(),
         called: 0,
+        running: 0,
         news: VecDeque::new(),
         counts: TurnCounts::new(),
         refusals: TurnRefusals::default(),
+        releasing: Vec::new(),
         caller,
         closing: AtomicBool::new(false),
+        closed: false,
     });
 
     // The claim is the turn's exclusivity: a checkpoint ID has exactly one
@@ -1150,6 +1208,7 @@ fn call(
     match tool_call::start(actor, number, step, log) {
         Ok(call) => {
             if let Some(run) = actor.model.run.as_mut() {
+                run.running += 1;
                 run.calls.push(OpenCall {
                     number,
                     position,
@@ -1281,7 +1340,7 @@ fn close(
             if AssertUnwindSafe(closing).catch_unwind().await.is_err() {
                 tracing::error!("a turn panicked while finishing");
             }
-            turn.send(SystemSignal::Terminate).await;
+            turn.send(Closed).await;
         }
         .instrument(log),
     );

@@ -10,6 +10,9 @@
 //! Nothing here synchronizes with `sleep`. Barriers are `ask` round-trips and
 //! `SupervisedChild::wait_generation`.
 
+mod logged_errors;
+
+use logged_errors::Errors;
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -774,41 +777,6 @@ async fn shutdown_stops_the_server_actors() -> anyhow::Result<()> {
 // =============================================================================
 // Stopping in order
 // =============================================================================
-
-/// Counts what is logged as an error while it is the thread's subscriber.
-///
-/// The tests here run on one thread, so every actor's task logs to it.
-#[derive(Clone, Default)]
-struct Errors(Arc<std::sync::Mutex<Vec<String>>>);
-
-impl Errors {
-    fn seen(&self) -> Vec<String> {
-        self.0.lock().expect("the list is not poisoned").clone()
-    }
-}
-
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Errors {
-    fn on_event(
-        &self,
-        event: &tracing::Event<'_>,
-        _ctx: tracing_subscriber::layer::Context<'_, S>,
-    ) {
-        struct Text(String);
-        impl tracing::field::Visit for Text {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                self.0.push_str(&format!("{}={value:?} ", field.name()));
-            }
-        }
-        if *event.metadata().level() == tracing::Level::ERROR {
-            let mut text = Text(String::new());
-            event.record(&mut text);
-            self.0
-                .lock()
-                .expect("the list is not poisoned")
-                .push(text.0);
-        }
-    }
-}
 
 /// A server tells its supervisor when it has stopped. Stopped in order, that
 /// word finds the supervisor's mailbox open. Stopped all at once it did not,
