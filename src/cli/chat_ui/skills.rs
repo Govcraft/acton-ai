@@ -15,7 +15,9 @@ use crate::agreements::{Answer, FileShown};
 use crate::approval::make_safe;
 use crate::cli::settings::tilde;
 use crate::facade::ActonAI;
-use crate::skills::{called, SkillRegistry, SkillSource, SkillsError, StartedSkill};
+use crate::skills::{
+    called, OfferedSkill, SkillRegistry, SkillSource, SkillsError, StartedSkill, Starts,
+};
 
 /// The most skills the list under the box shows.
 pub(crate) const SKILLS_SHOWN: usize = 8;
@@ -46,6 +48,23 @@ pub(crate) struct Offered {
     pub(crate) what: String,
 }
 
+impl From<OfferedSkill<'_>> for Offered {
+    fn from(offered: OfferedSkill<'_>) -> Self {
+        let from = match offered.source {
+            SkillSource::Project if offered.asks_first() => "project, asks first",
+            SkillSource::Project => "project",
+            SkillSource::Personal => "yours",
+            _ => "config",
+        };
+        let what = offered.skill.description();
+        let what = what.split_whitespace().collect::<Vec<_>>().join(" ");
+        Self {
+            name: offered.call,
+            what: format!("{from} · {}", make_safe(&what)),
+        }
+    }
+}
+
 impl Skills {
     pub(crate) fn of(ai: &ActonAI) -> Self {
         Self {
@@ -59,22 +78,25 @@ impl Skills {
     }
 
     /// The skill that `typed` starts. `None` for a message, for a command of
-    /// the chat's own, and for a name nobody knows.
+    /// the chat's own, for a skill that asks first, and for a name nobody
+    /// knows.
     pub(crate) fn started(&self, typed: &str) -> Option<StartedSkill> {
-        let call = called(typed).filter(|call| call.is_skill || !is_own(call.name))?;
-        let now = self.now()?;
-        Some(StartedSkill::new(now.get(call.name)?, call.arguments))
+        match self.now()?.starts(typed, is_own) {
+            Some(Starts::Skill(started)) => Some(started),
+            _ => None,
+        }
     }
 
     /// The question to ask before the skill of the project that `typed`
     /// names can start. `None` when it names none, or one that was agreed
     /// to.
     pub(crate) fn waits(&self, typed: &str) -> Option<(FileShown, FileQuestion)> {
-        let call = called(typed).filter(|call| call.is_skill || !is_own(call.name))?;
-        let now = self.now()?;
-        let mut waiting = now.waiting();
-        let theirs = waiting.find(|theirs| theirs.skill.name() == call.name)?;
-        Some((theirs.shown.clone(), FileQuestion::about_skill(theirs)))
+        match self.now()?.starts(typed, is_own) {
+            Some(Starts::Asks(theirs)) => {
+                Some((theirs.shown.clone(), FileQuestion::about_skill(theirs)))
+            }
+            _ => None,
+        }
     }
 
     /// All of the project's skills, for a person who wants to look at their
@@ -112,40 +134,9 @@ impl Skills {
 
     /// The skills whose names complete what has been typed so far, by name.
     pub(crate) fn offered(&self, typed: &str) -> Vec<Offered> {
-        if !typed.starts_with('/') || typed.contains(char::is_whitespace) {
-            return Vec::new();
-        }
         let now = self.now().unwrap_or_default();
-        let used = now.iter().map(|skill| (skill, false));
-        let waiting = now.waiting().map(|theirs| (&theirs.skill, true));
-        let mut offered: Vec<Offered> = used
-            .chain(waiting)
-            // One that an application made can have a name nobody can type.
-            .filter(|(skill, _)| {
-                let typed = format!("/skill:{}", skill.name());
-                called(&typed).is_some_and(|call| call.name == skill.name())
-            })
-            .map(|(skill, waits)| {
-                let name = skill.name();
-                let from = match now.source(name) {
-                    Some(SkillSource::Project) if waits => "project, asks first",
-                    Some(SkillSource::Project) => "project",
-                    Some(SkillSource::Personal) => "yours",
-                    _ => "config",
-                };
-                let by_kind = is_own(name) || typed.starts_with("/skill:");
-                let kind = if by_kind { "skill:" } else { "" };
-                let what = skill.description();
-                let what = what.split_whitespace().collect::<Vec<_>>().join(" ");
-                Offered {
-                    name: format!("/{kind}{name}"),
-                    what: format!("{from} · {}", make_safe(&what)),
-                }
-            })
-            .filter(|offered| offered.name.starts_with(typed))
-            .collect();
-        offered.sort_by(|one, other| one.name.cmp(&other.name));
-        offered
+        let offered = now.offered(typed, is_own).into_iter();
+        offered.map(Offered::from).collect()
     }
 
     /// The skills as `/help` lists them. Nothing when there are none.
@@ -269,12 +260,13 @@ pub(crate) mod tests {
     #[test]
     fn names_are_offered_as_they_have_to_be_typed() {
         let skills = skills(&[("notes", ""), ("clear", ""), ("new-post", "")]);
-        assert_eq!(names(&skills, "/"), ["/new-post", "/notes", "/skill:clear"]);
+        assert_eq!(names(&skills, "/"), ["/skill:clear", "/new-post", "/notes"]);
         assert_eq!(names(&skills, "/n"), ["/new-post", "/notes"]);
         assert_eq!(
             names(&skills, "/skill:n"),
             ["/skill:new-post", "/skill:notes"]
         );
+        assert_eq!(names(&skills, "/cl"), ["/skill:clear"]);
         assert!(names(&skills, "/notes v1").is_empty());
         // Nobody can type these. A skill's file cannot hold them, and an
         // application that makes its own skill can.

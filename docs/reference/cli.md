@@ -494,7 +494,7 @@ An `@` in a `!` or `/` command, in an earlier message you brought back or in a p
 A skill is a folder with a `SKILL.md` that describes a way of working: how you write release notes, how you review a change. Put yours in `~/.agents/skills`, as in `~/.agents/skills/release-notes/SKILL.md`. Then `/release-notes v1.2` starts the skill `release-notes`. The model gets your message and the whole text of the skill in one go, so it doesn't have to find the skill first. Type `/` to see the skills after the chat's own commands, go on typing to narrow them, and press Tab to complete a name.
 
 - `$ARGUMENTS` in the skill's text stands for all that you typed after the name, `$0` and `$ARGUMENTS[0]` for the first word, `$1` for the second. If the text has no such place, what you typed goes at its end.
-- A command of the chat keeps its name. Start a skill called `clear` with `/skill:clear`. That form works for every skill.
+- A command of the chat keeps its name. Start a skill called `clear` with `/skill:clear`. That form works for every skill. `/cl` lists both, the command first.
 - Under your message the chat shows the skill's name and length. Ctrl+O opens the text the model was given. A chat you open again shows the same, also when the skill has changed since.
 - A skill written for another application can hold commands that the application runs while it reads the skill. Here they are not run: the model sees them as text, and the chat says so. The chat reads the skills when it starts.
 
