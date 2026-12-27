@@ -46,7 +46,8 @@ impl App {
         std::fs::write(&file, config).expect("a file");
         let ai = ActonAI::builder()
             .app_name("chat-session-settings")
-            .config_file(&file);
+            .config_file(&file)
+            .config_records_in(folder.path().join("records"));
         let ai = ai.apply_config(from_str(config).expect("a configuration"));
         let ai = ai.expect("it applies").launch().await.expect("it launches");
         let store = MemoryStore::spawn(&mut ai.runtime().clone()).await;

@@ -22,7 +22,8 @@ use crate::cli::output::{OutputMode, OutputWriter};
 use crate::cli::settings::{self, tilde, Flags, Keep, Kind, Launch, Proposal, Sheet, When};
 use crate::cli::trust::TrustArgs;
 use crate::cli::ConfigSource;
-use crate::config::config_file::{self, Turns};
+use crate::config::config_file;
+use crate::config::records::ConfigRecords;
 
 /// Options for the settings command.
 #[derive(Debug, clap::Args)]
@@ -144,11 +145,11 @@ pub async fn execute<'a>(
         None | Some(SettingsAction::List) => list(output, &sheet, held_back),
         Some(SettingsAction::Set { name, value }) => {
             let asker = Terminal;
-            change(output, &Turns::own(), &sheet, name, value, &asker).await
+            change(output, &source.records(), &sheet, name, value, &asker).await
         }
         Some(SettingsAction::Unset { name }) => {
             let asker = Terminal;
-            change(output, &Turns::own(), &sheet, name, "default", &asker).await
+            change(output, &source.records(), &sheet, name, "default", &asker).await
         }
     }
 }
@@ -371,7 +372,7 @@ impl Asker for Terminal {
 
 async fn change(
     output: &OutputWriter,
-    turns: &Turns,
+    records: &ConfigRecords,
     sheet: &Sheet,
     name: &str,
     value: &str,
@@ -381,7 +382,7 @@ async fn change(
         .propose(name, value, Keep::Saved)
         .map_err(|refusal| CliError::request(format!("{} Nothing was changed.", refusal.said())))?;
     confirm(&proposal, asker)?;
-    let note = config_file::apply(turns, &sheet.file, &proposal.edits).await?;
+    let note = config_file::apply(records, &sheet.file, &proposal.edits).await?;
     if let Some(note) = note {
         output.status(&format!("warning: {note}"))?;
     }
@@ -525,9 +526,9 @@ approval = "ask"
         .expect("a sheet")
     }
 
-    /// Where these tests keep their locks: not the person's own folder.
-    fn turns() -> Turns {
-        Turns::kept_in(&std::env::temp_dir().join("acton-ai-test-config-locks"))
+    /// Where these tests keep locks and agreements: not the person's own folders.
+    fn records() -> ConfigRecords {
+        ConfigRecords::kept_in(&std::env::temp_dir().join("acton-ai-test-config-records"))
     }
 
     fn quiet() -> OutputWriter {
@@ -594,6 +595,33 @@ approval = "ask"
         );
     }
 
+    /// A program that names a folder for them gets the locks of a command
+    /// there, not in the person's own.
+    #[tokio::test]
+    async fn the_command_keeps_its_lock_where_it_is_told_to() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let file = sheet_in(folder.path()).file;
+        let records = folder.path().join("records");
+        let overrides = crate::cli::overrides::ConfigOverrides {
+            config_records: Some(records.clone()),
+            ..Default::default()
+        };
+        let args = SettingsArgs {
+            action: Some(SettingsAction::Set {
+                name: "temperature".to_string(),
+                value: "0.2".to_string(),
+            }),
+        };
+
+        let source = ConfigSource::new(Some(&file), &overrides);
+        execute(&args, &quiet(), source, None, &TrustArgs::default())
+            .await
+            .expect("saved");
+
+        let locks = std::fs::read_dir(records.join("config-locks")).expect("the folder of locks");
+        assert_eq!(locks.count(), 1);
+    }
+
     #[tokio::test]
     async fn a_change_is_checked_and_saved_with_the_comments_kept() {
         let folder = tempfile::tempdir().expect("a folder");
@@ -601,7 +629,7 @@ approval = "ask"
 
         let refused = change(
             &quiet(),
-            &turns(),
+            &records(),
             &sheet,
             "temperature",
             "hot",
@@ -614,7 +642,7 @@ approval = "ask"
 
         change(
             &quiet(),
-            &turns(),
+            &records(),
             &sheet,
             "temperature",
             "0.2",
@@ -636,9 +664,16 @@ approval = "ask"
         // Where there is no sandbox by default there is none to switch off.
         let sandbox = cfg!(unix).then_some(("sandbox", "off"));
         for (name, value) in [("approval", "auto")].into_iter().chain(sandbox) {
-            let refused = change(&quiet(), &turns(), &sheet, name, value, &Scripted::nobody())
-                .await
-                .expect_err("nobody to confirm it");
+            let refused = change(
+                &quiet(),
+                &records(),
+                &sheet,
+                name,
+                value,
+                &Scripted::nobody(),
+            )
+            .await
+            .expect_err("nobody to confirm it");
             assert!(
                 refused
                     .to_string()
@@ -650,7 +685,7 @@ approval = "ask"
         // Tightening needs nobody.
         change(
             &quiet(),
-            &turns(),
+            &records(),
             &sheet,
             "approval",
             "deny",
@@ -666,7 +701,7 @@ approval = "ask"
         let sheet = sheet_in(folder.path());
 
         let person = Scripted::types("yes");
-        let refused = change(&quiet(), &turns(), &sheet, "approval", "auto", &person)
+        let refused = change(&quiet(), &records(), &sheet, "approval", "auto", &person)
             .await
             .expect_err("not the word");
         assert!(refused.to_string().contains("stays asks before changes"));
@@ -683,7 +718,7 @@ approval = "ask"
 
         change(
             &quiet(),
-            &turns(),
+            &records(),
             &sheet,
             "approval",
             "auto",
@@ -703,7 +738,7 @@ approval = "ask"
         assert_eq!(sheet.find("approval").expect("listed").source, Source::File);
         change(
             &quiet(),
-            &turns(),
+            &records(),
             &sheet,
             "effort",
             "high",
@@ -735,7 +770,7 @@ approval = "ask"
         .expect("a sheet");
         change(
             &quiet(),
-            &turns(),
+            &records(),
             &sheet,
             "effort",
             "default",

@@ -355,6 +355,7 @@ async fn an_added_models_settings_change_and_it_can_be_saved() {
         .app_name("adding-settings")
         .from_config_file(&file)
         .expect("the config must apply")
+        .config_records_in(dir.path().join("records"))
         .launch()
         .await
         .expect("launch");
@@ -411,6 +412,7 @@ async fn a_model_with_nothing_of_its_own_can_be_saved() {
             .app_name(app)
             .from_config_file(&file)
             .expect("the config must apply")
+            .config_records_in(dir.path().join("records"))
             .launch()
     };
     let ai = launch("adding-saved-1").await.expect("launch");
@@ -461,6 +463,7 @@ async fn an_added_model_stays_when_the_file_is_edited_from_outside() {
         .app_name("adding-reload")
         .from_config_file(&file)
         .expect("the config must apply")
+        .config_records_in(dir.path().join("records"))
         .launch()
         .await
         .expect("launch");

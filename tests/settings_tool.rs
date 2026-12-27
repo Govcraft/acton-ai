@@ -78,6 +78,7 @@ async fn desk_on(config: &str, with: impl FnOnce(SettingsTool) -> SettingsTool) 
         .app_name("settings-tool")
         .from_config_file(&path)
         .expect("the settings apply")
+        .config_records_in(file.path().join("records"))
         .launch()
         .await
         .expect("launch");

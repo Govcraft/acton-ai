@@ -257,6 +257,9 @@ pub async fn execute<'a>(
             if let Some(file) = saved_to {
                 builder = builder.save_settings_to(file);
             }
+            if let Some(folder) = source.config_records() {
+                builder = builder.config_records_in(folder);
+            }
             if interactive {
                 // What the launch has to say while a local model loads, or
                 // about the window it was loaded with, goes above the
