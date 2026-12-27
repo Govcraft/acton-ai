@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_ai::input::Goes;
+use acton_ai::kept_files::{KeepFilesOf, KeepTurnFiles, KeptFiles, KeptFilesConfig, ListChanges};
 use acton_ai::memory::{
     InitMemoryStore, MemoryStore, PersistenceConfig, PersistenceError, PersistenceErrorKind,
     ReleaseSession, SaveSessionTurn, SessionTurnSaved,
@@ -19,6 +20,7 @@ use acton_ai::session::row::{Question, Row, What};
 use acton_ai::session::sessions::{FindSession, OpenSession, Session, SessionError, Sessions};
 use acton_ai::session::view::{Retry, Step, Unsaved, View};
 use acton_ai::shell::{self, CommandEnded, CommandPrinted, OutputShown, ShellOptions};
+use acton_ai::tools::builtins::WriteFileTool;
 use mock_llm::{runtime_pointed_at, MockServer, Round};
 use serde_json::json;
 use tokio::sync::{mpsc, Notify};
@@ -692,4 +694,154 @@ async fn what_is_sent_while_a_tool_runs_goes_into_the_turn() {
     let again = place.open().await.view();
     assert_eq!(read(&again.rows), said);
     assert_eq!(added(&again), ["use tabs"]);
+}
+
+/// A chat whose model writes `a.txt`, and whose files `kept` keeps.
+struct Writes {
+    session: Session,
+    work: tempfile::TempDir,
+}
+
+impl Writes {
+    async fn new(place: &Place, kept: &ActorHandle) -> Self {
+        let work = tempfile::tempdir().expect("a folder");
+        std::fs::write(work.path().join("a.txt"), "old").expect("a file");
+        let tool = WriteFileTool::new().with_root(work.path().to_path_buf());
+        let opened = OpenChat::named("main").or_create().ask(&place.store).await;
+        let opened = opened.expect("it opens");
+        let conversation = opened
+            .conversation(&place.ai)
+            .with_tool_executor(WriteFileTool::config().definition, tool)
+            .expect("the name is free")
+            .build()
+            .await;
+        let session = OpenSession::new(&place.ai, &conversation)
+            .saved_as(&opened, &place.store)
+            .keeping_files(kept)
+            .ask(&place.sessions)
+            .await
+            .expect("the session starts");
+        Self { session, work }
+    }
+
+    fn a(&self) -> String {
+        std::fs::read_to_string(self.work.path().join("a.txt")).expect("it is there")
+    }
+}
+
+fn write_a() -> Round {
+    let arguments = json!({"path": "a.txt", "content": "new"});
+    Round::tool_call("call_1", "write_file", arguments)
+}
+
+#[tokio::test]
+async fn what_each_turn_changes_is_kept_and_let_go_of_when_the_chat_closes() {
+    let place = Place::new(vec![write_a(), Round::text("Done.")]).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let config = KeptFilesConfig::new(folder.path());
+    let kept = KeptFiles::start(place.ai.runtime(), config.clone()).await;
+    let chat = Writes::new(&place, &kept).await;
+
+    say(&chat.session, "one").await;
+    let view = once(&chat.session, |view| at_rest(view) && view.rows.len() == 2).await;
+    assert_eq!(chat.a(), "new");
+    let What::Answer(answer) = &view.rows[1].what else {
+        panic!("an answer");
+    };
+    let listed = kept
+        .ask(ListChanges::new(chat.session.conversation().clone()))
+        .await;
+    let changes = listed.expect("it answers").result.expect("a list");
+    // The list names the turn as the answer does.
+    assert_eq!(changes.len(), 1);
+    assert_eq!(Some(&changes[0].turn), answer.turn.as_ref());
+    assert_eq!(changes[0].files.len(), 1);
+
+    let other = KeptFiles::start(place.ai.runtime(), config).await;
+    let theirs = || async {
+        let asked = other
+            .ask(KeepFilesOf::new(chat.session.conversation().clone()))
+            .await;
+        asked.expect("it answers").result
+    };
+    assert!(theirs().await.is_err());
+    close(&chat.session).await;
+    // It has heard of the closing before it answers this.
+    let asked = kept
+        .ask(ListChanges::new(chat.session.conversation().clone()))
+        .await;
+    asked.expect("it answers").result.expect("a list");
+    assert_eq!(theirs().await, Ok(()));
+}
+
+#[tokio::test]
+async fn a_chat_goes_on_when_nobody_can_keep_its_files() {
+    let place = Place::new(vec![write_a(), Round::text("Done.")]).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let config = KeptFilesConfig::new(folder.path());
+    let kept = KeptFiles::start(place.ai.runtime(), config).await;
+    let chat = Writes::new(&place, &kept).await;
+    kept.stop().await.expect("it stops");
+
+    say(&chat.session, "one").await;
+    let view = once(&chat.session, |view| at_rest(view) && view.rows.len() == 2).await;
+
+    assert_eq!(read(&view.rows)[1], "Complete: Done.");
+    assert_eq!(chat.a(), "new");
+    close(&chat.session).await;
+}
+
+/// Asks its [`KeptFiles`] about a turn only once it is let.
+#[acton_actor]
+struct Slow {
+    kept: Option<ActorHandle>,
+    let_it: Arc<Notify>,
+}
+
+#[tokio::test]
+async fn a_turn_can_be_stopped_before_its_files_are_kept() {
+    let place = Place::new(vec![write_a(), Round::text("Done.")]).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let config = KeptFilesConfig::new(folder.path());
+    let kept = KeptFiles::start(place.ai.runtime(), config).await;
+    let let_it = Arc::new(Notify::new());
+    let mut slow = place.ai.runtime().clone().new_actor::<Slow>();
+    slow.model = Slow {
+        kept: Some(kept),
+        let_it: Arc::clone(&let_it),
+    };
+    slow.act_on::<KeepFilesOf>(|actor, ctx| {
+        let kept = actor.model.kept.clone().expect("somebody keeps them");
+        let (asked, reply) = (ctx.message().clone(), ctx.reply_envelope());
+        Reply::pending(async move { reply.send(kept.ask(asked).await.expect("an answer")).await })
+    })
+    .act_on::<KeepTurnFiles>(|actor, ctx| {
+        let kept = actor.model.kept.clone().expect("somebody keeps them");
+        let let_it = Arc::clone(&actor.model.let_it);
+        let (asked, reply) = (ctx.message().clone(), ctx.reply_envelope());
+        Reply::pending(async move {
+            let_it.notified().await;
+            reply.send(kept.ask(asked).await.expect("an answer")).await;
+        })
+    });
+    let slow = slow.start().await;
+    let writes = Writes::new(&place, &slow).await;
+
+    say(&writes.session, "one").await;
+    let row = writes.session.view().turn.expect("it runs").row;
+    chat(&writes.session).await.send(Stop { row }).await;
+    let stopping = |view: &View| {
+        let turn = view.turn.as_ref();
+        turn.is_some_and(|turn| turn.step == Step::Stopping)
+    };
+    once(&writes.session, stopping).await;
+    let_it.notify_one();
+
+    let view = once(&writes.session, |view| {
+        at_rest(view) && view.rows.len() == 2
+    })
+    .await;
+    assert_eq!(read(&view.rows), ["> one", "Stopped: "]);
+    assert_eq!(writes.a(), "old");
+    close(&writes.session).await;
 }
