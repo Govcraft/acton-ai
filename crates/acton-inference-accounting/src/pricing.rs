@@ -340,6 +340,11 @@ impl PricingTable {
         self.by_provider.insert(provider.into(), pricing);
     }
 
+    /// Forgets a provider's pricing, and returns what it was.
+    pub fn remove(&mut self, provider: &str) -> Option<ModelPricing> {
+        self.by_provider.remove(provider)
+    }
+
     /// Returns true when no provider has pricing configured.
     #[must_use]
     pub fn is_empty(&self) -> bool {

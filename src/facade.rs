@@ -97,8 +97,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod limits;
+mod registry;
+pub(crate) mod roster;
 pub(crate) use limits::Limits;
 pub use limits::{LimitsChanged, WindowKept};
+pub use registry::{AddModel, ModelAdded, ProvidersChanged};
 
 /// The default provider name used when registering single providers.
 pub const DEFAULT_PROVIDER_NAME: &str = "default";
@@ -154,26 +157,14 @@ pub(crate) struct ActonAIInner {
     pub(crate) turns: ActorHandle,
     /// Knows when that supervisor, and so every turn, has stopped.
     pub(crate) turns_stopped: crate::prompt::Stopped,
-    /// Named LLM provider handles
-    pub(crate) providers: HashMap<String, ActorHandle>,
+    /// The providers there are, as the registry last published them.
+    pub(crate) roster: roster::RosterView,
+    /// The actor that owns which providers there are.
+    pub(crate) registry: ActorHandle,
+    /// How long the registry may take to add a model.
+    model_wait: Duration,
     /// The name of the default provider
     pub(crate) default_provider: String,
-    /// Model served by each configured provider, keyed by provider name.
-    ///
-    /// Read by the prompt loop to label round spans and latency metrics.
-    pub(crate) provider_models: HashMap<String, String>,
-    /// Where each provider sends a conversation and which reasoning efforts
-    /// its requests carry, keyed by provider name.
-    pub(crate) provider_facts: HashMap<String, crate::providers::ProviderFacts>,
-    /// The entry that each further model of a provider belongs to, by the
-    /// name the model has here.
-    pub(crate) services: std::collections::BTreeMap<String, String>,
-    /// Failover chain configured for each provider, keyed by provider name.
-    ///
-    /// Only providers with a non-empty `failover` list appear. Absence is
-    /// what lets the prompt loop skip health asks entirely: a runtime that
-    /// configured no chains performs no extra round trips per round.
-    pub(crate) provider_failover: HashMap<String, Vec<String>>,
     /// Built-in tools (if enabled)
     pub(crate) builtins: Option<BuiltinTools>,
     /// Whether to automatically enable builtins on each prompt
@@ -452,7 +443,7 @@ impl std::fmt::Debug for ActonAI {
             )
             .field("has_builtins", &self.inner.builtins.is_some())
             .field("auto_builtins", &self.inner.auto_builtins)
-            .field("provider_count", &self.inner.providers.len())
+            .field("provider_count", &self.provider_count())
             .field("default_provider", &self.inner.default_provider)
             .field(
                 "default_max_tool_rounds",
@@ -586,10 +577,7 @@ impl ActonAI {
     /// for advanced use cases.
     #[must_use]
     pub fn provider_handle(&self) -> ActorHandle {
-        self.inner
-            .providers
-            .get(&self.inner.default_provider)
-            .cloned()
+        self.provider_handle_named(&self.inner.default_provider)
             .expect("default provider must exist")
     }
 
@@ -606,7 +594,7 @@ impl ActonAI {
     /// ```
     #[must_use]
     pub fn provider_handle_named(&self, name: &str) -> Option<ActorHandle> {
-        self.inner.providers.get(name).cloned()
+        Some(self.inner.roster.get(name)?.handle.clone())
     }
 
     /// Returns the name of the default provider.
@@ -620,8 +608,8 @@ impl ActonAI {
     /// Used to label telemetry with the model actually dispatched to, rather
     /// than leaving it to be inferred from the provider name.
     #[must_use]
-    pub fn provider_model(&self, name: &str) -> Option<&str> {
-        self.inner.provider_models.get(name).map(String::as_str)
+    pub fn provider_model(&self, name: &str) -> Option<String> {
+        Some(self.inner.roster.get(name)?.model.clone())
     }
 
     /// What this runtime's configuration said, and the file it was read
@@ -788,34 +776,96 @@ impl ActonAI {
     /// it.
     #[must_use]
     pub fn providers(&self) -> Vec<crate::providers::ProviderInfo> {
-        let mut names: Vec<&str> = self.provider_names().collect();
+        let roster = self.inner.roster.now();
+        let mut running: Vec<_> = roster.iter().collect();
         // An entry's own name is its main model's, and comes before those
         // of its further models.
-        names.sort_unstable_by_key(|name| {
-            let service = self.service_of(name);
+        running.sort_unstable_by_key(|(name, one)| {
             (
                 *name != self.default_provider_name(),
-                service,
-                *name != service,
-                *name,
+                one.service.as_str(),
+                **name != one.service,
+                name.as_str(),
             )
         });
-        names
+        running
             .into_iter()
-            .filter_map(|name| self.provider_info(name))
+            .map(|(name, one)| self.info_of(name, one))
             .collect()
+    }
+
+    /// Adds a further model of a provider while the runtime runs, for a
+    /// person or the program, and returns it as [`providers`](Self::providers)
+    /// lists it from then on.
+    ///
+    /// The model is reached at the provider's address with the provider's
+    /// key or sign-in, and is called `PROVIDER/MODEL`. What it uses counts
+    /// under the caps on the provider from its first request. It is not
+    /// saved: to have it at the next start as well, set its table,
+    /// `providers.PROVIDER.models.MODEL`, through
+    /// [`change_settings`](Self::change_settings).
+    ///
+    /// Its server is asked what it takes, where the runtime does that at a
+    /// launch, so this can wait for a local server to load the model. A
+    /// front end that is an actor sends an [`AddModel`] to
+    /// [`provider_registry`](Self::provider_registry) and goes on. Every
+    /// model that is added is announced with a [`ProvidersChanged`].
+    ///
+    /// ```rust,ignore
+    /// let added = ai.add_model("claude", "claude-opus-5-6").await?;
+    /// conversation.set_provider(&added.name).await?;
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// When the model was refused, with the reason to show: there is no such
+    /// provider, the application supplied its client, or there is a cap in
+    /// dollars and no price for the model. Nothing changed then.
+    pub async fn add_model(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Result<crate::providers::ProviderInfo, ActonAIError> {
+        let refused = |why: String| ActonAIError::configuration("providers", why);
+        // Longer than its server is given to answer.
+        let wait = self.inner.model_wait + Duration::from_secs(10);
+        let answer = self
+            .inner
+            .registry
+            .ask_with_timeout(
+                AddModel::new(provider, model, crate::config::Caller::Person),
+                wait,
+            )
+            .await
+            .map_err(|error| refused(format!("the model was not added in time: {error}")))?;
+        match answer {
+            ModelAdded::Added { name, .. } => self
+                .provider_info(&name)
+                .ok_or_else(|| refused(format!("'{name}' is gone again"))),
+            ModelAdded::Refused { why } => Err(refused(why)),
+        }
+    }
+
+    /// The actor that owns which providers this runtime has. Send it an
+    /// [`AddModel`].
+    #[must_use]
+    pub fn provider_registry(&self) -> &ActorHandle {
+        &self.inner.registry
     }
 
     /// One configured provider as [`providers`](Self::providers) lists it,
     /// or `None` for a name that is not a configured provider.
     #[must_use]
     pub fn provider_info(&self, name: &str) -> Option<crate::providers::ProviderInfo> {
-        let facts = self.inner.provider_facts.get(name)?;
-        let model = self.inner.provider_models.get(name)?;
-        Some(crate::providers::ProviderInfo {
+        Some(self.info_of(name, &*self.inner.roster.get(name)?))
+    }
+
+    fn info_of(&self, name: &str, running: &roster::Running) -> crate::providers::ProviderInfo {
+        let facts = &running.facts;
+        crate::providers::ProviderInfo {
             name: name.to_string(),
-            model: model.clone(),
-            service: self.service_of(name).to_string(),
+            model: running.model.clone(),
+            service: running.service.clone(),
             is_default: name == self.default_provider_name(),
             location: facts.location.clone(),
             context_window: self
@@ -825,13 +875,7 @@ impl ActonAI {
                 .map(|(window, source)| (window.config().max_tokens, *source)),
             reasoning_efforts: facts.reasoning_efforts.clone(),
             uses_chatgpt_plan: facts.chatgpt_plan,
-        })
-    }
-
-    /// The provider entry `name` belongs to: itself, unless it is one of an
-    /// entry's further models.
-    fn service_of<'a>(&'a self, name: &'a str) -> &'a str {
-        self.inner.services.get(name).map_or(name, String::as_str)
+        }
     }
 
     /// Whether the provider `name` is a person's ChatGPT plan. `false` for
@@ -839,9 +883,9 @@ impl ActonAI {
     #[must_use]
     pub fn uses_chatgpt_plan(&self, name: &str) -> bool {
         self.inner
-            .provider_facts
+            .roster
             .get(name)
-            .is_some_and(|facts| facts.chatgpt_plan)
+            .is_some_and(|one| one.facts.chatgpt_plan)
     }
 
     /// The sampling settings a request to `name` is sent with.
@@ -856,8 +900,8 @@ impl ActonAI {
         request: Option<&crate::llm::SamplingParams>,
     ) -> Option<crate::llm::SamplingParams> {
         let mut base = self.inner.limits.borrow().sampling.get(name).cloned();
-        let facts = self.inner.provider_facts.get(name);
-        if let (Some(base), true) = (&mut base, facts.is_some_and(|of| of.leaves_effort_out)) {
+        let one = self.inner.roster.get(name);
+        if let (Some(base), true) = (&mut base, one.is_some_and(|of| of.facts.leaves_effort_out)) {
             base.reasoning_effort = None;
         }
         match (base, request) {
@@ -886,10 +930,10 @@ impl ActonAI {
     ) -> Result<(), ActonAIError> {
         let others = self.provider_failover(provider).unwrap_or_default();
         for name in std::iter::once(provider).chain(others.iter().map(String::as_str)) {
-            let Some(facts) = self.inner.provider_facts.get(name) else {
+            let Some(one) = self.inner.roster.get(name) else {
                 continue;
             };
-            facts.rules.check(sampling).map_err(|error| {
+            one.facts.rules.check(sampling).map_err(|error| {
                 let (field, reason) = setting_refused(error);
                 ActonAIError::configuration(field, format!("provider '{name}': {reason}"))
             })?;
@@ -899,12 +943,13 @@ impl ActonAI {
 
     /// The failover chain configured for a provider, if it has one.
     ///
-    /// The returned slice is the list of *fallbacks*, in order; the provider
+    /// The returned list is that of the *fallbacks*, in order; the provider
     /// itself is not in it. `None` means no chain was configured, which is
     /// the state in which the prompt loop asks nothing extra per round.
     #[must_use]
-    pub fn provider_failover(&self, name: &str) -> Option<&[String]> {
-        self.inner.provider_failover.get(name).map(Vec::as_slice)
+    pub fn provider_failover(&self, name: &str) -> Option<Vec<String>> {
+        let one = self.inner.roster.get(name)?;
+        (!one.failover.is_empty()).then(|| one.failover.clone())
     }
 
     /// Returns the default `max_tool_rounds` seeded into every new prompt.
@@ -1002,21 +1047,23 @@ impl ActonAI {
         self.inner.default_tool_timeout
     }
 
-    /// Returns an iterator over the names of all registered providers.
-    pub fn provider_names(&self) -> impl Iterator<Item = &str> {
-        self.inner.providers.keys().map(String::as_str)
+    /// Returns an iterator over the names of all registered providers, as
+    /// there are now, in alphabetical order.
+    pub fn provider_names(&self) -> impl Iterator<Item = String> {
+        let names: Vec<String> = self.inner.roster.now().names().cloned().collect();
+        names.into_iter()
     }
 
     /// Returns the number of registered providers.
     #[must_use]
     pub fn provider_count(&self) -> usize {
-        self.inner.providers.len()
+        self.inner.roster.now().len()
     }
 
     /// Returns true if a provider with the given name exists.
     #[must_use]
     pub fn has_provider(&self, name: &str) -> bool {
-        self.inner.providers.contains_key(name)
+        self.inner.roster.get(name).is_some()
     }
 
     /// Returns whether the runtime has been shut down.
@@ -1274,10 +1321,7 @@ impl ActonAI {
             prompt_size_bytes,
             response_size_bytes: 0,
             provider: provider.clone(),
-            model: self
-                .provider_model(&provider)
-                .unwrap_or_default()
-                .to_string(),
+            model: self.provider_model(&provider).unwrap_or_default(),
             usage: crate::messages::Usage::default(),
             context_sources: Vec::new(),
             agent: None,
@@ -1657,7 +1701,7 @@ impl ActonAI {
         let limits = self.limits();
         let (window, source) = limits.windows.get(provider)?;
         let model = self.provider_model(provider).unwrap_or_default();
-        crate::memory::small_window_notice(provider, model, window, *source)
+        crate::memory::small_window_notice(provider, &model, window, *source)
     }
 
     /// Whether a conversation of this runtime keeps its turns' tool work
@@ -2385,8 +2429,10 @@ impl ActonAI {
     /// may hold up a shutdown.
     async fn stop_sending(&self) {
         const LIMIT: Duration = Duration::from_secs(5);
-        let providers = self.inner.providers.values().map(|provider| async {
+        let roster = self.inner.roster.now();
+        let providers = roster.iter().map(|(_, provider)| async {
             if let Err(error) = provider
+                .handle
                 .ask_with_timeout(crate::llm::SendNothingMore, LIMIT)
                 .await
             {
@@ -2412,8 +2458,10 @@ impl ActonAI {
         if !crate::prompt::no_turns_open(&self.inner.turns, left()).await {
             return false;
         }
-        let providers = self.inner.providers.values().map(|provider| async {
+        let roster = self.inner.roster.now();
+        let providers = roster.iter().map(|(_, provider)| async {
             let answer = provider
+                .handle
                 .ask_with_timeout(crate::llm::WhenIdle, left())
                 .await;
             crate::prompt::nothing_left_open(&answer)
@@ -5143,6 +5191,9 @@ impl ActonAIBuilder {
                 tracing::debug!(%error, "the sign-in folder could not be made ahead of a sign-in");
             }
         }
+        // Before the clients of the ChatGPT sign-in join them.
+        let supplied: std::collections::HashSet<String> =
+            self.provider_clients.keys().cloned().collect();
         #[cfg(any(feature = "tls-ring", feature = "fips"))]
         let chatgpt = {
             let service = match (self.chatgpt_service.take(), self.chatgpt.take()) {
@@ -5184,6 +5235,13 @@ impl ActonAIBuilder {
             self.providers.values(),
             self.web_search.as_ref().or(self.web_search_file.as_ref()),
         );
+        // What a further model of each would be started with.
+        let entries: HashMap<String, ProviderConfig> = self
+            .providers
+            .iter()
+            .filter(|(name, _)| !supplied.contains(*name))
+            .map(|(name, config)| (name.clone(), config.clone()))
+            .collect();
         for (name, config) in std::mem::take(&mut self.providers) {
             provider_models.insert(name.clone(), config.model.clone());
             let mut facts = crate::providers::ProviderFacts::of(&config);
@@ -5223,6 +5281,25 @@ impl ActonAIBuilder {
             let handle = LLMProvider::spawn_as(&mut runtime, init).await;
             providers.insert(name, handle);
         }
+
+        let roster_of = |facts: &HashMap<String, crate::providers::ProviderFacts>| {
+            providers
+                .iter()
+                .filter_map(|(name, handle)| {
+                    let one = roster::Running {
+                        handle: ActorHandle::clone(handle),
+                        model: provider_models.get(name).cloned()?,
+                        service: self.services.get(name).unwrap_or(name).clone(),
+                        facts: facts.get(name).cloned()?,
+                        failover: provider_failover.get(name).cloned().unwrap_or_default(),
+                    };
+                    Some((name.clone(), one))
+                })
+                .collect::<roster::Roster>()
+        };
+        let (publish_roster, roster) =
+            tokio::sync::watch::channel(Arc::new(roster_of(&provider_facts)));
+        let roster = roster::RosterView::new(roster);
 
         // Resolve the workspace once. A relative path would otherwise mean a
         // different directory after the process changed its own, and the
@@ -5800,9 +5877,7 @@ impl ActonAIBuilder {
                     &app_name,
                     admission.clone(),
                     IntrospectionCollaborators {
-                        providers: &providers,
-                        provider_models: &provider_models,
-                        provider_failover: &provider_failover,
+                        roster: &roster,
                         accountant: accountant.as_ref(),
                         mcp: mcp.as_ref(),
                         clock: &clock,
@@ -5847,13 +5922,14 @@ impl ActonAIBuilder {
                 facts.reasoning_efforts = levels;
             }
         }
+        publish_roster.send_replace(Arc::new(roster_of(&provider_facts)));
 
         let compaction = resolve_compaction(
             self.compaction_override.take(),
             self.compaction_disabled,
             self.context_config.as_ref(),
         )?;
-        let (_, limits) = limits::LimitsKeeper::spawn(
+        let (limits_keeper, limits) = limits::LimitsKeeper::spawn(
             &mut runtime,
             limits::Founding {
                 limits: limits::Limits {
@@ -5873,6 +5949,21 @@ impl ActonAIBuilder {
                 context: self.context_config.clone(),
                 per_provider: self.context_window_per_provider.clone(),
                 wait: model_wait,
+            },
+        )
+        .await;
+
+        let registry = registry::ProviderRegistry::spawn(
+            &mut runtime,
+            registry::Founding {
+                publish: publish_roster,
+                entries,
+                #[cfg(any(feature = "tls-ring", feature = "fips"))]
+                chatgpt: chatgpt.clone(),
+                limits_keeper,
+                limits: limits.clone(),
+                config_keeper: config_keeper.clone(),
+                accountant: accountant.clone(),
             },
         )
         .await;
@@ -5898,12 +5989,10 @@ impl ActonAIBuilder {
                 stream_collector,
                 turns,
                 turns_stopped,
-                providers,
+                roster,
+                registry,
+                model_wait,
                 default_provider: default_provider_name,
-                provider_models,
-                provider_facts,
-                services: self.services,
-                provider_failover,
                 builtins,
                 auto_builtins: self.auto_builtins,
                 skills,
@@ -6854,9 +6943,7 @@ fn quoted(names: &[&str]) -> String {
 /// same thing — "everything already spawned that a status describes" — and a
 /// nine-argument function is a place for two of them to be swapped by mistake.
 struct IntrospectionCollaborators<'a> {
-    providers: &'a HashMap<String, ActorHandle>,
-    provider_models: &'a HashMap<String, String>,
-    provider_failover: &'a HashMap<String, Vec<String>>,
+    roster: &'a roster::RosterView,
     accountant: Option<&'a ActorHandle>,
     mcp: Option<&'a crate::mcp::McpTools>,
     clock: &'a ActorHandle,
@@ -6875,9 +6962,7 @@ async fn start_introspection(
     collaborators: IntrospectionCollaborators<'_>,
 ) -> Result<IntrospectionRuntime, ActonAIError> {
     let IntrospectionCollaborators {
-        providers,
-        provider_models,
-        provider_failover,
+        roster,
         accountant,
         mcp,
         clock,
@@ -6889,9 +6974,7 @@ async fn start_introspection(
     #[cfg(all(feature = "ipc", unix))]
     {
         let sources = crate::introspection::actor::StatusSources {
-            providers: providers.clone(),
-            provider_models: provider_models.clone(),
-            provider_failover: provider_failover.clone(),
+            roster: Some(roster.clone()),
             accountant: accountant.cloned(),
             mcp: mcp
                 .map(|mcp| {
@@ -6927,16 +7010,7 @@ async fn start_introspection(
     // mistake into a panic in someone's production process.
     #[cfg(not(all(feature = "ipc", unix)))]
     {
-        let _ = (
-            runtime,
-            admission,
-            providers,
-            provider_models,
-            provider_failover,
-            accountant,
-            mcp,
-            clock,
-        );
+        let _ = (runtime, admission, roster, accountant, mcp, clock);
         Ok(IntrospectionRuntime { socket_path })
     }
 }

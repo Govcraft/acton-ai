@@ -59,7 +59,7 @@
 //!
 //! See [`budget`] for the fail-closed rules around unpriced usage.
 
-mod actor;
+pub(crate) mod actor;
 pub mod budget;
 mod journal;
 mod plan;

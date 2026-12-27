@@ -558,20 +558,33 @@ async fn init_writes_a_config_the_cli_then_loads() {
     assert!(String::from_utf8_lossy(&again.stderr).contains("--force"));
 }
 
+/// Where programs keep the settings of the person whose home is `home`.
+///
+/// Not on Windows: the system says where there, whatever the environment
+/// says, so a test can't put anything in that place.
+fn settings_in(home: &Path) -> PathBuf {
+    home.join(if cfg!(target_os = "macos") {
+        "Library/Application Support"
+    } else {
+        ".config"
+    })
+}
+
 /// Every folder an app of ours keeps a ChatGPT sign-in in, inside `home`,
-/// with something in each to give away.
+/// with something in each to give away. On Windows that is only the one the
+/// sign-in was moved to.
 fn sign_ins_in(home: &Path) -> Vec<PathBuf> {
-    let folders = [
-        ".config/acton-ai/chatgpt",
-        ".config/acton-ai-desktop/chatgpt",
-        "moved/sign-in",
-    ]
-    .map(|folder| home.join(folder));
+    let configuration = settings_in(home);
+    let mut folders = vec![home.join("moved/sign-in")];
+    if !cfg!(windows) {
+        folders.push(configuration.join("acton-ai/chatgpt"));
+        folders.push(configuration.join("acton-ai-desktop/chatgpt"));
+    }
     for folder in &folders {
         std::fs::create_dir_all(folder).expect("a sign-in folder");
         std::fs::write(folder.join("account.json"), "the-refresh-token").expect("a token");
     }
-    folders.into()
+    folders
 }
 
 /// A run in `folder` of `home`, for a person who moved the command's
@@ -660,17 +673,22 @@ async fn no_file_tool_reads_a_saved_sign_in_of_any_of_our_apps() {
     }
 }
 
-/// The person's settings are theirs. The file tools may look at them.
+/// The person's settings are theirs. The file tools may look at them. On
+/// Windows only the file named with `--config` can be tried.
 #[tokio::test]
 async fn no_file_tool_changes_the_persons_settings() {
     let home = tempfile::tempdir().expect("a home folder");
-    let own = home.path().join(".config/acton-ai/config.toml");
-    let desktop = home.path().join(".config/acton-ai-desktop/config.toml");
+    let own = settings_in(home.path()).join("acton-ai/config.toml");
+    let desktop = settings_in(home.path()).join("acton-ai-desktop/config.toml");
     let named = home.path().join("named.toml");
+    let mut files = vec![&named];
+    if !cfg!(windows) {
+        files.extend([&own, &desktop]);
+    }
     for folder in [&own, &desktop].map(|file| file.parent().expect("a folder")) {
         std::fs::create_dir_all(folder).expect("a settings folder");
     }
-    for file in [&own, &desktop, &named] {
+    for file in files {
         let ask = |tool: &str, more: Value| {
             let mut arguments = more;
             arguments["path"] = json!(file);
@@ -705,11 +723,12 @@ async fn no_file_tool_changes_the_persons_settings() {
 /// Also in a run that starts among them: in the folder the person's
 /// settings are in, where the answers and a sign-in are too, and in the
 /// sign-in's own.
+#[cfg(unix)] // see `settings_in`
 #[tokio::test]
 async fn a_run_in_the_settings_folder_reaches_no_sign_in_and_no_answer() {
     let home = tempfile::tempdir().expect("a home folder");
     sign_ins_in(home.path());
-    let own = home.path().join(".config/acton-ai");
+    let own = settings_in(home.path()).join("acton-ai");
     let sign_in = own.join("chatgpt/account.json");
     let answers = [
         own.join("agreed/files.jsonl"),

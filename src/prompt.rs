@@ -2212,13 +2212,13 @@ impl PromptBuilder {
             .provider_failover(&billed_provider)
             .unwrap_or_default()
         {
-            let handle = runtime.provider_handle_named(name).ok_or_else(|| {
+            let handle = runtime.provider_handle_named(&name).ok_or_else(|| {
                 ActonAIError::configuration(
                     format!("providers.{billed_provider}.failover"),
                     format!("failover target '{name}' is not a running provider"),
                 )
             })?;
-            candidates.push((name.clone(), handle));
+            candidates.push((name, handle));
         }
 
         // What the record says each provider's requests were held to.
@@ -2272,7 +2272,7 @@ impl PromptBuilder {
                 can_be_added_to: add_from.is_some(),
                 models: candidates
                     .iter()
-                    .map(|(name, _)| runtime.provider_model(name).unwrap_or_default().to_string())
+                    .map(|(name, _)| runtime.provider_model(name).unwrap_or_default())
                     .collect(),
                 refused_images,
             },

@@ -198,23 +198,39 @@ async fn read_schema(path: &Path) -> Result<AnswerSpec, CliError> {
         })
 }
 
-/// Apply template substitution to a message template.
+/// Fills in a message template: `{{input}}` with the input and `{{key}}`
+/// with each parameter's value.
 ///
-/// Replaces `{{input}}` with the stdin content and `{{key}}` for each
-/// `--param key=value` pair.
+/// The template is read once, from start to end. What is put in goes to the
+/// model as it is, so an input that holds `{{key}}` itself keeps it. A
+/// placeholder that nothing fills stays as written.
 fn apply_template(template: &str, input: Option<&str>, params: &[(String, String)]) -> String {
-    let mut result = template.to_string();
-
-    if let Some(input_text) = input {
-        result = result.replace("{{input}}", input_text);
+    let fills = || {
+        input
+            .map(|text| ("input", text))
+            .into_iter()
+            .chain(params.iter().map(|(key, value)| (&**key, &**value)))
+    };
+    let mut filled = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(at) = rest.find("{{") {
+        filled.push_str(&rest[..at]);
+        let inside = &rest[at + 2..];
+        let found = fills().find_map(|(key, value)| {
+            let after = inside.strip_prefix(key)?.strip_prefix("}}")?;
+            Some((value, after))
+        });
+        if let Some((value, after)) = found {
+            filled.push_str(value);
+            rest = after;
+        } else {
+            // One brace on, not two: `{{{input}}}` is a placeholder in braces.
+            filled.push('{');
+            rest = &rest[at + 1..];
+        }
     }
-
-    for (key, value) in params {
-        let placeholder = format!("{{{{{key}}}}}");
-        result = result.replace(&placeholder, value);
-    }
-
-    result
+    filled.push_str(rest);
+    filled
 }
 
 /// The job name that stands for the interactive chat, where the config
@@ -1046,6 +1062,41 @@ mod tests {
     fn apply_template_input_not_replaced_when_none() {
         let result = apply_template("prefix {{input}} suffix", None, &[]);
         assert_eq!(result, "prefix {{input}} suffix");
+    }
+
+    #[test]
+    fn apply_template_leaves_what_it_put_in_alone() {
+        let params = [
+            ("lang".to_string(), "{{style}} French".to_string()),
+            ("style".to_string(), "formal".to_string()),
+        ];
+        let result = apply_template(
+            "Translate to {{lang}} ({{style}}): {{input}}",
+            Some("Write {{lang}} and {{input}} in the header"),
+            &params,
+        );
+        assert_eq!(
+            result,
+            "Translate to {{style}} French (formal): Write {{lang}} and {{input}} in the header"
+        );
+    }
+
+    #[test]
+    fn apply_template_finds_a_placeholder_among_other_braces() {
+        let params = [("key".to_string(), "é".to_string())];
+        let result = apply_template("{{{input}}} {{ü}} {{key}}{{ {{key", Some("x"), &params);
+        assert_eq!(result, "{x} {{ü}} é{{ {{key");
+    }
+
+    #[test]
+    fn apply_template_prefers_the_input_and_the_first_of_two_params() {
+        let params = [("input", "param"), ("key", "first"), ("key", "second")]
+            .map(|(key, value)| (key.to_string(), value.to_string()));
+        assert_eq!(
+            apply_template("{{input}} {{key}}", Some("stdin"), &params),
+            "stdin first"
+        );
+        assert_eq!(apply_template("{{input}}", None, &params), "param");
     }
 
     #[test]

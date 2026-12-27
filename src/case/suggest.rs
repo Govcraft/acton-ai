@@ -384,9 +384,7 @@ fn handlers(actor: &mut ManagedActor<Idle, Suggesting>) {
         actor.model.waiting.insert(asked.turn.clone(), waiting);
 
         let me = actor.handle().clone();
-        let provider = asked
-            .provider
-            .filter(|name| ai.provider_names().any(|known| known == name));
+        let provider = asked.provider.filter(|name| ai.has_provider(name));
         Reply::pending(async move {
             let mut prompt = ai
                 .prompt(question(&asked.about))

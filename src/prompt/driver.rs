@@ -305,12 +305,12 @@ impl TurnDriver {
                 images_left_out,
             } => {
                 let provider = self.candidates[candidate].0.clone();
-                let facts = self.runtime.inner.provider_facts.get(&provider);
+                let running = self.runtime.inner.roster.get(&provider);
                 let attempt = crate::record::Attempt {
                     instead_of: Some(&self.candidates[0].0)
                         .filter(|own| **own != provider)
                         .cloned(),
-                    api: facts.and_then(|facts| facts.api),
+                    api: running.and_then(|one| one.facts.api),
                     dispatch,
                     limits: self.limits[&provider],
                     images_left_out,
@@ -420,7 +420,8 @@ impl TurnDriver {
         // What the provider's fallback model wrote stays in, because a rate
         // limit may send the request there: the client takes out what is not
         // for its own model.
-        let facts = self.runtime.inner.provider_facts.get(name);
+        let running = self.runtime.inner.roster.get(name);
+        let facts = running.as_ref().map(|one| &one.facts);
         if let Some(facts) = facts {
             for message in &mut messages {
                 message
@@ -428,7 +429,7 @@ impl TurnDriver {
                     .take_if(|state| !facts.takes_reasoning(state));
             }
         }
-        let configured_model = || self.runtime.provider_model(name).unwrap_or_default();
+        let configured_model = running.as_ref().map_or("", |one| one.model.as_str());
         // Never reused: a retry or a second provider is a separate request.
         let correlation_id = CorrelationId::new();
         let agent_id = AgentId::new();
@@ -449,7 +450,7 @@ impl TurnDriver {
         // is not a round: nothing has been sent or recorded.
         let hold = match &self.accountant {
             Some(accountant) => {
-                match reserve_budget(accountant, name, configured_model(), &request).await {
+                match reserve_budget(accountant, name, configured_model, &request).await {
                     Ok(hold) => Some(hold),
                     Err(refused) => return Event::Unserved(Unserved::Rejected(refused)),
                 }
@@ -466,7 +467,7 @@ impl TurnDriver {
 
         let mut noted = None;
         if let Some(recorder) = &self.recorder {
-            let expected_model = configured_model();
+            let expected_model = configured_model;
             // The record holds what is sent, so it holds the reasoning for
             // the model that serves. That is the configured one until the
             // provider says otherwise.
@@ -515,8 +516,8 @@ impl TurnDriver {
                 model,
                 ..
             }) if !model.is_empty() => (*usage, *stop_reason, model.as_str()),
-            Ok(round) => (round.usage, round.stop_reason, configured_model()),
-            Err(_) => (Usage::default(), StopReason::Error, configured_model()),
+            Ok(round) => (round.usage, round.stop_reason, configured_model),
+            Err(_) => (Usage::default(), StopReason::Error, configured_model),
         };
         let outcome = if stop_reason == StopReason::Error {
             metrics::OUTCOME_ERROR
@@ -550,7 +551,7 @@ impl TurnDriver {
                         .ok()
                         .map(|round| round.model.clone())
                         .filter(|model| !model.is_empty()),
-                    configured_model: configured_model().to_string(),
+                    configured_model: configured_model.to_string(),
                     end,
                 })
                 .await;

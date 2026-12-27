@@ -2568,7 +2568,7 @@ impl Chat<'_> {
     /// row and the receipt. Empty when no provider is one, and when the
     /// books cannot be read.
     async fn plans(&self) -> Plans {
-        let plans: Vec<&str> = self
+        let plans: Vec<String> = self
             .ai
             .provider_names()
             .filter(|name| self.ai.uses_chatgpt_plan(name))
@@ -2577,7 +2577,7 @@ impl Chat<'_> {
             return Plans::new();
         }
         match self.ai.usage().await {
-            Ok(usage) => usage.plan_use(plans),
+            Ok(usage) => usage.plan_use(plans.iter().map(String::as_str)),
             Err(_) => Plans::new(),
         }
     }

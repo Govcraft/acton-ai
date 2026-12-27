@@ -354,7 +354,7 @@ pub async fn execute<'a>(
             format!(
                 "This session is on '{own}' ({}), where /model put it. Your configuration's \
                  default is '{}'.",
-                rt.ai.provider_model(own).unwrap_or(own),
+                rt.ai.provider_model(own).unwrap_or_else(|| own.to_string()),
                 rt.ai.default_provider_name()
             )
         })
@@ -393,18 +393,13 @@ pub async fn execute<'a>(
     };
     // Each turn is saved for its own place behind these.
     let saved = opened.saved();
-    let (session_name, conversation_id, system_prompt) = (
-        opened.session.name,
-        opened.session.conversation_id,
-        opened.session.system_prompt,
-    );
-    let (history, added) = (opened.history, opened.added);
+    let session_name = opened.session.name.clone();
 
     // The CLI flag wins, followed by any prompt persisted
     // on the session, then the configured or library default.
     let (system, system_source) = if let Some(s) = args.system.clone() {
         (s, "cli-flag")
-    } else if let Some(s) = system_prompt {
+    } else if let Some(s) = opened.session.system_prompt.clone() {
         (s, "session-persisted")
     } else if let Some(s) = defaults.default_system_prompt.clone() {
         (s, "config-default")
@@ -415,8 +410,8 @@ pub async fn execute<'a>(
     tracing::info!(
         session = %session_name,
         origin = %session_origin,
-        conversation_id = %conversation_id,
-        history_len = history.len(),
+        conversation_id = %opened.session.conversation_id,
+        history_len = opened.history.len(),
         project = %project.root().display(),
         "chat session resolved",
     );
@@ -481,20 +476,20 @@ pub async fn execute<'a>(
                 .ai
                 .provider_names()
                 .map(|name| Ready {
-                    name: name.to_string(),
                     window: rt
                         .ai
-                        .context_window_for(name)
+                        .context_window_for(&name)
                         .map(|window| window.config().max_tokens)
-                        .zip(rt.ai.context_window_source(name)),
-                    summaries: rt.ai.compaction_for(name).is_some(),
+                        .zip(rt.ai.context_window_source(&name)),
+                    summaries: rt.ai.compaction_for(&name).is_some(),
+                    name,
                 })
                 .collect();
             // A chat with a provider on a ChatGPT plan lists the sign-in.
             let on_a_plan = rt
                 .ai
                 .provider_names()
-                .any(|name| rt.ai.uses_chatgpt_plan(name));
+                .any(|name| rt.ai.uses_chatgpt_plan(&name));
             #[cfg(any(feature = "tls-ring", feature = "fips"))]
             let signed_in = if on_a_plan {
                 Some(
@@ -595,17 +590,14 @@ pub async fn execute<'a>(
         "AGENTS.md files are left out: there is no configuration folder to keep your answers in."
             .to_string()
     });
-    let mut conv = rt
-        .ai
-        .conversation()
+    let mut conv = opened
+        .conversation(&rt.ai)
         .system(system_prompt)
         .sampling(sampling)
-        .restore(match &memory {
-            Some(told) => told.resume(history),
-            None => history,
-        })
-        .restore_added(added)
         .with_exit_tool();
+    if let Some(told) = &memory {
+        conv = conv.restore(told.resume(opened.history));
+    }
     if args.no_tool_history {
         conv = conv.keep_tool_rounds(false);
     }
@@ -626,6 +618,8 @@ pub async fn execute<'a>(
         conv = settings::tool::install(conv, keeper.clone())?;
     }
     let conv = conv.build().await;
+    // One ID for the chat, in the session database and everywhere else.
+    let conversation_id = conv.id().clone();
     if let Some(keeper) = &keeper {
         keeper
             .send(keeper::Attach {
@@ -890,8 +884,8 @@ pub async fn execute<'a>(
                         rt.ai
                             .provider_names()
                             .map(|name| {
-                                let model = rt.ai.provider_model(name).unwrap_or(name);
-                                (name.to_string(), model.to_string())
+                                let model = rt.ai.provider_model(&name);
+                                (name.clone(), model.unwrap_or(name))
                             })
                             .collect(),
                     )
@@ -902,8 +896,7 @@ pub async fn execute<'a>(
                     model: rt
                         .ai
                         .provider_model(&provider_name)
-                        .unwrap_or(&provider_name)
-                        .to_string(),
+                        .unwrap_or_else(|| provider_name.clone()),
                     safety: crate::cli::chat_ui::safety_summary(
                         rt.ai.sandbox_config().is_some(),
                         trust.approval,
