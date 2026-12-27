@@ -126,7 +126,8 @@ pub struct ContextAt {
 
 impl ContextAt {
     /// What `record` says of its turn, with no other turn to go to. For an
-    /// application that keeps the last turn's record in memory only.
+    /// application that keeps the last turn's record in memory only, as
+    /// [`RunRecorder::finish`](super::RunRecorder::finish) gives it.
     #[must_use]
     pub fn of(turn: &TurnId, record: &RunRecord) -> Self {
         Self {

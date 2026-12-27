@@ -201,9 +201,12 @@ impl ContextFigures {
         let notes: Vec<_> = own.iter().filter_map(|round| round.context).collect();
         let summarized: Vec<Summarized> = notes.iter().filter_map(|note| note.summarized).collect();
         // Whether the chat keeps each turn's tool work for the turns after
-        // it, as the turn's record says. A record from before that was
-        // kept does not say, and then the request itself has to show it.
-        let keeps_tool_work = record.meta["settings"]["tool_history"].as_bool();
+        // it, as the turn's record says or its conversation did. A record
+        // from before either was kept does not say, and then the request
+        // itself has to show it.
+        let keeps_tool_work = record.meta["settings"]["tool_history"]
+            .as_bool()
+            .or_else(|| last.limits.and_then(|limits| limits.keeps_tool_work));
         // The turn's first request shows what it began with: in a chat
         // that keeps no tool work, the answers of earlier turns and none
         // of what their tools returned.

@@ -430,6 +430,9 @@ async fn deleting_a_session_names_everything_that_is_left() {
     let runs = root.join("again").join(conversation);
     std::fs::create_dir_all(runs.parent().expect("a folder")).expect("a folder");
     std::fs::write(&runs, "in the way").expect("written");
+    let shared = root.join("data/acton-ai/history/one.txt");
+    std::fs::create_dir_all(shared.parent().expect("a folder")).expect("a folder");
+    std::fs::write(&shared, "typed before\n").expect("written");
 
     let deleted = fixture
         .invoke(root, &["session", "delete", "one", "--force"])
@@ -438,7 +441,7 @@ async fn deleting_a_session_names_everything_that_is_left() {
     assert!(!deleted.status.success());
     let said = String::from_utf8_lossy(&deleted.stderr);
     assert!(said.contains("the session is deleted"), "{said}");
-    for left in [&typed, &runs] {
+    for left in [&typed, &runs, &shared] {
         assert!(said.contains(&left.display().to_string()), "{said}");
         assert!(left.exists());
     }

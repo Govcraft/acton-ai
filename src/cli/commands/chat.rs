@@ -5,12 +5,14 @@
 //! `--skill-dir` flag that loads agent skills into the runtime; the model
 //! can then discover them via `list_skills` / `activate_skill`.
 
+mod one_message;
+
 use super::sampling::SamplingArgs;
 use crate::cli::chat_changes::ChatChanges;
 use crate::cli::chat_records::ChatRecords;
 use crate::cli::chat_session::{self, SessionChoice};
 use crate::cli::error::CliError;
-use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
+use crate::cli::output::{OutputWriter, ResponseMetadata};
 use crate::cli::project::Project;
 use crate::cli::runtime::CliRuntime;
 use crate::cli::settings::keeper::{self, Reach};
@@ -21,10 +23,9 @@ use crate::config::conversation::OpensOn;
 use crate::conversation::DEFAULT_SYSTEM_PROMPT;
 use crate::memory::facts::window_holds_memory;
 use crate::memory::{MemoryTools, ProjectMemoryConfig};
-use crate::messages::Message;
-use crate::record::{MemoryUse, TurnEnding};
+use crate::record::MemoryUse;
 use crate::secrets::Secrets;
-use crate::session::turn::Attempt;
+use crate::session::row::Question;
 use acton_reactive::prelude::ActorHandleInterface as _;
 use serde::Serialize;
 use std::io::{self, Read as _};
@@ -547,7 +548,7 @@ pub async fn execute<'a>(
                 // The conversation is built below, with a tool that asks
                 // this keeper, and is handed over once it exists.
                 conversation: None,
-                own,
+                own: own.clone(),
                 config: Some(rt.ai.config_keeper().clone()),
                 session: Some(keeper::Session {
                     store: store.clone(),
@@ -590,13 +591,19 @@ pub async fn execute<'a>(
         "AGENTS.md files are left out: there is no configuration folder to keep your answers in."
             .to_string()
     });
+    let one_message = message.is_some();
     let mut conv = opened
         .conversation(&rt.ai)
-        .system(system_prompt)
+        .system(if one_message {
+            // The session puts what the model is told of memory after it.
+            instructed.clone()
+        } else {
+            system_prompt
+        })
         .sampling(sampling)
         .with_exit_tool();
     if let Some(told) = &memory {
-        conv = conv.restore(told.resume(opened.history));
+        conv = conv.restore(told.resume(opened.history.clone()));
     }
     if args.no_tool_history {
         conv = conv.keep_tool_rounds(false);
@@ -608,7 +615,7 @@ pub async fn execute<'a>(
         conv = MemoryTools::new(memory.clone()).install(conv)?;
         // A question about forgetting or correcting a fact shows what
         // the fact says, which the id the model gives does not.
-        if let Some(approvals) = rt.approvals() {
+        if let Some(approvals) = rt.approvals().filter(|_| !one_message) {
             approvals.show_facts_of(memory);
         }
     }
@@ -671,103 +678,23 @@ pub async fn execute<'a>(
             // in the same place and under the same limit, so what a
             // one-line question did can be read afterwards: `/receipt` in
             // the chat shows it, and `case` takes it.
-            let turn = crate::types::TurnId::new();
             let records = if defaults.record_chat.unwrap_or(true) {
                 ChatRecords::start(&rt, &trust, defaults.record_chat_max_mb, recorded).await
             } else {
                 None
             };
-            let recorder = match &records {
-                Some(records) => Some(records.begin(&turn, &msg, &rt.context_sources()).await),
-                None => None,
+            let chat = one_message::Chat {
+                ai: &rt.ai,
+                store: &store,
+                opened: &opened,
+                conversation: &conv,
+                sources: rt.context_sources(),
+                settings: own,
+                memory: project_memory.zip(memory),
+                changes,
+                records,
             };
-            let mut options =
-                crate::conversation::TurnOptions::new().context_sources(rt.context_sources());
-            if let Some(Ok(recorder)) = &recorder {
-                options = options.record(recorder).turn_id(turn.clone());
-            }
-            // A message whose turn failed stands in the session with no
-            // answer. The same one again is answered where it stands.
-            let attempt = if saved.awaits_answer(
-                &conv.history(),
-                &conv.added_while_it_worked(),
-                &Message::user(content.clone()),
-            ) {
-                options = options.again();
-                Attempt::Again
-            } else {
-                Attempt::First
-            };
-            if let Some(changes) = &changes {
-                options = changes.keep(&turn, options).await;
-            }
-            let outcome = conv.send_with(content, options).await;
-            // What the turn added is one turn of the session, saved whole
-            // or not at all: the message, the summaries the turn made, its
-            // tool work and the answer. A turn that failed keeps what it
-            // had done, as in the interactive chat: its tools ran.
-            let kept: Result<(), CliError> = async {
-                // Behind the turn in the conversation's line, so that its
-                // work is in the history.
-                conv.sync().await?;
-                let compactions = outcome
-                    .as_ref()
-                    .map_or(&[][..], |response| response.compactions.as_slice());
-                let added = saved.added(
-                    &conv.history(),
-                    &conv.added_while_it_worked(),
-                    attempt,
-                    compactions,
-                );
-                if added.is_empty() {
-                    return Ok(());
-                }
-                let secrets = rt.ai.secrets().await;
-                chat_session::save_turn(&store, &session_name, &conversation_id, added, &secrets)
-                    .await
-            }
-            .await;
-            // The answer comes first: it is saved and printed before the
-            // record's last write, which can wait on a slow disk or on old
-            // records being cleared.
-            let shown: Result<(), CliError> = match &outcome {
-                Ok(response) => kept.and_then(|()| {
-                    match output.mode() {
-                        OutputMode::Json => output.write_json(&ChatResponse {
-                            metadata: ResponseMetadata::from(response),
-                            session: session_name.clone(),
-                            role: "assistant".to_string(),
-                            text: response.text.clone(),
-                            token_count: response.token_count,
-                        }),
-                        OutputMode::Plain => output.write_line(&response.text),
-                    }
-                    .map_err(CliError::from)
-                }),
-                // The turn's own error ends the command. That its work
-                // could not be saved comes second to it.
-                Err(_) => {
-                    if let Err(error) = kept {
-                        tracing::warn!(%error, "the failed turn was not saved");
-                    }
-                    Ok(())
-                }
-            };
-            // A turn that failed is recorded too: it is the one somebody
-            // will want to read. Nothing about the record fails the
-            // command: a note that cannot be written is dropped.
-            if let (Some(records), Some(recorder)) = (&records, recorder) {
-                let said = match recorder {
-                    Ok(_) => finish_record(records, &turn, &outcome).await,
-                    Err(why) => Some(not_kept(&why)),
-                };
-                if let Some(said) = said.filter(|_| !output.is_quiet()) {
-                    let _ = output.status(&said);
-                }
-            }
-            // A failed turn ends the command with its own error.
-            outcome?;
-            shown?;
+            chat.answer(Question::from(&content), output).await?;
         }
         None => {
             // Interactive mode — only valid when stdin is a TTY
@@ -1031,31 +958,6 @@ fn resolve_message(args: &ChatArgs) -> Result<Option<String>, CliError> {
 
     // stdin is a TTY and no --message → interactive mode
     Ok(None)
-}
-
-/// Ends the record of a one-shot turn. Returns what there is to tell the
-/// person: that the record could not be kept, or that older ones were
-/// removed for it. A record that was kept says nothing.
-async fn finish_record(
-    records: &ChatRecords,
-    turn: &crate::types::TurnId,
-    outcome: &Result<crate::stream::CollectedResponse, crate::error::ActonAIError>,
-) -> Option<String> {
-    let ending = match outcome {
-        Ok(response) => TurnEnding::answered(response),
-        Err(failure) => TurnEnding::Failed {
-            why: failure.to_string(),
-        },
-    };
-    let kept = match records.over(turn, ending).await {
-        Ok(_) => records.kept(turn).await,
-        Err(why) => Err(why),
-    };
-    kept.unwrap_or_else(|why| Some(not_kept(&why)))
-}
-
-fn not_kept(why: &str) -> String {
-    format!("This turn's record was not kept: {why}")
 }
 
 /// What a session was on that is not there now, as the end of a sentence. A
