@@ -402,19 +402,28 @@ impl ConversationSettings {
 
     /// Whether the person has said that this conversation goes to
     /// `provider`: the front end was told to use it when it was opened, or
-    /// they moved the conversation there and it is still at the same place.
+    /// they moved the conversation there and it is still at the same
+    /// service.
+    ///
+    /// The settings do not say on which machine of the person's own
+    /// network, or on this one, a provider was when the conversation was
+    /// moved. So for one on the network the answer is no, and where the
+    /// last question went has to tell.
     #[must_use]
     pub fn agreed_to(&self, provider: &ProviderInfo) -> bool {
         if let Some(asked) = &self.asked_provider {
             return *asked == provider.name;
         }
-        let hosted_at = match &provider.location {
-            ProviderLocation::Hosted { host } => Some(host),
-            ProviderLocation::ThisMachine | ProviderLocation::PrivateNetwork { .. } => None,
-            ProviderLocation::Unknown => return false,
-        };
-        self.kept.provider.as_ref() == Some(&provider.name)
-            && self.kept.provider_hosted_at.as_ref() == hosted_at
+        if self.kept.provider.as_ref() != Some(&provider.name) {
+            return false;
+        }
+        match &provider.location {
+            ProviderLocation::ThisMachine => true,
+            ProviderLocation::Hosted { host } => {
+                self.kept.provider_hosted_at.as_ref() == Some(host)
+            }
+            ProviderLocation::PrivateNetwork { .. } | ProviderLocation::Unknown => false,
+        }
     }
 
     /// The configuration's list as it stands for this conversation: its
@@ -718,6 +727,32 @@ mod tests {
         // The value goes to whichever provider answers.
         assert_eq!(of("providers.claude.temperature").shown, "0.2");
         assert_eq!(of("providers.local.temperature").shown, "0.7");
+    }
+
+    #[test]
+    fn a_move_counts_as_a_yes_for_as_long_as_the_provider_stays_where_it_was() {
+        let moved = |to: &ProviderInfo| {
+            let mut settings = ConversationSettings::default();
+            settings.keep(ConversationChoice::provider(to));
+            settings
+        };
+        let far = provider("far", false, hosted());
+        let near = provider("near", false, ProviderLocation::ThisMachine);
+        let host = "10.0.0.7".to_string();
+        let network = provider("near", false, ProviderLocation::PrivateNetwork { host });
+
+        assert!(moved(&far).agreed_to(&far));
+        assert!(!moved(&far).agreed_to(&near));
+        assert!(!ConversationSettings::default().agreed_to(&far));
+        // It can have been on this machine when the person moved there.
+        assert!(!moved(&near).agreed_to(&network));
+        assert!(!moved(&network).agreed_to(&network));
+        // Named for this run, it is where the person wants it.
+        let named = |name: &str| {
+            let sampling = SamplingParams::default();
+            ConversationSettings::default().asked_for(Some(name.to_string()), sampling)
+        };
+        assert!(named("near").agreed_to(&network));
     }
 
     #[test]

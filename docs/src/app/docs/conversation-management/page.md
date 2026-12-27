@@ -458,7 +458,7 @@ if let Some(new) = chat.new_place(&store, &settings, &runtime.providers()).await
 }
 ```
 
-- There is nothing to ask when the model is on this machine, when the last question went to the same place, or when the person moved the chat to that provider themselves. A provider you were told to use, and gave the settings with `asked_for`, counts as a yes too.
+- There is nothing to ask when the model is on this machine, when the last question went to the same place, or when the person moved the chat to that service themselves. A model on the person's own network is asked about unless the last question went to the same machine. A provider you were told to use, and gave the settings with `asked_for`, counts as a yes too.
 - Where a question went is read from the notes [saved with each turn](#save-what-a-turn-added). A chat without them may have been anywhere, so `new.last` is `None` and the person is asked.
 - A yes counts for the place it named. If what answers can change while the person decides, ask for the place again and compare with `is_settled_by`.
 
