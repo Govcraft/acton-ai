@@ -655,6 +655,7 @@ pub enum StopReason {
     MaxTokens,     // Reached token limit
     StopSequence,  // Hit a stop sequence
     ToolUse,       // Model wants to call tools
+    SchemaEnforcementFailed, // The reply did not fit its schema: discard it
     Error,         // Terminal provider error
 }
 ```
