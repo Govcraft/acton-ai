@@ -1359,6 +1359,7 @@ impl ConfigKeeper {
                 .filter(|(_, priced)| **priced)
                 .map(|(name, _)| name.clone())
                 .collect(),
+            on_sign_in: !self.on_sign_in.is_empty(),
             limits_live: self.limits_live,
             refuses_by_default: self.refuses_by_default,
         }
@@ -1459,8 +1460,7 @@ impl ConfigKeeper {
 /// Refuses a change that leaves a `[budget]` section no runtime would
 /// start with: one that sets no cap or a cap that is no amount, or a cap
 /// in dollars over a provider it cannot see, which has no prices and no
-/// cap in tokens that counts it, or a cap on a ChatGPT sign-in that no
-/// provider uses. The program's part counts: `running` names the providers
+/// cap in tokens that counts it. The program's part counts: `running` names the providers
 /// it has, with whether it gave each a price, and `on_sign_in` those that
 /// use the sign-in. A budget that was already so is not held against a
 /// change to something else.
@@ -1491,20 +1491,6 @@ fn budget_holds(
                 .get(name)
                 .is_some_and(|provider| provider.uses_chatgpt_plan())
     };
-    let for_nobody = |config: &ActonAIConfig| {
-        config
-            .budget
-            .as_ref()
-            .is_some_and(|budget| budget.chatgpt_tokens.is_some())
-            && on_sign_in.is_empty()
-            && !config.providers.keys().any(|name| signed_in(config, name))
-    };
-    if for_nobody(&after) && !for_nobody(&before) {
-        return Err(format!(
-            "The budget would not be one: {}.",
-            crate::facade::NOBODY_ON_THE_SIGN_IN
-        ));
-    }
     let unseen = |config: &ActonAIConfig, services: &BTreeMap<String, String>| -> Vec<String> {
         let Some(budget) = config.budget.as_ref() else {
             return Vec::new();
@@ -1611,6 +1597,8 @@ struct View {
     capped_by_program: BTreeSet<String>,
     /// The providers whose price the program set on the builder.
     priced_by_program: BTreeSet<String>,
+    /// Whether a provider of the runtime uses the ChatGPT sign-in.
+    on_sign_in: bool,
     limits_live: crate::config::list::LimitsLive,
     /// Whether changes are refused where nobody named an approval mode.
     refuses_by_default: bool,
@@ -1695,6 +1683,7 @@ impl View {
                 caps_live: self.caps_live,
                 capped_by_program: &self.capped_by_program,
                 priced_by_program: &self.priced_by_program,
+                on_sign_in: self.on_sign_in,
                 limits_live: self.limits_live,
                 refuses_by_default: self.refuses_by_default,
                 is_set: &is_set,

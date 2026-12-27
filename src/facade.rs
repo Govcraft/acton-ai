@@ -230,6 +230,8 @@ pub(crate) struct ActonAIInner {
     launch_notices: HashMap<String, Vec<String>>,
     /// What the launch announced about how each MCP server is started.
     mcp_launch_notices: HashMap<String, Vec<String>>,
+    /// What the launch announced about the budget.
+    budget_launch_notices: Vec<String>,
     /// Whether a conversation keeps its turns' tool work, unless it says.
     keep_tool_rounds: bool,
     /// The cap on kept tool results that was set, if one was.
@@ -1619,6 +1621,17 @@ impl ActonAI {
             .get(server)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Returns what the launch had to say about the budget: that its cap on
+    /// the ChatGPT sign-in has nothing to count, because no provider uses
+    /// the sign-in.
+    ///
+    /// These are the texts of the launch's
+    /// [`LaunchEvent::BudgetNotice`](crate::launch::LaunchEvent::BudgetNotice)s.
+    #[must_use]
+    pub fn budget_launch_notices(&self) -> Vec<String> {
+        self.inner.budget_launch_notices.clone()
     }
 
     /// Returns what to tell the person running `provider`'s model when its
@@ -5445,6 +5458,15 @@ impl ActonAIBuilder {
             Some(Arc::new(registry))
         };
 
+        let budget_launch_notices: Vec<String> = budget
+            .as_ref()
+            .and_then(sign_in_cap_notice)
+            .into_iter()
+            .collect();
+        for notice in &budget_launch_notices {
+            announcer.budget_notice(notice);
+        }
+
         // Bring MCP servers up under supervision before handing the runtime
         // out. A server that cannot connect is a launch failure naming it:
         // silently starting without the tools the caller configured would
@@ -5812,6 +5834,7 @@ impl ActonAIBuilder {
                 limits_follow,
                 launch_notices,
                 mcp_launch_notices,
+                budget_launch_notices,
                 keep_tool_rounds,
                 tool_history_tokens,
                 accountant,
@@ -6350,11 +6373,20 @@ fn variables_holding<'a>(
     names
 }
 
-/// Why a token cap on the ChatGPT sign-in is refused when no provider uses
-/// it.
-pub(crate) const NOBODY_ON_THE_SIGN_IN: &str =
-    "no provider uses the ChatGPT sign-in, so a cap on it would never apply; add a provider with \
-     `type = \"chatgpt\"`, or take the cap away";
+/// What to say of a cap on the ChatGPT sign-in that no provider uses.
+///
+/// It is no mistake: the person may sign in later, and the cap is there
+/// from the first launch with a provider on the sign-in.
+fn sign_in_cap_notice(budget: &BudgetConfig) -> Option<String> {
+    let (_, cap) = budget
+        .shared_token_caps()
+        .find(|(_, cap)| cap.providers().next().is_none())?;
+    Some(format!(
+        "The cap of {} tokens on your ChatGPT sign-in has nothing to count yet, because no \
+         provider uses the sign-in.",
+        crate::config::list::grouped(cap.limit_tokens()),
+    ))
+}
 
 fn validate_budget_coverage(
     budget: &BudgetConfig,
@@ -6394,16 +6426,6 @@ fn validate_budget_coverage(
                 quoted(&unknown),
                 quoted(&configured),
             ),
-        ));
-    }
-
-    if budget
-        .shared_token_caps()
-        .any(|(_, cap)| cap.providers().next().is_none())
-    {
-        return Err(ActonAIError::configuration(
-            "budget.chatgpt_tokens",
-            NOBODY_ON_THE_SIGN_IN,
         ));
     }
 

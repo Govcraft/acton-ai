@@ -519,6 +519,7 @@ mod tests {
                 caps_live: false,
                 capped_by_program: &BTreeSet::new(),
                 priced_by_program: &BTreeSet::new(),
+                on_sign_in: false,
                 limits_live: LimitsLive::default(),
                 refuses_by_default: false,
                 is_set: &|_| false,
