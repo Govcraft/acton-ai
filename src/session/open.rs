@@ -13,12 +13,7 @@
 //!     .ask(&store)
 //!     .await?;
 //! let mut saved = chat.saved();
-//! let conversation = runtime
-//!     .conversation()
-//!     .restore(chat.history)
-//!     .restore_added(chat.added)
-//!     .build()
-//!     .await;
+//! let conversation = chat.conversation(&runtime).build().await;
 //! ```
 //!
 //! The chat stays claimed until the store stops or is sent a
@@ -31,6 +26,8 @@ use super::note::{self, Kept};
 use super::row::{self, Row};
 use super::turn::Saved;
 use crate::config::conversation::ConversationSettings;
+use crate::conversation::ConversationBuilder;
+use crate::facade::ActonAI;
 use crate::memory::persistence::BUSY_WAIT;
 use crate::memory::{
     ClaimSession, CreateSession, ListSessions, LoadConversation, LoadConversationHistory,
@@ -159,13 +156,11 @@ pub struct OpenedChat {
     pub history: Vec<Message>,
     /// What the person added to the chat's last question while the model
     /// worked on it, when that question got no answer. Each is in
-    /// [`history`](Self::history) too. Give them to the conversation with
-    /// [`ConversationBuilder::restore_added`], so that it knows the question
-    /// when it is sent [`again`](crate::conversation::TurnOptions::again).
+    /// [`history`](Self::history) too. [`conversation`](Self::conversation)
+    /// gives them to the conversation, so that it knows the question when it
+    /// is sent [`again`](crate::conversation::TurnOptions::again).
     ///
     /// Known from the notes saved with the chat's turns. Empty without them.
-    ///
-    /// [`ConversationBuilder::restore_added`]: crate::conversation::ConversationBuilder::restore_added
     pub added: Vec<Message>,
     /// The settings that were chosen for this chat.
     pub settings: ConversationSettings,
@@ -178,6 +173,17 @@ impl OpenedChat {
     #[must_use]
     pub fn saved(&self) -> Saved {
         Saved::all_of(&self.history).at(self.session.message_count)
+    }
+
+    /// A conversation of `ai` that goes on where the chat was left, to give
+    /// a system prompt and tools and to build. It has the chat's ID, its
+    /// history and what was [`added`](Self::added) to its last question.
+    #[must_use]
+    pub fn conversation(&self, ai: &ActonAI) -> ConversationBuilder {
+        ai.conversation()
+            .with_id(self.session.conversation_id.clone())
+            .restore(self.history.iter().cloned())
+            .restore_added(self.added.iter().cloned())
     }
 
     /// The chat as a list to draw: everything `store` holds of it, with

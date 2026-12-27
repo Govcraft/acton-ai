@@ -1,0 +1,695 @@
+//! An application of its own, outside the CLI, that keeps a chat open: it
+//! uses only what `acton_ai::session` makes public.
+
+mod mock_llm;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use acton_ai::input::Goes;
+use acton_ai::memory::{
+    InitMemoryStore, MemoryStore, PersistenceConfig, PersistenceError, PersistenceErrorKind,
+    ReleaseSession, SaveSessionTurn, SessionTurnSaved,
+};
+use acton_ai::prelude::*;
+use acton_ai::session::chat::{Clear, Pause, Resume, Stop, Submit, TryAgain, CLOSE_LIMIT};
+use acton_ai::session::note::Ending;
+use acton_ai::session::open::OpenChat;
+use acton_ai::session::row::{Question, Row, What};
+use acton_ai::session::sessions::{FindSession, OpenSession, Session, SessionError, Sessions};
+use acton_ai::session::view::{Retry, Step, Unsaved, View};
+use acton_ai::shell::{self, CommandEnded, CommandPrinted, OutputShown, ShellOptions};
+use mock_llm::{runtime_pointed_at, MockServer, Round};
+use serde_json::json;
+use tokio::sync::{mpsc, Notify};
+use tokio::time::timeout;
+
+/// Long enough for anything that is going to happen.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// A runtime with a session store and its open chats.
+struct Place {
+    ai: ActonAI,
+    store: ActorHandle,
+    sessions: ActorHandle,
+    server: MockServer,
+    /// Lets the tool `look` return, once each time.
+    look: Arc<Notify>,
+    _dir: tempfile::TempDir,
+}
+
+impl Place {
+    async fn new(script: Vec<Round>) -> Self {
+        let server = MockServer::start(script).await;
+        let ai = runtime_pointed_at(&server, "chat-session").await;
+        let dir = tempfile::tempdir().expect("a folder");
+        let path = dir.path().join("sessions.db");
+        let store = MemoryStore::spawn(&mut ai.runtime().clone()).await;
+        let config = PersistenceConfig::new(path.to_string_lossy());
+        let ready = store.ask(InitMemoryStore { config }).await;
+        ready.expect("it answers").result.expect("it opens");
+        let sessions = Sessions::start(&ai).await;
+        Self {
+            ai,
+            store,
+            sessions,
+            server,
+            look: Arc::default(),
+            _dir: dir,
+        }
+    }
+
+    /// Opens the chat `main`, as an application does.
+    async fn open(&self) -> Session {
+        let opened = OpenChat::named("main")
+            .or_create()
+            .ask(&self.store)
+            .await
+            .expect("it opens");
+        let look = Arc::clone(&self.look);
+        let conversation = opened
+            .conversation(&self.ai)
+            .with_tool(look_definition(), move |_| {
+                let look = Arc::clone(&look);
+                async move {
+                    look.notified().await;
+                    Ok(json!("seen"))
+                }
+            })
+            .expect("the name is free")
+            .build()
+            .await;
+        let rows = opened.rows(&self.store).await.expect("it is read");
+        OpenSession::new(&self.ai, &conversation)
+            .saved_as(&opened, &self.store)
+            .with_rows(rows)
+            .with_commands(ShellOptions::new())
+            .ask(&self.sessions)
+            .await
+            .expect("the session starts")
+    }
+
+    /// What the model was sent last, as text.
+    fn last_request(&self) -> String {
+        self.server
+            .requests()
+            .last()
+            .map(ToString::to_string)
+            .unwrap_or_default()
+    }
+}
+
+fn look_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: "look".to_string(),
+        description: "For this test".to_string(),
+        input_schema: json!({"type": "object", "properties": {}}),
+        idempotent: false,
+        parallel: false,
+    }
+}
+
+async fn chat(session: &Session) -> ActorHandle {
+    session.running().await.expect("it runs")
+}
+
+async fn say(session: &Session, text: &str) {
+    let submitted = chat(session)
+        .await
+        .ask(Submit::new(Question::new(text)))
+        .await;
+    assert_eq!(submitted.expect("it answers").refused, None);
+}
+
+/// The first view that is as `wanted`.
+async fn once(session: &Session, wanted: impl Fn(&View) -> bool + Sync) -> View {
+    let mut watch = session.watch();
+    let seen = timeout(PATIENCE, watch.wait_for(|view| wanted(view))).await;
+    match seen {
+        Ok(view) => view.expect("the session is there").clone(),
+        Err(_) => panic!("it did not come to that: {:#?}", session.view()),
+    }
+}
+
+/// Nothing runs, waits or is being saved.
+fn at_rest(view: &View) -> bool {
+    view.turn.is_none()
+        && view.command.is_none()
+        && view.queue.is_empty()
+        && (view.unsaved.rows.is_empty() || view.unsaved.why.is_some())
+}
+
+async fn close(session: &Session) -> View {
+    session.close(CLOSE_LIMIT).await
+}
+
+/// The rows, one line each.
+fn read(rows: &[Row]) -> Vec<String> {
+    rows.iter()
+        .map(|row| match &row.what {
+            What::Question(asked) => format!("> {}", asked.text),
+            What::Answer(answer) => format!("{:?}: {}", answer.ending, answer.text),
+            What::Command(ran) => format!("$ {}: {}", ran.command, ran.printed.text().trim()),
+            other => format!("{other:?}"),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_chat_is_answered_saved_and_opened_again() {
+    let place = Place::new(vec![Round::text("First."), Round::text("Second.")]).await;
+    let session = place.open().await;
+
+    // The second message waits for the first.
+    say(&session, "one").await;
+    say(&session, "two").await;
+    let view = once(&session, |view| at_rest(view) && view.rows.len() == 4).await;
+    let said = ["> one", "Complete: First.", "> two", "Complete: Second."];
+    assert_eq!(read(&view.rows), said);
+
+    let left = close(&session).await;
+    assert_eq!(read(&left.rows), said);
+    assert!(left.unsaved.rows.is_empty());
+    let again = place.open().await;
+    assert_eq!(read(&again.view().rows), said);
+    assert_eq!(again.view().retry(), Some(Retry::AskAgain));
+}
+
+#[tokio::test]
+async fn a_stopped_answer_is_kept_and_its_question_is_tried_again_in_place() {
+    let slow = Round::text_by_word("This answer takes its time and is never read to its end")
+        .paced(Duration::from_millis(150));
+    let place = Place::new(vec![slow, Round::text("Short.")]).await;
+    let session = place.open().await;
+    say(&session, "go on").await;
+    let begun = |view: &View| view.turn.as_ref().is_some_and(|turn| !turn.text.is_empty());
+    let row = once(&session, begun).await.turn.expect("it runs").row;
+
+    chat(&session).await.send(Stop { row: row.clone() }).await;
+    let view = once(&session, |view| at_rest(view) && view.rows.len() == 2).await;
+    assert_eq!(view.rows[1].id, row);
+    let shown = read(&view.rows)[1].clone();
+    assert!(shown.starts_with("Stopped: This"), "{shown}");
+    assert_eq!(view.retry(), Some(Retry::TryAgain));
+
+    chat(&session).await.send(TryAgain).await;
+    let answered = |view: &View| at_rest(view) && view.rows.len() == 3;
+    let said = ["> go on".to_string(), shown, "Complete: Short.".to_string()];
+    assert_eq!(read(&once(&session, answered).await.rows), said);
+    assert_eq!(place.last_request().matches("go on").count(), 1);
+
+    close(&session).await;
+    assert_eq!(read(&place.open().await.view().rows), said);
+}
+
+#[tokio::test]
+async fn a_long_answer_is_shown_at_a_steady_pace() {
+    let words: Vec<String> = (0..600).map(|n| format!("{n} ")).collect();
+    let whole = words.concat();
+    let long = Round::text_chunks(words).paced(Duration::from_millis(1));
+    let place = Place::new(vec![long]).await;
+    let session = place.open().await;
+    let mut watch = session.watch();
+    say(&session, "count").await;
+
+    let (mut lengths, mut begun) = (Vec::new(), None);
+    let writes = async {
+        loop {
+            watch.changed().await.expect("the session is there");
+            let view = watch.borrow_and_update().clone();
+            match view.turn {
+                Some(turn) if !turn.text.is_empty() => {
+                    begun.get_or_insert_with(std::time::Instant::now);
+                    assert!(whole.starts_with(&*turn.text));
+                    lengths.push(turn.text.len());
+                }
+                None if !lengths.is_empty() => break,
+                _ => {}
+            }
+        }
+    };
+    timeout(PATIENCE, writes).await.expect("it ends");
+    let took = begun.expect("it was shown").elapsed();
+
+    // It grows while it is written, and not once for each of its words.
+    lengths.dedup();
+    let most = took.as_millis() / 40 + 3;
+    let shown = lengths.len();
+    assert!(
+        shown > 3 && shown as u128 <= most,
+        "{shown} views in {took:?}"
+    );
+    let view = once(&session, at_rest).await;
+    let kept = read(&view.rows)[1].clone();
+    assert!(kept.trim_end().ends_with(whole.trim_end()), "{kept}");
+}
+
+#[tokio::test]
+async fn a_command_runs_and_the_model_reads_it_with_the_next_question() {
+    let place = Place::new(vec![Round::text("It says hello.")]).await;
+    let session = place.open().await;
+
+    // Nobody shows its output, and it ends all the same.
+    say(&session, "!echo hello").await;
+    say(&session, "what does it say?").await;
+    let view = once(&session, |view| at_rest(view) && view.rows.len() == 3).await;
+    let said = [
+        "$ echo hello: hello",
+        "> what does it say?",
+        "Complete: It says hello.",
+    ];
+    assert_eq!(read(&view.rows), said);
+    assert!(place.last_request().contains("$ echo hello"));
+
+    close(&session).await;
+    assert_eq!(read(&place.open().await.view().rows), said);
+}
+
+/// Stands in for a window that shows commands.
+#[acton_actor]
+struct Window {
+    printed: Option<mpsc::UnboundedSender<String>>,
+}
+
+#[tokio::test]
+async fn a_command_prints_to_the_front_end_that_sent_it_and_stops_with_it() {
+    let place = Place::new(Vec::new()).await;
+    let session = place.open().await;
+    let (printed, mut shown) = mpsc::unbounded_channel();
+    let mut window = place.ai.runtime().clone().new_actor::<Window>();
+    window.model.printed = Some(printed);
+    window.mutate_on::<CommandPrinted>(|actor, ctx| {
+        for line in &ctx.message().lines {
+            let printed = actor.model.printed.as_ref().expect("a line");
+            let _ = printed.send(line.text().trim().to_string());
+        }
+        let (shell, id) = (ctx.reply_envelope(), ctx.message().id.clone());
+        Reply::pending(async move { shell.send(OutputShown { id }).await })
+    });
+    window.mutate_on_sync::<CommandEnded>(|_, _| {});
+    let window = window.start().await;
+
+    let run = Submit::new(Question::new("!echo ready; sleep 60")).printing_to(&window, (80, 24));
+    let row = run.row().clone();
+    chat(&session).await.ask(run).await.expect("it answers");
+    let line = timeout(PATIENCE, shown.recv()).await.expect("it prints");
+    assert_eq!(line.as_deref(), Some("ready"));
+
+    window.stop().await.expect("the window closes");
+    let view = once(&session, |view| at_rest(view) && view.rows.len() == 1).await;
+    assert_eq!(view.rows[0].id, row);
+    let What::Command(ran) = &view.rows[0].what else {
+        panic!("a command");
+    };
+    assert_eq!(ran.ending, Some(shell::Ending::Stopped));
+}
+
+#[tokio::test]
+async fn a_session_that_starts_again_takes_the_chat_up_where_it_was() {
+    let slow = Round::text_by_word("This answer takes its time and is never read to its end")
+        .paced(Duration::from_millis(150));
+    let place = Place::new(vec![slow, Round::text("Still here.")]).await;
+    let session = place.open().await;
+    say(&session, "one").await;
+    say(&session, "two").await;
+    let begun = |view: &View| view.turn.as_ref().is_some_and(|turn| !turn.text.is_empty());
+    once(&session, begun).await;
+
+    chat(&session).await.stop().await.expect("it stops");
+
+    let view = once(&session, |view| at_rest(view) && view.rows.len() == 4).await;
+    let shown = read(&view.rows);
+    assert!(shown[1].starts_with("Stopped: This"), "{shown:?}");
+    assert_eq!(shown[2..], ["> two", "Complete: Still here."]);
+    assert!(view.unsaved.rows.is_empty());
+    let left = close(&session).await;
+    assert_eq!(read(&place.open().await.view().rows), read(&left.rows));
+}
+
+#[tokio::test]
+async fn a_command_that_runs_when_the_session_starts_again_is_stopped() {
+    let place = Place::new(Vec::new()).await;
+    let session = place.open().await;
+    say(&session, "!sleep 60").await;
+    once(&session, |view| view.command.is_some()).await;
+
+    chat(&session).await.stop().await.expect("it stops");
+
+    let view = once(&session, |view| at_rest(view) && view.rows.len() == 1).await;
+    let What::Command(ran) = &view.rows[0].what else {
+        panic!("a command");
+    };
+    assert_eq!(ran.ending, Some(shell::Ending::Stopped));
+    // The shell is free for the next.
+    say(&session, "!echo free").await;
+    let view = once(&session, |view| at_rest(view) && view.rows.len() == 2).await;
+    assert_eq!(read(&view.rows)[1], "$ echo free: free");
+}
+
+#[tokio::test]
+async fn a_store_that_is_gone_does_not_end_the_chat() {
+    let place = Place::new(vec![Round::text("First."), Round::text("Second.")]).await;
+    let session = place.open().await;
+    place.store.stop().await.expect("the store stops");
+
+    say(&session, "one").await;
+    let view = once(&session, |view| at_rest(view) && view.rows.len() == 2).await;
+    assert_eq!(view.unsaved.rows.len(), 1);
+    assert!(view.unsaved.why.is_some());
+    say(&session, "two").await;
+    once(&session, |view| {
+        at_rest(view) && view.unsaved.rows.len() == 2
+    })
+    .await;
+
+    let left = close(&session).await;
+    assert_eq!(left.unsaved.rows.len(), 2);
+}
+
+#[tokio::test]
+async fn everybody_who_opens_a_chat_gets_the_session_that_runs() {
+    let place = Place::new(vec![Round::text("First.")]).await;
+    let session = place.open().await;
+    let find = || async {
+        let found = place.sessions.ask(FindSession::named("main")).await;
+        found.expect("it answers").session
+    };
+
+    let second = find().await.expect("it is open");
+    assert_eq!(second.conversation(), session.conversation());
+    say(&second, "one").await;
+    let view = once(&session, |view| at_rest(view) && view.rows.len() == 2).await;
+    assert_eq!(read(&view.rows), ["> one", "Complete: First."]);
+
+    // Both ask it to close, and both hear that it has.
+    let (one, other) = tokio::join!(close(&session), close(&second));
+    assert_eq!(one.rows, other.rows);
+    assert!(one.closing && other.closing);
+    assert!(find().await.is_none());
+}
+
+#[tokio::test]
+async fn a_chat_is_the_same_conversation_each_time_and_can_be_opened_again_at_once() {
+    let place = Place::new(vec![Round::text("First.")]).await;
+    let session = place.open().await;
+    let stored = session.conversation().clone();
+    let named = || async {
+        let found = place.sessions.ask(FindSession::named("main")).await;
+        found.expect("it answers").session
+    };
+    let of_it = || async {
+        let found = place.sessions.ask(FindSession::of(stored.clone())).await;
+        found.expect("it answers").session
+    };
+    say(&session, "one").await;
+    once(&session, |view| at_rest(view) && view.rows.len() == 2).await;
+    close(&session).await;
+
+    for _ in 0..20 {
+        assert!(named().await.is_none() && of_it().await.is_none());
+        let again = place.open().await;
+        // It is saved under the ID it goes by, and it is not the one that
+        // has just closed.
+        assert_eq!(*again.conversation(), stored);
+        assert!(!again.view().closing);
+        assert_eq!(read(&again.view().rows), ["> one", "Complete: First."]);
+        assert!(named().await.is_some() && of_it().await.is_some());
+        assert_eq!(close(&again).await.rows.len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_chat_is_not_run_as_another_conversation() {
+    let place = Place::new(Vec::new()).await;
+    let opened = OpenChat::named("main").or_create().ask(&place.store).await;
+    let opened = opened.expect("it opens");
+    let other = place.ai.conversation().build().await;
+
+    let session = OpenSession::new(&place.ai, &other)
+        .saved_as(&opened, &place.store)
+        .ask(&place.sessions)
+        .await;
+
+    let Err(SessionError::AnotherConversation { saved, given }) = session else {
+        panic!("it was opened: {session:?}");
+    };
+    assert_eq!(
+        (&*saved, &*given),
+        (&opened.session.conversation_id, other.id())
+    );
+}
+
+#[tokio::test]
+async fn a_cleared_chat_begins_again_and_the_store_keeps_what_was_said() {
+    let place = Place::new(vec![Round::text("First."), Round::text("Second.")]).await;
+    let session = place.open().await;
+    say(&session, "one").await;
+    once(&session, |view| at_rest(view) && view.rows.len() == 2).await;
+
+    let cleared = chat(&session).await.ask(Clear).await.expect("it answers");
+    assert!(cleared.done);
+    assert_eq!(session.view().rows, Arc::default());
+    say(&session, "two").await;
+    let view = once(&session, |view| at_rest(view) && view.rows.len() == 2).await;
+    assert_eq!(read(&view.rows), ["> two", "Complete: Second."]);
+    assert!(!place.last_request().contains("one"));
+
+    close(&session).await;
+    let said = ["> one", "Complete: First.", "> two", "Complete: Second."];
+    assert_eq!(read(&place.open().await.view().rows), said);
+}
+
+#[tokio::test]
+async fn what_waits_goes_when_it_is_let_go_and_an_unsaved_chat_needs_no_store() {
+    let place = Place::new(vec![Round::text("First.")]).await;
+    let conversation = place.ai.conversation().build().await;
+    let session = OpenSession::new(&place.ai, &conversation)
+        .ask(&place.sessions)
+        .await
+        .expect("the session starts");
+    assert_eq!(session.name(), None);
+
+    chat(&session).await.send(Pause).await;
+    // With no commands allowed, this is a question.
+    say(&session, "!one").await;
+    assert_eq!(session.view().queue.waiting().len(), 1);
+    chat(&session).await.send(Resume).await;
+    let view = once(&session, |view| at_rest(view) && view.rows.len() == 2).await;
+    assert_eq!(read(&view.rows), ["> !one", "Complete: First."]);
+    let What::Answer(answer) = &view.rows[1].what else {
+        panic!("an answer");
+    };
+    assert_eq!(answer.ending, Ending::Complete);
+    close(&session).await;
+}
+
+/// Stands in for a store that hangs.
+#[acton_actor]
+struct Silent;
+
+#[tokio::test]
+async fn a_store_that_hangs_does_not_keep_a_chat_from_closing() {
+    let place = Place::new(vec![Round::text("First.")]).await;
+    let opened = OpenChat::named("main")
+        .or_create()
+        .ask(&place.store)
+        .await
+        .expect("it opens");
+    let silent = place.ai.runtime().clone().new_actor::<Silent>();
+    let silent = silent.start().await;
+    let conversation = opened.conversation(&place.ai).build().await;
+    let session = OpenSession::new(&place.ai, &conversation)
+        .saved_as(&opened, &silent)
+        .ask(&place.sessions)
+        .await
+        .expect("the session starts");
+    say(&session, "one").await;
+    let answered = |view: &View| view.turn.is_none() && view.rows.len() == 2;
+    once(&session, answered).await;
+
+    let left = session.close(Duration::from_millis(200)).await;
+
+    assert_eq!(read(&left.rows), ["> one", "Complete: First."]);
+    assert_eq!(left.unsaved.rows.len(), 1);
+}
+
+/// What a [`Between`] does with the first thing that is to be saved.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum First {
+    /// Has it saved, and lets nobody hear of it.
+    #[default]
+    Unheard,
+    /// Says that it cannot be saved.
+    Refused,
+}
+
+/// Stands between a session and its store.
+#[acton_actor]
+struct Between {
+    store: Option<ActorHandle>,
+    first: First,
+    seen: usize,
+    /// The answer nobody hears. Whoever waits for it goes on waiting as long
+    /// as it is here.
+    kept_back: Option<OutboundEnvelope>,
+    /// Told once the first is saved and nobody heard.
+    unheard: Arc<Notify>,
+}
+
+/// A session whose first save goes wrong, what stands between it and the
+/// store, and the word that the first is saved.
+async fn open_behind(place: &Place, first: First) -> (Session, ActorHandle, Arc<Notify>) {
+    let opened = OpenChat::named("main").or_create().ask(&place.store).await;
+    let opened = opened.expect("it opens");
+    let unheard = Arc::new(Notify::new());
+    let mut between = place.ai.runtime().clone().new_actor::<Between>();
+    between.model = Between {
+        store: Some(place.store.clone()),
+        first,
+        seen: 0,
+        kept_back: None,
+        unheard: Arc::clone(&unheard),
+    };
+    between
+        .mutate_on::<SaveSessionTurn>(|actor, ctx| {
+            actor.model.seen += 1;
+            let first = (actor.model.seen == 1).then_some(actor.model.first);
+            let store = actor.model.store.clone().expect("a store");
+            let (save, unheard) = (ctx.message().clone(), Arc::clone(&actor.model.unheard));
+            let reply = ctx.reply_envelope();
+            if first == Some(First::Unheard) {
+                actor.model.kept_back = Some(reply.clone());
+            }
+            Reply::pending(async move {
+                if first == Some(First::Refused) {
+                    let kind = PersistenceErrorKind::QueryFailed {
+                        operation: "save_session_turn".to_string(),
+                        message: "the disk is full".to_string(),
+                    };
+                    let result = Err(PersistenceError::new(kind));
+                    return reply.send(SessionTurnSaved { result }).await;
+                }
+                let saved = store.ask(save).await.expect("the store answers");
+                if first == Some(First::Unheard) {
+                    unheard.notify_one();
+                } else {
+                    reply.send(saved).await;
+                }
+            })
+        })
+        .act_on::<ReleaseSession>(|actor, ctx| {
+            let store = actor.model.store.clone().expect("a store");
+            let (release, reply) = (ctx.message().clone(), ctx.reply_envelope());
+            Reply::pending(async move {
+                let released = store.ask(release).await.expect("the store answers");
+                reply.send(released).await;
+            })
+        });
+    let between = between.start().await;
+    let conversation = opened.conversation(&place.ai).build().await;
+    let session = OpenSession::new(&place.ai, &conversation)
+        .saved_as(&opened, &between)
+        .with_commands(ShellOptions::new())
+        .ask(&place.sessions)
+        .await
+        .expect("the session starts");
+    (session, between, unheard)
+}
+
+#[tokio::test]
+async fn what_the_store_took_as_the_session_stopped_is_saved_once() {
+    for (sent, shown) in [
+        ("one", vec!["> one", "Complete: First."]),
+        ("!echo one", vec!["$ echo one: one"]),
+    ] {
+        let place = Place::new(vec![Round::text("First."), Round::text("Second.")]).await;
+        let (session, between, unheard) = open_behind(&place, First::Unheard).await;
+        say(&session, sent).await;
+        let heard = timeout(PATIENCE, unheard.notified()).await;
+        heard.expect("the store took it");
+        assert_eq!(session.view().unsaved.rows.len(), 1);
+
+        chat(&session).await.stop().await.expect("it stops");
+        let view = once(&session, at_rest).await;
+        assert_eq!(view.unsaved, Unsaved::default());
+        // What comes next takes the place behind it.
+        let rows = view.rows.len();
+        say(&session, "two").await;
+        once(&session, |view| {
+            at_rest(view) && view.rows.len() == rows + 2
+        })
+        .await;
+        let left = close(&session).await;
+        assert_eq!(left.unsaved, Unsaved::default());
+
+        between.stop().await.expect("all of it is passed on");
+        let again = place.open().await.view();
+        assert_eq!(read(&again.rows)[..shown.len()], shown);
+        assert_eq!(again.rows.len(), shown.len() + 2);
+    }
+}
+
+#[tokio::test]
+async fn what_was_not_saved_before_the_chat_was_cleared_is_saved_after_a_restart() {
+    let place = Place::new(vec![Round::text("First.")]).await;
+    let (session, between, _) = open_behind(&place, First::Refused).await;
+    say(&session, "one").await;
+    let view = once(&session, |view| view.unsaved.why.is_some()).await;
+    assert!(at_rest(&view));
+    let cleared = chat(&session).await.ask(Clear).await.expect("it answers");
+    assert!(cleared.done);
+    let view = session.view();
+    assert!(view.rows.is_empty() && view.unsaved.rows.len() == 1);
+
+    chat(&session).await.stop().await.expect("it stops");
+    once(&session, |view| view.unsaved.rows.is_empty()).await;
+    close(&session).await;
+    between.stop().await.expect("all of it is passed on");
+    let said = ["> one", "Complete: First."];
+    assert_eq!(read(&place.open().await.view().rows), said);
+}
+
+#[tokio::test]
+async fn what_is_sent_while_a_tool_runs_goes_into_the_turn() {
+    let place = Place::new(vec![
+        Round::tool_call("call_1", "look", json!({})),
+        Round::text("Tabs it is."),
+        Round::text("Second."),
+    ])
+    .await;
+    let session = place.open().await;
+    say(&session, "one").await;
+    let works = |view: &View| {
+        let turn = view.turn.as_ref();
+        turn.is_some_and(|turn| turn.step == Step::Working)
+    };
+    once(&session, works).await;
+
+    say(&session, "use tabs").await;
+    let later = Submit::new(Question::new("two")).going(Goes::AfterTheTurn);
+    chat(&session).await.ask(later).await.expect("it answers");
+    place.look.notify_one();
+
+    let view = once(&session, |view| at_rest(view) && view.rows.len() == 4).await;
+    let said = [
+        "> one",
+        "Complete: Tabs it is.",
+        "> two",
+        "Complete: Second.",
+    ];
+    assert_eq!(read(&view.rows), said);
+    let added = |view: &View| match &view.rows[1].what {
+        What::Answer(answer) => {
+            assert_eq!(answer.tools.len(), 1);
+            let texts = answer.added.iter().map(|added| added.said.text.to_string());
+            texts.collect::<Vec<_>>()
+        }
+        other => panic!("an answer, not {other:?}"),
+    };
+    assert_eq!(added(&view), ["use tabs"]);
+
+    close(&session).await;
+    let again = place.open().await.view();
+    assert_eq!(read(&again.rows), said);
+    assert_eq!(added(&again), ["use tabs"]);
+}

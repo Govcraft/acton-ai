@@ -30,7 +30,7 @@ use crate::memory::note::{self as said_note, Noted};
 use crate::messages::{Content, Image, Message, MessageRole};
 use crate::shell::{self, OutputLine, RanCommand};
 use crate::stream::ExecutedToolCall;
-use crate::types::TurnId;
+use crate::types::{MessageId, TurnId};
 use mti::prelude::*;
 use std::fmt;
 use std::sync::Arc;
@@ -53,6 +53,15 @@ impl RowId {
     #[must_use]
     pub fn new() -> Self {
         Self(Self::PREFIX.create_type_id::<V7>())
+    }
+
+    /// The same name for a message that goes into a running turn, which the
+    /// engine knows by a [`MessageId`]. `None` never happens: the two differ
+    /// in their prefix alone.
+    pub(super) fn as_message(&self) -> Option<MessageId> {
+        let own = self.0.to_string();
+        let name = own.strip_prefix(Self::PREFIX)?;
+        MessageId::parse(&format!("{}{name}", MessageId::PREFIX)).ok()
     }
 }
 
