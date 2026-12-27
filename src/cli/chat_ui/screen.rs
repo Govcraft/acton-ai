@@ -1454,6 +1454,8 @@ impl Screen {
             self.composer.insert_str(text);
             self.look_for_files(false);
             self.ask_about_paste(&before, at);
+        } else if self.asking.is_empty() && self.viewer.is_none() {
+            self.settings.pasted(text);
         }
     }
 

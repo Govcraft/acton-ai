@@ -489,7 +489,9 @@ let left = session.close(CLOSE_LIMIT).await;
 - **Files the tools change** are kept as they were with `keeping_files(&kept)`, where `kept` is a `kept_files::KeptFiles` actor. Its list names each turn as `answer.turn` does. Where files cannot be kept, the chat goes on without.
 - **Project memory** comes in with `with_memory(&memory, told)`, where `memory` is the chat's `ProjectMemory` and `told` its answer to `WhatWasTold`. The facts follow your system prompt. What others change while the chat is open is told before the next question, and is a `What::MemoryChanged` row.
 - **Instruction files** such as `AGENTS.md` come in with `with_instructions(&files)`, where `files` is an `InstructionFiles` actor. Those in force are looked up for each question. Your front end still shows the files and sends that actor the person's answers. With either of these two the session writes the system prompt, so build the conversation with your own text alone.
-- **What does not come in time** is left out, and the question goes without it. `view.went_without` names it and says why.
+- **What does not come in time** is left out, and the question goes without it. `view.went_without` names it and says why. Show it: without the instruction files, the model did not read the project's rules.
+- **What an answer took** is in `answer.receipt`: how long, the tokens, the cost at the setup's prices, and where the caps stand that hold for its provider. `Cost::NoPrice` and `Cost::NotReported` are not zero. It is saved with the turn.
+- **A stopped question** stays in the chat, also when it was stopped before it was sent. `TryAgain` puts it to the model where it stands. A question with an image that no model takes is refused as `Refusal::Image`, so that the person can change it.
 - `SessionOpened`, `TurnSaved` and `SessionClosed` are broadcast for other actors.
 
 From the moment a session has a conversation, only the session sends to it.

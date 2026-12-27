@@ -356,13 +356,15 @@ pub enum Effect {
 }
 
 /// Why something that was sent is not taken.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Refusal {
     /// There was nothing in it.
     Empty,
     /// The chat is closing.
     Closing,
+    /// No model can be sent one of its images, for this reason.
+    Image(Arc<str>),
 }
 
 /// An open chat, by its rules. See the [module documentation](self).
@@ -846,6 +848,8 @@ impl Rules {
             Refusal::Closing
         } else if nothing && said.images.is_empty() {
             Refusal::Empty
+        } else if let Some(why) = said.unfit_image() {
+            Refusal::Image(why)
         } else {
             // What was sent before goes first, so nothing overtakes a
             // message that waits for its save or for another model.

@@ -38,6 +38,9 @@ pub(super) enum Operation {
     Send(SendTurn),
     /// Something the user says that asks for no answer.
     Note(String),
+    /// A question that was stopped before it went to the model. It stands
+    /// at the end of the history, as one whose turn was stopped does.
+    Unanswered(Content),
     Clear,
     SetSystemPrompt(Option<String>),
     /// The sampling settings of every turn sent from here on.
@@ -266,6 +269,10 @@ impl Dialogue {
                     let cap = crate::memory::note::cap_for(room);
                     let note = crate::memory::note::wrap_within(&text, cap);
                     self.change_history(|history| history.push(Message::user(note)));
+                }
+                Some(Operation::Unanswered(content)) => {
+                    self.added.send_replace(Vec::new());
+                    self.change_history(|history| history.push(Message::user(content)));
                 }
                 Some(Operation::Clear) => {
                     self.added.send_replace(Vec::new());

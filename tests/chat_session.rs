@@ -843,6 +843,14 @@ async fn a_turn_that_waits_for_its_files_is_stopped_at_once() {
     assert_eq!(read(&view.rows), ["> one", "Stopped: "]);
     assert_eq!(writes.a(), "old");
     close(&writes.session).await;
+
+    // The question is not lost with the turn.
+    let again = place.open().await;
+    let view = again.view();
+    assert_eq!(read(&view.rows), ["> one", "Stopped: "]);
+    assert_eq!(view.retry(), Some(Retry::TryAgain));
+    assert!(place.server.requests().is_empty());
+    close(&again).await;
 }
 
 #[tokio::test]

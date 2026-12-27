@@ -588,6 +588,9 @@ async fn a_deleted_session_takes_a_written_check_that_waits_with_it() {
     let name = "work".to_string();
     let deleted = store.ask(DeleteSession { name }).await.expect("answered");
     deleted.result.expect("deleted");
+    // The store tells of it before it answers, so everyone has it by then.
+    let broker = app.ai.runtime().broker();
+    broker.ask(FlushBroadcasts).await.expect("the broker runs");
     let keep = KeepCheck::new(proposal.check).earlier_calls(EarlierCalls::Keep);
     let kept = app.cases.ask(keep).await.expect("answered").result;
     assert_eq!(why(kept), CasesErrorKind::NotOpen);

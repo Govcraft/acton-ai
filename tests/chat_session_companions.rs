@@ -194,7 +194,13 @@ async fn what_changed_in_memory_goes_before_the_next_question_and_is_saved_there
     // The saved chat reads the same.
     let left = session.close(CLOSE_LIMIT).await;
     let again = app.open(None).await;
-    assert_eq!(read(&again.view().rows), read(&left.rows));
+    let kept = again.view().rows;
+    assert_eq!(read(&kept), read(&left.rows));
+    // So does what is known of the answer that came after the news.
+    let What::Answer(second) = &kept[4].what else {
+        panic!("an answer");
+    };
+    assert!(second.answered_by.is_some(), "{second:?}");
 
     // A chat that begins again knows only its prompt, which has both now.
     chat(&again).await.ask(Clear).await.expect("it answers");
