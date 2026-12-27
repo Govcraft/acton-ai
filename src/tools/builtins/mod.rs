@@ -292,17 +292,18 @@ pub fn confined_executor(
     root: Option<&std::path::Path>,
     kept_out: &[std::path::PathBuf],
 ) -> Option<BoxedToolExecutor> {
-    shielded_executor(name, root, kept_out, &[])
+    shielded_executor(name, root, kept_out, &[], &[])
 }
 
 /// What [`confined_executor`] gives, with a file tool that refuses the
-/// `shielded` folders too. The shell is given nothing of those: it can
-/// reach them.
+/// `shielded` folders too, and changes nothing in the `unwritable` ones.
+/// The shell is given nothing of those: it can reach them.
 pub(crate) fn shielded_executor(
     name: &str,
     root: Option<&std::path::Path>,
     kept_out: &[std::path::PathBuf],
     shielded: &[std::path::PathBuf],
+    unwritable: &[std::path::PathBuf],
 ) -> Option<BoxedToolExecutor> {
     let kept = kept_out.to_vec();
     let both = [kept_out, shielded].concat();
@@ -320,10 +321,12 @@ pub(crate) fn shielded_executor(
         "read_file" => confined!(ReadFileTool::new().with_kept_out(both)),
         "write_file" => confined!(WriteFileTool::new()
             .with_kept_out(kept)
-            .with_shielded(shielded.to_vec())),
+            .with_shielded(shielded.to_vec())
+            .with_unwritable(unwritable.to_vec())),
         "edit_file" => confined!(EditFileTool::new()
             .with_kept_out(kept)
-            .with_shielded(shielded.to_vec())),
+            .with_shielded(shielded.to_vec())
+            .with_unwritable(unwritable.to_vec())),
         "list_directory" => confined!(ListDirectoryTool::new().with_kept_out(both)),
         "glob" => confined!(GlobTool::new().with_kept_out(both)),
         "grep" => confined!(GrepTool::new().with_kept_out(both)),

@@ -112,6 +112,11 @@ impl ProcessSandbox {
             env_vars::SHIELDED_PATHS,
             &self.config.shielded_paths,
         );
+        set_path_list_env(
+            &mut cmd,
+            env_vars::UNWRITABLE_PATHS,
+            &self.config.unwritable_paths,
+        );
 
         cmd
     }

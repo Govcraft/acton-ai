@@ -51,6 +51,11 @@ pub enum PathValidationError {
         /// The path that was rejected.
         path: PathBuf,
     },
+    /// The path may be read and not changed, and the caller would change it.
+    ReadOnly {
+        /// The path that was rejected.
+        path: PathBuf,
+    },
 }
 
 impl fmt::Display for PathValidationError {
@@ -104,6 +109,14 @@ impl fmt::Display for PathValidationError {
                     f,
                     "path '{}' is in a private folder, such as one a sign-in is kept in, which \
                      no tool may read or change; nothing there is needed for the task",
+                    path.display()
+                )
+            }
+            Self::ReadOnly { path } => {
+                write!(
+                    f,
+                    "'{}' holds settings the person decides, and no file tool may change it; \
+                     use a tool for settings if you have one, or tell the person what to change",
                     path.display()
                 )
             }
@@ -166,6 +179,9 @@ pub struct PathValidator {
     /// Folders nothing may be read from or written to, even inside an
     /// allowed root.
     kept_out: Vec<PathBuf>,
+    /// Files and folders that may be read and not changed. Given only to
+    /// the validator of a tool that changes files.
+    unwritable: Vec<PathBuf>,
 }
 
 impl PathValidator {
@@ -190,6 +206,7 @@ impl PathValidator {
             allowed_roots,
             denied_patterns: default_patterns(),
             kept_out: Vec::new(),
+            unwritable: Vec::new(),
         }
     }
 
@@ -208,6 +225,7 @@ impl PathValidator {
             allowed_roots: vec![root],
             denied_patterns: default_patterns(),
             kept_out: Vec::new(),
+            unwritable: Vec::new(),
         }
     }
 
@@ -239,6 +257,19 @@ impl PathValidator {
         self
     }
 
+    /// Refuses `paths` to a tool that would change them, by where each
+    /// really is. For the validator of a tool that writes: it does not ask
+    /// what a call is for.
+    #[must_use]
+    pub fn with_unwritable<I, P>(mut self, paths: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        self.unwritable.extend(paths.into_iter().map(Into::into));
+        self
+    }
+
     /// The folders the tools are kept out of, as they resolve. One that
     /// does not exist yet is resolved as far as it does.
     #[must_use]
@@ -249,7 +280,8 @@ impl PathValidator {
             .collect()
     }
 
-    /// Fails when `canonical` is a kept-out folder or lies in one. `named`
+    /// Fails when `canonical` is a kept-out folder or one that must not be
+    /// changed, or lies in one. `named`
     /// is the path the caller asked about.
     fn refuse_kept_out(&self, canonical: &Path, named: &Path) -> Result<(), PathValidationError> {
         if self
@@ -258,6 +290,15 @@ impl PathValidator {
             .any(|folder| canonical.starts_with(folder))
         {
             return Err(PathValidationError::KeptOut {
+                path: named.to_path_buf(),
+            });
+        }
+        if self
+            .unwritable
+            .iter()
+            .any(|path| canonical.starts_with(acton_sandbox::resolved(path)))
+        {
+            return Err(PathValidationError::ReadOnly {
                 path: named.to_path_buf(),
             });
         }

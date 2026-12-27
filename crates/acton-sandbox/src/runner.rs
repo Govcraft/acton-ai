@@ -57,6 +57,9 @@ pub mod env_vars {
     /// Directories the dispatched tools are asked to refuse by name, joined
     /// with the platform's `PATH` separator. The ruleset ignores them.
     pub const SHIELDED_PATHS: &str = "ACTON_AI_SANDBOX_SHIELDED_PATHS";
+    /// Paths the tools in the child may read and not change, joined like the
+    /// others.
+    pub const UNWRITABLE_PATHS: &str = "ACTON_AI_SANDBOX_UNWRITABLE_PATHS";
 }
 
 /// Handle a child invocation before starting the rest of the application.

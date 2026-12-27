@@ -211,6 +211,15 @@ pub(crate) struct ActonAIInner {
     pub(crate) kept_out: Vec<PathBuf>,
     /// Folders the file tools refuse and a shell command can reach.
     pub(crate) shielded: Vec<PathBuf>,
+    /// Files and folders the file tools may read and not change.
+    pub(crate) unwritable: Vec<PathBuf>,
+    /// The application's own folders that hold the workspace, and so could
+    /// not be shielded.
+    pub(crate) left_open: Vec<PathBuf>,
+    /// What keeps a sandboxed command in on this system.
+    pub(crate) confinement: crate::safe_defaults::Confinement,
+    /// What the launch said about all of this.
+    pub(crate) safeguard_notices: Vec<String>,
     /// Whether nothing but a person keeps a shell command out of the
     /// sign-in, so that each one must be asked about.
     pub(crate) shell_needs_asking: bool,
@@ -1805,10 +1814,14 @@ impl ActonAI {
         let builtins = self.inner.builtins.as_ref()?;
         let config = builtins.get_config(name)?;
         let (kept_out, shielded) = (&self.inner.kept_out, &self.inner.shielded);
-        let confined = if kept_out.is_empty() && shielded.is_empty() {
+        let unwritable = &self.inner.unwritable;
+        let confined = if [kept_out, shielded, unwritable]
+            .iter()
+            .all(|paths| paths.is_empty())
+        {
             None
         } else {
-            crate::tools::builtins::shielded_executor(name, None, kept_out, shielded)
+            crate::tools::builtins::shielded_executor(name, None, kept_out, shielded, unwritable)
         };
         let executor = match self.shell_without_keys(name, None).or(confined) {
             Some(shell) => Arc::new(shell),
@@ -1857,6 +1870,7 @@ impl ActonAI {
                 Some(root),
                 &self.inner.kept_out,
                 &self.inner.shielded,
+                &self.inner.unwritable,
             )
         }) {
             Some(scoped) => Arc::new(scoped),
@@ -2510,7 +2524,7 @@ enum SandboxMode {
     None,
     /// Use the portable [`ProcessSandbox`](crate::tools::sandbox::ProcessSandbox)
     /// with the supplied configuration.
-    Process(ProcessSandboxConfig),
+    Process(Box<ProcessSandboxConfig>),
 }
 
 /// Builder for configuring and launching ActonAI.
@@ -2727,6 +2741,10 @@ pub struct ActonAIBuilder {
     kept_out: Vec<PathBuf>,
     /// The same, for folders that never stop a launch.
     shielded: Vec<PathBuf>,
+    /// Files and folders the file tools may read and not change.
+    unwritable: Vec<PathBuf>,
+    /// What [`safe_start`](Self::safe_start) leaves for launch.
+    pub(crate) start: crate::safe_defaults::AtLaunch,
     /// Audit settings set programmatically with [`audit`](Self::audit).
     audit: Option<crate::audit::AuditConfig>,
     /// The `[audit]` section, used only when the builder sets none.
@@ -3607,6 +3625,17 @@ impl ActonAIBuilder {
         self
     }
 
+    /// Has the built-in file tools leave `path` as it is, a file or a
+    /// folder, whether or not it exists yet. They may read it, and a shell
+    /// command can still change it where the sandbox lets it write.
+    ///
+    /// For what a person decides and a model may look at: a configuration.
+    #[must_use]
+    pub fn keep_tools_from_changing(mut self, path: impl Into<PathBuf>) -> Self {
+        self.unwritable.push(path.into());
+        self
+    }
+
     /// The host's word that a person is asked about every shell command,
     /// one at a time, with no way to approve the rest in advance.
     ///
@@ -4316,7 +4345,7 @@ impl ActonAIBuilder {
         // Only apply file config if no sandbox mode has been explicitly set,
         // and the section does not switch the sandbox off.
         if matches!(self.sandbox_mode, SandboxMode::None) && config.is_enabled() {
-            self.sandbox_mode = SandboxMode::Process(config.to_process_config());
+            self.sandbox_mode = SandboxMode::Process(Box::new(config.to_process_config()));
         }
         self
     }
@@ -4757,7 +4786,7 @@ impl ActonAIBuilder {
     /// ```
     #[must_use]
     pub fn with_process_sandbox(mut self) -> Self {
-        self.sandbox_mode = SandboxMode::Process(ProcessSandboxConfig::default());
+        self.sandbox_mode = SandboxMode::Process(Box::default());
         self
     }
 
@@ -4789,7 +4818,7 @@ impl ActonAIBuilder {
     /// ```
     #[must_use]
     pub fn with_process_sandbox_config(mut self, config: ProcessSandboxConfig) -> Self {
-        self.sandbox_mode = SandboxMode::Process(config);
+        self.sandbox_mode = SandboxMode::Process(Box::new(config));
         self
     }
 
@@ -5232,10 +5261,22 @@ impl ActonAIBuilder {
                 .find_map(|folder| reaches(&reach, folder).map(|root| (folder.clone(), root)))
         };
         let sign_in_exists = kept_out.iter().any(|folder| folder.is_dir());
-        let shielded = std::mem::take(&mut self.shielded);
+        let start = std::mem::take(&mut self.start);
+        let (own_files, left_open) = start.own_files_for(workspace.as_deref());
+        let mut shielded = std::mem::take(&mut self.shielded);
+        shielded.extend(own_files);
+        let unwritable = std::mem::take(&mut self.unwritable);
+        // Under a safe start the rules say whether a shell command can run
+        // with nobody asked, and they are settled only here.
+        let shell_asked = self.shell_asked_each_time
+            || (start.asked
+                && !tool_policy
+                    .as_ref()
+                    .is_some_and(|policy| policy.allowlist().is_some()));
         if let SandboxMode::Process(cfg) = &mut self.sandbox_mode {
             cfg.kept_out_paths.extend(kept_out.iter().cloned());
             cfg.shielded_paths.extend(shielded.iter().cloned());
+            cfg.unwritable_paths.extend(unwritable.iter().cloned());
         }
 
         // Initialize sandbox if configured.
@@ -5247,12 +5288,12 @@ impl ActonAIBuilder {
         // silently bypassed sandboxing for all facade callers.
         let sandbox_config = match self.sandbox_mode {
             SandboxMode::None => None,
-            SandboxMode::Process(ref cfg) => Some(cfg.clone()),
+            SandboxMode::Process(ref cfg) => Some(cfg.as_ref().clone()),
         };
         let sandbox_factory: Option<Arc<dyn SandboxFactory>> = match self.sandbox_mode {
             SandboxMode::None => None,
             SandboxMode::Process(cfg) => {
-                let factory = ProcessSandboxFactory::new(cfg).map_err(|err| {
+                let factory = ProcessSandboxFactory::new(*cfg).map_err(|err| {
                     ActonAIError::new(ActonAIErrorKind::Configuration {
                         field: "sandbox".to_string(),
                         reason: format!("failed to initialize process sandbox: {err}"),
@@ -5291,6 +5332,22 @@ impl ActonAIBuilder {
         // the shell out of it, and here it is asked whether it does. Where
         // it does not, only a person reading each command is left.
         let announcer = Announcer::new(self.launch_reporter.take());
+        let mut safeguard_notices: Vec<String> = Vec::new();
+        let mut safeguard = |text: String| {
+            announcer.safeguard(&text);
+            safeguard_notices.push(text);
+        };
+        for folder in &left_open {
+            safeguard(format!(
+                "The tools work inside '{}', which this application keeps its own files in, so \
+                 the file tools can change those too.",
+                folder.display()
+            ));
+        }
+        let confinement = crate::safe_defaults::Confinement::in_force(
+            sandbox_config.as_ref().map(|sandbox| sandbox.hardening),
+            acton_sandbox::hardening::system_confines(),
+        );
         let has_shell = builtins
             .as_ref()
             .is_some_and(|builtins| builtins.get_config("bash").is_some());
@@ -5300,7 +5357,7 @@ impl ActonAIBuilder {
                     Some(factory) => shell_is_kept_out(factory, workspace.as_deref(), folder).await,
                     None => false,
                 };
-                if !held && !self.shell_asked_each_time {
+                if !held && !shell_asked {
                     return Err(ActonAIError::configuration(
                         "sandbox",
                         format!(
@@ -5316,7 +5373,7 @@ impl ActonAIBuilder {
                     ));
                 }
                 if held {
-                    announcer.safeguard(&format!(
+                    safeguard(format!(
                         "No tool may read '{}', which is inside this folder, so commands \
                          cannot create or list entries directly in '{}' or the folders \
                          between the two. Start in a project folder to work without that \
@@ -5325,7 +5382,7 @@ impl ActonAIBuilder {
                         root.display()
                     ));
                 } else {
-                    announcer.safeguard(&format!(
+                    safeguard(format!(
                         "No tool may read '{}', which is inside this folder, and the sandbox \
                          does not keep commands out of it here, so every shell command will be \
                          asked about.",
@@ -5340,18 +5397,42 @@ impl ActonAIBuilder {
                 if has_shell && sign_in_exists && sandbox_factory.is_none() {
                     // A host that asks about each command is told too: the
                     // question is the only guard, and "always" ends it.
-                    announcer.safeguard(if self.shell_asked_each_time {
+                    let text = if shell_asked {
                         "The sandbox is off: a shell command you allow can read any file you \
                          can, a saved sign-in included, and one allowed always is not asked \
                          about again."
                     } else {
                         "The sandbox is off and commands run without being asked about: a \
                          shell command can read any file you can, a saved sign-in included."
-                    });
+                    };
+                    safeguard(text.to_string());
                 }
                 false
             }
         };
+        // A sign-in that somebody makes while the chat is open lands in a
+        // folder that is not there yet. An "always" given before that would
+        // outlive it, so the answer is the one it will have then.
+        let to_come = (start.attended
+            && shell_asked
+            && has_shell
+            && !shell_needs_asking
+            && confinement != crate::safe_defaults::Confinement::System)
+            .then(|| {
+                let reach = tool_reach(workspace.as_deref());
+                kept_out.iter().find(|folder| {
+                    !folder.is_dir() && reaches(&reach, &acton_sandbox::resolved(folder)).is_some()
+                })
+            })
+            .flatten();
+        if let Some(folder) = to_come {
+            safeguard(format!(
+                "A sign-in would be kept in '{}', which is inside this folder, and nothing here \
+                 keeps commands out of it, so every shell command will be asked about.",
+                folder.display()
+            ));
+        }
+        let shell_needs_asking = shell_needs_asking || to_come.is_some();
 
         // Point the search tool at the service the builder or the config
         // names. Resolved only when the tool is offered, so a missing key
@@ -5671,6 +5752,9 @@ impl ActonAIBuilder {
             approvals
                 .open(&mut runtime, approval_mode, listed_tools, keys.clone())
                 .await;
+            if shell_needs_asking {
+                approvals.ask_each_time("bash").await;
+            }
         }
         let clock = crate::clock::ClockActor::spawn(
             &mut runtime,
@@ -5827,6 +5911,10 @@ impl ActonAIBuilder {
                 withheld_env,
                 kept_out,
                 shielded,
+                unwritable,
+                left_open,
+                confinement,
+                safeguard_notices,
                 shell_needs_asking,
                 default_date_in_prompt: self.default_date_in_prompt.unwrap_or(false),
                 default_tool_timeout: self.default_tool_timeout.filter(|limit| !limit.is_zero()),

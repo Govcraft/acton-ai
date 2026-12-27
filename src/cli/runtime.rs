@@ -32,7 +32,7 @@ use crate::memory::{
     FactStore, FactStoreConfig, MemoryTold, PersistenceConfig, ProjectMemory, ProjectMemoryConfig,
     WhatWasTold,
 };
-use crate::safe_defaults::SafeDefaults;
+use crate::safe_defaults::SafeStart;
 use libsql::Connection;
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -248,15 +248,27 @@ impl CliRuntime {
             .as_ref()
             .is_some_and(|policy| policy.allow.is_some());
         let approvals = trust.approvals(has_allowlist);
-        let mut defaults = SafeDefaults::new(&trust.workspace);
-        defaults = match &approvals {
-            Some(approvals) => defaults.ask_through(approvals),
+        // The command does what `approval = "auto"` says.
+        let mut start = SafeStart::new(&trust.workspace).follow_auto();
+        start = match &approvals {
+            Some(approvals) => start.ask_through(approvals),
             // Approved in writing: by `--approval auto`, an allowlist in the
             // config, or a job's own list of tools.
-            None => defaults.approve_everything(),
+            None => start.approve_everything(),
         };
         if let Some(names) = tools {
-            defaults = defaults.builtin_tools(names.iter().copied());
+            start = start.builtin_tools(names.iter().copied());
+        }
+        if !trust.adjustable {
+            start = start.unattended();
+        }
+        // The chats and what is kept of them. Every sign-in of our own
+        // applications is closed by the safe start itself.
+        for path in super::own_files::of(&db_path, fact_store.file()) {
+            start = start.own_files(path);
+        }
+        if let Some(path) = config_path {
+            start = start.settings_file(path);
         }
         tracing::info!(
             workspace = %trust.workspace.display(),
@@ -264,37 +276,10 @@ impl CliRuntime {
             sandbox_default = sandboxed_by_default,
             "trust settings",
         );
-        // One call, the same one an application makes: the config, the
-        // workspace, the sandbox, approval, then the built-in tools.
-        builder = builder.with_safe_defaults(config, defaults)?;
+        // One call, the same one an application makes.
+        builder = builder.safe_start(config, start)?;
         if let Some(path) = config_path {
             builder = builder.config_file(path);
-        }
-        // With a desk, a shell command can always be put to a person; the
-        // desk is told below whether this run has to. Not where a list lets
-        // the shell run unasked: then nobody is asked.
-        builder = builder.shell_asked_each_time(approvals.is_some() && !has_allowlist);
-        // Whatever model this run uses, and whether or not anyone is
-        // signed in now: a sign-in made once, or made in another terminal
-        // while this run goes on, is not for its tools to read. Nor is
-        // the desktop application's.
-        for folder in crate::safe_defaults::sign_in_folders() {
-            builder = builder.keep_tools_out_of(folder);
-        }
-        // What the person agreed to is theirs to say, and no file tool's.
-        if let Some(folder) = crate::agreements::shared_file()
-            .as_deref()
-            .and_then(std::path::Path::parent)
-        {
-            builder = builder.shield_from_tools(folder);
-        }
-        if let Some(file) = crate::config::project_config::agreed_file() {
-            builder = builder.shield_from_tools(file);
-        }
-
-        // Neither are the chats themselves, and what is kept of them.
-        for path in super::own_files::of(&db_path, fact_store.file()) {
-            builder = builder.shield_from_tools(path);
         }
 
         if let Some(provider) = provider_override {
@@ -331,12 +316,6 @@ impl CliRuntime {
                 return Err(CliError::sign_in_required(format!(
                     "provider '{provider}' uses your ChatGPT plan, and {reason}"
                 )));
-            }
-        }
-
-        if let Some(approvals) = ai.approvals() {
-            if ai.shell_needs_asking() {
-                approvals.ask_each_time("bash").await;
             }
         }
 
