@@ -12,6 +12,8 @@
 //! - [`TypedMessages`]: keeps what was typed on the disk, so that it is
 //!   there when the conversation is opened again.
 //!
+//! [`only_visible`] takes out of a pasted name what nobody can see in it.
+//!
 //! The first two are plain values with nothing in them that waits. The
 //! actor that owns a conversation's input holds them and calls them from
 //! its handlers. The third is an actor of its own, one for the program.
@@ -19,6 +21,7 @@
 mod queue;
 mod recall;
 pub(crate) mod typed;
+mod visible;
 
 pub use queue::{Goes, MessageQueue, Waiting};
 pub use recall::{add_sent, sent_list, Recall};
@@ -26,3 +29,4 @@ pub use typed::{
     KeepTyped, OpenTyped, TypedError, TypedErrorKind, TypedKept, TypedMessages, TypedOpened,
     TypedRemoved, TYPED_BROUGHT_BACK,
 };
+pub use visible::only_visible;

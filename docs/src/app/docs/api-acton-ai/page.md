@@ -782,6 +782,8 @@ let runtime = ActonAI::builder()
 
 `acton_ai::input` holds the rules around a text box, with no box in them. The CLI's chat goes by the same ones.
 
+For a box that takes a name, such as a model's, `only_visible` takes out of a paste the characters nobody can see. A model's name copied from a web page can bring some along, and then no provider finds it.
+
 `MessageQueue` keeps what is sent while the model works. Hold one in the actor that owns the conversation:
 
 ```rust
