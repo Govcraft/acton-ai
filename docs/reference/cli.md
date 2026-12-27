@@ -823,7 +823,7 @@ line is then in the messages of its [run record](#record-a-run), and
 
 ## Jobs
 
-In `acton-ai.toml`, give each job a system prompt and select the tools it needs. Use `{{input}}` for stdin and `--param` to supply additional values.
+In `acton-ai.toml`, give each job a system prompt and select the tools it needs. Use `{{input}}` for stdin and `--param` to supply additional values. What they put in is sent as it is: a `{{name}}` inside the input stays there.
 
 ```toml
 [jobs.summarize]
