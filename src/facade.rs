@@ -4916,6 +4916,11 @@ impl ActonAIBuilder {
     ///
     /// A project's skills wait for the person's word. See
     /// [`SkillFolders`](crate::skills::SkillFolders).
+    ///
+    /// The built-in file tools may read the person's own skills and not
+    /// change them, because every later chat reads them: see
+    /// [`keep_tools_from_changing`](Self::keep_tools_from_changing). In a
+    /// workspace inside the folder of one skill they may change that one.
     #[must_use]
     pub fn skill_folders(mut self, folders: crate::skills::SkillFolders) -> Self {
         self.skill_folders = Some(folders);
@@ -5485,7 +5490,9 @@ impl ActonAIBuilder {
         let (own_files, left_open) = start.own_files_for(workspace.as_deref());
         let mut shielded = std::mem::take(&mut self.shielded);
         shielded.extend(own_files);
-        let unwritable = std::mem::take(&mut self.unwritable);
+        let mut unwritable = std::mem::take(&mut self.unwritable);
+        let skills_read = self.skill_folders.as_ref().and_then(|read| read.own());
+        unwritable.extend(start.skills_for(workspace.as_deref(), skills_read));
         // Under a safe start the rules say whether a shell command can run
         // with nobody asked, and they are settled only here.
         let shell_asked = self.shell_asked_each_time

@@ -15,6 +15,7 @@ use acton_ai::error::ActonAIError;
 use acton_ai::policy::{ApprovalDecision, ToolInvocation};
 use acton_ai::prelude::*;
 use acton_ai::safe_defaults::{ApprovalInForce, Confinement, SafeStart};
+use acton_ai::skills::SkillFolders;
 use acton_ai::types::{CorrelationId, TurnId};
 use mock_llm::MockServer;
 use serde_json::{json, Value};
@@ -103,6 +104,31 @@ async fn the_file_tools_keep_to_what_is_left_open() {
     assert!(held.unwritable.contains(&settings), "{held:?}");
     assert_eq!(held.confinement, Confinement::None);
     ai.shutdown().await.unwrap();
+}
+
+/// Also where an application says itself which folder the skills are in.
+#[tokio::test]
+async fn the_file_tools_leave_the_skills_a_runtime_reads_as_they_are() {
+    let (_home, home, _) = home();
+    let skills = home.join("my-skills");
+    let one = skills.join("deploy");
+    std::fs::create_dir_all(&one).unwrap();
+    for (folder, works) in [(&home, false), (&skills, false), (&one, true)] {
+        let server = MockServer::start(Vec::new()).await;
+        let ai = ActonAI::builder()
+            .app_name("my-app")
+            .provider(ProviderConfig::openai_compatible(server.base_url(), "mock"))
+            .skill_folders(SkillFolders::new().with_own_in(&skills))
+            .workspace(folder)
+            .with_builtins()
+            .launch()
+            .await
+            .expect("it starts");
+        let write = json!({"path": one.join("new.md"), "content": "new"});
+        let write = call(&ai, "write_file", write).await;
+        assert_eq!(write.is_ok(), works, "{}: {write:?}", folder.display());
+        ai.shutdown().await.unwrap();
+    }
 }
 
 /// An "always" for the shell must not outlive a sign-in made after it.

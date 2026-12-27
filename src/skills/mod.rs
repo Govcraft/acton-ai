@@ -38,7 +38,7 @@ mod registry;
 mod started;
 mod types;
 
-pub(crate) use folders::Skills;
+pub(crate) use folders::{linked_in, own_folder, Skills};
 pub use folders::{ProjectSkill, SkillFolders, SkillSource};
 pub use registry::SkillRegistry;
 pub use started::{called, Called, StartedSkill};

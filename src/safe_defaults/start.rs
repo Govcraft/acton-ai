@@ -20,6 +20,7 @@ use crate::config::ActonAIConfig;
 use crate::error::ActonAIError;
 use crate::facade::{ActonAI, ActonAIBuilder};
 use crate::policy::ApprovalHookFn;
+use crate::skills::{linked_in, own_folder};
 use crate::tools::sandbox::HardeningMode;
 
 /// What an application says about a run it starts, for
@@ -185,9 +186,42 @@ pub(crate) struct AtLaunch {
     pub(crate) asked: bool,
     pub(crate) attended: bool,
     pub(crate) own_files: Vec<PathBuf>,
+    /// The folder of the person's own skills.
+    pub(crate) skills: Option<PathBuf>,
 }
 
 impl AtLaunch {
+    /// What tools that work in `folder` must leave as it is, so that no
+    /// model writes a skill for the chats to come: the folder of the
+    /// person's skills, and the one in `read` that this runtime reads.
+    ///
+    /// Somebody who starts in the folder of one skill works on that skill,
+    /// and it stays open. The folder of all of them never does.
+    pub(crate) fn skills_for(&self, folder: Option<&Path>, read: Option<&Path>) -> Vec<PathBuf> {
+        let is_in_one_of = |skills: &Path| {
+            let skills = acton_sandbox::resolved(skills);
+            folder.is_some_and(|folder| folder != skills && folder.starts_with(&skills))
+        };
+        let works_on = |skill: &Path| {
+            let skill = acton_sandbox::resolved(skill);
+            folder.is_some_and(|folder| folder.starts_with(&skill))
+        };
+        let mut places = Vec::new();
+        for skills in self.skills.as_deref().into_iter().chain(read) {
+            if !is_in_one_of(skills) {
+                places.push(skills.to_path_buf());
+            }
+            places.extend(
+                linked_in(skills)
+                    .into_iter()
+                    .filter(|skill| !works_on(skill)),
+            );
+        }
+        places.sort();
+        places.dedup();
+        places
+    }
+
     /// Parts the application's own files into those that are closed to
     /// tools that work in `folder`, and those that hold that folder.
     pub(crate) fn own_files_for(&self, folder: Option<&Path>) -> (Vec<PathBuf>, Vec<PathBuf>) {
@@ -207,8 +241,8 @@ impl ActonAIBuilder {
     ///    [`SafeStart::sign_in`] to all built-in tools;
     /// 2. has the file tools refuse what the person agreed to, and the
     ///    application's own files;
-    /// 3. has the file tools leave the person's configuration files as they
-    ///    are;
+    /// 3. has the file tools leave the person's configuration files and
+    ///    their skills in `~/.agents/skills` as they are;
     /// 4. works out whether every shell command has to be put to the
     ///    person, and holds the approval desk to it;
     /// 5. tells the model the date, unless the configuration says not to.
@@ -275,6 +309,7 @@ impl ActonAIBuilder {
             asked,
             attended: start.attended,
             own_files: placed(start.own_files).collect(),
+            skills: own_folder(),
         };
         Ok(builder)
     }
