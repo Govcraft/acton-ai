@@ -31,6 +31,8 @@ pub(super) struct Ledger {
     last: Option<usize>,
     /// How the turn that runs was asked.
     attempt: Option<Attempt>,
+    /// What the turn that runs added to the conversation when it began.
+    begun: Option<Added>,
     entries: VecDeque<Entry>,
 }
 
@@ -100,6 +102,7 @@ impl Ledger {
         again: bool,
     ) -> bool {
         let again = again && self.saved.awaits_answer(history, meanwhile, question);
+        self.begun = None;
         self.attempt = Some(if again {
             Attempt::Again
         } else {
@@ -114,6 +117,12 @@ impl Ledger {
         (self.attempt == Some(Attempt::First)).then(|| self.saved.messages())
     }
 
+    /// The conversation has the question of the turn that runs: last in
+    /// `history` or, for another try, where it stood.
+    pub(super) fn has_begun(&mut self, history: &[Message]) {
+        self.begun = Some(self.saved.begun(history));
+    }
+
     /// The turn is over and has joined `history`, with what the person said
     /// `meanwhile`.
     pub(super) fn turn_over(
@@ -123,7 +132,11 @@ impl Ledger {
         compactions: &[CompactionRecord],
     ) -> Left {
         let attempt = self.attempt.take().unwrap_or(Attempt::First);
-        let added = self.takes(history, meanwhile, attempt, compactions);
+        let added = match self.begun.take() {
+            Some(begun) => begun.and_since(history, meanwhile, attempt, compactions),
+            None => self.saved.added(history, meanwhile, attempt, compactions),
+        };
+        self.saved = added.once_saved();
         let question = match attempt {
             Attempt::Again => self.last,
             Attempt::First => added
@@ -153,25 +166,14 @@ impl Ledger {
     /// Has a note saved as `row`, as the one about a command: whatever
     /// `history` holds that is new.
     pub(super) fn keep_note(&mut self, row: RowId, history: &[Message]) {
-        let added = self.takes(history, &[], Attempt::First, &[]);
+        let added = self.saved.added(history, &[], Attempt::First, &[]);
+        self.saved = added.once_saved();
         self.entries.push_back(Entry {
             row,
             added,
             note: None,
             sent: false,
         });
-    }
-
-    fn takes(
-        &mut self,
-        history: &[Message],
-        meanwhile: &[Message],
-        attempt: Attempt,
-        compactions: &[CompactionRecord],
-    ) -> Added {
-        let added = self.saved.added(history, meanwhile, attempt, compactions);
-        self.saved = added.once_saved();
-        added
     }
 
     /// The conversation begins again. What the store holds stays there, and

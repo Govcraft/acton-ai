@@ -60,6 +60,7 @@ use crate::facade::ActonAI;
 use crate::messages::Message;
 use crate::providers::ProviderInfo;
 use crate::session::back::WentBack;
+use crate::session::broke_off::Unfinished;
 use crate::session::chat::{Clear, CLOSE_LIMIT};
 use crate::session::note::NewPlace;
 use crate::session::open::OpenedChat;
@@ -529,7 +530,16 @@ pub(crate) async fn run(
                 };
                 println!("{}{said}{}", theme.dim_open, theme.dim_close);
             }
-            slash::SlashAction::History => print_history(&conv.history(), &theme),
+            slash::SlashAction::History => {
+                let mut messages = conv.history();
+                let unfinished = Unfinished::of(&session.view().rows, &messages);
+                messages.extend(
+                    unfinished
+                        .and_then(|unfinished| unfinished.wrote)
+                        .map(Message::assistant),
+                );
+                print_history(&messages, &theme);
+            }
             action @ (slash::SlashAction::Settings(_) | slash::SlashAction::Model(_)) => {
                 let arguments = slash::settings_arguments(&action);
                 (awaiting_word, stayed) = match &settings {

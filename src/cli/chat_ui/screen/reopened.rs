@@ -88,6 +88,7 @@ impl Screen {
         let ending = match (answer.ending, answer.why.as_deref()) {
             (Ending::Complete, _) => return,
             (Ending::Stopped, _) => "You stopped this answer.".to_string(),
+            (Ending::Left, _) => "You left the chat before this answer was finished.".to_string(),
             (Ending::Failed, Some(why)) => format!("This answer failed: {}", make_safe(why)),
             (Ending::Failed, None) => "This answer failed.".to_string(),
             (Ending::Unanswered, _) if answer.text.trim().is_empty() => {
