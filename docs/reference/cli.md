@@ -308,6 +308,17 @@ A turn's record can become a test: [`acton-ai case`](#a-turn-of-a-chat-as-a-case
 When the turn called a tool that waits for your yes, such as a command, the line ends with `--approval auto`: `eval` has nobody to ask, and without it the case would fail because the tool was refused. A `[tool_policy]` allow list does the same.
 
 - `/case keep` adds the proposed case to `cases.jsonl` in the workspace. A turn that went wrong should fail its check: read the line that says whether this turn's answer passes before you keep it.
+- **When tools were called before the turn,** the case would hold what they were given and returned, because the turn was sent it. That can be whole files. The chat lists those calls with their sizes, and nothing is written until you choose, also for a check you wrote yourself:
+
+  ```text
+      carries  2 earlier tool calls with what they returned, 6 KB
+                 read_file  src/config.rs  5 KB
+                 write_file  notes.txt  212 bytes
+               They go into cases.jsonl. Read them there before you share it.
+    Keep it with /case keep, or /case keep calls without the results; what the calls wrote stays in
+  ```
+
+  A case holds at most 256 KB of them. Above that the oldest results are replaced by a line, and the chat says how many.
 - `/case {"contains": "3"}` keeps the turn with checks you write, the same object `--expect` takes. No model is asked.
 - The proposal comes from a request of its own, made by an actor that does nothing else. It is sent the turn as text, cut to a few thousand characters, with no tools, and it joins no history: the conversation and the turn's record are as they were. It is a request like any other to the budget, and the chat says what it used. Ctrl+C stops it.
 - A proposal names a tool under `tools_called` only when the answer cannot be trusted without it. Tools a turn merely looked around with (`list_directory`, `glob`, `update_plan`, the skill tools) are never kept in one, whatever the model proposed: a run that opens the right file directly is as right as one that listed the folder first. A check you write yourself is kept as written.
@@ -1201,6 +1212,13 @@ are replaced in it as in the input, and the same warnings apply: an earlier
 message can hold private data, and a long history makes a long line. The
 system prompt stays out, because it belongs to the setup you are testing.
 
+When tools were called before the turn, `case` asks for `--results`, because
+what they were given and returned can hold whole files. `--results keep`
+takes it along. `--results leave-out` puts a line in the place of each
+result; what the calls were given stays, such as the text of a file that was
+written. A case holds at most 256 KB of both, and `case` says how many of the
+oldest results it replaced.
+
 A history can also hold tool calls and what they returned:
 
 ```json
@@ -1208,8 +1226,8 @@ A history can also hold tool calls and what they returned:
 {"role": "tool", "tool_call_id": "call_1", "content": "the answer is 42"}
 ```
 
-`eval` sends them to the model as they are. Each call needs its result after
-it, and each result its call before it. Otherwise the dataset is not read, and
+`eval` sends them to the model as they are. The results of a message's
+calls follow it directly, one for each call. Otherwise the dataset is not read, and
 the error names the line. The job need not have the tools: `eval` names the
 ones it lacks before the trials, and the model reads what they returned and
 cannot call them. A history that does not fit the model's context window is

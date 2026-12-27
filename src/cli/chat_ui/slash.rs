@@ -162,7 +162,8 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      \x20                 the chat. Esc gives the sign-in up\n  \
      /logout           sign out of ChatGPT on this machine and at OpenAI\n  \
      /case             keep the last turn as a test case: the model proposes\n  \
-     \x20                 the check, and /case keep adds it to cases.jsonl\n  \
+     \x20                 the check, and /case keep adds it to cases.jsonl.\n  \
+     \x20                 /case keep calls leaves out what earlier tools returned\n  \
      /case {\"contains\": \"…\"}\n  \
      \x20                 keep it with a check you write\n  \
      /context          show what the model no longer has, and what the last\n  \

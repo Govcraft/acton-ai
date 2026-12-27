@@ -33,12 +33,12 @@ use crate::attention::{
 };
 use crate::case::suggest::SuggestionErrorKind;
 use crate::case::{
-    CaseError, CaseErrorKind, Cases, CasesConfig, CasesErrorKind, Expect, KeepCheck, KeepWritten,
-    ProposeCheck, SkipCheck,
+    size, CaseError, CaseErrorKind, Cases, CasesConfig, CasesError, CasesErrorKind, EarlierCalls,
+    Expect, KeepCheck, KeepWritten, Proposal, ProposeCheck, SkipCheck,
 };
 use crate::cli::chat_changes::ChatChanges;
 use crate::cli::chat_records::ChatRecords;
-use crate::cli::commands::eval::case::notes;
+use crate::cli::commands::eval::case::{notes, replaced};
 use crate::cli::error::CliError;
 use crate::cli::setup;
 use crate::cli::turn_shelf;
@@ -1490,6 +1490,81 @@ fn brief_of(plan: &RunPlan) -> Vec<Line> {
     super::again::brief(plan, plan.expect.as_ref().map(as_json).as_deref())
 }
 
+/// How many of the tool calls a case carries are listed.
+const CALLS_LISTED: usize = 8;
+
+/// A proposed case, with what the person needs to know before they keep it
+/// and how to do that.
+fn shown(proposal: &Proposal) -> Vec<Line> {
+    let mut lines = vec![
+        Line::dim("    case     ").with(Tone::Plain, proposal.name.clone()),
+        Line::dim("    check    ").with(Tone::Plain, as_json(&proposal.expect)),
+    ];
+    if proposal.failures.is_empty() {
+        lines.push(Line::dim("             this turn's answer passes it"));
+    } else {
+        lines.push(Line::dim("             this turn's answer fails it:"));
+        let failures = proposal.failures.iter();
+        lines.extend(failures.map(|failure| Line::dim(format!("             {failure}"))));
+    }
+    let carries = &proposal.carries;
+    if !carries.is_empty() {
+        let bytes = carries.iter().map(|call| call.bytes).sum();
+        let calls = match carries.len() {
+            1 => "1 earlier tool call".to_string(),
+            count => format!("{count} earlier tool calls"),
+        };
+        lines.push(Line::dim("    carries  ").with(
+            Tone::Plain,
+            format!("{calls} with what they returned, {}", size(bytes)),
+        ));
+        for call in carries.iter().take(CALLS_LISTED) {
+            let what = super::text::truncate(&call.headline.text, 48);
+            lines.push(Line::dim(format!(
+                "               {}  {what}  {}",
+                call.tool,
+                size(call.bytes)
+            )));
+        }
+        if let Some(more @ 1..) = carries.len().checked_sub(CALLS_LISTED) {
+            lines.push(Line::dim(format!("               and {more} more")));
+        }
+        if proposal.results_replaced > 0 {
+            let said = replaced(proposal.results_replaced);
+            lines.push(Line::dim(format!("             {said}")));
+        }
+        lines.push(Line::dim(
+            "             They go into cases.jsonl. Read them there before you share it.",
+        ));
+    }
+    if proposal.usage != crate::messages::Usage::default() {
+        lines.push(Line::dim(format!(
+            "    asked    {} · counted in what you have spent",
+            super::receipt::tokens(&proposal.usage)
+        )));
+    }
+    let keep = Line::dim("  Keep it with ").with(Tone::Accent, "/case keep");
+    if carries.is_empty() {
+        lines.push(keep.with(
+            Tone::Dim,
+            ", or write your own: /case {\"contains\": \"…\"}",
+        ));
+    } else {
+        lines.push(
+            keep.with(Tone::Dim, ", or ")
+                .with(Tone::Accent, "/case keep calls")
+                .with(
+                    Tone::Dim,
+                    " without the results; what the calls wrote stays in",
+                ),
+        );
+        lines.push(Line::dim(
+            "  Or write your own check: /case {\"contains\": \"…\"}",
+        ));
+    }
+    lines
+}
+
 /// Why `/case` kept nothing.
 fn not_kept(why: &CasesErrorKind) -> String {
     match why {
@@ -2261,8 +2336,16 @@ impl Chat<'_> {
                 let ask = ProposeCheck::for_turn(records.conversation().clone(), turn);
                 return self.propose(cases, ask, heard, carried, leaving).await;
             }
-            ("keep", Some(check)) => cases.ask(KeepCheck::new(check)).await,
-            ("keep", None) => {
+            // What a proposal carries was shown with it.
+            ("keep", Some(check)) => {
+                let keep = KeepCheck::new(check).earlier_calls(EarlierCalls::Keep);
+                cases.ask(keep).await
+            }
+            ("keep calls", Some(check)) => {
+                let keep = KeepCheck::new(check).earlier_calls(EarlierCalls::WithoutResults);
+                cases.ask(keep).await
+            }
+            ("keep" | "keep calls", None) => {
                 return vec![Line::dim(
                     "  Nothing is proposed for the last turn. /case asks the model for a check.",
                 )]
@@ -2275,10 +2358,10 @@ impl Chat<'_> {
                 }
                 _ => {
                     return vec![refused(
-                        "After /case comes nothing, keep, or the checks as JSON, such as \
+                    "After /case comes nothing, keep, keep calls, or the checks as JSON, such as \
                          /case {\"contains\": \"5 days\"}"
-                            .to_string(),
-                    )]
+                        .to_string(),
+                )]
                 }
             },
         };
@@ -2289,6 +2372,18 @@ impl Chat<'_> {
                     .into_iter()
                     .map(|note| Line::dim(format!("  {note}")))
                     .collect()
+            }
+            Ok(Err(CasesError {
+                kind: CasesErrorKind::CarriesCalls(proposal),
+                ..
+            })) => {
+                let mut lines = vec![Line::dim(
+                    "  Nothing is written yet. Tools were called before this turn, and the case \
+                     would hold what they were given and returned:",
+                )];
+                lines.extend(shown(&proposal));
+                carried.proposed = Some((proposal.turn, proposal.check));
+                lines
             }
             Ok(Err(why)) => vec![refused(not_kept(&why.kind))],
             Err(why) => vec![refused(format!("The case was not kept: {why}"))],
@@ -2365,33 +2460,7 @@ impl Chat<'_> {
             }
         };
 
-        let mut lines = vec![
-            Line::dim("    case     ").with(Tone::Plain, proposal.name),
-            Line::dim("    check    ").with(Tone::Plain, as_json(&proposal.expect)),
-        ];
-        if proposal.failures.is_empty() {
-            lines.push(Line::dim("             this turn's answer passes it"));
-        } else {
-            lines.push(Line::dim("             this turn's answer fails it:"));
-            lines.extend(
-                proposal
-                    .failures
-                    .iter()
-                    .map(|failure| Line::dim(format!("             {failure}"))),
-            );
-        }
-        lines.push(Line::dim(format!(
-            "    asked    {} · counted in what you have spent",
-            super::receipt::tokens(&proposal.usage)
-        )));
-        lines.push(
-            Line::dim("  Keep it with ")
-                .with(Tone::Accent, "/case keep")
-                .with(
-                    Tone::Dim,
-                    ", or write your own: /case {\"contains\": \"…\"}",
-                ),
-        );
+        let lines = shown(&proposal);
         carried.proposed = Some((proposal.turn, proposal.check));
         lines
     }

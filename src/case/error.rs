@@ -62,6 +62,13 @@ pub enum CaseErrorKind {
         /// The ID it names.
         id: String,
     },
+    /// Another message stands between an earlier tool call and its result.
+    ResultNotNext {
+        /// The call's ID.
+        id: String,
+        /// The tool.
+        tool: String,
+    },
     /// An earlier message calls a tool and no message after it has the
     /// result.
     CallWithoutResult {
@@ -186,6 +193,11 @@ impl fmt::Display for CaseErrorKind {
                 "history has a result for the call '{id}', and no message before it makes that \
                  call"
             ),
+            Self::ResultNotNext { id, tool } => write!(
+                f,
+                "in history another message comes between the call '{id}' of {tool} and its \
+                 result, and a provider wants the results of a message's calls directly after it"
+            ),
             Self::CallWithoutResult { id, tool } => write!(
                 f,
                 "history has no result for the call '{id}' of {tool}, and a provider refuses a \
@@ -220,7 +232,7 @@ impl std::error::Error for CaseError {}
 
 /// `bytes` as a person reads a size, rounded up so that what is over a
 /// limit does not read as on it.
-fn size(bytes: usize) -> String {
+pub(crate) fn size(bytes: usize) -> String {
     if bytes < 1024 {
         format!("{bytes} bytes")
     } else {

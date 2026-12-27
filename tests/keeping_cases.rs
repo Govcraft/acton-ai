@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use acton_ai::case::suggest::SuggestionErrorKind;
 use acton_ai::case::{
-    CaseErrorKind, CaseKept, Cases, CasesConfig, CasesError, CasesErrorKind, Dataset, Expect,
-    KeepCheck, KeepWritten, Kept, Proposal, ProposeCheck, ReadCheck, SkipCheck,
+    CaseErrorKind, CaseKept, Cases, CasesConfig, CasesError, CasesErrorKind, Dataset, EarlierCalls,
+    Expect, KeepCheck, KeepWritten, Kept, Proposal, ProposeCheck, ReadCheck, SkipCheck,
 };
 use acton_ai::memory::{
     CreateSession, DeleteSession, InitMemoryStore, MemoryStore, PersistenceConfig,
@@ -122,6 +122,24 @@ impl App {
         chat
     }
 
+    /// A conversation that read a file with a key in it before.
+    async fn chat_after_a_call(&self) -> Conversation {
+        let call = ToolCall {
+            id: "call_1".to_string(),
+            name: "read_file".to_string(),
+            arguments: json!({ "path": "notes.txt" }),
+        };
+        let earlier = [
+            Message::user("Read my notes."),
+            Message::assistant("").with_tool_calls(vec![call]),
+            Message::tool("call_1", format!("buy milk, key {KEY}")),
+            Message::assistant("Milk."),
+        ];
+        let chat = self.ai.conversation().restore(earlier).build().await;
+        self.record(chat.id()).await;
+        chat
+    }
+
     async fn record(&self, conversation: &ConversationId) {
         let keep = KeepConversation::new(conversation.clone(), "work");
         self.records.ask(keep).await.expect("answered");
@@ -178,6 +196,14 @@ impl App {
 
 fn contains(text: &str) -> Expect {
     Expect::from_json(&json!({ "contains": text })).expect("a check")
+}
+
+/// The proposal a refusal for earlier tool calls carries.
+fn carrying(result: Result<Kept, CasesError>) -> Proposal {
+    match why(result) {
+        CasesErrorKind::CarriesCalls(proposal) => *proposal,
+        other => panic!("{other:?}"),
+    }
 }
 
 fn names_in(dataset: &Path) -> Vec<String> {
@@ -472,5 +498,99 @@ async fn no_key_gets_into_a_dataset() {
     let text = std::fs::read_to_string(app.dataset()).expect("the dataset");
     assert!(!text.contains(KEY), "{text}");
     assert!(text.contains("[redacted]"), "{text}");
+    app.stop().await;
+}
+
+/// What tools were given and returned before a turn gets into a dataset
+/// only when somebody said so, and the person sees it first.
+#[tokio::test]
+async fn earlier_tool_calls_go_along_only_when_somebody_says_so() {
+    let app = App::start().await;
+    app.go.add_permits(1);
+    let chat = app.chat_after_a_call().await;
+    app.turn(&chat, "Say 15.").await;
+
+    let ask = ProposeCheck::for_last(chat.id().clone());
+    let proposal = app.propose(ask).await.expect("it ends").expect("one");
+    let [carried] = &proposal.carries[..] else {
+        panic!("{proposal:?}");
+    };
+    assert_eq!(carried.tool, "read_file");
+    assert_eq!(carried.headline.text, "notes.txt");
+    let given = json!({ "path": "notes.txt" }).to_string().len();
+    let returned = "buy milk, key [redacted]".len();
+    assert_eq!(carried.bytes, given + returned);
+    assert_eq!(proposal.results_replaced, 0);
+
+    let refused = carrying(app.keep(proposal.check.clone()).await);
+    assert_eq!(refused, proposal);
+    assert!(!app.dataset().exists());
+
+    let keep = KeepCheck::new(proposal.check).earlier_calls(EarlierCalls::Keep);
+    let kept = app.cases.ask(keep).await.expect("answered").result;
+    assert_eq!(kept.expect("kept").made.case.history.len(), 4);
+    let text = std::fs::read_to_string(app.dataset()).expect("the dataset");
+    assert!(text.contains("buy milk, key [redacted]"), "{text}");
+    app.stop().await;
+}
+
+/// A check of the person's own is answered the same way, stays open until
+/// they choose, and needs no second request when they chose beforehand.
+#[tokio::test]
+async fn a_written_check_waits_for_what_becomes_of_earlier_tool_calls() {
+    let app = App::start().await;
+    let chat = app.chat_after_a_call().await;
+    let turn = app.turn(&chat, "Say 15.").await;
+    let written = || KeepWritten::for_last(chat.id().clone(), json!({ "contains": "15" }));
+
+    let proposal = carrying(app.keep_written(written()).await);
+    assert_eq!(proposal.expect, contains("15"));
+    assert_eq!(proposal.carries.len(), 1);
+    assert_eq!(proposal.usage, Usage::default());
+    assert!(!app.dataset().exists());
+    let check = app.check_of(chat.id(), &turn).await;
+    assert_eq!(check, Some(contains("15")));
+
+    let without =
+        KeepCheck::new(proposal.check.clone()).earlier_calls(EarlierCalls::WithoutResults);
+    let kept = app.cases.ask(without).await.expect("answered").result;
+    assert_eq!(kept.expect("kept").made.case.history.len(), 4);
+    let text = std::fs::read_to_string(app.dataset()).expect("the dataset");
+    assert!(text.contains("notes.txt"), "{text}");
+    assert!(!text.contains("buy milk"), "{text}");
+    assert_eq!(why(app.keep(proposal.check).await), CasesErrorKind::NotOpen);
+
+    let at_once = written().earlier_calls(EarlierCalls::Keep);
+    app.keep_written(at_once).await.expect("kept");
+    let names = names_in(&app.dataset());
+    assert_eq!(names.len(), 2);
+    assert_eq!(names[1], format!("{}-2", names[0]));
+    app.stop().await;
+}
+
+/// A session that is deleted takes a written check that still waits along.
+#[tokio::test]
+async fn a_deleted_session_takes_a_written_check_that_waits_with_it() {
+    let app = App::start().await;
+    let store = MemoryStore::spawn(&mut app.ai.runtime().clone()).await;
+    let config = PersistenceConfig::in_memory();
+    let ready = store.ask(InitMemoryStore { config }).await;
+    ready.expect("answered").result.expect("the store opens");
+    let create = CreateSession::named("work", AgentId::new());
+    let id = store.ask(create).await.expect("answered").result;
+    let id = id.expect("created");
+    app.record(&id).await;
+    let chat = app.chat_after_a_call().await;
+    app.turn_of(&chat, &id, "Say 15.").await;
+    let written = KeepWritten::for_last(id, json!({ "contains": "15" }));
+    let proposal = carrying(app.keep_written(written).await);
+
+    let name = "work".to_string();
+    let deleted = store.ask(DeleteSession { name }).await.expect("answered");
+    deleted.result.expect("deleted");
+    let keep = KeepCheck::new(proposal.check).earlier_calls(EarlierCalls::Keep);
+    let kept = app.cases.ask(keep).await.expect("answered").result;
+    assert_eq!(why(kept), CasesErrorKind::NotOpen);
+    assert!(!app.dataset().exists());
     app.stop().await;
 }

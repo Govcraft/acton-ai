@@ -8,10 +8,13 @@
 //! Only the input moves from the record to the case: what was piped in and
 //! the template parameters. The answer, the tool results, the system prompt
 //! and the configuration stay behind, because a dataset is committed and
-//! read by people who never saw the record.
+//! read by people who never saw the record. Tool calls made before a turn of
+//! a chat are part of what it was sent, and go along when `--results` says
+//! so.
 
 use crate::case::{
-    Case, CaseError, CaseErrorKind, CaseOptions, Dataset, Expect, KeptCase, MadeCase, TakenId,
+    size, Case, CaseError, CaseErrorKind, CaseOptions, Dataset, EarlierCalls, Expect, KeptCase,
+    MadeCase, TakenId, MOST_IN_CALLS,
 };
 use crate::cli::error::CliError;
 use crate::cli::output::OutputWriter;
@@ -46,10 +49,36 @@ pub struct CaseArgs {
     #[arg(long, value_name = "FILE")]
     pub dataset: Option<PathBuf>,
 
+    /// What becomes of tool calls made before a turn of a chat. They are part
+    /// of what the turn was sent and can hold whole files. `keep` takes them
+    /// along with what they returned. `leave-out` puts a line in the place of
+    /// each result; what the calls were given stays, such as the text of a
+    /// file that was written. Such a turn makes no case without this.
+    #[arg(long, value_name = "WHAT")]
+    pub results: Option<EarlierResults>,
+
     /// Keep the input exactly as the run was given it. Without this, values
     /// marked as credentials are replaced with `[redacted]`.
     #[arg(long)]
     pub as_recorded: bool,
+}
+
+/// What `--results` takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum EarlierResults {
+    /// The case holds them.
+    Keep,
+    /// A line stands in the place of each.
+    LeaveOut,
+}
+
+impl From<EarlierResults> for EarlierCalls {
+    fn from(results: EarlierResults) -> Self {
+        match results {
+            EarlierResults::Keep => Self::Keep,
+            EarlierResults::LeaveOut => Self::WithoutResults,
+        }
+    }
 }
 
 fn an_expectation(text: &str) -> Result<Value, String> {
@@ -83,6 +112,9 @@ pub fn execute<'a>(
     let mut options = CaseOptions::new();
     if let Some(id) = &args.id {
         options = options.named(id);
+    }
+    if let Some(results) = args.results {
+        options = options.earlier_calls(results.into());
     }
     // The keys this machine is configured with are taken out of what the
     // run was given wherever they stand. A record made elsewhere, or with
@@ -141,6 +173,10 @@ fn what_helps(problem: &CaseError) -> &'static str {
     match problem.kind {
         CaseErrorKind::NotAJobsRecord => ". Records come from `run-job --record` and `eval --out`",
         CaseErrorKind::NoId => "; pass --id",
+        CaseErrorKind::EarlierCalls { .. } => {
+            ". Pass --results keep to take all of it along, or --results leave-out to take the \
+             calls without what they returned"
+        }
         _ => "",
     }
 }
@@ -203,6 +239,21 @@ pub(crate) fn notes(kept: Option<(&Path, &KeptCase)>, made: &MadeCase) -> Vec<St
             "a case for the job '{job}'. Add it to a dataset with --dataset FILE"
         )),
     }
+    if made.earlier_calls > 0 {
+        let bytes = made.carries().iter().map(|call| call.bytes).sum();
+        notes.push(format!(
+            "it holds {} made before the turn, {}: files a tool read or wrote can be in it whole",
+            if made.earlier_calls == 1 {
+                "1 tool call".to_string()
+            } else {
+                format!("{} tool calls", made.earlier_calls)
+            },
+            size(bytes)
+        ));
+    }
+    if made.results_replaced > 0 {
+        notes.push(replaced(made.results_replaced));
+    }
     if made.removed > 0 {
         notes.push(format!(
             "{} replaced with [redacted] in the input: marked as a credential. The case no \
@@ -246,6 +297,19 @@ pub(crate) fn notes(kept: Option<(&Path, &KeptCase)>, made: &MadeCase) -> Vec<St
             .to_string(),
     );
     notes
+}
+
+/// That a case would have been too large with every earlier result.
+pub(crate) fn replaced(results: usize) -> String {
+    format!(
+        "{} replaced by a line saying so, oldest first: a case holds at most {} of earlier calls",
+        if results == 1 {
+            "1 result is".to_string()
+        } else {
+            format!("{results} results are")
+        },
+        size(MOST_IN_CALLS)
+    )
 }
 
 fn values(count: usize) -> String {

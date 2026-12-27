@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{CaseError, CaseErrorKind};
+use crate::approval::{headline, Headline};
 use crate::messages::{Message, ToolCall};
 
 /// One earlier message of the conversation a case goes on from.
@@ -128,6 +129,62 @@ impl SaidCall {
     }
 }
 
+/// An earlier tool call that a case holds, for the person to see before the
+/// case is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Carried {
+    /// The tool.
+    pub tool: String,
+    /// What the call did.
+    pub headline: Headline,
+    /// How many bytes of the call the case holds: what the tool was given
+    /// and what it returned.
+    pub bytes: usize,
+}
+
+/// The tool calls of `history`, oldest first.
+pub(super) fn carried_in(history: &[Said]) -> Vec<Carried> {
+    let mut carried: Vec<Carried> = Vec::new();
+    let mut open: HashMap<&str, usize> = HashMap::new();
+    for said in history {
+        for call in &said.tool_calls {
+            open.insert(&call.id, carried.len());
+            carried.push(Carried {
+                tool: call.name.clone(),
+                headline: headline(&call.arguments),
+                bytes: call.arguments.to_string().len(),
+            });
+        }
+        let answers = said.tool_call_id.as_deref();
+        if let Some(at) = answers.and_then(|id| open.remove(id)) {
+            carried[at].bytes += said.content.len();
+        }
+    }
+    carried
+}
+
+/// The first call with another message between it and its result. Providers
+/// want the results of a message's calls directly after it.
+fn parted(history: &[Said]) -> Option<&SaidCall> {
+    let mut open: Vec<&SaidCall> = Vec::new();
+    for (at, said) in history.iter().enumerate() {
+        if said.role == Speaker::Tool {
+            open.retain(|call| Some(&call.id) != said.tool_call_id.as_ref());
+            continue;
+        }
+        let answered_later = |call: &SaidCall| {
+            let mut later = history[at..].iter();
+            later.any(|said| said.tool_call_id.as_ref() == Some(&call.id))
+        };
+        if let Some(call) = open.drain(..).find(|call| answered_later(call)) {
+            return Some(call);
+        }
+        open.extend(&said.tool_calls);
+    }
+    None
+}
+
 /// What does not fit together in a history: a provider refuses a request
 /// with it, and the clients leave it out without a word.
 #[derive(Debug, Default)]
@@ -174,6 +231,12 @@ pub(super) fn check(history: &[Said]) -> Result<(), CaseErrorKind> {
         if !belongs {
             return Err(CaseErrorKind::CallOutOfPlace { role: said.role });
         }
+    }
+    if let Some(call) = parted(history) {
+        return Err(CaseErrorKind::ResultNotNext {
+            id: call.id.clone(),
+            tool: call.name.clone(),
+        });
     }
     let loose = Loose::of(history);
     if let Some(at) = loose.results.first() {
@@ -330,6 +393,18 @@ mod tests {
             (
                 json!([calling(json!([call("1"), call("1")])), result("1")]),
                 not_answered,
+            ),
+            (
+                json!([
+                    calling(json!([call("1"), call("2")])),
+                    result("1"),
+                    { "role": "user", "content": "wait" },
+                    result("2"),
+                ]),
+                CaseErrorKind::ResultNotNext {
+                    id: "2".to_string(),
+                    tool: "read_file".to_string(),
+                },
             ),
             (
                 json!([{ "role": "tool", "content": "x" }]),
