@@ -32,6 +32,12 @@ const STOPPED_BY_THE_PERSON: &str =
 /// the call.
 const NEVER_RAN: &str = "stopped before it began; it did not run";
 
+/// What stands in for the result of a call the person was being asked about
+/// when the program ended. Their answer can have come in that very moment.
+pub(crate) const UNDECIDED_CALL_RESULT: &str =
+    "the program ended while the person was being asked about this; \
+     it most likely did not run";
+
 /// The same, when it is known that the person stopped it.
 const NEVER_RAN_FOR_THE_PERSON: &str = "the person stopped this before it began; it did not run";
 

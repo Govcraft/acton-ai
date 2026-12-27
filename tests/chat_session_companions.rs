@@ -455,3 +455,59 @@ async fn news_waits_for_the_next_question_when_one_was_stopped_on_its_way() {
     let again = read(&app.open(None).await.view().rows);
     assert_eq!(again, read(&rows));
 }
+
+/// Two questions in a row are stopped: one while the model writes, the next
+/// before the model had it. What was written still reaches the model.
+#[tokio::test]
+async fn an_answer_that_was_stopped_is_told_of_after_a_second_stop_too() {
+    let story = "Anna repairs clocks. ".repeat(40);
+    let slow = Round::text_by_word(&story).paced(Duration::from_millis(50));
+    let app = App::new(vec![slow, Round::text("Anna.")]).await;
+    let files = app.instructions("Use tabs.").await;
+    let session = app.open(Some(&files)).await;
+    let _there = session.attend().await;
+    let waits = |view: &View| !view.asked_files.is_empty();
+    let later = |view: View| DecideLater {
+        shown: view.asked_files[0].clone(),
+    };
+    let project = app.folder.path().join("project/AGENTS.md");
+
+    say(&session, "a story").await;
+    files.send(later(once(&session, waits).await)).await;
+    let writes = |view: &View| view.turn.as_ref().is_some_and(|turn| !turn.text.is_empty());
+    let row = once(&session, writes).await.turn.expect("it runs").row;
+    chat(&session).await.send(Stop { row }).await;
+    let wrote = read(&at_rest(&session, 2).await.rows)[1].clone();
+
+    std::fs::write(&project, "Use spaces.").expect("a file");
+    say(&session, "a sad one").await;
+    let row = once(&session, waits).await.turn.expect("it runs").row;
+    chat(&session).await.send(Stop { row }).await;
+    at_rest(&session, 4).await;
+
+    say(&session, "what is her name?").await;
+    files.send(later(once(&session, waits).await)).await;
+    let rows = at_rest(&session, 6).await.rows;
+    let request = app.requests().pop().expect("it was asked");
+    let places = [
+        "a story",
+        wrote.trim(),
+        "a sad one",
+        "You had not written",
+        "her name?",
+    ];
+    let places = places.map(|said| request.find(said).expect(said));
+    assert!(places.is_sorted(), "{places:?} in {request}");
+    session.close(PATIENCE).await;
+    let again = app.open(None).await.view().rows;
+    assert_eq!(read(&again), read(&rows));
+    // Nothing says that a turn still runs, also not of the one that the
+    // model never had.
+    let ending = |row: &Row| match &row.what {
+        What::Answer(answer) => Some(answer.ending),
+        _ => None,
+    };
+    let endings: Vec<Ending> = again.iter().filter_map(ending).collect();
+    let stopped = Ending::Stopped;
+    assert_eq!(endings, [stopped, stopped, Ending::Complete]);
+}

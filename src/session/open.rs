@@ -187,17 +187,24 @@ pub struct OpenedChat {
     ///
     /// Known from the notes saved with the chat's turns. Empty without them.
     pub added: Vec<Message>,
+    /// How many messages at the end of [`history`](Self::history) are not
+    /// among those the store holds: the tool work of a turn that was cut off
+    /// when its program ended, which the turn's note tells of. They are saved
+    /// with what is asked next.
+    pub unsaved: usize,
     /// The settings that were chosen for this chat.
     pub settings: ConversationSettings,
 }
 
 impl OpenedChat {
-    /// How far the chat is saved, which is all of it. The store then takes
-    /// each later turn for its own place only, so a turn that is sent twice
-    /// is saved once.
+    /// How far the chat is saved, which is all of it but what is
+    /// [`unsaved`](Self::unsaved). The store then takes each later turn for
+    /// its own place only, so a turn that is sent twice is saved once.
     #[must_use]
     pub fn saved(&self) -> Saved {
-        Saved::all_of(&self.history).at(self.session.message_count)
+        let saved = self.history.len().saturating_sub(self.unsaved);
+        let saved = self.history.get(..saved).unwrap_or_default();
+        Saved::all_of(saved).at(self.session.message_count)
     }
 
     /// A conversation of `ai` that goes on where the chat was left, to give
@@ -726,15 +733,16 @@ async fn read(store: &ActorHandle, found: Found) -> Result<OpenedChat, OpenError
     let request = LoadConversationHistory {
         conversation_id: found.session.conversation_id.clone(),
     };
-    let history = ask(store, "load the session", request).await?.result?;
-    let added = match note::asked_since_an_answer(&history).len() {
-        // One question, which nothing was added to.
-        0 | 1 => Vec::new(),
-        _ => {
-            let (said, notes) = everything(store, &found.session.conversation_id).await?;
-            note::added_last(&history, &note::began_a_turn(&said, &notes))
-        }
-    };
+    let mut history = ask(store, "load the session", request).await?.result?;
+    let (mut added, mut work) = (Vec::new(), Vec::new());
+    if !note::asked_since_an_answer(&history).is_empty() {
+        let (said, notes) = everything(store, &found.session.conversation_id).await?;
+        added = note::added_last(&history, &note::began_a_turn(&said, &notes));
+        let (asked, rows) = (note::questions(&said), found.session.message_count);
+        work = note::work_of_a_cut_turn(&notes, asked, rows);
+    }
+    let unsaved = work.len();
+    history.append(&mut work);
     Ok(OpenedChat {
         session: found.session,
         created: found.created,
@@ -743,6 +751,7 @@ async fn read(store: &ActorHandle, found: Found) -> Result<OpenedChat, OpenError
         others: found.others,
         history,
         added,
+        unsaved,
         settings: ConversationSettings::read(settings.as_deref()),
     })
 }

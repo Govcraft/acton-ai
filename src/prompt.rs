@@ -88,7 +88,9 @@ pub(crate) use collector::start_stream_collector;
 use driver::TurnDriver;
 pub(crate) use images::RefusedImages;
 pub use images::{ImagesLeftOut, RequestRefused};
-pub(crate) use kept::{rounds as kept_rounds, KeptRounds, KeptWork};
+pub(crate) use kept::{
+    rounds as kept_rounds, KeptRounds, KeptWork, STOPPED_CALL_RESULT, UNDECIDED_CALL_RESULT,
+};
 use machine::{CompactionPass, ToolRound, TurnConfig, TurnMachine, TurnSeed};
 pub(crate) use origin::{Delegation, Origin};
 use tool_call::ToolOutcome;
