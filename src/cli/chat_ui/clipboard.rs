@@ -58,12 +58,40 @@ pub(super) fn size_of(image: &Image) -> Option<u64> {
     Some((data.trim_end_matches('=').len() as u64) * 3 / 4)
 }
 
+/// The kinds of pictures there is a use for, the best first.
+#[cfg(all(unix, feature = "pictures"))]
+const KINDS: [&str; 7] = [
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/bmp",
+    "image/tiff",
+    "image/x-ms-bmp",
+];
+
+/// The best of the kinds that are on a clipboard.
+#[cfg(all(unix, feature = "pictures"))]
+pub(super) fn best_kind<'a>(
+    there: impl Iterator<Item = &'a str>,
+) -> Result<&'static str, NoPicture> {
+    let there: Vec<&str> = there.collect();
+    let best = KINDS.into_iter().find(|kind| there.contains(kind));
+    best.ok_or(if there.iter().any(|kind| kind.starts_with("image/")) {
+        NoPicture::OtherKind
+    } else {
+        NoPicture::NoneThere
+    })
+}
+
 /// Why there is no picture to send along.
-#[cfg_attr(not(feature = "pictures"), allow(dead_code))]
+#[cfg_attr(not(all(unix, feature = "pictures")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NoPicture {
     /// There is a clipboard, and no picture on it.
     NoneThere,
+    /// There is one, of a kind that no model is sent.
+    OtherKind,
     /// This machine has none, or none that this program can read.
     NoClipboard,
     /// The chat runs on another machine than the one the person sits at.
@@ -95,6 +123,9 @@ impl NoPicture {
                 };
                 format!("No picture on the clipboard. {keys} pastes text.")
             }
+            Self::OtherKind => "The copied picture is of a kind that can't be sent. PNG, JPEG, \
+                                GIF and WebP can."
+                .to_string(),
             Self::NoClipboard if cfg!(not(feature = "pictures")) => {
                 "This build can't read pictures off the clipboard. Name the picture's file with @."
                     .to_string()
@@ -200,14 +231,24 @@ fn is_elsewhere(variable: impl Fn(&str) -> Option<String>) -> bool {
     !forwarded || set("WAYLAND_DISPLAY").is_some()
 }
 
-#[cfg(feature = "pictures")]
 fn of_the_system() -> Result<Copied, NoPicture> {
+    if is_elsewhere(|name| std::env::var(name).ok()) {
+        Err(NoPicture::Elsewhere)
+    } else {
+        of_this_machine()
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "pictures"))]
+fn of_this_machine() -> Result<Copied, NoPicture> {
+    handed_over(&super::linux_clipboard::picture()?)
+}
+
+#[cfg(all(not(target_os = "linux"), feature = "pictures"))]
+fn of_this_machine() -> Result<Copied, NoPicture> {
     use crate::mention::{copied_pixels, NotCopied};
     use arboard::Error;
 
-    if is_elsewhere(|name| std::env::var(name).ok()) {
-        return Err(NoPicture::Elsewhere);
-    }
     let pixels = arboard::Clipboard::new()
         .and_then(|mut clipboard| clipboard.get_image())
         .map_err(|error| {
@@ -234,12 +275,8 @@ fn of_the_system() -> Result<Copied, NoPicture> {
 }
 
 #[cfg(not(feature = "pictures"))]
-fn of_the_system() -> Result<Copied, NoPicture> {
-    Err(if is_elsewhere(|name| std::env::var(name).ok()) {
-        NoPicture::Elsewhere
-    } else {
-        NoPicture::NoClipboard
-    })
+fn of_this_machine() -> Result<Copied, NoPicture> {
+    Err(NoPicture::NoClipboard)
 }
 
 #[cfg(test)]
@@ -266,6 +303,18 @@ pub(super) mod tests {
         assert_eq!(picture.line().text(), "  + copied picture · 20×10 · 300 B");
         picture.measures = None;
         assert_eq!(picture.line().text(), "  + copied picture · 300 B");
+    }
+
+    #[cfg(all(unix, feature = "pictures"))]
+    #[test]
+    fn the_best_kind_is_taken_and_one_of_no_use_is_said() {
+        let best = |there: &[&str]| best_kind(there.iter().copied());
+        assert_eq!(best(&["text/html", "image/jpeg"]), Ok("image/jpeg"));
+        let several = ["image/webp", "image/jpeg", "image/png"];
+        assert_eq!(best(&several), Ok("image/png"));
+        assert_eq!(best(&["image/svg+xml"]), Err(NoPicture::OtherKind));
+        assert_eq!(best(&["text/plain"]), Err(NoPicture::NoneThere));
+        assert_eq!(best(&[]), Err(NoPicture::NoneThere));
     }
 
     #[test]

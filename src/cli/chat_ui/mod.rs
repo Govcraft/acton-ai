@@ -21,6 +21,8 @@ mod editor;
 mod highlight;
 mod keyboard;
 mod line;
+#[cfg(all(target_os = "linux", feature = "pictures"))]
+mod linux_clipboard;
 mod live;
 mod markdown;
 mod painter;

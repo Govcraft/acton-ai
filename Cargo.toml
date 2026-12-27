@@ -72,7 +72,7 @@ ipc = []
 # PNG, and a small version can be made to show. The command also reads them off
 # the system's clipboard. Part of the default set so the released command takes
 # them. Pictures from files need none of this.
-pictures = ["dep:image", "dep:arboard"]
+pictures = ["dep:image", "dep:arboard", "dep:wl-clipboard-rs", "dep:x11rb"]
 # Selects the TLS stack. Exactly one of `tls-ring` and `fips` should be on:
 # both compile, but linking two crypto libraries into a build that exists to
 # claim it uses only one defeats the point of claiming it.
@@ -129,9 +129,6 @@ regex = "1"
 # Ranks file names against what was typed after `@`. MPL-2.0.
 nucleo-matcher = { version = "0.3.1", default-features = false, features = ["unicode-normalization", "unicode-casefold"] }
 image = { version = "0.25.10", default-features = false, features = ["bmp", "tiff", "png", "jpeg", "gif", "webp"], optional = true }
-# The clipboard of the system the command runs on. On Linux it speaks to X11 and
-# Wayland itself, without a library of theirs, so a static binary has it too.
-arboard = { version = "3.7.0", default-features = false, features = ["image-data", "wayland-data-control"], optional = true }
 # Tells whether two paths or open files are one file.
 same-file = "1"
 url = "2.5.9"
@@ -227,6 +224,15 @@ required-features = ["otel"]
 [target.'cfg(target_env = "musl")'.dependencies]
 # The CLI's allocator in the static Linux build; see src/main.rs.
 tikv-jemallocator = { version = "0.6", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The clipboard. Both speak to the desktop themselves, without a library of its
+# own, so a static binary has it too. `arboard` would read a picture as PNG only.
+wl-clipboard-rs = { version = "0.9.3", optional = true }
+x11rb = { version = "0.13", optional = true }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+arboard = { version = "3.7.0", default-features = false, features = ["image-data", "wayland-data-control"], optional = true }
 
 [target."cfg(unix)".dependencies]
 # Redeclaring acton-reactive here layers the `ipc` feature onto the
