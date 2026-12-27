@@ -12,6 +12,9 @@
 //!  "expect": {"contains": "3"}}
 //! ```
 //!
+//! Where the model called tools before that turn, the calls and what they
+//! returned are part of it: see [`Said`].
+//!
 //! A case is read strictly. A misspelled check would otherwise be a check
 //! that never runs, and a case that passes for that reason is worse than
 //! one that fails to load.
@@ -25,6 +28,7 @@ use serde::ser::SerializeMap as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+use super::history::{check, Said};
 use super::{CaseError, CaseErrorKind, MadeCase};
 
 /// One input and what its answer has to satisfy.
@@ -54,39 +58,6 @@ impl Case {
     pub fn written(&self) -> &Value {
         &self.written
     }
-}
-
-/// One earlier message of the conversation a case goes on from.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[non_exhaustive]
-pub struct Said {
-    /// Who said it.
-    pub role: Speaker,
-    /// What was said.
-    pub content: String,
-}
-
-impl Said {
-    /// A message of `role`.
-    #[must_use]
-    pub fn new(role: Speaker, content: impl Into<String>) -> Self {
-        Self {
-            role,
-            content: content.into(),
-        }
-    }
-}
-
-/// Who said an earlier message. The system prompt is the setup's, not the
-/// case's, so it is no part of a case.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Speaker {
-    /// The person.
-    User,
-    /// The model.
-    Assistant,
 }
 
 /// The checks one case makes on its answer. Every one that is set has to
@@ -412,6 +383,7 @@ fn read(line: &str, number: usize) -> Result<Case, CaseErrorKind> {
     if !parsed.history.is_empty() && parsed.input.is_none() {
         return Err(CaseErrorKind::HistoryWithoutInput);
     }
+    check(&parsed.history)?;
     // A grader is handed the case with the id it has in the results.
     written["id"] = Value::String(id.clone());
     Ok(Case {

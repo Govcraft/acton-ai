@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use super::{Speaker, MOST_IN_CALLS};
+
 /// Why a case cannot be made from a record, or a dataset not be read or
 /// added to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +33,42 @@ pub enum CaseErrorKind {
     RoleNotKept {
         /// Whose message it is. `None` when the record does not say.
         role: Option<String>,
+    },
+    /// Tools were called before the turn, and the
+    /// [options](super::CaseOptions::earlier_calls) do not say whether the
+    /// case takes along what they were given and what they returned.
+    EarlierCalls {
+        /// How many calls there were.
+        calls: usize,
+        /// How many bytes their arguments and results come to.
+        bytes: usize,
+    },
+    /// The arguments of the earlier calls alone are more than
+    /// [`MOST_IN_CALLS`]. They are not cut, because a call
+    /// with other arguments is not the one the model made.
+    TooMuchInCalls {
+        /// How many bytes they come to.
+        bytes: usize,
+    },
+    /// An earlier message has tool calls that its speaker cannot make, or
+    /// it names a call and is no result, or is a result and names none.
+    CallOutOfPlace {
+        /// Whose message it is.
+        role: Speaker,
+    },
+    /// An earlier message is the result of a call that no message before it
+    /// makes.
+    ResultWithoutCall {
+        /// The ID it names.
+        id: String,
+    },
+    /// An earlier message calls a tool and no message after it has the
+    /// result.
+    CallWithoutResult {
+        /// The call's ID.
+        id: String,
+        /// The tool.
+        tool: String,
     },
     /// The line is not JSON.
     NotJson {
@@ -123,6 +161,36 @@ impl fmt::Display for CaseErrorKind {
                 "the conversation before this turn holds a message a case cannot: its role is {}",
                 role.as_deref().unwrap_or("missing")
             ),
+            Self::EarlierCalls { calls, bytes } => write!(
+                f,
+                "tools were called {calls} {} before this turn, and nothing says whether the \
+                 {} of what they were given and returned may go into the case",
+                if *calls == 1 { "time" } else { "times" },
+                size(*bytes)
+            ),
+            Self::TooMuchInCalls { bytes } => write!(
+                f,
+                "what the earlier tool calls were given is {}, and a case holds at most {}",
+                size(*bytes),
+                size(MOST_IN_CALLS)
+            ),
+            Self::CallOutOfPlace { role } => f.write_str(match role {
+                Speaker::Tool => {
+                    "a message of the role tool needs a tool_call_id and has no tool_calls"
+                }
+                Speaker::User => "a message of the role user has no tool_calls and no tool_call_id",
+                Speaker::Assistant => "a message of the role assistant has no tool_call_id",
+            }),
+            Self::ResultWithoutCall { id } => write!(
+                f,
+                "history has a result for the call '{id}', and no message before it makes that \
+                 call"
+            ),
+            Self::CallWithoutResult { id, tool } => write!(
+                f,
+                "history has no result for the call '{id}' of {tool}, and a provider refuses a \
+                 call without one"
+            ),
             Self::NotJson { why } => write!(f, "it is not JSON: {why}"),
             Self::NotACase { why } | Self::NotChecks { why } => f.write_str(why),
             Self::IdNotNamed => f.write_str("id must be text or a number"),
@@ -149,3 +217,13 @@ impl fmt::Display for CaseErrorKind {
 }
 
 impl std::error::Error for CaseError {}
+
+/// `bytes` as a person reads a size, rounded up so that what is over a
+/// limit does not read as on it.
+fn size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} bytes")
+    } else {
+        format!("{} KB", bytes.div_ceil(1024))
+    }
+}

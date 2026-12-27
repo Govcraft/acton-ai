@@ -73,7 +73,7 @@ mod caller;
 mod collector;
 mod driver;
 mod images;
-mod kept;
+pub(crate) mod kept;
 mod machine;
 mod origin;
 pub mod portable;

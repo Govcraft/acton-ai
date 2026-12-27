@@ -8,6 +8,9 @@
 //! - [`Case::from_record`] makes a case from a turn's record and takes
 //!   credentials out of it. What it left out or changed comes back beside
 //!   the case, in [`MadeCase`].
+//! - [`Said`] is one message before the turn. Tool calls made there are part
+//!   of what the turn was sent, and [`EarlierCalls`] says what becomes of
+//!   them.
 //! - [`Expect`] is what an answer has to satisfy, and
 //!   [`Expect::failures`] holds an answer against it.
 //! - [`Dataset::parse`] reads a dataset, and [`Dataset::keep`] adds a case
@@ -40,6 +43,7 @@ mod cases;
 mod checks;
 mod dataset;
 mod error;
+mod history;
 mod made;
 pub mod suggest;
 
@@ -48,8 +52,9 @@ pub use cases::{
     KeepWritten, Kept, Proposal, ProposeCheck, ReadCheck, SkipCheck,
 };
 pub use checks::{CheckFailure, JsonDifference, JsonDifferenceKind, Observed};
-pub use dataset::{Case, Dataset, Expect, KeptCase, Pattern, Said, Speaker, TakenId};
+pub use dataset::{Case, Dataset, Expect, KeptCase, Pattern, TakenId};
 pub use error::{CaseError, CaseErrorKind};
-pub(crate) use made::text_of;
+pub(crate) use history::text_of;
+pub use history::{Said, SaidCall, Speaker};
 use made::{said_before, sent_first};
-pub use made::{CaseOptions, CaseOrigin, MadeCase};
+pub use made::{CaseOptions, CaseOrigin, EarlierCalls, MadeCase, MOST_IN_CALLS};

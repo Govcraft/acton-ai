@@ -14,7 +14,7 @@ use super::bench::{self, Trial, Trials};
 use super::launch::Launched;
 use super::plan::Ready;
 use super::{PassRate, Run, RunEnding, RunFinished, RunsFinished, ToolsRun};
-use crate::case::{Observed, Speaker};
+use crate::case::{Observed, Said};
 use crate::config::ApprovalMode;
 use crate::error::ActonAIError;
 use crate::messages::Message;
@@ -246,10 +246,7 @@ impl Runs {
             prompt = prompt.max_tool_rounds(most);
         }
         if !case.history.is_empty() {
-            let said = case.history.iter().map(|said| match said.role {
-                Speaker::User => Message::user(said.content.clone()),
-                Speaker::Assistant => Message::assistant(said.content.clone()),
-            });
+            let said = case.history.iter().map(Said::to_message);
             prompt = prompt.messages(said.chain([Message::user(input)]));
         }
         prompt

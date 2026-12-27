@@ -2,19 +2,48 @@
 //!
 //! Only the input moves from the record to the case: what was asked, the
 //! template parameters and, for a turn of a conversation, what was said
-//! before it. The answer, the tool results, the system prompt and the
-//! configuration stay behind, because a dataset is committed and read by
-//! people who never saw the record.
+//! before it. The answer, the turn's own tool results, the system prompt and
+//! the configuration stay behind, because a dataset is committed and read by
+//! people who never saw the record. What tools were given and returned
+//! before the turn is part of what it was asked, and goes along only when
+//! the caller says so.
 
 use std::collections::BTreeMap;
 
 use serde::Serialize;
 use serde_json::Value;
 
+use super::history::of_messages;
 use super::{Case, CaseError, CaseErrorKind, Expect, Said, Speaker};
 use crate::config::redact;
+use crate::memory::OVERSIZED_TOOL_RESULT_PLACEHOLDER;
 use crate::record::RunRecord;
 use crate::secrets::Secrets;
+
+/// How many bytes a case holds of what earlier tool calls were given and
+/// returned: 256 KiB. That is about 65,000 tokens.
+pub const MOST_IN_CALLS: usize = 256 * 1024;
+
+/// What stands in a case for a result it was made without.
+const RESULT_LEFT_OUT: &str = "[result left out]";
+
+/// What becomes of the tool calls before a turn when a case is made of it.
+///
+/// The turn was sent them, so a case without them is another test. They can
+/// hold whole files, and a dataset is shared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum EarlierCalls {
+    /// The case holds the calls and what they returned. Above
+    /// [`MOST_IN_CALLS`] the oldest results are replaced, as a conversation
+    /// that outgrows its window does it, and
+    /// [`MadeCase::results_replaced`] says how many.
+    Keep,
+    /// The case holds the calls, with a line in the place of each result.
+    /// What a call was given stays, and for a tool that writes a file that
+    /// is the file's text.
+    WithoutResults,
+}
 
 /// How a case is made from a record.
 ///
@@ -25,6 +54,8 @@ pub struct CaseOptions {
     expect: Option<Expect>,
     secrets: Secrets,
     as_recorded: bool,
+    earlier: Option<EarlierCalls>,
+    any_size: bool,
 }
 
 impl CaseOptions {
@@ -48,6 +79,15 @@ impl CaseOptions {
         self
     }
 
+    /// Says what becomes of tool calls that were made before the turn.
+    /// Without it such a turn makes no case, and the error is
+    /// [`CaseErrorKind::EarlierCalls`].
+    #[must_use]
+    pub fn earlier_calls(mut self, earlier: EarlierCalls) -> Self {
+        self.earlier = Some(earlier);
+        self
+    }
+
     /// Takes `secrets` out of what the run was given, and refuses a check
     /// or a name that holds one. The ones a runtime knows come from
     /// [`ActonAI::secrets`](crate::facade::ActonAI::secrets).
@@ -61,11 +101,18 @@ impl CaseOptions {
     }
 
     /// Keeps the input exactly as it was recorded, credentials included.
-    /// For a case that is run at once and not written anywhere.
     #[must_use]
     pub(crate) fn with_credentials(mut self) -> Self {
         self.as_recorded = true;
         self
+    }
+
+    /// Keeps all that the turn was sent, of whatever size. For a case that
+    /// is run at once and not written to a dataset.
+    #[must_use]
+    pub(crate) fn for_running_at_once(mut self) -> Self {
+        self.any_size = true;
+        self.with_credentials().earlier_calls(EarlierCalls::Keep)
     }
 }
 
@@ -82,6 +129,13 @@ pub struct MadeCase {
     /// How many values were kept that could be an ID, a hash or a key. A
     /// person should look at them before the dataset is shared.
     pub generated: usize,
+    /// How many tool calls were made before the turn, which the case holds
+    /// in its [history](Case::history).
+    pub earlier_calls: usize,
+    /// How many results of those calls were replaced because the case would
+    /// have held more than [`MOST_IN_CALLS`]. The turn was sent them, so the
+    /// case is not quite what it saw.
+    pub results_replaced: usize,
     /// How many images the run was sent, which a case cannot hold.
     pub images: usize,
     /// The tools a conversation's turn called that ask before they run,
@@ -164,7 +218,9 @@ impl Case {
     ///
     /// When the record does not say what the run was asked, when the
     /// conversation before it holds a message that a case cannot, or when
-    /// the case is given a blank ID. When a check or the ID holds one of
+    /// the case is given a blank ID. When tools were called before the turn
+    /// and the options do not say
+    /// [what becomes of that](CaseOptions::earlier_calls). When a check or the ID holds one of
     /// the [secrets](CaseOptions::without_secrets).
     pub fn from_record(record: &RunRecord, options: CaseOptions) -> Result<MadeCase, CaseError> {
         let recorded = serde_json::to_value(record).map_err(|error| {
@@ -234,6 +290,77 @@ impl Cleaning {
         self.generated += found.generated;
         found.text
     }
+
+    /// Cleans every text of `value`, at any depth and down to the names of
+    /// its fields. What a field named like a credential holds is one.
+    fn clean_json(&mut self, value: &mut Value) {
+        if self.keys.is_none() {
+            return;
+        }
+        match value {
+            Value::String(text) => *text = self.clean(None, text),
+            Value::Array(items) => items.iter_mut().for_each(|item| self.clean_json(item)),
+            Value::Object(fields) => {
+                *fields = std::mem::take(fields)
+                    .into_iter()
+                    .map(|(name, mut field)| {
+                        match &mut field {
+                            Value::String(text) => *text = self.clean(Some(&name), text),
+                            field => self.clean_json(field),
+                        }
+                        (self.clean(None, &name), field)
+                    })
+                    .collect();
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+
+    fn clean_said(&mut self, said: &mut Said) {
+        said.content = self.clean(None, &said.content);
+        for call in &mut said.tool_calls {
+            self.clean_json(&mut call.arguments);
+        }
+    }
+}
+
+/// How many bytes the calls of `history` were given.
+fn given(history: &[Said]) -> usize {
+    let calls = history.iter().flat_map(|said| &said.tool_calls);
+    calls.map(|call| call.arguments.to_string().len()).sum()
+}
+
+/// How many bytes the calls of `history` returned.
+fn returned(history: &[Said]) -> usize {
+    let results = history.iter().filter(|said| said.role == Speaker::Tool);
+    results.map(|said| said.content.len()).sum()
+}
+
+/// Replaces results, oldest first, until the calls of `history` come to no
+/// more than [`MOST_IN_CALLS`]. The newest stays whatever its size. Says how
+/// many it replaced.
+fn hold_to_the_limit(history: &mut [Said]) -> Result<usize, CaseError> {
+    let given = given(history);
+    if given > MOST_IN_CALLS {
+        return Err(CaseError::new(CaseErrorKind::TooMuchInCalls {
+            bytes: given,
+        }));
+    }
+    let mut left = given + returned(history);
+    let mut replaced = 0;
+    let newest = history.iter().rposition(|said| said.role == Speaker::Tool);
+    for said in &mut history[..newest.unwrap_or_default()] {
+        if left <= MOST_IN_CALLS {
+            break;
+        }
+        let instead = OVERSIZED_TOOL_RESULT_PLACEHOLDER;
+        if said.role == Speaker::Tool && said.content.len() > instead.len() {
+            left -= said.content.len() - instead.len();
+            said.content = instead.to_string();
+            replaced += 1;
+        }
+    }
+    Ok(replaced)
 }
 
 /// Whether the person said something to the model while the run went on.
@@ -283,11 +410,26 @@ fn make(record: &Value, options: CaseOptions) -> Result<MadeCase, CaseError> {
     // A turn of a chat answers a conversation. Run alone, its message
     // would be a different test, so the case takes what was said before it.
     let chat = meta["command"].as_str() == Some("chat");
-    let earlier = if chat {
+    let mut history = if chat {
         said_before(record)?
     } else {
         Vec::new()
     };
+    let earlier_calls = history.iter().map(|said| said.tool_calls.len()).sum();
+    match options.earlier {
+        None if earlier_calls > 0 => {
+            return Err(CaseError::new(CaseErrorKind::EarlierCalls {
+                calls: earlier_calls,
+                bytes: given(&history) + returned(&history),
+            }))
+        }
+        Some(EarlierCalls::WithoutResults) => {
+            for said in history.iter_mut().filter(|s| s.role == Speaker::Tool) {
+                said.content = RESULT_LEFT_OUT.to_string();
+            }
+        }
+        Some(EarlierCalls::Keep) | None => {}
+    }
     let run = meta["id"].as_str().unwrap_or_default();
     let id = match options.id {
         // A dataset with it would not read back.
@@ -322,13 +464,14 @@ fn make(record: &Value, options: CaseOptions) -> Result<MadeCase, CaseError> {
     if text.is_none() && params.is_empty() {
         return Err(CaseError::new(CaseErrorKind::NothingAsked));
     }
-    let history = earlier
-        .into_iter()
-        .map(|said| Said {
-            role: said.role,
-            content: cleaning.clean(None, &said.content),
-        })
-        .collect();
+    for said in &mut history {
+        cleaning.clean_said(said);
+    }
+    let results_replaced = if options.any_size {
+        0
+    } else {
+        hold_to_the_limit(&mut history)?
+    };
 
     // A job says itself which of these tools it has, so only a chat's turn
     // has any to point out.
@@ -375,6 +518,8 @@ fn make(record: &Value, options: CaseOptions) -> Result<MadeCase, CaseError> {
         origin,
         removed: cleaning.removed,
         generated: cleaning.generated,
+        earlier_calls,
+        results_replaced,
         images: images_in(&record["rounds"][0]),
         asks_first,
     })
@@ -387,25 +532,7 @@ fn make(record: &Value, options: CaseOptions) -> Result<MadeCase, CaseError> {
 /// said, then the turn's message. A turn that reached no model has no
 /// request, and its record's messages hold the same up to that message.
 pub(crate) fn said_before(record: &Value) -> Result<Vec<Said>, CaseError> {
-    let (before, _) = sent_first(record)?;
-    let mut earlier = Vec::new();
-    for message in before {
-        let role = match message["role"].as_str() {
-            Some("system") => continue,
-            Some("user") => Speaker::User,
-            Some("assistant") => Speaker::Assistant,
-            other => {
-                return Err(CaseError::new(CaseErrorKind::RoleNotKept {
-                    role: other.map(str::to_string),
-                }))
-            }
-        };
-        let content = text_of(&message["content"]);
-        if !content.is_empty() {
-            earlier.push(Said::new(role, content));
-        }
-    }
-    Ok(earlier)
+    of_messages(sent_first(record)?.0)
 }
 
 /// The turn's message as it was sent, and the messages before it.
@@ -422,20 +549,6 @@ pub(super) fn sent_first(record: &Value) -> Result<(&[Value], &Value), CaseError
         .rposition(|message| message["role"].as_str() == Some("user"))
         .ok_or_else(|| CaseError::new(CaseErrorKind::NoMessageOfThePerson))?;
     Ok((&sent[..ours], &sent[ours]))
-}
-
-/// The text of a recorded message: its content when that is text, or its
-/// text parts joined. Images are counted apart and a case cannot hold them.
-pub(crate) fn text_of(content: &Value) -> String {
-    match content {
-        Value::String(text) => text.clone(),
-        Value::Array(parts) => parts
-            .iter()
-            .filter_map(|part| part["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
-    }
 }
 
 /// How many images a recorded request carried, at any depth.
@@ -792,5 +905,154 @@ mod tests {
     fn a_case_cannot_have_a_blank_id() {
         let refused = make(&record(), CaseOptions::new().named("  ")).expect_err("it is refused");
         assert_eq!(refused.kind, CaseErrorKind::IdNotNamed);
+    }
+
+    /// A turn of a chat that comes after calls of `write_file`, one for
+    /// each of `calls`: what it was given and what it returned.
+    fn after(calls: &[(Value, &str)]) -> Value {
+        let mut sent = vec![
+            json!({ "role": "system", "content": "Be brief." }),
+            json!({ "role": "user", "content": "Write them down." }),
+        ];
+        for (n, (arguments, result)) in calls.iter().enumerate() {
+            let id = format!("call_{n}");
+            sent.push(json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{ "id": id, "name": "write_file", "arguments": arguments }],
+                "reasoning_state": { "provider": "x", "items": ["only the provider reads it"] },
+            }));
+            sent.push(json!({ "role": "tool", "tool_call_id": id, "content": result }));
+        }
+        sent.push(json!({ "role": "user", "content": "Where is my refund?" }));
+        let mut record = record();
+        record["meta"]["command"] = json!("chat");
+        record["meta"]["job"] = json!("chat");
+        record["rounds"] = json!([{ "messages_carried": 0, "messages_added": sent }]);
+        record
+    }
+
+    const KEEP: EarlierCalls = EarlierCalls::Keep;
+
+    #[test]
+    fn earlier_calls_go_into_a_case_only_when_somebody_says_so() {
+        let record = after(&[(json!({ "content": "hello" }), "written")]);
+
+        let refused = make(&record, CaseOptions::new()).expect_err("nobody was asked");
+        let bytes = r#"{"content":"hello"}"#.len() + "written".len();
+        assert_eq!(
+            refused.kind,
+            CaseErrorKind::EarlierCalls { calls: 1, bytes }
+        );
+        assert!(
+            refused.to_string().contains("called 1 time before"),
+            "{refused}"
+        );
+
+        let kept = made(&record, CaseOptions::new().earlier_calls(KEEP));
+        assert_eq!((kept.earlier_calls, kept.results_replaced), (1, 0));
+        assert_eq!(
+            written(&kept)["history"],
+            json!([
+                { "role": "user", "content": "Write them down." },
+                { "role": "assistant", "content": "", "tool_calls": [
+                    { "id": "call_0", "name": "write_file", "arguments": { "content": "hello" } }
+                ] },
+                { "role": "tool", "tool_call_id": "call_0", "content": "written" },
+            ])
+        );
+        let read = Dataset::parse(&kept.line()).expect("eval reads it").cases;
+        assert_eq!(read, [kept.case]);
+
+        let without = CaseOptions::new().earlier_calls(EarlierCalls::WithoutResults);
+        let line = made(&record, without).line();
+        assert!(
+            line.contains("hello") && line.contains(RESULT_LEFT_OUT),
+            "{line}"
+        );
+        assert!(!line.contains("written"), "{line}");
+    }
+
+    #[test]
+    fn a_stopped_call_has_its_result_and_makes_a_case() {
+        let stopped = crate::prompt::kept::STOPPED_CALL_RESULT;
+        let record = after(&[(json!({ "content": "x" }), stopped)]);
+        let kept = made(&record, CaseOptions::new().earlier_calls(KEEP));
+        assert_eq!(kept.case.history[2].content, stopped);
+        assert!(Dataset::parse(&kept.line()).is_ok());
+    }
+
+    #[test]
+    fn no_key_is_in_what_earlier_calls_were_given_or_returned() {
+        let key = "plain-looking-secret";
+        let record = after(&[
+            (json!({ "edits": [{ "new": format!("a {key} b") }] }), "ok"),
+            (
+                json!({ key: true, "api_key": "hunter2" }),
+                &format!("it holds {key}"),
+            ),
+            (json!({ "path": ".env" }), "DB_PASSWORD=hunter3"),
+        ]);
+        let options = CaseOptions::new()
+            .earlier_calls(KEEP)
+            .without_secrets(Secrets::new([key]));
+
+        let kept = made(&record, options);
+
+        let line = kept.line();
+        for secret in [key, "hunter2", "hunter3"] {
+            assert!(!line.contains(secret), "{line}");
+        }
+        assert_eq!(kept.removed, 5);
+        assert!(!kept.case.written().to_string().contains(key));
+    }
+
+    #[test]
+    fn above_the_limit_the_oldest_results_are_replaced_and_the_newest_stays() {
+        let given = || json!({ "path": "a" });
+        let half = "x".repeat(MOST_IN_CALLS / 2);
+        let record = after(&[
+            (given(), &half),
+            (given(), "short"),
+            (given(), &half),
+            (given(), "y"),
+        ]);
+        let kept = made(&record, CaseOptions::new().earlier_calls(KEEP));
+        assert_eq!((kept.earlier_calls, kept.results_replaced), (4, 1));
+        let results: Vec<usize> = kept
+            .case
+            .history
+            .iter()
+            .filter(|said| said.role == Speaker::Tool)
+            .map(|said| said.content.len())
+            .collect();
+        let line = OVERSIZED_TOOL_RESULT_PLACEHOLDER.len();
+        assert_eq!(results, [line, 5, half.len(), 1]);
+
+        // The newest result is what the turn is most often about.
+        let whole = "x".repeat(MOST_IN_CALLS + 1);
+        let record = after(&[(given(), "short"), (given(), &whole)]);
+        let kept = made(&record, CaseOptions::new().earlier_calls(KEEP));
+        assert_eq!(kept.case.history[4].content.len(), whole.len());
+
+        // A run that starts at once is sent what the turn was sent.
+        let record = after(&[(given(), &whole), (given(), "y")]);
+        let run = made(&record, CaseOptions::new().for_running_at_once());
+        assert_eq!(run.results_replaced, 0);
+        assert_eq!(run.case.history[2].content.len(), whole.len());
+    }
+
+    #[test]
+    fn calls_given_too_much_make_no_case_and_are_never_cut() {
+        let much = "x".repeat(MOST_IN_CALLS);
+        let record = after(&[(json!({ "content": much }), "written"), (json!({}), "y")]);
+        for earlier in [EarlierCalls::Keep, EarlierCalls::WithoutResults] {
+            let options = CaseOptions::new().earlier_calls(earlier);
+            let refused = make(&record, options).expect_err("it is refused");
+            assert_eq!(
+                refused.to_string(),
+                "what the earlier tool calls were given is 257 KB, and a case holds at most 256 KB"
+            );
+        }
     }
 }
