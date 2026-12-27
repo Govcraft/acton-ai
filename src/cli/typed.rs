@@ -32,8 +32,9 @@ impl ChatTyped {
     /// `id`, and gives what was typed in it before, the oldest first.
     /// One with nothing typed in it begins with what was typed in the
     /// conversation it `went_on_from`, or else in what an earlier version
-    /// kept, or else with what the person sent in `rows`. `None` when its file cannot be used: the chat then
-    /// forgets what was typed when it ends.
+    /// kept, or else with what the person sent in `rows`. `None` when its
+    /// file cannot be used: the chat then forgets what was typed when it
+    /// ends.
     pub(crate) async fn open(
         rt: &CliRuntime,
         id: &ConversationId,

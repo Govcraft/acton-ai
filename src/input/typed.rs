@@ -24,6 +24,12 @@ const LINE_BREAK: &str = "<\\n>";
 
 /// Asks for what was typed in a conversation, and makes its file ready for
 /// more. Answered with [`TypedOpened`].
+///
+/// A conversation with no messages of its own yet begins with the first of
+/// these that has any: what was typed in the conversation it
+/// [went on from](Self::went_on_from), the file it is
+/// [starting with](Self::starting_with), and what was
+/// [sent before](Self::sent_before).
 #[acton_message]
 #[non_exhaustive]
 pub struct OpenTyped {
@@ -38,11 +44,6 @@ pub struct OpenTyped {
     pub sent_before: Vec<String>,
 }
 
-/// A conversation with no messages of its own yet begins with the first of
-/// these that has any: what was typed in the conversation it
-/// [went on from](Self::went_on_from), the file it is
-/// [starting with](Self::starting_with), and what was
-/// [sent before](Self::sent_before).
 impl OpenTyped {
     /// What was typed in `conversation`.
     #[must_use]
