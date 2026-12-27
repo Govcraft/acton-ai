@@ -399,6 +399,43 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
 - **A failed run** says why in the row when it fits and on the lines under it when it does not. The reason is never cut short.
 - Each `/again` keeps its runs' records in a folder of its own, `again/<conversation id>/<turn id>/<again id>/records`, beside the turn records, so running a turn again a second time keeps the first runs' records. The oldest are removed once all of them together pass the [limit](#what-a-turn-took) that turn records have, and the chat says so. With `[audit]` on, each run has an audit trail of its own in `audit`, beside `records`.
 
+#### Did what you just changed help?
+
+`/again 5 now` runs the turn five times as it was and five times as this chat is set now, holds all ten answers to the same check, and says how far the two pass rates are apart. Change the model, the effort, your system prompt or `AGENTS.md` first. `/again now` makes three of each, and ten of each is the most.
+
+```text
+› /model claude
+› /again 5 now
+  Turn …qxjbnk runs 10 more times: 5 as recorded, 5 as this chat is set now
+    model      qwen3:8b on this machine → claude-sonnet-5-6 at api.anthropic.com
+    effort     not set → high
+    AGENTS.md  changed: +3 −1 lines
+    date       Saturday, 2026-12-26 → Sunday, 2026-12-27
+    the turn and the conversation before it go to api.anthropic.com, where this turn was not sent
+    each run on its own copy of the files
+    …
+    both are sent the same question, and what was said and read before it
+    check: {"contains":"16 lines"}
+    a turn like it costs about $0.05 with claude-sonnet-5-6, so 5 are about $0.25 · at most $4.85, what is left of your cap
+  Start with /again go · Ctrl+C stops the runs
+› /again go
+     1  recorded  ✓ passed                      1 tool call · 9s · 4.1k in · 96 out
+     1  set now   ✓ passed                                1 tool call · 4s · $0.05
+  …
+  as recorded   3 of 5 passed, pass rate 60.0% (standard error 21.9 points)
+  as set now    5 of 5 passed, pass rate 100.0% (5 runs: the true rate may be as low as 57%)
+  change +40 points (95% interval -12 to +77): no difference is shown
+```
+
+- **What differs** is listed before anything is sent, and nothing else does. The question, what was said and read before it, the check, the files and the rules for tools are the same for both, and the runs alternate. When nothing differs there is nothing to compare, and it says so.
+- **What it can't compare**: a change to a skill, an MCP server or web search, because no run has those. Saved facts are the ones in the chat's prompt. A fact that changed while the chat was open was told to the model in a note, and is not in it.
+- **An `AGENTS.md` that waits for your answer** is not sent. The screen names it, and `/agents` asks.
+- **The change** comes with the 95% interval that such few runs allow (Newcombe's, from the Wilson bounds of both rates). While zero is in it, the line says that no difference is shown, whichever rate is higher. With five of each that is the usual end: 5 passed against 3 shows no difference, and 5 against 2 does.
+- **It starts with what you were shown.** When you change a setting between the plan and `/again go`, nothing starts and the new plan is shown.
+- **The cost** for the other model is a guess: what the turn's tokens would cost at its price. Models count tokens differently.
+- **It is refused** when the model that answered the turn is not in your configuration any more, or when the turn's record lacks what it was sent.
+- **It stays in the chat.** It writes the runs' records, those as set now in `now/records`, and no `results.json`. One turn is one case. To compare over many, keep turns with `/case` and use [`eval chat --baseline`](#evaluate-a-job).
+
 ### What the model no longer has
 
 `/context` shows what the last request of the last recorded turn carried, and leads with what the model was not sent. Several things take something from a model without your doing anything, and each has a row:

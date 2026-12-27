@@ -28,8 +28,8 @@ use crossterm::event::{Event, KeyModifiers};
 use tokio::sync::{mpsc, watch};
 
 use crate::again::{
-    AgainErrorKind, PlanTurn, RunPlan, RunsAgain, RunsConfig, RunsFinished, RunsStarted, StartRuns,
-    StopRuns, MOST_RUNS,
+    AgainErrorKind, PlanTurn, RunPlan, RunsAgain, RunsConfig, RunsFinished, RunsStarted, SentWith,
+    StartRuns, StopRuns, MOST_RUNS, USUAL_RUNS,
 };
 use crate::approval::desk::Guard;
 use crate::approval::make_safe;
@@ -68,6 +68,7 @@ use crate::session::chat::{
     Clear, Hold, Pause, Resume, SendNext, Stop, TakeBack, TryAgain, CLOSE_LIMIT,
 };
 use crate::session::errand::{ErrandOver, YourTurn};
+use crate::session::next::NextIsSentWith;
 use crate::session::row::{LastExchange, Row, RowId};
 use crate::session::sessions::{Session, Sessions};
 use crate::session::view::View;
@@ -2095,8 +2096,9 @@ impl Chat<'_> {
 
     /// `/again`: runs the conversation's last recorded turn several more
     /// times beside the chat, each on its own copy of the files, and says
-    /// how the runs went. Runs that need a yes are described first and
-    /// started with `/again go`.
+    /// how the runs went. With `now` it also runs as often as this chat is
+    /// set now, and the two are compared. Runs that need a yes are described
+    /// first and started with `/again go`.
     async fn again(
         &self,
         rest: &str,
@@ -2116,9 +2118,15 @@ impl Chat<'_> {
             )];
         };
         let waiting = carried.again.take().filter(|plan| plan.turn == last.turn);
+        // `now` after the number, or alone.
+        let (rest, compares) = match rest.strip_suffix("now") {
+            Some(times) if times.is_empty() || times.ends_with(' ') => (times.trim_end(), true),
+            _ => (rest, false),
+        };
+        let most = if compares { MOST_RUNS / 2 } else { MOST_RUNS };
         let (times, go) = match rest {
-            "" => (3, None),
-            "go" => match waiting {
+            "" => (USUAL_RUNS, None),
+            "go" if !compares => match waiting {
                 Some(plan) => (plan.times, Some(plan)),
                 None => {
                     return vec![Line::dim(
@@ -2127,16 +2135,33 @@ impl Chat<'_> {
                 }
             },
             number => match number.parse::<usize>() {
-                Ok(times) if (1..=MOST_RUNS).contains(&times) => (times, None),
+                Ok(times) if (1..=most).contains(&times) => (times, None),
                 _ => {
                     return vec![refused(format!(
-                        "After /again comes how many runs, from 1 to {MOST_RUNS}, or go."
+                        "After /again comes how many runs, from 1 to {MOST_RUNS}, or go. With now \
+                         after the number the turn also runs as this chat is set now, from 1 to {} \
+                         times each.",
+                        MOST_RUNS / 2
                     ))]
                 }
             },
         };
         let described = go.is_some();
-        let ask = PlanTurn::of(records.conversation().clone(), last.turn).times(times);
+        let compares = compares || go.as_ref().is_some_and(|plan| plan.compared.is_some());
+        // Asked for again before a start: what starts is what was shown.
+        let now = if compares {
+            match self.set_now().await {
+                Ok(now) => Some(now),
+                Err(why) => {
+                    carried.again = go;
+                    return vec![refused(why)];
+                }
+            }
+        } else {
+            None
+        };
+        let mut ask = PlanTurn::of(records.conversation().clone(), last.turn).times(times);
+        ask.compared = now.clone();
         let plan = match go {
             Some(plan) => plan,
             None => match self.plan_runs(runs, ask.clone()).await {
@@ -2162,7 +2187,9 @@ impl Chat<'_> {
         // From here Ctrl+C stops the runs, and does not leave the chat.
         self.sources.screen.send(Working).await;
         let (ear, mut reports) = Ear::open(self.ai).await;
-        let start = StartRuns::new(plan.batch.clone(), &ear).agreeing_to(plan.needs_yes.clone());
+        let mut start =
+            StartRuns::new(plan.batch.clone(), &ear).agreeing_to(plan.needs_yes.clone());
+        start.set_as = now;
         let over = match runs.ask(start).await {
             Ok(RunsStarted { result: Ok(()), .. }) => {
                 self.until_over(runs, &plan, &mut reports, heard, leaving)
@@ -2170,15 +2197,22 @@ impl Chat<'_> {
             }
             Ok(RunsStarted {
                 result: Err(why), ..
-            }) if why.kind == AgainErrorKind::CheckChanged => {
+            }) if matches!(
+                why.kind,
+                AgainErrorKind::CheckChanged | AgainErrorKind::SetupChanged
+            ) =>
+            {
+                let changed = match why.kind {
+                    AgainErrorKind::CheckChanged => "The turn's check changed",
+                    _ => "This chat's settings changed",
+                };
                 let _ = ear.stop().await;
                 // What starts is what the person was shown.
                 return match self.plan_runs(runs, ask).await {
                     Ok(plan) => {
-                        let mut lines = vec![Line::dim(
-                            "  The turn's check changed since, so nothing was started. This \
-                             is what would run now:",
-                        )];
+                        let mut lines = vec![Line::dim(format!(
+                            "  {changed} since, so nothing was started. This is what would run now:"
+                        ))];
                         lines.extend(brief_of(&plan));
                         carried.again = Some(plan);
                         lines
@@ -2205,7 +2239,7 @@ impl Chat<'_> {
             Ok(over) => {
                 let home = dirs::home_dir();
                 let mut lines =
-                    super::again::summary(&over, plan.expect.is_some(), home.as_deref());
+                    super::again::summary(&over, plan.expect.is_some(), compares, home.as_deref());
                 let limit = self
                     .sources
                     .records
@@ -2217,6 +2251,16 @@ impl Chat<'_> {
             }
             Err(why) => vec![refused(format!("The runs did not finish: {why}"))],
         }
+    }
+
+    /// How this chat is set now, for runs that are sent the turn that way.
+    async fn set_now(&self) -> Result<SentWith, String> {
+        let unsaid = |why: String| format!("The chat's settings could not be read: {why}");
+        let chat = self.sources.chat.running().await;
+        let chat = chat.ok_or_else(|| unsaid("the chat has ended".to_string()))?;
+        let said = chat.ask(NextIsSentWith).await;
+        let said = said.map_err(|error| unsaid(error.to_string()))?;
+        said.result.map_err(|why| unsaid(why.to_string()))
     }
 
     /// Has the runs that were asked for planned, or says why there are none.
@@ -2231,9 +2275,13 @@ impl Chat<'_> {
         // while in a large repository.
         let planned = runs.ask_with_timeout(ask.system_if_missing(system), PLANNING);
         match planned.await {
-            Ok(planned) => planned
-                .result
-                .map_err(|why| format!("This turn cannot be run again: {why}")),
+            Ok(planned) => planned.result.map_err(|why| match why.kind {
+                AgainErrorKind::NothingDiffers => "This chat is set as it was for this turn, \
+                                                       so there is nothing to compare. /again \
+                                                       runs the turn as it was."
+                    .to_string(),
+                _ => format!("This turn cannot be run again: {why}"),
+            }),
             Err(why) => Err(format!("The runs could not be planned: {why}")),
         }
     }
@@ -2252,7 +2300,10 @@ impl Chat<'_> {
         loop {
             tokio::select! {
                 report = reports.recv() => match report {
-                    Some(Report::Ran(run)) => self.say(super::again::row(&run)).await,
+                    Some(Report::Ran(run)) => {
+                        let row = super::again::row(&run, plan.compared.is_some());
+                        self.say(row).await;
+                    }
                     Some(Report::Over(over)) => return Ok(over),
                     None => return Err("the chat is shutting down".to_string()),
                 },

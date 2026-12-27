@@ -49,7 +49,8 @@ pub enum SlashAction<'a> {
     /// has. Carries what follows the command: nothing, or `summary`.
     Context(&'a str),
     /// `/again` — run the last turn several more times. Carries what
-    /// follows the command: nothing, a number, or `go`.
+    /// follows the command: nothing, a number, `now` with or without a
+    /// number before it, or `go`.
     Again(&'a str),
     /// `/login` — sign in with ChatGPT, for a provider on a ChatGPT plan.
     Login,
@@ -224,6 +225,8 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      \x20                 on its own copy of the files, and say how often it\n  \
      \x20                 passed its check. A run's commands can reach the\n  \
      \x20                 network, so /again says what will run before it starts\n  \
+     /again [N] now    the same, and N times more as this chat is set now, to\n  \
+     \x20                 see whether another model, prompt or effort does better\n  \
      /exit, /quit, /q  end the session\n\n\
      Keys:\n  \
      Tab               complete a command. At a question about a call: say\n  \
