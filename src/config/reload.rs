@@ -10,6 +10,7 @@
 //! editor may empty the file before it writes it, or save by moving
 //! another file into its place, and neither of those moments is news.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -26,6 +27,12 @@ pub(crate) const LOOK_EVERY: Duration = Duration::from_secs(2);
 /// [`ConfigChanged`](super::ConfigChanged) for what was taken. A key of a
 /// price is given as the section, `["providers", NAME, "pricing"]`, as in
 /// the list of settings.
+///
+/// [`next_start`](Self::next_start) and [`held`](Self::held) are the whole
+/// of what waits now, from every edit since the runtime started, so a
+/// front end shows them in place of the ones it was told before. When an
+/// edit is taken back, or a file that could not be used is good again, the
+/// event is broadcast too, and all three lists may be empty.
 #[acton_message]
 #[non_exhaustive]
 pub struct ConfigReloaded {
@@ -205,6 +212,12 @@ pub(crate) struct Following {
     /// the run holds, so a value the run has of its own is not undone by
     /// an edit to another line.
     pub(crate) known: String,
+    /// The settings that were edited and are not in force, by the keys of
+    /// the list: they count from the next start, or are held.
+    pub(crate) outstanding: BTreeSet<Vec<String>>,
+    /// Whether the last that was said of the file is that it cannot be
+    /// used.
+    pub(crate) unusable: bool,
     /// The version that has been dealt with, and its stamp.
     settled: Version,
     stamp: Option<Stamp>,
@@ -225,6 +238,8 @@ impl Following {
         Self {
             every,
             known,
+            outstanding: BTreeSet::new(),
+            unusable: false,
             settled: start.version().unwrap_or(Version::Missing),
             stamp: start.stamp.clone(),
             pending: None,

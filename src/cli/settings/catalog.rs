@@ -286,14 +286,16 @@ pub(crate) fn sheet(
         }
     }
 
-    // After the cap on the one provider, and only where it is listed.
-    if let Some(cap) = book.sign_in_cap() {
-        let at = entries
-            .iter()
-            .position(|entry| entry.id == Id::TokenCap)
-            .map_or(entries.len(), |at| at + 1);
-        entries.insert(at, cap);
-    }
+    // After the cap on the one provider, and only where they are listed.
+    let at = entries
+        .iter()
+        .position(|entry| entry.id == Id::TokenCap)
+        .map_or(entries.len(), |at| at + 1);
+    let more = [
+        book.where_listed(["budget", "chatgpt_tokens"], Id::SignInCap, "sign-in-cap"),
+        book.where_listed(["budget", "allow_unpriced"], Id::Unpriced, "unpriced"),
+    ];
+    entries.splice(at..at, more.into_iter().flatten());
 
     let budget = config.budget.as_ref();
     // What the file holds, which is what a saved change replaces. A flag,
@@ -786,15 +788,15 @@ impl Book<'_> {
         }
     }
 
-    /// The cap in tokens on all the providers of the ChatGPT sign-in, when
-    /// the library lists it.
-    fn sign_in_cap(&self) -> Option<Entry> {
-        let key = key(["budget", "chatgpt_tokens"]);
-        self.listed.iter().find(|entry| entry.key == key)?;
-        Some(Entry {
-            source: self.source(&key),
-            ..self.base(&key, Id::SignInCap, "sign-in-cap")
-        })
+    /// A setting the library lists only where it holds something.
+    fn where_listed<const N: usize>(
+        &self,
+        parts: [&str; N],
+        id: Id,
+        word: &'static str,
+    ) -> Option<Entry> {
+        let listed = self.listed.iter().any(|entry| entry.key == key(parts));
+        listed.then(|| self.plain(parts, id, word))
     }
 
     fn workspace(&self, running: &Running) -> Entry {

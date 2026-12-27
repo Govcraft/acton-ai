@@ -55,6 +55,7 @@ pub(crate) enum Id {
     ProviderCap,
     TokenCap,
     SignInCap,
+    Unpriced,
     Workspace,
     Window,
     Summaries,
@@ -376,6 +377,9 @@ impl Sheet {
             Id::SignInCap => {
                 self.context.saved_sign_in_cap =
                     proposal.value.as_deref().and_then(|cap| cap.parse().ok());
+            }
+            Id::Unpriced => {
+                self.context.allow_unpriced = proposal.value.as_deref() == Some("on");
             }
             Id::Price => {
                 let provider = self.context.provider.clone();
