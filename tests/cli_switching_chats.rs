@@ -395,7 +395,7 @@ async fn a_single_message_does_not_take_a_chat_to_somebody_new() {
         command
     };
     let refused = send(&[]).output().await.expect("it runs");
-    assert!(!refused.status.success());
+    assert_eq!(refused.status.code(), Some(4));
     let why = String::from_utf8_lossy(&refused.stderr);
     for wanted in ["this machine", "far.example.com", "--provider NAME"] {
         assert!(why.contains(wanted), "{wanted}: {why}");

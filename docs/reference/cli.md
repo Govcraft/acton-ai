@@ -204,7 +204,7 @@ A chat that ends prints the command that resumes it, named as the program was st
 - **A chat that is open in another terminal** is in the list and cannot be opened here. For one of another project, `/sessions NAME` says which folder it belongs to.
 - **When a chat cannot be opened**, you stay in the one you are in and read why.
 
-**A chat goes to nobody new unasked.** A chat that names no provider goes to your default, and the default can be another one than when you last wrote in it. When its next message would take the whole conversation to a service that did not answer it last, you are told where it was and where it would go, and it opens on your yes. This is asked when you change to a chat and when you start `acton-ai chat`. `chat -m` has nobody to ask: it is refused when the chat is known to have been somewhere else, with exit code 3 and nothing sent. `--provider NAME` counts as your yes, and so does a `/model` in that chat.
+**A chat goes to nobody new unasked.** A chat that names no provider goes to your default, and the default can be another one than when you last wrote in it. When its next message would take the whole conversation to a service that did not answer it last, you are told where it was and where it would go, and it opens on your yes. This is asked when you change to a chat and when you start `acton-ai chat`. `chat -m` has nobody to ask: it is refused when the chat is known to have been somewhere else, with exit code 4 and nothing sent. `--provider NAME` counts as your yes, and so does a `/model` in that chat.
 
 ### Being called back
 
