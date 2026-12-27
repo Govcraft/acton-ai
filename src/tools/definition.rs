@@ -174,12 +174,14 @@ pub trait ToolExecutorTrait: Send + Sync + Debug {
 pub enum PersonSaid {
     /// Yes.
     Yes,
-    /// No, with what they wrote beside it when they did.
+    /// No, with what they wrote beside it when they did. Also a no they
+    /// gave to the same question before, which still stands.
     No {
         /// Their own words.
         words: Option<String>,
     },
-    /// Nothing: the question was taken back before they answered.
+    /// Nothing: the question was taken back before they answered, or there
+    /// was nobody to ask.
     Nothing,
 }
 

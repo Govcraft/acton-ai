@@ -470,6 +470,7 @@ async fn the_record_of_a_turn_holds_the_persons_answer() {
         proposal("no", 0.2),
         proposal("asked_nobody", 0.2),
         proposal("no_again", 0.3),
+        proposal("no_twice", 0.5),
         Round::tool_call("read", "acton_settings", json!({})),
         Round::text("As you like."),
         proposal("yes", 0.4),
@@ -517,8 +518,10 @@ async fn the_record_of_a_turn_holds_the_persons_answer() {
         held,
         [
             (not, no, Some("I like it so")),
-            // The same value again, which is not put to them.
-            (ran, None, None),
+            // The same value again, which is not put to them: their no stands.
+            (not, no, None),
+            (not, no, None),
+            // Nor is a third value after two they said no to.
             (not, no, None),
             // Only looked.
             (ran, None, None),

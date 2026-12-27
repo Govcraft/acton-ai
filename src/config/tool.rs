@@ -1068,14 +1068,19 @@ impl ToolExecutorTrait for Executor {
 }
 
 /// What the person said to a proposal, from what the model was told of it.
-/// `None` when they were not asked, or agreed to what could not be done.
+/// A no they gave a moment ago stands for a proposal they were not asked
+/// about again. `None` when nothing was put to them, or they agreed to what
+/// could not be done.
 fn said_in(result: &Value) -> Option<PersonSaid> {
     let answer = result.get("answer")?.as_str()?;
     if result.get("changed") == Some(&Value::Bool(true)) {
         return Some(PersonSaid::Yes);
     }
-    if answer == WITHDRAWN {
+    if [WITHDRAWN, NOBODY_TO_ASK].contains(&answer) {
         return Some(PersonSaid::Nothing);
+    }
+    if [DECLINED_ALREADY, DECLINED_TWICE].contains(&answer) {
+        return Some(PersonSaid::No { words: None });
     }
     let words = answer.strip_prefix(DECLINED)?.strip_prefix(THEY_WROTE);
     Some(PersonSaid::No {
