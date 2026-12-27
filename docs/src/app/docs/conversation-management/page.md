@@ -1243,7 +1243,7 @@ let kept = tokio::task::spawn_blocking(move || {
 
 - **The checks** are held against the turn's own answer first. A turn that went wrong should miss one, and a check it passes would not have caught the mistake. Each `CheckFailure` is data to show in your own words.
 - **What stays behind:** the answer, the turn's own tool results, the system prompt and the configuration. People who never saw the record will read the dataset.
-- **Tool calls before the turn** are part of what it was sent, and they can hold whole files. Such a turn makes no case until you say what becomes of them: `Case::from_record` answers `CaseErrorKind::EarlierCalls` with their number and size. `CaseOptions::earlier_calls(EarlierCalls::Keep)` takes them along with what they returned. `EarlierCalls::WithoutResults` puts a line in the place of each result, and what the calls were given stays, such as the text of a file that was written. The `Cases` actor below keeps no case of such a turn yet.
+- **Tool calls before the turn** are part of what it was sent, and they can hold whole files. Such a turn makes no case until you say what becomes of them: `Case::from_record` answers `CaseErrorKind::EarlierCalls` with their number and size. `CaseOptions::earlier_calls(EarlierCalls::Keep)` takes them along with what they returned. `EarlierCalls::WithoutResults` puts a line in the place of each result, and what the calls were given stays, such as the text of a file that was written.
 - **A case holds at most 256 KiB** of what those calls were given and returned (`MOST_IN_CALLS`). Above it the oldest results are replaced by the line a conversation uses when it drops one, the newest stays, and `MadeCase::results_replaced` counts them. When what the calls were given is more than that alone, there is no case.
 - **Credentials** are replaced with `[redacted]` as the case is made. A check or a name that holds one of the `secrets` you pass is refused (`CaseErrorKind::SecretInTheCheck`, `SecretInTheName`), and the error doesn't repeat it. `MadeCase` counts them in `removed`, and in `generated` the values that could be an ID, a hash or a key and were kept. Private data is not recognised, so show the person the case before they share it.
 - **What a test cannot repeat** is in `MadeCase` too: `images` the turn was sent, tools in `asks_first` that wait for a yes, and `origin.live_tools` whose answers change from day to day.
@@ -1281,7 +1281,8 @@ use acton_ai::case::{Cases, CasesConfig, KeepCheck, KeepWritten, ProposeCheck};
 let cases = Cases::start(&runtime, &records, CasesConfig::new("cases.jsonl")).await;
 
 let proposal = cases.ask(ProposeCheck::for_last(conversation)).await?.result?;
-// Show `proposal.name`, `proposal.expect` and `proposal.failures`.
+// Show `proposal.name`, `proposal.expect`, `proposal.failures` and what it
+// takes along, `proposal.carries`.
 
 let kept = cases.ask(KeepCheck::new(proposal.check)).await?.result?;
 // Or with the person's own check:
@@ -1290,6 +1291,7 @@ let kept = cases.ask(KeepWritten::for_last(conversation, expect)).await?.result?
 ```
 
 - **A proposal has an ID,** `proposal.check`, and names its turn. It stays open while the conversation goes on, until it is kept, a newer one is asked for in the same conversation, or the session is deleted. When the dataset cannot be written it stays open too.
+- **Tool calls before the turn** would go into the case, so show `proposal.carries`: each has the tool, what the call did and its size. Then say what the person chose with `KeepCheck::earlier_calls`. Without that nothing is kept, and the answer is `CasesErrorKind::CarriesCalls` with the proposal. `KeepWritten` answers the same way and leaves a proposal open for `KeepCheck`. A program that has its own rule gives it at once with `KeepWritten::earlier_calls`.
 - **`SkipCheck`** stops asking the model. Whoever waits is answered with `CasesErrorKind::Skipped`.
 - **A turn that makes no case** is refused before a model is asked. `CasesConfig::without_suggestions` asks none at all.
 - **One dataset or several:** `KeepCheck::in_dataset` and `KeepWritten::in_dataset` name another file than the one it was started with. Cases are added one after the other, so two at once don't take the same name.

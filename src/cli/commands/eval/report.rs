@@ -81,9 +81,11 @@ pub(super) fn render(results: &Results, results_file: Option<&str>) -> String {
     if summary.history_shortened > 0 {
         let _ = writeln!(
             text,
-            "{} trials were not sent all of their case's history: it did not fit the model's \
-             context window",
-            summary.history_shortened
+            "{} not sent all of the case's history: it did not fit the model's context window",
+            match summary.history_shortened {
+                1 => "1 trial was".to_string(),
+                count => format!("{count} trials were"),
+            }
         );
     }
     text.push_str(&tokens(summary));
@@ -301,7 +303,7 @@ mod tests {
         results.cases[0].trials[1].history_shortened = true;
         results.summary = Summary::of(&results.cases);
         let text = render(&results, None);
-        let said = "1 trials were not sent all of their case's history";
+        let said = "1 trial was not sent all of the case's history";
         assert!(text.contains(said), "{text}");
     }
 

@@ -65,7 +65,7 @@ impl Case {
 ///
 /// Read one with [`from_json`](Self::from_json), or set the fields of
 /// `Expect::default()`.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Expect {

@@ -53,8 +53,9 @@ pub use cases::{
 };
 pub use checks::{CheckFailure, JsonDifference, JsonDifferenceKind, Observed};
 pub use dataset::{Case, Dataset, Expect, KeptCase, Pattern, TakenId};
+pub(crate) use error::size;
 pub use error::{CaseError, CaseErrorKind};
 pub(crate) use history::text_of;
-pub use history::{Said, SaidCall, Speaker};
+pub use history::{Carried, Said, SaidCall, Speaker};
 use made::{said_before, sent_first};
 pub use made::{CaseOptions, CaseOrigin, EarlierCalls, MadeCase, MOST_IN_CALLS};

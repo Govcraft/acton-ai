@@ -75,7 +75,7 @@ impl<'a> Observed<'a> {
 /// A check an answer does not satisfy.
 ///
 /// Its `Display` is the sentence `acton-ai eval` writes to its results.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CheckFailure {
     /// The answer does not contain this text.
@@ -97,7 +97,7 @@ pub enum CheckFailure {
 }
 
 /// The first place where an answer's JSON differs.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct JsonDifference {
     /// Where, such as `.items[1].id`. Empty for the answer as a whole.
@@ -107,7 +107,7 @@ pub struct JsonDifference {
 }
 
 /// How an answer's JSON differs in one place.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum JsonDifferenceKind {
     /// The answer has no such field.

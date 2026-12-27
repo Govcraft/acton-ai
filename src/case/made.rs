@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::history::of_messages;
+use super::history::{carried_in, check, of_messages, Carried};
 use super::{Case, CaseError, CaseErrorKind, Expect, Said, Speaker};
 use crate::config::redact;
 use crate::memory::OVERSIZED_TOOL_RESULT_PLACEHOLDER;
@@ -192,6 +192,13 @@ impl MadeCase {
         &self.case.id
     }
 
+    /// The tool calls made before the turn, oldest first, as the case holds
+    /// them. A front end shows them before the case is written.
+    #[must_use]
+    pub fn carries(&self) -> Vec<Carried> {
+        carried_in(&self.case.history)
+    }
+
     /// The case as one line of a dataset, without the line's end.
     #[must_use]
     pub fn line(&self) -> String {
@@ -292,22 +299,29 @@ impl Cleaning {
     }
 
     /// Cleans every text of `value`, at any depth and down to the names of
-    /// its fields. What a field named like a credential holds is one.
-    fn clean_json(&mut self, value: &mut Value) {
+    /// its fields. A text or a number in a field named like a credential is
+    /// one, also where the field holds a list of them.
+    fn clean_json(&mut self, name: Option<&str>, value: &mut Value) {
         if self.keys.is_none() {
             return;
         }
         match value {
-            Value::String(text) => *text = self.clean(None, text),
-            Value::Array(items) => items.iter_mut().for_each(|item| self.clean_json(item)),
+            Value::String(text) => *text = self.clean(name, text),
+            Value::Number(_) if name.is_some_and(redact::is_secret_name) => {
+                self.removed += 1;
+                *value = Value::String(redact::REDACTED.to_string());
+            }
+            Value::Array(items) => {
+                let name = name.map(|name| name_of_each(name).unwrap_or(name));
+                for item in items {
+                    self.clean_json(name, item);
+                }
+            }
             Value::Object(fields) => {
                 *fields = std::mem::take(fields)
                     .into_iter()
                     .map(|(name, mut field)| {
-                        match &mut field {
-                            Value::String(text) => *text = self.clean(Some(&name), text),
-                            field => self.clean_json(field),
-                        }
+                        self.clean_json(Some(&name), &mut field);
                         (self.clean(None, &name), field)
                     })
                     .collect();
@@ -319,7 +333,7 @@ impl Cleaning {
     fn clean_said(&mut self, said: &mut Said) {
         said.content = self.clean(None, &said.content);
         for call in &mut said.tool_calls {
-            self.clean_json(&mut call.arguments);
+            self.clean_json(None, &mut call.arguments);
         }
     }
 }
@@ -334,6 +348,17 @@ fn given(history: &[Said]) -> usize {
 fn returned(history: &[Said]) -> usize {
     let results = history.iter().filter(|said| said.role == Speaker::Tool);
     results.map(|said| said.content.len()).sum()
+}
+
+/// What one item of a list is called, when the list is named like several
+/// credentials: `api_key` for `api_keys`. Plain `keys` and `tokens` are
+/// mostly something else, the names of columns or the words of a text.
+fn name_of_each(list: &str) -> Option<&str> {
+    let one = list.strip_suffix('s')?;
+    let plain = ["key", "token"]
+        .iter()
+        .any(|word| one.eq_ignore_ascii_case(word));
+    (!plain && redact::is_secret_name(one)).then_some(one)
 }
 
 /// Replaces results, oldest first, until the calls of `history` come to no
@@ -470,6 +495,7 @@ fn make(record: &Value, options: CaseOptions) -> Result<MadeCase, CaseError> {
     let results_replaced = if options.any_size {
         0
     } else {
+        check(&history).map_err(CaseError::new)?;
         hold_to_the_limit(&mut history)?
     };
 
@@ -992,6 +1018,10 @@ mod tests {
                 &format!("it holds {key}"),
             ),
             (json!({ "path": ".env" }), "DB_PASSWORD=hunter3"),
+            (
+                json!({ "api_keys": ["hunter4", ["hunter5"]], "password": 60606, "max_tokens": 7, "keys": ["id"] }),
+                "ok",
+            ),
         ]);
         let options = CaseOptions::new()
             .earlier_calls(KEEP)
@@ -1000,10 +1030,13 @@ mod tests {
         let kept = made(&record, options);
 
         let line = kept.line();
-        for secret in [key, "hunter2", "hunter3"] {
+        for secret in [key, "hunter", "60606"] {
             assert!(!line.contains(secret), "{line}");
         }
-        assert_eq!(kept.removed, 5);
+        assert_eq!(kept.removed, 8);
+        for kept in [r#""max_tokens":7"#, r#""keys":["id"]"#] {
+            assert!(line.contains(kept), "{line}");
+        }
         assert!(!kept.case.written().to_string().contains(key));
     }
 

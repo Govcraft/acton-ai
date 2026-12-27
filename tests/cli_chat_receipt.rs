@@ -1357,7 +1357,8 @@ async fn runs_whose_check_changed_since_they_were_described_are_described_again(
 }
 
 /// The turn after a tool call is sent the call and its result, and so is a
-/// run of that turn. A dataset is not written with them unasked.
+/// run of that turn. A dataset is not written with them unasked, neither by
+/// the chat nor by `acton-ai case`.
 #[tokio::test]
 async fn a_turn_after_a_tool_call_is_run_again_with_the_call_before_it() {
     let write = json!({ "path": "notes.txt", "content": "new" });
@@ -1379,19 +1380,62 @@ async fn a_turn_after_a_tool_call_is_run_again_with_the_call_before_it() {
                 (ALLOW, b"y"),
                 ("recorded ", b"what did you write?\r"),
                 ("recorded ", b"/case {\"contains\": \"answer\"}\r"),
-                ("makes no case", b"/again 1\r"),
+                ("Nothing is written yet", b"/case keep calls\r"),
+                ("added case", b"/again 1\r"),
                 ("Start with", b"/again go\r"),
-                ("answers began the same way", b"\x04"),
+                ("1 of 1 passed", b"\x04"),
             ],
         )
     })
     .await
     .left;
-    assert!(
-        shown.contains("tools were called 1 time before this turn"),
-        "{shown}"
-    );
-    assert!(!dir.path().join("cases.jsonl").exists());
+    for line in ["1 earlier tool call", "write_file  notes.txt"] {
+        assert!(shown.contains(line), "{line}: {shown}");
+    }
+    let dataset = std::fs::read_to_string(dir.path().join("cases.jsonl")).expect("a case");
+    let case: Value = serde_json::from_str(dataset.trim()).expect("one case, as JSON");
+    let history = case["history"].as_array().expect("a history");
+    assert_eq!(history[1]["tool_calls"][0]["arguments"]["content"], "new");
+    let result = history[2]["content"].as_str().expect("a result");
+
+    let of_the_turn = records(dir.path())
+        .into_iter()
+        .find(|path| {
+            let record = std::fs::read_to_string(path).expect("readable");
+            record.contains("second answer")
+        })
+        .expect("the turn's record");
+    let record = of_the_turn.to_str().expect("text");
+    let case_of = |results: &'static [&'static str]| {
+        let args = ["case", record, "--expect", "{\"contains\": \"answer\"}"];
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
+            .current_dir(dir.path())
+            .args(args)
+            .args(results)
+            .env("ACTON_AI_TRUST_PROJECT_CONFIG", "1")
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path().join(".config"))
+            .env("XDG_DATA_HOME", dir.path().join(".data"))
+            .output()
+    };
+    let refused = case_of(&[]).await.expect("it runs");
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(refused.stdout.is_empty(), "{refused:?}");
+    let said = String::from_utf8_lossy(&refused.stderr);
+    for way in ["--results keep", "--results leave-out"] {
+        assert!(said.contains(way), "{said}");
+    }
+    for (results, same) in [("keep", false), ("leave-out", true)] {
+        let results: &[&str] = match results {
+            "keep" => &["--results", "keep"],
+            _ => &["--results", "leave-out"],
+        };
+        let made = case_of(results).await.expect("it runs");
+        let said = String::from_utf8_lossy(&made.stderr);
+        assert!(said.contains("1 tool call made before the turn"), "{said}");
+        let case: Value = serde_json::from_slice(&made.stdout).expect("one case, as JSON");
+        assert_eq!(case["history"][2]["content"] == result, same, "{case}");
+    }
 
     let requests = server.requests();
     assert_eq!(requests.len(), 4, "{shown}");

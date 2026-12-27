@@ -15,8 +15,8 @@ use super::suggest::{
     SuggestionOutcome, Suggestions,
 };
 use super::{
-    Case, CaseError, CaseErrorKind, CaseOptions, CheckFailure, Dataset, Expect, KeptCase, MadeCase,
-    Observed, TakenId,
+    Carried, Case, CaseError, CaseErrorKind, CaseOptions, CheckFailure, Dataset, EarlierCalls,
+    Expect, KeptCase, MadeCase, Observed, TakenId,
 };
 use crate::facade::ActonAI;
 use crate::memory::SessionDeleted;
@@ -102,8 +102,10 @@ pub struct CheckProposed {
     pub result: Result<Proposal, CasesError>,
 }
 
-/// A check a model proposed, for the person to look at.
-#[derive(Debug, Clone, PartialEq)]
+/// A check for a turn, for the person to look at before the case is kept:
+/// one that a model proposed, or one of the person's own whose case would
+/// take [earlier tool calls](Self::carries) along.
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Proposal {
     /// Its ID. [`KeepCheck`] names it.
@@ -117,8 +119,37 @@ pub struct Proposal {
     pub expect: Expect,
     /// What the turn's own answer does not satisfy. Empty when it passes.
     pub failures: Vec<CheckFailure>,
+    /// The tool calls made before the turn, oldest first. They are part of
+    /// what the turn was sent, and the case would hold what the tools were
+    /// given and returned: whole files, often. When there are any,
+    /// [`KeepCheck`] has to say
+    /// [what becomes of them](KeepCheck::earlier_calls), so show them to
+    /// the person first.
+    pub carries: Vec<Carried>,
+    /// How many of their results the case would hold a line for, because
+    /// all of them were too much: see [`MadeCase::results_replaced`].
+    pub results_replaced: usize,
     /// What asking the model used, to show. It is on the books already.
+    /// Nothing, for a check of the person's own.
     pub usage: Usage,
+}
+
+impl Proposal {
+    /// Of keeping `made`, a case made from `record`.
+    fn of(check: CheckId, turn: TurnId, record: &RunRecord, made: MadeCase, usage: Usage) -> Self {
+        let carries = made.carries();
+        let Case { id, expect, .. } = made.case;
+        Self {
+            check,
+            turn,
+            name: id,
+            failures: expect.failures(&Observed::of(record)),
+            expect,
+            carries,
+            results_replaced: made.results_replaced,
+            usage,
+        }
+    }
 }
 
 /// Stops asking a model for the conversation's check. Whoever asked is
@@ -147,6 +178,10 @@ impl SkipCheck {
 pub struct KeepCheck {
     /// The proposal, by [`Proposal::check`].
     pub check: CheckId,
+    /// What becomes of the tool calls the proposal
+    /// [carries](Proposal::carries). When it carries any and this is
+    /// `None`, nothing is kept: [`CasesErrorKind::CarriesCalls`].
+    pub earlier: Option<EarlierCalls>,
     /// The dataset to add the case to. `None` for the
     /// [one that was set up](CasesConfig::new).
     pub dataset: Option<PathBuf>,
@@ -158,8 +193,16 @@ impl KeepCheck {
     pub const fn new(check: CheckId) -> Self {
         Self {
             check,
+            earlier: None,
             dataset: None,
         }
+    }
+
+    /// Says what the person chose for the tool calls the proposal carries.
+    #[must_use]
+    pub const fn earlier_calls(mut self, earlier: EarlierCalls) -> Self {
+        self.earlier = Some(earlier);
+        self
     }
 
     /// Adds the case to this dataset.
@@ -179,6 +222,12 @@ impl Request for KeepCheck {
 ///
 /// When a proposal for the same turn is open, the case takes its name, and
 /// the proposal is over.
+///
+/// When tools were called before the turn, the case would hold what they
+/// were given and returned. Unless this says
+/// [what becomes of that](Self::earlier_calls), nothing is written and the
+/// answer is [`CasesErrorKind::CarriesCalls`] with a proposal to show, which
+/// [`KeepCheck`] keeps.
 #[acton_message]
 #[non_exhaustive]
 pub struct KeepWritten {
@@ -186,6 +235,9 @@ pub struct KeepWritten {
     pub conversation: ConversationId,
     /// The turn. `None` for the last one on record.
     pub turn: Option<TurnId>,
+    /// What becomes of tool calls that were made before the turn. `None` to
+    /// be asked when there are any.
+    pub earlier: Option<EarlierCalls>,
     /// The dataset to add the case to. `None` for the
     /// [one that was set up](CasesConfig::new).
     pub dataset: Option<PathBuf>,
@@ -205,6 +257,7 @@ impl KeepWritten {
         Self {
             conversation,
             turn: None,
+            earlier: None,
             dataset: None,
             expect: AsWritten(expect),
         }
@@ -217,9 +270,18 @@ impl KeepWritten {
         Self {
             conversation,
             turn: Some(turn),
+            earlier: None,
             dataset: None,
             expect: AsWritten(expect),
         }
+    }
+
+    /// Says beforehand what becomes of tool calls that were made before the
+    /// turn, for a program that has its own rule or has asked already.
+    #[must_use]
+    pub const fn earlier_calls(mut self, earlier: EarlierCalls) -> Self {
+        self.earlier = Some(earlier);
+        self
     }
 
     /// Adds the case to this dataset.
@@ -327,6 +389,11 @@ pub enum CasesErrorKind {
     },
     /// No case can be made from the turn.
     NoCase(CaseError),
+    /// Tools were called before the turn, and nobody said what becomes of
+    /// that. The proposal is open: show what it
+    /// [carries](Proposal::carries) and send [`KeepCheck`] with
+    /// [the person's choice](KeepCheck::earlier_calls).
+    CarriesCalls(Box<Proposal>),
     /// The model proposed no check.
     NoCheck(SuggestionError),
     /// It was [skipped](SkipCheck), its session was deleted, or the actor
@@ -373,6 +440,11 @@ impl fmt::Display for CasesErrorKind {
             Self::NotOnRecord => f.write_str("the turn is not on record"),
             Self::RecordNotRead { why } => write!(f, "the turn's record cannot be read: {why}"),
             Self::NoCase(why) => write!(f, "the turn makes no case: {why}"),
+            Self::CarriesCalls(proposal) => {
+                let calls = proposal.carries.len();
+                let bytes = proposal.carries.iter().map(|call| call.bytes).sum();
+                CaseErrorKind::EarlierCalls { calls, bytes }.fmt(f)
+            }
             Self::NoCheck(why) => why.fmt(f),
             Self::Skipped => f.write_str("it was skipped"),
             Self::Replaced => f.write_str("a newer proposal was asked for"),
@@ -420,6 +492,8 @@ struct Desk {
     /// dataset is.
     records: Option<ActorHandle>,
     dataset: PathBuf,
+    /// The runtime's keys and sign-in tokens. Set before the actor starts.
+    secrets: SecretSource,
     /// Who asks the models. `None` when nobody is to.
     suggestions: Option<SupervisedChild>,
     /// Who writes the datasets.
@@ -441,6 +515,13 @@ impl Desk {
     fn remember(&mut self, conversation: ConversationId, turn: TurnId, expect: Expect) {
         let checks = self.checks.entry(conversation).or_default();
         checks.insert(turn, expect);
+    }
+
+    /// Keeps a proposal until the person answers it.
+    fn opened(&mut self, conversation: ConversationId, open: Open) {
+        let Proposal { turn, expect, .. } = &open.proposal;
+        self.remember(conversation.clone(), turn.clone(), expect.clone());
+        self.open.insert(conversation, open);
     }
 
     /// Forgets a conversation whose session was deleted. Returns whoever
@@ -486,12 +567,8 @@ impl Coming {
 /// A proposal that was made.
 #[derive(Debug, Clone)]
 struct Open {
-    check: CheckId,
-    turn: TurnId,
     record: Arc<RunRecord>,
-    /// The name the model gave the case.
-    name: Option<String>,
-    expect: Expect,
+    proposal: Proposal,
 }
 
 /// A model proposed a check, or did not.
@@ -499,7 +576,7 @@ struct Open {
 struct Came {
     conversation: ConversationId,
     number: u64,
-    result: Result<(Open, Proposal), CasesError>,
+    result: Result<Open, CasesError>,
 }
 
 /// The turn a check was written for was read, or could not be.
@@ -522,6 +599,7 @@ struct Write {
     record: Arc<RunRecord>,
     name: Option<String>,
     expect: Checked,
+    earlier: Option<EarlierCalls>,
     dataset: PathBuf,
 }
 
@@ -544,6 +622,7 @@ struct Over {
     check: CheckId,
     /// The proposal that is over once the case is kept.
     proposal: Option<CheckId>,
+    record: Arc<RunRecord>,
     asker: OutboundEnvelope,
     kept: CaseKept,
 }
@@ -569,6 +648,7 @@ impl Cases {
         let mut desk = runtime.new_supervisor::<Desk>(SupervisionStrategy::OneForOne);
         desk.model.records = Some(records.clone());
         desk.model.dataset = config.dataset;
+        desk.model.secrets = ai.secret_source();
         handlers(&mut desk);
         // Before it starts, so that no deletion is missed.
         desk.handle().subscribe::<SessionDeleted>().await;
@@ -689,11 +769,12 @@ fn proposing(desk: &mut ManagedActor<Idle, Desk, Supervising>) {
         let (number, stop) = (coming.number, coming.stop.clone());
         let older = model.coming.insert(conversation.clone(), coming);
         let (records, suggestions) = (model.records.clone(), model.suggestions.clone());
+        let secrets = model.secrets.clone();
         let of = conversation.clone();
         actor.handle().tracker().spawn(async move {
             let result = match suggestions {
                 None => Err(CasesErrorKind::SuggestionsOff.into()),
-                Some(child) => propose(records, &child, of.clone(), turn, &stop).await,
+                Some(child) => propose(records, secrets, &child, of.clone(), turn, &stop).await,
             };
             me.send(Came {
                 conversation: of,
@@ -728,11 +809,10 @@ fn proposing(desk: &mut ManagedActor<Idle, Desk, Supervising>) {
             .get(&conversation)
             .is_some_and(|it| it.number == number);
         let coming = current.then(|| coming.remove(&conversation)).flatten();
-        let result = result.map(|(open, proposal)| {
+        let result = result.map(|open| {
+            let proposal = open.proposal.clone();
             if current {
-                let (turn, expect) = (open.turn.clone(), open.expect.clone());
-                actor.model.remember(conversation.clone(), turn, expect);
-                actor.model.open.insert(conversation.clone(), open);
+                actor.model.opened(conversation.clone(), open);
             }
             proposal
         });
@@ -752,30 +832,44 @@ fn proposing(desk: &mut ManagedActor<Idle, Desk, Supervising>) {
 /// The handlers that keep a case.
 fn keeping(desk: &mut ManagedActor<Idle, Desk, Supervising>) {
     desk.mutate_on::<KeepCheck>(|actor, ctx| {
-        let KeepCheck { check, dataset } = ctx.message().clone();
+        let KeepCheck {
+            check,
+            earlier,
+            dataset,
+        } = ctx.message().clone();
         let asker = ctx.reply_envelope();
         let model = &mut actor.model;
-        let open = model.open.iter().find(|(_, open)| open.check == check);
-        let write =
-            open.filter(|_| !model.keeping.contains_key(&check))
-                .map(|(conversation, open)| Write {
+        let open = model.open.iter();
+        let open = open
+            .filter(|_| !model.keeping.contains_key(&check))
+            .find(|(_, open)| open.proposal.check == check);
+        let refused = match open {
+            None => Some(CasesErrorKind::NotOpen),
+            Some((_, Open { proposal, .. }))
+                if earlier.is_none() && !proposal.carries.is_empty() =>
+            {
+                Some(CasesErrorKind::CarriesCalls(Box::new(proposal.clone())))
+            }
+            Some((conversation, Open { record, proposal })) => {
+                let write = Write {
                     conversation: conversation.clone(),
-                    turn: open.turn.clone(),
+                    turn: proposal.turn.clone(),
                     check: check.clone(),
-                    record: Arc::clone(&open.record),
-                    name: open.name.clone(),
-                    expect: Checked::Proposed(open.expect.clone()),
+                    record: Arc::clone(record),
+                    name: Some(proposal.name.clone()),
+                    expect: Checked::Proposed(proposal.expect.clone()),
+                    earlier,
                     dataset: dataset.unwrap_or_else(|| model.dataset.clone()),
-                });
-        let known = write.is_some();
-        if let Some(write) = write {
-            let of = write.conversation.clone();
-            model.keeping.insert(check.clone(), of);
-            have_written(actor, write, Some(check), asker.clone());
-        }
+                };
+                let of = write.conversation.clone();
+                model.keeping.insert(check.clone(), of);
+                have_written(actor, write, Some(check), asker.clone());
+                None
+            }
+        };
         Reply::pending(async move {
-            if !known {
-                refuse(&asker, CasesErrorKind::NotOpen.into()).await;
+            if let Some(why) = refused {
+                refuse(&asker, why.into()).await;
             }
         })
     });
@@ -820,17 +914,20 @@ fn keeping(desk: &mut ManagedActor<Idle, Desk, Supervising>) {
             Ok(StoredRecord { turn, record, .. }) => {
                 // The name the model proposed for this turn is kept.
                 let proposal = model.open.get(&asked.conversation);
-                let proposal = proposal.filter(|open| open.turn == turn);
+                let proposal = proposal
+                    .map(|open| &open.proposal)
+                    .filter(|proposal| proposal.turn == turn);
                 let write = Write {
                     conversation: asked.conversation,
                     turn,
                     check,
                     record,
-                    name: proposal.and_then(|open| open.name.clone()),
+                    name: proposal.map(|proposal| proposal.name.clone()),
                     expect: Checked::Written(asked.expect),
+                    earlier: asked.earlier,
                     dataset: asked.dataset.unwrap_or_else(|| model.dataset.clone()),
                 };
-                let proposal = proposal.map(|open| open.check.clone());
+                let proposal = proposal.map(|proposal| proposal.check.clone());
                 have_written(actor, write, proposal, asker.clone());
                 None
             }
@@ -850,22 +947,29 @@ fn keeping(desk: &mut ManagedActor<Idle, Desk, Supervising>) {
         let Over {
             check,
             proposal,
+            record,
             asker,
             kept,
         } = ctx.message().clone();
         let model = &mut actor.model;
         // Nothing is remembered of a session deleted since.
-        let known = model.keeping.remove(&check).is_some();
-        if let (true, Ok(kept)) = (known, &kept.result) {
-            let (of, turn) = (kept.conversation.clone(), kept.turn.clone());
-            if model
-                .open
-                .get(&of)
-                .is_some_and(|open| Some(&open.check) == proposal.as_ref())
-            {
-                model.open.remove(&of);
+        if let Some(of) = model.keeping.remove(&check) {
+            match &kept.result {
+                Ok(kept) => {
+                    let open = model.open.get(&of).map(|open| &open.proposal.check);
+                    if open.is_some() && open == proposal.as_ref() {
+                        model.open.remove(&of);
+                    }
+                    model.remember(of, kept.turn.clone(), kept.made.case.expect.clone());
+                }
+                Err(CasesError {
+                    kind: CasesErrorKind::CarriesCalls(proposal),
+                }) => {
+                    let proposal = Proposal::clone(proposal);
+                    model.opened(of, Open { record, proposal });
+                }
+                Err(_) => {}
             }
-            model.remember(of, turn, kept.made.case.expect.clone());
         }
         Reply::pending(async move { asker.send(kept).await })
     });
@@ -886,7 +990,7 @@ fn have_written(
     let writer = at_work(actor.model.writer.as_ref());
     let me = actor.handle().clone();
     actor.handle().tracker().spawn(async move {
-        let check = write.check.clone();
+        let (check, record) = (write.check.clone(), Arc::clone(&write.record));
         let kept = match writer {
             Ok(writer) => writer.ask(write).await.map_err(lost),
             Err(error) => Err(error),
@@ -894,6 +998,7 @@ fn have_written(
         me.send(Over {
             check,
             proposal,
+            record,
             asker,
             kept: kept.unwrap_or_else(|error| CaseKept { result: Err(error) }),
         })
@@ -922,14 +1027,18 @@ async fn read(
 /// Has a model propose the check for a turn, until `stop` is cancelled.
 async fn propose(
     records: Option<ActorHandle>,
+    secrets: SecretSource,
     suggestions: &SupervisedChild,
     conversation: ConversationId,
     turn: Option<TurnId>,
     stop: &CancellationToken,
-) -> Result<(Open, Proposal), CasesError> {
+) -> Result<Open, CasesError> {
     let StoredRecord { turn, record, .. } = read(records, conversation.clone(), turn).await?;
     // Said before a model is paid for it.
-    let made = Case::from_record(&record, CaseOptions::new()).map_err(CasesErrorKind::NoCase)?;
+    let options = CaseOptions::new()
+        .without_secrets(secrets.now().await)
+        .earlier_calls(EarlierCalls::Keep);
+    let mut made = Case::from_record(&record, options).map_err(CasesErrorKind::NoCase)?;
     let suggest = Suggest::of(conversation, &record).map_err(CasesErrorKind::NoCase)?;
     if stop.is_cancelled() {
         return Err(CasesErrorKind::Skipped.into());
@@ -954,24 +1063,12 @@ async fn propose(
         SuggestionOutcome::Skipped => return Err(CasesErrorKind::Skipped.into()),
         SuggestionOutcome::Failed(error) => return Err(CasesErrorKind::NoCheck(error).into()),
     };
-    let check = CheckId::new();
-    let name = id.filter(|id| !id.is_empty());
-    let proposal = Proposal {
-        check: check.clone(),
-        turn: turn.clone(),
-        name: name.clone().unwrap_or(made.case.id),
-        failures: expect.failures(&Observed::of(&record)),
-        expect: expect.clone(),
-        usage,
-    };
-    let open = Open {
-        check,
-        turn,
-        record,
-        name,
-        expect,
-    };
-    Ok((open, proposal))
+    made.case.expect = expect;
+    if let Some(name) = id.filter(|id| !id.is_empty()) {
+        made.case.id = name;
+    }
+    let proposal = Proposal::of(CheckId::new(), turn, &record, made, usage);
+    Ok(Open { record, proposal })
 }
 
 /// Writes cases to datasets, one after the other: a case is added to what
@@ -1008,9 +1105,13 @@ fn keep(write: Write, secrets: Secrets) -> Result<Kept, CasesError> {
         record,
         name,
         expect,
+        earlier,
         dataset,
     } = write;
-    Case::from_record(&record, CaseOptions::new()).map_err(CasesErrorKind::NoCase)?;
+    let mut options = CaseOptions::new()
+        .without_secrets(secrets.clone())
+        .earlier_calls(earlier.unwrap_or(EarlierCalls::Keep));
+    Case::from_record(&record, options.clone()).map_err(CasesErrorKind::NoCase)?;
     let expect = match expect {
         Checked::Proposed(expect) => expect,
         // Before it is read: what is wrong with a check is said with the
@@ -1023,11 +1124,15 @@ fn keep(write: Write, secrets: Secrets) -> Result<Kept, CasesError> {
             Expect::from_json(&written).map_err(CasesErrorKind::BadCheck)?
         }
     };
-    let mut options = CaseOptions::new().checking(expect).without_secrets(secrets);
+    options = options.checking(expect);
     if let Some(name) = name {
         options = options.named(name);
     }
     let made = Case::from_record(&record, options).map_err(CasesErrorKind::BadCheck)?;
+    if earlier.is_none() && made.earlier_calls > 0 {
+        let proposal = Proposal::of(check, turn, &record, made, Usage::default());
+        return Err(CasesErrorKind::CarriesCalls(Box::new(proposal)).into());
+    }
     // A second check for the same turn is a second case, not a clash: it
     // is kept under the same name with a number after it.
     let case = Dataset::keep(&dataset, &made, TakenId::Number).map_err(|why| {
