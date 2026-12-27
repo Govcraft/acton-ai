@@ -35,7 +35,8 @@ use super::{
 };
 use crate::audit::TurnAuditOutcome;
 use crate::checkpoint::CheckpointSink;
-use crate::conversation::TurnSettled;
+use crate::config::tool::Asker;
+use crate::conversation::{Adding, Addition, AnythingToAdd, TurnSettled};
 use crate::error::ActonAIError;
 use crate::introspection::AdmissionState;
 use crate::messages::{CancelTurn, TurnLifecycle, TurnOutcome, Usage};
@@ -55,6 +56,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::watch;
 use tracing::Instrument;
+
+/// How long a turn waits to hear what the person has said meanwhile. An
+/// actor that has nothing says so, so this runs out only for one that is
+/// busy or was not made to answer.
+const ANSWER_WAIT: Duration = Duration::from_secs(1);
 
 /// Something a message hands over rather than shares.
 ///
@@ -628,6 +634,12 @@ struct Reported {
     report: Parcel<Report>,
 }
 
+/// Nobody answered the question of step `step` in time, or could.
+#[acton_message]
+struct NothingAdded {
+    step: u64,
+}
+
 /// The pause of step `step` is over.
 #[acton_message]
 struct Rested {
@@ -675,6 +687,8 @@ enum Stage {
     Running(Box<TurnMachine>),
     /// Waiting before a request is sent again.
     Resting(Box<TurnMachine>, Box<TurnDriver>),
+    /// Waiting a moment to hear what the person has said meanwhile.
+    Asking(Box<TurnMachine>, Box<TurnDriver>),
     /// Waiting for one of the tool calls to report.
     Calling(Box<TurnMachine>, Box<TurnDriver>),
     Closing,
@@ -687,6 +701,7 @@ impl Stage {
             Self::Preparing => "preparing",
             Self::Running(_) => "running",
             Self::Resting(..) => "resting",
+            Self::Asking(..) => "asking",
             Self::Calling(..) => "calling",
             Self::Closing => "closing",
         }
@@ -727,6 +742,8 @@ struct Run {
     /// Numbers each step, so a report from one that was cut short is ignored.
     step: u64,
     pending: Option<Pending>,
+    /// How many times the turn has asked whether there is anything to add.
+    asks: u64,
     /// The tool calls being made, and how many there have been.
     calls: Vec<OpenCall>,
     called: u64,
@@ -830,6 +847,17 @@ fn configure(turn: &mut ManagedActor<Idle, Turn, Supervising>, assignment: Optio
     turn.mutate_on_sync::<Rested>(|actor, ctx| {
         if awaits(actor, ctx.message().step) {
             rested(actor);
+        }
+    });
+    turn.mutate_on_sync::<Adding>(|actor, ctx| {
+        let adding = ctx.message();
+        if is_asking(actor, adding) {
+            heard(actor, sendable(&adding.messages));
+        }
+    });
+    turn.mutate_on_sync::<NothingAdded>(|actor, ctx| {
+        if awaits(actor, ctx.message().step) {
+            heard(actor, Vec::new());
         }
     });
     turn.mutate_on_sync::<ToolCallAdmitted>(|actor, ctx| {
@@ -980,6 +1008,7 @@ fn begin(
         totals: Totals::default(),
         step: 0,
         pending: None,
+        asks: 0,
         calls: Vec::new(),
         called: 0,
         running: 0,
@@ -1090,6 +1119,7 @@ fn reported(actor: &mut ManagedActor<Started, Turn, Supervising>, report: Report
             match done {
                 Done::Event(event) => advance(actor, machine, driver, *event),
                 Done::Rest(delay) => rest(actor, machine, driver, delay),
+                Done::Ask(asker) => ask(actor, machine, driver, &asker),
                 Done::Call(position, step) => call(actor, machine, driver, position, *step),
                 Done::Nothing => run.stage = Stage::Calling(machine, driver),
             }
@@ -1180,6 +1210,87 @@ fn rested(actor: &mut ManagedActor<Started, Turn, Supervising>) {
     run.pending = None;
     if let Stage::Resting(machine, driver) = std::mem::replace(&mut run.stage, Stage::Closing) {
         advance(actor, machine, driver, Event::BackoffElapsed);
+    }
+}
+
+/// Asks whether the person has said anything meanwhile, and gives the answer
+/// a moment to come.
+///
+/// The wait is a stage of the turn with a timer, like a rest, so a cancel is
+/// heard at once.
+fn ask(
+    actor: &mut ManagedActor<Started, Turn, Supervising>,
+    machine: Box<TurnMachine>,
+    driver: Box<TurnDriver>,
+    asker: &Asker,
+) {
+    let turn = actor.handle().clone();
+    let Some(run) = actor.model.run.as_mut() else {
+        return;
+    };
+    run.stage = Stage::Asking(machine, driver);
+    run.step += 1;
+    run.asks += 1;
+    let nothing = NothingAdded { step: run.step };
+    let timer = turn.send_after(nothing.clone(), ANSWER_WAIT);
+    run.pending = Some(Pending::Pause(timer));
+
+    let question = AnythingToAdd::new(run.identity.audit.turn_id.clone(), run.asks);
+    let asker = asker.current();
+    // Off the mailbox: the asker may be slow to take a message.
+    turn.clone().tracker().spawn(async move {
+        let asked = match &asker {
+            Some(asker) => {
+                let question_to = turn.create_envelope(Some(asker.reply_address()));
+                question_to.try_send(question).await.is_ok()
+            }
+            None => false,
+        };
+        if !asked {
+            turn.send(nothing).await;
+        }
+    });
+}
+
+/// Whether the turn is waiting for this answer, and not for a later one.
+fn is_asking(actor: &ManagedActor<Started, Turn, Supervising>, adding: &Adding) -> bool {
+    actor.model.run.as_ref().is_some_and(|run| {
+        matches!(run.stage, Stage::Asking(..))
+            && run.asks == adding.ask
+            && run.identity.audit.turn_id == adding.turn_id
+            && !run.is_closing()
+    })
+}
+
+/// The messages up to the first with a picture no provider can be sent. In
+/// the turn it would fail every request from there on. Left where it is, it
+/// is refused with the reason when it is sent as a message of its own.
+fn sendable(messages: &[Addition]) -> Vec<Addition> {
+    messages
+        .iter()
+        .take_while(|message| {
+            let mut images = message.content.images();
+            images.all(|image| image.validate().is_ok())
+        })
+        .cloned()
+        .collect()
+}
+
+/// Goes on with what the person said, if anything.
+fn heard(actor: &mut ManagedActor<Started, Turn, Supervising>, messages: Vec<Addition>) {
+    let Some(run) = actor.model.run.as_mut() else {
+        return;
+    };
+    if !messages.is_empty() {
+        // They have spoken. What they said no to may be asked about again,
+        // as after any message: "all right, do it" has to work.
+        run.refusals = TurnRefusals::default();
+    }
+    if let Some(Pending::Pause(timer)) = run.pending.take() {
+        timer.cancel();
+    }
+    if let Stage::Asking(machine, driver) = std::mem::replace(&mut run.stage, Stage::Closing) {
+        advance(actor, machine, driver, Event::Heard(messages));
     }
 }
 

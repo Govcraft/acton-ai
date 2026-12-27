@@ -519,7 +519,14 @@ async fn a_price_the_program_set_stays() {
     assert_eq!(price.shown, "set by the program");
     for ai in [&own_price, &own_cap] {
         let (listener, mut hears) = hear_limits(ai).await;
-        let changed = ai.change_settings(a_price_of(4.0)).await.expect("answered");
+        // Both prices go up: a lower one waits for its word under a cap.
+        let mut dearer = a_price_of(4.0);
+        dearer.changes.push(acton_ai::config::SettingChange::set(
+            ["providers", "claude", "pricing", "output_per_mtok"],
+            20.0,
+        ));
+        dearer.changes.remove(1);
+        let changed = ai.change_settings(dearer).await.expect("answered");
         assert!(
             matches!(changed, SettingsOutcome::Changed { .. }),
             "{changed:?}"
@@ -532,6 +539,50 @@ async fn a_price_the_program_set_stays() {
     assert_eq!(own_cap.pricing().get("claude"), started.get("claude"));
     own_price.shutdown().await.expect("clean shutdown");
     own_cap.shutdown().await.expect("clean shutdown");
+}
+
+/// The cap is the program's and in no file. A lower price in the
+/// configuration still makes the same use count for less against it from
+/// the next start, so it waits for the person's word like any other.
+#[tokio::test]
+async fn a_lower_price_under_the_programs_own_cap_waits_for_its_word() {
+    use acton_ai::config::{Caller, ChangeSettings, SettingsOutcome};
+    let server = MockServer::start(vec![]).await;
+    let toml = toml_with_budget(&server, "");
+    for (cap, waits) in [
+        (Budget::usd(5.0), true),
+        (Budget::for_provider("claude", 5.0), true),
+        (Budget::for_provider_tokens("claude", 1_000), false),
+    ] {
+        let ai = ActonAI::builder()
+            .app_name("budget-own-cap")
+            .apply_config(acton_ai::config::from_str(&toml).expect("it parses"))
+            .expect("it applies")
+            .budget(cap)
+            .launch()
+            .await
+            .expect("launch");
+        let list = ai.list_settings().await.expect("listed");
+        let price = list.get("providers.claude.pricing").expect("in the list");
+        assert_eq!(price.loosens, waits);
+        let cheaper = a_price_of(0.5);
+        let asked = ai.change_settings(cheaper.clone()).await.expect("answered");
+        let SettingsOutcome::Held { word, means, .. } = asked else {
+            assert!(!waits, "{asked:?}");
+            ai.shutdown().await.expect("clean shutdown");
+            continue;
+        };
+        assert!(waits, "a cap in tokens is not counted in dollars");
+        assert_eq!(word, "0.5/0");
+        assert!(means[0].contains("counts for less"), "{means:?}");
+        // A program has nobody to type a word, and is refused.
+        let refused = ai
+            .change_settings(ChangeSettings::saved(cheaper.changes, Caller::Program))
+            .await
+            .expect("answered");
+        assert!(matches!(refused, SettingsOutcome::Refused { .. }));
+        ai.shutdown().await.expect("clean shutdown");
+    }
 }
 
 /// A provider that the program priced can be counted, although the

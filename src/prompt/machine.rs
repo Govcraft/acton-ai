@@ -16,6 +16,9 @@
 //!
 //! Several calls can be running in `RunningTools`: see [`ToolRound`].
 //!
+//! A turn that can be added to also passes through `Asking` between closing
+//! a round and starting the next: see [`TurnMachine::pause`].
+//!
 //! `Saving` sits between any two of these when the turn is checkpointed: the
 //! next transition waits until the record of this one is stored.
 //!
@@ -33,10 +36,11 @@ use crate::checkpoint::{
     resolve_pending_call, FinalAnswer, PendingCallAction, PendingCallState, PendingRound,
     PendingToolCall, RoundProgress,
 };
+use crate::conversation::{AddedMessage, Addition};
 use crate::error::{ActonAIError, ProviderAttempt};
 use crate::extract::{repairs_exhausted_error, AnswerSpec, Capture, MAX_VALIDATION_REPAIRS};
-use crate::memory::{CompactionRecord, ContextWindow};
-use crate::messages::{Message, MessageRole, StopReason, ToolCall, ToolChoice, Usage};
+use crate::memory::{is_request, CompactionRecord, ContextWindow};
+use crate::messages::{ContentPart, Message, MessageRole, StopReason, ToolCall, ToolChoice, Usage};
 use crate::stream::{CollectedResponse, ExecutedToolCall};
 use crate::tools::builtins::{
     inject_context_state, mark_unchanged_plan, sent_before, EDIT_FILE_TOOL,
@@ -44,7 +48,7 @@ use crate::tools::builtins::{
 };
 use crate::tools::plan::{plan_from_tool_result, Plan, UPDATE_PLAN_TOOL};
 use crate::types::CorrelationId;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
 /// How many tool calls of one round may run at the same time.
@@ -85,6 +89,9 @@ pub(super) struct TurnConfig {
     /// Whether to say what the turn's tool work leaves for a history, as
     /// [`Notice::Kept`].
     pub(super) keeps_rounds: bool,
+    /// Whether there is anyone to ask, between two rounds, what the person
+    /// has said meanwhile.
+    pub(super) can_be_added_to: bool,
 }
 
 /// Where the turn starts: a fresh prompt, or an earlier attempt's progress.
@@ -236,6 +243,8 @@ pub(super) enum Event {
         outcome: ToolOutcome,
         executed: ExecutedToolCall,
     },
+    /// What the person has said meanwhile, often nothing.
+    Heard(Vec<Addition>),
     /// Progress is stored.
     Saved,
     /// Progress could not be stored.
@@ -301,6 +310,8 @@ pub(super) enum Notice {
     /// Something the turn's tool work leaves for a history. Only from a
     /// turn that was asked to keep its rounds.
     Kept(Kept),
+    /// What the person said is in the turn now.
+    TookIn(Vec<AddedMessage>),
     /// The turn is repeating itself, and the model was told so.
     Repeating {
         /// Rounds in a row that repeated an earlier one.
@@ -348,6 +359,8 @@ pub(super) enum Command {
         /// the tool as it runs and to nothing else.
         sent_before: Option<usize>,
     },
+    /// Ask what the person has said since the turn began.
+    AskForMessages,
     /// Store progress, so an interrupted turn resumes from here.
     SaveProgress(Box<RoundProgress>),
     /// Store the finished turn.
@@ -423,7 +436,10 @@ enum AfterSave {
     NextCall(ToolRound),
     /// Run the call at this position, just marked as started.
     RunCall(ToolRound, usize),
-    BeginRound,
+    /// A round is over: hear what the person has said, then go on.
+    Pause,
+    /// The person's words are stored: say so, then go on.
+    TookIn(Vec<AddedMessage>),
     Finish(Box<Completion>),
 }
 
@@ -436,6 +452,7 @@ enum Phase {
     AwaitingModel(Walk),
     BackingOff(Walk),
     RunningTools(ToolRound),
+    Asking,
     Saving(AfterSave),
     Finished,
 }
@@ -449,6 +466,7 @@ impl Phase {
             Self::AwaitingModel(_) => "awaiting_model",
             Self::BackingOff(_) => "backing_off",
             Self::RunningTools(_) => "running_tools",
+            Self::Asking => "asking",
             Self::Saving(_) => "saving",
             Self::Finished => "finished",
         }
@@ -464,6 +482,9 @@ pub(super) struct TurnMachine {
     /// What the user asked, which trimming the history must not lose. The
     /// loop adds user messages of its own, so the newest is not always it.
     request: Option<Message>,
+    /// What the user said while the turn ran, which trimming must not lose
+    /// either.
+    added: Vec<Message>,
     /// Rounds begun, which is what `max_rounds` bounds.
     rounds: usize,
     /// Requests sent, retries and summaries included.
@@ -480,6 +501,9 @@ pub(super) struct TurnMachine {
     nudged: bool,
     /// Answers rejected by validation so far.
     repairs: usize,
+    /// The providers, by their place in the chain, whose model refused a
+    /// message from the user right after tool results.
+    wants_roles_in_turn: BTreeSet<usize>,
     /// Whether the rounds are still changing anything.
     progress: Progress,
     /// Replies in a row that said nothing and asked for nothing.
@@ -501,6 +525,7 @@ impl TurnMachine {
                 .rfind(|message| message.role == MessageRole::User)
                 .cloned(),
             messages: seed.messages,
+            added: Vec::new(),
             rounds: seed.rounds_completed,
             dispatches: 0,
             executed: seed.tool_calls,
@@ -512,6 +537,7 @@ impl TurnMachine {
             force_structured,
             nudged: false,
             repairs: 0,
+            wants_roles_in_turn: BTreeSet::new(),
         }
     }
 
@@ -560,6 +586,7 @@ impl TurnMachine {
                     executed,
                 },
             ) => self.tool_finished(round, position, &outcome, executed),
+            (Phase::Asking, Event::Heard(additions)) => self.take_in(additions),
             (Phase::Saving(next), Event::Saved) => self.resume(next),
             (Phase::Saving(_), Event::SaveFailed(error)) => Step::fail(error),
             (phase, _) => Step::fail(ActonAIError::prompt_failed(format!(
@@ -594,6 +621,7 @@ impl TurnMachine {
         let mut notices = Vec::new();
         if let Some((messages, record)) = pass.compacted {
             self.messages = messages;
+            self.put_back_what_was_added();
             notices.push(Notice::Compacted(record.outcome));
             notices.extend(self.kept(|| Kept::Summarized));
             self.compactions.push(record);
@@ -637,7 +665,9 @@ impl TurnMachine {
         if estimated <= window.available_tokens() {
             return None;
         }
-        let (fitted, given_up) = window.fit_turn_reporting(&self.messages, self.request.as_ref());
+        let (fitted, given_up) = window
+            .less(self.added_tokens(window))
+            .fit_turn_reporting(&self.messages, self.request.as_ref());
         let notice = Notice::Trimmed {
             tokens_before: estimated,
             tokens_available: window.available_tokens(),
@@ -653,6 +683,7 @@ impl TurnMachine {
             "history exceeded the context window; truncated to fit"
         );
         self.messages = fitted;
+        self.put_back_what_was_added();
         Some(notice)
     }
 
@@ -667,9 +698,27 @@ impl TurnMachine {
                 if candidate > 0
                     && window.estimate_total_tokens(&self.messages) > window.available_tokens() =>
             {
-                window.fit_turn(&self.messages, self.request.as_ref())
+                let mut fitted = window
+                    .less(self.added_tokens(window))
+                    .fit_turn(&self.messages, self.request.as_ref());
+                put_back(&mut fitted, self.request.as_ref(), &self.added);
+                fitted
             }
             _ => self.messages.clone(),
+        }
+    }
+
+    /// What the user said while the turn ran, in tokens of `window`.
+    fn added_tokens(&self, window: &ContextWindow) -> usize {
+        window.estimate_total_tokens(&self.added)
+    }
+
+    /// Puts what the user said while the turn ran back into a history that
+    /// was made shorter and lost it.
+    fn put_back_what_was_added(&mut self) {
+        if let Some(at) = put_back(&mut self.messages, self.request.as_ref(), &self.added) {
+            // They are one message now, which is what must not be lost.
+            self.request = self.messages.get(at).cloned();
         }
     }
 
@@ -692,11 +741,22 @@ impl TurnMachine {
         Step::perform(Command::Admit { candidate })
     }
 
+    /// The messages to send the provider at `candidate`, in an order of
+    /// roles it takes.
+    fn messages_to_send(&self, candidate: usize) -> Vec<Message> {
+        let messages = self.messages_for(candidate);
+        if self.wants_roles_in_turn.contains(&candidate) {
+            answering_tools_first(messages)
+        } else {
+            messages
+        }
+    }
+
     fn dispatch(&mut self, walk: Walk) -> Step {
         // Counted here so a turn refused by its budget reports only the
         // requests that went out.
         self.dispatches += 1;
-        let messages = self.messages_for(walk.candidate);
+        let messages = self.messages_to_send(walk.candidate);
         // The reply gets what this prompt leaves of the window. Early in a
         // session that is the provider's whole limit; beside a full history
         // it is the share the window keeps for it.
@@ -769,6 +829,19 @@ impl TurnMachine {
         self.usage += result.usage;
 
         if result.stop_reason == StopReason::Error {
+            // Sent once more with the roles in turn, and so for the rest of
+            // the turn. The history itself stays as it was said.
+            if result.user_after_tools_refused
+                && speaks_right_after_tools(&self.messages)
+                && self.wants_roles_in_turn.insert(walk.candidate)
+            {
+                tracing::info!(
+                    provider = %self.provider(walk.candidate),
+                    "the model takes no message right after tool results; \
+                     sending an answer to them in between"
+                );
+                return self.dispatch(walk);
+            }
             return self.round_failed(
                 walk,
                 result.transient_error,
@@ -1177,7 +1250,41 @@ impl TurnMachine {
         };
         self.messages.push(asked);
         self.messages.extend(answers);
-        self.save_then(AfterSave::BeginRound).after(notices)
+        self.save_then(AfterSave::Pause).after(notices)
+    }
+
+    /// Between two rounds: asks what the person has said meanwhile, when
+    /// there is anyone to ask and a request will follow to carry it.
+    fn pause(&mut self) -> Step {
+        let goes_on = acton_ai_core::next_round(self.rounds, self.config.max_rounds).is_some();
+        if !(self.config.can_be_added_to && goes_on) {
+            return self.begin_round();
+        }
+        self.phase = Phase::Asking;
+        Step::perform(Command::AskForMessages)
+    }
+
+    /// Adds what the person said to the turn, after the results of the
+    /// round that just closed.
+    ///
+    /// The person has spoken, so the count of rounds that repeat starts
+    /// again: they may well have asked for the same call. The limit on
+    /// rounds does not, since it is there to end a run.
+    fn take_in(&mut self, additions: Vec<Addition>) -> Step {
+        if additions.is_empty() {
+            return self.begin_round();
+        }
+        let added: Vec<AddedMessage> = additions
+            .into_iter()
+            .map(|addition| AddedMessage::new(addition.id, addition.content))
+            .collect();
+        for message in &added {
+            let said = Message::user(message.content.clone());
+            self.messages.push(said.clone());
+            self.added.push(said);
+        }
+        self.progress = Progress::new(self.config.max_repeated_rounds);
+        self.save_then(AfterSave::TookIn(added))
     }
 
     /// What to say of the turn's tool work, when it is being kept.
@@ -1243,7 +1350,7 @@ impl TurnMachine {
         }
         let round = match &next {
             AfterSave::NextCall(round) | AfterSave::RunCall(round, _) => Some(round),
-            AfterSave::BeginRound | AfterSave::Finish(_) => None,
+            AfterSave::Pause | AfterSave::TookIn(_) | AfterSave::Finish(_) => None,
         };
         let progress = Box::new(self.progress(round));
         self.phase = Phase::Saving(next);
@@ -1254,7 +1361,8 @@ impl TurnMachine {
         match next {
             AfterSave::NextCall(round) => self.next_call(round),
             AfterSave::RunCall(round, position) => self.run_call(round, position),
-            AfterSave::BeginRound => self.begin_round(),
+            AfterSave::Pause => self.pause(),
+            AfterSave::TookIn(added) => self.begin_round().after(vec![Notice::TookIn(added)]),
             AfterSave::Finish(completion) => Step {
                 notices: Vec::new(),
                 next: Next::Finish(Ok(completion)),
@@ -1290,6 +1398,111 @@ impl TurnMachine {
     }
 }
 
+/// What the assistant is given to say between tool results and a message
+/// from the user, for a model whose template wants the roles in turn.
+const HEARD_THE_TOOLS: &str = "I have the results.";
+
+/// Whether the user speaks right after a tool's result anywhere in
+/// `messages`.
+fn speaks_right_after_tools(messages: &[Message]) -> bool {
+    messages
+        .windows(2)
+        .any(|pair| pair[0].role == MessageRole::Tool && pair[1].role == MessageRole::User)
+}
+
+/// The same messages, with the assistant answering tool results before the
+/// user speaks.
+///
+/// The user's words are never put into a tool's result instead: a model is
+/// told not to take instructions from there.
+fn answering_tools_first(messages: Vec<Message>) -> Vec<Message> {
+    let mut in_turn: Vec<Message> = Vec::with_capacity(messages.len() + 1);
+    for message in messages {
+        let after_tools = in_turn
+            .last()
+            .is_some_and(|last| last.role == MessageRole::Tool);
+        if after_tools && message.role == MessageRole::User {
+            in_turn.push(Message::assistant(HEARD_THE_TOOLS));
+        }
+        in_turn.push(message);
+    }
+    in_turn
+}
+
+/// Puts each of `added` that `messages` no longer holds back into it, at the
+/// end of the message that holds `request`. Returns where that is, when
+/// there was anything to put back.
+///
+/// A history is shortened from the middle: what goes is what lies between
+/// the request and the newest rounds. So the end of the request is where a
+/// message from in between still stands in order. It joins that message,
+/// because two user messages in a row are one to most providers.
+fn put_back(
+    messages: &mut [Message],
+    request: Option<&Message>,
+    added: &[Message],
+) -> Option<usize> {
+    let held = |said: &Message| {
+        messages.iter().any(|message| {
+            message == said || (message.role == MessageRole::User && joined(message, said))
+        })
+    };
+    let lost: Vec<&Message> = added.iter().filter(|said| !held(said)).collect();
+    if lost.is_empty() {
+        return None;
+    }
+    let at = request
+        .and_then(|request| {
+            messages
+                .iter()
+                .rposition(|message| is_request(message, request))
+        })
+        .or_else(|| {
+            messages
+                .iter()
+                .position(|message| message.role == MessageRole::User)
+        })?;
+    let content = &mut messages[at].content;
+    for said in lost {
+        let mut apart = APART;
+        for part in said.content.parts() {
+            match part {
+                ContentPart::Text(text) => {
+                    content.push_text(format!("{apart}{text}"));
+                    apart = "";
+                }
+                ContentPart::Image(image) => content.push_image(image.clone()),
+                _ => {}
+            }
+        }
+    }
+    Some(at)
+}
+
+/// What stands between a message and one that was joined to it.
+const APART: &str = "\n\n";
+
+/// Whether `said` was joined to `message` by [`put_back`] before: all its
+/// words are there as paragraphs of their own, and its pictures too.
+///
+/// Its words inside a sentence don't count. A person who says "stop" has not
+/// said it already because the request is about a stopped clock.
+fn joined(message: &Message, said: &Message) -> bool {
+    let words = said.text();
+    let pictures = |of: &Message| -> Vec<_> { of.content.images().cloned().collect() };
+    let held = pictures(message);
+    if !pictures(said).iter().all(|picture| held.contains(picture)) {
+        return false;
+    }
+    let text = message.text();
+    words.trim().is_empty()
+        || text.match_indices(words.as_ref()).any(|(at, _)| {
+            let (before, after) = (&text[..at], &text[at + words.len()..]);
+            (before.is_empty() || before.ends_with(APART))
+                && (after.is_empty() || after.starts_with(APART))
+        })
+}
+
 /// Whether a provider wants this reasoning back after the turn as well.
 fn kept_for_the_chat(state: &acton_llm::ReasoningState) -> bool {
     state.kept == acton_llm::ReasoningKept::Chat
@@ -1315,6 +1528,7 @@ mod tests {
             compacts: false,
             checkpointed: false,
             keeps_rounds: false,
+            can_be_added_to: false,
         }
     }
 
@@ -1350,6 +1564,7 @@ mod tests {
                 transient_error: None,
                 failure_reason: None,
                 sign_in_required: false,
+                user_after_tools_refused: false,
                 reasoning_state: None,
             },
         }
@@ -1533,6 +1748,145 @@ mod tests {
         assert_eq!(completion.response.token_count, 2);
         assert_eq!(completion.response.usage.input_tokens, 10);
         assert_eq!(machine.dispatches(), 1);
+    }
+
+    /// Runs one round that calls `look`, and returns the step after it.
+    fn look_once(machine: &mut TurnMachine, id: &str) -> Step {
+        let look = call(id, "look");
+        machine.step(round("", StopReason::ToolUse, vec![look.clone()]));
+        machine.step(ran(0, &look, json!("x".repeat(400))))
+    }
+
+    fn saying(text: &str) -> Addition {
+        Addition::new(crate::types::MessageId::new(), text)
+    }
+
+    #[test]
+    fn what_was_added_is_stored_before_anyone_is_told_and_told_before_it_is_sent() {
+        let mut machine = start(TurnConfig {
+            can_be_added_to: true,
+            checkpointed: true,
+            ..config()
+        });
+        admit(&mut machine);
+        let look = call("1", "look");
+        machine.step(round("", StopReason::ToolUse, vec![look.clone()]));
+        machine.step(Event::Saved);
+        machine.step(Event::Saved);
+        machine.step(ran(0, &look, json!("a")));
+        // The result is stored, then the round.
+        machine.step(Event::Saved);
+        let step = machine.step(Event::Saved);
+        assert!(matches!(command(step), Command::AskForMessages));
+
+        let step = machine.step(Event::Heard(vec![saying("use tabs")]));
+        assert!(step.notices.is_empty(), "{:?}", step.notices);
+        let Command::SaveProgress(progress) = command(step) else {
+            panic!("it is stored first");
+        };
+        assert_eq!(progress.messages.last(), Some(&Message::user("use tabs")));
+
+        let step = machine.step(Event::Saved);
+        assert!(matches!(&step.notices[..], [Notice::TookIn(added)] if added.len() == 1));
+        assert!(matches!(command(step), Command::Admit { .. }));
+        assert_eq!(admit(&mut machine).last(), Some(&Message::user("use tabs")));
+    }
+
+    #[test]
+    fn what_was_added_outlives_the_rounds_around_it_when_the_history_is_cut() {
+        use crate::memory::ContextWindowConfig;
+        let mut config = TurnConfig {
+            can_be_added_to: true,
+            max_rounds: 50,
+            ..config()
+        };
+        config.window = Some(ContextWindow::new(ContextWindowConfig {
+            max_tokens: 700,
+            reserved_for_response: 100,
+            ..ContextWindowConfig::default()
+        }));
+        let mut machine = start(config);
+        let mut sent = admit(&mut machine);
+        for id in 0..12 {
+            let step = look_once(&mut machine, &id.to_string());
+            assert!(matches!(command(step), Command::AskForMessages));
+            let said = match id {
+                1 => vec![saying("use tabs")],
+                3 => vec![saying("and no emoji")],
+                _ => Vec::new(),
+            };
+            machine.step(Event::Heard(said));
+            sent = admit(&mut machine);
+        }
+        assert!(sent.len() < 12, "the history was cut: {}", sent.len());
+        let from_the_user: Vec<String> = sent
+            .iter()
+            .filter(|message| message.role == MessageRole::User)
+            .map(|message| message.text().into_owned())
+            .collect();
+        assert_eq!(from_the_user, ["question\n\nuse tabs\n\nand no emoji"]);
+    }
+
+    #[test]
+    fn a_model_that_wants_the_roles_in_turn_is_asked_again_once() {
+        let refused = || {
+            let mut event = failed(Some("roles must alternate"));
+            if let Event::RoundEnded { result, .. } = &mut event {
+                result.user_after_tools_refused = true;
+            }
+            event
+        };
+        let mut machine = start(TurnConfig {
+            can_be_added_to: true,
+            ..config()
+        });
+        admit(&mut machine);
+        look_once(&mut machine, "1");
+        machine.step(Event::Heard(vec![saying("use tabs")]));
+        let as_said = admit(&mut machine);
+
+        let Command::Dispatch { messages, .. } = command(machine.step(refused())) else {
+            panic!("it is sent again at once");
+        };
+        assert_eq!(messages.len(), as_said.len() + 1);
+        let last_three: Vec<MessageRole> = messages[messages.len() - 3..]
+            .iter()
+            .map(|m| m.role)
+            .collect();
+        assert_eq!(
+            last_three,
+            [MessageRole::Tool, MessageRole::Assistant, MessageRole::User]
+        );
+        assert_eq!(machine.messages, as_said, "the history is as it was said");
+
+        // Refused again, it is a failure like any other.
+        let step = machine.step(refused());
+        assert!(matches!(command(step), Command::BackOff(_)));
+    }
+
+    #[test]
+    fn a_person_who_speaks_starts_the_count_of_repeated_rounds_again() {
+        let mut machine = start(TurnConfig {
+            can_be_added_to: true,
+            max_rounds: 50,
+            max_repeated_rounds: 2,
+            ..config()
+        });
+        admit(&mut machine);
+        for round in 0..6 {
+            let step = look_once(&mut machine, "same");
+            assert!(matches!(command(step), Command::AskForMessages), "{round}");
+            machine.step(Event::Heard(vec![saying("once more")]));
+            admit(&mut machine);
+        }
+        // Left alone, the same call is stopped as before.
+        look_once(&mut machine, "same");
+        machine.step(Event::Heard(Vec::new()));
+        admit(&mut machine);
+        look_once(&mut machine, "same");
+        machine.step(Event::Heard(Vec::new()));
+        admit(&mut machine);
+        assert!(failure(look_once(&mut machine, "same")).contains("same"));
     }
 
     /// What a step says of the turn's tool work.
@@ -2612,5 +2966,34 @@ mod tests {
         assert!(error.contains("while admitting"), "{error}");
         let error = failure(machine.step(Event::Started));
         assert!(error.contains("while finished"), "{error}");
+    }
+
+    #[test]
+    fn a_short_correction_is_put_back_though_its_letters_are_in_the_request() {
+        let request = Message::user("Why does the clock stop?\n\nLook at src/clock.rs.");
+        let mut messages = vec![request.clone()];
+        let added = [Message::user("stop"), Message::user("no tabs")];
+
+        let at = put_back(&mut messages, Some(&request), &added);
+
+        assert_eq!(at, Some(0));
+        let whole = "Why does the clock stop?\n\nLook at src/clock.rs.\n\nstop\n\nno tabs";
+        assert_eq!(messages[0].text(), whole);
+        // Once there, they are not put back a second time.
+        assert_eq!(put_back(&mut messages, Some(&request), &added), None);
+    }
+
+    #[test]
+    fn a_picture_is_put_back_once() {
+        let request = Message::user("Draw it");
+        let picture = acton_llm::Image::from_base64("image/png", "iVBORw0KGgo=");
+        let added = [Message::user(
+            crate::messages::Content::new().image(picture),
+        )];
+        let mut messages = vec![request.clone()];
+
+        assert_eq!(put_back(&mut messages, Some(&request), &added), Some(0));
+        assert_eq!(messages[0].content.images().count(), 1);
+        assert_eq!(put_back(&mut messages, Some(&request), &added), None);
     }
 }

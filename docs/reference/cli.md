@@ -402,6 +402,25 @@ When another provider took over part of a turn, the line names it and its own se
 
 In a record the setup is `meta.setup`: the `id`, the `provider` it is for, and `parts`, which holds the short values as they are and a digest of each long one, so two records show which part differs. `meta.failover_setups` lists the same for every other provider that was asked. `run-job --record` writes both too.
 
+### Say something while the model works
+
+You don't have to wait for the answer, or stop it, to correct the model. Type your message and press Enter while it works:
+
+```text
+  ✓ bash  cargo test                                                    12s
+● Two tests fail. I'll start with the parser.
+› leave the parser alone, it is being rewritten
+● Understood. I'll look at the other one.
+```
+
+- **It goes in at the next step**: when the tool calls that are running have returned, and before the next request to the model. The message is printed there, and stays in the conversation at that place.
+- **Until then it waits** under the answer, and the up arrow takes it back to change or drop it. If the model finishes first, it is sent as your next message.
+- **Several messages** go in together, in the order you wrote them. A `!` or `/` command waits for the end of the turn, and so does what you wrote after it.
+- **After a failure** nothing is sent by itself. Messages that already went in stay in the conversation, and `/retry` goes on from there.
+- **`/case` and `/again`** can't use a turn that heard you while it worked: another run would hear it at another point. They say so.
+
+The line prompt, which a terminal gets when `TERM` is `dumb` or `ACTON_AI_CHAT_UI=classic` is set, takes no input while the model works.
+
 ### Run a command yourself
 
 In the interactive chat, start a line with `!` to run a shell command yourself, without going through the model:
@@ -417,7 +436,7 @@ The input box changes its mark and colour while it holds a command, and the stat
 - **The model reads it with your next message.** The command, what it printed and how it ended join the conversation as a note from you, and the chat says so under the output. No request is made for it. The model is given the start and the end of the output without colour codes: up to about 10,000 characters, and less when the model's context window is small, so that one command takes no more than a sixteenth of it. Don't run a command that prints a secret you would not send to the model, or use `/clear` before your next message. The note is saved with the session, so a resumed chat still holds it, and `/history` lists it as `command`, apart from your questions.
 - **Output shows as it arrives**, in the colours the command prints. On Linux and macOS the command writes to a terminal of its own, so `git`, `ls` and `cargo` colour their output as they do for you. Nothing else the command sends that terminal reaches yours. On Windows the output comes through a pipe, and most programs don't colour it.
 - **Esc or Ctrl+C stops it**, with everything it started. A failed command shows its exit code.
-- **While the model is working**, Enter queues the command like a message, and it runs when the turn ends. Press Esc first to run it now.
+- **While the model is working**, Enter queues the command, and it runs when the turn ends. Press Esc first to run it now.
 - **Each command starts in the workspace.** A `cd` or `export` lasts for its own line: write `!cd docs && ls`.
 - **Nothing can be typed to the command.** A program that asks for a password, or opens an editor or a pager, has no keyboard here. One that takes over the whole screen, such as `vim` or `less`, is stopped with a message. Pagers are turned off for the command (`PAGER=cat`, and the same for `git`, `man` and `systemd`), so `!git log` prints. In sh, bash, zsh and fish this is set after the shell's startup files have run, so an `export PAGER=less` in `~/.zshenv` does not bring the pager back; the shell is handed your line in the variable `ACTON_AI_COMMAND`, removes that variable, and runs the line as typed. Run interactive programs in a terminal of their own.
 - **A pasted line break doesn't run a command.** When the text and the line break arrive together, the command stays in the box until you press Enter.
@@ -491,6 +510,8 @@ A switch is between `[providers.NAME]` entries. To use another model of the same
 **Loosening safety.** Three changes let the model do more: approval to `auto`, the sandbox `off`, and a spend cap that is raised or removed. Each one says what it means and waits for you to type its word and press Enter. Pasted text does not count, and anything else leaves the setting as it was. The model cannot make any of these changes.
 
 **Five that count from the next chat.** `/settings records 256` sets the most the [turn records](#what-a-turn-took) of every chat may take together, and the records of the runs `/again` made, in MB each (`cli.record_chat_max_mb`; `0` is no limit). `/settings suggestions off` stops the chat asking the model for the check `/case` proposes (`cli.suggestions`). `/settings notify off` stops the chat [calling you back](#being-called-back) (`cli.notify`). `/settings date off` leaves today's date out of the instructions the model is sent (`defaults.date_in_prompt`; on in a chat when nothing sets it). `/settings releases off` stops offering the model `latest_release` (`web_search.latest_release`). None of them changes a chat that is already open.
+
+**A cap on one provider.** `cap` holds the whole run. `/settings provider-cap 5` sets the most a run may spend on the chat's provider, in dollars, and `none` takes it away. It is kept as `[budget.providers]` under the provider's name, both caps can hold at once, and like `cap` it needs prices and asks for its word when it goes up.
 
 **A cap in tokens.** `token-cap` is the most tokens a run may use on the chat's provider, kept as `[budget.provider_tokens]` under the provider's name. It is the cap for a provider paid for by plan, which has no prices for a spend cap to count. `/settings token-cap 2,000,000` sets it and `/settings token-cap none` takes it away. Raising it or taking it away asks for the word, like the spend cap. It cannot be taken away while the configuration has a spend cap in dollars and the provider has no prices, because the next chat would refuse to start.
 

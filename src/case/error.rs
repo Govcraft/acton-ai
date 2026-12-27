@@ -56,6 +56,10 @@ pub enum CaseErrorKind {
     },
     /// The case has an earlier conversation and no input to go on with.
     HistoryWithoutInput,
+    /// The person said something to the model while the turn ran. A case is
+    /// one message and what the answer to it must be, and in another run
+    /// the model would be at another point when it hears the rest.
+    SaidWhileItRan,
     /// The dataset holds no case.
     NoCases,
     /// The dataset's file cannot be read.
@@ -118,6 +122,10 @@ impl fmt::Display for CaseErrorKind {
             Self::IdTaken { id } => write!(f, "the id '{id}' is used twice"),
             Self::HistoryWithoutInput => f.write_str(
                 "a case with history needs an input, the message the conversation goes on with",
+            ),
+            Self::SaidWhileItRan => f.write_str(
+                "a message was sent to the model while it worked, and in another run the model \
+                 would hear it at another point",
             ),
             Self::NoCases => f.write_str("it has no cases"),
             Self::NotRead { why } | Self::NotWritten { why } => f.write_str(why),

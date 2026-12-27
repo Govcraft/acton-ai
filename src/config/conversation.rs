@@ -504,6 +504,7 @@ mod tests {
                 this_run: &BTreeSet::new(),
                 by_program: &BTreeSet::new(),
                 caps_live: false,
+                capped_by_program: &BTreeSet::new(),
                 priced_by_program: &BTreeSet::new(),
                 limits_live: LimitsLive::default(),
                 refuses_by_default: false,
