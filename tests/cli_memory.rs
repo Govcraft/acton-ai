@@ -564,3 +564,75 @@ async fn a_copy_with_a_config_of_its_own_joins_the_shared_memory_and_brings_its_
     let text = b"The copy knew this";
     assert!(still.windows(text.len()).any(|bytes| bytes == text));
 }
+
+/// A key of the person's, for a provider that is not the one in use.
+const KEY: &str = "sk-made-up-0123456789abcdef";
+
+/// Everything the file of facts and the database's own files beside it hold.
+fn on_disk(fixture: &Fixture) -> String {
+    let files = std::fs::read_dir(fixture.root.path()).unwrap();
+    files
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().contains("project-memory.db"))
+        .map(|path| String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_is_taken_out_of_a_fact_whoever_saves_it() {
+    let server = MockServer::start(vec![
+        Round::tool_call(
+            "call_1",
+            "memory_save",
+            json!({ "content": format!("CI signs with {KEY} on Linux") }),
+        ),
+        Round::text("Noted."),
+    ])
+    .await;
+    let hosted = format!(
+        "[providers.hosted]\ntype = \"openai-compatible\"\nmodel = \"m\"\n\
+         base_url = \"https://api.example.com/v1\"\napi_key = \"{KEY}\""
+    );
+    let fixture = Fixture::new(&server, &hosted);
+    let api = fixture.directory("work/api", true);
+
+    let output = fixture
+        .invoke(&api, &["memory", "add", &format!("Deploy with {KEY}")])
+        .await;
+    assert!(output.status.success(), "{output:?}");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("saved as [redacted]"), "{said}");
+    let id = handle(&fixture.facts(&api).await[0]);
+    fixture
+        .run(&api, &["memory", "edit", &id, &format!("Ship with {KEY}")])
+        .await;
+    fixture
+        .run(&api, &["--approval", "auto", "chat", "-m", "Remember it."])
+        .await;
+
+    let facts = fixture.facts(&api).await;
+    let read: Vec<_> = facts.iter().map(|fact| &fact["content"]).collect();
+    assert_eq!(
+        read,
+        ["Ship with [redacted]", "CI signs with [redacted] on Linux"]
+    );
+    let log = fixture.run(&api, &["memory", "log"]).await;
+    assert!(log.contains("Deploy with [redacted]"), "{log}");
+    let kept = on_disk(&fixture);
+    assert!(kept.contains("Ship with"), "the file was read");
+    assert!(!kept.contains(KEY), "the key is in the file");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fact_is_not_saved_when_the_keys_cannot_be_read() {
+    let server = MockServer::start(Vec::new()).await;
+    let fixture = Fixture::new(&server, "[providers.other]\ntype = 7");
+    let api = fixture.directory("work/api", true);
+
+    let refused = fixture.invoke(&api, &["memory", "add", "A fact"]).await;
+    assert!(!refused.status.success());
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(said.contains("nothing was saved"), "{said}");
+    // Reading what is there writes nothing, so it needs no keys.
+    assert!(fixture.facts(&api).await.is_empty());
+}

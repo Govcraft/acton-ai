@@ -290,7 +290,7 @@ fn is_hidden(name: &OsStr) -> bool {
 
 /// Whether a tool marked this directory as a cache, as Cargo does with every
 /// `target`. Build output outside a repository has no `.gitignore` to say so.
-fn has_cache_tag(directory: &Path) -> bool {
+pub(crate) fn has_cache_tag(directory: &Path) -> bool {
     use std::io::Read;
 
     let mut start = [0; CACHE_TAG.len()];
