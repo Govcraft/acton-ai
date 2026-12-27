@@ -2848,6 +2848,48 @@ mod tests {
         );
     }
 
+    /// A turn taken up again sends the model the text it was given, not the
+    /// JSON of the result behind it.
+    #[test]
+    fn a_result_told_in_words_is_stored_in_those_words() {
+        let pending = |id: &str| PendingToolCall {
+            call: call(id, "write"),
+            state: PendingCallState::Pending,
+        };
+        let interrupted = ToolRound::interrupted(
+            CorrelationId::new(),
+            PendingRound {
+                assistant_text: String::new(),
+                calls: vec![pending("1"), pending("2")],
+            },
+        );
+        let mut machine = TurnMachine::new(
+            TurnConfig {
+                checkpointed: true,
+                ..config()
+            },
+            TurnSeed {
+                rounds_completed: 1,
+                interrupted: Some(interrupted),
+                ..seed()
+            },
+        );
+        machine.step(Event::Started);
+        machine.step(Event::Saved);
+
+        let states = ledger(machine.step(Event::ToolFinished {
+            position: 0,
+            outcome: ToolOutcome::InWords("They said no.".to_string()),
+            executed: ExecutedToolCall::success("1", "write", json!({}), json!({"changed": false})),
+        }));
+        assert_eq!(
+            states.expect("the round is still open")[0],
+            PendingCallState::Completed {
+                result: "They said no.".to_string()
+            }
+        );
+    }
+
     /// A turn whose `read` calls may overlap, with one round of `calls` asked
     /// for. Returns the first step of that round.
     #[track_caller]

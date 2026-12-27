@@ -166,7 +166,7 @@ impl RoundHost {
         let answer = tool_call::delegate(&driver.runtime.inner.turns, *step).await?;
         match answer {
             Answer::Finished { outcome, .. } => {
-                let admitted = matches!(outcome, ToolOutcome::Ran(_));
+                let admitted = !matches!(outcome, ToolOutcome::Refused(_));
                 Ok((
                     crate::tools::output::tool_message(proposal.id, &outcome.as_tool_result()),
                     admitted,

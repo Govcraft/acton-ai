@@ -312,6 +312,7 @@ mod tests {
             started_at: "2026-12-25T00:00:00Z".to_string(),
             duration_ms: 1,
             result: ToolResult::Ok(json!(null)),
+            in_words: None,
             agent: None,
             delegated_by: None,
         }
