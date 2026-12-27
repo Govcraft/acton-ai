@@ -327,6 +327,7 @@ mod tests {
             metadata: None,
             project: project.map(str::to_string),
             title: None,
+            set_aside: None,
         }
     }
 

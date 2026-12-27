@@ -8,6 +8,7 @@ use crate::checkpoint::{
     decode_row, encode_record, CheckpointColumns, CheckpointRecord, CheckpointStatus,
 };
 use crate::clock::EventTime;
+use crate::memory::branch::{self, SetAside};
 use crate::memory::embeddings::{Embedding, Memory, ScoredMemory};
 use crate::memory::error::PersistenceError;
 use crate::memory::note::{self, Noted};
@@ -2094,6 +2095,10 @@ pub struct SessionInfo {
     /// showing. `None` for every session written before schema version 10.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Set for a chat that another one took the place of, when the person
+    /// went back to an earlier message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_aside: Option<SetAside>,
 }
 
 /// The longest title a session takes, in bytes of UTF-8.
@@ -2195,9 +2200,7 @@ pub async fn create_session_in(
     // A build from before schema version 8 puts its rule of one chat for a
     // project back when it opens the database. It goes before a project's
     // second chat is made.
-    work.execute(DROP_ONE_CHAT_PER_PROJECT, ())
-        .await
-        .map_err(failed)?;
+    allow_several_chats(&work).await?;
     let conv_id = create_conversation(&work, agent_id).await?;
     work.execute(
         "INSERT INTO sessions (name, conversation_id, agent_id, system_prompt, metadata, project)
@@ -2215,6 +2218,15 @@ pub async fn create_session_in(
     .map_err(failed)?;
     work.commit().await.map_err(failed)?;
     Ok(conv_id)
+}
+
+/// Drops the rule of one chat for a project that a build from before schema
+/// version 8 puts back.
+pub(super) async fn allow_several_chats(conn: &Connection) -> Result<(), PersistenceError> {
+    conn.execute(DROP_ONE_CHAT_PER_PROJECT, ())
+        .await
+        .map_err(failed("allow_several_chats"))?;
+    Ok(())
 }
 
 async fn create_session_of_no_project(
@@ -2288,9 +2300,7 @@ pub async fn session_settings(
         .await
         .map_err(failed(OPERATION))?;
     match rows.next().await.map_err(failed(OPERATION))? {
-        Some(row) => row
-            .get(0)
-            .map_err(|e| PersistenceError::deserialization_failed(e.to_string())),
+        Some(row) => Ok(branch::split(stored(&row)?).0),
         None => Ok(None),
     }
 }
@@ -2305,18 +2315,38 @@ pub async fn update_session_settings(
     name: &str,
     settings: Option<&str>,
 ) -> Result<(), PersistenceError> {
+    const OPERATION: &str = "update_session_settings";
+    let mut rows = conn
+        .query(
+            "SELECT settings FROM sessions WHERE name = ?1",
+            [name.to_string()],
+        )
+        .await
+        .map_err(failed(OPERATION))?;
+    let before = match rows.next().await.map_err(failed(OPERATION))? {
+        Some(row) => stored(&row)?,
+        None => None,
+    };
+    drop(rows);
+    let settings = branch::keeping_the_mark(before.as_deref(), settings);
     let changed = conn
         .execute(
             "UPDATE sessions SET settings = ?1 WHERE name = ?2",
-            libsql::params![settings.map(str::to_string), name.to_string()],
+            libsql::params![settings, name.to_string()],
         )
         .await
-        .map_err(failed("update_session_settings"))?;
+        .map_err(failed(OPERATION))?;
 
     if changed == 0 {
         return Err(PersistenceError::not_found("session", name));
     }
     Ok(())
+}
+
+/// The settings column of a row that has only that.
+fn stored(row: &libsql::Row) -> Result<Option<String>, PersistenceError> {
+    row.get(0)
+        .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))
 }
 
 /// Resolves a session by name.
@@ -2329,18 +2359,19 @@ pub async fn resolve_session(
             "SELECT s.name, s.conversation_id, s.agent_id, s.system_prompt,
                     s.created_at, s.last_active,
                     (SELECT COUNT(*) FROM messages WHERE conversation_id = s.conversation_id) as msg_count,
-                    s.metadata, s.project, s.title
+                    s.metadata, s.project, s.title, s.settings
              FROM sessions s WHERE s.name = ?1",
             [name.to_string()],
         )
         .await
         .map_err(failed("resolve_session"))?;
 
-    if let Some(row) = rows.next().await.map_err(failed("resolve_session"))? {
-        Ok(Some(parse_session_row(&row)?))
-    } else {
-        Ok(None)
-    }
+    let Some(row) = rows.next().await.map_err(failed("resolve_session"))? else {
+        return Ok(None);
+    };
+    let mut session = parse_session_row(&row)?;
+    settle(conn, std::slice::from_mut(&mut session)).await?;
+    Ok(Some(session))
 }
 
 /// A chat of a project, and whether this call made it.
@@ -2352,6 +2383,7 @@ pub struct ProjectSession {
     /// project already had a chat the caller could have.
     pub created: bool,
     /// The names of the project's other chats, the one used last first.
+    /// Chats that another one took the place of are left out.
     #[serde(default)]
     pub others: Vec<String>,
 }
@@ -2404,7 +2436,7 @@ pub async fn project_sessions(
             "SELECT s.name, s.conversation_id, s.agent_id, s.system_prompt,
                     s.created_at, s.last_active,
                     (SELECT COUNT(*) FROM messages WHERE conversation_id = s.conversation_id) as msg_count,
-                    s.metadata, s.project, s.title
+                    s.metadata, s.project, s.title, s.settings
              FROM sessions s WHERE s.project = ?1
              ORDER BY s.last_active DESC, s.created_at DESC, s.name",
             [project.to_string()],
@@ -2416,23 +2448,34 @@ pub async fn project_sessions(
     while let Some(row) = rows.next().await.map_err(failed(OPERATION))? {
         sessions.push(parse_session_row(&row)?);
     }
+    settle(conn, &mut sessions).await?;
     Ok(sessions)
 }
 
-/// The chat of `project` used last.
+/// The chat of `project` used last. A chat that another one took the place
+/// of is passed over.
 pub async fn resolve_project_session(
     conn: &Connection,
     project: &str,
 ) -> Result<Option<SessionInfo>, PersistenceError> {
-    Ok(project_sessions(conn, project).await?.into_iter().next())
+    let chats = project_sessions(conn, project).await?;
+    Ok(chats.into_iter().find(|chat| !is_folded(chat)))
+}
+
+/// Whether another chat took this one's place and nobody has used it since.
+fn is_folded(chat: &SessionInfo) -> bool {
+    chat.set_aside.as_ref().is_some_and(|mark| mark.folded)
 }
 
 /// The chat of a project the caller can have: the one used last that is
-/// not open elsewhere, with the names of the others.
+/// not open elsewhere, with the names of the others. A chat that another
+/// one took the place of is neither: a person who starts a second chat
+/// while the first is open would find themselves in its past.
 fn chat_to_have(
     mut chats: Vec<SessionInfo>,
     open_elsewhere: &[String],
 ) -> Option<(SessionInfo, Vec<String>)> {
+    chats.retain(|chat| !is_folded(chat));
     let at = chats
         .iter()
         .position(|chat| !open_elsewhere.contains(&chat.name))?;
@@ -2491,7 +2534,11 @@ pub async fn open_project_session(
     // Looked at again under the lock: another process may have created one
     // between the read above and the lock.
     let chats = project_sessions(&work, &request.project).await?;
-    let others: Vec<String> = chats.iter().map(|chat| chat.name.clone()).collect();
+    let others: Vec<String> = chats
+        .iter()
+        .filter(|chat| !is_folded(chat))
+        .map(|chat| chat.name.clone())
+        .collect();
     if let Some((session, others)) = chat_to_have(chats, &request.open_elsewhere) {
         work.commit().await.map_err(failed)?;
         return Ok(ProjectSession {
@@ -2511,9 +2558,7 @@ pub async fn open_project_session(
     // A build from before schema version 8 puts its rule of one chat for a
     // project back when it opens the database. It goes before a second
     // chat is made.
-    work.execute(DROP_ONE_CHAT_PER_PROJECT, ())
-        .await
-        .map_err(failed)?;
+    allow_several_chats(&work).await?;
     let conversation_id = create_conversation(&work, &request.agent_id).await?;
     work.execute(
         "INSERT INTO sessions (name, conversation_id, agent_id, system_prompt, project)
@@ -2548,7 +2593,7 @@ pub async fn list_sessions(conn: &Connection) -> Result<Vec<SessionInfo>, Persis
             "SELECT s.name, s.conversation_id, s.agent_id, s.system_prompt,
                     s.created_at, s.last_active,
                     (SELECT COUNT(*) FROM messages WHERE conversation_id = s.conversation_id) as msg_count,
-                    s.metadata, s.project, s.title
+                    s.metadata, s.project, s.title, s.settings
              FROM sessions s ORDER BY s.last_active DESC",
             (),
         )
@@ -2559,6 +2604,7 @@ pub async fn list_sessions(conn: &Connection) -> Result<Vec<SessionInfo>, Persis
     while let Some(row) = rows.next().await.map_err(failed("list_sessions"))? {
         sessions.push(parse_session_row(&row)?);
     }
+    settle(conn, &mut sessions).await?;
     Ok(sessions)
 }
 
@@ -2592,6 +2638,10 @@ pub struct SessionSummary {
     /// What the person calls the session, when they have named it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Set for a chat that another one took the place of, when the person
+    /// went back to an earlier message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_aside: Option<SetAside>,
 }
 
 /// Lists all sessions, most recently active first, without their metadata,
@@ -2619,7 +2669,7 @@ pub async fn list_session_summaries(
                           WHERE m.conversation_id = s.conversation_id AND m.role = 'user'
                             AND NOT {}
                           ORDER BY m.rowid LIMIT 1),
-                        s.title
+                        s.title, s.settings
                  FROM sessions s ORDER BY s.last_active DESC",
                 note::is_a_note_in_sql("m.content")
             ),
@@ -2642,8 +2692,13 @@ pub async fn list_session_summaries(
             message_count: usize::try_from(count).unwrap_or_default(),
             opening: row.get(6).map_err(read)?,
             title: row.get(7).map_err(read)?,
+            set_aside: branch::split(row.get(8).map_err(read)?).1,
         });
     }
+    let marks = sessions
+        .iter_mut()
+        .map(|session| (session.set_aside.as_mut(), session.last_active.as_str()));
+    branch::settle(conn, marks).await?;
     // Few sessions hold messages and no question.
     for session in &mut sessions {
         if session.opening.is_none() && session.message_count > 0 {
@@ -2748,6 +2803,9 @@ fn parse_session_row(row: &libsql::Row) -> Result<SessionInfo, PersistenceError>
     let title: Option<String> = row
         .get(9)
         .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
+    let settings: Option<String> = row
+        .get(10)
+        .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
 
     Ok(SessionInfo {
         name,
@@ -2762,7 +2820,16 @@ fn parse_session_row(row: &libsql::Row) -> Result<SessionInfo, PersistenceError>
         metadata,
         project,
         title,
+        set_aside: branch::split(settings).1,
     })
+}
+
+/// Says of each chat that was set aside whether it still is.
+async fn settle(conn: &Connection, sessions: &mut [SessionInfo]) -> Result<(), PersistenceError> {
+    let marks = sessions
+        .iter_mut()
+        .map(|session| (session.set_aside.as_mut(), session.last_active.as_str()));
+    branch::settle(conn, marks).await
 }
 
 // =============================================================================
