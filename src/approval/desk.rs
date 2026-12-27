@@ -178,6 +178,10 @@ pub enum DecidedBy {
     /// Nobody was asked, because the call was too long for a person to
     /// read all of it. See [`too_long_to_ask`].
     TooLong,
+    /// The tool itself, which was to ask the person something and stopped
+    /// that by a rule of its own. No [`CallAnswered`] says this: a record of
+    /// the turn does.
+    Tool,
     /// A `[tool_policy]` rule. Such a call never reaches the desk, so no
     /// [`CallAnswered`] says this: a record of the turn does.
     Rule,
