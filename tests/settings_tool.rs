@@ -33,6 +33,17 @@ struct Card {
     next: Option<mpsc::UnboundedSender<SaidWithNo>>,
 }
 
+/// Asks a [`Card`] to answer once it has handed on all it received before.
+#[acton_message]
+struct HandedOn;
+
+#[acton_message]
+struct AllHandedOn;
+
+impl Request for HandedOn {
+    type Response = AllHandedOn;
+}
+
 struct Desk {
     ai: ActonAI,
     tool: StartedSettingsTool,
@@ -109,6 +120,10 @@ async fn desk_on(config: &str, with: impl FnOnce(SettingsTool) -> SettingsTool) 
         if let Some(next) = &actor.model.next {
             let _ = next.send(ctx.message().clone());
         }
+    });
+    card.mutate_on::<HandedOn>(|_, ctx| {
+        let reply = ctx.reply_envelope();
+        Reply::pending(async move { reply.send(AllHandedOn).await })
     });
     let card = card.start().await;
     let tool = with(SettingsTool::for_runtime(&ai).asker(card.clone()))
@@ -479,6 +494,8 @@ async fn words_for_the_next_message_come_back_cleaned() {
     desk.tool.proposals().send(no).await;
 
     let result = call.await.unwrap();
+    // Asked after the result, so what is there by its turn was sent before.
+    desk.card.ask(HandedOn).await.expect("it answers");
     let next = desk.next.try_recv().expect("it came before the result");
     assert_eq!(next.id, question.id);
     assert_eq!(next.words, "not with [redacted]");
