@@ -1,0 +1,962 @@
+//! The actor that runs one open chat.
+//!
+//! A front end sends it what the person does ([`Submit`], [`Stop`],
+//! [`Clear`], [`Close`] and the rest) and draws the [`View`] it publishes.
+//! Any number of front ends can do that at the same time. What happens is
+//! decided by the [`Rules`]; the actor carries their effects out.
+//!
+//! No handler waits for a model, a command or the store. Each of them
+//! answers with one more message.
+//!
+//! [`OpenSession`](super::sessions::OpenSession) starts one under the
+//! [`Sessions`](super::sessions::Sessions) of a runtime, which starts it
+//! again should it stop. It then takes the chat up from the last view: a
+//! turn that ran is stopped and kept with what it had written, and what was
+//! not saved is saved.
+
+use super::ledger::{Entry, Ledger, NotKept, Place};
+use super::note::Returned;
+use super::row::{Command, Printed, Question, RowId, What};
+use super::rules::{Effect, Event, Outcome, Refusal, Rules};
+use super::sessions::SessionOver;
+use super::view::View;
+use crate::conversation::{
+    Added, Addition, AnythingToAdd, Conversation, RoundStarted, StreamToken, ToolEnded,
+    ToolStarted, TurnEnded, TurnOptions, TurnSettled,
+};
+use crate::facade::ActonAI;
+use crate::input::Goes;
+use crate::memory::{CompactionRecord, ReleaseSession};
+use crate::messages::Message;
+use crate::prompt::BackgroundTurn;
+use crate::shell::{
+    command_in, note_of_a_lost, CommandEnded, CommandPrinted, Ending, OutputLine, OutputShown,
+    RanCommand, RunCommand, StopCommand,
+};
+use crate::types::{CommandId, ConversationId, MessageId, TurnId};
+use acton_reactive::prelude::*;
+use futures::future::BoxFuture;
+use runtime::sync::watch;
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How long closing a chat may take when nobody says: long enough for one
+/// save the store does not answer.
+pub const CLOSE_LIMIT: Duration =
+    Duration::from_secs(super::open::STORE_REPLY.as_secs().saturating_add(10));
+
+/// How often a view is published while the model writes, at most. Each one
+/// holds the whole answer so far, so one for every piece of a long answer
+/// would copy it over and over. Everything else is shown at once.
+const PACE: Duration = Duration::from_millis(40);
+
+/// To the session: the person sent something.
+///
+/// It is a question for the model, or in a chat whose person can run
+/// commands, a command that begins with [`MARK`](crate::shell::MARK). It
+/// waits in the queue while something else runs. **Send only what the
+/// person entered.** The answer is [`Submitted`].
+#[acton_message]
+pub struct Submit {
+    row: RowId,
+    said: Question,
+    goes: Goes,
+    printer: Option<Printer>,
+}
+
+impl Submit {
+    /// Sends `said`.
+    #[must_use]
+    pub fn new(said: Question) -> Self {
+        Self {
+            row: RowId::new(),
+            said,
+            goes: Goes::default(),
+            printer: None,
+        }
+    }
+
+    /// Lets it go when `goes` says, should a turn be running. A question
+    /// goes into that turn at its next pause unless this says otherwise, so
+    /// the model can change course without being stopped.
+    #[must_use]
+    pub const fn going(mut self, goes: Goes) -> Self {
+        self.goes = goes;
+        self
+    }
+
+    /// Shows what it prints, should it be a command, through `front_end`,
+    /// which is sent [`CommandStarted`](crate::shell::CommandStarted),
+    /// [`CommandPrinted`] and [`CommandEnded`] and sets the pace. `room` is
+    /// how many columns and rows there are. The command stops when that
+    /// actor does.
+    #[must_use]
+    pub fn printing_to(mut self, front_end: &ActorHandle, room: (u16, u16)) -> Self {
+        self.printer = Some(Printer {
+            to: front_end.clone(),
+            room,
+        });
+        self
+    }
+
+    /// Names it: the row it will be, in the queue and in the chat.
+    #[must_use]
+    pub const fn row(&self) -> &RowId {
+        &self.row
+    }
+}
+
+/// Where a command's output is shown.
+#[derive(Clone, Debug)]
+struct Printer {
+    to: ActorHandle,
+    room: (u16, u16),
+}
+
+/// Reply to [`Submit`].
+#[acton_message]
+pub struct Submitted {
+    /// The row that was named.
+    pub row: RowId,
+    /// Why it was not taken. `None` when it runs or waits.
+    pub refused: Option<Refusal>,
+}
+
+impl Request for Submit {
+    type Response = Submitted;
+}
+
+/// To the session: stop the turn or the command that will be this row.
+///
+/// It does nothing to a later one. The view shows that it stops.
+#[acton_message]
+pub struct Stop {
+    /// The row, as [`RunningTurn::row`](super::view::RunningTurn::row) or
+    /// [`RunningCommand::row`](super::view::RunningCommand::row) names it.
+    pub row: RowId,
+}
+
+/// To the session: the person wants a message back that waits, to change or
+/// drop it. Nothing happens when it does not wait any more.
+#[acton_message]
+pub struct TakeBack {
+    /// The message.
+    pub row: RowId,
+}
+
+/// To the session: send the next message that waits, although the answer
+/// before it failed.
+#[acton_message]
+pub struct SendNext;
+
+/// To the session: put the last question to the model again.
+/// [`View::retry`] says what that would be.
+#[acton_message]
+pub struct TryAgain;
+
+/// To the session: what waits stays where it is until [`Resume`].
+#[acton_message]
+pub struct Pause;
+
+/// To the session: what waits may go again.
+#[acton_message]
+pub struct Resume;
+
+/// To the session: begin again under the same name, with nothing said.
+///
+/// What was said before stays in the store. The answer is [`Cleared`].
+#[acton_message]
+pub struct Clear;
+
+/// Reply to [`Clear`].
+#[acton_message]
+pub struct Cleared {
+    /// Whether it was done. It is not while something runs, waits or is
+    /// being saved, or while the chat closes.
+    pub done: bool,
+}
+
+impl Request for Clear {
+    type Response = Cleared;
+}
+
+/// To the session: stop what runs, save what is not saved, and let go of the
+/// chat.
+///
+/// The answer is [`Closed`], once all of that is over. Ask with
+/// [`ask_with_timeout`](ActorHandle::ask_with_timeout) and more time than
+/// the limit it was given.
+#[acton_message]
+pub struct Close {
+    within: Duration,
+}
+
+impl Close {
+    /// Closes the chat within [`CLOSE_LIMIT`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::within(CLOSE_LIMIT)
+    }
+
+    /// Closes the chat after `limit` at the latest, also when something has
+    /// not come to its end by then.
+    #[must_use]
+    pub const fn within(limit: Duration) -> Self {
+        Self { within: limit }
+    }
+}
+
+impl Default for Close {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Reply to [`Close`].
+#[acton_message]
+pub struct Closed {
+    /// The chat as it was left. [`View::unsaved`] names what the store does
+    /// not have.
+    pub view: View,
+}
+
+impl Request for Close {
+    type Response = Closed;
+}
+
+/// Broadcast: the store has a turn of an open chat.
+#[acton_message]
+pub struct TurnSaved {
+    /// The conversation.
+    pub conversation: ConversationId,
+    /// The turn.
+    pub turn: TurnId,
+}
+
+/// Broadcast: a chat is not open any more.
+#[acton_message]
+pub struct SessionClosed {
+    /// The conversation.
+    pub conversation: ConversationId,
+}
+
+/// To itself: take the chat up, if nothing else has come yet.
+#[acton_message]
+struct Begin;
+
+/// From the turn an earlier run of this actor had started: it is over.
+#[acton_message]
+struct Interrupted {
+    turn: TurnId,
+}
+
+/// The conversation has heard of a command that is over.
+#[acton_message]
+struct CommandNoted {
+    row: RowId,
+    ran: Command,
+}
+
+/// The store answered, or did not.
+#[acton_message]
+struct SaveOver {
+    row: RowId,
+    result: Result<(), NotKept>,
+}
+
+/// To itself: what the model wrote since the last view may be shown.
+#[acton_message]
+struct ShowWriting;
+
+/// Closing has taken as long as it may.
+#[acton_message]
+struct CloseOverdue;
+
+/// What stays the same for as long as the chat is open, however often the
+/// actor starts.
+pub(super) struct Setup {
+    pub(super) ai: ActonAI,
+    pub(super) conversation: Conversation,
+    /// Runs the person's commands. `None` when they can run none.
+    pub(super) shell: Option<ActorHandle>,
+    /// `None` for a chat that is not saved.
+    pub(super) place: Option<Place>,
+    pub(super) sessions: ActorHandle,
+    /// The chat as it is shown, which is also where a new run of the actor
+    /// takes it up.
+    pub(super) view: watch::Sender<View>,
+    pub(super) carried: watch::Sender<Carried>,
+}
+
+impl fmt::Debug for Setup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Setup")
+            .field("conversation", self.conversation.id())
+            .field("place", &self.place)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a new run of the actor has to know besides the view.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Carried {
+    pub(super) ledger: Ledger,
+    /// The command that runs, as the shell knows it.
+    command: Option<CommandId>,
+}
+
+impl Carried {
+    pub(super) fn new(ledger: Ledger) -> Self {
+        Self {
+            ledger,
+            command: None,
+        }
+    }
+}
+
+/// One open chat. See the [module documentation](self).
+#[acton_actor]
+pub struct ChatSession {
+    setup: Option<Arc<Setup>>,
+    number: usize,
+    rules: Rules,
+    carried: Carried,
+    /// Whether this run of the actor has [taken the chat up](take_up).
+    taken_up: bool,
+    /// Where the output goes of commands that were sent and not started.
+    printers: HashMap<RowId, Printer>,
+    /// Work that answers with a message. The save has a place of its own,
+    /// because the next one replaces it.
+    saving: Option<BackgroundTurn>,
+    working: Option<BackgroundTurn>,
+    closing: Vec<OutboundEnvelope>,
+    overdue: Option<ScheduledSend>,
+    writing: Writing,
+}
+
+/// How far the view is behind what the model writes.
+#[derive(Debug, Default)]
+struct Writing {
+    /// [`ShowWriting`] is on its way. Until it comes, nothing is shown only
+    /// because the model wrote more.
+    paused: bool,
+    /// The model wrote something that no view has.
+    behind: bool,
+}
+
+type Chat = ManagedActor<Started, ChatSession>;
+type Told = BoxFuture<'static, ()>;
+
+/// What a handler still has to send, in order.
+#[derive(Default)]
+struct Doing(Vec<Told>);
+
+impl Doing {
+    fn then(&mut self, next: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.0.push(Box::pin(next));
+    }
+
+    fn all(self) -> Told {
+        if self.0.is_empty() {
+            return Reply::ready();
+        }
+        Reply::pending(async move {
+            for next in self.0 {
+                next.await;
+            }
+        })
+    }
+}
+
+/// What the person hears of what they sent.
+#[derive(Default)]
+struct Answer {
+    refused: Option<Refusal>,
+    not_cleared: bool,
+}
+
+/// `number` is what [`Sessions`](super::sessions::Sessions) tells the session
+/// by, however often it starts.
+pub(super) fn configure(
+    chat: &mut ManagedActor<Idle, ChatSession>,
+    setup: &Arc<Setup>,
+    number: usize,
+) {
+    chat.model.number = number;
+    let mut rules = Rules::resumed(setup.view.borrow().clone());
+    if setup.place.is_none() {
+        rules = rules.unstored();
+    }
+    if setup.shell.is_none() {
+        rules = rules.questions_only();
+    }
+    chat.model.rules = rules;
+    chat.model.carried = setup.carried.borrow().clone();
+    chat.model.setup = Some(Arc::clone(setup));
+
+    from_a_front_end(chat);
+    from_the_turn(chat);
+    from_the_rest(chat);
+
+    chat.after_start(|actor| {
+        let me = actor.handle().clone();
+        Reply::pending(async move { me.send(Begin).await })
+    });
+    // The next run of the actor goes on from the view.
+    chat.before_stop(|actor| {
+        if let Some(setup) = actor
+            .model
+            .setup
+            .as_ref()
+            .filter(|_| actor.model.writing.behind)
+        {
+            setup.view.send_replace(actor.model.rules.view());
+        }
+        Reply::ready()
+    });
+}
+
+fn from_a_front_end(chat: &mut ManagedActor<Idle, ChatSession>) {
+    chat.mutate_on::<Submit>(|actor, ctx| {
+        let Submit {
+            row,
+            said,
+            goes,
+            printer,
+        } = ctx.message().clone();
+        // Only a command prints anything.
+        let printer = printer.filter(|_| command_in(&said.text).is_some());
+        if let Some(printer) = printer {
+            actor.model.printers.insert(row.clone(), printer);
+        }
+        let submitted = |at| Event::Submitted {
+            row: row.clone(),
+            said,
+            goes,
+            at,
+        };
+        let (mut doing, heard) = apply(actor, submitted);
+        if heard.refused.is_some() {
+            actor.model.printers.remove(&row);
+        }
+        let (asker, refused) = (ctx.reply_envelope(), heard.refused);
+        doing.then(async move { asker.send(Submitted { row, refused }).await });
+        doing.all()
+    });
+    chat.mutate_on::<Stop>(|actor, ctx| {
+        let row = ctx.message().row.clone();
+        apply(actor, |_| Event::StopRequested { row }).0.all()
+    });
+    chat.mutate_on::<TakeBack>(|actor, ctx| {
+        let row = ctx.message().row.clone();
+        actor.model.printers.remove(&row);
+        apply(actor, |_| Event::TakenBack { row }).0.all()
+    });
+    chat.mutate_on::<SendNext>(|actor, _| apply(actor, |at| Event::NextSent { at }).0.all());
+    chat.mutate_on::<TryAgain>(|actor, _| {
+        let row = RowId::new();
+        apply(actor, |at| Event::Retried { row, at }).0.all()
+    });
+    chat.mutate_on::<Pause>(|actor, _| apply(actor, |_| Event::Paused).0.all());
+    chat.mutate_on::<Resume>(|actor, _| apply(actor, |at| Event::Resumed { at }).0.all());
+    chat.mutate_on::<Clear>(|actor, ctx| {
+        let (mut doing, heard) = apply(actor, |_| Event::ClearRequested);
+        let asker = ctx.reply_envelope();
+        let done = !heard.not_cleared;
+        doing.then(async move { asker.send(Cleared { done }).await });
+        doing.all()
+    });
+    chat.mutate_on::<Close>(|actor, ctx| {
+        actor.model.closing.push(ctx.reply_envelope());
+        if actor.model.overdue.is_none() {
+            let limit = ctx.message().within;
+            actor.model.overdue = Some(actor.handle().send_after(CloseOverdue, limit));
+        }
+        apply(actor, |_| Event::CloseRequested).0.all()
+    });
+    chat.mutate_on::<CloseOverdue>(|actor, _| apply(actor, |_| Event::CloseOverdue).0.all());
+}
+
+fn from_the_turn(chat: &mut ManagedActor<Idle, ChatSession>) {
+    chat.mutate_on::<RoundStarted>(|actor, ctx| {
+        let turn = ctx.message().turn_id.clone();
+        apply(actor, |_| Event::RoundStarted { turn }).0.all()
+    });
+    chat.mutate_on::<StreamToken>(|actor, ctx| {
+        let StreamToken { turn_id, text } = ctx.message().clone();
+        let wrote = Event::Wrote {
+            turn: turn_id,
+            text,
+        };
+        // Nothing has to be done about words. They are only shown.
+        actor.model.rules.apply(wrote);
+        if actor.model.writing.paused && !actor.model.begins_to_write() {
+            actor.model.writing.behind = true;
+        } else {
+            show_writing(actor);
+        }
+        Reply::ready()
+    });
+    chat.mutate_on::<ShowWriting>(|actor, _| {
+        actor.model.writing.paused = false;
+        if actor.model.writing.behind {
+            show_writing(actor);
+        }
+        Reply::ready()
+    });
+    chat.mutate_on::<ToolStarted>(|actor, ctx| {
+        let started = ctx.message().clone();
+        let started = |_| Event::ToolStarted {
+            turn: started.turn_id,
+            call: started.tool_call_id,
+            name: started.tool_name,
+            arguments: started.arguments,
+        };
+        apply(actor, started).0.all()
+    });
+    chat.mutate_on::<ToolEnded>(|actor, ctx| {
+        let ended = ctx.message().clone();
+        let mut returned = Returned::new(ended.success, ended.summary);
+        if let Some(output) = ended.output {
+            returned = returned.with_output(output);
+        }
+        let ended = |_| Event::ToolEnded {
+            turn: ended.turn_id,
+            call: ended.tool_call_id,
+            returned,
+            refused: ended.refused,
+        };
+        apply(actor, ended).0.all()
+    });
+    chat.mutate_on::<AnythingToAdd>(|actor, ctx| {
+        let asked = ctx.message();
+        let handed = actor.model.rules.hand_in(&asked.turn_id);
+        let answer = asked.answer(handed.into_iter().filter_map(|waiting| {
+            let said = Question::new(waiting.text).with_images(waiting.images);
+            Some(Addition::new(waiting.id.as_message()?, said.content()))
+        }));
+        publish(&mut actor.model);
+        let asker = ctx.reply_envelope();
+        Reply::pending(async move { asker.send(answer).await })
+    });
+    chat.mutate_on::<Added>(|actor, ctx| {
+        let Added { turn_id, messages } = ctx.message();
+        let ids: Vec<_> = messages.iter().map(|added| added.id.clone()).collect();
+        went_in(actor, turn_id, &ids);
+        publish(&mut actor.model);
+        Reply::ready()
+    });
+    chat.mutate_on::<TurnEnded>(|actor, ctx| {
+        let ended = ctx.message();
+        let (outcome, compactions) = match &ended.result {
+            Ok(response) => (
+                Outcome::answered(response.text.as_str()),
+                response.compactions.as_slice(),
+            ),
+            Err(error) if error.is_turn_cancelled() => (Outcome::stopped(), &[][..]),
+            Err(error) => (Outcome::failed(error.to_string()), &[][..]),
+        };
+        let mut doing = Doing::default();
+        // What an earlier message has said already does no harm.
+        went_in(actor, &ended.turn_id, &ended.added);
+        turn_over(actor, &ended.turn_id, outcome, compactions, &mut doing);
+        publish(&mut actor.model);
+        doing.all()
+    });
+    chat.mutate_on::<TurnSettled>(|actor, ctx| {
+        let turn = ctx.message().turn_id.clone();
+        apply(actor, |_| Event::TurnSettled { turn }).0.all()
+    });
+}
+
+fn from_the_rest(chat: &mut ManagedActor<Idle, ChatSession>) {
+    chat.mutate_on::<Begin>(|actor, _| take_up(actor).all());
+    chat.mutate_on::<Interrupted>(|actor, ctx| {
+        let turn = ctx.message().turn.clone();
+        let mut doing = Doing::default();
+        let added = actor.model.setup().conversation.ids_added_while_it_worked();
+        went_in(actor, &turn, &added);
+        turn_over(actor, &turn, Outcome::stopped(), &[], &mut doing);
+        doing
+            .0
+            .extend(apply(actor, |_| Event::TurnSettled { turn }).0 .0);
+        doing.all()
+    });
+    // A command nobody else shows. Its output is let through, so that the
+    // command does not wait for a reader.
+    chat.mutate_on::<CommandPrinted>(|_, ctx| {
+        let shell = ctx.reply_envelope();
+        let id = ctx.message().id.clone();
+        Reply::pending(async move { shell.send(OutputShown { id }).await })
+    });
+    chat.mutate_on::<CommandEnded>(|actor, ctx| {
+        let ended = ctx.message();
+        if actor.model.carried.command.as_ref() == Some(&ended.id) {
+            command_over(actor, ended);
+        }
+        Reply::ready()
+    });
+    chat.mutate_on::<CommandNoted>(|actor, ctx| {
+        let CommandNoted { row, ran } = ctx.message().clone();
+        let history = actor.model.setup().conversation.history();
+        actor.model.carried.command = None;
+        if actor.model.setup().place.is_some() {
+            let ledger = &mut actor.model.carried.ledger;
+            ledger.keep_command(row.clone(), &history);
+        }
+        apply(actor, |at| Event::CommandEnded { row, ran, at })
+            .0
+            .all()
+    });
+    chat.mutate_on::<SaveOver>(|actor, ctx| {
+        let SaveOver { row, result } = ctx.message().clone();
+        save_over(actor, row, result).all()
+    });
+}
+
+impl ChatSession {
+    /// What the actor was started with. It is there from the first message
+    /// on, because [`configure`] sets it.
+    fn setup(&self) -> Arc<Setup> {
+        self.setup.clone().expect("configure gives it its setup")
+    }
+
+    /// Whether the turn that runs is shown doing something else than
+    /// writing, and the model writes.
+    fn begins_to_write(&self) -> bool {
+        let shown = self.setup.as_ref().and_then(|setup| {
+            let view = setup.view.borrow();
+            view.turn.as_ref().map(|turn| turn.step)
+        });
+        shown != self.rules.step()
+    }
+}
+
+/// Shows the chat as it is now, and keeps what a new run of the actor would
+/// need.
+fn publish(model: &mut ChatSession) {
+    model.writing.behind = false;
+    if let Some(setup) = &model.setup {
+        setup.view.send_replace(model.rules.view());
+        setup.carried.send_replace(model.carried.clone());
+    }
+}
+
+/// Shows what the model has written, and nothing more of it for [`PACE`].
+fn show_writing(actor: &mut Chat) {
+    publish(&mut actor.model);
+    if !actor.model.writing.paused {
+        actor.model.writing.paused = true;
+        // It is not called off when the turn ends: it does nothing then.
+        drop(actor.handle().send_after(ShowWriting, PACE));
+    }
+}
+
+/// Takes the chat up where the view has it, once for each run of the actor:
+/// ends what an earlier run had going, and saves what is not saved.
+///
+/// [`Begin`] sees to it when nothing else comes. Somebody can be quicker,
+/// and what they begin must not be taken for the earlier run's.
+fn take_up(actor: &mut Chat) -> Doing {
+    if std::mem::replace(&mut actor.model.taken_up, true) {
+        return Doing::default();
+    }
+    let mut doing = interrupt(actor);
+    doing.0.extend(apply(actor, |_| Event::Started).0 .0);
+    doing
+}
+
+/// Lets the rules decide about what happened at this moment, and begins what
+/// has to be done about it.
+fn apply(
+    actor: &mut Chat,
+    event: impl FnOnce(crate::clock::EventTime) -> Event,
+) -> (Doing, Answer) {
+    let mut doing = take_up(actor);
+    let event = event(actor.model.setup().ai.now());
+    let effects = actor.model.rules.apply(event);
+    let answer = carry_out(actor, effects, &mut doing);
+    publish(&mut actor.model);
+    (doing, answer)
+}
+
+fn carry_out(actor: &mut Chat, effects: Vec<Effect>, doing: &mut Doing) -> Answer {
+    let mut answer = Answer::default();
+    let setup = actor.model.setup();
+    for effect in effects {
+        match effect {
+            Effect::Ask { turn, said, again } => ask(actor, turn, &said, again, doing),
+            Effect::CancelTurn { turn } => {
+                let ai = setup.ai.clone();
+                doing.then(async move { ai.cancel_turn(&turn).await });
+            }
+            Effect::RunCommand { row, command } => run(actor, &row, &command, doing),
+            Effect::StopCommand { .. } => stop_command(&actor.model, doing),
+            Effect::Save { row } => save(actor, row),
+            Effect::Clear => {
+                actor.model.carried.ledger.cleared();
+                let conversation = setup.conversation.clone();
+                doing.then(async move { conversation.clear().await });
+            }
+            Effect::Refused { because, .. } => answer.refused = Some(because),
+            Effect::NotCleared => answer.not_cleared = true,
+            Effect::Close => close(actor, doing),
+        }
+    }
+    answer
+}
+
+/// The turn has these messages now, and so has the conversation's history.
+fn went_in(actor: &mut Chat, turn: &TurnId, ids: &[MessageId]) {
+    let waiting = actor.model.rules.view().queue;
+    let rows = waiting
+        .waiting()
+        .iter()
+        .filter(|waiting| waiting.id.as_message().is_some_and(|id| ids.contains(&id)))
+        .map(|waiting| waiting.id.clone())
+        .collect();
+    let turn = turn.clone();
+    // Nothing has to be done about it.
+    actor.model.rules.apply(Event::WentIn { turn, rows });
+}
+
+/// Puts a question to the model.
+fn ask(actor: &mut Chat, turn: TurnId, said: &Question, again: bool, doing: &mut Doing) {
+    let setup = actor.model.setup();
+    let content = said.content();
+    let refused = content
+        .images()
+        .find_map(|image| image.validate().err())
+        .map(|error| error.to_string());
+    if let Some(why) = refused {
+        // The conversation would not take it, and would send no end.
+        turn_over(actor, &turn, Outcome::failed(why), &[], doing);
+        let settled = actor.model.rules.apply(Event::TurnSettled { turn });
+        carry_out(actor, settled, doing);
+        return;
+    }
+    let history = setup.conversation.history();
+    let question = Message::user(content.clone());
+    let mut options = TurnOptions::new()
+        .report_to(actor.handle())
+        .add_from(actor.handle())
+        .turn_id(turn);
+    let meanwhile = setup.conversation.added_while_it_worked();
+    let ledger = &mut actor.model.carried.ledger;
+    if ledger.asks(&history, &meanwhile, &question, again) {
+        options = options.again();
+    }
+    let conversation = setup.conversation.clone();
+    doing.then(async move {
+        if let Err(error) = conversation.start(content, options).await {
+            tracing::error!(%error, "a question that was checked was not taken");
+        }
+    });
+}
+
+/// The turn is over and has joined the history.
+fn turn_over(
+    actor: &mut Chat,
+    turn: &TurnId,
+    outcome: Outcome,
+    compactions: &[CompactionRecord],
+    doing: &mut Doing,
+) {
+    let setup = actor.model.setup();
+    let running = actor.model.rules.view().turn;
+    let Some(row) = running
+        .filter(|running| running.turn == *turn)
+        .map(|running| running.row)
+    else {
+        return;
+    };
+    let history = setup.conversation.history();
+    let meanwhile = setup.conversation.added_while_it_worked();
+    let ledger = &mut actor.model.carried.ledger;
+    let left = ledger.turn_over(&history, &meanwhile, compactions);
+    let effects = actor.model.rules.apply(Event::TurnEnded {
+        turn: turn.clone(),
+        outcome,
+        at: setup.ai.now(),
+    });
+    if setup.place.is_some() {
+        let view = actor.model.rules.view();
+        let note = view.rows.iter().rev().find_map(|held| match &held.what {
+            What::Answer(answer) if held.id == row => Some(answer.note(left.answered())),
+            _ => None,
+        });
+        if let Some(note) = note {
+            let ledger = &mut actor.model.carried.ledger;
+            ledger.keep_turn(row, turn.clone(), left, note);
+        }
+    }
+    carry_out(actor, effects, doing);
+}
+
+/// Runs a command as the person.
+fn run(actor: &mut Chat, row: &RowId, command: &str, doing: &mut Doing) {
+    let setup = actor.model.setup();
+    let me = actor.handle().clone();
+    let run = match actor.model.printers.remove(row) {
+        Some(Printer { to, room }) => RunCommand::new(command, &to)
+            .owned_by(&me)
+            .room(room.0, room.1),
+        None => RunCommand::new(command, &me),
+    };
+    let window = setup.ai.context_window();
+    let run = run.window(
+        window
+            .as_ref()
+            .map(crate::memory::ContextWindow::available_tokens),
+    );
+    actor.model.carried.command = Some(run.id().clone());
+    if let Some(shell) = setup.shell.clone() {
+        doing.then(async move { shell.send(run).await });
+    }
+}
+
+fn stop_command(model: &ChatSession, doing: &mut Doing) {
+    let shell = model.setup().shell.clone();
+    if let (Some(shell), Some(id)) = (shell, model.carried.command.clone()) {
+        doing.then(async move { shell.send(StopCommand { id }).await });
+    }
+}
+
+/// The command is over. The conversation hears of it first, and the row and
+/// the save come once it has.
+fn command_over(actor: &mut Chat, ended: &CommandEnded) {
+    let printed = ended
+        .note
+        .as_deref()
+        .and_then(RanCommand::read)
+        .map(|ran| ran.printed)
+        .unwrap_or_default();
+    let printed = Printed::default().followed_by(printed.lines().map(OutputLine::plain));
+    let mut ran = Command::new(ended.command.as_str(), printed, ended.ending.clone());
+    ran.left_out = ended.shared.left_out;
+    note_command(actor, ran, ended.note.clone());
+}
+
+fn note_command(actor: &mut Chat, ran: Command, note: Option<String>) {
+    let Some(running) = actor.model.rules.view().command else {
+        return;
+    };
+    let conversation = actor.model.setup().conversation.clone();
+    let noting = async move {
+        if let Some(note) = note {
+            conversation.note(note).await;
+            if let Err(error) = conversation.sync().await {
+                tracing::warn!(%error, "a command's note may be saved with a later turn");
+            }
+        }
+        CommandNoted {
+            row: running.row,
+            ran,
+        }
+    };
+    actor.model.working = Some(BackgroundTurn::start(actor.handle(), noting));
+}
+
+/// Ends what an earlier run of this actor had started. The answers to it
+/// went to that run.
+fn interrupt(actor: &mut Chat) -> Doing {
+    let mut doing = Doing::default();
+    let setup = actor.model.setup();
+    let view = actor.model.rules.view();
+    if let Some(running) = view.turn {
+        let (ai, conversation) = (setup.ai.clone(), setup.conversation.clone());
+        let ending = async move {
+            ai.cancel_turn(&running.turn).await;
+            // Answered once the turn has joined the history.
+            if let Err(error) = conversation.sync().await {
+                tracing::warn!(%error, "an interrupted turn has not ended yet");
+            }
+            Interrupted { turn: running.turn }
+        };
+        actor.model.working = Some(BackgroundTurn::start(actor.handle(), ending));
+    } else if let Some(running) = view.command {
+        stop_command(&actor.model, &mut doing);
+        let ran = Command::new(
+            running.command.as_ref(),
+            Printed::default(),
+            Ending::Stopped,
+        );
+        note_command(actor, ran, note_of_a_lost(&running.command));
+    }
+    doing
+}
+
+/// Asks the store to keep what this row is about.
+fn save(actor: &mut Chat, row: RowId) {
+    // Noted before it goes, so that a new run of the actor knows of it too.
+    let entry = actor.model.carried.ledger.sends(&row);
+    let place = actor.model.setup().place.clone();
+    let saving = async move {
+        let result = match (entry, place) {
+            (Some(entry), Some(place)) => Entry::save(entry, place).await,
+            _ => Ok(()),
+        };
+        SaveOver { row, result }
+    };
+    actor.model.saving = Some(BackgroundTurn::start(actor.handle(), saving));
+}
+
+fn save_over(actor: &mut Chat, row: RowId, result: Result<(), NotKept>) -> Doing {
+    let ledger = &mut actor.model.carried.ledger;
+    let why = match result {
+        Ok(()) => {
+            let turn = ledger.is_saved(&row);
+            let (mut doing, _) = apply(actor, |at| Event::Saved { row, at });
+            if let Some(turn) = turn {
+                let conversation = actor.model.setup().conversation.id().clone();
+                let broker = actor.broker().clone();
+                let saved = TurnSaved { conversation, turn };
+                doing
+                    .0
+                    .insert(0, Box::pin(async move { broker.broadcast(saved).await }));
+            }
+            return doing;
+        }
+        Err(NotKept::Refused(why)) => {
+            ledger.is_refused(&row);
+            why
+        }
+        Err(NotKept::Unanswered(why)) => why,
+    };
+    apply(actor, |at| Event::NotSaved { row, why, at }).0
+}
+
+/// Lets go of the chat: of the store's claim last, so that whoever opens it
+/// next finds it whole.
+fn close(actor: &mut Chat, doing: &mut Doing) {
+    let setup = actor.model.setup();
+    if let Some(overdue) = actor.model.overdue.take() {
+        overdue.cancel();
+    }
+    actor.model.saving = None;
+    actor.model.working = None;
+    let view = actor.model.rules.view();
+    let askers = std::mem::take(&mut actor.model.closing);
+    let conversation = setup.conversation.id().clone();
+    let broker = actor.broker().clone();
+    let number = actor.model.number;
+    doing.then(async move {
+        // First of all, so that whoever opens the chat next, or looks for its
+        // session, does not get this one.
+        let over = SessionOver {
+            conversation: conversation.clone(),
+            number,
+        };
+        setup.sessions.send(over).await;
+        if let Some(place) = &setup.place {
+            let name = place.session.clone();
+            place.store.send(ReleaseSession { name }).await;
+        }
+        broker.broadcast(SessionClosed { conversation }).await;
+        for asker in askers {
+            asker.send(Closed { view: view.clone() }).await;
+        }
+    });
+}

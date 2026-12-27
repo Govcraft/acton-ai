@@ -55,6 +55,7 @@ let conv = runtime.conversation()
 | Method | Description |
 |---|---|
 | `.system("prompt")` | Set the system prompt for all messages |
+| `.with_id(id)` | Go on under the ID of a conversation from before |
 | `.restore(messages)` | Restore history from a previous session |
 | `.restore_added(messages)` | Say what of that history was added to its last question while the model worked on it |
 | `.with_exit_tool()` | Enable the built-in exit detection tool |
@@ -410,15 +411,11 @@ if let Err(error) = &opened {
 }
 
 let mut saved = chat.saved();
-let conv = runtime
-    .conversation()
-    .restore(chat.history)
-    .restore_added(chat.added)
-    .build()
-    .await;
+let conv = chat.conversation(&runtime).build().await;
 ```
 
-- `chat.added` is what the person added to the last question while the model worked on it, when that question got no answer. With it the conversation knows the question when you send it again. It is read from the notes you [save with each turn](#save-what-a-turn-added), and is empty without them.
+- `chat.conversation(&runtime)` gives a builder for a conversation that goes on where the chat was left, with the chat's history and its ID. Records, events and kept files then name the same conversation each time the chat is opened. Add the system prompt and tools to it.
+- `chat.added` is what the person added to the last question while the model worked on it, when that question got no answer. The builder has it too, so the conversation knows the question when you send it again. It is read from the notes you [save with each turn](#save-what-a-turn-added), and is empty without them.
 - `chat.settings` holds what was chosen for this chat, `chat.passed_over` the project's chats that are open somewhere else, and `chat.unprotected` why nothing keeps a second program out, when nothing does.
 - `saved` goes on to [Save what a turn added](#save-what-a-turn-added). It knows how many messages the store holds, so a turn that is sent twice is saved once.
 - A chat you started without a session gets one later with `CreateSession::named(name, agent).for_conversation(conversation.id().clone())`. Then a chat in which nothing was said leaves nothing in the store, and turn records kept under the conversation's ID belong to the session. The store refuses an ID it already has.
@@ -447,6 +444,51 @@ for row in chat.rows(&store).await?.iter() {
 - A tool call that was refused says why in `tool.refused`, with the words the person gave.
 - The rows are data. How a stopped answer or a missing one is worded is up to you.
 - A front end that does not draw the whole chat again can show where it stopped: `session::row::last_exchange(&rows)` gives the last question with all that came after it, and how many questions and answers come before.
+
+### Let a session run the chat
+
+`session::sessions` and `session::chat` put the pieces above together. A session is an actor that owns one open chat: it asks the model, keeps a queue of what the person sends meanwhile, runs their `!` commands, saves each turn, and publishes the chat as a `View` each time it changes. Your front end sends it what the person does and draws the view.
+
+```rust
+use acton_ai::session::chat::{Submit, CLOSE_LIMIT};
+use acton_ai::session::row::Question;
+use acton_ai::session::sessions::{OpenSession, Sessions};
+
+// Once for each runtime.
+let sessions = Sessions::start(&runtime).await;
+
+let opened = OpenChat::named("work").or_create().ask(&store).await?;
+let conv = opened.conversation(&runtime).build().await;
+let session = OpenSession::new(&runtime, &conv)
+    .saved_as(&opened, &store)
+    .with_rows(opened.rows(&store).await?)
+    .with_commands(ShellOptions::new().dir(&workspace))
+    .ask(&sessions)
+    .await?;
+
+// What the person does goes to the session's actor.
+if let Some(chat) = session.running().await {
+    chat.ask(Submit::new(Question::new("What is in here?"))).await?;
+}
+
+// Draw the newest view, whenever there is one.
+let mut view = session.watch();
+while view.changed().await.is_ok() {
+    window.draw(&view.borrow_and_update());
+}
+
+let left = session.close(CLOSE_LIMIT).await;
+```
+
+- **What is sent while a turn runs** goes into that turn at its next pause, as described under [adding to a turn](#add-to-a-turn-while-it-runs), or after it. `Submit::going(Goes::AfterTheTurn)` always waits. `TakeBack` returns a message that waits.
+- **Commands** run only when you allow them with `with_commands`. Then what begins with `!` runs as the person, outside the sandbox. Use it only where a person types. `Submit::printing_to` names the actor that shows the output.
+- **A save that fails** does not end the chat. `view.unsaved` names what is not saved and why, and it goes with the next save.
+- **Several front ends** can show one chat. `FindSession::named("work")` gives the session that runs, and every copy of a `Session` sees the same view.
+- **Closing** stops what runs, saves, and lets go of the store's claim. `close` gives the last view, whose `unsaved` names what the store does not have. A runtime that shuts down does not close its sessions for you.
+- **When the actor stops by a fault**, its supervisor starts it again. It takes the chat up from the last view: a turn that ran is stopped and kept with what it had written, what waited goes on, and what was not saved is saved. Ask `session.running()` for the actor each time you send, because it is another one then. It waits while the actor starts.
+- `SessionOpened`, `TurnSaved` and `SessionClosed` are broadcast for other actors.
+
+From the moment a session has a conversation, only the session sends to it. Tool approvals still go to whoever staffs the approval desk.
 
 ### What a turn's tools returned
 

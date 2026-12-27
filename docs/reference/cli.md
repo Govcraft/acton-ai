@@ -143,6 +143,8 @@ The CLI adds the project's `AGENTS.md` files to the system prompt of every chat 
 
 Your answers are kept in `agreed/files.jsonl` under the user configuration folder (`~/.config/acton-ai` on Linux), which other applications built on acton-ai can share. The model's file tools refuse that folder on every run. In a project's own folder, the sandbox keeps shell commands away from it too. Two cases are open: with the sandbox off, and when you start in a folder that holds the configuration folder, such as your home folder, a command the model runs could write an answer there. Work in a project folder to avoid that.
 
+The model's file tools can read your settings and can't change them: `~/.config/acton-ai/config.toml`, the desktop app's, and a file you name with `--config`. This holds for chats and jobs. The model can still propose a change through the settings tool, which asks you. Keep keys in the environment, with `api_key_env`, since what the tools can read goes to the model. A shell command can write to such a file only where the sandbox lets it: in the folder you started in, or with the sandbox off.
+
 **Nothing else asks.** `chat -m`, a chat with piped input, `run-job` and `eval` have nobody to ask and use the files as they are, so look at a project's `AGENTS.md` before you run them in a checkout you did not make.
 
 A project file is read only when it is in the project. `AGENTS.md` may be a link to another file in the checkout, such as `CLAUDE.md`. Any link inside the checkout is followed, also one to a file that git does not track, such as `.env`, and the question names the file it leads to. A link that leads outside the checkout is not read, whatever it leads to. Your own `~/.agents/AGENTS.md` may be a link to anywhere.
