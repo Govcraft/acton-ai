@@ -166,6 +166,7 @@ impl Screen {
     /// The chat has what the person entered first of what it did not have.
     pub(crate) fn arrived(&mut self) {
         self.entered.pop_front();
+        self.one_arrived();
     }
 
     /// There is something to say of the pictures that a message on its way

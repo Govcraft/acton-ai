@@ -289,3 +289,32 @@ async fn a_setting_the_model_proposes_is_changed_by_the_persons_key() {
     let after = std::fs::read_to_string(dir.path().join("acton-ai.toml"));
     assert_eq!(after.expect("a file"), before, "only this chat");
 }
+
+/// A message typed ahead of the answer to `/model` was meant for the model
+/// it names. When the chat does not move it is not sent, and is one key
+/// away for the person to send.
+#[tokio::test]
+async fn a_message_typed_behind_a_move_that_is_not_made_is_not_sent() {
+    let server = MockServer::start(vec![Round::text("sent by hand")]).await;
+    let dir = project(&server);
+    let drawn = at_a_prompt(
+        chat(dir.path()),
+        &[
+            (
+                &[PROMPT],
+                Then::Press(b"/model mistyped\rfor the other one\r"),
+            ),
+            (
+                &["Nothing was changed.", "not sent, the chat is on local"],
+                Then::Press(b"\x1b[A"),
+            ),
+            (&["for the other one"], Then::Press(b"\r")),
+            (&["sent by hand", PROMPT], LEAVE),
+        ],
+    )
+    .await;
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1, "{drawn}");
+    let sent = requests[0]["messages"].to_string();
+    assert_eq!(sent.matches("for the other one").count(), 1, "{sent}");
+}
