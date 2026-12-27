@@ -788,6 +788,10 @@ impl ToolExecutorTrait for WebSearchTool {
         crate::tools::MayChange::Nothing
     }
 
+    fn cannot_work(&self, args: &Value) -> Option<ToolError> {
+        WebSearchArgs::parse(args.clone()).err()
+    }
+
     fn execute(&self, args: Value) -> ToolExecutionFuture {
         let client = self.client.clone();
         let provider = self.provider.clone();

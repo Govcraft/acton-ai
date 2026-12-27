@@ -41,6 +41,26 @@ struct WriteFileArgs {
     sent_before: Option<u32>,
 }
 
+impl WriteFileArgs {
+    fn parse(args: Value) -> Result<Self, ToolError> {
+        serde_json::from_value(args).map_err(|e| {
+            ToolError::validation_failed("write_file", format!("invalid arguments: {e}"))
+        })
+    }
+
+    /// Whether the call ran its arguments together, and would put its own
+    /// syntax at the end of the file. A file can really end that way, so it
+    /// is refused once: sent again, it is written. Only where the turn
+    /// counts the calls: one nobody counted would be refused every time, so
+    /// it is written as it is.
+    fn garbled(&self) -> Option<ToolError> {
+        let ends = super::edit_feedback::garbled_end;
+        let first = self.sent_before == Some(0);
+        let why = first.then(|| ends("content", &self.content, &["path", "content"]));
+        Some(ToolError::execution_failed("write_file", why.flatten()?))
+    }
+}
+
 /// The tool's name, as the model calls it.
 pub(crate) const WRITE_FILE_TOOL: &str = "write_file";
 
@@ -142,6 +162,13 @@ impl ToolExecutorTrait for WriteFileTool {
             .map_or(MayChange::Nothing, MayChange::File)
     }
 
+    fn cannot_work(&self, args: &Value) -> Option<ToolError> {
+        match WriteFileArgs::parse(args.clone()) {
+            Ok(args) => args.garbled(),
+            Err(refused) => Some(refused),
+        }
+    }
+
     fn execute(&self, args: Value) -> ToolExecutionFuture {
         // Built here, not inside the future: the block is `move` and
         // does not capture `self`.
@@ -149,23 +176,9 @@ impl ToolExecutorTrait for WriteFileTool {
         let root = self.root.clone();
         let kept_out = self.kept_out.clone();
         Box::pin(async move {
-            let args: WriteFileArgs = serde_json::from_value(args).map_err(|e| {
-                ToolError::validation_failed("write_file", format!("invalid arguments: {e}"))
-            })?;
-
-            // A call that ran its arguments together would put its own
-            // syntax at the end of the file. A file can really end that
-            // way, so it is refused once: sent again, it is written. Only
-            // where the turn counts the calls: one nobody counted would be
-            // refused every time, so it is written as it is.
-            if args.sent_before == Some(0) {
-                if let Some(why) = super::edit_feedback::garbled_end(
-                    "content",
-                    &args.content,
-                    &["path", "content"],
-                ) {
-                    return Err(ToolError::execution_failed("write_file", why));
-                }
+            let args = WriteFileArgs::parse(args)?;
+            if let Some(refused) = args.garbled() {
+                return Err(refused);
             }
 
             let validated_path =
@@ -213,9 +226,7 @@ impl ToolExecutorTrait for WriteFileTool {
     }
 
     fn validate_args(&self, args: &Value) -> Result<(), ToolError> {
-        let args: WriteFileArgs = serde_json::from_value(args.clone()).map_err(|e| {
-            ToolError::validation_failed("write_file", format!("invalid arguments: {e}"))
-        })?;
+        let args = WriteFileArgs::parse(args.clone())?;
 
         if args.path.is_empty() {
             return Err(ToolError::validation_failed(

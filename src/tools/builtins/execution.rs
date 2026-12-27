@@ -18,7 +18,7 @@ use super::{with_sent_before, EDIT_FILE_TOOL, WRITE_FILE_TOOL};
 use crate::tools::definition::BoxedToolExecutor;
 use crate::tools::sandbox::SandboxedExecution;
 use crate::tools::tool_trait::ToolFuture;
-use crate::tools::MayChange;
+use crate::tools::{MayChange, ToolError};
 
 /// A built-in tool's execution path, sandbox decision included.
 ///
@@ -121,6 +121,22 @@ impl BuiltinExecutor {
             self.call(with_sent_before(args, Some(sent_before)))
         } else {
             self.call(args)
+        }
+    }
+
+    /// Why a call with these arguments is sure to be refused, when the
+    /// arguments alone show it. `sent_before` is as for
+    /// [`call_again`](Self::call_again), `None` where nobody counts.
+    pub(crate) fn cannot_work(
+        &self,
+        args: &Value,
+        sent_before: Option<usize>,
+    ) -> Option<ToolError> {
+        if matches!(self.tool_name.as_str(), EDIT_FILE_TOOL | WRITE_FILE_TOOL) {
+            let args = with_sent_before(args.clone(), sent_before);
+            self.executor.cannot_work(&args)
+        } else {
+            self.executor.cannot_work(args)
         }
     }
 

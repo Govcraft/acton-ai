@@ -285,6 +285,19 @@ pub trait ToolExecutorFn: Send + Sync {
         self.call(args)
     }
 
+    /// Why a call with these arguments, which the turn has already made
+    /// `sent_before` times, is sure to be refused. It is asked before a
+    /// person is asked about the call. See
+    /// [`ToolExecutorTrait::cannot_work`](crate::tools::ToolExecutorTrait::cannot_work).
+    fn cannot_work(
+        &self,
+        args: &serde_json::Value,
+        sent_before: Option<usize>,
+    ) -> Option<ToolError> {
+        let _ = (args, sent_before);
+        None
+    }
+
     /// What a call with these arguments may change on the person's disk.
     /// See [`ToolExecutorTrait::may_change`](crate::tools::ToolExecutorTrait::may_change).
     fn may_change(&self, args: &serde_json::Value) -> MayChange {
@@ -352,6 +365,14 @@ impl ToolExecutorFn for crate::tools::builtins::BuiltinExecutor {
 
     fn may_change(&self, args: &serde_json::Value) -> MayChange {
         crate::tools::builtins::BuiltinExecutor::may_change(self, args)
+    }
+
+    fn cannot_work(
+        &self,
+        args: &serde_json::Value,
+        sent_before: Option<usize>,
+    ) -> Option<ToolError> {
+        crate::tools::builtins::BuiltinExecutor::cannot_work(self, args, sent_before)
     }
 }
 
@@ -507,6 +528,16 @@ impl ToolExecutorFn for ExecutorTraitAdapter {
 
     fn waits_for_person(&self, args: &serde_json::Value) -> bool {
         self.executor.waits_for_person(args)
+    }
+
+    fn cannot_work(
+        &self,
+        args: &serde_json::Value,
+        _sent_before: Option<usize>,
+    ) -> Option<ToolError> {
+        // The validator runs first in `call` too, so its no is final.
+        let refused = self.executor.validate_args(args).err();
+        refused.or_else(|| self.executor.cannot_work(args))
     }
 
     fn may_change(&self, args: &serde_json::Value) -> MayChange {

@@ -179,4 +179,8 @@ impl ToolExecutorFn for Approved {
     fn may_change(&self, arguments: &Value) -> crate::tools::MayChange {
         self.executor.may_change(arguments)
     }
+
+    fn cannot_work(&self, arguments: &Value, sent_before: Option<usize>) -> Option<ToolError> {
+        self.executor.cannot_work(arguments, sent_before)
+    }
 }

@@ -7,9 +7,12 @@
 
 mod mock_llm;
 
+use std::sync::{Arc, Mutex};
+
 use acton_ai::prelude::*;
+use acton_ai::tools::{ToolError, ToolExecutionFuture, ToolExecutorTrait};
 use mock_llm::{tool_results, MockServer, Round};
-use serde_json::json;
+use serde_json::{json, Value};
 use tempfile::TempDir;
 
 /// A runtime pointed at `server` with only the `edit_file` built-in enabled.
@@ -123,35 +126,24 @@ async fn an_edit_that_changes_nothing_is_answered_with_where_the_text_is() {
     ai.shutdown().await.expect("clean shutdown");
 }
 
-/// The turn counts an edit that is sent again as it was, so that the tool
-/// can answer the repeat differently. The count is the tool's alone: the
-/// person is asked about the second call in the same words as the first.
-#[tokio::test]
-async fn an_edit_sent_again_is_asked_about_as_it_was_the_first_time() {
-    use acton_ai::approval::question_parts;
-    use std::sync::{Arc, Mutex};
-
-    let dir = TempDir::new().expect("a temporary directory");
-    let path = dir.path().join("calc.py");
-    std::fs::write(&path, "a\nb\n").expect("the file is written");
-    let path_text = path.to_str().expect("a UTF-8 path");
-    let edit = json!({"path": path_text, "old_string": "b", "new_string": "b"});
-
-    let server = MockServer::start(vec![
-        Round::tool_call("call_1", "edit_file", edit.clone()),
-        Round::tool_call("call_2", "edit_file", edit.clone()),
-        Round::text("done"),
-    ])
-    .await;
+/// A runtime that asks about every edit, and what it asked about.
+async fn runtime_that_asks(
+    server: &MockServer,
+    app_name: &str,
+) -> (ActonAI, Arc<Mutex<Vec<ToolInvocation>>>) {
     let asked: Arc<Mutex<Vec<ToolInvocation>>> = Arc::default();
     let seen = asked.clone();
     let ai = ActonAI::builder()
-        .app_name("edit-feedback-asked-again")
+        .app_name(app_name)
         .provider(ProviderConfig::openai_compatible(
             server.base_url().to_string(),
             "mock-model",
         ))
-        .with_builtin_tools(&["edit_file"])
+        .with_builtin_tools(&["edit_file", "write_file", "bash", "web_fetch"])
+        .with_tool_executor(
+            ToolDefinition::new("ship", "Ships it", json!({"type": "object"})),
+            Ship,
+        )
         .on_tool_approval(move |call: ToolInvocation| {
             seen.lock().expect("unpoisoned").push(call);
             async { ApprovalDecision::Approve }
@@ -159,31 +151,104 @@ async fn an_edit_sent_again_is_asked_about_as_it_was_the_first_time() {
         .launch()
         .await
         .expect("launching the runtime must succeed");
+    (ai, asked)
+}
+
+/// A program's own tool, with a validator.
+#[derive(Debug)]
+struct Ship;
+
+impl ToolExecutorTrait for Ship {
+    fn execute(&self, _args: Value) -> ToolExecutionFuture {
+        Box::pin(async { Ok(json!("shipped")) })
+    }
+
+    fn validate_args(&self, args: &Value) -> Result<(), ToolError> {
+        let named = args["to"].is_string().then_some(());
+        named.ok_or_else(|| ToolError::validation_failed("ship", "say where to"))
+    }
+}
+
+/// The turn counts an edit that is sent again as it was, so that the tool
+/// can answer the repeat differently. The count is the tool's alone: the
+/// person is asked about the call as the model made it.
+#[tokio::test]
+async fn an_edit_that_looks_garbled_is_asked_about_when_it_is_sent_again() {
+    let dir = TempDir::new().expect("a temporary directory");
+    let path = dir.path().join("calc.py");
+    std::fs::write(&path, "a\nb\n").expect("the file is written");
+    let path_text = path.to_str().expect("a UTF-8 path");
+    let edit = json!({"path": path_text, "old_string": "b", "new_string": "c,old_string:"});
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "edit_file", edit.clone()),
+        Round::tool_call("call_2", "edit_file", edit.clone()),
+        Round::text("done"),
+    ])
+    .await;
+    let (ai, asked) = runtime_that_asks(&server, "edit-feedback-asked-again").await;
 
     ai.prompt("please").collect().await.expect("the turn ends");
 
-    let asked = asked.lock().expect("unpoisoned");
-    assert_eq!(asked.len(), 2);
-    assert_eq!(asked[0].arguments, edit, "the call as the model made it");
-    assert_eq!(asked[1].arguments, edit, "and the same the second time");
-    let (first, second) = (question_parts(&asked[0]), question_parts(&asked[1]));
-    assert_eq!(first.fields_text(), format!("path: {path_text}"));
-    assert_eq!(second.fields_text(), first.fields_text());
-    assert_eq!(
-        format!("{:?}", second.change),
-        format!("{:?}", first.change)
-    );
-
-    // The tool did hear that it was a repeat, and said so to the model.
     let requests = server.requests();
-    let first_answer = tool_results(&requests[1])[0];
-    assert!(
-        first_answer.contains("would change nothing"),
-        "{first_answer}"
+    let first = tool_results(&requests[1])[0];
+    assert!(first.contains("ran two arguments together"), "{first}");
+    let asked = asked.lock().expect("unpoisoned");
+    assert_eq!(asked.len(), 1, "about the second alone");
+    assert_eq!(asked[0].arguments, edit, "the call as the model made it");
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("the file is read"),
+        "a\nc,old_string:\n"
     );
-    let second_answer = tool_results(&requests[2])[1];
-    assert!(
-        second_answer.contains("The same edit again, refused 2 times now"),
-        "{second_answer}"
+}
+
+/// The person is not asked to allow a call that fails whatever they say. The
+/// model gets the tool's answer at once, and another one when it sends the
+/// same edit again.
+#[tokio::test]
+async fn nobody_is_asked_about_a_call_that_cannot_work() {
+    let dir = TempDir::new().expect("a temporary directory");
+    let path = dir.path().join("calc.py");
+    std::fs::write(&path, "a\nb\n").expect("the file is written");
+    let path_text = path.to_str().expect("a UTF-8 path");
+    let same = json!({"path": path_text, "old_string": "b", "new_string": "b"});
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "edit_file", same.clone()),
+        Round::tool_call("call_2", "edit_file", same),
+        Round::tool_call("call_3", "bash", json!({"command": ""})),
+        Round::tool_call("call_4", "web_fetch", json!({"url": "ftp://example.com"})),
+        Round::tool_call("call_5", "write_file", json!({"path": path_text})),
+        Round::tool_call("call_6", "ship", json!({})),
+        Round::tool_call("call_7", "ship", json!({"to": "production"})),
+        Round::text("done"),
+    ])
+    .await;
+    let (ai, asked) = runtime_that_asks(&server, "edit-feedback-not-asked").await;
+
+    let answer = ai.prompt("please").collect().await.expect("the turn ends");
+
+    let requests = server.requests();
+    let told = tool_results(&requests[7]);
+    for (told, wanted) in told.iter().zip([
+        "Error: ",
+        "The same edit again, refused 2 times now",
+        "command cannot be empty",
+        "unsupported URL scheme: ftp",
+        "missing field `content`",
+        "say where to",
+        "shipped",
+    ]) {
+        assert!(told.contains(wanted), "{wanted}: {told}");
+    }
+    assert!(told[0].contains("so this edit would change nothing"));
+    assert!(!told[0].contains("not executed"), "{}", told[0]);
+    let asked = asked.lock().expect("unpoisoned");
+    let asked: Vec<_> = asked.iter().map(|call| &call.tool_call_id).collect();
+    assert_eq!(asked, ["call_7"]);
+    assert_eq!(answer.tool_calls.len(), 7);
+    let failed = answer.tool_calls.iter().filter(|call| call.result.is_err());
+    assert_eq!(failed.count(), 6);
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("the file is read"),
+        "a\nb\n"
     );
 }
