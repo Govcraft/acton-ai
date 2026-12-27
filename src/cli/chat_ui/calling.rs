@@ -10,8 +10,8 @@
 
 use std::path::Path;
 
-use crate::approval::cannot_be_seen;
 use crate::attention::{About, Presence, Standing};
+use crate::input::only_visible;
 
 use super::text::truncate;
 
@@ -83,11 +83,7 @@ impl Calling {
         let folder = workspace
             .and_then(Path::file_name)
             .map(|name| {
-                let name: String = name
-                    .to_string_lossy()
-                    .chars()
-                    .filter(|c| !c.is_control() && !cannot_be_seen(*c))
-                    .collect();
+                let name = only_visible(&name.to_string_lossy());
                 truncate(name.trim(), NAME_WIDTH).to_string()
             })
             .filter(|name| !name.is_empty());
