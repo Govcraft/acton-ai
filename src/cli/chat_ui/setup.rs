@@ -701,7 +701,7 @@ fn what_is_wrong(problem: AddressProblem) -> String {
 }
 
 /// A size on disk in the unit a person would say it in.
-fn size(bytes: u64) -> String {
+pub(super) fn size(bytes: u64) -> String {
     const GB: u64 = 1_000_000_000;
     const MB: u64 = 1_000_000;
     if bytes >= GB {
@@ -901,10 +901,9 @@ mod tests {
     }
 
     fn local(names: &[&str]) -> Found {
-        let models = names.iter().map(|name| ListedModel {
-            name: (*name).to_string(),
-            bytes: Some(2_500_000_000),
-        });
+        let models = names
+            .iter()
+            .map(|name| ListedModel::named(*name).with_bytes(2_500_000_000));
         found(Machine {
             ollama: Some(models.collect()),
             ..Machine::default()

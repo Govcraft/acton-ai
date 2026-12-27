@@ -37,6 +37,7 @@ use crate::config::ProviderConfig;
 use crate::error::LLMError;
 use crate::limits::{self, ModelLimits};
 use crate::messages::StopReason;
+use crate::models::ListedModel;
 use crate::openai::OpenAIClient;
 use crate::openai_api::SettingRules;
 use crate::ExtraBody;
@@ -503,6 +504,22 @@ impl LLMClient for ResponsesClient {
                 limits::catalog_limits(&limits::host_of(&self.base_url)?, &self.model)
             }
             Route::Key(route) => route.server.model_limits().await,
+        }
+    }
+
+    /// The models of the plan or of the key. A plan's list belongs to the
+    /// account that is signed in.
+    async fn available_models(&self) -> Result<Option<Vec<ListedModel>>, LLMError> {
+        match &self.route {
+            Route::Plan(_) => {
+                let models = self.list_models().await?.into_iter();
+                Ok(Some(
+                    models
+                        .map(|model| ListedModel::named(model.slug).with_label(model.display_name))
+                        .collect(),
+                ))
+            }
+            Route::Key(route) => route.server.available_models().await,
         }
     }
 

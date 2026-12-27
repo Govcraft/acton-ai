@@ -192,6 +192,33 @@ conversation.set_provider(&added.name).await?;
 
 An actor sends `AddModel::new(provider, model, Caller::Person)` to `provider_registry()` instead and handles the `ModelAdded` that comes back. `ModelAdded::Added` carries notices to show, and `Refused` says why. The model behind a conversation is refused: `Caller::Model` can't add one. Every model that joins is announced with a `ProvidersChanged`, so a list of models on a screen can be drawn again. A provider whose client the application supplied takes no further models.
 
+#### `list_models()` {% #list-models %}
+
+```rust
+pub async fn list_models(&self, provider: &str) -> Result<ProviderModels, ActonAIError>
+```
+
+Asks a provider's service which models it has, for a person to pick from. Call it when the person opens the list: the service is asked each time, with the provider's key or sign-in, and never at a launch.
+
+```rust
+let answer = ai.list_models("claude").await?;
+match &answer.listed {
+    Ok(list) => {
+        let running = ai.providers();
+        for model in list.not_added(&answer.provider, &running) {
+            println!("{}", model.name);
+        }
+    }
+    Err(none) => println!("{}", none.why),
+}
+```
+
+- **The list.** A `ModelList` has the `models`, `at`, the time the service gave them, and `from`, where the service is. A `ListedModel` has a `name`, which `add_model()` takes, and where the service says so a `label` for people and its size on disk in `bytes`. Models known to be for other work, such as embeddings, are left out. `not_added()` leaves out those the runtime has already.
+- **No list.** A `NotListed` has `why`, a sentence to show as it is, a `remedy` when there is something to do about it, and `last`, the last list the service gave in this run. An error is returned only when there is no such provider or the runtime has ended.
+- **Which services.** Anthropic, OpenAI, a ChatGPT plan, Ollama, and servers with OpenAI's `/v1/models`. A client of your own implements `LLMClient::available_models()`.
+
+An actor sends `ListProviderModels::new(provider)` to `provider_registry()` and handles the `ProviderModels` that comes back.
+
 #### `settings()`
 
 ```rust

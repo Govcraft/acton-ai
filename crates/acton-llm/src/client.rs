@@ -6,6 +6,7 @@ use crate::limits::ModelLimits;
 use crate::messages::{
     Message, ReasoningState, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
+use crate::models::ListedModel;
 use async_trait::async_trait;
 use futures::Stream;
 use std::fmt;
@@ -499,6 +500,20 @@ pub trait LLMClient: Send + Sync + std::fmt::Debug {
     ) -> Result<Option<WindowSettlement>, LLMError> {
         let _ = wanted;
         Ok(self.model_limits().await.map(WindowSettlement::fixed))
+    }
+
+    /// Asks the service which models it has, for a person to choose from.
+    ///
+    /// `None` means that the client can't say, which is the default. A
+    /// program may call this at any time, so it must not disturb a request
+    /// that is under way.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the request fails with: a refused key, a sign-in that has
+    /// ended, a server that is not there.
+    async fn available_models(&self) -> Result<Option<Vec<ListedModel>>, LLMError> {
+        Ok(None)
     }
 
     /// Returns the name of this provider for logging/metrics.

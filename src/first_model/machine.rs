@@ -72,27 +72,7 @@ impl Provider {
     }
 }
 
-/// A model a server says it has.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct ListedModel {
-    /// The name the server knows it by. It has no control character and no
-    /// character that cannot be seen: a model named with one is left out.
-    pub name: String,
-    /// Its size on disk, when the server says.
-    pub bytes: Option<u64>,
-}
-
-impl ListedModel {
-    /// A model by its name, of unknown size.
-    #[must_use]
-    pub fn named(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            bytes: None,
-        }
-    }
-}
+pub use acton_llm::ListedModel;
 
 /// What a server said when it was asked for its models.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,55 +203,30 @@ pub(super) async fn models_of(server: &Server) -> ServerAnswer {
         return ServerAnswer::NotAList;
     };
     match answer.json::<serde_json::Value>().await {
-        Ok(answer) if answer.get(list).is_some() => {
-            ServerAnswer::Models(models_in(&answer, list, name))
-        }
-        _ => ServerAnswer::NotAList,
+        Ok(answer) => acton_llm::models_in(&answer, list, name)
+            .map_or(ServerAnswer::NotAList, |models| {
+                ServerAnswer::Models(nameable(models))
+            }),
+        Err(_) => ServerAnswer::NotAList,
     }
 }
 
-/// The models in a server's answer: the entries of `list`, each named by
-/// its `name` field.
-fn models_in(answer: &serde_json::Value, list: &str, name: &str) -> Vec<ListedModel> {
-    answer
-        .get(list)
-        .and_then(serde_json::Value::as_array)
-        .map(|models| {
-            models
-                .iter()
-                // A model that only turns text into numbers cannot chat.
-                .filter(|model| !embeds(model, name))
-                .filter_map(|model| {
-                    Some(ListedModel {
-                        name: plain_name(model.get(name)?.as_str()?)?,
-                        bytes: model.get("size").and_then(serde_json::Value::as_u64),
-                    })
-                })
-                .collect()
+/// The models whose name a person could have typed. A name is shown to a
+/// person and written to a file, and what a server sends is not trusted with
+/// either. A label that can't be shown is dropped, and its model kept.
+pub(crate) fn nameable(models: Vec<ListedModel>) -> Vec<ListedModel> {
+    let plain = |text: &str| {
+        let unseen = |c: char| c.is_control() || crate::approval::cannot_be_seen(c);
+        !text.trim().is_empty() && !text.contains(unseen)
+    };
+    models
+        .into_iter()
+        .filter(|model| plain(&model.name))
+        .map(|mut model| {
+            model.label = model.label.filter(|label| plain(label));
+            model
         })
-        .unwrap_or_default()
-}
-
-/// A model's name as a server gave it, when it is one a person could have
-/// typed. A name is shown to a person and written to a file, and what a
-/// server sends is not trusted with either.
-fn plain_name(name: &str) -> Option<String> {
-    let unseen = |c: char| c.is_control() || crate::approval::cannot_be_seen(c);
-    (!name.trim().is_empty() && !name.contains(unseen)).then(|| name.to_owned())
-}
-
-/// Whether a server's entry is an embedding model, by the family Ollama
-/// reports for it or by its name.
-fn embeds(model: &serde_json::Value, name: &str) -> bool {
-    let family = model
-        .pointer("/details/family")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    let name = model
-        .get(name)
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    family.contains("bert") || name.to_lowercase().contains("embed")
+        .collect()
 }
 
 #[cfg(test)]
@@ -298,40 +253,17 @@ mod tests {
     }
 
     #[test]
-    fn a_servers_answer_is_read_for_names_and_sizes() {
-        let tags = serde_json::json!({"models": [
-            {"name": "qwen3:4b", "size": 2_600_000_000_u64},
-            {"size": 1},
-            {"name": "nomic-embed-text:latest", "size": 2},
-            {"name": "all-minilm", "details": {"family": "bert"}},
-        ]});
-        assert_eq!(
-            models_in(&tags, "models", "name"),
-            [ListedModel {
-                name: "qwen3:4b".to_owned(),
-                bytes: Some(2_600_000_000),
-            }]
-        );
-        let listed = serde_json::json!({"object": "list", "data": [{"id": "gemma"}]});
-        assert_eq!(
-            models_in(&listed, "data", "id"),
-            [ListedModel::named("gemma")]
-        );
-        assert!(models_in(&serde_json::json!([]), "data", "id").is_empty());
-    }
-
-    #[test]
     fn a_name_that_does_not_read_as_it_is_is_left_out() {
-        let answer = serde_json::json!({"data": [
-            {"id": "good"},
-            {"id": "\u{1b}[2Jbad"},
-            {"id": "bad\u{202e}der"},
-            {"id": "hid\u{200b}den"},
-            {"id": " "},
-        ]});
-        assert_eq!(
-            models_in(&answer, "data", "id"),
-            [ListedModel::named("good")]
-        );
+        let names = [
+            "good",
+            "\u{1b}[2Jbad",
+            "bad\u{202e}der",
+            "hid\u{200b}den",
+            " ",
+        ];
+        let listed = names.map(ListedModel::named).to_vec();
+        assert_eq!(nameable(listed), [ListedModel::named("good")]);
+        let label = ListedModel::named("good").with_label("bad\u{202e}der");
+        assert_eq!(nameable(vec![label]), [ListedModel::named("good")]);
     }
 }

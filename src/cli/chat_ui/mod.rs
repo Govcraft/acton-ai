@@ -45,6 +45,7 @@ use reedline::{DefaultPrompt, DefaultPromptSegment, Signal};
 
 use crate::approval::desk::{Answered, Approvals, Question};
 use crate::cli::settings::keeper::{Confirm, Look, Outcome, Pending, Withdraw};
+use crate::cli::settings::Id;
 use crate::conversation::{Conversation, StreamToken, TurnOptions};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
@@ -215,9 +216,9 @@ pub struct SettingsDesk {
     pub(crate) sandboxed: bool,
     /// Whether an allowlist took the place of asking, for the status row.
     pub(crate) allowlist: bool,
-    /// The model each configured provider serves, for the status row of a
-    /// chat that moves to another.
-    pub(crate) models: Vec<(String, String)>,
+    /// The runtime, which knows its providers and has their services asked
+    /// for more models.
+    pub(crate) ai: Option<crate::facade::ActonAI>,
 }
 
 impl SettingsDesk {
@@ -228,14 +229,14 @@ impl SettingsDesk {
             keeper,
             sandboxed,
             allowlist,
-            models: Vec::new(),
+            ai: None,
         }
     }
 
-    /// Names the model of each provider the chat can move to.
+    /// The providers the chat can move to are those of `ai`.
     #[must_use]
-    pub(crate) fn with_models(mut self, models: Vec<(String, String)>) -> Self {
-        self.models = models;
+    pub(crate) fn with_providers_of(mut self, ai: crate::facade::ActonAI) -> Self {
+        self.ai = Some(ai);
         self
     }
 }
@@ -755,7 +756,12 @@ async fn settings_at_the_prompt(desk: &SettingsDesk, arguments: &str) -> Option<
                          chat. Add --session to keep it to this one."
                     );
                 }
-                Some((_, Some(entry))) => print(settings_view::about_lines(entry)),
+                Some((_, Some(entry))) => {
+                    print(settings_view::about_lines(entry));
+                    if let Some(ai) = desk.ai.as_ref().filter(|_| entry.id == Id::Provider) {
+                        models_at_the_prompt(ai, print).await;
+                    }
+                }
                 Some((named, None)) => print(settings_view::refused_lines(&format!(
                     "`{named}` is not a setting. The settings are: {}.",
                     sheet.words().join(", ")
@@ -781,9 +787,33 @@ async fn settings_at_the_prompt(desk: &SettingsDesk, arguments: &str) -> Option<
                 None
             }
         },
-        // The command never asks for these: they follow a pending change.
-        settings_view::Ask::Confirm(_) | settings_view::Ask::Withdraw(_) => None,
+        // The command never asks for these: they follow a pending change,
+        // or a panel that is open.
+        settings_view::Ask::Confirm(_)
+        | settings_view::Ask::Withdraw(_)
+        | settings_view::Ask::Models => None,
     }
+}
+
+/// Asks every provider's service for its models, all at once, and prints
+/// what each has beyond the configuration's.
+async fn models_at_the_prompt(ai: &crate::facade::ActonAI, print: impl Fn(Vec<text::Line>)) {
+    let services = settings_view::services(&ai.providers());
+    let asked = services.iter().map(|(name, place)| async move {
+        let answer = ai.list_models(name).await;
+        (place, answer)
+    });
+    for (place, answer) in futures::future::join_all(asked).await {
+        match answer {
+            Ok(answer) => {
+                let now = crate::clock::EventTime::wall_clock();
+                let offer = settings_view::Offer::of(&answer, &ai.providers(), now);
+                print(settings_view::offer_lines(&offer, place));
+            }
+            Err(error) => println!("  ({error})"),
+        }
+    }
+    println!("\n  Move this session to one with /model NAME.");
 }
 
 /// Carries out a change that waited for its word, when `typed` is that

@@ -6,9 +6,10 @@ use super::propose::{Context, ProviderFacts};
 use super::{Choice, ConversationSettings, Entry, Group, Id, Kind, Sheet, Source, When};
 use crate::cli::overrides::Origins;
 use crate::cli::trust::SANDBOX_BY_DEFAULT;
+use crate::config::config_file::Edit;
 use crate::config::list::{self, Facts};
 pub(crate) use crate::config::list::{approval_shown, exact_dollars, grouped, number};
-use crate::config::models::Place;
+use crate::config::models::{model_name, Place};
 use crate::config::{
     ActonAIConfig, ApprovalMode, NamedProviderConfig, SettingEntry, SettingGroup, SettingKind,
     SettingSource, SettingWhen,
@@ -140,6 +141,51 @@ impl Relist {
         }
     }
 
+    /// Takes in a model that the runtime has from now on, with what the
+    /// file says of it when it says anything.
+    pub(crate) fn take(&mut self, entry: &str, model: &str) {
+        let written = self
+            .origins
+            .in_file(&["providers", entry, "models", model])
+            .and_then(|table| table.clone().try_into().ok())
+            .unwrap_or_default();
+        if let Some(provider) = self.config.providers.get_mut(entry) {
+            provider.models.entry(model.to_string()).or_insert(written);
+        }
+        let name = model_name(entry, model);
+        if !self.ready.iter().any(|ready| ready.name == name) {
+            self.ready.push(Ready {
+                name,
+                window: None,
+                summaries: false,
+            });
+        }
+    }
+
+    /// The entry and the model that `named` puts together, when the entry
+    /// is one of the configuration's: `claude/claude-haiku-5-5`.
+    pub(crate) fn further_model(&self, named: &str) -> Option<(String, String)> {
+        self.config
+            .providers
+            .keys()
+            .filter_map(|entry| {
+                let model = named.strip_prefix(entry.as_str())?.strip_prefix('/')?;
+                (!model.is_empty()).then(|| (entry.clone(), model.to_string()))
+            })
+            // An entry's name may have a slash in it, and so may a model's.
+            .max_by_key(|(entry, _)| entry.len())
+    }
+
+    /// The table that puts the provider `name` in the file, when it is a
+    /// further model the file does not name yet of an entry it does.
+    pub(crate) fn missing_table(&self, name: &str) -> Option<Edit> {
+        let place = self.config.place(name)?;
+        let model = place.model.as_deref()?;
+        let table = key(["providers", &place.entry, "models", model]);
+        (self.origins.file_has(&place.entry_key("type")) && !self.origins.file_has(&table))
+            .then(|| Edit::set(table, toml::Table::new()))
+    }
+
     /// The list as `config` alone has it for `provider`: without this
     /// chat's flags, its session, or what its runtime found out.
     pub(crate) fn by_config(
@@ -262,9 +308,11 @@ pub(crate) fn sheet(
         place: &place,
         chosen,
         // A provider the file does not hold has nowhere to keep a setting.
-        provider_in_file: launch.origins.file_has(&match &place.model {
-            None => place.key("type"),
-            Some(model) => key(["providers", &place.entry, "models", model]),
+        // A further model has: its table is made with the first one.
+        provider_in_file: launch.origins.file_has(&place.entry_key("type")),
+        model_in_file: place.model.as_ref().is_none_or(|model| {
+            let table = key(["providers", &place.entry, "models", model]);
+            launch.origins.file_has(&table)
         }),
     };
     let mut entries = vec![
@@ -460,6 +508,8 @@ struct Book<'a> {
     place: &'a Place,
     chosen: Option<&'a NamedProviderConfig>,
     provider_in_file: bool,
+    /// Whether the file names the model, for a further one of an entry.
+    model_in_file: bool,
 }
 
 impl Book<'_> {
@@ -629,7 +679,11 @@ impl Book<'_> {
                 }
                 // Its table is named after it, and has no key that says so.
                 (Source::Default, _) if self.place.model.is_some() && self.provider_in_file => {
-                    Source::File
+                    if self.model_in_file {
+                        Source::File
+                    } else {
+                        Source::Because("picked here, not saved".to_string())
+                    }
                 }
                 (other, _) => other,
             },

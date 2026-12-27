@@ -97,10 +97,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod limits;
+pub(crate) mod listing;
 mod registry;
 pub(crate) mod roster;
 pub(crate) use limits::Limits;
 pub use limits::{LimitsChanged, WindowKept};
+pub use listing::{ListProviderModels, ModelList, NotListed, ProviderModels};
 pub use registry::{AddModel, ModelAdded, ProvidersChanged};
 
 /// The default provider name used when registering single providers.
@@ -421,6 +423,10 @@ impl TelemetryRuntime {
         }
     }
 }
+
+/// How long a program waits for a service's list of models: longer than any
+/// client lets its service take.
+const LIST_WAIT: Duration = Duration::from_secs(30);
 
 pub struct ActonAI {
     pub(crate) inner: Arc<ActonAIInner>,
@@ -846,8 +852,34 @@ impl ActonAI {
         }
     }
 
+    /// Asks a provider's service which models it has, for a person to pick
+    /// from. One that is not in the runtime yet joins with
+    /// [`add_model`](Self::add_model).
+    ///
+    /// The answer has a [`ModelList`] with the time it was made, or says why
+    /// there is none and what the last one was. The service is asked each
+    /// time, so call this when a person opens the list.
+    ///
+    /// # Errors
+    ///
+    /// When there is no such provider, or the runtime has stopped. A service
+    /// that does not answer is not an error here: the answer says so.
+    pub async fn list_models(&self, provider: &str) -> Result<ProviderModels, ActonAIError> {
+        if !self.has_provider(provider) {
+            return Err(ActonAIError::configuration(
+                "providers",
+                format!("there is no provider '{provider}'"),
+            ));
+        }
+        self.inner
+            .registry
+            .ask_with_timeout(ListProviderModels::new(provider), LIST_WAIT)
+            .await
+            .map_err(|_| ActonAIError::runtime_shutdown())
+    }
+
     /// The actor that owns which providers this runtime has. Send it an
-    /// [`AddModel`].
+    /// [`AddModel`] or a [`ListProviderModels`].
     #[must_use]
     pub fn provider_registry(&self) -> &ActorHandle {
         &self.inner.registry
@@ -5964,6 +5996,7 @@ impl ActonAIBuilder {
                 limits: limits.clone(),
                 config_keeper: config_keeper.clone(),
                 accountant: accountant.clone(),
+                time: time.clone(),
             },
         )
         .await;

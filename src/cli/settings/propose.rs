@@ -131,6 +131,12 @@ pub(crate) struct Proposal {
     /// something else comes first: a value the chat was started with, a
     /// flag, or the environment. For a first cap or a price, what it counts.
     pub(crate) comes_first: Option<String>,
+    /// The table to add to the file with a move that is not saved itself:
+    /// that of the model moved to, which the file does not name yet.
+    pub(crate) adds: Option<Edit>,
+    /// What there is to say of a model that was just added, a sentence
+    /// each.
+    pub(crate) notices: Vec<String>,
 }
 
 /// Why a change was not made.
@@ -459,6 +465,8 @@ impl Sheet {
                 loosens: None,
                 back_to_file: true,
                 comes_first: None,
+                adds: None,
+                notices: Vec::new(),
             });
         }
 
@@ -512,6 +520,8 @@ impl Sheet {
                 .then(|| self.comes_first(entry, held.map(|(_, held)| held.as_str())))
                 .flatten()
                 .or_else(|| self.first_cap(entry)),
+            adds: None,
+            notices: Vec::new(),
         })
     }
 

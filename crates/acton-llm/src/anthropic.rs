@@ -18,6 +18,7 @@ use crate::limits::ModelLimits;
 use crate::messages::{
     Message, MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
+use crate::models::{not_listed, read_models, ListedModel, LIST_TIMEOUT};
 use crate::ExtraBody;
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -616,6 +617,25 @@ impl AnthropicClient {
         }
         let body: serde_json::Value = response.json().await.ok()?;
         crate::limits::limits_from_anthropic_model(&body)
+    }
+
+    /// Asks the Models API for every model the key can use.
+    async fn fetch_models(&self) -> Result<Vec<ListedModel>, LLMError> {
+        let response = self
+            .client
+            .get(format!("{}/v1/models", self.config.base_url))
+            // The most one page holds, and far more than there are.
+            .query(&[("limit", "1000")])
+            .header("x-api-key", &self.config.api_key)
+            .header("anthropic-version", &self.config.api_version)
+            .timeout(LIST_TIMEOUT)
+            .send()
+            .await
+            .map_err(not_listed)?;
+        if !response.status().is_success() {
+            return Err(self.parse_error_response(response).await);
+        }
+        read_models(response, "data", "id").await
     }
 
     /// The request as it goes on the wire, the same for both response modes.
@@ -1222,6 +1242,10 @@ impl LLMClient for AnthropicClient {
 
     async fn model_limits(&self) -> Option<ModelLimits> {
         self.fetch_model_limits().await
+    }
+
+    async fn available_models(&self) -> Result<Option<Vec<ListedModel>>, LLMError> {
+        self.fetch_models().await.map(Some)
     }
 
     fn provider_name(&self) -> &'static str {
