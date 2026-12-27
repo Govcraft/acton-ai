@@ -56,13 +56,15 @@ mod actor;
 mod chat;
 mod folder;
 mod limit;
+mod put_back;
 mod state;
 mod step;
 
 pub use actor::{
-    ChangesListed, CopyKept, ForgetKept, KeepFilesOf, KeepTurnFiles, KeptCopied, KeptFiles,
-    KeptFilesConfig, KeptFilesOpened, KeptFilesRemoved, KeptForgotten, KeptLetGone, LetGoOfFiles,
-    ListChanges, SessionsIn, TurnFilesReady, DEFAULT_FILE_LIMIT_MB, DEFAULT_KEPT_LIMIT_MB,
+    ChangesListed, CopyKept, FilesPutBack, ForgetKept, KeepFilesOf, KeepTurnFiles, KeptCopied,
+    KeptFiles, KeptFilesConfig, KeptFilesOpened, KeptFilesRemoved, KeptForgotten, KeptLetGone,
+    LetGoOfFiles, ListChanges, Named, PutBack, PutBackFile, Restored, SessionsIn, TurnFilesReady,
+    DEFAULT_FILE_LIMIT_MB, DEFAULT_KEPT_LIMIT_MB,
 };
 pub use step::TurnFiles;
 
@@ -119,6 +121,9 @@ impl fmt::Display for Digest {
 pub struct TurnChanges {
     /// The turn. What an agent did for it is counted here too.
     pub turn: TurnId,
+    /// Whether this is no turn but a [going back](PutBack), which is on the
+    /// list so that it can be undone.
+    pub going_back: bool,
     /// The files its tools wrote, in the order of the first change. A file
     /// that is what it was before the turn is left out.
     pub files: Vec<FileChange>,
@@ -158,11 +163,11 @@ pub enum FileNow {
     /// As the model left it.
     AsLeft,
     /// As it was when a command ended that ran after the model wrote it.
-    /// The command changed it, or somebody else did while it ran.
+    /// The command changed or removed it, or somebody else did while it ran.
     CommandToo,
     /// Somebody else changed it: the person, another chat or a program.
     ChangedSince,
-    /// It is not there any more.
+    /// Somebody else removed it.
     Gone,
     /// What it was before the turn was not kept.
     NotKept(NotKept),
@@ -196,6 +201,31 @@ impl NotKept {
     }
 }
 
+/// Why a file was left as it is when others were put back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WhyLeft {
+    /// Somebody else changed it, and the person did not
+    /// [name](PutBack::and) it.
+    ChangedSince,
+    /// It is gone, and the person did not name it.
+    Gone,
+    /// It is not what the person was shown any more.
+    ChangedAgain,
+    /// What it was before the turn was not kept.
+    NotKept(NotKept),
+    /// What it is now could not be kept, so it could not have been undone.
+    NowNotKept(NotKept),
+    /// A link is on the way to it now, or in its place, so it would be
+    /// written somewhere else.
+    ThroughALink,
+    /// It could not be written or removed.
+    Failed {
+        /// What the system said.
+        why: String,
+    },
+}
+
 /// Why something about kept files could not be done.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -217,6 +247,18 @@ pub enum KeptFilesErrorKind {
     OpenElsewhere {
         /// The conversation.
         conversation: ConversationId,
+    },
+    /// The turn is not on the list: it was not kept, or it is forgotten.
+    TurnNotKept {
+        /// The turn.
+        turn: TurnId,
+    },
+    /// A turn of the conversation can still change files. Wait until it is
+    /// over: [`Conversation::sync`](crate::conversation::Conversation::sync)
+    /// does.
+    TurnRunning {
+        /// The turn.
+        turn: TurnId,
     },
     /// The folder could not be read or written.
     Folder {
@@ -248,6 +290,12 @@ impl fmt::Display for KeptFilesError {
             }
             KeptFilesErrorKind::OpenElsewhere { conversation } => {
                 write!(f, "{conversation} is open in another program")
+            }
+            KeptFilesErrorKind::TurnNotKept { turn } => {
+                write!(f, "it is not known what {turn} changed")
+            }
+            KeptFilesErrorKind::TurnRunning { turn } => {
+                write!(f, "{turn} is still running")
             }
             KeptFilesErrorKind::Folder { folder, why } => {
                 write!(f, "the kept files in {}: {why}", folder.display())

@@ -12,7 +12,8 @@ use std::time::Duration;
 use acton_ai::conversation::{Conversation, TurnOptions};
 use acton_ai::kept_files::{
     CopyKept, FileNow, FileWas, ForgetKept, KeepFilesOf, KeepTurnFiles, KeptFiles, KeptFilesConfig,
-    KeptFilesErrorKind, KeptFilesRemoved, LetGoOfFiles, ListChanges, NotKept, TurnChanges,
+    KeptFilesErrorKind, KeptFilesRemoved, LetGoOfFiles, ListChanges, NotKept, PutBack, Restored,
+    TurnChanges, WhyLeft,
 };
 use acton_ai::memory::{
     CreateSession, DeleteSession, InitMemoryStore, MemoryStore, PersistenceConfig,
@@ -106,6 +107,10 @@ impl Fixture {
             .with_tool(definition, move |args: Value| {
                 let there = there.clone();
                 async move {
+                    if let Some(path) = args["remove"].as_str() {
+                        std::fs::remove_file(there.join(path)).expect("it goes");
+                        return Ok(json!("ran"));
+                    }
                     let path = there.join(args["path"].as_str().unwrap_or_default());
                     let content = args["content"].as_str().unwrap_or_default();
                     std::fs::write(path, content).expect("the command writes");
@@ -210,6 +215,16 @@ impl Chat {
         })
         .await
         .expect("it comes to that")
+    }
+
+    async fn put_back(&self, back: PutBack) -> Restored {
+        let answer = self.kept.ask(back).await.expect("an answer");
+        answer.result.expect("it is tried")
+    }
+
+    /// Going back to before `turn`.
+    fn before(&self, turn: &TurnId) -> PutBack {
+        PutBack::new(self.conversation.id().clone(), turn.clone())
     }
 
     async fn let_go(&self) {
@@ -409,6 +424,221 @@ async fn a_tool_that_is_safe_to_repeat_can_still_name_a_file() {
     assert_eq!(chat.only(0).await, (FileWas::There, FileNow::AsLeft));
     // One that says nothing is taken to look only.
     assert_eq!(chat.changes().await[0].others, 0);
+}
+
+// -- Putting files back ----------------------------------------------------
+
+impl Fixture {
+    fn read(&self, name: &str) -> Option<String> {
+        std::fs::read_to_string(self.file(name)).ok()
+    }
+}
+
+fn paths(restored: &Restored) -> Vec<(PathBuf, FileNow)> {
+    let files = restored.put_back.iter();
+    files.map(|file| (file.path.clone(), file.found)).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn going_back_puts_files_back_and_can_be_undone() {
+    let fixture = Fixture::new(vec![
+        write("a.txt", "two"),
+        write("new/b.txt", "made"),
+        done(),
+        write("a.txt", "three"),
+        done(),
+    ])
+    .await;
+    fixture.put("a.txt", "one");
+    let chat = fixture.chat().await;
+    let turns = [chat.turn().await, chat.turn().await];
+
+    let restored = chat.put_back(chat.before(&turns[0])).await;
+
+    assert_eq!(
+        paths(&restored),
+        [
+            (fixture.file("a.txt"), FileNow::AsLeft),
+            (fixture.file("new/b.txt"), FileNow::AsLeft),
+        ]
+    );
+    assert!(restored.left.is_empty());
+    assert_eq!(fixture.read("a.txt").as_deref(), Some("one"));
+    assert_eq!(fixture.read("new/b.txt"), None);
+    let changes = chat.changes().await;
+    assert!(changes[0].files.is_empty(), "nothing is left to put back");
+    let undo = restored.undo.expect("it can be undone");
+    assert_eq!((&changes[2].turn, changes[2].going_back), (&undo, true));
+
+    let undone = chat.put_back(chat.before(&undo)).await;
+
+    assert_eq!(undone.put_back.len(), 2);
+    assert_eq!(fixture.read("a.txt").as_deref(), Some("three"));
+    assert_eq!(fixture.read("new/b.txt").as_deref(), Some("made"));
+    // As if nobody had gone back.
+    assert_eq!(chat.changes().await[0].files.len(), 2);
+    let names = std::fs::read_dir(fixture.file("")).expect("a folder");
+    assert_eq!(names.count(), 2, "no file of ours stays behind");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn going_back_takes_a_commands_change_along_and_says_so() {
+    let fixture = Fixture::new(vec![write("a.txt", "two"), run("a.txt", "TWO"), done()]).await;
+    fixture.put("a.txt", "one");
+    let chat = fixture.chat().await;
+    let turn = chat.turn().await;
+
+    let restored = chat.put_back(chat.before(&turn)).await;
+
+    let expected = [(fixture.file("a.txt"), FileNow::CommandToo)];
+    assert_eq!(paths(&restored), expected);
+    assert_eq!(fixture.read("a.txt").as_deref(), Some("one"));
+    // It may have been the person's work, so it has to come back.
+    let undo = restored.undo.expect("it can be undone");
+    chat.put_back(chat.before(&undo)).await;
+    assert_eq!(fixture.read("a.txt").as_deref(), Some("TWO"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_that_a_command_removed_comes_back() {
+    let remove = Round::tool_call("call_r", "run", json!({"remove": "a.txt"}));
+    let fixture = Fixture::new(vec![write("a.txt", "two"), remove, done()]).await;
+    fixture.put("a.txt", "one");
+    let chat = fixture.chat().await;
+    let turn = chat.turn().await;
+    assert_eq!(fixture.read("a.txt"), None);
+
+    let restored = chat.put_back(chat.before(&turn)).await;
+
+    let expected = [(fixture.file("a.txt"), FileNow::CommandToo)];
+    assert_eq!(paths(&restored), expected);
+    assert_eq!(fixture.read("a.txt").as_deref(), Some("one"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_somebody_else_changed_goes_back_only_when_named_as_it_is() {
+    let fixture = Fixture::new(vec![
+        write("a.txt", "two"),
+        write("in/b.txt", "two"),
+        done(),
+    ])
+    .await;
+    fixture.put("a.txt", "one");
+    std::fs::create_dir(fixture.file("in")).expect("a folder");
+    fixture.put("in/b.txt", "one");
+    let chat = fixture.chat().await;
+    let turn = chat.turn().await;
+    fixture.put("a.txt", "mine");
+    std::fs::remove_dir_all(fixture.file("in")).expect("it goes");
+    let (a, b) = (fixture.file("a.txt"), fixture.file("in/b.txt"));
+
+    let unnamed = chat.put_back(chat.before(&turn)).await;
+
+    assert!(unnamed.put_back.is_empty() && unnamed.undo.is_none());
+    assert_eq!(
+        unnamed.left,
+        [
+            (a.clone(), WhyLeft::ChangedSince),
+            (b.clone(), WhyLeft::Gone)
+        ]
+    );
+    assert_eq!(chat.changes().await.len(), 1, "nothing happened");
+
+    // The person ticks both, and goes on typing in one of them.
+    let shown = chat.changes().await[0].files.clone();
+    let named = || chat.before(&turn).and(&shown[0]).and(&shown[1]);
+    fixture.put("a.txt", "mine, longer");
+    let too_late = chat.put_back(named()).await;
+
+    assert_eq!(paths(&too_late), [(b, FileNow::Gone)]);
+    assert_eq!(too_late.left, [(a.clone(), WhyLeft::ChangedAgain)]);
+    assert_eq!(fixture.read("in/b.txt").as_deref(), Some("one"));
+    assert_eq!(fixture.read("a.txt").as_deref(), Some("mine, longer"));
+
+    fixture.put("a.txt", "mine");
+    let restored = chat.put_back(named()).await;
+    assert_eq!(paths(&restored), [(a, FileNow::ChangedSince)]);
+    assert_eq!(fixture.read("a.txt").as_deref(), Some("one"));
+    let undo = restored.undo.expect("it can be undone");
+    chat.put_back(chat.before(&undo)).await;
+    assert_eq!(fixture.read("a.txt").as_deref(), Some("mine"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_that_was_not_kept_stays() {
+    let fixture = Fixture::new(vec![write("big.bin", "small now"), done()]).await;
+    fixture.put("big.bin", vec![b'x'; 1024 * 1024 + 1]);
+    let config = fixture.config().with_file_limit_mb(1);
+    let chat = fixture.chat_with(config).await;
+    let turn = chat.turn().await;
+
+    let restored = chat.put_back(chat.before(&turn)).await;
+
+    let why = WhyLeft::NotKept(NotKept::TooLarge);
+    assert_eq!(restored.left, [(fixture.file("big.bin"), why)]);
+    assert_eq!(fixture.read("big.bin").as_deref(), Some("small now"));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn going_back_keeps_permissions_and_follows_no_link() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fixture = Fixture::new(vec![
+        write("run.sh", "two"),
+        write("in/a.txt", "two"),
+        done(),
+    ])
+    .await;
+    fixture.put("run.sh", "one");
+    let mode = std::fs::Permissions::from_mode(0o750);
+    std::fs::set_permissions(fixture.file("run.sh"), mode).expect("it is set");
+    std::fs::create_dir(fixture.file("in")).expect("a folder");
+    fixture.put("in/a.txt", "one");
+    let chat = fixture.chat().await;
+    let turn = chat.turn().await;
+    // The folder is somewhere else now, and a link leads there.
+    let elsewhere = fixture.folder.path().join("elsewhere");
+    std::fs::rename(fixture.file("in"), &elsewhere).expect("it moves");
+    std::os::unix::fs::symlink(&elsewhere, fixture.file("in")).expect("a link");
+
+    let restored = chat.put_back(chat.before(&turn)).await;
+
+    assert_eq!(
+        restored.left,
+        [(fixture.file("in/a.txt"), WhyLeft::ThroughALink)]
+    );
+    let there = std::fs::read_to_string(elsewhere.join("a.txt"));
+    assert_eq!(there.expect("it is there"), "two");
+    assert_eq!(fixture.read("run.sh").as_deref(), Some("one"));
+    let about = std::fs::metadata(fixture.file("run.sh")).expect("it is there");
+    assert_eq!(about.permissions().mode() & 0o777, 0o750);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_goes_back_while_a_turn_can_change_files() {
+    let fixture = Fixture::new(vec![write("a.txt", "two"), done()]).await;
+    fixture.put("a.txt", "one");
+    let chat = fixture.chat().await;
+    let first = chat.turn().await;
+    let running = TurnId::new();
+    let begin = KeepTurnFiles::new(chat.conversation.id().clone(), running.clone());
+    let held = chat.kept.ask(begin).await.expect("an answer");
+    let back = || chat.kept.ask(chat.before(&first));
+
+    let refused = back().await.expect("an answer").result;
+    drop(held);
+    let unknown = chat.kept.ask(chat.before(&TurnId::new())).await;
+    let done = back().await.expect("an answer").result;
+
+    let kind = refused.expect_err("a turn runs").kind;
+    assert_eq!(kind, KeptFilesErrorKind::TurnRunning { turn: running });
+    let kind = unknown
+        .expect("an answer")
+        .result
+        .expect_err("no turn")
+        .kind;
+    assert!(matches!(kind, KeptFilesErrorKind::TurnNotKept { .. }));
+    assert_eq!(done.expect("it is over").put_back.len(), 1);
 }
 
 // -- When keeping fails ----------------------------------------------------

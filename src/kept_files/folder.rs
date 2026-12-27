@@ -74,7 +74,12 @@ impl Found {
 #[serde(tag = "what", rename_all = "snake_case")]
 pub(super) enum Line {
     /// Changes of this turn are kept from here on.
-    Began { turn: TurnId },
+    Began {
+        turn: TurnId,
+        /// It is no turn: a person went back, and files were put back.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        going_back: bool,
+    },
     /// A tool is about to change `path`, which was like this.
     Changing {
         turn: TurnId,
@@ -101,7 +106,7 @@ pub(super) enum Line {
 impl Line {
     pub(super) const fn turn(&self) -> &TurnId {
         match self {
-            Self::Began { turn }
+            Self::Began { turn, .. }
             | Self::Changing { turn, .. }
             | Self::Changed { turn, .. }
             | Self::Ran { turn }
@@ -358,7 +363,7 @@ impl Folder {
 pub(super) fn turns_of(lines: &[Line]) -> Vec<TurnId> {
     let mut turns: Vec<TurnId> = Vec::new();
     for line in lines {
-        if let Line::Began { turn } = line {
+        if let Line::Began { turn, .. } = line {
             if !turns.contains(turn) {
                 turns.push(turn.clone());
             }

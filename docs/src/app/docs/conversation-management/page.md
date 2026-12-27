@@ -609,9 +609,9 @@ Each `FileChange` has the path, whether the file was there before the turn, and 
 | `FileNow` | What it means |
 | --- | --- |
 | `AsLeft` | It is as the model left it. |
-| `CommandToo` | A command ran after the model wrote it, and it changed while that ran. The person may have saved it in that time too. |
+| `CommandToo` | A command ran after the model wrote it, and it was changed or removed while that ran. The person may have saved it in that time too. |
 | `ChangedSince` | Somebody else changed it. |
-| `Gone` | It is not there any more. |
+| `Gone` | Somebody else removed it. |
 | `NotKept(why)` | There is no copy: it was too large, say, or the disk was full. |
 
 - **Turns that are missing.** A turn that is not on the list was not kept, or the size limit removed it. Say so instead of saying that it changed nothing.
@@ -621,6 +621,24 @@ Each `FileChange` has the path, whether the file was there before the turn, and 
 - **Deleting.** Copies go with their session when the `MemoryStore` is in the same runtime. Where it is in another, start a `RecordsRemover` there with `RecordsConfig::with_kept_files`. With `with_sessions_in`, copies of sessions that are gone from that database are removed at the start.
 
 The copies hold whatever was in the files. Close the folder to the model's file tools with `ActonAIBuilder::shield_from_tools`.
+
+To go back, name the turn whose changes go, with everything that came after it. Files that somebody else changed or removed stay, unless the person picks them from the list:
+
+```rust
+let mut back = PutBack::new(conversation.clone(), turn);
+for file in picked_by_the_person {
+    back = back.and(file);
+}
+let restored = kept.ask(back).await?.result?;
+```
+
+- `restored.put_back` names each file that went back, and how it was found. For one that was `CommandToo`, tell the person how to undo this: they may have saved work in it while the command ran.
+- `restored.left` names each file that stayed, and why.
+- `restored.undo` is the turn to name in another `PutBack` to undo this one, in the same conversation. What was there is always kept first, and a file for which that fails stays. The list shows it with `going_back` set.
+- Files the model made are removed. Folders stay.
+- Nothing goes back while a turn runs. A turn counts as running for as long as something holds its `TurnFiles`, so don't keep one yourself.
+- With `BranchSession`, put the files back in the old conversation first. Undo it there too.
+- Each file is looked at again right before it is replaced. A program that writes it in the instant after that loses what it wrote. A file that has several hard links loses its tie to the others.
 
 ## Context window management
 

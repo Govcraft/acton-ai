@@ -23,11 +23,17 @@ const LONGEST_WAIT: Duration = Duration::from_secs(2);
 /// [`KeepTurnFiles`](super::KeepTurnFiles), and hand it to the turn with
 /// [`TurnOptions::keep_files`](crate::conversation::TurnOptions::keep_files)
 /// or [`PromptBuilder::keep_files`](crate::prompt::PromptBuilder::keep_files).
+///
+/// The turn counts as running for as long as this or a clone of it is there,
+/// and no file is [put back](super::PutBack) meanwhile. So let go of yours
+/// once the turn has it.
 #[derive(Debug, Clone)]
 pub struct TurnFiles {
     /// Asked for its handle each time: it is another one after a restart.
     pub(super) chat: SupervisedChild,
     pub(super) turn: TurnId,
+    /// Held for as long as something can still change files for the turn.
+    pub(super) _running: Arc<()>,
 }
 
 /// Who was first: the copy, which then holds the file as it was, or the
@@ -182,9 +188,17 @@ mod tests {
             .await
             .expect("it starts");
         let turn = TurnId::new();
-        let began = super::super::folder::Line::Began { turn: turn.clone() };
+        let began = super::super::folder::Line::Began {
+            turn: turn.clone(),
+            going_back: false,
+        };
         folder.add(&[began]).expect("it is listed");
-        let files = TurnFiles { chat, turn };
+        let running = Arc::default();
+        let files = TurnFiles {
+            chat,
+            turn,
+            _running: running,
+        };
         let actor = files.chat.current().expect("it runs");
         let until = Arc::new(Notify::new());
         actor

@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use acton_reactive::prelude::*;
@@ -12,7 +12,10 @@ use futures::future::BoxFuture;
 
 use super::chat::{self, Chat};
 use super::folder::{Folder, Of};
-use super::{limit, state, KeptFilesError, KeptFilesErrorKind, TurnChanges, TurnFiles};
+use super::{
+    limit, state, Digest, FileChange, FileNow, KeptFilesError, KeptFilesErrorKind, TurnChanges,
+    TurnFiles, WhyLeft,
+};
 use crate::memory::{ListSessions, SessionDeleted};
 use crate::record::shelf::{self, OpenMark};
 use crate::types::{ConversationId, TurnId};
@@ -178,6 +181,103 @@ pub struct ChangesListed {
     pub result: Result<Vec<TurnChanges>, KeptFilesError>,
 }
 
+/// Puts files back to how they were before a turn, for going back. Answered
+/// with [`FilesPutBack`].
+///
+/// A file goes back when it is as the model left it, or as a command left it
+/// that ran after ([`FileNow::CommandToo`](super::FileNow::CommandToo)).
+/// Others stay unless the person [names](Self::also) them. A file that the
+/// model made is removed. Folders stay.
+///
+/// What is there is kept first, and a file for which that fails stays. So
+/// all of it can be [undone](Restored::undo). Refused while a turn of the
+/// conversation runs.
+///
+/// Each file is looked at again right before it is replaced. A program that
+/// writes it in the instant after that loses what it wrote.
+#[acton_message]
+#[non_exhaustive]
+pub struct PutBack {
+    /// The conversation, which has to be [kept](KeepFilesOf). Before a
+    /// [`BranchSession`](crate::memory::BranchSession) that is the one the
+    /// turns were made in, and it stays the one that can undo this.
+    pub conversation: ConversationId,
+    /// The first turn whose changes go, with all that came after it.
+    pub before: TurnId,
+    /// Files that go back although somebody else changed or removed them.
+    pub also: Vec<Named>,
+}
+
+impl PutBack {
+    /// Puts files back to how they were before `before`.
+    #[must_use]
+    pub const fn new(conversation: ConversationId, before: TurnId) -> Self {
+        Self {
+            conversation,
+            before,
+            also: Vec::new(),
+        }
+    }
+
+    /// Names a file that somebody else changed or removed, as the person was
+    /// shown it.
+    #[must_use]
+    pub fn and(mut self, file: &FileChange) -> Self {
+        self.also.push(Named {
+            path: file.path.clone(),
+            seen: file.seen.clone(),
+        });
+        self
+    }
+}
+
+/// A file the person chose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Named {
+    /// The file.
+    pub path: PathBuf,
+    /// The content the person was shown it has, or `None` for a file that
+    /// was gone. It stays when it has another by now.
+    pub seen: Option<Digest>,
+}
+
+/// What became of the files.
+#[acton_message]
+#[non_exhaustive]
+pub struct FilesPutBack {
+    /// The conversation.
+    pub conversation: ConversationId,
+    /// The files, or why nothing was tried.
+    pub result: Result<Restored, KeptFilesError>,
+}
+
+/// The files that were put back, and those that were not.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Restored {
+    /// The files that are as they were before the turn again, each with how
+    /// it was found. One that was
+    /// [`CommandToo`](super::FileNow::CommandToo) may have held work of the
+    /// person's, so say of it how to [undo](Self::undo) this.
+    pub put_back: Vec<PutBackFile>,
+    /// The files that stayed as they are, and why.
+    pub left: Vec<(PathBuf, WhyLeft)>,
+    /// What to go back to [before](PutBack::before) to undo this, in the
+    /// same conversation. `None` when nothing was put back.
+    pub undo: Option<TurnId>,
+}
+
+/// A file that was put back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PutBackFile {
+    /// The file.
+    pub path: PathBuf,
+    /// How it was until then.
+    pub found: FileNow,
+}
+
 /// Has a conversation take over what is kept of some turns of another, as
 /// after [`BranchSession`](crate::memory::BranchSession). Both have it then,
 /// and unchanged copies take no more room. Answered with [`KeptCopied`].
@@ -295,6 +395,10 @@ impl Request for KeepTurnFiles {
     type Response = TurnFilesReady;
 }
 
+impl Request for PutBack {
+    type Response = FilesPutBack;
+}
+
 impl Request for CopyKept {
     type Response = KeptCopied;
 }
@@ -302,7 +406,7 @@ impl Request for CopyKept {
 // -- The actor -------------------------------------------------------------
 
 /// Keeps the files that conversations' tools change. See the
-/// [module](self) for how to use it.
+/// [module](super) for how to use it.
 ///
 /// One actor for one folder. Each conversation has an actor of its own
 /// beneath it, so a slow disk in one does not hold up another.
@@ -321,6 +425,16 @@ struct Open {
     /// What tells other programs that it is open. `None` where the file
     /// system locks no files.
     mark: Option<Arc<OpenMark>>,
+    /// The turns that were given something to keep their files with.
+    turns: Vec<(TurnId, Weak<()>)>,
+}
+
+impl Open {
+    /// A turn that can still change files.
+    fn running(&self) -> Option<&TurnId> {
+        let mut turns = self.turns.iter();
+        turns.find_map(|(turn, held)| (held.strong_count() > 0).then_some(turn))
+    }
 }
 
 /// What is asked about one conversation.
@@ -330,6 +444,7 @@ enum Ask {
     Turn(TurnId, OutboundEnvelope),
     List(OutboundEnvelope),
     Copy(CopyKept, OutboundEnvelope),
+    PutBack(PutBack, OutboundEnvelope),
     Forget(OutboundEnvelope),
     LetGo(OutboundEnvelope),
     SessionDeleted,
@@ -408,6 +523,11 @@ impl KeptFiles {
             let copy = ctx.message().clone();
             let asked = ctx.reply_envelope();
             take(actor, copy.to.clone(), Ask::Copy(copy, asked))
+        });
+        kept.mutate_on::<PutBack>(|actor, ctx| {
+            let back = ctx.message().clone();
+            let asked = ctx.reply_envelope();
+            take(actor, back.conversation.clone(), Ask::PutBack(back, asked))
         });
         kept.mutate_on::<ForgetKept>(|actor, ctx| {
             let asked = ctx.reply_envelope();
@@ -524,9 +644,15 @@ fn take(actor: &mut Root, conversation: ConversationId, ask: Ask) -> BoxFuture<'
             Reply::ready()
         }
         Ask::Turn(turn, asked) => {
-            let given = open.map(|open| TurnFiles {
-                chat: open.chat.clone(),
-                turn: turn.clone(),
+            let given = actor.model.open.get_mut(&conversation).map(|open| {
+                let running = Arc::new(());
+                open.turns.retain(|(_, held)| held.strong_count() > 0);
+                open.turns.push((turn.clone(), Arc::downgrade(&running)));
+                TurnFiles {
+                    chat: open.chat.clone(),
+                    turn: turn.clone(),
+                    _running: running,
+                }
             });
             if given.is_some() {
                 make_room(actor);
@@ -576,6 +702,28 @@ fn take(actor: &mut Root, conversation: ConversationId, ask: Ask) -> BoxFuture<'
                             result,
                         })
                         .await;
+                }
+            })
+        }
+        Ask::PutBack(back, asked) => {
+            let running = open.and_then(Open::running).cloned();
+            let ready = match running {
+                Some(turn) => Err(KeptFilesError::new(KeptFilesErrorKind::TurnRunning {
+                    turn,
+                })),
+                None => chat.ok_or(not_open),
+            };
+            Reply::pending(async move {
+                match ready {
+                    Ok(chat) => chat.send(chat::Restore { back, asked }).await,
+                    Err(refused) => {
+                        let result = Err(refused);
+                        let answer = FilesPutBack {
+                            conversation,
+                            result,
+                        };
+                        asked.send(answer).await;
+                    }
                 }
             })
         }
@@ -681,7 +829,8 @@ fn start_chat(actor: &mut Root, marked: Marked) {
         let (open, result) = match started {
             Ok((mut chat, mark)) => {
                 let _ = chat.wait_running().await;
-                (Some(Open { chat, mark }), Ok(()))
+                let turns = Vec::new();
+                (Some(Open { chat, mark, turns }), Ok(()))
             }
             Err(error) => (None, Err(error)),
         };
@@ -712,7 +861,7 @@ fn close<F>(
     let root = actor.handle().clone();
     actor.handle().tracker().spawn(async move {
         let mark = match open {
-            Some(Open { chat, mark }) => {
+            Some(Open { chat, mark, .. }) => {
                 if let Err(error) = root.unsupervise(chat.ern()).await {
                     tracing::debug!(%error, "a conversation's actor was not stopped");
                 }

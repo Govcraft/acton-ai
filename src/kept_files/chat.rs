@@ -14,8 +14,8 @@ use futures::future::BoxFuture;
 use super::folder::{Folder, Found, Line};
 use super::step::Race;
 use super::{
-    state, ChangesListed, KeptCopied, KeptFilesError, KeptForgotten, NotKept, TurnFiles,
-    TurnFilesReady,
+    put_back, state, ChangesListed, FilesPutBack, KeptCopied, KeptFilesError, KeptForgotten,
+    NotKept, PutBack, TurnFiles, TurnFilesReady,
 };
 use crate::types::{ConversationId, TurnId};
 
@@ -88,6 +88,13 @@ pub(super) struct Copy {
     pub(super) asked: OutboundEnvelope,
 }
 
+/// Puts files back.
+#[acton_message]
+pub(super) struct Restore {
+    pub(super) back: PutBack,
+    pub(super) asked: OutboundEnvelope,
+}
+
 /// Forgets these turns, to make room.
 #[acton_message]
 pub(super) struct Drop {
@@ -153,7 +160,10 @@ pub(super) fn configure(
         let Begin { files, asked } = ctx.message().clone();
         let turn = files.turn.clone();
         let conversation = actor.model.conversation.clone();
-        let began = Line::Began { turn: turn.clone() };
+        let began = Line::Began {
+            turn: turn.clone(),
+            going_back: false,
+        };
         then(
             actor,
             move |folder| {
@@ -265,6 +275,21 @@ pub(super) fn configure(
                 if let Some(to) = to {
                     asked.send(KeptCopied { to, result }).await;
                 }
+            },
+        )
+    });
+    chat.mutate_on::<Restore>(|actor, ctx| {
+        let Restore { back, asked } = ctx.message().clone();
+        let conversation = back.conversation.clone();
+        then(
+            actor,
+            move |folder| put_back::put_back(folder, &back),
+            move |result| async move {
+                let done = FilesPutBack {
+                    conversation,
+                    result,
+                };
+                asked.send(done).await;
             },
         )
     });
