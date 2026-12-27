@@ -552,6 +552,50 @@ async fn a_grader_judges_answers_the_checks_cannot() {
 }
 
 #[tokio::test]
+async fn a_grader_that_cannot_judge_leaves_the_evaluation_undecided_with_exit_5() {
+    for (grader, why) in [
+        (
+            "echo 'the judge is down'; exit 75",
+            "the grader could not judge it: the judge is down",
+        ),
+        (
+            "no-such-judge-here 2>/dev/null",
+            "the grader could not be run: exit code 127",
+        ),
+    ] {
+        let server = MockServer::start(vec![
+            Round::text("Your refund arrives in 5 days."),
+            Round::text("Your plan is cancelled."),
+        ])
+        .await;
+        let dir = project(&server, &refund_and_cancel());
+
+        let output = acton(
+            dir.path(),
+            &[
+                "--json",
+                "eval",
+                "support",
+                "--dataset",
+                "cases.jsonl",
+                "--grader",
+                grader,
+            ],
+        )
+        .await;
+
+        assert_eq!(output.status.code(), Some(5), "{output:?}");
+        let results = results_on_stdout(&output);
+        assert_eq!(results["verdict"]["undecided"], true);
+        assert_eq!(results["summary"]["errors"], 2);
+        let trial = &results["cases"][0]["trials"][0];
+        assert_eq!(trial["error"], json!({ "kind": "grader", "message": why }));
+        // The answer was paid for and is still there.
+        assert_eq!(trial["answer"], "Your refund arrives in 5 days.");
+    }
+}
+
+#[tokio::test]
 async fn a_dataset_that_cannot_be_read_stops_before_any_model_is_called() {
     let server = MockServer::start(vec![]).await;
     let dir = project(

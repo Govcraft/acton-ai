@@ -66,12 +66,18 @@ pub(super) fn render(results: &EvalResults, results_file: Option<&str>) -> Strin
         let _ = write!(text, " ({trust})");
     }
     text.push('\n');
-    if summary.errors > 0 {
-        let _ = writeln!(
-            text,
-            "{} trials did not finish and are counted as failed",
-            summary.errors
-        );
+    let trials = results.cases.iter().flat_map(|case| &case.trials);
+    // A trial with an answer finished. What went wrong came after it.
+    let not_judged = trials
+        .filter(|trial| trial.error.is_some() && trial.answer.is_some())
+        .count();
+    for (count, what) in [
+        (summary.errors.saturating_sub(not_judged), "did not finish"),
+        (not_judged, "could not be judged"),
+    ] {
+        if count > 0 {
+            let _ = writeln!(text, "{count} trials {what} and are counted as failed");
+        }
     }
     if summary.history_shortened > 0 {
         let _ = writeln!(
@@ -169,7 +175,7 @@ fn first_reason(case: &CaseResult) -> Option<String> {
             .error
             .iter()
             .map(|error| format!("{}: {}", error.kind, error.message))
-            .chain(trial.failures.iter().cloned())
+            .chain(trial.failures.iter().map(ToString::to_string))
     });
     let first = reasons.next()?;
     let more = reasons.count();
@@ -335,6 +341,20 @@ mod tests {
     }
 
     #[test]
+    fn a_trial_the_grader_could_not_judge_is_not_said_to_have_stopped() {
+        let mut results = results();
+        results.cases[1].trials[1].answer = Some("an answer".to_string());
+
+        let text = render(&results, None);
+
+        assert!(
+            text.contains("\n1 trials could not be judged and are counted"),
+            "{text}"
+        );
+        assert!(!text.contains("did not finish"), "{text}");
+    }
+
+    #[test]
     fn the_report_reads_from_cases_to_totals_to_the_baseline() {
         let text = render(&results(), Some("out/results.json"));
 
@@ -389,7 +409,7 @@ mod tests {
     #[test]
     fn a_long_reason_is_cut() {
         let mut results = results();
-        results.cases[1].trials[0].failures = vec!["x".repeat(300)];
+        results.cases[1].trials[0].failures = vec!["x".repeat(300).into()];
 
         let text = render(&results, None);
 

@@ -235,8 +235,114 @@ fn a_bar_missed_only_by_provider_failures_is_left_undecided() {
     assert!(judged.verdict.undecided);
     assert_eq!(
         judged.verdict.reasons[1],
-        Missed::LostAtTheProvider { trials: 2 }
+        Missed::NotTheAnswers {
+            provider: 2,
+            grader: 0
+        }
     );
+}
+
+/// A trial with an answer that a shell's `code` failed.
+fn exited(number: usize, code: i32) -> TrialResult {
+    TrialResult {
+        answer: Some("an answer".to_string()),
+        failures: vec![TrialFailure::Grader(GraderFailure::Exited {
+            code,
+            said: None,
+        })],
+        ..trial(number, false)
+    }
+}
+
+/// The results of one case with `trials`, held to every one passing.
+fn results_of(trials: Vec<TrialResult>) -> EvalResults {
+    let ran = RanAs {
+        job: "support".to_string(),
+        started_at: "2026-12-27T00:00:00Z".to_string(),
+        duration_ms: 1,
+        dataset: DatasetInfo {
+            cases: 1,
+            ..dataset("same")
+        },
+        trials_per_case: trials.len(),
+        concurrency: 1,
+        provider: serde_json::Value::Null,
+        sampling: serde_json::Value::Null,
+        grader: Some("judge".to_string()),
+    };
+    let cases = vec![CaseResult::of("a".to_string(), trials)];
+    EvalResults::of(ran, cases, Bar::every_trial(), None)
+}
+
+#[test]
+fn a_grader_that_ran_for_no_answer_is_not_a_worse_model() {
+    let results = results_of(vec![exited(1, 127), exited(2, 126)]);
+
+    assert!(results.verdict.undecided, "{:?}", results.verdict);
+    assert_eq!(results.summary.errors, 2);
+    let trial = &results.cases[0].trials[0];
+    let error = trial.error.as_ref().expect("it was not judged");
+    assert_eq!(error.kind, "grader");
+    assert!(trial.failures.is_empty());
+    assert_eq!(
+        said(&results.verdict)[1],
+        "the grader could not judge 2 of the trials, and had they passed the bar would have \
+         been met, so this run does not show worse answers"
+    );
+}
+
+/// A trial with an answer on which the grader panicked.
+fn panicked(number: usize) -> TrialResult {
+    TrialResult {
+        failures: vec![TrialFailure::Grader(GraderFailure::Panicked {
+            said: Some("no JSON".to_string()),
+        })],
+        ..exited(number, 1)
+    }
+}
+
+#[test]
+fn a_grader_that_panicked_on_every_answer_is_broken_and_on_one_the_answer_is_wrong() {
+    // However it broke, it judged none of these.
+    let all = results_of(vec![panicked(1), exited(2, 127), exited(3, 126)]);
+    let one = results_of(vec![exited(1, 1), panicked(2)]);
+
+    assert!(all.verdict.undecided, "{:?}", all.verdict);
+    let error = all.cases[0].trials[0].error.as_ref();
+    let error = error.expect("it was not judged");
+    assert_eq!(error.kind, "grader");
+    assert_eq!(error.message, "the grader panicked: no JSON");
+    assert!(!one.verdict.passed && !one.verdict.undecided);
+    assert_eq!(one.summary.errors, 0);
+}
+
+#[test]
+fn a_missing_command_in_one_answer_is_that_answers_failure() {
+    let passed = TrialResult {
+        answer: Some("an answer".to_string()),
+        ..trial(1, true)
+    };
+
+    for other in [passed, exited(1, 1)] {
+        let results = results_of(vec![other, exited(2, 127)]);
+
+        assert!(!results.verdict.passed && !results.verdict.undecided);
+        assert_eq!(results.summary.errors, 0);
+        assert_eq!(results.cases[0].trials[1].failures.len(), 1);
+    }
+}
+
+#[test]
+fn an_answer_that_misses_a_check_is_wrong_whatever_became_of_its_grader() {
+    let mut wrong = exited(1, 127);
+    let check = crate::case::CheckFailure::Missing("5 days".to_string());
+    wrong.failures.insert(0, TrialFailure::Check(check));
+
+    let results = results_of(vec![wrong, exited(2, 127)]);
+
+    // The second trial says nothing, and the first alone misses the bar.
+    assert_eq!(results.summary.errors, 1);
+    assert!(!results.verdict.passed && !results.verdict.undecided);
 }
 
 #[test]

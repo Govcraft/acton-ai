@@ -13,7 +13,11 @@
 //! - [`DatasetFile::read`] reads the cases, with the digest that tells two
 //!   versions of a dataset apart.
 //!
-//! These are plain functions of finished trials. None of them runs a model.
+//! - [`Grader`] judges an answer that a case's own checks cannot, by a
+//!   command or by a function of the program's.
+//!
+//! Apart from the grader, these are plain functions of finished trials. None
+//! of them runs a model.
 //!
 //! ```no_run
 //! use acton_ai::eval::{Bar, Baseline, EvalError, EvalResults};
@@ -39,6 +43,8 @@
 mod compare;
 mod dataset;
 mod error;
+mod failure;
+mod grader;
 mod results;
 mod stats;
 #[cfg(test)]
@@ -48,6 +54,9 @@ mod verdict;
 pub use compare::{Baseline, BaselineCase, CaseChange, Comparison};
 pub use dataset::DatasetFile;
 pub use error::{EvalError, EvalErrorKind, EvalFile};
+pub(crate) use failure::held_against;
+pub use failure::TrialFailure;
+pub use grader::{Graded, Grader, GraderFailure, Judgement, COULD_NOT_JUDGE, USUAL_LIMIT};
 pub(crate) use results::{by_case, RanAs, Scored};
 pub use results::{
     CaseResult, DatasetInfo, EvalResults, Spread, Summary, TrialError, TrialResult, RESULTS_LAYOUT,
