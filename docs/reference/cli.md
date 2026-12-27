@@ -187,6 +187,21 @@ A chat that ends prints the command that resumes it, named as the program was st
 
 **Several chats at once.** A session is open in one terminal at a time, so two chats never write into one history. A second `acton-ai chat` in a project whose chat is open gets the project's next chat, `api-2` beside `api`, creates it when there is none, and says so in one line. Each chat shows its session's name at the start of the row at the bottom. With several chats in a project and none open, `chat` continues the one used last and says which; `acton-ai session list` shows them all, and `--session NAME` opens one by name. A session asked for by name that is open in another terminal is refused, and so are `run-job --session` and `session delete` for it: close it there first, or start another with `--session NAME --create`. The session is let go when its chat ends, however it ends. Where the file system cannot lock a file, the chat opens anyway and says that the session is not kept to one terminal.
 
+### Being called back
+
+Start something long and go to another window. The interactive chat calls you back when
+
+- a question has waited three seconds for your answer and you are not there, or
+- a turn, or a command you ran with `!`, took ten seconds or more and is over. One that you stopped is not told.
+
+You are told once for each, and not at all while the chat's window is the one in use. The terminal's title shows how the chat stands meanwhile: `…` while it works, `?` when it needs an answer, `✓` and `✗` when work ended since you were last there.
+
+Ghostty, iTerm2, kitty, foot and WezTerm show a notification of the system. Other terminals ring their bell, and so does any terminal inside `tmux` or `screen`. A notification has the name of the chat's folder and a few fixed words, never what a tool or the model wrote, because it can show on a locked screen.
+
+A terminal that does not say when its window loses the focus counts you as away once you have pressed no key for ten seconds. For `tmux`, `set -g focus-events on` makes it say so.
+
+`notify = false` under `[cli]` turns off the calls and the title. The line prompt has neither.
+
 ### What a turn took
 
 The interactive chat keeps a record of every turn and says so on the line under it:
@@ -460,7 +475,7 @@ A switch is between `[providers.NAME]` entries. To use another model of the same
 
 **Loosening safety.** Three changes let the model do more: approval to `auto`, the sandbox `off`, and a spend cap that is raised or removed. Each one says what it means and waits for you to type its word and press Enter. Pasted text does not count, and anything else leaves the setting as it was. The model cannot make any of these changes.
 
-**Four that count from the next chat.** `/settings records 256` sets the most the [turn records](#what-a-turn-took) of every chat may take together, in MB (`cli.record_chat_max_mb`; `0` is no limit). `/settings suggestions off` stops the chat asking the model for the check `/case` proposes (`cli.suggestions`). `/settings date off` leaves today's date out of the instructions the model is sent (`defaults.date_in_prompt`; on in a chat when nothing sets it). `/settings releases off` stops offering the model `latest_release` (`web_search.latest_release`). None of them changes a chat that is already open.
+**Five that count from the next chat.** `/settings records 256` sets the most the [turn records](#what-a-turn-took) of every chat may take together, in MB (`cli.record_chat_max_mb`; `0` is no limit). `/settings suggestions off` stops the chat asking the model for the check `/case` proposes (`cli.suggestions`). `/settings notify off` stops the chat [calling you back](#being-called-back) (`cli.notify`). `/settings date off` leaves today's date out of the instructions the model is sent (`defaults.date_in_prompt`; on in a chat when nothing sets it). `/settings releases off` stops offering the model `latest_release` (`web_search.latest_release`). None of them changes a chat that is already open.
 
 **A cap in tokens.** `token-cap` is the most tokens a run may use on the chat's provider, kept as `[budget.provider_tokens]` under the provider's name. It is the cap for a provider paid for by plan, which has no prices for a spend cap to count. `/settings token-cap 2,000,000` sets it and `/settings token-cap none` takes it away. Raising it or taking it away asks for the word, like the spend cap. It cannot be taken away while the configuration has a spend cap in dollars and the provider has no prices, because the next chat would refuse to start.
 

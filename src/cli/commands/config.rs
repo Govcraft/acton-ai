@@ -425,6 +425,9 @@ fn write_plain(output: &OutputWriter, report: &ConfigReport) -> Result<(), CliEr
         if let Some(on) = cli.suggestions {
             lines.push(format!("  suggestions:           {on}"));
         }
+        if let Some(on) = cli.notify {
+            lines.push(format!("  notify:                {on}"));
+        }
         if !lines.is_empty() {
             output.write_line("")?;
             output.write_line("CLI defaults:")?;

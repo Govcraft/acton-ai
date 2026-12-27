@@ -145,6 +145,7 @@ pub(crate) const CLASSES: &[(&str, Class, Looser)] = &[
     ("cli.default_session", Free, Never),
     ("cli.default_system_prompt", Free, Never),
     ("cli.memory", Free, Never),
+    ("cli.notify", Free, Never),
     ("cli.record", Inside("writes a record of each run"), Never),
     ("cli.record_chat", Free, Never),
     ("cli.record_chat_max_mb", Free, Never),

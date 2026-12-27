@@ -875,6 +875,7 @@ pub async fn execute<'a>(
                     again: Some(again.clone()),
                 },
                 memory: project_memory.clone(),
+                notify: defaults.notify.unwrap_or(true),
                 agents,
                 records,
             };

@@ -607,6 +607,7 @@ enum What {
     ToolRounds,
     RecordsLimit,
     Suggestions,
+    Notify,
     DateLine,
     Releases,
 }
@@ -628,7 +629,9 @@ impl What {
     fn effective(self, set: Option<&toml::Value>) -> Option<toml::Value> {
         match (self, set) {
             (_, Some(value)) => Some(value.clone()),
-            (Self::AgentsMd | Self::Suggestions | Self::Releases, None) => Some(true.into()),
+            (Self::AgentsMd | Self::Suggestions | Self::Notify | Self::Releases, None) => {
+                Some(true.into())
+            }
             // Off for a program that embeds the library. The `acton-ai`
             // command turns it on in a chat, and says so in its own list.
             (Self::DateLine, None) => Some(false.into()),
@@ -701,7 +704,7 @@ impl What {
             Self::RecordsLimit => value
                 .and_then(count)
                 .map_or_else(|| value.map(text).unwrap_or_default(), mebibytes),
-            Self::Suggestions | Self::Releases => {
+            Self::Suggestions | Self::Notify | Self::Releases => {
                 if on == Some(false) { "off" } else { "on" }.to_string()
             }
             Self::DateLine => if on == Some(true) { "on" } else { "off" }.to_string(),
@@ -1274,6 +1277,23 @@ pub(crate) fn listed(facts: &Facts<'_>) -> Vec<SettingEntry> {
             kind: switch(
                 "each suggestion is a request of its own and counts toward spend",
                 "/case takes the check you write",
+            ),
+            when: SettingWhen::NextStart,
+            resets: true,
+        },
+        None,
+    ));
+    entries.push(facts.entry(
+        key(["cli", "notify"]),
+        Described {
+            what: What::Notify,
+            name: "notify",
+            group: SettingGroup::Chat,
+            about: "Whether a chat calls you back when you are in another window: an answer \
+                    is needed, or long work is done.",
+            kind: switch(
+                "with a notification or the bell, and a mark in the title",
+                "the chat waits quietly",
             ),
             when: SettingWhen::NextStart,
             resets: true,

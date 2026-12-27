@@ -61,6 +61,7 @@ pub(crate) enum Id {
     ToolRounds,
     RecordsLimit,
     Suggestions,
+    Notify,
     DateLine,
     Releases,
 }
