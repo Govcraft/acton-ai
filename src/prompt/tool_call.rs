@@ -893,6 +893,8 @@ pub(super) fn panic_message(payload: &PanicPayload) -> &str {
 pub(super) enum ToolOutcome {
     /// The tool ran, successfully or not.
     Ran(Result<serde_json::Value, ToolError>),
+    /// The tool ran, and has a text for the model in place of its result.
+    InWords(String),
     /// The gate refused the call, with the text the model reads.
     Refused(String),
 }
@@ -903,7 +905,7 @@ impl ToolOutcome {
         match self {
             Self::Ran(Ok(value)) => serde_json::to_string(value).unwrap_or_default(),
             Self::Ran(Err(error)) => format!("Error: {error}"),
-            Self::Refused(feedback) => feedback.clone(),
+            Self::InWords(told) | Self::Refused(told) => told.clone(),
         }
     }
 }
@@ -1271,6 +1273,7 @@ impl ToolStep {
             decided_by,
             crate::record::ToolResult::Error(reason.to_string()),
             None,
+            None,
         )
         .await;
 
@@ -1386,6 +1389,10 @@ impl ToolStep {
             .as_ref()
             .ok()
             .map(|value| u64::try_from(value.to_string().len()).unwrap_or(u64::MAX));
+        let in_words = match (&self.tool, &result) {
+            (Some(tool), Ok(value)) => tool.executor.in_words(value),
+            _ => None,
+        };
         // The policy let the call ask. Whether anything came of it was the
         // person's to say.
         let said = match (&self.tool, &result) {
@@ -1406,6 +1413,7 @@ impl ToolStep {
                 Ok(value) => crate::record::ToolResult::Ok(value.clone()),
                 Err(error) => crate::record::ToolResult::Error(error.to_string()),
             },
+            in_words.clone(),
             said,
         )
         .await;
@@ -1432,7 +1440,8 @@ impl ToolStep {
             ),
         };
 
-        (ToolOutcome::Ran(result), executed)
+        let outcome = in_words.map_or(ToolOutcome::Ran(result), ToolOutcome::InWords);
+        (outcome, executed)
     }
 
     /// Writes the settlement's verdict on a call it declined to re-run.
@@ -1449,6 +1458,7 @@ impl ToolStep {
             crate::record::ToolDecision::Refused,
             Decider::Settlement,
             crate::record::ToolResult::Error(feedback.to_string()),
+            None,
             None,
         )
         .await;
@@ -1473,6 +1483,7 @@ impl ToolStep {
         decision: crate::record::ToolDecision,
         decided_by: Decider,
         result: crate::record::ToolResult,
+        in_words: Option<String>,
         said: Option<PersonSaid>,
     ) {
         let Some(recorder) = &self.recorder else {
@@ -1490,6 +1501,7 @@ impl ToolStep {
                 decided_by: decided_by.to_string(),
                 elapsed: self.started.elapsed(),
                 result,
+                in_words,
                 said,
             })
             .await;

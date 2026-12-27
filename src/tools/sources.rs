@@ -404,6 +404,7 @@ mod tests {
         use crate::record::ToolDecision;
 
         ToolCallRecord {
+            in_words: None,
             turn_id: "turn_1".to_string(),
             agent: None,
             delegated_by: None,

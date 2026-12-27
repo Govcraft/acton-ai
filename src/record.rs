@@ -415,6 +415,8 @@ pub(crate) struct ToolCallFinished {
     pub(crate) decided_by: String,
     pub(crate) elapsed: Duration,
     pub(crate) result: ToolResult,
+    /// What the model read in place of the result.
+    pub(crate) in_words: Option<String>,
     /// What the person said, when the tool itself asked them.
     pub(crate) said: Option<PersonSaid>,
 }
@@ -669,6 +671,7 @@ impl Recording {
             started_at: timestamp(started_at),
             duration_ms: millis(finished.elapsed),
             result: finished.result.clone(),
+            in_words: finished.in_words.clone(),
         });
     }
 
@@ -1151,8 +1154,13 @@ pub struct ToolCallRecord {
     pub started_at: String,
     /// How long it took from then until its result was known.
     pub duration_ms: u64,
-    /// The full result, as the model received it.
+    /// The full result, as the model received it unless
+    /// [`in_words`](Self::in_words) holds what it read instead.
     pub result: ToolResult,
+    /// The text the model read in place of the result, for a tool that has
+    /// one. See [`ToolExecutorTrait::in_words`](crate::tools::ToolExecutorTrait::in_words).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_words: Option<String>,
 }
 
 fn now() -> String {
@@ -1409,6 +1417,7 @@ mod tests {
                 decided_by: "callback".to_string(),
                 elapsed: Duration::from_millis(40),
                 result: ToolResult::Ok(serde_json::json!({ "exit_code": 0 })),
+                in_words: None,
                 said: None,
             });
         }

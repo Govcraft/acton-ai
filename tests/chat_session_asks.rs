@@ -18,8 +18,9 @@ use acton_ai::session::open::OpenChat;
 use acton_ai::session::row::{Answer as Answered, Question, What};
 use acton_ai::session::sessions::{OpenSession, Session, Sessions};
 use acton_ai::session::view::View;
+use acton_ai::tools::ToolExecutionFuture;
 use mock_llm::{provider_toml, MockServer, Round};
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio::time::timeout;
 
 /// Long enough for anything that is going to happen.
@@ -412,4 +413,67 @@ async fn each_chat_asks_its_own_person() {
     assert!(!answer(&one, AnswerCall::new(ticket, Answer::Yes)).await);
     assert!(answer(&two, AnswerCall::new(ticket, Answer::Yes)).await);
     answered(&two, 2).await;
+}
+
+/// Asks the person itself, who says no, and has plain words for the model.
+#[derive(Debug)]
+struct Asks;
+
+impl ToolExecutorTrait for Asks {
+    fn execute(&self, _args: Value) -> ToolExecutionFuture {
+        Box::pin(async { Ok(json!({"changed": false, "answer": "They said no."})) })
+    }
+
+    fn in_words(&self, result: &Value) -> Option<String> {
+        result["answer"].as_str().map(ToString::to_string)
+    }
+}
+
+/// A front end reads the tool's result, live and in a chat opened again. The
+/// model reads the same words both times.
+#[tokio::test]
+async fn a_chat_opened_again_has_the_result_and_the_model_the_words() {
+    let app = App::new(vec![
+        Round::tool_call("call_1", "ask", json!({})),
+        Round::text("I leave it."),
+        Round::text("As I said."),
+    ])
+    .await;
+    let with = |conversation: ConversationBuilder| {
+        let ask = ToolDefinition {
+            name: "ask".to_string(),
+            idempotent: true,
+            ..change()
+        };
+        let conversation = conversation.with_tool_executor(ask, Asks);
+        conversation.expect("the name is free")
+    };
+    let model_read = |request: String| {
+        let request: Value = serde_json::from_str(&request).expect("JSON");
+        let messages = request["messages"].as_array().expect("messages").clone();
+        let results = messages.into_iter().filter(|said| said["role"] == "tool");
+        results
+            .map(|said| said["content"].clone())
+            .collect::<Vec<_>>()
+    };
+
+    let session = app.open_with("main", with).await;
+    let _here = session.attend().await;
+    say(&session, "change it").await;
+    let ticket = asked(&session).await.ticket;
+    assert!(answer(&session, AnswerCall::new(ticket, Answer::Yes)).await);
+    let live = answered(&session, 2).await;
+    let returned = live.tools[0].result.as_ref().expect("it returned");
+    assert_eq!(
+        returned.output,
+        Some(json!({"changed": false, "answer": "They said no."}))
+    );
+    assert_eq!(model_read(app.last_request()), [json!("They said no.")]);
+    session.close(PATIENCE).await;
+
+    let again = app.open_with("main", with).await;
+    assert_eq!(last_answer(&again.view()).tools, live.tools);
+    say(&again, "why?").await;
+    answered(&again, 4).await;
+    assert_eq!(model_read(app.last_request()), [json!("They said no.")]);
 }

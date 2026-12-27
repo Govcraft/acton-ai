@@ -17,7 +17,7 @@ use acton_ai::config::tool::{
 };
 use acton_ai::config::{Caller, ChangeSettings, KeepSetting, SettingChange, SettingsOutcome};
 use acton_ai::prelude::*;
-use acton_ai::record::ToolDecision;
+use acton_ai::record::{ToolDecision, ToolResult};
 use acton_ai::tools::ToolExecutorTrait;
 use axum::routing::{get, post};
 use mock_llm::{MockServer, Round};
@@ -206,7 +206,8 @@ async fn a_no_holds_until_the_person_speaks_and_two_noes_close_the_setting() {
         desk.answer(&question, ProposalAnswer::Declined).await;
         let answer = call.await.unwrap();
         assert!(!said(&answer).0);
-        assert!(said(&answer).1.starts_with("The person said no."));
+        assert!(said(&answer).1.starts_with("The person said no to this"));
+        assert!(said(&answer).1.ends_with("Say no more about it."));
         let again = desk.propose("temperature", value).await.unwrap();
         assert!(said(&again).1.contains("a moment ago") || said(&again).1.contains("two values"));
     }
@@ -505,7 +506,26 @@ async fn the_record_of_a_turn_holds_the_persons_answer() {
         .await;
     turn.await.unwrap().expect("answered");
 
+    // The no reaches the model as plain words, theirs last.
+    let requests = server.requests();
+    let messages = requests[1]["messages"].as_array().expect("messages");
+    let told = messages.last().expect("the result")["content"].as_str();
+    let told = told.expect("text");
+    assert!(told.starts_with("The person said no to this"), "{told}");
+    assert!(
+        told.ends_with("because they said no. They wrote: I like it so"),
+        "{told}"
+    );
+
     let record = recorder.snapshot().await.expect("a record");
+    // The record has the tool's own result, and what the model read.
+    let declined = &record.tool_calls[0];
+    let ToolResult::Ok(result) = &declined.result else {
+        panic!("{:?}", declined.result);
+    };
+    assert_eq!(said(result), (false, told));
+    assert_eq!(declined.in_words.as_deref(), Some(told));
+    assert_eq!(record.tool_calls[4].in_words, None);
     let calls = record.tool_calls.iter();
     let held: Vec<_> = calls
         .map(|call| {
