@@ -2198,10 +2198,14 @@ impl Screen {
         let typed = self.composer.text();
         let own = slash::completions(typed).into_iter();
         let skills = self.skills.offered(typed).into_iter();
-        let matches: Vec<String> = own
+        let mut matches: Vec<String> = own
             .map(|(name, _)| name.to_string())
             .chain(skills.map(|skill| skill.name))
             .collect();
+        // `/skill:clear` is listed for `/cl` too, and has another beginning.
+        if matches.iter().any(|name| name.starts_with(typed)) {
+            matches.retain(|name| name.starts_with(typed));
+        }
         let Some(first) = matches.first() else {
             return;
         };
@@ -2213,7 +2217,7 @@ impl Screen {
                 .map(|(a, _)| a)
                 .collect()
         });
-        if shared.len() > self.composer.text().len() {
+        if shared != typed && shared.len() >= typed.len() {
             self.composer.set(&shared);
         }
     }
@@ -5394,6 +5398,29 @@ mod tests {
         type_text(&mut screen, "i", now);
         screen.key(press(KeyCode::Tab), now);
         assert!(shown(&screen, now).iter().any(|row| row == "› /history"));
+    }
+
+    /// A skill called like a command is listed below it, and Tab takes the
+    /// command.
+    #[test]
+    fn tab_takes_the_command_before_a_skill_of_the_same_name() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.knows_skills(super::super::skills::tests::skills(&[
+            ("clear", ""),
+            ("notes", ""),
+        ]));
+        type_text(&mut screen, "/cl", now);
+        let rows = shown(&screen, now);
+        let at = |name: &str| rows.iter().position(|row| row.trim().starts_with(name));
+        assert!(at("/clear").expect("the command") < at("/skill:clear").expect("the skill"));
+
+        screen.key(press(KeyCode::Tab), now);
+        assert!(shown(&screen, now).iter().any(|row| row == "› /clear"));
+
+        screen.composer.set("/NO");
+        screen.key(press(KeyCode::Tab), now);
+        assert!(shown(&screen, now).iter().any(|row| row == "› /notes"));
     }
 
     #[test]
