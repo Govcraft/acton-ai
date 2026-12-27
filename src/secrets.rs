@@ -150,6 +150,26 @@ impl Secrets {
             })
     }
 
+    /// Whether a known secret stands in one of the texts of `value`: in a
+    /// text or in the name of a field. One written into a pattern counts
+    /// too, where a backslash can stand before any sign that is no letter.
+    pub(crate) fn are_in(&self, value: &Value) -> bool {
+        match value {
+            Value::String(text) => self.are_in_text(text),
+            Value::Array(items) => items.iter().any(|item| self.are_in(item)),
+            Value::Object(fields) => fields
+                .iter()
+                .any(|(name, field)| self.are_in_text(name) || self.are_in(field)),
+            Value::Null | Value::Bool(_) | Value::Number(_) => false,
+        }
+    }
+
+    /// As [`are_in`](Self::are_in), for one text.
+    pub(crate) fn are_in_text(&self, text: &str) -> bool {
+        let holds = |text: &str| self.known.iter().any(|secret| text.contains(&**secret));
+        holds(text) || (text.contains('\\') && holds(&text.replace('\\', "")))
+    }
+
     /// `message` as it can be saved: every known secret replaced in its
     /// text and in the arguments of its tool calls, down to the names of
     /// their fields.

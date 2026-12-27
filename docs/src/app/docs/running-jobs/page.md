@@ -124,7 +124,7 @@ When a run goes wrong in production, turn its record into a case:
 acton-ai case runs/RECORD.json --expect '{"contains": "5 days"}' --dataset cases.jsonl
 ```
 
-Only the run's input is copied. Values marked as credentials are replaced with `[redacted]`, but private data is not recognised, so read the case before you commit it.
+Only the run's input is copied. Values marked as credentials are replaced with `[redacted]`. A check or a name that holds one of your configured keys is refused, because with the key replaced it would check something else. Private data is not recognised, so read the case before you commit it.
 
 ## Return one proposed action
 
