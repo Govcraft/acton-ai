@@ -55,6 +55,15 @@ pub trait McpConnector: fmt::Debug + Send + Sync + 'static {
     fn start_hint(&self) -> Option<String> {
         None
     }
+
+    /// `text`, which the server wrote in an error, without what this
+    /// connector reaches the server with: its address, with any password or
+    /// key in it, and its token.
+    ///
+    /// A connector that needs neither returns the text as it is.
+    fn without_keys(&self, text: String) -> String {
+        text
+    }
 }
 
 /// Runs `fut` on its own task and yields its output through a oneshot channel.
@@ -259,6 +268,15 @@ impl McpConnector for ConfigConnector {
 
     fn start_hint(&self) -> Option<String> {
         self.config.withheld_env_hint(&self.server_name)
+    }
+
+    fn without_keys(&self, text: String) -> String {
+        let Some(url) = self.config.url.as_deref().map(str::trim) else {
+            return text;
+        };
+        let token = self.config.auth_token_env.as_deref();
+        let token = token.and_then(|name| std::env::var(name).ok());
+        reason::without_keys(text, url, token.as_deref())
     }
 
     fn connect(&self) -> ConnectFuture {
