@@ -582,6 +582,17 @@ impl From<std::io::Error> for CliError {
     }
 }
 
+impl From<crate::job::rules::RulesError> for CliError {
+    fn from(error: crate::job::rules::RulesError) -> Self {
+        use crate::job::rules::RulesErrorKind;
+
+        match error.kind {
+            RulesErrorKind::NoSuchJob { name, available } => Self::job_not_found(name, available),
+            _ => Self::configuration(error.to_string()),
+        }
+    }
+}
+
 impl From<crate::record::writer::RecordError> for CliError {
     fn from(error: crate::record::writer::RecordError) -> Self {
         Self::request(error.to_string())

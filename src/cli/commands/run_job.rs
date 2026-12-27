@@ -3,7 +3,7 @@
 //! Jobs are defined in the config file and support autonomous tool use
 //! until the agent decides the work is complete.
 
-use super::sampling::{apply_completion_limit, SamplingArgs};
+use super::sampling::SamplingArgs;
 use crate::cli::chat_session;
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
@@ -13,14 +13,13 @@ use crate::cli::run_record::{
 use crate::cli::runtime::CliRuntime;
 use crate::cli::ConfigSource;
 use crate::error::ActonAIError;
-use crate::extract::{AnswerSpec, StructuredSpec};
 pub(crate) use crate::job::once::Structured;
 use crate::job::once::{self, Answer, Ending, Once, Standing};
+use crate::job::rules::{AnswerFile, LaidOver, Rules};
 use crate::memory::{MemoryTold, ProjectMemoryConfig};
 use crate::prompt::PromptBuilder;
 use crate::record::MemoryUse;
 use crate::stream::CollectedResponse;
-use crate::tools::builtins::BuiltinTools;
 use acton_reactive::prelude::runtime::sync::CancellationToken;
 use serde::Serialize;
 use std::io::{self, Read as _};
@@ -133,141 +132,6 @@ struct JobResponse<'a> {
     session_error: Option<&'a str>,
 }
 
-/// A flag replaces the entire answer mode. Never open a shadowed file.
-async fn answer_spec(
-    setup: &JobSetup<'_>,
-    job: &crate::config::JobConfig,
-    config_dir: &Path,
-) -> Result<Option<AnswerSpec>, CliError> {
-    if let Some(path) = setup.tools {
-        return read_proposals(path).await.map(Some);
-    }
-    if let Some(path) = setup.schema {
-        return read_schema(path).await.map(Some);
-    }
-    if let Some(path) = &job.proposal_tools {
-        return read_proposals(&config_dir.join(path)).await.map(Some);
-    }
-    if let Some(path) = &job.output_schema {
-        return read_schema(&config_dir.join(path)).await.map(Some);
-    }
-    Ok(None)
-}
-
-async fn read_proposals(path: &Path) -> Result<AnswerSpec, CliError> {
-    let bytes = tokio::fs::read(path).await.map_err(|err| {
-        CliError::configuration(format!(
-            "cannot read proposal tools {}: {err}",
-            path.display()
-        ))
-    })?;
-    let tools = serde_json::from_slice(&bytes).map_err(|err| {
-        CliError::configuration(format!("invalid proposal tools {}: {err}", path.display()))
-    })?;
-    AnswerSpec::proposals(tools).map_err(|err| {
-        CliError::configuration(format!("invalid proposal tools {}: {err}", path.display()))
-    })
-}
-
-/// Load only the selected job's schema, before the runtime can start tools
-/// or issue a model request. Tool parameters must be a JSON object.
-async fn read_schema(path: &Path) -> Result<AnswerSpec, CliError> {
-    let bytes = tokio::fs::read(path).await.map_err(|err| {
-        CliError::configuration(format!(
-            "cannot read output schema {}: {err}",
-            path.display()
-        ))
-    })?;
-    let schema: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes)
-        .map_err(|err| {
-            CliError::configuration(format!("invalid output schema {}: {err}", path.display()))
-        })?;
-    StructuredSpec::for_schema(schema.into())
-        .map(AnswerSpec::Value)
-        .map_err(|err| {
-            CliError::configuration(format!(
-                "invalid output schema {} at #{}: {err}",
-                path.display(),
-                err.instance_path()
-            ))
-        })
-}
-
-/// Fills in a message template: `{{input}}` with the input and `{{key}}`
-/// with each parameter's value.
-///
-/// The template is read once, from start to end. What is put in goes to the
-/// model as it is, so an input that holds `{{key}}` itself keeps it. A
-/// placeholder that nothing fills stays as written.
-fn apply_template(template: &str, input: Option<&str>, params: &[(String, String)]) -> String {
-    let fills = || {
-        input
-            .map(|text| ("input", text))
-            .into_iter()
-            .chain(params.iter().map(|(key, value)| (&**key, &**value)))
-    };
-    let mut filled = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(at) = rest.find("{{") {
-        filled.push_str(&rest[..at]);
-        let inside = &rest[at + 2..];
-        let found = fills().find_map(|(key, value)| {
-            let after = inside.strip_prefix(key)?.strip_prefix("}}")?;
-            Some((value, after))
-        });
-        if let Some((value, after)) = found {
-            filled.push_str(value);
-            rest = after;
-        } else {
-            // One brace on, not two: `{{{input}}}` is a placeholder in braces.
-            filled.push('{');
-            rest = &rest[at + 1..];
-        }
-    }
-    filled.push_str(rest);
-    filled
-}
-
-/// The job name that stands for the interactive chat, where the config
-/// defines no job of that name. It is what a chat turn's record has as
-/// `meta.job`, so `eval chat` runs the cases made from chat turns.
-pub(crate) const CHAT_JOB: &str = "chat";
-
-/// The interactive chat as a job: its system prompt, every tool, and no
-/// template. What the chat adds for a screen is left out, since nothing is
-/// drawn.
-fn chat_job(config: &crate::config::ActonAIConfig) -> crate::config::JobConfig {
-    let system = config
-        .cli
-        .as_ref()
-        .and_then(|cli| cli.default_system_prompt.as_deref())
-        .unwrap_or(crate::conversation::DEFAULT_SYSTEM_PROMPT);
-    crate::config::JobConfig::with_system_prompt(system)
-}
-
-/// Collect available job names from the config for error messages.
-fn available_job_names(
-    jobs: &Option<std::collections::HashMap<String, crate::config::JobConfig>>,
-) -> Vec<String> {
-    jobs.as_ref()
-        .map(|j| j.keys().cloned().collect())
-        .unwrap_or_default()
-}
-
-/// Expand the job wildcard to built-ins only. MCP and skill tools use
-/// their exact provider-facing names.
-fn expand_tools(names: &[String]) -> Vec<&str> {
-    let mut tools = Vec::new();
-    for name in names {
-        if name == "*" {
-            tools.extend(BuiltinTools::available());
-        } else {
-            tools.push(name.as_str());
-        }
-    }
-    tools
-}
-
 /// What a command asks of a job, beyond its name: the flags that shape the
 /// request. `run-job` and `eval` both fill one in.
 pub(crate) struct JobSetup<'a> {
@@ -289,6 +153,20 @@ pub(crate) struct JobSetup<'a> {
     pub(crate) date: bool,
 }
 
+impl JobSetup<'_> {
+    /// The file that replaces the job's whole answer mode, if a flag named
+    /// one.
+    fn answer_file(&self) -> Option<AnswerFile> {
+        let proposals = self
+            .tools
+            .map(|path| AnswerFile::Proposals(path.to_path_buf()));
+        proposals.or_else(|| {
+            self.schema
+                .map(|path| AnswerFile::Schema(path.to_path_buf()))
+        })
+    }
+}
+
 /// A job that is set up and ready to be given input.
 ///
 /// Everything that is the same for every input is decided once here: the
@@ -299,29 +177,16 @@ pub(crate) struct JobSetup<'a> {
 pub(crate) struct JobPlan {
     /// The runtime the job runs on.
     pub(crate) rt: CliRuntime,
-    /// The job's name.
-    pub(crate) name: String,
+    /// What every input is run with.
+    pub(crate) rules: Rules,
     /// What the run may do.
     pub(crate) trust: crate::cli::trust::Trust,
-    /// The provider the job runs against, when it is not the default.
-    pub(crate) provider: Option<String>,
     /// The directory relative paths in the config are read from.
     pub(crate) config_dir: PathBuf,
     /// The config file that was loaded, when one was.
     pub(crate) config_file: Option<PathBuf>,
-    /// The system prompt as the job wrote it.
-    pub(crate) system_prompt: String,
-    template: Option<String>,
-    sampling: crate::llm::SamplingParams,
-    tools: Option<Vec<String>>,
-    answer: Option<AnswerSpec>,
-    max_rounds: Option<usize>,
     /// The project's facts as this job is told them, when it asked to be.
     memory: Option<MemoryTold>,
-    /// Which of the [tools whose answers change from day to
-    /// day](crate::tools::builtins::CHANGES_BY_THE_DAY) the job named, and
-    /// so has.
-    names_live: Vec<&'static str>,
 }
 
 impl JobPlan {
@@ -329,13 +194,13 @@ impl JobPlan {
     /// change from day to day](crate::tools::builtins::CHANGES_BY_THE_DAY),
     /// and so has it.
     pub(crate) fn names_live(&self, tool: &str) -> bool {
-        self.names_live.contains(&tool)
+        self.rules.names_live.contains(&tool)
     }
 
     /// Every tool a run of this job is offered.
     pub(crate) fn tool_names(&self) -> Vec<String> {
         let mut names = self.rt.ai.injected_tool_names();
-        if let Some(only) = &self.tools {
+        if let Some(only) = &self.rules.tools {
             names.retain(|name| only.contains(name));
         }
         names
@@ -350,57 +215,19 @@ impl JobPlan {
     ) -> Result<Self, CliError> {
         let (mut loaded_config, config_dir, config_file) = CliRuntime::load_config(source)?;
 
-        let available = available_job_names(&loaded_config.jobs);
-        let job = match loaded_config
-            .jobs
+        let laid_over = LaidOver {
+            provider: provider_override.map(str::to_string),
+            sampling: setup.sampling.params(setup.extra_body),
+            max_tokens: setup.sampling.max_tokens,
+            max_rounds: setup.max_rounds,
+            answer: setup.answer_file(),
+            date: setup.date,
+        };
+        let rules = Rules::settle(&mut loaded_config, &config_dir, setup.name, laid_over).await?;
+        let tools: Option<Vec<&str>> = rules
+            .tools
             .as_ref()
-            .and_then(|jobs| jobs.get(setup.name))
-        {
-            Some(job) => job.clone(),
-            // The interactive chat is no job in the config, and a case made
-            // from one of its turns still has to run.
-            None if setup.name == CHAT_JOB => chat_job(&loaded_config),
-            None => return Err(CliError::job_not_found(setup.name, available)),
-        };
-        let sampling = job
-            .sampling()
-            .merge_with(&setup.sampling.params(setup.extra_body));
-
-        let answer = answer_spec(setup, &job, &config_dir).await?;
-        // Config parsing guarantees exactly one prompt source. Read a file only
-        // once so the model and a new session receive identical text.
-        let system_prompt = if let Some(file) = &job.system_prompt_file {
-            let path = config_dir.join(file);
-            tokio::fs::read_to_string(&path).await.map_err(|error| {
-                CliError::configuration(format!(
-                    "job '{}' failed to read system_prompt_file '{}': {error}",
-                    setup.name,
-                    path.display()
-                ))
-            })?
-        } else {
-            job.system_prompt.clone().unwrap_or_default()
-        };
-
-        // Select the provider once for the completion limit, context and prompt.
-        let provider = provider_override
-            .or(job.provider.as_deref())
-            .map(str::to_string);
-        apply_completion_limit(
-            &mut loaded_config,
-            provider.as_deref(),
-            setup.sampling.max_tokens.or(job.max_tokens),
-        );
-
-        let tools = if answer.as_ref().is_some_and(AnswerSpec::is_proposal) {
-            // A proposal is data. Avoid launching external programs or loading
-            // skills even if the normal tool set includes an executable namesake.
-            loaded_config.mcp_servers.clear();
-            loaded_config.skills = None;
-            Some(Vec::new())
-        } else {
-            job.tools.as_deref().map(expand_tools)
-        };
+            .map(|names| names.iter().map(String::as_str).collect());
         // A job runs with nobody to ask. The tools its definition names are the
         // operator's approval in writing; anything else that can change
         // something is refused unless the run or the config says otherwise.
@@ -409,59 +236,10 @@ impl JobPlan {
             Some(names) => trust.with_only(names.iter().copied()),
             None => trust,
         };
-        // A job does not search the web unless its `tools` name the search
-        // tool: what a search returns changes from day to day, and a job is
-        // meant to run the same on any of them. `"*"` and a job with no
-        // `tools` are not asking. Denied in the policy, so the tool is not
-        // offered and the record's configuration shows why.
-        let asks_to_search = job.tools.as_ref().is_some_and(|names| {
-            names
-                .iter()
-                .any(|name| name == crate::tools::builtins::WEB_SEARCH_TOOL)
-        });
-        if !asks_to_search {
-            loaded_config
-                .tool_policy
-                .get_or_insert_with(Default::default)
-                .deny
-                .push(crate::tools::builtins::WEB_SEARCH_TOOL.to_string());
-        }
-        // The same for the tool that asks GitHub for a project's latest
-        // release: what it returns changes the day a project publishes.
-        let asks_for_releases = job.tools.as_ref().is_some_and(|names| {
-            names
-                .iter()
-                .any(|name| name == crate::tools::builtins::LATEST_RELEASE_TOOL)
-        });
-        if !asks_for_releases {
-            loaded_config
-                .tool_policy
-                .get_or_insert_with(Default::default)
-                .deny
-                .push(crate::tools::builtins::LATEST_RELEASE_TOOL.to_string());
-        }
-        let names_live = [
-            (asks_to_search, crate::tools::builtins::WEB_SEARCH_TOOL),
-            (
-                asks_for_releases,
-                crate::tools::builtins::LATEST_RELEASE_TOOL,
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(asks, tool)| asks.then_some(tool))
-        .collect();
-
-        // A job is sent the same prompt on any day unless the run asks for
-        // the date. Settled on the config so that it holds for the agents
-        // the job hands work to, and shows in the record's configuration.
-        loaded_config
-            .defaults
-            .get_or_insert_with(Default::default)
-            .date_in_prompt = Some(setup.date);
         let rt = CliRuntime::from_config_with(
             loaded_config,
             source.explicit,
-            provider.as_deref(),
+            rules.provider.as_deref(),
             &[],
             tools.as_deref(),
             &trust,
@@ -472,10 +250,11 @@ impl JobPlan {
         // Before any input is read or sent: an eval with a setting its
         // provider cannot be sent ends here and not after its first case.
         rt.ai.check_sampling(
-            provider
+            rules
+                .provider
                 .as_deref()
                 .unwrap_or_else(|| rt.ai.default_provider_name()),
-            &sampling,
+            &rules.sampling,
         )?;
 
         // A job is told what earlier chats saved only when the run asks for
@@ -485,9 +264,12 @@ impl JobPlan {
             use acton_reactive::prelude::ActorHandleInterface as _;
 
             let store = rt.open_facts().await?;
-            let window = rt
-                .ai
-                .context_window_for(provider.as_deref().unwrap_or(rt.ai.default_provider_name()));
+            let window = rt.ai.context_window_for(
+                rules
+                    .provider
+                    .as_deref()
+                    .unwrap_or(rt.ai.default_provider_name()),
+            );
             let project = crate::cli::project::Project::containing(&trust.workspace);
             let config = ProjectMemoryConfig::new(store.clone(), project.key())
                 .within(window)
@@ -510,19 +292,11 @@ impl JobPlan {
 
         Ok(Self {
             rt,
-            name: setup.name.to_string(),
+            rules,
             trust,
-            provider,
             config_dir,
             config_file,
-            system_prompt,
-            template: job.message_template.clone(),
-            sampling,
-            tools: tools.map(|names| names.into_iter().map(str::to_string).collect()),
-            answer,
-            max_rounds: setup.max_rounds.or(job.max_tool_rounds),
             memory,
-            names_live,
         })
     }
 
@@ -533,24 +307,22 @@ impl JobPlan {
         input: Option<&str>,
         params: &[(String, String)],
     ) -> Result<String, CliError> {
-        match (&self.template, input) {
-            (Some(template), _) => Ok(apply_template(template, input, params)),
-            (None, Some(input)) => Ok(input.to_string()),
-            (None, None) => Err(CliError::no_input()),
-        }
+        self.rules
+            .message(input, params)
+            .ok_or_else(CliError::no_input)
     }
 
     /// The sampling settings every request of this job is sent with, before
     /// the provider's own defaults.
     pub(crate) fn sampling(&self) -> &crate::llm::SamplingParams {
-        &self.sampling
+        &self.rules.sampling
     }
 
     /// The system prompt the model is sent: the job's, with what the CLI
     /// adds to every prompt, and the project's facts when the run asked for
     /// them.
     pub(crate) fn system_prompt_sent(&self) -> String {
-        let instructed = self.rt.system_prompt(&self.system_prompt);
+        let instructed = self.rt.system_prompt(&self.rules.system_prompt);
         match &self.memory {
             Some(memory) => memory.after(&instructed),
             None => instructed,
@@ -565,14 +337,14 @@ impl JobPlan {
             .prompt(message)
             .context_sources(self.rt.context_sources())
             .system(self.system_prompt_sent());
-        if !self.sampling.is_empty() {
-            prompt = prompt.sampling(self.sampling.clone());
+        if !self.rules.sampling.is_empty() {
+            prompt = prompt.sampling(self.rules.sampling.clone());
         }
-        if let Some(names) = &self.tools {
+        if let Some(names) = &self.rules.tools {
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
             prompt = prompt.only_tools(&names);
         }
-        if let Some(max) = self.max_rounds {
+        if let Some(max) = self.rules.max_rounds {
             prompt = prompt.max_tool_rounds(max);
         }
         prompt
@@ -608,13 +380,13 @@ impl JobPlan {
             id: run.id,
             acton_ai_version: env!("CARGO_PKG_VERSION"),
             command: run.command,
-            job: &self.name,
+            job: &self.rules.name,
             session: None,
             status,
             error,
             stop_reason,
             answer,
-            provider: ProviderMeta::of(&self.rt, self.provider.as_deref()),
+            provider: ProviderMeta::of(&self.rt, self.rules.provider.as_deref()),
             settings: Settings::of(
                 &self.rt,
                 &self.trust,
@@ -635,7 +407,7 @@ impl JobPlan {
         &self,
         prompt: PromptBuilder,
     ) -> Result<(CollectedResponse, Option<Structured>), CliError> {
-        Ok(once::answered(prompt, self.answer.clone()).await?)
+        Ok(once::answered(prompt, self.rules.answer.clone()).await?)
     }
 }
 
@@ -720,7 +492,7 @@ pub async fn execute<'a>(
     let once = Once {
         ai: &rt.ai,
         prompt: plan.prompt(user_content.clone()),
-        answer: plan.answer.clone(),
+        answer: plan.rules.answer.clone(),
         recording,
         // Nobody stops a run of this command but by ending the process.
         stop: CancellationToken::new(),
@@ -986,116 +758,5 @@ mod tests {
         let result = parse_param("noequals");
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("KEY=VALUE"));
-    }
-
-    #[test]
-    fn apply_template_replaces_input() {
-        let result = apply_template("Summarize: {{input}}", Some("hello world"), &[]);
-        assert_eq!(result, "Summarize: hello world");
-    }
-
-    #[test]
-    fn apply_template_replaces_params() {
-        let params = vec![
-            ("lang".to_string(), "rust".to_string()),
-            ("style".to_string(), "concise".to_string()),
-        ];
-        let result = apply_template("Write {{lang}} code, be {{style}}", None, &params);
-        assert_eq!(result, "Write rust code, be concise");
-    }
-
-    #[test]
-    fn apply_template_replaces_both() {
-        let params = vec![("format".to_string(), "JSON".to_string())];
-        let result = apply_template(
-            "Convert {{input}} to {{format}}",
-            Some("some data"),
-            &params,
-        );
-        assert_eq!(result, "Convert some data to JSON");
-    }
-
-    #[test]
-    fn apply_template_no_replacements() {
-        let result = apply_template("plain text", None, &[]);
-        assert_eq!(result, "plain text");
-    }
-
-    #[test]
-    fn apply_template_input_not_replaced_when_none() {
-        let result = apply_template("prefix {{input}} suffix", None, &[]);
-        assert_eq!(result, "prefix {{input}} suffix");
-    }
-
-    #[test]
-    fn apply_template_leaves_what_it_put_in_alone() {
-        let params = [
-            ("lang".to_string(), "{{style}} French".to_string()),
-            ("style".to_string(), "formal".to_string()),
-        ];
-        let result = apply_template(
-            "Translate to {{lang}} ({{style}}): {{input}}",
-            Some("Write {{lang}} and {{input}} in the header"),
-            &params,
-        );
-        assert_eq!(
-            result,
-            "Translate to {{style}} French (formal): Write {{lang}} and {{input}} in the header"
-        );
-    }
-
-    #[test]
-    fn apply_template_finds_a_placeholder_among_other_braces() {
-        let params = [("key".to_string(), "é".to_string())];
-        let result = apply_template("{{{input}}} {{ü}} {{key}}{{ {{key", Some("x"), &params);
-        assert_eq!(result, "{x} {{ü}} é{{ {{key");
-    }
-
-    #[test]
-    fn apply_template_prefers_the_input_and_the_first_of_two_params() {
-        let params = [("input", "param"), ("key", "first"), ("key", "second")]
-            .map(|(key, value)| (key.to_string(), value.to_string()));
-        assert_eq!(
-            apply_template("{{input}} {{key}}", Some("stdin"), &params),
-            "stdin first"
-        );
-        assert_eq!(apply_template("{{input}}", None, &params), "param");
-    }
-
-    #[test]
-    fn available_job_names_none() {
-        let names = available_job_names(&None);
-        assert!(names.is_empty());
-    }
-
-    #[test]
-    fn available_job_names_some() {
-        use std::collections::HashMap;
-        let mut jobs = HashMap::new();
-        jobs.insert(
-            "summarize".to_string(),
-            crate::config::JobConfig {
-                system_prompt: Some(String::new()),
-                system_prompt_file: None,
-                message_template: None,
-                output_schema: None,
-                proposal_tools: None,
-                provider: None,
-                max_tokens: None,
-                temperature: None,
-                top_k: None,
-                top_p: None,
-                frequency_penalty: None,
-                presence_penalty: None,
-                seed: None,
-                stop_sequences: None,
-                reasoning_effort: None,
-                extra_body: crate::llm::ExtraBody::default(),
-                tools: None,
-                max_tool_rounds: None,
-            },
-        );
-        let names = available_job_names(&Some(jobs));
-        assert_eq!(names, vec!["summarize".to_string()]);
     }
 }

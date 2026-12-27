@@ -13,11 +13,11 @@ use crate::audit::AuditConfig;
 use crate::case::text_of;
 use crate::config::{redact, ActonAIConfig, ApprovalMode, ToolPolicyFileConfig};
 use crate::facade::ActonAI;
+use crate::job::rules::live_tools;
 use crate::llm::SamplingParams;
 use crate::policy::{ApprovalDecision, ToolInvocation};
 use crate::record::RunRecord;
 use crate::safe_defaults::{refuse_changes, ApprovalInForce, SafeDefaults};
-use crate::tools::builtins::CHANGES_BY_THE_DAY;
 
 /// What the probe prints when its write was refused.
 const WRITE_REFUSED: &str = "acton-ai-probe:refused";
@@ -355,7 +355,8 @@ impl Launch {
             rules.deny = parent.denylist().to_vec();
             rules.per_turn_caps = parent.caps().clone();
         }
-        rules.deny.extend(CHANGES_BY_THE_DAY.map(str::to_string));
+        let (_, refused) = live_tools(&[]);
+        rules.deny.extend(refused.into_iter().map(str::to_string));
         rules
     }
 }

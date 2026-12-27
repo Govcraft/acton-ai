@@ -5,7 +5,7 @@
 //! `--skill-dir` flag that loads agent skills into the runtime; the model
 //! can then discover them via `list_skills` / `activate_skill`.
 
-use super::sampling::{apply_completion_limit, SamplingArgs};
+use super::sampling::SamplingArgs;
 use crate::cli::chat_changes::ChatChanges;
 use crate::cli::chat_records::ChatRecords;
 use crate::cli::chat_session::{self, SessionChoice};
@@ -158,7 +158,7 @@ pub async fn execute<'a>(
         }
         (config, _, config_file) = CliRuntime::load_config(source)?;
     }
-    apply_completion_limit(&mut config, provider_override, args.sampling.max_tokens);
+    config.limit_answers_of(provider_override, args.sampling.max_tokens);
 
     // What `/settings` lists: the configuration as this chat runs with it,
     // and which of its values the file holds. Only a chat with a person in
