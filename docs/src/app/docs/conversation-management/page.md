@@ -487,6 +487,9 @@ let left = session.close(CLOSE_LIMIT).await;
 - **Closing** stops what runs, saves, and lets go of the store's claim. `close` gives the last view, whose `unsaved` names what the store does not have. A runtime that shuts down does not close its sessions for you.
 - **When the actor stops by a fault**, its supervisor starts it again. It takes the chat up from the last view: a turn that ran is stopped and kept with what it had written, what waited goes on, and what was not saved is saved. Ask `session.running()` for the actor each time you send, because it is another one then. It waits while the actor starts.
 - **Files the tools change** are kept as they were with `keeping_files(&kept)`, where `kept` is a `kept_files::KeptFiles` actor. Its list names each turn as `answer.turn` does. Where files cannot be kept, the chat goes on without.
+- **Project memory** comes in with `with_memory(&memory, told)`, where `memory` is the chat's `ProjectMemory` and `told` its answer to `WhatWasTold`. The facts follow your system prompt. What others change while the chat is open is told before the next question, and is a `What::MemoryChanged` row.
+- **Instruction files** such as `AGENTS.md` come in with `with_instructions(&files)`, where `files` is an `InstructionFiles` actor. Those in force are looked up for each question. Your front end still shows the files and sends that actor the person's answers. With either of these two the session writes the system prompt, so build the conversation with your own text alone.
+- **What does not come in time** is left out, and the question goes without it. `view.went_without` names it and says why.
 - `SessionOpened`, `TurnSaved` and `SessionClosed` are broadcast for other actors.
 
 From the moment a session has a conversation, only the session sends to it.

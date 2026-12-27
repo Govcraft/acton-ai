@@ -826,7 +826,7 @@ async fn slow_to_keep(place: &Place, let_it: &Arc<Notify>) -> (ActorHandle, temp
 }
 
 #[tokio::test]
-async fn a_turn_can_be_stopped_before_its_files_are_kept() {
+async fn a_turn_that_waits_for_its_files_is_stopped_at_once() {
     let place = Place::new(vec![write_a(), Round::text("Done.")]).await;
     let let_it = Arc::new(Notify::new());
     let (slow, _folder) = slow_to_keep(&place, &let_it).await;
@@ -835,12 +835,6 @@ async fn a_turn_can_be_stopped_before_its_files_are_kept() {
     say(&writes.session, "one").await;
     let row = writes.session.view().turn.expect("it runs").row;
     chat(&writes.session).await.send(Stop { row }).await;
-    let stopping = |view: &View| {
-        let turn = view.turn.as_ref();
-        turn.is_some_and(|turn| turn.step == Step::Stopping)
-    };
-    once(&writes.session, stopping).await;
-    let_it.notify_one();
 
     let view = once(&writes.session, |view| {
         at_rest(view) && view.rows.len() == 2

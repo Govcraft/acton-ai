@@ -59,6 +59,7 @@ use acton_reactive::prelude::*;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How long to wait for the store: for as long as it may wait for another
@@ -454,6 +455,14 @@ struct Tells {
 }
 
 impl MemoryNews {
+    /// The changes, one on each line, without what the model is told around
+    /// them. A saved chat reads back so as
+    /// [`Noted::MemoryChanged`](crate::memory::note::Noted::MemoryChanged).
+    #[must_use]
+    pub fn changes(&self) -> Arc<str> {
+        Arc::from(changes_noted(&self.text).unwrap_or(&self.text))
+    }
+
     /// Writes the text in `budget` tokens, and gives the facts it tells of.
     /// `None` when there is nothing to tell.
     ///

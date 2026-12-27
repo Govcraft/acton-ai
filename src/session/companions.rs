@@ -1,0 +1,145 @@
+//! Whom an open chat asks before a question goes to the model.
+//!
+//! Each of them is an actor the front end started and gave the session. All
+//! are asked at the same moment, beside the session's mailbox, and each has
+//! a limit. The question then goes with whatever has come: a turn can do
+//! without any of them, and the [`View`](super::view::View) says which it
+//! [did without](super::view::View::went_without).
+
+use super::view::Without;
+use crate::audit::ContextSource;
+use crate::instructions::{InForce, InForceNow};
+use crate::kept_files::{KeepTurnFiles, TurnFiles};
+use crate::memory::{MemoryNews, MemoryTold, NewsForTurn, MEMORY_REPLY};
+use crate::types::{ConversationId, TurnId};
+use acton_reactive::prelude::*;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How long the keeper of files gets. It makes a folder.
+const FILES_REPLY: Duration = Duration::from_secs(5);
+
+/// How long a look at the instruction files may take.
+const LOOK_REPLY: Duration = Duration::from_secs(2);
+
+/// The actors beside one chat.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Companions {
+    /// The [`KeptFiles`](crate::kept_files::KeptFiles) that keeps the files
+    /// the chat's turns change.
+    pub(super) files: Option<ActorHandle>,
+    /// The [`InstructionFiles`](crate::instructions::InstructionFiles).
+    pub(super) instructions: Option<ActorHandle>,
+    /// The [`ProjectMemory`](crate::memory::ProjectMemory), with what it
+    /// told when the chat was opened.
+    pub(super) memory: Option<(ActorHandle, Arc<MemoryTold>)>,
+    /// The chat's own system prompt, with nothing of theirs in it.
+    pub(super) prompt: String,
+}
+
+/// To the session: what its companions had for a turn.
+#[acton_message]
+pub(super) struct Prepared {
+    pub(super) turn: TurnId,
+    pub(super) files: Option<TurnFiles>,
+    /// The system prompt from this turn on. `None` leaves it as it is.
+    pub(super) prompt: Option<String>,
+    /// The instruction files in that prompt.
+    pub(super) sources: Vec<ContextSource>,
+    /// What the model has to hear of memory before the question.
+    pub(super) news: Option<MemoryNews>,
+    /// What did not come.
+    pub(super) without: Vec<Without>,
+}
+
+impl Companions {
+    /// Whether there is anybody to ask.
+    pub(super) const fn are_there(&self) -> bool {
+        self.files.is_some() || self.instructions.is_some() || self.memory.is_some()
+    }
+
+    /// Asks them all about `turn`. A question that is put to the model
+    /// `again` stands at the end of the history already, so no news may
+    /// follow it: it stays news until the next one.
+    pub(super) async fn prepare(
+        self,
+        conversation: ConversationId,
+        turn: TurnId,
+        again: bool,
+    ) -> Prepared {
+        let news = self.memory.as_ref().filter(|_| !again);
+        let (files, given, news) = futures::join!(
+            files_of(self.files.as_ref(), conversation, turn.clone()),
+            in_force(self.instructions.as_ref()),
+            news_of(news.map(|(memory, _)| memory)),
+        );
+        let mut without = Vec::new();
+        let files = came(files, Without::KeptFiles, &mut without);
+        let given = came(given, Without::Instructions, &mut without);
+        let news = came(news, Without::MemoryNews, &mut without);
+        Prepared {
+            turn,
+            files,
+            prompt: self.prompt_with(given.as_ref()),
+            sources: given.map(|given| given.sources).unwrap_or_default(),
+            news,
+            without,
+        }
+    }
+
+    /// The chat's own text, then the instructions, then the facts.
+    fn prompt_with(&self, given: Option<&InForce>) -> Option<String> {
+        if self.instructions.is_none() && self.memory.is_none() {
+            return None;
+        }
+        let prompt = given.map_or_else(|| self.prompt.clone(), |given| given.after(&self.prompt));
+        Some(match &self.memory {
+            Some((_, told)) => told.after(&prompt),
+            None => prompt,
+        })
+    }
+}
+
+/// What came, with why it did not put on the list.
+fn came<T>(
+    asked: Result<Option<T>, String>,
+    named: impl FnOnce(Arc<str>) -> Without,
+    without: &mut Vec<Without>,
+) -> Option<T> {
+    asked.unwrap_or_else(|why| {
+        let missing = named(Arc::from(why));
+        tracing::warn!(?missing, "a turn goes without something");
+        without.push(missing);
+        None
+    })
+}
+
+async fn files_of(
+    kept: Option<&ActorHandle>,
+    conversation: ConversationId,
+    turn: TurnId,
+) -> Result<Option<TurnFiles>, String> {
+    let Some(kept) = kept else { return Ok(None) };
+    let begins = KeepTurnFiles::new(conversation, turn);
+    let ready = kept.ask_with_timeout(begins, FILES_REPLY).await;
+    let ready = ready.map_err(|error| error.to_string())?.result;
+    ready.map(Some).map_err(|error| error.to_string())
+}
+
+async fn in_force(instructions: Option<&ActorHandle>) -> Result<Option<InForce>, String> {
+    let Some(instructions) = instructions else {
+        return Ok(None);
+    };
+    let said = instructions.ask_with_timeout(InForceNow, LOOK_REPLY).await;
+    said.map(|said| Some(said.in_force))
+        .map_err(|error| error.to_string())
+}
+
+async fn news_of(memory: Option<&ActorHandle>) -> Result<Option<MemoryNews>, String> {
+    let Some(memory) = memory else {
+        return Ok(None);
+    };
+    let found = memory.ask_with_timeout(NewsForTurn, MEMORY_REPLY).await;
+    let found = found.map_err(|error| error.to_string())?.result;
+    found.map_err(|error| error.to_string())
+}

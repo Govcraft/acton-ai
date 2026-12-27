@@ -16,12 +16,13 @@
 
 use super::asked;
 use super::choices::{self, Choices};
+use super::companions::{Companions, Prepared};
 use super::ledger::{Entry, Ledger, NotKept, Place};
 use super::note::{AnsweredBy, Returned};
 use super::row::{Command, Printed, Question, RowId, What};
 use super::rules::{Effect, Event, Outcome, Refusal, Rules};
 use super::sessions::SessionOver;
-use super::view::{Step, View};
+use super::view::View;
 use crate::approval::desk::{Answered, CallAnswered};
 use crate::config::tool::PersonSpoke;
 use crate::config::{ConfigChanged, ConfigReloaded};
@@ -31,8 +32,8 @@ use crate::conversation::{
 };
 use crate::facade::{ActonAI, ProvidersChanged};
 use crate::input::Goes;
-use crate::kept_files::{KeepTurnFiles, LetGoOfFiles, TurnFiles};
-use crate::memory::{CompactionRecord, ReleaseSession};
+use crate::kept_files::LetGoOfFiles;
+use crate::memory::{CompactionRecord, ConversationCleared, MemoryNews, NewsTold, ReleaseSession};
 use crate::messages::{Content, Message};
 use crate::prompt::BackgroundTurn;
 use crate::shell::{
@@ -266,14 +267,6 @@ struct Interrupted {
 #[acton_message]
 struct AnswersHeard;
 
-/// The files the next turn changes are kept from here on, or not: a turn
-/// can do without.
-#[acton_message]
-struct FilesReady {
-    turn: TurnId,
-    files: Option<TurnFiles>,
-}
-
 /// The conversation has heard of a command that is over.
 #[acton_message]
 struct CommandNoted {
@@ -305,9 +298,8 @@ pub(super) struct Setup {
     pub(super) shell: Option<ActorHandle>,
     /// `None` for a chat that is not saved.
     pub(super) place: Option<Place>,
-    /// The [`KeptFiles`](crate::kept_files::KeptFiles) that keeps the files
-    /// the chat's turns change. `None` when nobody does.
-    pub(super) files: Option<ActorHandle>,
+    /// Whom it asks before each question.
+    pub(super) companions: Companions,
     /// Everybody who is there to answer listens to it.
     pub(super) people: tokio::sync::watch::Sender<()>,
     /// Holds the rules for the settings a model proposes. `None` when it can
@@ -327,21 +319,6 @@ impl fmt::Debug for Setup {
             .field("place", &self.place)
             .finish_non_exhaustive()
     }
-}
-
-/// Asks `kept` for what a turn needs to have its files kept.
-async fn files_of(kept: ActorHandle, conversation: ConversationId, turn: TurnId) -> FilesReady {
-    let begins = KeepTurnFiles::new(conversation, turn.clone());
-    let failed = match kept.ask(begins).await.map(|ready| ready.result) {
-        Ok(Ok(files)) => {
-            let files = Some(files);
-            return FilesReady { turn, files };
-        }
-        Ok(Err(error)) => error.to_string(),
-        Err(error) => error.to_string(),
-    };
-    tracing::warn!(error = %failed, "files this turn changes are not kept");
-    FilesReady { turn, files: None }
 }
 
 /// A question on its way to the conversation.
@@ -403,7 +380,7 @@ pub struct ChatSession {
     /// because the next one replaces it.
     saving: Option<BackgroundTurn>,
     working: Option<BackgroundTurn>,
-    /// The question that goes once the turn's files are kept.
+    /// The question that goes once the chat's companions have answered.
     asking: Option<Asking>,
     pub(super) choices: Choices,
     /// Nothing but the save of the choices keeps the chat from closing.
@@ -718,23 +695,36 @@ fn from_the_rest(chat: &mut ManagedActor<Idle, ChatSession>) {
             .extend(apply(actor, |_| Event::TurnSettled { turn }).0 .0);
         doing.all()
     });
-    chat.mutate_on::<FilesReady>(|actor, ctx| {
-        let FilesReady { turn, files } = ctx.message().clone();
+    chat.mutate_on::<Prepared>(|actor, ctx| {
+        let prepared = ctx.message().clone();
+        let turn = prepared.turn.clone();
         let asking = actor.model.asking.take_if(|asking| asking.turn == turn);
         let Some(mut asking) = asking else {
             return Reply::ready();
         };
-        if let Some(files) = &files {
+        asking.options = asking.options.context_sources(prepared.sources);
+        if let Some(files) = &prepared.files {
             asking.options = asking.options.keep_files(files);
         }
+        let heard = Event::Prepared {
+            turn,
+            memory: prepared.news.as_ref().map(MemoryNews::changes),
+            without: prepared.without,
+        };
+        let mut doing = apply(actor, |_| heard).0;
         let setup = actor.model.setup();
-        let mut doing = Doing::default();
-        begin(&setup, asking, &mut doing);
-        if actor.model.rules.step() == Some(Step::Stopping) {
-            // Asked to before there was a turn to stop.
-            let ai = setup.ai.clone();
-            doing.then(async move { ai.cancel_turn(&turn).await });
+        if let Some(prompt) = prepared.prompt {
+            let conversation = setup.conversation.clone();
+            doing.then(async move { conversation.set_system_prompt(prompt).await });
         }
+        if let (Some(news), Some((memory, _))) = (prepared.news, setup.companions.memory.clone()) {
+            let conversation = setup.conversation.clone();
+            doing.then(async move {
+                conversation.note(news.text.clone()).await;
+                memory.send(NewsTold { news }).await;
+            });
+        }
+        begin(&setup, asking, &mut doing);
         doing.all()
     });
     // A command nobody else shows. Its output is let through, so that the
@@ -853,6 +843,14 @@ fn carry_out(actor: &mut Chat, effects: Vec<Effect>, doing: &mut Doing) -> Answe
         match effect {
             Effect::Ask { turn, said, again } => ask(actor, turn, &said, again, doing),
             Effect::CancelTurn { turn } => {
+                // One that waits for the chat's companions never reaches the
+                // conversation, so that nothing of it is sent.
+                let waits = |asking: &mut Asking| asking.turn == turn;
+                if actor.model.asking.take_if(waits).is_some() {
+                    actor.model.working = None;
+                    not_asked(actor, turn, Outcome::stopped(), doing);
+                    continue;
+                }
                 let ai = setup.ai.clone();
                 doing.then(async move { ai.cancel_turn(&turn).await });
             }
@@ -862,7 +860,15 @@ fn carry_out(actor: &mut Chat, effects: Vec<Effect>, doing: &mut Doing) -> Answe
             Effect::Clear => {
                 actor.model.carried.ledger.cleared();
                 let conversation = setup.conversation.clone();
-                doing.then(async move { conversation.clear().await });
+                let memory = setup.companions.memory.clone();
+                doing.then(async move {
+                    conversation.clear().await;
+                    // What the model heard since the chat opened is news to
+                    // it again.
+                    if let Some((memory, _)) = memory {
+                        memory.send(ConversationCleared).await;
+                    }
+                });
             }
             Effect::Refused { because, .. } => answer.refused = Some(because),
             Effect::AnswerCall {
@@ -916,10 +922,8 @@ fn ask(actor: &mut Chat, turn: TurnId, said: &Question, again: bool, doing: &mut
         .find_map(|image| image.validate().err())
         .map(|error| error.to_string());
     if let Some(why) = refused {
-        // The conversation would not take it, and would send no end.
-        turn_over(actor, &turn, Outcome::failed(why), &[], doing);
-        let settled = actor.model.rules.apply(Event::TurnSettled { turn });
-        carry_out(actor, settled, doing);
+        // The conversation would not take it.
+        not_asked(actor, turn, Outcome::failed(why), doing);
         return;
     }
     let history = setup.conversation.history();
@@ -930,7 +934,8 @@ fn ask(actor: &mut Chat, turn: TurnId, said: &Question, again: bool, doing: &mut
         .turn_id(turn.clone());
     let meanwhile = setup.conversation.added_while_it_worked();
     let ledger = &mut actor.model.carried.ledger;
-    if ledger.asks(&history, &meanwhile, &question, again) {
+    let again = ledger.asks(&history, &meanwhile, &question, again);
+    if again {
         options = options.again();
     }
     actor.model.carried.asked_of = actor.model.choices.answers(&setup.ai);
@@ -939,15 +944,23 @@ fn ask(actor: &mut Chat, turn: TurnId, said: &Question, again: bool, doing: &mut
         content,
         options,
     };
-    match setup.files.clone() {
-        None => begin(&setup, asking, doing),
-        Some(kept) => {
-            actor.model.asking = Some(asking);
-            let ready = files_of(kept, setup.conversation.id().clone(), turn);
-            let ready = BackgroundTurn::start(actor.handle(), ready);
-            actor.model.working = Some(ready);
-        }
+    if !setup.companions.are_there() {
+        begin(&setup, asking, doing);
+        return;
     }
+    actor.model.asking = Some(asking);
+    let conversation = setup.conversation.id().clone();
+    let companions = setup.companions.clone();
+    let prepared = companions.prepare(conversation, turn, again);
+    actor.model.working = Some(BackgroundTurn::start(actor.handle(), prepared));
+}
+
+/// The turn is over before the conversation heard of it, which would
+/// otherwise say how it ended.
+fn not_asked(actor: &mut Chat, turn: TurnId, outcome: Outcome, doing: &mut Doing) {
+    turn_over(actor, &turn, outcome, &[], doing);
+    let settled = actor.model.rules.apply(Event::TurnSettled { turn });
+    carry_out(actor, settled, doing);
 }
 
 /// Gives the conversation a question. How it ends comes back as messages.
@@ -1195,7 +1208,7 @@ pub(super) fn close(actor: &mut Chat, doing: &mut Doing) {
             number,
         };
         setup.sessions.send(over).await;
-        if let Some(kept) = &setup.files {
+        if let Some(kept) = &setup.companions.files {
             let conversation = conversation.clone();
             kept.send(LetGoOfFiles { conversation }).await;
         }
@@ -1213,7 +1226,7 @@ pub(super) fn close(actor: &mut Chat, doing: &mut Doing) {
 #[cfg(test)]
 mod tests {
     use super::super::row::Row;
-    use super::super::view::RunningTurn;
+    use super::super::view::{RunningTurn, Step};
     use super::*;
     use crate::llm::ProviderConfig;
 
@@ -1248,7 +1261,7 @@ mod tests {
             ai,
             shell: None,
             place: None,
-            files: None,
+            companions: Companions::default(),
             proposals: None,
             people: tokio::sync::watch::Sender::new(()),
             sessions: runtime.new_actor::<ChatSession>().start().await,
