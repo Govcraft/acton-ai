@@ -23,7 +23,9 @@ use super::note::{AnsweredBy, Returned};
 use super::row::{Command, Printed, Question, RowId, What};
 use super::rules::{Effect, Event, Outcome, Refusal, Rules};
 use super::sessions::SessionOver;
+use super::took;
 use super::view::View;
+use crate::accounting::UsageSnapshot;
 use crate::approval::desk::{Answered, CallAnswered};
 use crate::config::tool::PersonSpoke;
 use crate::config::{ConfigChanged, ConfigReloaded};
@@ -61,7 +63,7 @@ pub const CLOSE_LIMIT: Duration =
 const PACE: Duration = Duration::from_millis(40);
 
 /// How long a turn that has ended waits for the last of what was decided in
-/// it. It is over then in any case.
+/// it, and then for the count of what it used. It is over then in any case.
 const HEARING: Duration = Duration::from_secs(5);
 
 /// To the session: the person sent something.
@@ -261,15 +263,20 @@ pub struct SessionClosed {
 #[acton_message]
 struct Begin;
 
-/// From the turn an earlier run of this actor had started: it is over.
+/// A turn that was [left off](leave_off) is over.
 #[acton_message]
 struct Interrupted {
     turn: TurnId,
 }
 
-/// The session has heard of everything the desk decided in a turn.
+/// The session has heard of everything that others say about a turn.
 #[acton_message]
-struct AnswersHeard;
+struct AllHeard {
+    turn: TurnId,
+    /// What the runtime has used, this turn included. `None` when it does
+    /// not count, or did not say.
+    counted: Option<Box<UsageSnapshot>>,
+}
 
 /// The conversation has heard of a command that is over.
 #[acton_message]
@@ -636,14 +643,31 @@ fn from_the_turn(chat: &mut ManagedActor<Idle, ChatSession>) {
     });
     chat.mutate_on::<TurnEnded>(|actor, ctx| {
         let ended = ctx.message();
+        let running = actor.model.rules.view().turn;
+        let Some(running) = running.filter(|running| running.turn == ended.turn_id) else {
+            return Reply::ready();
+        };
+        let setup = actor.model.setup();
         let (outcome, compactions) = match &ended.result {
-            Ok(response) => (
-                Outcome::answered(response.text.as_str()),
-                response.compactions.clone(),
-            ),
-            Err(error) if error.is_turn_cancelled() => (Outcome::stopped(), Vec::new()),
+            Ok(response) => {
+                let mut outcome = Outcome::answered(response.text.as_str());
+                let by = actor.model.carried.asked_of.as_ref();
+                let elapsed = took::between(running.since, setup.ai.now());
+                outcome.receipt = Some(took::receipt(&setup.ai, by, &response.usage, elapsed));
+                (outcome, response.compactions.clone())
+            }
+            Err(error) if error.is_turn_cancelled() => {
+                let ledger = &actor.model.carried.ledger;
+                if ledger.without_the_question() == Some(setup.conversation.len()) {
+                    // It was stopped while it stood in line.
+                    leave_off(actor, running.turn);
+                    return Reply::ready();
+                }
+                (Outcome::stopped(), Vec::new())
+            }
             Err(error) => (Outcome::failed(error.to_string()), Vec::new()),
         };
+        let answered = outcome.receipt.is_some() && setup.ai.is_usage_tracking();
         let ended = Ended {
             turn: ended.turn_id.clone(),
             outcome,
@@ -651,14 +675,13 @@ fn from_the_turn(chat: &mut ManagedActor<Idle, ChatSession>) {
             compactions,
             settled: false,
         };
-        let running = actor.model.rules.view().turn;
-        let called = running.is_some_and(|turn| turn.turn == ended.turn && !turn.tools.is_empty());
-        if !called || actor.model.setup().ai.approvals().is_none() {
+        let called = !running.tools.is_empty() && setup.ai.approvals().is_some();
+        if !called && !answered {
             return turn_ended(actor, ended).all();
         }
-        // The desk says who decided a call to everybody at once, on another
-        // way than the turn's own messages. The broker answers once all of
-        // that is in this mailbox.
+        // The desk says who decided a call, and a provider what it used, to
+        // everybody at once, on another way than the turn's own messages.
+        // The broker answers once all of that has reached its mailbox.
         actor.model.carried.ended = Some(ended);
         let broker = actor.broker().clone();
         let heard = async move {
@@ -666,16 +689,32 @@ fn from_the_turn(chat: &mut ManagedActor<Idle, ChatSession>) {
             if let Err(error) = flushed {
                 tracing::warn!(%error, "who decided the last calls of a turn may be missing");
             }
-            AnswersHeard
+            let counted = if answered {
+                counted(&setup.ai).await
+            } else {
+                None
+            };
+            AllHeard {
+                turn: running.turn,
+                counted,
+            }
         };
         actor.model.working = Some(BackgroundTurn::start(actor.handle(), heard));
         // A new run of the actor would have to know how it ended.
         publish(&mut actor.model);
         Reply::ready()
     });
-    chat.mutate_on::<AnswersHeard>(|actor, _| match actor.model.carried.ended.take() {
-        Some(ended) => turn_ended(actor, ended).all(),
-        None => Reply::ready(),
+    chat.mutate_on::<AllHeard>(|actor, ctx| {
+        let AllHeard { turn, counted } = ctx.message();
+        let ended = &mut actor.model.carried.ended;
+        let Some(mut ended) = ended.take_if(|ended| ended.turn == *turn) else {
+            return Reply::ready();
+        };
+        if let (Some(receipt), Some(counted)) = (&mut ended.outcome.receipt, counted) {
+            let by = actor.model.carried.asked_of.as_ref();
+            *receipt = took::against(*receipt, by, counted);
+        }
+        turn_ended(actor, ended).all()
     });
     chat.mutate_on::<TurnSettled>(|actor, ctx| {
         let turn = ctx.message().turn_id.clone();
@@ -850,12 +889,11 @@ fn carry_out(actor: &mut Chat, effects: Vec<Effect>, doing: &mut Doing) -> Answe
         match effect {
             Effect::Ask { turn, said, again } => ask(actor, turn, &said, again, doing),
             Effect::CancelTurn { turn } => {
-                // One that waits for the chat's companions never reaches the
-                // conversation, so that nothing of it is sent.
+                // One that waits for the chat's companions is not started, so
+                // that nothing of it is sent.
                 let waits = |asking: &mut Asking| asking.turn == turn;
                 if actor.model.asking.take_if(waits).is_some() {
-                    actor.model.working = None;
-                    not_asked(actor, turn, Outcome::stopped(), doing);
+                    leave_off(actor, turn);
                     continue;
                 }
                 let ai = setup.ai.clone();
@@ -926,13 +964,12 @@ fn went_in(actor: &mut Chat, turn: &TurnId, ids: &[MessageId]) {
 fn ask(actor: &mut Chat, turn: TurnId, said: &Question, again: bool, doing: &mut Doing) {
     let setup = actor.model.setup();
     let content = said.content();
-    let refused = content
-        .images()
-        .find_map(|image| image.validate().err())
-        .map(|error| error.to_string());
-    if let Some(why) = refused {
-        // The conversation would not take it.
-        not_asked(actor, turn, Outcome::failed(why), doing);
+    if let Some(why) = said.unfit_image() {
+        // One from a saved chat, since no new one is taken. The conversation
+        // would not take it, and say nothing of how it ended.
+        turn_over(actor, &turn, Outcome::failed(why), &[], doing);
+        let settled = actor.model.rules.apply(Event::TurnSettled { turn });
+        carry_out(actor, settled, doing);
         return;
     }
     let history = setup.conversation.history();
@@ -964,12 +1001,36 @@ fn ask(actor: &mut Chat, turn: TurnId, said: &Question, again: bool, doing: &mut
     actor.model.working = Some(BackgroundTurn::start(actor.handle(), prepared));
 }
 
-/// The turn is over before the conversation heard of it, which would
-/// otherwise say how it ended.
-fn not_asked(actor: &mut Chat, turn: TurnId, outcome: Outcome, doing: &mut Doing) {
-    turn_over(actor, &turn, outcome, &[], doing);
-    let settled = actor.model.rules.apply(Event::TurnSettled { turn });
-    carry_out(actor, settled, doing);
+/// Ends a turn whose end nobody else will tell: one that was not started, or
+/// that an earlier run of this actor had started. [`Interrupted`] says when
+/// it is over.
+///
+/// The question is in the conversation then, whether or not it had come that
+/// far, so that it is saved and can be tried again.
+fn leave_off(actor: &mut Chat, turn: TurnId) {
+    let setup = actor.model.setup();
+    let missing_at = actor.model.carried.ledger.without_the_question();
+    let rows = actor.model.rules.view().rows;
+    let question = rows.iter().rev().find_map(|row| match &row.what {
+        What::Question(asked) => Some(asked.content()),
+        _ => None,
+    });
+    let ending = async move {
+        let conversation = &setup.conversation;
+        setup.ai.cancel_turn(&turn).await;
+        // Answered once the turn has joined the history.
+        let mut over = conversation.sync().await;
+        let missing = over.is_ok() && missing_at == Some(conversation.len());
+        if let Some(question) = question.filter(|_| missing) {
+            conversation.leave_unanswered(question).await;
+            over = conversation.sync().await;
+        }
+        if let Err(error) = over {
+            tracing::warn!(%error, "an interrupted turn has not ended yet");
+        }
+        Interrupted { turn }
+    };
+    actor.model.working = Some(BackgroundTurn::start(actor.handle(), ending));
 }
 
 /// Gives the conversation a question. How it ends comes back as messages.
@@ -983,6 +1044,22 @@ fn begin(setup: &Setup, asking: Asking, doing: &mut Doing) {
             tracing::error!(%error, "a question that was checked was not taken");
         }
     });
+}
+
+/// What the runtime has used so far.
+async fn counted(ai: &ActonAI) -> Option<Box<UsageSnapshot>> {
+    let counted = runtime::time::timeout(HEARING, ai.usage()).await;
+    match counted {
+        Ok(Ok(counted)) => Some(Box::new(counted)),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "a receipt goes without where the caps stand");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("a receipt goes without where the caps stand: nobody answered");
+            None
+        }
+    }
 }
 
 /// The turn has ended, and the session has heard everything about it.
@@ -1122,19 +1199,9 @@ fn interrupt(actor: &mut Chat) -> Doing {
         let settled = true;
         return turn_ended(actor, Ended { settled, ..ended });
     }
-    let setup = actor.model.setup();
     let view = actor.model.rules.view();
     if let Some(running) = view.turn {
-        let (ai, conversation) = (setup.ai.clone(), setup.conversation.clone());
-        let ending = async move {
-            ai.cancel_turn(&running.turn).await;
-            // Answered once the turn has joined the history.
-            if let Err(error) = conversation.sync().await {
-                tracing::warn!(%error, "an interrupted turn has not ended yet");
-            }
-            Interrupted { turn: running.turn }
-        };
-        actor.model.working = Some(BackgroundTurn::start(actor.handle(), ending));
+        leave_off(actor, running.turn);
     } else if let Some(running) = view.command {
         stop_command(&actor.model, &mut doing);
         let ran = Command::new(

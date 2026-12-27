@@ -328,6 +328,24 @@ fn nothing_is_sent_for_nothing() {
 }
 
 #[test]
+fn an_image_that_no_model_takes_is_refused_before_it_is_a_question() {
+    let mut rules = Rules::default();
+    let row = RowId::new();
+    let image = crate::messages::Image::from_base64("image/tiff", "AAAA");
+    let effects = rules.apply(Event::Submitted {
+        row: row.clone(),
+        said: Question::new("what is this?").with_images([image]),
+        goes: Goes::default(),
+        at: at(1),
+    });
+    assert!(
+        matches!(&*effects, [Effect::Refused { row: named, because: Refusal::Image(_) }] if *named == row),
+        "{effects:?}"
+    );
+    assert_eq!(rules.view(), View::default());
+}
+
+#[test]
 fn an_unanswered_question_is_tried_where_it_stands() {
     let mut rules = after(Outcome::failed("no server"));
     assert_eq!(rules.view().retry(), Some(Retry::TryAgain));

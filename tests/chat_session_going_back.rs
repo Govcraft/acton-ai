@@ -19,7 +19,7 @@ use acton_ai::prelude::*;
 use acton_ai::session::back::{
     ConversationBack, Did, Done, FilesBack, GoBack, GoneBack, NotBack, Places, WentBack, WhereTo,
 };
-use acton_ai::session::chat::{Pause, SessionClosed, Submit, CLOSE_LIMIT};
+use acton_ai::session::chat::{Pause, SessionClosed, Stop, Submit, CLOSE_LIMIT};
 use acton_ai::session::open::OpenChat;
 use acton_ai::session::row::{Question, What};
 use acton_ai::session::sessions::{OpenSession, Session, Sessions};
@@ -540,4 +540,70 @@ async fn nobody_claims_to_know_which_files_are_back_after_a_restart() {
     assert!(noted(&view)[0].contains("not known"), "{:?}", noted(&view));
     assert!(!view.going_back && !view.closing);
     session.close(CLOSE_LIMIT).await;
+}
+
+/// Keeps files as `kept` does, and never answers about the second turn.
+async fn silent_about_the_second(app: &App) -> ActorHandle {
+    #[acton_actor]
+    struct Silent {
+        to: Option<ActorHandle>,
+        seen: usize,
+        kept_back: Option<OutboundEnvelope>,
+    }
+    let mut silent = app.ai.runtime().clone().new_actor::<Silent>();
+    silent.model.to = Some(app.kept.clone());
+    passes_on!(silent: KeepFilesOf, ListChanges, CopyKept, LetGoOfFiles);
+    silent.mutate_on::<KeepTurnFiles>(|actor, ctx| {
+        actor.model.seen += 1;
+        let (asked, reply) = (ctx.message().clone(), ctx.reply_envelope());
+        if actor.model.seen == 2 {
+            actor.model.kept_back = Some(reply);
+            return Reply::ready();
+        }
+        let to = actor.model.to.clone().expect("somebody behind it");
+        Reply::pending(async move {
+            let ready = to.ask(asked).await;
+            reply.send(ready.expect("it answers")).await;
+        })
+    });
+    silent.start().await
+}
+
+#[tokio::test]
+async fn a_question_that_was_stopped_before_it_was_sent_can_be_gone_back_to() {
+    for (nth, message, stay) in [(1, "two", vec!["one"]), (0, "one", Vec::new())] {
+        let app = App::new(vec![Round::text("First."), Round::text("Again.")]).await;
+        let kept = silent_about_the_second(&app).await;
+        let session = app.open_through(&app.store, Some(&kept)).await;
+        answered(&session, "one", 2).await;
+        let chat = session.running().await.expect("it runs");
+        let two = Submit::new(Question::new("two"));
+        chat.ask(two).await.expect("it answers");
+        let row = session.view().turn.expect("it waits for its files").row;
+        chat.send(Stop { row }).await;
+        let stopped = |view: &View| {
+            view.turn.is_none() && view.unsaved.rows.is_empty() && view.rows.len() == 4
+        };
+        once(&session, stopped).await;
+        assert_eq!(app.server.requests().len(), 1);
+
+        let found = places(&session).await.points;
+        assert_eq!(found.len(), 2);
+        let back = GoBack::conversation(found[nth].at.clone(), "main-before");
+        let gone = go(&session, back).await.expect("it goes back");
+
+        assert_eq!(gone.message, Some(Question::new(message)));
+        goes_on(&gone);
+        let old = OpenChat::named("main-before").ask(&app.store).await;
+        let old = old.expect("nobody has it open");
+        assert_eq!(old.rows(&app.store).await.expect("it is read").len(), 4);
+        let session = app.open().await;
+        let view = session.view();
+        assert_eq!(questions(&view), stay);
+        // The model never heard of what came after, so nothing is left to say.
+        assert_eq!(noted(&view), Vec::<String>::new());
+        answered(&session, "again", view.rows.len() + 2).await;
+        assert!(!app.last_request().contains("two"));
+        session.close(CLOSE_LIMIT).await;
+    }
 }

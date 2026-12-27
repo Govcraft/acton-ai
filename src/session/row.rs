@@ -153,6 +153,14 @@ impl Question {
         let words = Content::new().text(&*self.text);
         self.images.iter().cloned().fold(words, Content::image)
     }
+
+    /// Why one of its images cannot be sent to any model.
+    pub(super) fn unfit_image(&self) -> Option<Arc<str>> {
+        self.images
+            .iter()
+            .find_map(|image| image.validate().err())
+            .map(|error| Arc::from(error.to_string()))
+    }
 }
 
 impl From<&Content> for Question {

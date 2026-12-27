@@ -996,6 +996,12 @@ impl Conversation {
         self.handle.send(Operation::Note(text.into())).await;
     }
 
+    /// Adds a question that nobody is to answer now, as if its turn had been
+    /// stopped. Sent [`again`](TurnOptions::again), it is taken up there.
+    pub(crate) async fn leave_unanswered(&self, content: Content) {
+        self.handle.send(Operation::Unanswered(content)).await;
+    }
+
     /// Returns a snapshot of the conversation history.
     ///
     /// This is useful for:

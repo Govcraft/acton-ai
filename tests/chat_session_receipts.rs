@@ -1,0 +1,158 @@
+//! What the answers of an open chat took, as an application outside the CLI
+//! sees it.
+
+mod mock_llm;
+
+use std::time::Duration;
+
+use acton_ai::memory::{InitMemoryStore, MemoryStore, PersistenceConfig};
+use acton_ai::prelude::*;
+use acton_ai::session::chat::{Submit, CLOSE_LIMIT};
+use acton_ai::session::note::{Cost, Dollars, Receipt, TokenCap};
+use acton_ai::session::open::OpenChat;
+use acton_ai::session::row::{Answer, Question, What};
+use acton_ai::session::sessions::{OpenSession, Session, Sessions};
+use mock_llm::{MockServer, Round};
+use tokio::time::timeout;
+
+/// Long enough for anything that is going to happen.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+const PROVIDER: &str = "service";
+
+async fn launch(
+    server: &MockServer,
+    with: impl FnOnce(ActonAIBuilder) -> ActonAIBuilder,
+) -> ActonAI {
+    let provider = ProviderConfig::openai_compatible(server.base_url(), "mock-model");
+    let builder = ActonAI::builder()
+        .app_name("chat-session-receipts")
+        .provider_named(PROVIDER, provider)
+        .default_provider(PROVIDER);
+    with(builder).launch().await.expect("it launches")
+}
+
+async fn store(ai: &ActonAI, folder: &tempfile::TempDir) -> ActorHandle {
+    let store = MemoryStore::spawn(&mut ai.runtime().clone()).await;
+    let path = folder.path().join("sessions.db");
+    let config = PersistenceConfig::new(path.to_string_lossy());
+    let ready = store.ask(InitMemoryStore { config }).await;
+    ready.expect("it answers").result.expect("it opens");
+    store
+}
+
+async fn open(ai: &ActonAI, store: &ActorHandle, sessions: &ActorHandle) -> Session {
+    let opened = OpenChat::named("main").or_create().ask(store).await;
+    let opened = opened.expect("it opens");
+    let conversation = opened.conversation(ai).build().await;
+    OpenSession::new(ai, &conversation)
+        .saved_as(&opened, store)
+        .with_rows(opened.rows(store).await.expect("it is read"))
+        .ask(sessions)
+        .await
+        .expect("the session starts")
+}
+
+/// Asks, and gives the answer once it is saved.
+async fn answer(session: &Session, text: &str) -> Answer {
+    let before = session.view().rows.len();
+    let chat = session.running().await.expect("it runs");
+    let submitted = chat.ask(Submit::new(Question::new(text))).await;
+    assert_eq!(submitted.expect("it answers").refused, None);
+    let mut watch = session.watch();
+    let there =
+        watch.wait_for(|view| view.rows.len() == before + 2 && view.unsaved.rows.is_empty());
+    let seen = timeout(PATIENCE, there).await.expect("in time");
+    last_answer(&seen.expect("the session is there").rows)
+}
+
+fn last_answer(rows: &[acton_ai::session::row::Row]) -> Answer {
+    match rows.last().map(|row| &row.what) {
+        Some(What::Answer(answer)) => Answer::clone(answer),
+        other => panic!("not an answer: {other:?}"),
+    }
+}
+
+fn receipt(answer: &Answer) -> Receipt {
+    answer.receipt.expect("a receipt")
+}
+
+#[tokio::test]
+async fn a_receipt_has_the_cost_and_where_the_caps_stand_and_is_kept() {
+    let server = MockServer::start(vec![
+        Round::text("One.").with_usage(1_000, 100),
+        Round::text("Two.").with_usage(2_000, 0),
+        Round::text("Three."),
+    ])
+    .await;
+    let ai = launch(&server, |builder| {
+        builder
+            .pricing(PROVIDER, ModelPricing::from_dollars_per_mtok(3.0, 10.0))
+            .budget(Budget::usd(5.0).provider_tokens(PROVIDER, 1_000_000))
+    })
+    .await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let store = store(&ai, &folder).await;
+    let sessions = Sessions::start(&ai).await;
+    let session = open(&ai, &store, &sessions).await;
+
+    let first = receipt(&answer(&session, "one").await);
+    assert_eq!((first.input_tokens, first.output_tokens), (1_000, 100));
+    assert_eq!(first.bill.cost, Cost::Micros(4_000));
+    assert_eq!(
+        first.bill.spend,
+        Some(Dollars::exact(4_000, Some(5_000_000)))
+    );
+    assert_eq!(first.cap, Some(TokenCap::exact(1_100, 1_000_000)));
+
+    // The caps count both answers, the cost is that of one.
+    let second = receipt(&answer(&session, "two").await);
+    assert_eq!(second.bill.cost, Cost::Micros(6_000));
+    assert_eq!(
+        second.bill.spend,
+        Some(Dollars::exact(10_000, Some(5_000_000)))
+    );
+    assert_eq!(second.cap, Some(TokenCap::exact(3_100, 1_000_000)));
+
+    session.close(CLOSE_LIMIT).await;
+    let again = open(&ai, &store, &sessions).await;
+    assert_eq!(receipt(&last_answer(&again.view().rows)), second);
+
+    // One that the provider reports nothing of is not free.
+    let third = receipt(&answer(&again, "three").await);
+    assert_eq!(third.bill.cost, Cost::NotReported);
+    assert!(third.cap.expect("a cap").estimated);
+    assert!(third.bill.spend.expect("a cap").estimated);
+}
+
+#[tokio::test]
+async fn a_cap_on_the_provider_is_told_from_one_on_everything() {
+    let server = MockServer::start(vec![Round::text("One.").with_usage(1_000, 0)]).await;
+    let ai = launch(&server, |builder| {
+        builder
+            .pricing(PROVIDER, ModelPricing::from_dollars_per_mtok(3.0, 10.0))
+            .budget(Budget::usd(5.0).provider(PROVIDER, 1.0))
+    })
+    .await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let store = store(&ai, &folder).await;
+    let session = open(&ai, &store, &Sessions::start(&ai).await).await;
+    let bill = receipt(&answer(&session, "one").await).bill;
+    let spend = bill.spend.expect("a cap");
+    assert_eq!((spend.spent, spend.cap), (3_000, Some(1_000_000)));
+    assert!(spend.one_provider);
+}
+
+#[tokio::test]
+async fn a_runtime_that_counts_nothing_still_says_what_an_answer_used() {
+    let server = MockServer::start(vec![Round::text("One.").with_usage(70, 7)]).await;
+    let ai = launch(&server, |builder| builder.usage_tracking(false)).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let store = store(&ai, &folder).await;
+    let session = open(&ai, &store, &Sessions::start(&ai).await).await;
+    let took = receipt(&answer(&session, "one").await);
+    assert_eq!((took.input_tokens, took.output_tokens), (70, 7));
+    // The stand-in server is on this machine, and has no price.
+    assert_eq!(took.bill.cost, Cost::NotShown);
+    assert_eq!((took.cap, took.bill.spend), (None, None));
+}

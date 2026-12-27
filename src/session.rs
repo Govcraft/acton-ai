@@ -30,5 +30,6 @@ pub mod open;
 pub mod row;
 pub mod rules;
 pub mod sessions;
+mod took;
 pub mod turn;
 pub mod view;
