@@ -45,6 +45,7 @@ use crate::case::{
 use crate::cli::chat_records::ChatRecords;
 use crate::cli::commands::eval::case::{notes, replaced};
 use crate::cli::error::CliError;
+use crate::cli::stopping::{chat_is_ended, CHAT_SAVES_WITHIN};
 use crate::cli::turn_shelf;
 use crate::conversation::{Conversation, DEFAULT_SYSTEM_PROMPT};
 use crate::error::ActonAIError;
@@ -152,6 +153,8 @@ struct LiveScreen {
     painter: Painter<Stdout>,
     /// Where signals for the loop go.
     signals: Option<mpsc::Sender<Signal>>,
+    /// Told when the terminal can no longer be read.
+    lost: watch::Sender<bool>,
     /// Who adds what the person sends to the session's file, when it has
     /// one.
     writer: Option<ChatTyped>,
@@ -363,6 +366,7 @@ impl Default for LiveScreen {
             kept_back: false,
             painter: Painter::new(std::io::stdout(), (80, 24), 24, false),
             signals: None,
+            lost: watch::Sender::new(false),
             writer: None,
             typed: Vec::new(),
             closed: None,
@@ -1077,6 +1081,7 @@ pub(super) async fn run(
     )
     .with_violet(super::painter::terminal_shows_256_colors());
     screen.model.signals = Some(signals);
+    let lost = screen.model.lost.subscribe();
     screen.model.writer = writer.clone();
     screen.model.closed = Some(closed.clone());
     let keeper = settings.as_ref().map(|desk| desk.keeper.clone());
@@ -1213,14 +1218,22 @@ pub(super) async fn run(
         keeper_of_cases: keeper_of_cases.as_ref(),
         sources: &sources,
     };
-    let went_back = chat.run(&mut heard).await;
+    let (went_back, is_ended) = tokio::select! {
+        went_back = chat.run(&mut heard) => (went_back, false),
+        () = chat_is_ended() => (None, true),
+    };
+    let is_cut_off = is_ended || *lost.borrow();
 
     if let Some(ticking) = ticking {
         ticking.cancel();
     }
     let _ = outbox.stop().await;
     // What runs is stopped and saved, and how the chat was left is drawn.
-    let last = session.close(CLOSE_LIMIT).await;
+    let last = if is_cut_off {
+        session.cut_off(CHAT_SAVES_WITHIN).await
+    } else {
+        session.close(CLOSE_LIMIT).await
+    };
     drop(presence);
     drop(leaving);
     if let Err(error) = telling.await {
@@ -1245,6 +1258,9 @@ pub(super) async fn run(
         let _ = attention.handle().stop().await;
     }
     drop(mode);
+    if is_cut_off {
+        return Ok(super::was_cut_off(&others, &last).await);
+    }
     let Some(went) = went_back else {
         return super::left(&others, &last).await;
     };
@@ -1316,6 +1332,7 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
     screen.mutate_on_sync::<TerminalLost>(|actor, _ctx| {
         // Nobody is left to answer, and the loop is not to wait for it.
         actor.model.about_files.clear();
+        actor.model.lost.send_replace(true);
         actor.model.signal(Signal::Quit);
     });
     screen.mutate_on::<Tick>(|actor, _ctx| {

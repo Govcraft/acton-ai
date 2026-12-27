@@ -189,6 +189,8 @@ Without `--session`, `chat` opens the chat of the project it is started in and c
 
 **A turn that fails stays in the chat**, with the tool work it had done. Send the same message again, with `chat -m` as well, and the model takes it up where it stopped; the chat holds the message once. Another message follows the unanswered one, and the model reads both.
 
+**Closing the terminal keeps the answer so far.** When the window of an interactive chat is closed, its connection drops, or the system stops the program with `SIGTERM`, the chat stops its turn and saves your message, the calls that ran and the text written so far. It takes at most five seconds, and the exit code is 128 plus the signal's number. The next time you open the chat, it says that the answer was cut off. `/retry` asks again, and with your next message the model reads what happened.
+
 A chat that is opened again shows where it stopped: your last message and its answer, and how many messages came before them. Of a long message you see the start and of a long answer the end; Ctrl+O opens all of it. With `--quiet` nothing is shown.
 
 A chat that ends prints the command that resumes it, named as the program was started. A launcher script that runs the binary under another name sets `ACTON_AI_PROGRAM_NAME` to the name its user types, so the line names the launcher.

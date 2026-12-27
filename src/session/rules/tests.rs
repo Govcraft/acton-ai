@@ -655,7 +655,12 @@ fn closing_stops_the_turn_saves_it_and_waits_for_its_tools() {
         turn: turn.clone(),
         by_the_person: false,
     };
-    assert_eq!(rules.apply(Event::CloseRequested), [cancel]);
+    assert_eq!(
+        rules.apply(Event::CloseRequested {
+            turn_ends: Ending::Left
+        }),
+        [cancel]
+    );
     let (row, effects) = submit(&mut rules, "three");
     let because = Refusal::Closing;
     assert_eq!(effects, [Effect::Refused { row, because }]);
@@ -676,6 +681,28 @@ fn closing_stops_the_turn_saves_it_and_waits_for_its_tools() {
 }
 
 #[test]
+fn a_turn_that_closing_stops_ends_as_what_it_was_closed_for() {
+    for turn_ends in [Ending::Left, Ending::CutOff] {
+        let mut rules = Rules::default();
+        let (_, effects) = submit(&mut rules, "one");
+        let (turn, ..) = asked(&effects);
+        wrote(&mut rules, &turn, "Half an ans");
+        rules.apply(Event::CloseRequested { turn_ends });
+        // Whoever asks later does not change it.
+        let turn_ends_otherwise = Ending::Stopped;
+        rules.apply(Event::CloseRequested {
+            turn_ends: turn_ends_otherwise,
+        });
+        end(&mut rules, &turn, Outcome::stopped());
+
+        let What::Answer(answer) = &rules.view().rows[1].what.clone() else {
+            panic!("an answer");
+        };
+        assert_eq!((&*answer.text, answer.ending), ("Half an ans", turn_ends));
+    }
+}
+
+#[test]
 fn closing_tries_once_more_to_save_and_closes_all_the_same() {
     let mut rules = Rules::default();
     let (_, effects) = submit(&mut rules, "one");
@@ -683,7 +710,9 @@ fn closing_tries_once_more_to_save_and_closes_all_the_same() {
     let row = to_save(&end(&mut rules, &turn, Outcome::answered("1")));
     not_saved(&mut rules, row.clone());
 
-    let effects = rules.apply(Event::CloseRequested);
+    let effects = rules.apply(Event::CloseRequested {
+        turn_ends: Ending::Left,
+    });
 
     assert_eq!(to_save(&effects), row);
     assert_eq!(not_saved(&mut rules, row.clone()), [Effect::Close]);
@@ -729,7 +758,9 @@ fn a_chat_that_takes_too_long_to_close_closes_with_what_still_runs() {
     let mut rules = Rules::new(Arc::default());
     submit(&mut rules, "one");
     assert_eq!(rules.apply(Event::CloseOverdue), []);
-    rules.apply(Event::CloseRequested);
+    rules.apply(Event::CloseRequested {
+        turn_ends: Ending::Left,
+    });
 
     assert_eq!(rules.apply(Event::CloseOverdue), [Effect::Close]);
     assert_eq!(rules.apply(Event::CloseOverdue), []);
@@ -1040,13 +1071,20 @@ fn a_chat_that_waits_with_a_message_or_closes_does_not_go_back() {
     let (turn, ..) = asked(&effects);
     let row = to_save(&end(&mut rules, &turn, Outcome::answered("First.")));
     rules.apply(Event::GoBackRequested);
-    let closing = rules.apply(Event::CloseRequested);
+    let closing = rules.apply(Event::CloseRequested {
+        turn_ends: Ending::Left,
+    });
     assert_eq!(closing, [Effect::NotBack(NotBack::Closing)]);
     assert_eq!(saved(&mut rules, row), [Effect::Close]);
 
     let mut rules = Rules::default();
     assert_eq!(rules.apply(Event::GoBackRequested), [Effect::GoBack]);
-    assert_eq!(rules.apply(Event::CloseRequested), []);
+    assert_eq!(
+        rules.apply(Event::CloseRequested {
+            turn_ends: Ending::Left
+        }),
+        []
+    );
     let over = |goes_on_elsewhere| Event::WentBack {
         noted: None,
         goes_on_elsewhere,
