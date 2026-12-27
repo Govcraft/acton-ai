@@ -7,7 +7,10 @@
 mod mock_llm;
 
 use acton_ai::approval::desk::Approvals;
-use acton_ai::config::{from_str, ActonAIConfig, ApprovalMode};
+use acton_ai::config::{
+    from_str, ActonAIConfig, ApprovalMode, Caller, ChangeSettings, ConfigReloaded, SettingChange,
+    SettingsOutcome,
+};
 use acton_ai::error::ActonAIError;
 use acton_ai::policy::{ApprovalDecision, ToolInvocation};
 use acton_ai::prelude::*;
@@ -16,6 +19,7 @@ use acton_ai::types::{CorrelationId, TurnId};
 use mock_llm::MockServer;
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use tokio::sync::mpsc;
 
 /// A folder the tools work in, as it really is, and one in it where a
 /// sign-in would be kept. Nobody has signed in.
@@ -122,9 +126,16 @@ async fn a_sign_in_still_to_come_counts_where_a_person_is_asked() {
 
     // Once it is there, a run that asks nobody does not start.
     std::fs::create_dir_all(&sign_in).unwrap();
+    // A list counts also under a "deny", which the person can take back
+    // while the runtime runs.
+    let denied = format!("[cli]\napproval = \"deny\"\n{listed}");
+    let desk = || start().ask_through(&Approvals::as_configured());
     for (what, start, config) in [
         ("nothing is asked", start().approve_everything(), ""),
         ("a list answers", start().ask(yes), listed),
+        ("a list under a deny", start().ask(yes), &denied),
+        ("a list under a deny, with a desk", desk(), &denied),
+        ("the same, followed", desk().follow_auto(), &denied),
     ] {
         let refused = started(unsandboxed(config), start).await;
         let refused = refused
@@ -272,6 +283,87 @@ async fn an_own_folder_that_stays_open_keeps_the_sign_in_and_the_settings_closed
         assert!(call(&ai, "read_file", json!({"path": token}))
             .await
             .is_err());
+        ai.shutdown().await.unwrap();
+    }
+}
+
+/// Passes on what the configuration keeper says about its file.
+#[acton_actor]
+struct AtTheFile {
+    heard: Option<mpsc::UnboundedSender<ConfigReloaded>>,
+}
+
+/// What the start said of the shell holds while the runtime lives. A
+/// "deny" that a person takes back lets the tools that a job lists run, and
+/// not the shell. One that is taken out of the file waits for the person.
+#[tokio::test]
+async fn a_mode_changed_later_never_lets_a_listed_shell_run_unasked() {
+    let (_home, home, sign_in) = home();
+    std::fs::create_dir_all(&sign_in).unwrap();
+    let file = home.join("settings.toml");
+    for mode in ["ask", "auto"] {
+        let server = MockServer::start(Vec::new()).await;
+        let text = |mode: &str| {
+            let provider = server.provider_toml("mock", "mock");
+            format!("{provider}\n[sandbox]\nenabled = false\n[cli]\napproval = \"{mode}\"\n")
+        };
+        std::fs::write(&file, text("deny")).unwrap();
+        let approvals = Approvals::refusing_by_default(["bash", "write_file"]);
+        let start = SafeStart::new(&home)
+            .ask_through(&approvals)
+            .follow_auto()
+            .sign_in(&sign_in);
+        let ai = ActonAI::builder()
+            .app_name("my-app")
+            .safe_start(from_str(&text("deny")).unwrap(), start)
+            .unwrap()
+            .config_file(&file)
+            .launch()
+            .await
+            .expect("nothing runs unasked");
+        assert!(ai.safeguards().shell_each_time, "{mode}");
+        let (heard, mut hears) = mpsc::unbounded_channel();
+        let mut listener = ai.runtime().clone().new_actor::<AtTheFile>();
+        listener.model.heard = Some(heard);
+        listener.mutate_on_sync::<ConfigReloaded>(|actor, envelope| {
+            if let Some(heard) = &actor.model.heard {
+                let _ = heard.send(envelope.message().clone());
+            }
+        });
+        listener.handle().subscribe::<ConfigReloaded>().await;
+        let listener = listener.start().await;
+        let decide = |tool: &str, arguments: Value| {
+            approvals.decide(ToolInvocation::new(
+                tool,
+                arguments,
+                "call_1",
+                CorrelationId::new(),
+                TurnId::new(),
+            ))
+        };
+        let file_tool = || decide("write_file", json!({"path": "a", "content": ""}));
+        let shell = || decide("bash", json!({"command": "ls"}));
+        std::fs::write(&file, text(mode)).unwrap();
+        let read = hears.recv().await.expect("the file is followed");
+        assert_eq!(read.held[0].key, ["cli", "approval"], "{read:?}");
+        for refused in [file_tool().await, shell().await] {
+            assert!(matches!(refused, ApprovalDecision::Deny { .. }), "{mode}");
+        }
+
+        let change = SettingChange::set(["cli", "approval"], mode);
+        let change = ChangeSettings::for_this_run([change], Caller::Person);
+        let held = ai.change_settings(change).await.expect("answered");
+        let SettingsOutcome::Held { ticket, word, .. } = held else {
+            panic!("{mode}: a loosening waits for its word: {held:?}");
+        };
+        ai.confirm_change(ticket, word).await.expect("answered");
+        ai.runtime().broker().ask(FlushBroadcasts).await.unwrap();
+
+        let listed = file_tool().await;
+        assert_eq!(listed, ApprovalDecision::Approve, "{mode}: it changed");
+        let refused = shell().await;
+        assert!(matches!(refused, ApprovalDecision::Deny { .. }), "{mode}");
+        listener.stop().await.unwrap();
         ai.shutdown().await.unwrap();
     }
 }
