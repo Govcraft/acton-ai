@@ -2186,6 +2186,21 @@ impl PromptBuilder {
             candidates.push((name.clone(), handle));
         }
 
+        // What the record says each provider's requests were held to.
+        let round_limits = candidates
+            .iter()
+            .map(|(name, _)| {
+                let rounds = crate::record::RoundLimits::new(max_tool_rounds, max_repeated_rounds);
+                let held_to = match limits.windows.get(name) {
+                    Some((window, from)) => {
+                        rounds.in_window(window.config().max_tokens as u64, *from)
+                    }
+                    None => rounds,
+                };
+                (name.clone(), held_to)
+            })
+            .collect();
+
         let strict_trail = runtime
             .audit()
             .is_some_and(|(_, config)| config.is_strict());
@@ -2251,6 +2266,7 @@ impl PromptBuilder {
             resumed,
             recorder,
             files,
+            limits: round_limits,
             kept,
             keeps_rounds,
             add_from,
@@ -2711,7 +2727,9 @@ fn outcome_for(error: &ActonAIError) -> &'static str {
         Kind::BudgetExceeded { .. }
         | Kind::BudgetWouldBeExceeded { .. }
         | Kind::TokenCapReached { .. }
-        | Kind::TokenCapWouldBeExceeded { .. } => "budget_exceeded",
+        | Kind::TokenCapWouldBeExceeded { .. }
+        | Kind::SignInTokenCapReached { .. }
+        | Kind::SignInTokenCapWouldBeExceeded { .. } => "budget_exceeded",
         Kind::ToolRoundsExceeded { .. } => "tool_rounds_exceeded",
         // A team watching a fleet wants these apart from the round limit:
         // one says the work was long, these say the model was lost.
@@ -2924,6 +2942,29 @@ fn refusal(decision: BudgetDecision) -> Result<(), ActonAIError> {
         } => Err(ActonAIError::new(
             crate::error::ActonAIErrorKind::TokenCapWouldBeExceeded {
                 provider,
+                limit_tokens,
+                committed_tokens,
+                request_tokens,
+            },
+        )),
+        // The one cap that providers share is the ChatGPT sign-in's.
+        BudgetDecision::SharedTokensSpent {
+            limit_tokens,
+            spent_tokens,
+            ..
+        } => Err(ActonAIError::new(
+            crate::error::ActonAIErrorKind::SignInTokenCapReached {
+                limit_tokens,
+                spent_tokens,
+            },
+        )),
+        BudgetDecision::SharedTokensWouldExceed {
+            limit_tokens,
+            committed_tokens,
+            request_tokens,
+            ..
+        } => Err(ActonAIError::new(
+            crate::error::ActonAIErrorKind::SignInTokenCapWouldBeExceeded {
                 limit_tokens,
                 committed_tokens,
                 request_tokens,

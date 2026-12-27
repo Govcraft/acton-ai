@@ -36,11 +36,15 @@ pub(crate) use acton_inference_accounting::budget::{
 };
 use acton_inference_accounting::Budget as SpendingBudget;
 pub use acton_inference_accounting::{
-    BudgetConfig, BudgetDecision, BudgetEvent, BudgetScope, BudgetStatus, ScopeStatus, TokenStatus,
-    DEFAULT_WARN_AT_PERCENT,
+    BudgetConfig, BudgetDecision, BudgetEvent, BudgetScope, BudgetStatus, ScopeStatus,
+    SharedTokenCap, TokenStatus, DEFAULT_WARN_AT_PERCENT,
 };
 use acton_reactive::prelude::*;
 use std::path::{Path, PathBuf};
+
+/// The name of the cap set with [`Budget::chatgpt_tokens`], under which
+/// [`BudgetStatus::shared_tokens`] reports it and a [`BudgetEvent`] names it.
+pub const CHATGPT_SIGN_IN: &str = "ChatGPT sign-in";
 
 /// A spending ceiling, in dollars, as a caller writes it.
 ///
@@ -124,6 +128,42 @@ impl Budget {
     pub fn provider_tokens(self, name: impl Into<String>, tokens: u64) -> Self {
         Self {
             caps: self.caps.provider_tokens(name, tokens),
+            ledger: self.ledger,
+        }
+    }
+
+    /// A cap in tokens on every provider that uses the ChatGPT sign-in, with
+    /// no other ceiling. See [`Budget::chatgpt_tokens`].
+    ///
+    /// ```rust
+    /// use acton_ai::prelude::Budget;
+    ///
+    /// assert!(Budget::for_chatgpt_tokens(2_000_000).to_config().is_ok());
+    /// ```
+    #[must_use]
+    pub fn for_chatgpt_tokens(tokens: u64) -> Self {
+        Self {
+            caps: SpendingBudget::for_shared_tokens(CHATGPT_SIGN_IN, [], tokens),
+            ledger: None,
+        }
+    }
+
+    /// Caps what all the providers that use the ChatGPT sign-in use
+    /// together at `tokens`, counted as [`Budget::provider_tokens`] counts
+    /// them.
+    ///
+    /// They draw on one plan, so a cap on each would let them use the sum.
+    /// The runtime works out which providers they are when it launches, and
+    /// a launch without one is refused. A provider can have a token cap of
+    /// its own as well, and is refused when either is spent.
+    ///
+    /// The cap counts what this runtime uses, and what its
+    /// [`ledger`](Self::ledger) holds when it keeps one. Use of the plan
+    /// anywhere else is not seen.
+    #[must_use]
+    pub fn chatgpt_tokens(self, tokens: u64) -> Self {
+        Self {
+            caps: self.caps.shared_tokens(CHATGPT_SIGN_IN, [], tokens),
             ledger: self.ledger,
         }
     }

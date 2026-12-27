@@ -1034,15 +1034,22 @@ pub async fn create_conversation(
     agent_id: &AgentId,
 ) -> Result<ConversationId, PersistenceError> {
     let conv_id = ConversationId::new();
+    insert_conversation(conn, &conv_id, agent_id).await?;
+    Ok(conv_id)
+}
 
+async fn insert_conversation(
+    conn: &Connection,
+    conversation: &ConversationId,
+    agent_id: &AgentId,
+) -> Result<(), PersistenceError> {
     conn.execute(
         "INSERT INTO conversations (id, agent_id) VALUES (?1, ?2)",
-        [conv_id.to_string(), agent_id.to_string()],
+        [conversation.to_string(), agent_id.to_string()],
     )
     .await
     .map_err(failed("create_conversation"))?;
-
-    Ok(conv_id)
+    Ok(())
 }
 
 /// Saves a message to a conversation.
@@ -2167,8 +2174,8 @@ pub async fn create_session(
 /// under a name of the caller's choosing: [`open_project_session`] answers
 /// with a chat the project already has when one is free.
 ///
-/// With a project, the conversation and the session are written in one
-/// transaction that takes the write lock first.
+/// The conversation and the session are written in one transaction that
+/// takes the write lock first, so `conn` must not have one open.
 ///
 /// # Errors
 ///
@@ -2182,42 +2189,81 @@ pub async fn create_session_in(
     metadata: Option<&str>,
     project: Option<&str>,
 ) -> Result<ConversationId, PersistenceError> {
-    const OPERATION: &str = "create_session";
-    let Some(project) = project else {
-        return create_session_of_no_project(conn, name, agent_id, system_prompt, metadata).await;
-    };
-    let failed = |e: libsql::Error| {
-        if is_busy(&e) {
-            PersistenceError::busy("create the session", BUSY_WAIT.as_secs())
-        } else {
-            PersistenceError::query_failed(OPERATION, e.to_string())
-        }
-    };
+    let conversation = ConversationId::new();
+    create_session_for(
+        conn,
+        &conversation,
+        name,
+        agent_id,
+        system_prompt,
+        metadata,
+        project,
+    )
+    .await?;
+    Ok(conversation)
+}
+
+/// Creates a new session, as [`create_session_in`] does, behind a
+/// conversation whose ID the caller already has.
+///
+/// A conversation can run before anything of it is stored. Its session can
+/// then be created under the ID it has run with.
+///
+/// # Errors
+///
+/// [`PersistenceErrorKind::ConversationExists`] when the database holds a
+/// conversation with that ID, and whatever [`create_session_in`] fails
+/// with. Nothing is written then.
+pub async fn create_session_for(
+    conn: &Connection,
+    conversation: &ConversationId,
+    name: &str,
+    agent_id: &AgentId,
+    system_prompt: Option<&str>,
+    metadata: Option<&str>,
+    project: Option<&str>,
+) -> Result<(), PersistenceError> {
+    let failed = failed("create_session");
+    // The conversation and its session are written together or not at all:
+    // a conversation left behind by a refused session would keep its ID
+    // from being used when the caller tries again.
     let work = conn
         .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
         .await
-        .map_err(failed)?;
-    // A build from before schema version 8 puts its rule of one chat for a
-    // project back when it opens the database. It goes before a project's
-    // second chat is made.
-    allow_several_chats(&work).await?;
-    let conv_id = create_conversation(&work, agent_id).await?;
+        .map_err(&failed)?;
+    let mut same = work
+        .query(
+            "SELECT 1 FROM conversations WHERE id = ?1",
+            [conversation.to_string()],
+        )
+        .await
+        .map_err(&failed)?;
+    if same.next().await.map_err(&failed)?.is_some() {
+        return Err(PersistenceError::conversation_exists(conversation));
+    }
+    drop(same);
+    if project.is_some() {
+        // A build from before schema version 8 puts its rule of one chat for
+        // a project back when it opens the database. It goes before a
+        // project's second chat is made.
+        allow_several_chats(&work).await?;
+    }
+    insert_conversation(&work, conversation, agent_id).await?;
     work.execute(
         "INSERT INTO sessions (name, conversation_id, agent_id, system_prompt, metadata, project)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         libsql::params![
             name.to_string(),
-            conv_id.to_string(),
+            conversation.to_string(),
             agent_id.to_string(),
             system_prompt.map(str::to_string),
             metadata.map(str::to_string),
-            project.to_string(),
+            project.map(str::to_string),
         ],
     )
     .await
-    .map_err(failed)?;
-    work.commit().await.map_err(failed)?;
-    Ok(conv_id)
+    .map_err(&failed)?;
+    work.commit().await.map_err(&failed)
 }
 
 /// Drops the rule of one chat for a project that a build from before schema
@@ -2227,32 +2273,6 @@ pub(super) async fn allow_several_chats(conn: &Connection) -> Result<(), Persist
         .await
         .map_err(failed("allow_several_chats"))?;
     Ok(())
-}
-
-async fn create_session_of_no_project(
-    conn: &Connection,
-    name: &str,
-    agent_id: &AgentId,
-    system_prompt: Option<&str>,
-    metadata: Option<&str>,
-) -> Result<ConversationId, PersistenceError> {
-    let conv_id = create_conversation(conn, agent_id).await?;
-
-    conn.execute(
-        "INSERT INTO sessions (name, conversation_id, agent_id, system_prompt, metadata)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        libsql::params![
-            name.to_string(),
-            conv_id.to_string(),
-            agent_id.to_string(),
-            system_prompt.map(|s| s.to_string()),
-            metadata.map(|s| s.to_string()),
-        ],
-    )
-    .await
-    .map_err(failed("create_session"))?;
-
-    Ok(conv_id)
 }
 
 /// Replaces the metadata stored on a session.

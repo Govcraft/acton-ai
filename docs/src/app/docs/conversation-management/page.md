@@ -365,6 +365,37 @@ let conv = runtime.conversation()
 let response = conv.send("Tell me more about its memory model.").await?;
 ```
 
+### Open a saved chat
+
+A chat in the session store has one writer at a time, and the `acton-ai` command or another application can use the same store. `OpenChat` finds the chat or makes a new one, claims it, and reads it:
+
+```rust
+use acton_ai::session::open::{OpenChat, OpenErrorKind};
+
+// The chat of the folder the person works in: the one used last that is not
+// open anywhere else, or a new one called "api".
+let chat = OpenChat::of_project(project.key(), "api")
+    .with_system_prompt("Be brief.")
+    .ask(&store)
+    .await?;
+
+// Or a chat by its name. Without `or_create` it has to be there.
+let opened = OpenChat::named("work").ask(&store).await;
+if let Err(error) = &opened {
+    if let OpenErrorKind::Open { name, .. } = error.kind.as_ref() {
+        println!("'{name}' is open already.");
+    }
+}
+
+let mut saved = chat.saved();
+let conv = runtime.conversation().restore(chat.history).build().await;
+```
+
+- `chat.settings` holds what was chosen for this chat, `chat.passed_over` the project's chats that are open somewhere else, and `chat.unprotected` why nothing keeps a second program out, when nothing does.
+- `saved` goes on to [Save what a turn added](#save-what-a-turn-added). It knows how many messages the store holds, so a turn that is sent twice is saved once.
+- A chat you started without a session gets one later with `CreateSession::named(name, agent).for_conversation(conversation.id().clone())`. Then a chat in which nothing was said leaves nothing in the store, and turn records kept under the conversation's ID belong to the session. The store refuses an ID it already has.
+- The chat stays claimed until the store stops or is sent `ReleaseSession`. After an error nothing stays claimed.
+
 ### What a turn's tools returned
 
 A conversation keeps each turn's tool work in its history: the model's requests for tool calls and what each call returned, between the message and its answer. A later turn can then use what an earlier one read or ran without doing it again. Ask a chat to read three files and then which is longest, and it answers from what it read.
@@ -428,7 +459,7 @@ if !added.is_empty() {
 - After a turn that failed or was stopped, call `conv.sync()` first. The conversation may still be adding the tool work it did.
 - `added_while_it_worked()` is what the person [said while the model worked](#add-to-a-turn-while-it-runs). It is saved with what came back.
 - When you send a message again with `TurnOptions::again()`, ask `saved.awaits_answer(..)` first. If it says yes, pass `Attempt::Again`, and the message isn't saved a second time.
-- `Saved::at(rows)` also makes the store refuse a second copy of the same turn. Start with the session's `message_count`.
+- `Saved::at(rows)` also makes the store refuse a second copy of the same turn. Start with the session's `message_count`. A chat from [`OpenChat`](#open-a-saved-chat) does this with `saved()`.
 
 **Keys.** `ActonAI::secrets` gives the provider keys and sign-in tokens the runtime knows, and `cleaned` replaces them with `[redacted]` in what the person sent, the summaries, the tool work and the answer. Another secret that a command printed or a file held is stored as it is. A key that is only a word made up for a server on this machine isn't a secret and stays. For a server on a private network only a well-known placeholder such as `lm-studio` stays, because a server there can check its key.
 
@@ -1067,6 +1098,8 @@ let recorded = records.ask(TurnOver::new(id, turn, ending)).await?;
 ```
 
 - **Nothing is recorded** for a conversation you did not name with `KeepConversation`. A record holds every tool result in full, so tell the person where the files are.
+- **The settings in a record** are those in force when its turn began, read with `TurnBegan`: the configuration with every change a running program follows, and the approval mode. A change made while the turn runs is in the next record. `RoundRecord::limits` has the window and the round limits each request was held to, and where the window came from. A price changed in the middle of a turn counts for the whole run at once, while the turn keeps the price it began with, so the turn's cost and the run's total can differ.
+- **The provider** in `meta.provider` is the one the conversation was on. `RoundRecord::provider` is the one that served the request, and `instead_of` names the conversation's when another stood in for it.
 - **`TurnRecorded`** has the record and its `TurnReceipt`. It does not wait for the disk. **`RecordKept`** follows when the file is written, and says how many older records were removed to stay within the limit. Both also go to the actor named in `report_to`.
 - **Files** are `<folder>/<conversation>/<turn>.json`, readable by their owner only. The keys of your providers and of the search service are replaced with `[redacted]`. Any other secret that a tool returned is stored as it came.
 - **A turn that is killed** leaves its record as far as it got, with the status `running`.

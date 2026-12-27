@@ -5,6 +5,8 @@
 //! along as a picture. Everything but the drawing is here:
 //!
 //! - [`mention_at`] finds the `@…` the cursor is in.
+//! - [`Picker`] is the list while it is open: which match is chosen, and
+//!   what a pick does to the text. A front end draws it.
 //! - [`ProjectFiles`] is an actor for one folder. It walks the folder beside
 //!   its mailbox, keeps the list, and answers [`FindFiles`] with
 //!   [`FilesFound`].
@@ -18,11 +20,13 @@
 //! let files = ProjectFiles::start(&mut actors, ai.project_files().showing_to(&panel)).await;
 //!
 //! // After each keystroke.
-//! match mention_at(&text, cursor) {
-//!     Some(mention) => files.send(FindFiles { typed: mention.typed, at_most: 12 }).await,
-//!     None => files.send(StopFinding).await,
+//! match picker.typed(&text, cursor) {
+//!     Looking::For(typed) => files.send(FindFiles { typed, at_most: 12 }).await,
+//!     Looking::Over => files.send(StopFinding).await,
+//!     _ => {}
 //! }
-//! // When one is picked, `FileMatch::insert` replaces `mention.range`.
+//! // `panel` gives each `FilesFound` to `picker.found`, and draws
+//! // `picker.matches`. On Enter, `picker.pick` says what to change.
 //!
 //! // Before sending.
 //! let ready = files.ask(PrepareMessage { text }).await?;
@@ -39,6 +43,7 @@
 //! Only the path is sent. The model reads the file with its tools.
 
 mod files;
+mod picker;
 mod pictures;
 mod rank;
 mod text;
@@ -48,6 +53,7 @@ pub use files::{
     FilesFound, FindFiles, MessagePrepared, PrepareMessage, ProjectFiles, ProjectFilesConfig,
     StopFinding,
 };
+pub use picker::{Looking, Pick, Picker, Put};
 pub use pictures::{LeftOut, WhyLeftOut, MAX_PICTURE_BYTES};
 pub use rank::{FileMatch, MatchKind};
 pub use text::{mention_at, Mention};

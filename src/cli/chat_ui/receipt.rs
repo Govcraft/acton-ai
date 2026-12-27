@@ -226,9 +226,14 @@ impl Receipt {
                     lines.push(row("cost", said));
                     let what = match (plan.cap_tokens, plan.tokens()) {
                         (Some(cap), _) => Some(format!(
-                            "{} of your {} token cap",
+                            "{} of your {} token cap{}",
                             count(plan.used_tokens),
-                            count(cap)
+                            count(cap),
+                            if plan.shared {
+                                ", for all providers on your plan"
+                            } else {
+                                ""
+                            }
                         )),
                         (None, tokens) => tokens.map(|tokens| format!("{tokens} this session")),
                     };
@@ -664,6 +669,7 @@ mod tests {
             PlanUse {
                 used_tokens,
                 cap_tokens,
+                shared: false,
             },
         )])
     }
@@ -674,6 +680,7 @@ mod tests {
             PlanUse {
                 used_tokens: used,
                 cap_tokens: cap,
+                shared: false,
             }
             .said()
         };
@@ -690,6 +697,7 @@ mod tests {
             PlanUse {
                 used_tokens: used,
                 cap_tokens: cap,
+                shared: false,
             }
             .at_cap()
         };

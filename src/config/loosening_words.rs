@@ -57,6 +57,14 @@ const WORDS: &[(&str, Says)] = &[
         This("A provider without prices may be used, and no cap in dollars counts what it costs."),
     ),
     (
+        "budget.chatgpt_tokens",
+        Limit(
+            "The token cap on the ChatGPT sign-in",
+            Tokens,
+            "is taken away, so it no longer stops the providers that use your plan.",
+        ),
+    ),
+    (
         "budget.ledger",
         This(
             "Where spending is written down changes, so what was spent before may no longer \
@@ -493,6 +501,11 @@ mod tests {
         assert_eq!(
             said("budget.provider_tokens.local", 100_000.0, 2_000_000.0),
             "The token cap on local goes up from 100,000 tokens to 2,000,000 tokens."
+        );
+        assert_eq!(
+            said("budget.chatgpt_tokens", 100_000.0, 2_000_000.0),
+            "The token cap on the ChatGPT sign-in goes up from 100,000 tokens to 2,000,000 \
+             tokens."
         );
         assert_eq!(
             said("sandbox.limits.max_execution_ms", 30_000.0, 90_500.0),

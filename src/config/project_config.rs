@@ -133,6 +133,7 @@ pub(crate) const CLASSES: &[(&str, Class, Looser)] = &[
     ("audit.redact_patterns", Free, Shrunk),
     ("audit.user", Free, Never),
     ("budget.allow_unpriced", Free, On),
+    ("budget.chatgpt_tokens", Free, Raised),
     ("budget.ledger", Inside("keeps the spend ledger"), Any),
     ("budget.provider_tokens.*", Free, Raised),
     ("budget.providers.*", Free, Raised),
