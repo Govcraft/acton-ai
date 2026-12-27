@@ -25,7 +25,9 @@ mod printed;
 
 pub use printed::{Printed, BYTES_MAX, LINES_MAX};
 
-use super::note::{self, AgentCall, AnsweredBy, Ending, Kept, Note, Receipt, Tool, TurnSources};
+use super::note::{
+    self, AgentCall, Agents, AnsweredBy, Ending, Kept, Note, Receipt, Tool, TurnSources,
+};
 use crate::input::Waiting;
 use crate::memory::note::{self as said_note, Noted};
 use crate::memory::MemoryChanges;
@@ -455,6 +457,16 @@ impl Answer {
             Ending::Unanswered => self.ending,
             known => known,
         };
+        // An answer that called nothing had no agent work for it, also when
+        // its note is from before that was said.
+        let called = !tools.is_empty() || note.tools_dropped.is_some();
+        let receipt = note.receipt.map(|receipt| match receipt.agents {
+            Agents::NotSaid if !called => Receipt {
+                agents: Agents::NoneWorked,
+                ..receipt
+            },
+            _ => receipt,
+        });
         Self {
             text,
             clipped,
@@ -466,7 +478,7 @@ impl Answer {
             added,
             sources: Arc::new(sources),
             answered_by: note.answered_by.clone().map(Arc::new),
-            receipt: note.receipt,
+            receipt,
             images_left_out: None,
             turn: Some(kept.turn_id.clone()),
         }

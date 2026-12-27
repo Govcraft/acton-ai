@@ -9,11 +9,12 @@ use acton_ai::memory::{InitMemoryStore, MemoryStore, PersistenceConfig};
 use acton_ai::prelude::*;
 use acton_ai::record::{KeepConversation, RecordsConfig, TurnRecords};
 use acton_ai::session::chat::{Submit, CLOSE_LIMIT};
-use acton_ai::session::note::{Cost, Dollars, Receipt, TokenCap};
+use acton_ai::session::note::{Agents, Cost, Dollars, Receipt, TokenCap};
 use acton_ai::session::open::OpenChat;
 use acton_ai::session::row::{Answer, Question, What};
 use acton_ai::session::sessions::{OpenSession, Session, Sessions};
 use mock_llm::{provider_toml, MockServer, Round};
+use serde_json::json;
 use tokio::time::timeout;
 
 /// Long enough for anything that is going to happen.
@@ -203,6 +204,85 @@ async fn an_answer_of_the_backup_costs_what_the_backup_takes() {
         };
         assert_eq!(took.bill.cost, cost);
         assert_eq!((took.input_tokens, took.output_tokens), (1_000, 100));
+
+        session.close(CLOSE_LIMIT).await;
+        let again = open(&ai, &store, &sessions).await;
+        assert_eq!(receipt(&last_answer(&again.view().rows)), took);
+    }
+}
+
+/// An agent asks another one, and the receipt has what all of them used. It
+/// is what the turn's own record says, which the CLI shows.
+#[tokio::test]
+async fn what_agents_used_is_in_the_receipt_or_said_to_be_missing() {
+    for (is_recorded, is_called) in [(true, true), (true, false), (false, true), (false, false)] {
+        let call = |id, tool| Round::tool_call(id, tool, json!({"task": "look"}));
+        let script = if is_called {
+            vec![
+                call("call_1", "ask_lead").with_usage(1_000, 0),
+                call("call_2", "ask_scout").with_usage(200, 0),
+                Round::text("A clock.").with_usage(30, 1),
+                Round::text("The scout saw a clock.").with_usage(4, 2),
+                Round::text("There is a clock.").with_usage(2_000, 3),
+            ]
+        } else {
+            vec![Round::text("No need to look.").with_usage(3_000, 3)]
+        };
+        let server = MockServer::start(script).await;
+        let ai = launch(&server, |builder| {
+            builder.pricing(PROVIDER, ModelPricing::from_dollars_per_mtok(1.0, 1.0))
+        })
+        .await;
+        let folder = tempfile::tempdir().expect("a folder");
+        let store = store(&ai, &folder).await;
+        let sessions = Sessions::start(&ai).await;
+
+        let scout = AgentConfig::new("You are the scout.").with_name("scout");
+        let scout = Agent::create(&ai, scout).expect("it is in order");
+        let to_scout = Delegate::new("ask_scout", "Ask the scout.", &scout.start().await);
+        let lead = AgentConfig::new("You are the lead.").with_name("lead");
+        let lead = Agent::create(&ai, lead.with_delegate(to_scout)).expect("it is in order");
+        let to_lead = Delegate::new("ask_lead", "Ask the lead.", &lead.start().await);
+
+        let opened = OpenChat::named("main").or_create().ask(&store).await;
+        let opened = opened.expect("it opens");
+        let conversation = opened.conversation(&ai).with_delegate(to_lead);
+        let conversation = conversation.expect("the name is free").build().await;
+        let mut session = OpenSession::new(&ai, &conversation).saved_as(&opened, &store);
+        if is_recorded {
+            let records = TurnRecords::start(&ai, RecordsConfig::new(folder.path())).await;
+            let id = conversation.id().clone();
+            let keep = KeepConversation::new(id, folder.path()).in_memory();
+            records.ask(keep).await.expect("it is kept");
+            session = session.with_records(&records);
+        }
+        let session = session.ask(&sessions).await.expect("the session starts");
+
+        let took = receipt(&answer(&session, "what is there?").await);
+        let figures = (took.input_tokens, took.output_tokens, took.bill.cost);
+        match took.agents {
+            Agents::Counted(share) if is_recorded && is_called => {
+                assert_eq!(figures, (3_234, 6, Cost::Micros(3_240)));
+                assert_eq!((share.input_tokens, share.output_tokens), (234, 3));
+                assert_eq!(share.cost, Cost::Micros(237));
+            }
+            Agents::LeftOut if !is_recorded && is_called => {
+                assert_eq!(figures, (3_000, 3, Cost::Micros(3_003)));
+            }
+            Agents::NoneWorked if !is_called => {
+                assert_eq!(figures, (3_000, 3, Cost::Micros(3_003)));
+            }
+            other => panic!("recorded: {is_recorded}, called: {is_called}: {other:?}"),
+        }
+        if is_recorded {
+            let last = session.view().last_turn.expect("a turn ended");
+            let recorded = last.record.as_ref().expect("it is recorded");
+            let shown = &recorded.as_ref().expect("it has an end").receipt;
+            assert_eq!(shown.usage.input_tokens, took.input_tokens);
+            assert_eq!(shown.usage.output_tokens, took.output_tokens);
+            let cost = shown.cost_microusd.map(Cost::Micros);
+            assert_eq!(cost, Some(took.bill.cost));
+        }
 
         session.close(CLOSE_LIMIT).await;
         let again = open(&ai, &store, &sessions).await;

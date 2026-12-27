@@ -3,15 +3,19 @@
 //! The figures are the runtime's own. Tokens are what the provider reported,
 //! dollars are what the setup's prices make of them, and where the caps stand
 //! is what the accountant has counted, which is what it refuses the next
-//! request by. Only where another provider may have answered are the costs of
-//! a turn's requests added up here, from its record.
+//! request by. A turn that is on record is added up here from its requests:
+//! only the record tells which provider took each, and which are an agent's.
 
-use super::note::{AnsweredBy, Bill, Cost, Dollars, Receipt, Sent, TokenCap};
+use super::note::{
+    Agents, AnsweredBy, Bill, Consent, Cost, Dollars, Receipt, Sent, Share, TokenCap, Tool,
+};
 use crate::accounting::{UsageSnapshot, CHATGPT_SIGN_IN};
 use crate::clock::EventTime;
+use crate::conversation::Conversation;
 use crate::facade::ActonAI;
 use crate::messages::Usage;
 use crate::record::RoundRecord;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How long an answer took. A clock that was set back meanwhile makes it
@@ -32,16 +36,12 @@ pub(super) fn receipt(
 ) -> Receipt {
     Receipt {
         elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-        // What a prompt cache served, and what was written into one, are
-        // counted apart from the rest of what was sent.
-        input_tokens: usage
-            .input_tokens
-            .saturating_add(usage.cache_read_tokens)
-            .saturating_add(usage.cache_creation_tokens),
+        input_tokens: sent(usage),
         cached_tokens: usage.cache_read_tokens,
         output_tokens: usage.output_tokens,
         cap: None,
         bill: Bill::of(by.map_or(Cost::NotShown, |by| cost(ai, by, usage)), None),
+        agents: Agents::NotSaid,
     }
 }
 
@@ -64,19 +64,35 @@ fn cost(ai: &ActonAI, by: &AnsweredBy, usage: &Usage) -> Cost {
     }
 }
 
-/// The same receipt, with what `requests` cost where the setup names others to
-/// try when the provider cannot answer. They are those of the turn's record,
-/// each priced at the rates of the provider it went to.
-pub(super) fn from_the_record(
-    ai: &ActonAI,
-    receipt: Receipt,
-    by: Option<&AnsweredBy>,
-    requests: &[RoundRecord],
-) -> Receipt {
-    if by.is_none_or(|by| ai.provider_failover(&by.provider).is_none()) {
-        return receipt;
+/// Says whether agents had a part that is not in the figures, unless the
+/// turn's record said it already. A call the person or the setup refused
+/// reached no agent.
+pub(super) fn without_a_record(
+    receipt: &mut Receipt,
+    calls: &[Arc<Tool>],
+    conversation: &Conversation,
+) {
+    if !receipt.agents.is_not_said() {
+        return;
     }
-    let cost = cost_of(requests, |provider| {
+    let ran = |call: &&Arc<Tool>| call.refused.is_none() && call.consent != Consent::Declined;
+    let mut ran = calls.iter().filter(ran);
+    receipt.agents = if ran.any(|call| conversation.hands_to_an_agent(&call.name)) {
+        Agents::LeftOut
+    } else {
+        Agents::NoneWorked
+    };
+}
+
+/// The same receipt with the figures of the turn's record, which knows of each
+/// request who took it, at which prices, and whether an agent sent it.
+///
+/// An agent can be cut short with a request on its way, as when its time is
+/// up. Nobody knows what that request used then, so the agents' part is left
+/// out whole. An agent asks nothing more once its call is over, and the turn's
+/// answer came after that, so the record has all that agents asked.
+pub(super) fn from_the_record(ai: &ActonAI, receipt: Receipt, requests: &[RoundRecord]) -> Receipt {
+    figures(receipt, requests, |provider| {
         if ai.is_priced(provider) {
             return Paid::Priced;
         }
@@ -84,11 +100,60 @@ pub(super) fn from_the_record(
             Some(by) if matches!(by.place, Sent::Host(_)) => Paid::Unpriced,
             _ => Paid::NotByTheToken,
         }
-    });
+    })
+}
+
+fn figures(receipt: Receipt, requests: &[RoundRecord], paid: impl Fn(&str) -> Paid) -> Receipt {
+    // Of agents that agents called, too.
+    let (of_agents, own): (Vec<_>, Vec<_>) = requests
+        .iter()
+        .partition(|request| request.delegated_by.is_some());
+    if own.is_empty() {
+        return receipt;
+    }
+    let is_known = |request: &&RoundRecord| request.stop_reason.is_some();
+    let (counted, agents) = if of_agents.is_empty() {
+        (own, Agents::NoneWorked)
+    } else if of_agents.iter().all(is_known) {
+        let (input_tokens, cached_tokens, output_tokens) = tokens(&of_agents);
+        let share = Share {
+            input_tokens,
+            cached_tokens,
+            output_tokens,
+            cost: cost_of(&of_agents, &paid),
+        };
+        (requests.iter().collect(), Agents::Counted(share))
+    } else {
+        (own, Agents::LeftOut)
+    };
+    let (input_tokens, cached_tokens, output_tokens) = tokens(&counted);
     Receipt {
-        bill: Bill::of(cost, receipt.bill.spend),
+        input_tokens,
+        cached_tokens,
+        output_tokens,
+        bill: Bill::of(cost_of(&counted, &paid), receipt.bill.spend),
+        agents,
         ..receipt
     }
+}
+
+/// What these requests sent, how much of that a cache served, and what the
+/// models wrote.
+fn tokens(requests: &[&RoundRecord]) -> (u64, u64, u64) {
+    let mut usage = Usage::default();
+    for request in requests {
+        usage += request.usage;
+    }
+    (sent(&usage), usage.cache_read_tokens, usage.output_tokens)
+}
+
+/// What was sent. What a prompt cache served, and what was written into one,
+/// are counted apart from the rest of it.
+fn sent(usage: &Usage) -> u64 {
+    usage
+        .input_tokens
+        .saturating_add(usage.cache_read_tokens)
+        .saturating_add(usage.cache_creation_tokens)
 }
 
 /// How a provider's answers are paid for.
@@ -106,13 +171,11 @@ enum Paid {
 /// What these requests cost together. There is no figure when the cost of
 /// any of them is not known.
 ///
-/// What an agent asked for the turn is left out, as it is from the tokens of
-/// the receipt. A request that failed and reported no usage is passed over:
+/// A request that failed and reported no usage is passed over:
 /// nothing is known of what it cost, if it cost anything.
-fn cost_of(requests: &[RoundRecord], paid: impl Fn(&str) -> Paid) -> Cost {
+fn cost_of(requests: &[&RoundRecord], paid: impl Fn(&str) -> Paid) -> Cost {
     let counted: Vec<_> = requests
         .iter()
-        .filter(|request| request.delegated_by.is_none())
         .filter(|request| request.error.is_none() || !request.usage.is_empty())
         .collect();
     let any = |how| counted.iter().any(|request| paid(&request.provider) == how);
@@ -220,7 +283,7 @@ mod tests {
             "index": 0, "turn_id": "turn", "correlation_id": "corr", "provider": provider,
             "model": "m", "dispatch": 0, "started_at": "", "duration_ms": 0,
             "messages_carried": 0, "messages_added": [], "tools": [], "tool_choice": null,
-            "text": "", "tool_calls": [], "stop_reason": null, "cost": cost, "error": null,
+            "text": "", "tool_calls": [], "stop_reason": "end_turn", "cost": cost, "error": null,
             "usage": {
                 "input_tokens": tokens, "output_tokens": 0, "cache_read_tokens": 0,
                 "cache_creation_tokens": 0,
@@ -236,28 +299,36 @@ mod tests {
         }
     }
 
-    fn cost(requests: &[RoundRecord]) -> Cost {
-        cost_of(requests, |provider| match provider {
+    fn of_an_agent(by: &str, request: RoundRecord) -> RoundRecord {
+        RoundRecord {
+            delegated_by: Some(by.to_string()),
+            ..request
+        }
+    }
+
+    fn took(requests: &[RoundRecord]) -> Receipt {
+        figures(Receipt::default(), requests, |provider| match provider {
             "here" => Paid::NotByTheToken,
             "unpriced" => Paid::Unpriced,
             _ => Paid::Priced,
         })
     }
 
+    fn cost(requests: &[RoundRecord]) -> Cost {
+        took(requests).bill.cost
+    }
+
     #[test]
     fn requests_to_several_providers_cost_what_each_cost() {
-        let agents = RoundRecord {
-            delegated_by: Some("turn".to_string()),
-            ..request("unpriced", 9, None)
-        };
         let requests = [
             failed(request("a", 0, None)),
             failed(request("a", 5, Some(20))),
             request("b", 10, Some(300)),
             request("a", 10, Some(4_000)),
-            agents,
         ];
-        assert_eq!(cost(&requests), Cost::Micros(4_320));
+        let took = took(&requests);
+        assert_eq!(took.bill.cost, Cost::Micros(4_320));
+        assert_eq!((took.input_tokens, took.agents), (25, Agents::NoneWorked));
     }
 
     #[test]
@@ -270,5 +341,38 @@ mod tests {
         assert_eq!(with(request("b", 10, None)), Cost::NotShown);
         assert_eq!(cost(&[]), Cost::NotShown);
         assert_eq!(cost(&[failed(request("a", 0, None))]), Cost::NotShown);
+    }
+
+    #[test]
+    fn what_agents_used_is_in_the_figures_with_the_agents_they_called() {
+        let own = request("a", 10, Some(300));
+        let scout = of_an_agent("turn", request("b", 20, Some(50)));
+        let below = of_an_agent("scout", request("b", 30, Some(7)));
+        let whole = took(&[own.clone(), scout.clone(), below]);
+        assert_eq!(whole.input_tokens, 60);
+        assert_eq!(whole.bill.cost, Cost::Micros(357));
+        let Agents::Counted(share) = whole.agents else {
+            panic!("a share: {whole:?}");
+        };
+        assert_eq!((share.input_tokens, share.cost), (50, Cost::Micros(57)));
+
+        // One without a price leaves no smaller figure behind.
+        let unpriced = of_an_agent("turn", request("unpriced", 5, None));
+        let no_price = took(&[own, scout, unpriced]);
+        assert_eq!(no_price.bill.cost, Cost::NoPrice);
+        assert_eq!(no_price.input_tokens, 35);
+    }
+
+    #[test]
+    fn an_agent_that_was_cut_short_is_left_out_whole() {
+        let own = request("a", 10, Some(300));
+        let done = of_an_agent("turn", request("b", 20, Some(50)));
+        let on_its_way = RoundRecord {
+            stop_reason: None,
+            ..of_an_agent("turn", request("b", 0, None))
+        };
+        let took = took(&[own, done, on_its_way]);
+        assert_eq!((took.input_tokens, took.agents), (10, Agents::LeftOut));
+        assert_eq!(took.bill.cost, Cost::Micros(300));
     }
 }

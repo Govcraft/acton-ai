@@ -52,10 +52,12 @@
 //! application that writes no notes has none, so the order of the notes
 //! alone cannot say which turn each is about.
 
+mod agents;
 mod bill;
 mod new_place;
 mod sources;
 
+pub use agents::{Agents, Share};
 pub use bill::{Bill, Cost, Dollars, TokenCap};
 pub use new_place::{new_place, NewPlace};
 pub use sources::TurnSources;
@@ -297,7 +299,9 @@ impl AnsweredBy {
     }
 }
 
-/// What a turn that ran to its end took.
+/// What a turn that ran to its end took. The tokens and the cost are those of
+/// the whole turn, with the agents that worked for it, unless
+/// [`agents`](Self::agents) says that they may not be.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Receipt {
@@ -318,6 +322,13 @@ pub struct Receipt {
     /// say.
     #[serde(default, skip_serializing_if = "Bill::is_empty")]
     pub bill: Bill,
+    /// What agents that worked for the turn had to do with these figures.
+    #[serde(
+        default,
+        deserialize_with = "agents::known",
+        skip_serializing_if = "Agents::is_not_said"
+    )]
+    pub agents: Agents,
 }
 
 /// The start of something too long to keep whole.
@@ -1179,6 +1190,7 @@ mod tests {
                 output_tokens: 310,
                 cap: Some(TokenCap::exact(412_300, 2_000_000)),
                 bill: Bill::default(),
+                agents: Agents::NoneWorked,
             }),
             tools: vec![
                 tool(
@@ -1251,6 +1263,8 @@ mod tests {
                 output_tokens: 3,
                 cap: None,
                 bill: Bill::default(),
+                // Nobody counted what agents used then.
+                agents: Agents::NotSaid,
             })
         );
         // And a receipt with no cap is written as it always was.
@@ -1258,6 +1272,7 @@ mod tests {
         assert!(!written.contains("\"cap\""), "{written}");
         // The same goes for what the answer cost.
         assert!(!written.contains("\"bill\""), "{written}");
+        assert!(!written.contains("\"agents\""), "{written}");
     }
 
     #[test]
@@ -1289,6 +1304,26 @@ mod tests {
         );
         let (_, back) = read_text(&written).expect("the note is read back");
         assert_eq!(back.receipt.expect("a receipt").bill.cost, Cost::NoPrice);
+    }
+
+    #[test]
+    fn what_agents_used_is_kept_and_what_a_later_version_says_is_not_taken_for_whole() {
+        let share = Share {
+            input_tokens: 700,
+            cost: Cost::Micros(9),
+            ..Share::default()
+        };
+        for agents in [Agents::NoneWorked, Agents::LeftOut, Agents::Counted(share)] {
+            let mut note = whole();
+            note.receipt.as_mut().expect("a receipt").agents = agents;
+            let written = note.written_for(3).expect("a short note is written");
+            assert_eq!(read_text(&written), Some((3, note)), "{written}");
+        }
+
+        let text = r#"{"app":"acton-ai","v":1,"turn":0,"ending":"complete","receipt":{"elapsed_ms":9,
+            "input_tokens":1,"cached_tokens":0,"output_tokens":3,"agents":{"counted_twice":1}}}"#;
+        let (_, note) = read_text(text).expect("the rest is read");
+        assert_eq!(note.receipt.expect("a receipt").agents, Agents::NotSaid);
     }
 
     #[test]
