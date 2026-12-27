@@ -22,21 +22,24 @@
 //! [`OpenChat::ask`] waits for several answers of the store, one after the
 //! other. Call it before there is an actor for the chat, not from a handler.
 
-use super::note::{self, Kept};
+use super::note::{self, new_place, AnsweredBy, Kept, NewPlace};
 use super::row::{self, Row};
 use super::turn::Saved;
-use crate::config::conversation::ConversationSettings;
+use crate::config::conversation::{ConversationSettings, OpensOn};
 use crate::conversation::ConversationBuilder;
 use crate::facade::ActonAI;
 use crate::memory::persistence::BUSY_WAIT;
 use crate::memory::{
-    ClaimSession, CreateSession, ListSessions, LoadConversation, LoadConversationHistory,
-    LoadSessionSettings, LoadTurnNotes, NewProjectSession, OpenProjectSession, PersistenceError,
-    ReleaseSession, ResolveSession, SessionClaim, SessionInfo,
+    free_session_name, ClaimSession, CreateSession, ListChats, ListSessions, ListedChat,
+    LoadConversation, LoadConversationHistory, LoadSessionSettings, LoadTurnNotes,
+    NewProjectSession, OpenIn, OpenProjectSession, PersistenceError, ReleaseSession,
+    ResolveSession, SessionClaim, SessionInfo,
 };
 use crate::messages::Message;
+use crate::providers::ProviderInfo;
 use crate::types::{AgentId, ConversationId};
 use acton_reactive::prelude::*;
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,6 +69,7 @@ pub struct OpenChat {
 enum Which {
     Named { name: String, create: bool },
     OfProject { project: String, name: String },
+    NewOfProject { project: String, name: String },
 }
 
 impl OpenChat {
@@ -88,6 +92,24 @@ impl OpenChat {
     pub fn of_project(project: impl Into<String>, name: impl Into<String>) -> Self {
         Self {
             which: Which::OfProject {
+                project: project.into(),
+                name: name.into(),
+            },
+            system_prompt: None,
+        }
+    }
+
+    /// A chat of the project with this root directory in which nothing was
+    /// said. It is called `name` or, when that is taken, `name` with a
+    /// number.
+    ///
+    /// One that was made before and left empty is taken when there is one,
+    /// so that they do not pile up. It is then as a new one would be: nobody
+    /// has it open, named it, or chose a setting in it, and it runs under
+    /// the same system prompt.
+    pub fn new_of_project(project: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            which: Which::NewOfProject {
                 project: project.into(),
                 name: name.into(),
             },
@@ -123,6 +145,9 @@ impl OpenChat {
             Which::Named { name, create } => named(store, name, create, self.system_prompt).await?,
             Which::OfProject { project, name } => {
                 of_project(store, project, name, self.system_prompt).await?
+            }
+            Which::NewOfProject { project, name } => {
+                new_of_project(store, project, name, self.system_prompt).await?
             }
         };
         let name = found.session.name.clone();
@@ -198,6 +223,53 @@ impl OpenedChat {
     pub async fn rows(&self, store: &ActorHandle) -> Result<Arc<[Row]>, OpenError> {
         let (said, notes) = everything(store, &self.session.conversation_id).await?;
         Ok(row::rows(&said, &notes))
+    }
+
+    /// Where the chat would be sent with its next message, when that is
+    /// somebody new. Ask the person before anything is sent, and keep the
+    /// chat open meanwhile. `None` when there is nothing to ask.
+    ///
+    /// `settings` are the chat's own, with what this front end was
+    /// [asked for](ConversationSettings::asked_for) over them, and
+    /// `providers` are those of the runtime that would go on with it. The
+    /// person said yes already to a provider they named for this run, and
+    /// to one they moved the chat to that is still at the same place. For
+    /// any other, [`new_place`] says whether it is new.
+    ///
+    /// # Errors
+    ///
+    /// When the store does not answer or cannot read the chat. The chat
+    /// stays open.
+    pub async fn new_place(
+        &self,
+        store: &ActorHandle,
+        settings: &ConversationSettings,
+        providers: &[ProviderInfo],
+    ) -> Result<Option<NewPlace>, OpenError> {
+        if self.history.is_empty() {
+            return Ok(None);
+        }
+        let opens_on = settings.opens_on(providers);
+        let provider = providers.iter().find(|provider| match &opens_on {
+            OpensOn::Chosen(name) => provider.name == *name,
+            _ => provider.is_default,
+        });
+        // The runtime has nothing that would answer, so nothing is sent.
+        let Some(provider) = provider else {
+            return Ok(None);
+        };
+        let answering = AnsweredBy::of(provider);
+        if settings.agreed_to(provider) || new_place(&answering, None).is_none() {
+            return Ok(None);
+        }
+        let (said, notes) = everything(store, &self.session.conversation_id).await?;
+        let last = note::latest(&said, &notes);
+        let new = new_place(&answering, last.as_ref());
+        // The provider the chat stayed near is gone. That the default is
+        // where the last question went, on a word given for one run, does
+        // not move the chat there.
+        let asks = matches!(opens_on, OpensOn::AskFirst { .. });
+        Ok(new.or_else(|| asks.then_some(NewPlace { answering, last })))
     }
 }
 
@@ -509,6 +581,133 @@ async fn of_project(
     .into())
 }
 
+async fn new_of_project(
+    store: &ActorHandle,
+    project: String,
+    preferred: String,
+    system_prompt: Option<String>,
+) -> Result<Found, OpenError> {
+    let request = ListChats {
+        project: Some(project.clone()),
+    };
+    let chats = ask(store, "list the project's chats", request)
+        .await?
+        .result?;
+    let ours = |chat: &&ListedChat| chat.session.project.as_ref() == Some(&project);
+    let others = |but: &str| {
+        let others = chats.iter().filter(ours).filter(|chat| {
+            chat.session.set_aside.as_ref().is_none_or(|by| !by.folded) && chat.session.name != but
+        });
+        others.map(|chat| chat.session.name.clone()).collect()
+    };
+    for chat in chats.iter().filter(ours) {
+        let session = &chat.session;
+        let empty = session.message_count == 0 && session.title.is_none();
+        let free = matches!(chat.open, OpenIn::Nowhere | OpenIn::Unknown);
+        if !empty || !free || session.set_aside.is_some() {
+            continue;
+        }
+        let Claimed::Yes { unprotected } = claim(store, &session.name).await? else {
+            continue;
+        };
+        // Somebody may have had it since it was listed.
+        match still_new(store, &session.name, system_prompt.as_deref()).await {
+            Ok(Some(session)) => {
+                return Ok(Found {
+                    others: others(&session.name),
+                    session,
+                    created: true,
+                    unprotected,
+                    passed_over: Vec::new(),
+                })
+            }
+            Ok(None) => let_go(store, &session.name).await,
+            Err(error) => {
+                let_go(store, &session.name).await;
+                return Err(error);
+            }
+        }
+    }
+
+    let sessions = ask(store, "list the sessions", ListSessions)
+        .await?
+        .result?;
+    let mut taken: HashSet<String> = sessions.into_iter().map(|session| session.name).collect();
+    for _ in 0..MOST_PASSED_OVER {
+        let name = free_session_name(&preferred, |name| taken.contains(name));
+        // The claim is on the name, as in `named`.
+        let Claimed::Yes { unprotected } = claim(store, &name).await? else {
+            taken.insert(name);
+            continue;
+        };
+        let made = make(store, &name, &project, system_prompt.clone()).await;
+        match made {
+            Ok(Some(session)) => {
+                return Ok(Found {
+                    session,
+                    created: true,
+                    unprotected,
+                    passed_over: Vec::new(),
+                    others: others(&name),
+                })
+            }
+            Ok(None) => {
+                let_go(store, &name).await;
+                taken.insert(name);
+            }
+            Err(error) => {
+                let_go(store, &name).await;
+                return Err(error);
+            }
+        }
+    }
+    Err(OpenErrorKind::AllOpen {
+        tried: MOST_PASSED_OVER,
+    }
+    .into())
+}
+
+/// Makes a chat of `project` under a name that is claimed. `None` when
+/// somebody else made one of that name before it was.
+async fn make(
+    store: &ActorHandle,
+    name: &str,
+    project: &str,
+    system_prompt: Option<String>,
+) -> Result<Option<SessionInfo>, OpenError> {
+    if find(store, name).await?.is_some() {
+        return Ok(None);
+    }
+    let mut session = CreateSession::named(name, AgentId::new());
+    session.system_prompt = system_prompt;
+    session.project = Some(project.to_string());
+    ask(store, "create the session", session).await?.result?;
+    find(store, name).await
+}
+
+/// The claimed session, if it is what one made now would be.
+async fn still_new(
+    store: &ActorHandle,
+    name: &str,
+    system_prompt: Option<&str>,
+) -> Result<Option<SessionInfo>, OpenError> {
+    let Some(session) = find(store, name).await? else {
+        return Ok(None);
+    };
+    let request = LoadSessionSettings {
+        name: name.to_string(),
+    };
+    let settings = ask(store, "read the session's settings", request)
+        .await?
+        .result?;
+    let is_new = session.message_count == 0
+        && session.title.is_none()
+        && session.metadata.is_none()
+        && session.system_prompt.as_deref() == system_prompt
+        && settings.is_none();
+    Ok(is_new.then_some(session))
+}
+
 /// Reads a session that nobody else writes to any more.
 async fn read(store: &ActorHandle, found: Found) -> Result<OpenedChat, OpenError> {
     let request = LoadSessionSettings {
@@ -545,11 +744,13 @@ async fn read(store: &ActorHandle, found: Found) -> Result<OpenedChat, OpenError
 mod tests {
     use super::*;
     use crate::actor_host::ActorHost;
+    use crate::llm::SamplingParams;
     use crate::memory::{
         InitMemoryStore, MemoryStore, PersistenceConfig, ProjectSession, ProjectSessionOpened,
-        SaveSessionTurn, SessionClaimed, SessionReleased, SessionResolved,
+        SaveSessionSettings, SaveSessionTurn, SessionClaimed, SessionReleased, SessionResolved,
     };
     use crate::messages::ToolCall;
+    use crate::providers::ProviderLocation;
     use crate::session::note::{Ending, Note};
     use crate::session::turn::Attempt;
     use crate::types::TurnId;
@@ -802,6 +1003,191 @@ mod tests {
         let counted = store.ask(Count).await.expect("the store answers");
         assert_eq!(counted.claimed, MOST_GONE + 1);
         assert_eq!(counted.released, counted.claimed);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    async fn listed(store: &ActorHandle, project: Option<&str>) -> Vec<(String, OpenIn)> {
+        let project = project.map(str::to_string);
+        let listed = store.ask(ListChats { project }).await;
+        let chats = listed.expect("the store answers").result.expect("a list");
+        let mut chats: Vec<_> = chats
+            .into_iter()
+            .map(|chat| (chat.session.name, chat.open))
+            .collect();
+        chats.sort_by(|a, b| a.0.cmp(&b.0));
+        chats
+    }
+
+    #[tokio::test]
+    async fn a_projects_list_says_who_has_each_chat_open() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let store = a_store(&mut runtime, folder.path()).await;
+        let elsewhere = a_store(&mut runtime, folder.path()).await;
+        of_project().ask(&store).await.expect("a new chat");
+        of_project().ask(&elsewhere).await.expect("the next chat");
+        let free = OpenChat::named("free").or_create().ask(&store).await;
+        let_go(&store, &free.expect("made").session.name).await;
+        let other = OpenChat::of_project("/work/web", "web").ask(&store).await;
+        other.expect("another project's");
+
+        let chat = |name: &str, open| (name.to_string(), open);
+        let ours = [
+            chat("api", OpenIn::Here),
+            chat("api-2", OpenIn::Elsewhere),
+            chat("free", OpenIn::Nowhere),
+        ];
+        assert_eq!(listed(&store, Some(PROJECT)).await, ours);
+        let all = [&ours[..], &[chat("web", OpenIn::Here)]].concat();
+        assert_eq!(listed(&store, None).await, all);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// Two terminals open the list over and over while a third opens the
+    /// chat by its name, as `--session NAME` does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn lists_opened_all_the_time_do_not_keep_a_chat_from_being_opened() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let folder = tempfile::tempdir().expect("a folder");
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let store = a_store(&mut runtime, folder.path()).await;
+        of_project().ask(&store).await.expect("a new chat");
+        let_go(&store, "api").await;
+
+        let over = Arc::new(AtomicBool::new(false));
+        let mut lists = Vec::new();
+        for _ in 0..2 {
+            let lister = a_store(&mut runtime, folder.path()).await;
+            let over = Arc::clone(&over);
+            lists.push(tokio::spawn(async move {
+                while !over.load(Ordering::Relaxed) {
+                    assert_eq!(listed(&lister, Some(PROJECT)).await.len(), 1);
+                }
+            }));
+        }
+        for time in 0..50 {
+            let opened = OpenChat::named("api").ask(&store).await;
+            opened.unwrap_or_else(|error| panic!("at time {time}: {error}"));
+            let_go(&store, "api").await;
+        }
+        over.store(true, Ordering::Relaxed);
+        for list in lists {
+            list.await.expect("it listed until the end");
+        }
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_new_chat_is_one_that_was_left_empty_or_one_that_is_made() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let store = a_store(&mut runtime, folder.path()).await;
+        let new = || OpenChat::new_of_project(PROJECT, "api").with_system_prompt("Be brief.");
+
+        let first = new().ask(&store).await.expect("a new chat");
+        assert!(first.created);
+        assert_eq!(first.session.project.as_deref(), Some(PROJECT));
+        // The first is empty, and open.
+        let second = new().ask(&store).await.expect("another");
+        assert_eq!(second.session.name, "api-2");
+        assert_eq!(second.others, ["api"]);
+        say(&store, &first, "one", "First.").await;
+        for name in ["api", "api-2"] {
+            let_go(&store, name).await;
+        }
+
+        // Nothing was said in the second, so it is as good as new.
+        let again = new().ask(&store).await.expect("the empty one");
+        assert!(again.created);
+        assert_eq!(again.session.name, "api-2");
+        let_go(&store, "api-2").await;
+
+        // It would be sent another prompt than a new one.
+        let other = OpenChat::new_of_project(PROJECT, "api").with_system_prompt("Be kind.");
+        let other = other.ask(&store).await.expect("one of its own");
+        assert_eq!(other.session.name, "api-3");
+        // A chosen setting would come along.
+        let settings = Some(r#"{"temperature":0.2}"#.to_string());
+        let name = "api-2".to_string();
+        let saved = store.ask(SaveSessionSettings { name, settings }).await;
+        saved.expect("it answers").result.expect("it is saved");
+        let last = new().ask(&store).await.expect("one more");
+        assert_eq!(last.session.name, "api-4");
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    fn a_provider(name: &str, is_default: bool, location: ProviderLocation) -> ProviderInfo {
+        ProviderInfo {
+            name: name.to_string(),
+            model: "a-model".to_string(),
+            service: name.to_string(),
+            is_default,
+            location,
+            context_window: None,
+            reasoning_efforts: Vec::new(),
+            uses_chatgpt_plan: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_chat_that_would_go_to_somebody_new_says_so_before_it_does() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let store = a_store(&mut runtime, folder.path()).await;
+        let hosted = || ProviderLocation::Hosted {
+            host: "api.example.com".to_string(),
+        };
+        let near = a_provider("near", false, ProviderLocation::ThisMachine);
+        let providers = [a_provider("far", true, hosted()), near.clone()];
+        let own = ConversationSettings::read;
+
+        // Nothing was said yet, so nothing would leave.
+        let chat = of_project().ask(&store).await.expect("a new chat");
+        let new = chat.new_place(&store, &own(None), &providers).await;
+        assert_eq!(new.expect("it is read"), None);
+        say(&store, &chat, "zero", "None.").await;
+        let_go(&store, "api").await;
+
+        // The chat does not say where that went.
+        let chat = of_project().ask(&store).await.expect("it is there");
+        let new = chat.new_place(&store, &own(None), &providers).await;
+        let new = new.expect("it is read").expect("it may be new");
+        assert_eq!((new.answering.provider.as_str(), &new.last), ("far", &None));
+
+        let mut note = Note::ended(Ending::Complete);
+        note.answered_by = Some(AnsweredBy::of(&near));
+        let mut history = chat.history.clone();
+        history.extend([Message::user("one"), Message::assistant("First.")]);
+        let turn = chat
+            .saved()
+            .added(&history, &[], Attempt::First, &[])
+            .into_session_turn("api", chat.session.conversation_id.clone())
+            .with_note(note.for_turn(TurnId::new(), 1).expect("it is written"));
+        let saved = store.ask(SaveSessionTurn { turn }).await;
+        saved.expect("it answers").result.expect("it is saved");
+        let_go(&store, "api").await;
+
+        let chat = of_project().ask(&store).await.expect("it is there");
+        let moved = r#"{"provider":"far","provider_hosted_at":"api.example.com"}"#;
+        let before = r#"{"provider":"far","provider_hosted_at":"api.example.org"}"#;
+        let asked = own(None).asked_for(Some("far".to_string()), SamplingParams::default());
+        for (settings, asks) in [
+            (own(None), true),
+            (own(Some(r#"{"provider":"near"}"#)), false),
+            // The person moved it there, or named the provider just now.
+            (own(Some(moved)), false),
+            (asked, false),
+            // The provider has another address since.
+            (own(Some(before)), true),
+            // What it stayed near is gone.
+            (own(Some(r#"{"provider":"gone"}"#)), true),
+        ] {
+            let new = chat.new_place(&store, &settings, &providers).await;
+            let new = new.expect("it is read");
+            assert_eq!(new.is_some(), asks, "{settings:?}");
+            assert!(new.is_none_or(|new| new.last == Some(note::Sent::Here)));
+        }
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 }

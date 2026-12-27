@@ -397,6 +397,23 @@ impl ConversationSettings {
         }
     }
 
+    /// Whether the person has said that this conversation goes to
+    /// `provider`: the front end was told to use it when it was opened, or
+    /// they moved the conversation there and it is still at the same place.
+    #[must_use]
+    pub fn agreed_to(&self, provider: &ProviderInfo) -> bool {
+        if let Some(asked) = &self.asked_provider {
+            return *asked == provider.name;
+        }
+        let hosted_at = match &provider.location {
+            ProviderLocation::Hosted { host } => Some(host),
+            ProviderLocation::ThisMachine | ProviderLocation::PrivateNetwork { .. } => None,
+            ProviderLocation::Unknown => return false,
+        };
+        self.kept.provider.as_ref() == Some(&provider.name)
+            && self.kept.provider_hosted_at.as_ref() == hosted_at
+    }
+
     /// The configuration's list as it stands for this conversation: its
     /// provider is the one in force, and its own values come before the
     /// configuration's, with [`SettingSource::Conversation`] for one it

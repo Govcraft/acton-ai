@@ -379,6 +379,7 @@ mod tests {
             last_active: "2026-12-25 21:00:00".to_string(),
             message_count: 4,
             opening: None,
+            latest: None,
             title: None,
             set_aside: None,
         }

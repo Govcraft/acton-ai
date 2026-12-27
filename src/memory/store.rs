@@ -21,6 +21,7 @@
 use crate::checkpoint::{CheckpointRecord, CheckpointStatus};
 use crate::clock::{EventTime, TimeSource};
 use crate::memory::branch::{self, Branched, SessionBranch};
+use crate::memory::chats::{listed, ListedChat};
 use crate::memory::context::{ContextStats, ContextWindow, ContextWindowConfig};
 use crate::memory::embeddings::{Embedding, Memory, ScoredMemory};
 use crate::memory::error::PersistenceError;
@@ -183,6 +184,30 @@ pub struct SessionSummaryList {
 
 impl Request for ListSessionSummaries {
     type Response = SessionSummaryList;
+}
+
+/// Request for the chats a person can choose from, most recently active
+/// first, each with who has it open. See [`ListedChat`].
+///
+/// Nothing is claimed. A chat that nobody has open can be open by the time
+/// it is chosen, and opening it says so then.
+#[acton_message]
+pub struct ListChats {
+    /// The root directory of a project, as [`OpenProjectSession`] is given
+    /// it: its chats are listed, and those of no project. `None` lists every
+    /// chat.
+    pub project: Option<String>,
+}
+
+/// Reply to [`ListChats`].
+#[acton_message]
+pub struct ChatList {
+    /// The chats, or why they could not be listed.
+    pub result: Result<Vec<ListedChat>, PersistenceError>,
+}
+
+impl Request for ListChats {
+    type Response = ChatList;
 }
 
 /// Request for a conversation as it stood when it was last saved, to
@@ -2121,6 +2146,31 @@ fn configure_session_read_handlers(builder: &mut ManagedActor<Idle, MemoryStore>
                     result,
                 })
                 .await;
+        })
+    });
+
+    // The store takes its next claim only once this is done, so what it has
+    // itself does not change while it looks.
+    builder.mutate_on::<ListChats>(|actor, envelope| {
+        let reply = envelope.reply_envelope();
+        let project = envelope.message().project.clone();
+        let ready = actor
+            .model
+            .ready_connection()
+            .and_then(|conn| Ok((conn, actor.model.session_locks()?)));
+        let (conn, locks) = match ready {
+            Ok(ready) => ready,
+            Err(e) => return reply_now(reply, ChatList { result: Err(e) }),
+        };
+        let ours = actor.model.session_claims.names();
+
+        Reply::pending(async move {
+            let result = match persistence::list_session_summaries(&conn).await {
+                Ok(sessions) => Ok(listed(sessions, project.as_deref(), locks, ours).await),
+                Err(error) => Err(error),
+            };
+            log_failure("list_chats", &result);
+            reply.send(ChatList { result }).await;
         })
     });
 

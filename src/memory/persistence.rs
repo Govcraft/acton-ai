@@ -2655,6 +2655,12 @@ pub struct SessionSummary {
     /// they entered it: `!cargo test`. `None` for a session with neither.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opening: Option<String>,
+    /// The start of the last thing the person asked, cut like
+    /// [`opening`](Self::opening), with notes passed over. The same text as
+    /// `opening` in a session with one question, and `None` in one with
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest: Option<String>,
     /// What the person calls the session, when they have named it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -2679,19 +2685,24 @@ pub async fn list_session_summaries(
     const OPERATION: &str = "list_session_summaries";
     let read = |e: libsql::Error| PersistenceError::deserialization_failed(e.to_string());
 
+    // A note is a user message too, and is not what was asked.
+    let asked = |first_or_last: &str| {
+        format!(
+            "(SELECT substr(m.content, 1, {SESSION_OPENING_CHARS}) FROM messages m
+               WHERE m.conversation_id = s.conversation_id AND m.role = 'user' AND NOT {}
+               ORDER BY m.rowid {first_or_last} LIMIT 1)",
+            note::is_a_note_in_sql("m.content")
+        )
+    };
     let mut rows = conn
         .query(
             &format!(
-                // A note is a user message too, and is not what was asked.
                 "SELECT s.name, s.conversation_id, s.project, s.created_at, s.last_active,
                         (SELECT COUNT(*) FROM messages WHERE conversation_id = s.conversation_id),
-                        (SELECT substr(m.content, 1, {SESSION_OPENING_CHARS}) FROM messages m
-                          WHERE m.conversation_id = s.conversation_id AND m.role = 'user'
-                            AND NOT {}
-                          ORDER BY m.rowid LIMIT 1),
-                        s.title, s.settings
+                        {}, s.title, s.settings, {}
                  FROM sessions s ORDER BY s.last_active DESC",
-                note::is_a_note_in_sql("m.content")
+                asked("ASC"),
+                asked("DESC"),
             ),
             (),
         )
@@ -2711,6 +2722,7 @@ pub async fn list_session_summaries(
             last_active: row.get(4).map_err(read)?,
             message_count: usize::try_from(count).unwrap_or_default(),
             opening: row.get(6).map_err(read)?,
+            latest: row.get(9).map_err(read)?,
             title: row.get(7).map_err(read)?,
             set_aside: branch::split(row.get(8).map_err(read)?).1,
         });
@@ -3680,7 +3692,31 @@ CREATE TABLE IF NOT EXISTS sessions (
         for (name, _, opening) in &sessions {
             let session = listed.iter().find(|s| s.name == *name).expect("listed");
             assert_eq!(session.opening.as_deref(), *opening, "{name}");
+            // One question at most, and a command is none.
+            let asked = opening.filter(|text| !text.starts_with('!'));
+            assert_eq!(session.latest.as_deref(), asked, "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_latest_question_of_a_chat_is_listed_beside_its_first() {
+        let conn = fresh_connection().await;
+        let conversation = create_session(&conn, "api", &AgentId::new(), None, None)
+            .await
+            .expect("a session");
+        for message in [
+            Message::user("one"),
+            Message::assistant("First."),
+            Message::user("two"),
+            Message::assistant("Second."),
+        ] {
+            save_message(&conn, &conversation, &message)
+                .await
+                .expect("saving succeeds");
+        }
+        let listed = list_session_summaries(&conn).await.expect("a list");
+        assert_eq!(listed[0].opening.as_deref(), Some("one"));
+        assert_eq!(listed[0].latest.as_deref(), Some("two"));
     }
 
     #[tokio::test]

@@ -11,13 +11,13 @@
 
 use super::asked::AskedCall;
 use super::choices::ChatSettings;
-use super::note::Tool;
+use super::note::{Consent, Tool};
 use super::row::{Added, Row, RowId, What};
 use crate::agreements::FileShown;
 use crate::clock::EventTime;
 use crate::config::tool::ProposeSetting;
 use crate::error::ActonAIError;
-use crate::input::MessageQueue;
+use crate::input::{MessageQueue, Waiting};
 use crate::record::Recorded;
 use crate::session::note::Ending;
 use crate::stream::CollectedResponse;
@@ -85,6 +85,55 @@ impl View {
         }
         Retry::of(&self.rows)
     }
+
+    /// What closing the chat now would cut short or leave undone, so that
+    /// the person can be told before they leave it. `None` when it is
+    /// nothing.
+    ///
+    /// An [errand](super::errand) that runs is the front end's own affair
+    /// and is not told of. What the store does not hold
+    /// is in [`unsaved`](Self::unsaved), before the chat closes and after.
+    #[must_use]
+    pub fn leaving(&self) -> Option<Leaving> {
+        let turn = self.turn.as_ref();
+        let calls = turn.map_or_else(Vec::new, |turn| {
+            let runs = |tool: &&Arc<Tool>| {
+                tool.result.is_none()
+                    && !matches!(tool.consent, Consent::Unanswered | Consent::Declined)
+            };
+            turn.tools.iter().filter(runs).cloned().collect()
+        });
+        let leaving = Leaving {
+            turn: turn.map(|turn| turn.row.clone()),
+            calls: calls.into(),
+            command: self.command.as_ref().map(|ran| Arc::clone(&ran.command)),
+            questions: self.asked_calls.len() + self.asked_settings.len() + self.asked_files.len(),
+            waiting: Arc::from(self.queue.waiting()),
+        };
+        (leaving != Leaving::default()).then_some(leaving)
+    }
+}
+
+/// What [closing](super::chat::Close) a chat at this moment would cut short
+/// or leave undone. See [`View::leaving`].
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Leaving {
+    /// The answer of the turn that would be stopped. What it has done so far
+    /// is saved.
+    pub turn: Option<RowId>,
+    /// The tool calls of that turn that run just now. Each may have done a
+    /// part of its work, which stays done.
+    pub calls: Arc<[Arc<Tool>]>,
+    /// The person's own command that would be stopped. It may have done a
+    /// part of its work too.
+    pub command: Option<Arc<str>>,
+    /// How many questions the person has open: tool calls, changes to a
+    /// setting and instruction files. They get no answer.
+    pub questions: usize,
+    /// What the person entered and would not be sent, or, for an
+    /// [errand](Waiting::errand), not be done. The store does not keep it.
+    pub waiting: Arc<[Waiting<RowId>]>,
 }
 
 /// Something a question went to the model without, each with why it was not
@@ -233,5 +282,53 @@ impl Retry {
                 Some(What::Answer(answer)) if answer.ending != Ending::Complete => Self::TryAgain,
                 _ => Self::AskAgain,
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::note::Returned;
+    use serde_json::Value;
+
+    #[test]
+    fn leaving_a_chat_at_rest_costs_nothing() {
+        assert_eq!(View::default().leaving(), None);
+    }
+
+    #[test]
+    fn what_leaving_cuts_short_is_told_apart_from_what_is_left_undone() {
+        let tool = |call: &str, consent, result| {
+            let mut tool = Tool::new(call, "bash", Value::Null, consent);
+            tool.result = result;
+            Arc::new(tool)
+        };
+        let returned = Returned::new(true, "done");
+        let row = RowId::new();
+        let mut view = View {
+            turn: Some(RunningTurn {
+                row: row.clone(),
+                turn: TurnId::new(),
+                text: Arc::default(),
+                tools: Arc::from([
+                    tool("over", Consent::Allowed, Some(returned)),
+                    tool("runs", Consent::Allowed, None),
+                    tool("asks", Consent::Unanswered, None),
+                ]),
+                added: Arc::default(),
+                step: Step::Working,
+                since: EventTime::wall_clock(),
+            }),
+            ..View::default()
+        };
+        view.queue.push(Waiting::new(RowId::new(), "and then?"));
+
+        let leaving = view.leaving().expect("a turn runs");
+        assert_eq!(leaving.turn, Some(row));
+        // Only this one may have done a part of its work.
+        let runs: Vec<&str> = leaving.calls.iter().map(|tool| &*tool.call).collect();
+        assert_eq!(runs, ["runs"]);
+        assert_eq!(leaving.waiting.len(), 1);
+        assert_eq!((leaving.command, leaving.questions), (None, 0));
     }
 }

@@ -422,6 +422,48 @@ let conv = chat.conversation(&runtime).build().await;
 - A chat you started without a session gets one later with `CreateSession::named(name, agent).for_conversation(conversation.id().clone())`. Then a chat in which nothing was said leaves nothing in the store, and turn records kept under the conversation's ID belong to the session. The store refuses an ID it already has.
 - The chat stays claimed until the store stops or is sent `ReleaseSession`. After an error nothing stays claimed.
 
+#### Let the person choose a chat
+
+`ListChats` answers with a project's chats and those of no project, or with all of them, and says of each who has it open. A front end draws the list, and opens the one that is chosen:
+
+```rust
+use acton_ai::memory::{ListChats, OpenIn};
+
+let project = Some(project.key().to_string());
+for chat in store.ask(ListChats { project }).await?.result? {
+    let what = chat.session.latest.or(chat.session.opening);
+    let can_be_chosen = matches!(chat.open, OpenIn::Nowhere | OpenIn::Unknown);
+    list.row(&chat.session.name, what, chat.under, can_be_chosen);
+}
+
+// Or one in which nothing was said.
+let new = OpenChat::new_of_project(project.key(), "api").ask(&store).await?;
+```
+
+- Listing claims nothing. Somebody else can open a chat before it is chosen, and `OpenChat` then says that it is open.
+- `chat.under` names the chat that this one is an earlier version of, after the person went back to an earlier message.
+- `new_of_project` takes a chat that was made before and left empty, when there is one. Otherwise it makes one with the next free name.
+
+A saved chat can be opened under another configuration than the one it was left with, and its next message then sends all of it to another provider. Ask first:
+
+```rust
+let settings = chat.settings.clone();
+if let Some(new) = chat.new_place(&store, &settings, &runtime.providers()).await? {
+    // `new.answering` is the provider, the model and the place. `new.last`
+    // is where the last question went, when the chat says.
+    if !screen.may_be_sent_to(&new).await {
+        store.ask(ReleaseSession { name: chat.session.name.clone() }).await?;
+        return Ok(());
+    }
+}
+```
+
+- There is nothing to ask when the model is on this machine, when the last question went to the same place, or when the person moved the chat to that provider themselves. A provider you were told to use, and gave the settings with `asked_for`, counts as a yes too.
+- Where a question went is read from the notes [saved with each turn](#save-what-a-turn-added). A chat without them may have been anywhere, so `new.last` is `None` and the person is asked.
+- A yes counts for the place it named. If what answers can change while the person decides, ask for the place again and compare with `is_settled_by`.
+
+Before the person leaves a chat that a [session](#let-a-session-run-the-chat) runs, `view.leaving()` says what closing it would cut short or leave undone: the turn and the calls that run in it, the person's own command, open questions, and messages that wait. It is `None` when nothing would be lost.
+
 #### Draw what was said
 
 `chat.rows(&store)` reads everything the store holds of an opened chat as a list to draw, with one row for each question, each answer and each command the person ran:

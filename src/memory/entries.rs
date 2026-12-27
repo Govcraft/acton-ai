@@ -80,6 +80,7 @@ mod tests {
             last_active: "2026-12-25 10:05:00".to_string(),
             message_count: 2,
             opening: None,
+            latest: None,
             title: None,
             set_aside: None,
         }
