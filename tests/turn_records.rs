@@ -850,14 +850,14 @@ async fn a_change_in_the_middle_of_a_turn_is_in_the_next_ones_record() {
         );
         gate.open();
     };
-    // Only the last record is remembered, so each is asked for in its turn.
     let ((first, before), ()) = tokio::join!(turn(&records, &chat, "please"), change);
-    let first = kept(&records, &chat, &first).await.result;
+    // Asked now: only the conversation's last record is remembered.
+    let first = kept(&records, &chat, &first).await;
     let (second, after) = turn(&records, &chat, "and now").await;
-    let second = kept(&records, &chat, &second).await.result;
+    let second = kept(&records, &chat, &second).await;
 
-    for (file, window) in [(first, 32_768), (second, 16_384)] {
-        let record = stored(&file.expect("written"));
+    for (kept, window) in [(first, 32_768), (second, 16_384)] {
+        let record = stored(&kept.result.expect("written"));
         let effective = &record.meta["config"]["effective"];
         assert_eq!(
             effective["providers"]["near"]["context_window_tokens"],
@@ -887,13 +887,12 @@ async fn a_record_names_the_conversations_provider_and_each_requests_own() {
     let chat = ai.conversation().build().await;
     keep(&records, &chat).await;
 
-    // Only the last record is remembered, so each is asked for in its turn.
     let (stood_in, _) = turn(&records, &chat, "who is there?").await;
-    let stood_in = kept(&records, &chat, &stood_in).await.result;
+    // Asked now: only the conversation's last record is remembered.
+    let record = stored(&kept(&records, &chat, &stood_in).await.result.expect("kept"));
     chat.set_provider("far").await.expect("it is known");
     let (moved, _) = turn(&records, &chat, "and now?").await;
 
-    let record = stored(&stood_in.expect("kept"));
     assert_eq!(record.meta["provider"]["name"], "near");
     assert_eq!(record.meta["provider"]["model"], "near-model");
     let last = record.rounds.last().expect("a request");

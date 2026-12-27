@@ -392,3 +392,24 @@ fn what_was_added_while_a_turn_ran_is_part_of_its_answer() {
         ]
     );
 }
+
+#[test]
+fn the_last_exchange_is_the_last_question_and_all_that_came_after() {
+    let said = [
+        Message::user("one"),
+        Message::assistant("first"),
+        Message::user("two"),
+        Message::user("three"),
+        Message::assistant("third"),
+    ];
+    let mut all = rows(&said, &[]).to_vec();
+    let ran = Command::new("ls", Printed::default(), shell::Ending::Exited(Some(0)));
+    all.push(Row::new(What::Command(ran)));
+
+    let last = last_exchange(&all).expect("something was asked");
+
+    // The second question got no answer, so nothing of one is counted.
+    assert_eq!(last.earlier, 3);
+    assert_eq!(*last.rows, all[4..]);
+    assert_eq!(last_exchange(&[]), None);
+}

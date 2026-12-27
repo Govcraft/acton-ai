@@ -1,6 +1,7 @@
 //! Mentions as they stand in a text: finding, reading and writing them.
 
 use std::ops::Range;
+use std::path::{Component, Path};
 
 /// The mention a cursor is in. See [`mention_at`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +90,36 @@ pub(super) fn mentioned(text: &str) -> Vec<Vec<String>> {
         }
     }
     names
+}
+
+/// `path` as a mention, when it lies in `folder`: `@src/main.rs`, or
+/// `@"my notes.md"`. For a file that was dropped on the message or chosen in
+/// a dialog. `None` for one outside, which can only be
+/// [`Attached`](super::Attached), and for a name that is not Unicode.
+///
+/// It compares the paths as they are written and reads no disk. So give both
+/// in full, as a file manager does.
+///
+/// ```
+/// use acton_ai::mention::mention_of;
+/// use std::path::Path;
+///
+/// let project = Path::new("/home/me/project");
+/// let notes = mention_of(project, &project.join("my notes.md"));
+/// assert_eq!(notes.as_deref(), Some("@\"my notes.md\""));
+/// assert_eq!(mention_of(project, Path::new("/home/me/key.pem")), None);
+/// ```
+#[must_use]
+pub fn mention_of(folder: &Path, path: &Path) -> Option<String> {
+    let mut names = Vec::new();
+    for part in path.strip_prefix(folder).ok()?.components() {
+        match part {
+            Component::Normal(name) => names.push(name.to_str()?),
+            // `..` may lead out of the folder.
+            _ => return None,
+        }
+    }
+    (!names.is_empty()).then(|| written(&names.join("/"), false))
 }
 
 /// A path as a mention: `@src/main.rs`, or `@"my notes.md"`.
