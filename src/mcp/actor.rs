@@ -581,10 +581,14 @@ fn register_handlers(actor: &mut ManagedActor<Idle, McpServerState>) {
         let server = actor.model.server_name.clone();
         let allowlist = actor.model.enabled_tools.clone();
         let connection = actor.model.connection.clone();
+        let connector = actor.model.connector.clone();
         let reply = ctx.reply_envelope();
 
         Reply::pending(async move {
-            let response = discover(&server, allowlist.as_ref(), connection).await;
+            let mut response = discover(&server, allowlist.as_ref(), connection).await;
+            if let Some(connector) = connector {
+                response.error = response.error.map(|error| connector.without_keys(error));
+            }
             reply.send(response).await;
         })
     });
@@ -597,6 +601,7 @@ fn register_handlers(actor: &mut ManagedActor<Idle, McpServerState>) {
         let reply = ctx.reply_envelope();
         let remote_name = ctx.message().remote_name.clone();
         let arguments = ctx.message().arguments.clone();
+        let connector = actor.model.connector.clone();
 
         // Read here, in mailbox order; `FirstCallSettled` turns it off.
         let hint = (!actor.model.first_call_settled)
@@ -615,7 +620,16 @@ fn register_handlers(actor: &mut ManagedActor<Idle, McpServerState>) {
             };
             let (outcome, fatal) =
                 call_tool(&server, connection, &remote_name, arguments, timeout).await;
-            let outcome = outcome.map_err(|error| hinted(error, hint));
+            let outcome = outcome.map_err(|error| {
+                let error = match connector {
+                    Some(connector) => reworded(error, |said| connector.without_keys(said)),
+                    None => error,
+                };
+                match hint {
+                    Some(hint) => reworded(error, |said| with_hint(said, Some(hint))),
+                    None => error,
+                }
+            });
 
             // Before the reply, so that it is in the mailbox ahead of any
             // call the caller makes on hearing how this one went.
@@ -661,14 +675,14 @@ fn with_hint(reason: String, hint: Option<String>) -> String {
     }
 }
 
-/// A failed call's error with the connector's hint after it.
+/// A failed call's error with its reason put through `words`.
 ///
 /// A timeout stays a timeout, which says how long the call was given and
-/// has no room for more words.
-fn hinted(error: ToolError, hint: Option<String>) -> ToolError {
-    match (hint, error.kind()) {
-        (Some(hint), ToolErrorKind::ExecutionFailed { tool_name, reason }) => {
-            ToolError::execution_failed(tool_name.clone(), with_hint(reason.clone(), Some(hint)))
+/// has no room for other words.
+fn reworded(error: ToolError, words: impl FnOnce(String) -> String) -> ToolError {
+    match error.kind() {
+        ToolErrorKind::ExecutionFailed { tool_name, reason } => {
+            ToolError::execution_failed(tool_name.clone(), words(reason.clone()))
         }
         _ => error,
     }
