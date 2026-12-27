@@ -53,7 +53,7 @@ use crate::messages::{
     ToolCall, ToolDefinition, Usage,
 };
 use crate::stream::{CollectedResponse, StreamContext};
-use crate::tools::{MayChange, ToolError};
+use crate::tools::{MayChange, PersonSaid, ToolError};
 use crate::types::{AgentId, CorrelationId, TurnId};
 use acton_reactive::prelude::*;
 use caller::Listener;
@@ -291,6 +291,13 @@ pub trait ToolExecutorFn: Send + Sync {
         let _ = args;
         MayChange::Anything
     }
+
+    /// What the person said to the question this call put to them. See
+    /// [`ToolExecutorTrait::person_said`](crate::tools::ToolExecutorTrait::person_said).
+    fn person_said(&self, result: &serde_json::Value) -> Option<PersonSaid> {
+        let _ = result;
+        None
+    }
 }
 
 /// Adapter to wrap async closures as `ToolExecutorFn`.
@@ -511,6 +518,10 @@ impl ToolExecutorFn for ExecutorTraitAdapter {
 
     fn may_change(&self, args: &serde_json::Value) -> MayChange {
         self.executor.may_change(args)
+    }
+
+    fn person_said(&self, result: &serde_json::Value) -> Option<PersonSaid> {
+        self.executor.person_said(result)
     }
 }
 

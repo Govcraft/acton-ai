@@ -179,4 +179,8 @@ impl ToolExecutorFn for Approved {
     fn may_change(&self, arguments: &Value) -> crate::tools::MayChange {
         self.executor.may_change(arguments)
     }
+
+    fn person_said(&self, result: &Value) -> Option<crate::tools::PersonSaid> {
+        self.executor.person_said(result)
+    }
 }

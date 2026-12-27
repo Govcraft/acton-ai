@@ -155,6 +155,34 @@ pub trait ToolExecutorTrait: Send + Sync + Debug {
     fn may_change(&self, _args: &Value) -> MayChange {
         MayChange::Anything
     }
+
+    /// What the person said to the question this call put to them, read
+    /// from what the call returned.
+    ///
+    /// For a tool that asks a person itself, as one that
+    /// [`waits_for_person`](Self::waits_for_person) does. The turn's record
+    /// then holds their answer, and a no counts as a call that did not run.
+    /// The default is `None`: nobody was asked.
+    fn person_said(&self, _result: &Value) -> Option<PersonSaid> {
+        None
+    }
+}
+
+/// What a person answered to a question that a tool put to them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PersonSaid {
+    /// Yes.
+    Yes,
+    /// No, with what they wrote beside it when they did. Also a no they
+    /// gave to the same question before, which still stands.
+    No {
+        /// Their own words.
+        words: Option<String>,
+    },
+    /// Nothing: the question was taken back before they answered, or there
+    /// was nobody to ask.
+    Nothing,
 }
 
 /// What a tool call may change on the person's disk.

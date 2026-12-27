@@ -73,7 +73,7 @@ pub mod tool_trait;
 pub use crate::messages::ToolDefinition;
 pub use builtins::BuiltinExecutor;
 pub use definition::{
-    BoxedToolExecutor, MayChange, ToolConfig, ToolExecutionFuture, ToolExecutorTrait,
+    BoxedToolExecutor, MayChange, PersonSaid, ToolConfig, ToolExecutionFuture, ToolExecutorTrait,
 };
 pub use error::{ToolError, ToolErrorKind};
 pub use output::ToolOutput;
