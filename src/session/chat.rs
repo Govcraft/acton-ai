@@ -340,6 +340,8 @@ pub(super) struct Setup {
     pub(super) place: Option<Place>,
     /// Whom it asks before each question.
     pub(super) companions: Companions,
+    /// Whether a turn fails when an image is refused.
+    pub(super) every_image: bool,
     /// Everybody who is there to answer listens to it.
     pub(super) people: tokio::sync::watch::Sender<()>,
     /// Holds the rules for the settings a model proposes. `None` when it can
@@ -1141,8 +1143,10 @@ fn ask(actor: &mut Chat, turn: TurnId, said: &Question, again: bool, doing: &mut
     let mut options = TurnOptions::new()
         .report_to(actor.handle())
         .add_from(actor.handle())
-        .leave_out_refused_images()
         .turn_id(turn.clone());
+    if !setup.every_image {
+        options = options.leave_out_refused_images();
+    }
     let meanwhile = setup.conversation.added_while_it_worked();
     let ledger = &mut actor.model.carried.ledger;
     let again = ledger.asks(&history, &meanwhile, &question, again);
@@ -1614,6 +1618,7 @@ mod tests {
             shell: None,
             place: None,
             companions: Companions::default(),
+            every_image: false,
             proposals: None,
             people: tokio::sync::watch::Sender::new(()),
             sessions: runtime.new_actor::<ChatSession>().start().await,

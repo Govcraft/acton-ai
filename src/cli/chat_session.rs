@@ -20,10 +20,11 @@ use crate::memory::{
 use crate::secrets::Secrets;
 pub(crate) use crate::session::open::STORE_REPLY;
 use crate::session::open::{OpenChat, OpenError, OpenErrorKind, OpenedChat};
-use crate::session::row::{self, LastExchange};
+use crate::session::row::{self, LastExchange, Row};
 use crate::session::turn::Added;
 use crate::types::ConversationId;
 use acton_reactive::prelude::*;
+use std::sync::Arc;
 
 /// The session `chat` opened before each project had its own, and the one
 /// name that is created without `--create`.
@@ -340,6 +341,15 @@ fn not_opened(error: OpenError) -> CliError {
             CliError::request(OpenError::from(kind).to_string())
         }
     }
+}
+
+/// Everything the opened chat holds.
+///
+/// # Errors
+///
+/// When it cannot be read.
+pub(crate) async fn rows(opened: &OpenedChat, store: &ActorHandle) -> Result<Arc<[Row]>, CliError> {
+    opened.rows(store).await.map_err(not_opened)
 }
 
 /// Where the opened chat stopped the last time. A chat that cannot be read

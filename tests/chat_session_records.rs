@@ -5,6 +5,8 @@ mod mock_llm;
 
 use std::time::Duration;
 
+use acton_ai::audit::ContextSource;
+use acton_ai::instructions::InstructionScope;
 use acton_ai::memory::{InitMemoryStore, MemoryStore, PersistenceConfig};
 use acton_ai::messages::StopReason;
 use acton_ai::prelude::*;
@@ -189,6 +191,32 @@ async fn a_chat_goes_on_and_closes_when_nobody_records() {
     let closing = session.close(CLOSE_LIMIT);
     let left = timeout(Duration::from_secs(10), closing).await;
     assert!(left.expect("at once").unsaved.rows.is_empty());
+}
+
+/// An application that puts files into the chat's own prompt can name them.
+#[tokio::test]
+async fn the_files_the_chats_own_prompt_was_made_from_are_on_record() {
+    let app = App::new(vec![Round::text("One.")]).await;
+    let opened = OpenChat::named("main").or_create().ask(&app.store).await;
+    let opened = opened.expect("it opens");
+    let conversation = opened.conversation(&app.ai).build().await;
+    let rules = json!({ "scope": InstructionScope::Project, "path": "/project/rules.md",
+        "content_hash": "0".repeat(64) });
+    let rules: ContextSource = serde_json::from_value(rules).expect("a source");
+    let session = OpenSession::new(&app.ai, &conversation)
+        .with_records(&app.records)
+        .with_sources(vec![rules])
+        .ask(&app.sessions)
+        .await
+        .expect("the session starts");
+    app.keep(&session).await;
+
+    say(&session, "first").await;
+
+    let view = at_rest(&session, 2).await;
+    let stored = app.record(&session, &turn_at(&view, 1).0).await;
+    let meta = serde_json::to_string(&stored.record.meta).expect("it is JSON");
+    assert!(meta.contains("rules.md"), "{meta}");
 }
 
 #[tokio::test]

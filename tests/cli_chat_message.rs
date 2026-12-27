@@ -300,3 +300,24 @@ async fn the_audit_trail_has_the_id_the_session_has() {
     assert!(named.len() >= 3, "a call and two turns: {trail}");
     assert!(named.iter().all(|id| *id == session), "{session}: {trail}");
 }
+
+/// Nobody may be there to read that a model was not shown the image, so
+/// the command fails instead of going on without it.
+#[tokio::test]
+async fn an_image_the_model_does_not_take_fails_the_command() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let refused = || Round::refused(500, "image input is not supported");
+    let server = MockServer::start(vec![refused(), Round::text("I see nothing.")]).await;
+    configure(dir.path(), &server.provider_toml("local", "m"));
+    let png = b"\x89PNG\r\n\x1a\nand so on";
+    std::fs::write(dir.path().join("shot.png"), png).expect("the image is written");
+
+    let more = ["--create", "--image", "shot.png"];
+    let output = chat(dir.path(), &more, "What is this?").await;
+
+    assert!(!output.status.success(), "{output:?}");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("image input is not supported"), "{said}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(server.requests().len(), 1);
+}
