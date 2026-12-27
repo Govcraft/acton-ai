@@ -191,7 +191,15 @@ pub(super) fn configure(
             actor,
             move |folder| {
                 let was = folder.keep(&path, || race.copied());
-                note(folder, &[Line::Changing { turn, path, was }]);
+                note(
+                    folder,
+                    &[Line::Changing {
+                        turn,
+                        path,
+                        was,
+                        left_by: None,
+                    }],
+                );
             },
             move |()| async move { asked.send(GoOn).await },
         )
@@ -215,6 +223,7 @@ pub(super) fn configure(
                         turn: turn.clone(),
                         path: path.clone(),
                         was,
+                        left_by: None,
                     });
                 }
                 let now = folder.look(&path);

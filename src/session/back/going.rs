@@ -778,7 +778,13 @@ async fn branch(
     if let Some(note) = note {
         leave_a_note(place, &goes_on, spot.keep, &note, &secrets).await;
     }
-    take_files_along(setup, &goes_on, turns_before(&looked.changes, rows, row)).await;
+    let mut turns = turns_before(&looked.changes, rows, row);
+    // The files are one and the same for both chats, so the last going back
+    // on them can be undone from the one that goes on.
+    let now = looked.gone.files_done().and_then(|done| done.undo.clone());
+    let undo = now.or_else(|| Some(undoable(&looked.changes)?.turn.clone()));
+    turns.extend(undo.filter(|undo| !turns.contains(undo)));
+    take_files_along(setup, &goes_on, turns).await;
     if let Some(desk) = setup.ai.approvals() {
         desk.also_always(&place.conversation, &goes_on).await;
     }

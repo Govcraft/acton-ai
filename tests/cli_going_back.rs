@@ -150,6 +150,35 @@ async fn escape_twice_opens_the_list_and_files_that_went_back_can_be_had_again()
     assert_eq!(server.requests().len(), 2, "going back sends nothing");
 }
 
+#[tokio::test]
+async fn files_that_went_back_with_the_conversation_can_be_had_again() {
+    let server = MockServer::start(vec![write_one(), Round::text("Written.")]).await;
+    let dir = project(&server);
+    let drawn = on_a_terminal(
+        new_chat(dir.path()),
+        &[
+            (&["Message the model"], Then::Enter("make one")),
+            (&["one.txt", " 1s"], Then::Press(b"y")),
+            (&["Written.", "recorded"], Then::Enter("/back")),
+            (&["Go back to before", "make one"], ENTER),
+            (&["both"], Then::Press(b"\x1b[B\x1b[B")),
+            (&["both"], ENTER),
+            // The message is in the box again. Ctrl+C takes it out.
+            (
+                &["The conversation went back.", "1 file put back."],
+                Then::Press(b"\x03"),
+            ),
+            (&["1 file put back."], Then::Enter("/back")),
+            // The chat begins anew, so this is all there is to choose.
+            (&["have the files again"], ENTER),
+            (&["as before the last going back."], CTRL_D),
+        ],
+    )
+    .await;
+    assert!(dir.path().join("one.txt").exists(), "{}", words(&drawn));
+    assert_eq!(server.requests().len(), 2, "going back sends nothing");
+}
+
 /// The chat that is opened again has the settings tool too, and a change the
 /// model proposes there is put to the person.
 #[tokio::test]

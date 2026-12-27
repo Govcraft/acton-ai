@@ -715,7 +715,7 @@ for point in back::points(&rows, &changes) {
 - **`since.files`** has each file once, as it was before the first change that is known.
 - **`since.others`** counts the commands and other calls that are not undone, and **`since.unknown`** the turns that are not on the list. Say both before the person chooses.
 - **`since.facts`** counts what those turns changed in project memory. That stays.
-- **`back::undoable(&changes)`** is the going back that can still be undone. There is none once another turn has run.
+- **`back::undoable(&changes)`** is the going back that can still be undone. There is none once another turn has run, or once every file is as it was before the going back, because the other of the two chats undid it.
 
 To go back, name the turn whose changes go, with everything that came after it. Files that somebody else changed or removed stay, unless the person picks them from the list:
 
@@ -729,10 +729,10 @@ let restored = kept.ask(back).await?.result?;
 
 - `restored.put_back` names each file that went back, and how it was found. For one that was `CommandToo`, tell the person how to undo this: they may have saved work in it while the command ran.
 - `restored.left` names each file that stayed, and why.
-- `restored.undo` is the turn to name in another `PutBack` to undo this one, in the same conversation. What was there is always kept first, and a file for which that fails stays. The list shows it with `going_back` set.
+- `restored.undo` is the turn to name in another `PutBack` to undo this one, in the same conversation, or in one that took it over with `CopyKept`. What was there is always kept first, and a file for which that fails stays. The list shows it with `going_back` set.
 - Files the model made are removed. Folders stay.
 - Nothing goes back while a turn runs. A turn counts as running for as long as something holds its `TurnFiles`, so don't keep one yourself.
-- With `BranchSession`, put the files back in the old conversation first. Undo it there too.
+- With `BranchSession`, put the files back in the old conversation first. You can undo it there, and in the new conversation too once that has taken over `restored.undo` with `CopyKept`.
 - Each file is looked at again right before it is replaced. A program that writes it in the instant after that loses what it wrote.
 - A new file takes the place of the old one, with the same permission bits and nothing beyond them. Another owner, access lists and extended attributes are not carried over, and a hard link to the old file keeps the old content.
 - A crash in the middle can leave a file named `.acton-ai-turn_…` beside the original. It may be deleted.

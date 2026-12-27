@@ -72,9 +72,22 @@ impl App {
         self.open_through(&self.store, Some(&self.kept)).await
     }
 
-    /// Opens the chat `main`, whose model writes files.
     async fn open_through(&self, store: &ActorHandle, kept: Option<&ActorHandle>) -> Session {
-        let opened = OpenChat::named("main").or_create().ask(&self.store).await;
+        self.open_all("main", store, kept).await
+    }
+
+    async fn open_named(&self, name: &str) -> Session {
+        self.open_all(name, &self.store, Some(&self.kept)).await
+    }
+
+    /// Opens a chat whose model writes files.
+    async fn open_all(
+        &self,
+        name: &str,
+        store: &ActorHandle,
+        kept: Option<&ActorHandle>,
+    ) -> Session {
+        let opened = OpenChat::named(name).or_create().ask(&self.store).await;
         let opened = opened.expect("it opens");
         let tool = WriteFileTool::new().with_root(self.work.path().to_path_buf());
         let conversation = opened
@@ -339,6 +352,46 @@ async fn the_conversation_goes_back_alone_and_its_files_can_follow_later() {
     assert_eq!(names(done(&gone)), [("a", false)]);
     assert_eq!(app.file("a"), None);
     session.close(CLOSE_LIMIT).await;
+}
+
+/// The chat that goes on can have the files again, and the one that was set
+/// aside then offers nothing that was done already.
+#[tokio::test]
+async fn files_that_went_back_with_the_conversation_can_be_had_again_from_either_chat() {
+    for from_the_old_one in [false, true] {
+        let app = App::new(two_turns()).await;
+        let session = app.open().await;
+        say_both(&session).await;
+        let at = places(&session).await.points[1].at.clone();
+        let back = GoBack::both(at, "main-before");
+        let gone = go(&session, back).await.expect("it goes back");
+        let undo = done(&gone).undo.clone().expect("files went back");
+        goes_on(&gone);
+
+        let new = app.open().await;
+        let old = app.open_named("main-before").await;
+        for chat in [&new, &old] {
+            assert_eq!(places(chat).await.undo.as_ref(), Some(&undo));
+        }
+        let first = places(&new).await.points.remove(0);
+        assert_eq!(first.since.asks_for().count(), 0, "{first:?}");
+        let (this, other) = if from_the_old_one {
+            (&old, &new)
+        } else {
+            (&new, &old)
+        };
+        let undone = go(this, GoBack::undoing(undo.clone())).await;
+        let undone = undone.expect("it is undone");
+        assert_eq!(names(done(&undone)), [("a", true), ("b", true)]);
+        assert_eq!(app.file("a").as_deref(), Some("two"));
+        assert_eq!(app.file("b").as_deref(), Some("three"));
+
+        assert_eq!(places(other).await.undo, None);
+        let twice = go(other, GoBack::undoing(undo)).await;
+        assert_eq!(twice, Err(NotBack::CannotUndo));
+        new.close(CLOSE_LIMIT).await;
+        old.close(CLOSE_LIMIT).await;
+    }
 }
 
 /// The [`SessionClosed`] of this runtime from now on.
