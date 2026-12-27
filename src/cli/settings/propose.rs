@@ -471,6 +471,7 @@ impl Sheet {
             (
                 Id::Summaries
                 | Id::AgentsMd
+                | Id::KeepChanges
                 | Id::Suggestions
                 | Id::Notify
                 | Id::DateLine
@@ -657,13 +658,19 @@ impl Sheet {
             (Id::ToolRounds, Wanted::Default) => {
                 format!("{} a turn", crate::prompt::DEFAULT_MAX_TOOL_ROUNDS)
             }
-            (Id::RecordsLimit, Wanted::Whole(limit)) => crate::config::list::mebibytes(*limit),
+            (Id::RecordsLimit | Id::ChangesLimit, Wanted::Whole(limit)) => {
+                crate::config::list::mebibytes(*limit)
+            }
             (Id::RecordsLimit, Wanted::Default) => {
                 crate::config::list::mebibytes(crate::record::DEFAULT_RECORDS_LIMIT_MB)
             }
-            (Id::Suggestions | Id::Notify | Id::DateLine | Id::Releases, Wanted::Default) => {
-                "on".to_string()
+            (Id::ChangesLimit, Wanted::Default) => {
+                crate::config::list::mebibytes(crate::kept_files::DEFAULT_KEPT_LIMIT_MB)
             }
+            (
+                Id::KeepChanges | Id::Suggestions | Id::Notify | Id::DateLine | Id::Releases,
+                Wanted::Default,
+            ) => "on".to_string(),
             (Id::Unpriced, Wanted::Default) => "off".to_string(),
             (Id::Effort, Wanted::Default) => "the model's own".to_string(),
             (Id::Window, Wanted::Default) => "the model's own".to_string(),
