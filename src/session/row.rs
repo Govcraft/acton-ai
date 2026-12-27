@@ -682,11 +682,17 @@ fn join(rows: &mut Vec<What>, message: &Message, question: Option<bool>) {
     let Some(read) = said_note::read(message) else {
         return;
     };
-    rows.extend(read.notes.into_iter().map(|noted| match noted {
-        Noted::Command(ran) => What::Command(Command::from(&ran)),
-        Noted::MemoryChanged(changes) => What::MemoryChanged(changes),
-        Noted::Other(note) => What::Noted(Arc::from(note)),
-    }));
+    for noted in read.notes {
+        rows.push(match noted {
+            Noted::Command(ran) => What::Command(Command::from(&ran)),
+            Noted::MemoryChanged(changes) => What::MemoryChanged(changes),
+            Noted::Other(note) => What::Noted(Arc::from(note)),
+            Noted::BrokeOff(_) => {
+                belongs_to_its_answer(rows);
+                continue;
+            }
+        });
+    }
     let Some(began_a_turn) = question else {
         return;
     };
@@ -705,6 +711,25 @@ fn join(rows: &mut Vec<What>, message: &Message, question: Option<bool>) {
     // The answer stands there from the start, so that a question is never
     // left alone, and fills with what the messages hold of it.
     rows.extend([What::Question(asked), What::Answer(Arc::default())]);
+}
+
+/// What an answer that broke off had written is saved with the next message.
+/// Where the person ran a command in between, it stands behind that. It is a
+/// part of the answer all the same, and not one of its own.
+fn belongs_to_its_answer(rows: &mut Vec<What>) {
+    let is_answer = |row: &What| matches!(row, What::Answer(_));
+    let is_alone = matches!(rows.as_slice(), [.., before, What::Answer(_)]
+        if !matches!(before, What::Question(_)));
+    if !is_alone {
+        return;
+    }
+    let Some(What::Answer(rest)) = rows.pop() else {
+        return;
+    };
+    match rows.iter_mut().rfind(|row| is_answer(row)) {
+        Some(What::Answer(answer)) => Arc::make_mut(answer).and(&rest.text),
+        _ => rows.push(What::Answer(rest)),
+    }
 }
 
 /// The answer the messages of one turn give when they are read again.

@@ -36,6 +36,10 @@ use std::fmt;
 
 use mti::prelude::*;
 
+mod broke_off;
+
+pub use broke_off::BrokeOff;
+
 use super::project_memory::{changes_noted, MemoryChanges};
 use crate::messages::{Message, MessageRole};
 use crate::shell::RanCommand;
@@ -253,6 +257,10 @@ pub enum Noted {
     /// What changed in the project's memory outside this conversation, as
     /// the model was told it. The person did not say it.
     MemoryChanged(MemoryChanges),
+    /// That the answer before it did not finish, and why. What was written
+    /// of it by then is the assistant message ahead of the note. The person
+    /// saw how the answer ended, so there is nothing more to show.
+    BrokeOff(BrokeOff),
     /// Anything else given to
     /// [`Conversation::note`](crate::conversation::Conversation::note),
     /// whole.
@@ -263,6 +271,9 @@ impl Noted {
     fn of(body: &str) -> Self {
         if let Some(ran) = RanCommand::read(body) {
             return Self::Command(ran);
+        }
+        if let Some(cause) = BrokeOff::read(body) {
+            return Self::BrokeOff(cause);
         }
         match changes_noted(body) {
             Some(changes) => Self::MemoryChanged(MemoryChanges::read(changes)),

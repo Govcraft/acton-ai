@@ -123,6 +123,56 @@ impl Saved {
         self.messages == history.len() && was_sent_last(history, message, meanwhile)
     }
 
+    /// What `history` holds that is not saved, when a turn has just begun:
+    /// the message last, unless it stood there before.
+    pub(super) fn begun(&self, history: &[Message]) -> Added {
+        let asked = history.get(self.messages..).unwrap_or_default().to_vec();
+        self.adding(history, asked, &[], Vec::new())
+    }
+
+    /// What a turn added since it had [`begun`](Self::begun), which is what
+    /// this counts as saved.
+    fn since_it_began(
+        &self,
+        history: &[Message],
+        meanwhile: &[Message],
+        attempt: Attempt,
+        compactions: &[CompactionRecord],
+    ) -> Added {
+        let from = match attempt {
+            _ if compactions.is_empty() => self.messages,
+            // Behind the question.
+            Attempt::First => self.after_a_summary(history, meanwhile, attempt) + 1,
+            Attempt::Again => self.after_a_summary(history, meanwhile, attempt),
+        };
+        let answered = history.get(from..).unwrap_or_default().to_vec();
+        self.adding(history, Vec::new(), compactions, answered)
+    }
+
+    /// These messages, which are the last of `history`, behind what is saved.
+    fn adding(
+        &self,
+        history: &[Message],
+        asked: Vec<Message>,
+        compactions: &[CompactionRecord],
+        answered: Vec<Message>,
+    ) -> Added {
+        let mut added = Added {
+            asked,
+            compactions: compactions.to_vec(),
+            answered,
+            starting_at: self.position,
+            after: self.clone(),
+        };
+        if !added.is_empty() {
+            added.after = Self {
+                position: self.position.map(|position| position + added.rows()),
+                ..Self::all_of(history)
+            };
+        }
+        added
+    }
+
     /// What `history` holds that is not saved, after a turn that made
     /// `compactions`.
     ///
@@ -155,20 +205,7 @@ impl Saved {
             Attempt::First => new.split_at(sent(new)),
             Attempt::Again => (&[][..], new),
         };
-        let mut added = Added {
-            asked: asked.to_vec(),
-            compactions: compactions.to_vec(),
-            answered: answered.to_vec(),
-            starting_at: self.position,
-            after: self.clone(),
-        };
-        if !added.is_empty() {
-            added.after = Self {
-                position: self.position.map(|position| position + added.rows()),
-                ..Self::all_of(history)
-            };
-        }
-        added
+        self.adding(history, asked.to_vec(), compactions, answered.to_vec())
     }
 
     /// Where the new messages begin in a history that a summary shortened.
@@ -205,16 +242,11 @@ impl Saved {
 }
 
 /// How many of the messages a turn added were sent to the model: the
-/// question, with the notes that went ahead of it.
+/// question, with the notes that went ahead of it, and what an answer that
+/// broke off had written.
 fn sent(new: &[Message]) -> usize {
-    let is_note =
-        |message: &&Message| message.role == MessageRole::User && !note::is_question(message);
-    let notes = new.iter().take_while(is_note).count();
-    if new.get(notes).is_some_and(note::is_question) {
-        notes + 1
-    } else {
-        new.len().min(1)
-    }
+    let question = new.iter().position(note::is_question);
+    question.map_or(new.len().min(1), |question| question + 1)
 }
 
 /// What a turn added to a conversation, for the store.
@@ -240,6 +272,26 @@ impl Added {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.asked.is_empty() && self.answered.is_empty()
+    }
+
+    /// The whole turn, where this is what it had [`begun`](Saved::begun)
+    /// with. What went ahead of the question is in it also when a summary
+    /// has taken it up since: the summary's place in the store is counted
+    /// from it.
+    pub(super) fn and_since(
+        self,
+        history: &[Message],
+        meanwhile: &[Message],
+        attempt: Attempt,
+        compactions: &[CompactionRecord],
+    ) -> Self {
+        let begun = &self.after;
+        let since = begun.since_it_began(history, meanwhile, attempt, compactions);
+        Self {
+            asked: self.asked,
+            starting_at: self.starting_at,
+            ..since
+        }
     }
 
     /// How many message rows saving it adds.
@@ -398,6 +450,32 @@ mod tests {
         assert_eq!(added.answered, history[2..]);
         // The summary is a row of its own.
         assert_eq!(added.once_saved(), Saved::all_of(&history).at(9));
+    }
+
+    #[test]
+    fn what_went_ahead_of_a_question_is_saved_also_when_a_summary_takes_it_up() {
+        let before = [Message::user("one"), Message::assistant("Once upon")];
+        let saved = Saved::all_of(&before[..1]).at(1);
+        let mut history = before.to_vec();
+        history.push(Message::user(crate::memory::note::wrap("It was stopped.")));
+        history.push(Message::user("two"));
+        let begun = saved.begun(&history);
+        assert_eq!(begun.asked, history[1..]);
+
+        // The person says the question once more while the model works.
+        let meanwhile = [Message::user("two")];
+        let mut after = vec![summary_message("They said one."), Message::user("two")];
+        after.extend(round("call_1", "ls"));
+        after.push(Message::user("two"));
+        after.push(Message::assistant("ok"));
+        let added = begun.and_since(&after, &meanwhile, Attempt::First, &[summary("s")]);
+
+        assert_eq!(added.asked, history[1..]);
+        assert_eq!(added.answered, after[2..]);
+        // Three messages, the summary and four more behind the first one.
+        assert_eq!(added.once_saved(), Saved::all_of(&after).at(9));
+        let turn = added.into_session_turn("main", ConversationId::new());
+        assert_eq!(turn.position, Some(1));
     }
 
     #[test]

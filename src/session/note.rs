@@ -103,6 +103,8 @@ pub enum Ending {
     Complete,
     /// The person stopped it.
     Stopped,
+    /// The person left the chat while it ran.
+    Left,
     /// It failed. The note says why.
     Failed,
     /// Nothing says how.
@@ -115,6 +117,7 @@ impl From<String> for Ending {
         match word.as_str() {
             "complete" => Self::Complete,
             "stopped" => Self::Stopped,
+            "left" => Self::Left,
             "failed" => Self::Failed,
             _ => Self::Unanswered,
         }
@@ -126,6 +129,7 @@ impl From<Ending> for &'static str {
         match ending {
             Ending::Complete => "complete",
             Ending::Stopped => "stopped",
+            Ending::Left => "left",
             Ending::Failed => "failed",
             Ending::Unanswered => "unanswered",
         }

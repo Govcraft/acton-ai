@@ -21,7 +21,7 @@ use acton_ai::session::chat::{
 };
 use acton_ai::session::note::Ending;
 use acton_ai::session::open::OpenChat;
-use acton_ai::session::row::{Question, Row, What};
+use acton_ai::session::row::{Question, Row, RowId, What};
 use acton_ai::session::sessions::{FindSession, OpenSession, Session, SessionError, Sessions};
 use acton_ai::session::view::{Retry, Step, Unsaved, View};
 use acton_ai::shell::{self, CommandEnded, CommandPrinted, OutputShown, ShellOptions};
@@ -214,6 +214,123 @@ async fn a_stopped_answer_is_kept_and_its_question_is_tried_again_in_place() {
 
     close(&session).await;
     assert_eq!(read(&place.open().await.view().rows), said);
+}
+
+/// The messages the model was sent last, without the system prompt: whose
+/// each is, and its text.
+fn last_messages(place: &Place) -> Vec<(String, String)> {
+    let requests = place.server.requests();
+    let messages = requests.last().and_then(|last| last["messages"].as_array());
+    let messages = messages.expect("the model was asked").iter();
+    let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_string();
+    messages
+        .map(|message| (text(&message["role"]), text(&message["content"])))
+        .filter(|(role, _)| role != "system")
+        .collect()
+}
+
+/// An answer that is still being written when it is to break off.
+fn slow() -> Round {
+    Round::text_by_word("This answer takes its time and is never read to its end")
+        .paced(Duration::from_millis(150))
+}
+
+async fn writes(session: &Session) -> RowId {
+    let begun = |view: &View| view.turn.as_ref().is_some_and(|turn| !turn.text.is_empty());
+    once(session, begun).await.turn.expect("it runs").row
+}
+
+#[tokio::test]
+async fn the_next_message_tells_the_model_of_the_answer_the_person_stopped() {
+    let script = vec![slow(), Round::text("Anna."), Round::text("Bye.")];
+    let place = Place::new(script).await;
+    let session = place.open().await;
+    say(&session, "write a story").await;
+    let row = writes(&session).await;
+    chat(&session).await.send(Stop { row }).await;
+    let view = once(&session, |view| at_rest(view) && view.rows.len() == 2).await;
+    let What::Answer(stopped) = &view.rows[1].what else {
+        panic!("an answer: {:?}", view.rows);
+    };
+    // The person looks something up first.
+    say(&session, "!echo looked").await;
+    once(&session, |view| at_rest(view) && view.rows.len() == 3).await;
+
+    say(&session, "what is her name?").await;
+    let view = once(&session, |view| at_rest(view) && view.rows.len() == 5).await;
+
+    let sent = last_messages(&place);
+    let roles: Vec<&str> = sent.iter().map(|(role, _)| role.as_str()).collect();
+    assert_eq!(roles, ["user", "assistant", "user"], "{sent:#?}");
+    assert!(sent[0].1.starts_with("write a story"), "{sent:#?}");
+    assert_eq!(sent[1].1, stopped.text.trim());
+    let (note, asked) = sent[2].1.rsplit_once(']').expect("a note goes ahead");
+    assert!(
+        note.contains("The person stopped your last answer"),
+        "{note}"
+    );
+    assert_eq!(asked.trim(), "what is her name?");
+
+    // It is told once.
+    say(&session, "bye").await;
+    let told = once(&session, |view| at_rest(view) && view.rows.len() == 7).await;
+    assert_eq!(read(&told.rows)[..5], read(&view.rows));
+    let request = place.last_request();
+    assert_eq!(request.matches("The person stopped").count(), 1);
+
+    // The chat shows the stopped answer once, now and later.
+    close(&session).await;
+    assert_eq!(read(&place.open().await.view().rows), read(&told.rows));
+}
+
+#[tokio::test]
+async fn an_answer_the_person_left_is_told_of_when_the_chat_is_opened_again() {
+    let place = Place::new(vec![slow(), Round::text("Going on.")]).await;
+    let session = place.open().await;
+    say(&session, "write a story").await;
+    writes(&session).await;
+    close(&session).await;
+
+    let session = place.open().await;
+    let shown = read(&session.view().rows);
+    assert!(shown[1].starts_with("Left: This"), "{shown:?}");
+    assert_eq!(session.view().retry(), Some(Retry::TryAgain));
+    say(&session, "go on").await;
+    let view = once(&session, |view| at_rest(view) && view.rows.len() == 4).await;
+    assert_eq!(read(&view.rows)[..2], shown);
+
+    let sent = last_messages(&place);
+    assert_eq!(sent.len(), 3, "{sent:#?}");
+    assert_eq!(format!("Left: {}", sent[1].1), shown[1].trim_end());
+    assert!(sent[2].1.contains("The person left this chat"), "{sent:#?}");
+    close(&session).await;
+    assert_eq!(read(&place.open().await.view().rows), read(&view.rows));
+}
+
+#[tokio::test]
+async fn a_stop_before_the_first_word_is_told_too() {
+    let late = Round::text("Never seen.").paced(PATIENCE);
+    let place = Place::new(vec![late, Round::text("Four.")]).await;
+    let session = place.open().await;
+    say(&session, "write a story").await;
+    let asked = |view: &View| {
+        let turn = view.turn.as_ref();
+        turn.is_some_and(|turn| turn.step == Step::Thinking)
+    };
+    let row = once(&session, asked).await.turn.expect("it runs").row;
+    chat(&session).await.send(Stop { row }).await;
+    once(&session, |view| at_rest(view) && view.rows.len() == 2).await;
+
+    say(&session, "2 + 2?").await;
+    let view = once(&session, |view| at_rest(view) && view.rows.len() == 4).await;
+
+    let sent = last_messages(&place);
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].1.starts_with("write a story"), "{sent:#?}");
+    assert!(sent[0].1.contains("You had not written any of it yet."));
+    assert!(sent[0].1.ends_with("2 + 2?"));
+    close(&session).await;
+    assert_eq!(read(&place.open().await.view().rows), read(&view.rows));
 }
 
 #[tokio::test]
