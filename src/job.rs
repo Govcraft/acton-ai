@@ -6,12 +6,13 @@
 //! of what is here.
 //!
 //! ```rust,no_run
+//! use std::path::Path;
 //! use std::time::Duration;
 //!
 //! use acton_ai::job::{Job, JobEnding, JobInput, JobSetup};
 //!
 //! # async fn triage(ticket: String) -> Result<(), Box<dyn std::error::Error>> {
-//! let file = "/work/acton-ai.toml";
+//! let file = Path::new("/work/acton-ai.toml");
 //! let config = acton_ai::config::from_path(file)?;
 //! let setup = JobSetup::new(config, "triage", "/work/project").settings_file(file);
 //! let job = Job::start(setup).await?;
@@ -39,6 +40,36 @@
 //! [`Job::handle`], hears [`JobStarted`] at once, then what a chat's front
 //! end hears of a turn, and one [`JobFinished`] at the end. [`StopJob`] ends
 //! a run early.
+//!
+//! ```rust,no_run
+//! use acton_ai::conversation::StreamToken;
+//! use acton_ai::job::{Job, JobFinished, JobInput, JobStarted, RunJob, StopJob};
+//! use acton_ai::prelude::*;
+//!
+//! #[acton_actor]
+//! struct Screen;
+//!
+//! # async fn show(
+//! #     app: &mut ActorRuntime,
+//! #     job: &Job,
+//! #     ticket: String,
+//! # ) -> Result<(), Box<dyn std::error::Error>> {
+//! let mut screen = app.new_actor::<Screen>();
+//! screen.act_on_sync::<StreamToken>(|_, ctx| print!("{}", ctx.message().text));
+//! screen.act_on_sync::<JobFinished>(|_, ctx| println!("\n{:?}", ctx.message().ending));
+//! let screen = screen.start().await;
+//!
+//! let runs = job.handle().ok_or("the job has stopped")?;
+//! let run = RunJob::new(JobInput::text(ticket), &screen);
+//! let id = run.run().clone();
+//! let JobStarted { result, .. } = runs.ask(run).await?;
+//! result?;
+//!
+//! // Later, if the person has seen enough:
+//! runs.send(StopJob { run: id }).await;
+//! # Ok(())
+//! # }
+//! ```
 //!
 //! # What keeps a job safe
 //!

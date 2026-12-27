@@ -28,6 +28,10 @@ export const navigation = [
     links: [
       { title: 'Running Jobs', href: '/docs/running-jobs' },
       {
+        title: 'Running Jobs from Rust',
+        href: '/docs/running-jobs-from-rust',
+      },
+      {
         title: 'Multi-Agent Collaboration',
         href: '/docs/multi-agent-collaboration',
       },
