@@ -128,8 +128,8 @@ pub struct MessageQueue<I = MessageId> {
     on_the_way: usize,
     /// How many of them, from the first, an answer that failed holds.
     held: usize,
-    /// How many are held whatever is answered meanwhile.
-    kept: usize,
+    /// All of them are held, whatever is answered meanwhile.
+    kept: bool,
     paused: bool,
     handed_over: bool,
     taken: Option<Waiting<I>>,
@@ -141,7 +141,7 @@ impl<I> Default for MessageQueue<I> {
             waiting: Arc::from(Vec::new()),
             on_the_way: 0,
             held: 0,
-            kept: 0,
+            kept: false,
             paused: false,
             handed_over: false,
             taken: None,
@@ -170,19 +170,20 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
     }
 
     /// Whether any of the messages wait for the person to send the next
-    /// one, and not only for something to end. One that was written since
-    /// goes by itself.
+    /// one, and not only for something to end. After an answer that failed,
+    /// one that was written since goes by itself. After
+    /// [`hold`](Self::hold) none does.
     #[must_use]
     pub const fn is_held(&self) -> bool {
-        self.stay() > 0
+        self.kept || self.held > 0
     }
 
     /// How many of them, from the first, are held.
-    const fn stay(&self) -> usize {
-        if self.held > self.kept {
-            self.held
+    fn stay(&self) -> usize {
+        if self.kept {
+            self.waiting.len()
         } else {
-            self.kept
+            self.held
         }
     }
 
@@ -196,13 +197,11 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
     /// Takes out what `goes` says, in order. The others stay, those that
     /// are held too.
     fn take_out(&mut self, goes: impl Fn(&Waiting<I>) -> bool) -> Vec<Waiting<I>> {
-        let still = |count: usize| {
-            let first = self.waiting.iter().take(count);
-            first.filter(|message| !goes(message)).count()
-        };
-        (self.held, self.kept) = (still(self.held), still(self.kept));
+        let held = self.waiting.iter().take(self.held);
+        self.held = held.filter(|message| !goes(message)).count();
         let (gone, rest): (Vec<_>, Vec<_>) = self.waiting.iter().cloned().partition(goes);
         self.waiting = Arc::from(rest);
+        self.kept &= !self.is_empty();
         gone
     }
 
@@ -211,7 +210,7 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
     /// answer failed.
     #[must_use]
     pub const fn is_kept(&self) -> bool {
-        self.kept > 0
+        self.kept
     }
 
     /// Whether the messages wait for another model to take over.
@@ -330,11 +329,11 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
         self.handed_over = true;
     }
 
-    /// Holds the messages that wait now until the person sends the next
-    /// one, also when an answer arrives before that. With none there is
-    /// nothing to hold.
+    /// Holds the messages until the person sends the next one, also when
+    /// an answer arrives before that. One that is written behind them waits
+    /// with them. With none there is nothing to hold.
     pub fn hold(&mut self) {
-        self.kept = self.waiting.len();
+        self.kept = !self.is_empty();
     }
 
     /// The next message, if one may go now.
@@ -354,7 +353,7 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
             return None;
         }
         self.held = 0;
-        self.kept = 0;
+        self.kept = false;
         self.pop()
     }
 
@@ -448,19 +447,15 @@ mod tests {
         assert_eq!(goes(none.pop()).as_deref(), Some("one"));
 
         // It goes ahead of what is.
-        for hold in [MessageQueue::hold, |queue: &mut MessageQueue| {
-            queue.answered(true);
-        }] {
-            let mut queue = queue(&["one", "two", "three"]);
-            hold(&mut queue);
-            queue.write("four");
-            queue.take_back(&queue.waiting()[1].id.clone());
-            assert_eq!(goes(queue.pop()).as_deref(), Some("four"));
-            assert_eq!(queue.pop(), None);
-            assert!(queue.is_held());
-            assert_eq!(goes(queue.send_next()).as_deref(), Some("one"));
-            assert_eq!(goes(queue.pop()).as_deref(), Some("three"));
-        }
+        let mut queue = queue(&["one", "two", "three"]);
+        queue.answered(true);
+        queue.write("four");
+        queue.take_back(&queue.waiting()[1].id.clone());
+        assert_eq!(goes(queue.pop()).as_deref(), Some("four"));
+        assert_eq!(queue.pop(), None);
+        assert!(queue.is_held());
+        assert_eq!(goes(queue.send_next()).as_deref(), Some("one"));
+        assert_eq!(goes(queue.pop()).as_deref(), Some("three"));
     }
 
     #[test]

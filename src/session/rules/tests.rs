@@ -515,6 +515,26 @@ fn a_message_sent_after_a_failed_answer_goes_once_the_choice_is_made() {
 }
 
 #[test]
+fn what_is_sent_behind_a_refused_move_waits_with_what_is_held() {
+    let mut rules = Rules::default().unstored();
+    let (turn, ..) = asked(&submit(&mut rules, "one").1);
+    rules.apply(Event::Choosing);
+    submit(&mut rules, "two");
+    let holds = true;
+    assert_eq!(rules.apply(Event::Chosen { holds, at: at(5) }), []);
+    // The person may not have seen yet that the chat stays where it is.
+    assert_eq!(submit(&mut rules, "three").1, []);
+    assert_eq!(end(&mut rules, &turn, Outcome::answered("1")), []);
+    assert_eq!(waiting(&rules), ["two", "three"]);
+
+    let effects = rules.apply(Event::NextSent { at: at(6) });
+    let (turn, said, _) = asked(&effects);
+    assert_eq!(said, "two");
+    let effects = end(&mut rules, &turn, Outcome::answered("2"));
+    assert_eq!(asked(&effects).1, "three");
+}
+
+#[test]
 fn another_try_waits_for_a_choice_and_not_for_one_that_is_refused() {
     let again = || Event::Retried {
         row: RowId::new(),
