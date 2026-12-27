@@ -99,6 +99,11 @@ impl Saved {
         }
     }
 
+    /// How many messages the history holds once it is saved this far.
+    pub(super) const fn messages(&self) -> usize {
+        self.messages
+    }
+
     /// Whether `message` stands saved and unanswered at the end of
     /// `history`, so that sending it again is [`Attempt::Again`].
     ///
@@ -147,7 +152,7 @@ impl Saved {
         };
         let new = history.get(from..).unwrap_or_default();
         let (asked, answered) = match attempt {
-            Attempt::First => new.split_at(new.len().min(1)),
+            Attempt::First => new.split_at(sent(new)),
             Attempt::Again => (&[][..], new),
         };
         let mut added = Added {
@@ -199,11 +204,25 @@ impl Saved {
     }
 }
 
+/// How many of the messages a turn added were sent to the model: the
+/// question, with the notes that went ahead of it.
+fn sent(new: &[Message]) -> usize {
+    let is_note =
+        |message: &&Message| message.role == MessageRole::User && !note::is_question(message);
+    let notes = new.iter().take_while(is_note).count();
+    if new.get(notes).is_some_and(note::is_question) {
+        notes + 1
+    } else {
+        new.len().min(1)
+    }
+}
+
 /// What a turn added to a conversation, for the store.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Added {
-    /// What was sent. Empty for a message that was sent again.
+    /// What was sent: the message, and before it what the model was told
+    /// with it. Empty for a message that was sent again.
     pub asked: Vec<Message>,
     /// The summaries the turn made of older messages.
     pub compactions: Vec<CompactionRecord>,

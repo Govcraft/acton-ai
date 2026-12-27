@@ -134,6 +134,10 @@ pub struct Dollars {
     /// to the figure.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
+    /// Whether it is a cap on the provider that answered, and what was
+    /// spent there. Without this it is the setup's cap on everything.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub one_provider: bool,
 }
 
 impl Dollars {
@@ -146,6 +150,7 @@ impl Dollars {
             cap,
             estimated: false,
             partial: false,
+            one_provider: false,
         }
     }
 
@@ -154,6 +159,15 @@ impl Dollars {
     pub const fn about(self) -> Self {
         Self {
             estimated: true,
+            ..self
+        }
+    }
+
+    /// The same figures, as those of the provider that answered.
+    #[must_use]
+    pub const fn of_one_provider(self) -> Self {
+        Self {
+            one_provider: true,
             ..self
         }
     }
