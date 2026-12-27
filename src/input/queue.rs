@@ -84,7 +84,8 @@ impl<I> Waiting<I> {
 ///   message go.
 /// - An answer that failed holds all of them. With a provider that is down
 ///   each would fail in its turn. The person sends the next one, and the
-///   rest follow when it is answered.
+///   rest follow when it is answered. What is written after the failure is
+///   not held, and goes ahead of what is.
 /// - A command of the person's own changes neither.
 /// - A message that waits can be taken back, to be changed or dropped.
 ///
@@ -125,8 +126,9 @@ pub struct MessageQueue<I = MessageId> {
     waiting: Arc<[Waiting<I>]>,
     /// How many of them, from the first, a running turn was handed.
     on_the_way: usize,
-    held: bool,
-    /// Held whatever is answered meanwhile.
+    /// How many of them, from the first, an answer that failed holds.
+    held: usize,
+    /// All of them are held, whatever is answered meanwhile.
     kept: bool,
     paused: bool,
     handed_over: bool,
@@ -138,7 +140,7 @@ impl<I> Default for MessageQueue<I> {
         Self {
             waiting: Arc::from(Vec::new()),
             on_the_way: 0,
-            held: false,
+            held: 0,
             kept: false,
             paused: false,
             handed_over: false,
@@ -167,11 +169,40 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
         self.waiting.is_empty()
     }
 
-    /// Whether the messages wait for the person to send the next one, and
-    /// not only for something to end.
+    /// Whether any of the messages wait for the person to send the next
+    /// one, and not only for something to end. After an answer that failed,
+    /// one that was written since goes by itself. After
+    /// [`hold`](Self::hold) none does.
     #[must_use]
     pub const fn is_held(&self) -> bool {
-        self.held || self.kept
+        self.kept || self.held > 0
+    }
+
+    /// How many of them, from the first, are held.
+    fn stay(&self) -> usize {
+        if self.kept {
+            self.waiting.len()
+        } else {
+            self.held
+        }
+    }
+
+    /// The message that [`pop`](Self::pop) would take if nothing is paused:
+    /// the first that is not held.
+    #[must_use]
+    pub fn next(&self) -> Option<&Waiting<I>> {
+        self.waiting.get(self.stay())
+    }
+
+    /// Takes out what `goes` says, in order. The others stay, those that
+    /// are held too.
+    fn take_out(&mut self, goes: impl Fn(&Waiting<I>) -> bool) -> Vec<Waiting<I>> {
+        let held = self.waiting.iter().take(self.held);
+        self.held = held.filter(|message| !goes(message)).count();
+        let (gone, rest): (Vec<_>, Vec<_>) = self.waiting.iter().cloned().partition(goes);
+        self.waiting = Arc::from(rest);
+        self.kept &= !self.is_empty();
+        gone
     }
 
     /// Whether the messages were [held](Self::hold) on purpose, because the
@@ -222,7 +253,8 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
     /// became of the turn before is not known.
     #[must_use]
     pub fn held(self) -> Self {
-        Self { held: true, ..self }
+        let held = self.waiting.len();
+        Self { held, ..self }
     }
 
     /// Puts a message behind the others.
@@ -258,14 +290,8 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
     /// [`answered`](Self::answered). A name that is not here any more is
     /// passed over, so naming a message twice does no harm.
     pub fn went_in(&mut self, ids: &[I]) -> Vec<Waiting<I>> {
-        let (gone, rest): (Vec<_>, Vec<_>) = self
-            .waiting
-            .iter()
-            .cloned()
-            .partition(|message| ids.contains(&message.id));
+        let gone = self.take_out(|message| ids.contains(&message.id));
         self.on_the_way = self.on_the_way.saturating_sub(gone.len());
-        self.waiting = Arc::from(rest);
-        self.kept &= !self.is_empty();
         gone
     }
 
@@ -279,10 +305,10 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
             .any(|message| &message.id == id)
     }
 
-    /// An answer ended. One that failed holds what waits. What was on its
-    /// way to the turn waits again.
-    pub const fn answered(&mut self, failed: bool) {
-        self.held = failed;
+    /// An answer ended. One that failed holds what waits now. What was on
+    /// its way to the turn waits again.
+    pub fn answered(&mut self, failed: bool) {
+        self.held = if failed { self.waiting.len() } else { 0 };
         self.on_the_way = 0;
     }
 
@@ -304,19 +330,19 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
     }
 
     /// Holds the messages until the person sends the next one, also when
-    /// an answer arrives before that. With none there is nothing to hold.
+    /// an answer arrives before that. One that is written behind them waits
+    /// with them. With none there is nothing to hold.
     pub fn hold(&mut self) {
         self.kept = !self.is_empty();
     }
 
     /// The next message, if one may go now.
     pub fn pop(&mut self) -> Option<Waiting<I>> {
-        if self.is_held() || self.paused {
+        if self.paused {
             return None;
         }
-        let (next, rest) = self.waiting.split_first()?;
-        let next = next.clone();
-        self.waiting = Arc::from(rest);
+        let next = self.next()?.clone();
+        self.take_out(|message| message.id == next.id);
         self.on_the_way = self.on_the_way.saturating_sub(1);
         Some(next)
     }
@@ -326,7 +352,7 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
         if self.is_empty() || self.paused {
             return None;
         }
-        self.held = false;
+        self.held = 0;
         self.kept = false;
         self.pop()
     }
@@ -343,19 +369,8 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
         if self.is_on_the_way(id) {
             return None;
         }
-        let found = self
-            .waiting
-            .iter()
-            .find(|message| &message.id == id)?
-            .clone();
+        let found = self.take_out(|message| &message.id == id).pop()?;
         self.taken = Some(found.clone());
-        self.waiting = self
-            .waiting
-            .iter()
-            .filter(|message| &message.id != id)
-            .cloned()
-            .collect();
-        self.kept &= !self.is_empty();
         Some(found)
     }
 }
@@ -423,11 +438,24 @@ mod tests {
     }
 
     #[test]
-    fn sending_the_next_of_none_leaves_the_hold() {
-        let mut queue = MessageQueue::<MessageId>::default().held();
+    fn what_is_written_after_a_failed_answer_is_not_held_by_it() {
+        let mut none = MessageQueue::<MessageId>::default().held();
+        assert_eq!(none.send_next(), None);
+        assert!(!none.is_held());
+        none.answered(true);
+        none.write("one");
+        assert_eq!(goes(none.pop()).as_deref(), Some("one"));
 
-        assert_eq!(queue.send_next(), None);
+        // It goes ahead of what is.
+        let mut queue = queue(&["one", "two", "three"]);
+        queue.answered(true);
+        queue.write("four");
+        queue.take_back(&queue.waiting()[1].id.clone());
+        assert_eq!(goes(queue.pop()).as_deref(), Some("four"));
+        assert_eq!(queue.pop(), None);
         assert!(queue.is_held());
+        assert_eq!(goes(queue.send_next()).as_deref(), Some("one"));
+        assert_eq!(goes(queue.pop()).as_deref(), Some("three"));
     }
 
     #[test]

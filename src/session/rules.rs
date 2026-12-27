@@ -461,6 +461,9 @@ pub struct Rules {
     /// Whether a choice of the person's waits, which may be for another
     /// model.
     choosing: bool,
+    /// Another try at the last question, asked for while a choice waits:
+    /// the row it would be if it is asked as a new one.
+    tries_again: Option<RowId>,
     /// Whether nothing the person sends is a command.
     questions_only: bool,
     asked: Vec<AskedCall>,
@@ -804,7 +807,7 @@ impl Rules {
                 }
             }
             Event::NextSent { at } => {
-                if !self.is_busy() && self.may_begin_next() {
+                if !self.is_busy() && self.may_begin(self.queue.waiting().first()) {
                     let next = self.queue.send_next();
                     return self.send_waiting(next, at);
                 }
@@ -822,10 +825,14 @@ impl Rules {
             Event::Choosing => self.choosing = true,
             Event::Chosen { holds, at } => {
                 self.choosing = false;
+                // It was meant for the model the chat did not move to.
+                let again = self.tries_again.take().filter(|_| !holds);
                 if holds {
                     self.queue.hold();
                 }
-                return self.go_on(at);
+                let mut effects = again.map_or_else(Vec::new, |row| self.retried(row, at));
+                effects.extend(self.go_on(at));
+                return effects;
             }
             Event::Resumed { at } => {
                 self.queue.resume();
@@ -1084,9 +1091,9 @@ impl Rules {
         vec![Effect::BeginErrand { row, text }]
     }
 
-    /// Whether there is a model for what waits first, or it needs none.
-    fn may_begin_next(&self) -> bool {
-        !self.has_nobody_to_ask() || self.queue.waiting().first().is_some_and(|next| next.errand)
+    /// Whether there is a model for this message, or it needs none.
+    fn may_begin(&self, next: Option<&Waiting<RowId>>) -> bool {
+        !self.has_nobody_to_ask() || next.is_some_and(|next| next.errand)
     }
 
     /// Whether nothing runs but an errand, which may do more than the person
@@ -1150,6 +1157,11 @@ impl Rules {
     /// on record makes way.
     fn retried(&mut self, row: RowId, at: EventTime) -> Vec<Effect> {
         let busy = self.is_busy() && !self.is_on_an_errand();
+        // What was sent before it goes first, and is then the last question.
+        if self.choosing && !busy && self.queue.next().is_none() {
+            self.tries_again = Some(row);
+            return Vec::new();
+        }
         let nobody = self.queue.is_paused() || self.has_nobody_to_ask();
         if busy || nobody || self.closing != Closing::Open {
             return Vec::new();
@@ -1296,7 +1308,7 @@ impl Rules {
 
     /// Sends the next message that waits, if nothing runs and it may go.
     fn go_on(&mut self, at: EventTime) -> Vec<Effect> {
-        if self.is_busy() || !self.may_begin_next() || self.closing != Closing::Open {
+        if self.is_busy() || !self.may_begin(self.queue.next()) || self.closing != Closing::Open {
             return Vec::new();
         }
         let next = self.queue.pop();
@@ -1321,6 +1333,7 @@ impl Rules {
         // What is not saved yet still is to be: the store keeps what was said
         // before.
         self.rows = Arc::default();
+        self.tries_again = None;
         vec![Effect::Clear]
     }
 

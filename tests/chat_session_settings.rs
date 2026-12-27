@@ -381,9 +381,16 @@ async fn a_chat_moves_to_a_provider_that_is_only_in_the_code() {
     let in_the_file = format!("default_provider = \"one\"\n{one}");
     let app = App::with(&in_the_file, &folder, |ai| {
         ai.provider_named("mine", config)
+            .provider_named("away", ProviderConfig::anthropic("a-key"))
     })
     .await;
     let session = app.open().await;
+
+    // By its name alone, the chat still knows that it leaves the machine.
+    let moved = choose(&session, ConversationChoice::provider_named("away")).await;
+    assert_eq!(moved, ChoiceMade::Kept);
+    let own = session.view().settings.own.written();
+    assert!(own.expect("it is kept").contains("api.anthropic.com"));
 
     let moved = choose(&session, provider(&app.ai, "mine")).await;
     assert_eq!(moved, ChoiceMade::Kept);
@@ -413,6 +420,18 @@ async fn a_value_a_setting_does_not_take_changes_nothing() {
         *session.view().settings.own,
         ConversationSettings::default()
     );
+
+    // Nor does a provider that nobody has, and the refusal is about that one.
+    let gone = || ConversationChoice::provider_named("gone");
+    let picked = choose(&session, gone()).await;
+    assert!(
+        matches!(picked, ChoiceMade::Refused(NotChosen::Takes { .. })),
+        "{picked:?}"
+    );
+    let name = "gone".to_string();
+    let refused = ChoiceMade::Refused(NotChosen::NoProvider { name });
+    let saved = ChooseForConversation::as_configured(gone());
+    assert_eq!(ask_again(&session, saved).await, refused);
 
     session.close(CLOSE_LIMIT).await;
     let missing = app.try_open(Some("gone")).await.map(|_| ());
