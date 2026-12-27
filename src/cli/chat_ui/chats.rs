@@ -14,6 +14,7 @@ use std::sync::{Arc, OnceLock};
 use acton_reactive::prelude::*;
 
 use crate::cli::commands::chat::Going;
+use crate::cli::typed::ChatTyped;
 use crate::memory::{ListChats, ListedChat, ReleaseSession};
 use crate::session::note::NewPlace;
 use crate::session::open::{OpenChat, OpenErrorKind, OpenedChat, STORE_REPLY};
@@ -36,6 +37,26 @@ pub(crate) struct ChatsFound {
 
 impl Request for ListThem {
     type Response = ChatsFound;
+}
+
+/// Asks for what was typed in the project's other chats, to search in it.
+/// Answered with [`OthersTyped`].
+#[acton_message]
+pub(crate) struct ReadOthers {
+    pub(crate) asked: u64,
+}
+
+/// What was typed in the project's other chats.
+#[acton_message]
+pub(crate) struct OthersTyped {
+    pub(crate) asked: u64,
+    /// The chats by name, the one used last first, each with its messages,
+    /// the oldest first. A chat that cannot be read is not among them.
+    pub(crate) chats: Vec<(String, Vec<String>)>,
+}
+
+impl Request for ReadOthers {
+    type Response = OthersTyped;
 }
 
 /// Which chat the person wants.
@@ -149,19 +170,42 @@ struct Held {
 /// message only once that is done.
 type Slot = Arc<OnceLock<Held>>;
 
+/// The most other chats that are searched.
+const CHATS_SEARCHED: usize = 50;
+
 /// The actor. See the [module](self).
 #[acton_actor(no_default)]
 #[derive(Default)]
 pub(crate) struct OtherChats {
     finding: Option<Finding>,
+    /// Who keeps what is typed, when that is kept.
+    typed: Option<ChatTyped>,
     opened: Slot,
 }
 
 impl OtherChats {
     /// Starts it. It has no chat open.
-    pub(crate) async fn start(runtime: &mut ActorRuntime, finding: Finding) -> ActorHandle {
+    pub(crate) async fn start(
+        runtime: &mut ActorRuntime,
+        finding: Finding,
+        typed: Option<ChatTyped>,
+    ) -> ActorHandle {
         let mut actor = runtime.new_actor::<Self>();
         actor.model.finding = Some(finding);
+        actor.model.typed = typed;
+        // It changes nothing, so nothing waits for it.
+        actor.act_on::<ReadOthers>(|actor, ctx| {
+            let reply = ctx.reply_envelope();
+            let asked = ctx.message().asked;
+            let from = actor.model.finding.clone().zip(actor.model.typed.clone());
+            Reply::pending(async move {
+                let chats = match from {
+                    Some((finding, typed)) => finding.typed_in_others(&typed).await,
+                    None => Vec::new(),
+                };
+                reply.send(OthersTyped { asked, chats }).await;
+            })
+        });
         actor.mutate_on::<ListThem>(|actor, ctx| {
             let reply = ctx.reply_envelope();
             let asked = ctx.message().asked;
@@ -286,6 +330,26 @@ impl Finding {
             .map_err(|error| format!("The chats could not be listed: {error}."))?
             .result
             .map_err(|error| format!("The chats could not be listed: {error}."))
+    }
+
+    /// What was typed in the chats the person could change to, the one that
+    /// `typed` is of left out. A list that cannot be had finds nothing: this chat can still
+    /// be searched.
+    async fn typed_in_others(&self, typed: &ChatTyped) -> Vec<(String, Vec<String>)> {
+        let mut chats: Vec<_> = self.list().await.unwrap_or_default();
+        chats.retain(|chat| !typed.is_of(&chat.session.conversation_id));
+        chats.sort_by(|one, other| other.session.last_active.cmp(&one.session.last_active));
+        chats.truncate(CHATS_SEARCHED);
+        let ids = chats
+            .iter()
+            .map(|chat| chat.session.conversation_id.clone());
+        let mut read = typed.of_others(ids.collect()).await;
+        let named = chats.into_iter().filter_map(|chat| {
+            let id = &chat.session.conversation_id;
+            let at = read.iter().position(|(of, _)| of == id)?;
+            Some((chat.session.name, read.swap_remove(at).1))
+        });
+        named.collect()
     }
 
     async fn open(&self, which: Another) -> Result<(OpenedChat, Ready), String> {

@@ -512,6 +512,16 @@ A skill's name has small letters, digits and hyphens, at most 64 characters. A s
 
 `acton-ai chat -m "/release-notes v1.2"` starts the skill too. A message that begins with `/` and names no skill is sent as it is.
 
+### Find an earlier message
+
+Press Ctrl+R in the input box and type some letters of a message you sent before. The newest message that has them stands in the box, with the letters marked. Upper and lower case count the same.
+
+- Ctrl+R or Up goes to the one before, Down back to a newer one.
+- Enter takes the message into the box and sends nothing. Change it if you like, and press Enter again to send it.
+- Esc brings back what you were writing. After Enter, Up brings it back.
+
+This chat's messages come first. Those of the other chats that `/sessions` lists follow, with the chat's name under the box: the project's and the ones that belong to no project, the 50 you used last. The last 1,000 messages of each are searched, commands included. At the line prompt Ctrl+R is the editor's own and searches this chat.
+
 ### Say something while the model works
 
 You don't have to wait for the answer, or stop it, to correct the model. Type your message and press Enter while it works:

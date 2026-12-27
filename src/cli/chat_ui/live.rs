@@ -74,7 +74,7 @@ use super::ansi::line_of;
 use super::calling::{Calling, KEEP_TITLE, RESTORE_TITLE};
 use super::chats::{
     Agree, Agreed, AgreedTo, AnotherReady, ChatsFound, LetGoOfAnother, ListThem, OpenAnother,
-    OtherChats,
+    OtherChats, OthersTyped, ReadOthers,
 };
 use super::painter::Painter;
 use super::receipt::{Plans, Spends};
@@ -174,6 +174,8 @@ struct LiveScreen {
     /// is not sent yet.
     others: Option<ActorHandle>,
     for_others: Vec<ForChats>,
+    /// A search that wants the messages of the other chats.
+    to_search: Option<u64>,
     /// The providers whose services are to be asked for their models.
     to_list: Vec<String>,
     /// Who lists the project's files for `@`.
@@ -363,6 +365,7 @@ impl Default for LiveScreen {
             to_go_back: None,
             others: None,
             for_others: Vec::new(),
+            to_search: None,
             to_list: Vec::new(),
             files: None,
             to_find: None,
@@ -402,6 +405,8 @@ struct Mail {
     going_back: Option<(Session, ActorHandle, GoBack)>,
     /// What to ask whoever has the other chats, in the same way.
     others: Option<(OutboundEnvelope, Vec<ForChats>)>,
+    /// A search to ask them for their messages for, in the same way.
+    search: Option<(OutboundEnvelope, ReadOthers)>,
     /// Which providers' models to ask the registry for, in the same way.
     lists: Vec<(OutboundEnvelope, ListProviderModels)>,
     /// What to ask whoever lists the project's files.
@@ -460,6 +465,9 @@ impl Mail {
                     ForChats::LetGo => others.send(LetGoOfAnother).await,
                 }
             }
+        }
+        if let Some((others, search)) = self.search {
+            others.send(search).await;
         }
         if let Some((outbox, all)) = self.entered {
             for one in all {
@@ -575,6 +583,7 @@ impl LiveScreen {
                     self.to_go_back = Some(wanted.asked_of(self.screen.session_name(), now));
                 }
                 Effect::Chats(wanted) => self.for_others.push(wanted),
+                Effect::Search(asked) => self.to_search = Some(asked),
                 Effect::UndoGoingBack(turn) => self.to_go_back = Some(GoBack::undoing(turn)),
                 Effect::Files(looking) => self.to_find = Some(looking),
                 Effect::ReadPaste(paste) => self.to_read.push(paste),
@@ -651,6 +660,11 @@ impl LiveScreen {
             let others = own.create_envelope(Some(others.reply_address()));
             (others, for_others)
         });
+        let search = self.others.as_ref().zip(self.to_search.take());
+        let search = search.map(|(others, asked)| {
+            let others = own.create_envelope(Some(others.reply_address()));
+            (others, ReadOthers { asked })
+        });
         let typed = std::mem::take(&mut self.typed);
         let for_chat = std::mem::take(&mut self.for_chat);
         let entered = std::mem::take(&mut self.entered);
@@ -665,6 +679,7 @@ impl LiveScreen {
             entered: self.outbox.clone().zip(Some(entered)),
             asks,
             others,
+            search,
             lists,
             find,
             pastes,
@@ -1031,7 +1046,7 @@ pub(super) async fn run(
     )
     .await;
     screen.model.outbox = Some(outbox.clone());
-    let others = OtherChats::start(&mut runtime, others).await;
+    let others = OtherChats::start(&mut runtime, others, writer.clone()).await;
     screen.model.others = Some(others.clone());
     handle_messages(&mut screen);
     let attention = if notify {
@@ -1318,6 +1333,11 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
     screen.mutate_on::<ChatsFound>(|actor, ctx| {
         let own = actor.handle().clone();
         actor.model.screen.chats_found(ctx.message());
+        Reply::pending(actor.model.mail(&own).send())
+    });
+    screen.mutate_on::<OthersTyped>(|actor, ctx| {
+        let own = actor.handle().clone();
+        actor.model.screen.others_typed(ctx.message());
         Reply::pending(actor.model.mail(&own).send())
     });
     screen.mutate_on::<AnotherReady>(|actor, ctx| {
@@ -2629,6 +2649,10 @@ fn help(skills: &Skills) -> Vec<Line> {
         ),
         ("Ctrl+C", "clear the box; twice on an empty box leaves"),
         ("Up, Down", "earlier messages; Up takes a queued one back"),
+        (
+            "Ctrl+R",
+            "find an earlier message, in the project's other chats too; Enter takes it into the box",
+        ),
         (
             "@",
             "list the project's files; Up and Down choose, Enter picks",

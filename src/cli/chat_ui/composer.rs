@@ -35,6 +35,11 @@ impl Composer {
         &self.text
     }
 
+    /// The messages sent before, the oldest first.
+    pub(crate) fn sent(&self) -> &[String] {
+        &self.history
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.text.is_empty()
     }

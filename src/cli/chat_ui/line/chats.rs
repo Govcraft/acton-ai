@@ -36,7 +36,7 @@ impl LineChats {
         finding: Finding,
     ) -> Self {
         Self {
-            others: OtherChats::start(runtime, finding).await,
+            others: OtherChats::start(runtime, finding, None).await,
             asked: None,
         }
     }
