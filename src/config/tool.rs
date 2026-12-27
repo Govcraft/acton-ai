@@ -1068,7 +1068,7 @@ impl ToolExecutorTrait for Executor {
                     )
                     .await
                     .map_err(|error| failed("the proposal could not be made", &error))?;
-                return Ok(outcome.into_result());
+                return Ok(json!({ "changed": outcome.changed, "answer": outcome.answer }));
             }
             let told = proposals
                 .ask_with_timeout(Read, READ_REPLY)
@@ -1091,6 +1091,13 @@ impl ToolExecutorTrait for Executor {
     fn person_said(&self, result: &Value) -> Option<PersonSaid> {
         said_in(result)
     }
+
+    /// The person's no, which a live model took for a failure more often as
+    /// JSON than as plain words.
+    fn in_words(&self, result: &Value) -> Option<String> {
+        let answer = result.get("answer")?.as_str()?;
+        answer.starts_with(DECLINED).then(|| answer.to_string())
+    }
 }
 
 /// What the person said to a proposal, from what the model was told of it.
@@ -1098,10 +1105,6 @@ impl ToolExecutorTrait for Executor {
 /// about again. `None` when nothing was put to them, or they agreed to what
 /// could not be done.
 fn said_in(result: &Value) -> Option<PersonSaid> {
-    if let Some(no) = result.as_str().and_then(|text| text.strip_prefix(DECLINED)) {
-        let words = no.strip_prefix(THEY_WROTE).map(ToString::to_string);
-        return Some(PersonSaid::No { words });
-    }
     let answer = result.get("answer")?.as_str()?;
     if result.get("changed") == Some(&Value::Bool(true)) {
         return Some(PersonSaid::Yes);
@@ -1109,9 +1112,13 @@ fn said_in(result: &Value) -> Option<PersonSaid> {
     if [WITHDRAWN, NOBODY_TO_ASK].contains(&answer) {
         return Some(PersonSaid::Nothing);
     }
-    [DECLINED_ALREADY, DECLINED_TWICE]
-        .contains(&answer)
-        .then_some(PersonSaid::No { words: None })
+    if [DECLINED_ALREADY, DECLINED_TWICE].contains(&answer) {
+        return Some(PersonSaid::No { words: None });
+    }
+    let words = answer.strip_prefix(DECLINED)?.strip_prefix(THEY_WROTE);
+    Some(PersonSaid::No {
+        words: words.map(ToString::to_string),
+    })
 }
 
 /// The proposal a call carries, when it carries one: the setting, the
@@ -1169,15 +1176,6 @@ impl Proposed {
             || format!("{DECLINED}{NO_MORE}"),
             |words| format!("{DECLINED}{THEY_WROTE}{words}"),
         ))
-    }
-
-    /// The tool's result. The person's no is plain text, and anything else
-    /// says beside its text whether a setting changed.
-    fn into_result(self) -> Value {
-        if self.answer.starts_with(DECLINED) {
-            return Value::String(self.answer);
-        }
-        json!({ "changed": self.changed, "answer": self.answer })
     }
 }
 
@@ -2261,7 +2259,7 @@ mod tests {
             .send(ProposalAnswered::new(question.id, ProposalAnswer::Declined))
             .await;
         assert_eq!(
-            second.await.unwrap().unwrap(),
+            second.await.unwrap().unwrap()["answer"],
             Proposed::declined(None).answer
         );
 

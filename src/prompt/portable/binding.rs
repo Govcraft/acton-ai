@@ -183,4 +183,8 @@ impl ToolExecutorFn for Approved {
     fn person_said(&self, result: &Value) -> Option<crate::tools::PersonSaid> {
         self.executor.person_said(result)
     }
+
+    fn in_words(&self, result: &Value) -> Option<String> {
+        self.executor.in_words(result)
+    }
 }

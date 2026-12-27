@@ -154,12 +154,7 @@ impl Desk {
 
 const TEMPERATURE: &str = "providers.local.temperature";
 
-/// Whether a setting changed, and what the model is told. A no of the
-/// person's is told as plain text.
 fn said(answer: &Value) -> (bool, &str) {
-    if let Some(no) = answer.as_str() {
-        return (false, no);
-    }
     (
         answer["changed"].as_bool().expect("a yes or no"),
         answer["answer"].as_str().expect("text"),
