@@ -48,6 +48,10 @@ pub struct ToolInvocation {
     ///
     /// A hook that asks a person can use it to say whose request led here.
     pub delegated_by: Option<TurnId>,
+    /// The turn a caller started, which this one works for. The same as
+    /// [`delegated_by`](Self::delegated_by), unless an agent delegated
+    /// again. `None` for a turn a caller started itself.
+    pub begun_by: Option<TurnId>,
 }
 
 impl ToolInvocation {
@@ -75,6 +79,7 @@ impl ToolInvocation {
             conversation: None,
             agent: None,
             delegated_by: None,
+            begun_by: None,
         }
     }
 }
@@ -185,6 +190,7 @@ mod tests {
             conversation: None,
             agent: None,
             delegated_by: None,
+            begun_by: None,
         }
     }
 

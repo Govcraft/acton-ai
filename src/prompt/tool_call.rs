@@ -645,6 +645,7 @@ fn hand_over(
         called_as: step.call.name.clone(),
         delegation: Delegation {
             by: step.turn_id.clone(),
+            begun_by: step.origin.begun_by().unwrap_or(&step.turn_id).clone(),
             conversation: step.conversation(),
             depth,
             call: call.clone(),
@@ -1196,6 +1197,7 @@ impl ToolStep {
             conversation: self.conversation(),
             agent: self.origin.agent.clone(),
             delegated_by: self.origin.delegated_by().cloned(),
+            begun_by: self.origin.begun_by().cloned(),
         };
 
         policy.decide(invocation, &self.counts).await

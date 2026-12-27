@@ -14,7 +14,7 @@
 use super::asked::{AskedCall, SettingAnswer};
 use super::back::NotBack;
 use super::choices::ChatSettings;
-use super::note::{AnsweredBy, Consent, Ending, Receipt, Returned, Tool};
+use super::note::{AgentCall, AnsweredBy, Consent, Ending, Receipt, Returned, Tool};
 use super::row::{sources, Added, Answer, Command, Question, Row, RowId, What};
 use super::view::{
     Retry, RunningCommand, RunningErrand, RunningTurn, Step, Unsaved, View, Without,
@@ -226,6 +226,8 @@ pub enum Event {
         call: String,
         /// What decided it.
         by: DecidedBy,
+        /// What the person wrote with a no, cleaned.
+        words: Option<String>,
     },
     /// The turn is over.
     TurnEnded {
@@ -477,7 +479,7 @@ pub struct Rules {
 /// What runs.
 #[derive(Clone, Debug)]
 enum Running {
-    Turn(LiveTurn),
+    Turn(Box<LiveTurn>),
     Command(RunningCommand),
     Errand(RunningErrand),
 }
@@ -514,6 +516,8 @@ struct LiveTurn {
     /// Who let calls run that are not known to have started: the desk's
     /// news and the engine's come by different ways.
     early: HashMap<String, Consent>,
+    /// What the person was asked for agents that work for this turn.
+    for_agents: Vec<AgentCall>,
     added: Vec<Added>,
     step: Step,
     since: EventTime,
@@ -582,6 +586,7 @@ impl LiveTurn {
             turn: self.turn.clone(),
             text: Arc::from(self.text.as_str()),
             tools: self.tools.iter().cloned().collect(),
+            for_agents: Arc::from(self.for_agents.as_slice()),
             added: Arc::from(self.added.as_slice()),
             step: self.step(),
             since: self.since,
@@ -604,6 +609,7 @@ impl LiveTurn {
             why: outcome.why,
             sources: Arc::new(sources(&tools)),
             tools,
+            for_agents: Arc::from(self.for_agents),
             added: Arc::from(self.added),
             answered_by: outcome.answered_by,
             receipt: outcome.receipt,
@@ -651,16 +657,17 @@ impl Rules {
     #[must_use]
     pub fn resumed(view: View) -> Self {
         let turn = view.turn.map(|turn| {
-            Running::Turn(LiveTurn {
+            Running::Turn(Box::new(LiveTurn {
                 row: turn.row,
                 turn: turn.turn,
                 text: turn.text.to_string(),
                 tools: turn.tools.to_vec(),
                 early: HashMap::new(),
+                for_agents: turn.for_agents.to_vec(),
                 added: turn.added.to_vec(),
                 step: Step::Stopping,
                 since: turn.since,
-            })
+            }))
         });
         let command = view.command.map(|command| {
             Running::Command(RunningCommand {
@@ -896,9 +903,19 @@ impl Rules {
                     words,
                 })];
             }
-            Event::CallDecided { turn, call, by } => {
+            Event::CallDecided {
+                turn,
+                call,
+                by,
+                words,
+            } => {
                 if let Some(live) = self.live(&turn) {
                     live.consented(&call, |before| consent(by, before));
+                } else if let Some(tool) = self.for_an_agent(&turn, &call) {
+                    tool.consent = consent(by, tool.consent);
+                    if by == DecidedBy::Declined {
+                        tool.refused = Some(Refused::Declined { words });
+                    }
                 }
             }
             Event::TurnEnded { turn, outcome, at } => return self.turn_ended(&turn, outcome, at),
@@ -1111,16 +1128,17 @@ impl Rules {
 
     fn begin(&mut self, said: Question, again: bool, at: EventTime) -> Vec<Effect> {
         let turn = TurnId::new();
-        self.running = Some(Running::Turn(LiveTurn {
+        self.running = Some(Running::Turn(Box::new(LiveTurn {
             row: RowId::new(),
             turn: turn.clone(),
             text: String::new(),
             tools: Vec::new(),
             early: HashMap::new(),
+            for_agents: Vec::new(),
             added: Vec::new(),
             step: Step::Sending,
             since: at,
-        }));
+        })));
         vec![Effect::Ask { turn, said, again }]
     }
 
@@ -1187,8 +1205,39 @@ impl Rules {
         // What it stays, should the turn end first.
         if let Some(live) = self.live(&asked.turn) {
             live.consented(&asked.call, |_| Consent::Unanswered);
+        } else if self.for_an_agent(&asked.turn, &asked.call).is_none() {
+            self.asked_for_an_agent(&asked);
         }
         self.asked.push(asked);
+    }
+
+    /// Notes a question for an agent with the turn it works for, if that one
+    /// still runs. One that is over is saved, and stays as it is.
+    fn asked_for_an_agent(&mut self, asked: &AskedCall) {
+        let (Some(agent), Some(begun_by)) = (&asked.agent, &asked.begun_by) else {
+            return;
+        };
+        let Some(live) = self.live(begun_by) else {
+            return;
+        };
+        let (name, arguments) = (asked.tool.as_str(), (*asked.arguments).clone());
+        // What it stays until the person has answered.
+        let mut tool = Tool::new(&*asked.call, name, arguments, Consent::Unanswered);
+        tool.at = live.text.len();
+        let call = AgentCall::new(agent, asked.turn.clone(), tool);
+        live.for_agents.push(call);
+    }
+
+    /// The call of an agent's turn that works for the one that runs, if the
+    /// person was asked about it.
+    fn for_an_agent(&mut self, turn: &TurnId, call: &str) -> Option<&mut Tool> {
+        let Some(Running::Turn(live)) = &mut self.running else {
+            return None;
+        };
+        live.for_agents
+            .iter_mut()
+            .find(|asked| asked.turn == *turn && asked.tool.call == call)
+            .map(|asked| &mut asked.tool)
     }
 
     fn call_answered(&mut self, ticket: u64, answer: Answers, words: Option<String>) -> Effect {
@@ -1196,12 +1245,15 @@ impl Rules {
             return Effect::NotOpen;
         };
         let asked = self.asked.remove(at);
+        let said = match answer {
+            Answers::Yes => Consent::Allowed,
+            Answers::Always => Consent::AlwaysAllowed,
+            Answers::No => Consent::Declined,
+        };
         if let Some(live) = self.live(&asked.turn) {
-            live.consented(&asked.call, |_| match answer {
-                Answers::Yes => Consent::Allowed,
-                Answers::Always => Consent::AlwaysAllowed,
-                Answers::No => Consent::Declined,
-            });
+            live.consented(&asked.call, |_| said);
+        } else if let Some(tool) = self.for_an_agent(&asked.turn, &asked.call) {
+            tool.consent = said;
         }
         Effect::AnswerCall {
             ticket,

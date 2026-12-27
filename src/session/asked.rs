@@ -56,6 +56,11 @@ pub struct AskedCall {
     pub agent: Option<String>,
     /// The turn that gave the agent its part.
     pub delegated_by: Option<TurnId>,
+    /// The turn of this chat that the agent works for. The same as
+    /// [`delegated_by`](Self::delegated_by), unless an agent gave a part of
+    /// its own to another. The question can be open when that turn is over,
+    /// and then it stands alone.
+    pub begun_by: Option<TurnId>,
 }
 
 impl AskedCall {
@@ -71,6 +76,7 @@ impl AskedCall {
             arguments: Arc::new(call.arguments),
             agent: call.agent,
             delegated_by: call.delegated_by,
+            begun_by: call.begun_by,
         }
     }
 }
@@ -331,6 +337,7 @@ pub(super) fn handlers(chat: &mut ManagedActor<Idle, ChatSession>) {
             turn: decided.turn,
             call: decided.call,
             by: decided.by,
+            words: decided.words,
         };
         apply(actor, decided).0.all()
     });

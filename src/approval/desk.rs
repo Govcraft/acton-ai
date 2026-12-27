@@ -1491,6 +1491,7 @@ mod tests {
             conversation: None,
             agent: None,
             delegated_by: None,
+            begun_by: None,
         }
     }
 

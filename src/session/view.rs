@@ -11,7 +11,7 @@
 
 use super::asked::AskedCall;
 use super::choices::ChatSettings;
-use super::note::{Consent, Tool};
+use super::note::{AgentCall, Consent, Tool};
 use super::row::{Added, Row, RowId, What};
 use crate::agreements::FileShown;
 use crate::clock::EventTime;
@@ -194,6 +194,11 @@ pub struct RunningTurn {
     pub text: Arc<str>,
     /// The tools called so far, in order. One without a result still runs.
     pub tools: Arc<[Arc<Tool>]>,
+    /// The calls the person was asked about for agents that work for it, in
+    /// order. One they have not answered is open in
+    /// [`View::asked_calls`] too, and is
+    /// [`Unanswered`](super::note::Consent::Unanswered) here.
+    pub for_agents: Arc<[AgentCall]>,
     /// What the person added while it ran, and the model has read.
     pub added: Arc<[Added]>,
     /// What the turn is doing.
@@ -318,6 +323,7 @@ mod tests {
                     tool("runs", Consent::Allowed, None),
                     tool("asks", Consent::Unanswered, None),
                 ]),
+                for_agents: Arc::default(),
                 added: Arc::default(),
                 step: Step::Working,
                 since: EventTime::wall_clock(),

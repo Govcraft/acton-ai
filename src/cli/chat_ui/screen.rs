@@ -3076,6 +3076,7 @@ mod tests {
             arguments: serde_json::json!({ "command": "ls" }).into(),
             agent: None,
             delegated_by: None,
+            begun_by: None,
         }
     }
 
