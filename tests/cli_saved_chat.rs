@@ -5,6 +5,7 @@ mod mock_llm;
 mod terminal;
 
 use mock_llm::{MockServer, Round};
+use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -141,4 +142,35 @@ async fn a_chat_that_cannot_be_saved_stays_open_and_says_what_is_lost_on_leaving
     for question in ["second question", "third question"] {
         assert!(left.contains(question), "{left}");
     }
+}
+
+/// Escape at a question says no to the call. The turn goes on with that, and
+/// the next call that needs a yes is asked about like the first.
+#[tokio::test]
+async fn escape_at_a_question_says_no_and_the_next_call_is_asked_about() {
+    let write = |name: &str| json!({ "path": name, "content": "made" });
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "write_file", write("one.txt")),
+        Round::text("Not written."),
+        Round::tool_call("call_2", "write_file", write("two.txt")),
+        Round::text("It is there."),
+    ])
+    .await;
+    let dir = project(&server);
+    let mut chat = chat(dir.path());
+    chat.arg("--create");
+    on_a_terminal(
+        chat,
+        &[
+            (&["Message the model"], Then::Enter("make one")),
+            // A key counts once the question has been there for a moment.
+            (&["one.txt", " 1s"], Then::Press(b"\x1b")),
+            (&["Not written."], Then::Enter("make two")),
+            (&["two.txt", " 2s"], Then::Press(b"y")),
+            (&["It is there."], CTRL_D),
+        ],
+    )
+    .await;
+    assert!(!dir.path().join("one.txt").exists());
+    assert!(dir.path().join("two.txt").exists());
 }
