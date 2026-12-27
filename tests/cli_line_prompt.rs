@@ -259,9 +259,9 @@ async fn a_setting_the_model_proposes_is_changed_by_the_persons_key() {
     let server = MockServer::start(vec![
         proposes("call_1", "high"),
         Round::text("As you were."),
-        proposes("call_2", "low"),
+        proposes("call_2", "medium"),
         Round::text("Changed."),
-        Round::text("Quickly."),
+        Round::text("With care."),
     ])
     .await;
     let dir = project(&server);
@@ -274,10 +274,10 @@ async fn a_setting_the_model_proposes_is_changed_by_the_persons_key() {
                 &["change reasoning effort", "It is hard."],
                 Then::Press(b"n"),
             ),
-            (&["As you were.", PROMPT], Then::Enter("less, then")),
+            (&["As you were.", PROMPT], Then::Enter("a little, then")),
             (&["change reasoning effort"], Then::Press(b"y")),
             (&["Changed.", PROMPT], Then::Enter("and now")),
-            (&["Quickly.", PROMPT], LEAVE),
+            (&["With care.", PROMPT], LEAVE),
         ],
     )
     .await;
@@ -285,7 +285,7 @@ async fn a_setting_the_model_proposes_is_changed_by_the_persons_key() {
     assert_eq!(requests.len(), 5, "{drawn}");
     let effort = |request: usize| requests[request]["reasoning_effort"].as_str();
     assert_eq!(effort(2), None, "a no changes nothing");
-    assert_eq!(effort(4), Some("low"), "{drawn}");
+    assert_eq!(effort(4), Some("medium"), "{drawn}");
     let after = std::fs::read_to_string(dir.path().join("acton-ai.toml"));
     assert_eq!(after.expect("a file"), before, "only this chat");
 }

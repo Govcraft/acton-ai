@@ -588,6 +588,7 @@ mod tests {
             location,
             context_window: None,
             reasoning_efforts: Vec::new(),
+            thinking: None,
             uses_chatgpt_plan: false,
         }
     }

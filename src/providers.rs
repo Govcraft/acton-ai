@@ -17,7 +17,7 @@
 //!
 //! [`ActonAI::providers`]: crate::facade::ActonAI::providers
 
-use crate::llm::{ProviderConfig, ProviderType, ReasoningEffort};
+use crate::llm::{ProviderConfig, ProviderType, ReasoningEffort, ThinkingDefault};
 use crate::memory::ContextWindowSource;
 use crate::messages::Message;
 
@@ -56,6 +56,11 @@ pub struct ProviderInfo {
     /// Ollama. For any other model it is every level there is, and the
     /// server decides.
     pub reasoning_efforts: Vec<ReasoningEffort>,
+    /// What the model does when no reasoning effort is set, when its server
+    /// says. Ollama, LM Studio and OpenRouter do. A server is asked for it
+    /// along with the size of the context window, so a provider whose size
+    /// is configured may have none.
+    pub thinking: Option<ThinkingDefault>,
     /// Whether it is a person's ChatGPT plan, reached with a sign-in. Its
     /// requests count against the plan's limits and have no price, so a
     /// front end shows tokens for it, not dollars.
@@ -258,6 +263,7 @@ pub(crate) fn sort_for_a_picker(providers: &mut [ProviderInfo]) {
 pub(crate) struct ProviderFacts {
     pub(crate) location: ProviderLocation,
     pub(crate) reasoning_efforts: Vec<ReasoningEffort>,
+    pub(crate) thinking: Option<ThinkingDefault>,
     pub(crate) chatgpt_plan: bool,
     /// Whether the configured reasoning effort is left out, because the
     /// model takes none.
@@ -307,6 +313,20 @@ impl ProviderFacts {
         messages
     }
 
+    /// Takes over what the server says of its model's thinking, which it
+    /// knows better than any list.
+    pub(crate) fn learn(
+        &mut self,
+        levels: Option<Vec<ReasoningEffort>>,
+        thinking: Option<ThinkingDefault>,
+    ) {
+        if let Some(levels) = levels {
+            self.leaves_effort_out = takes_no_effort(&levels);
+            self.reasoning_efforts = levels;
+        }
+        self.thinking = thinking;
+    }
+
     pub(crate) fn of(config: &ProviderConfig) -> Self {
         let configured = std::iter::once(config.clone());
         let fallback = config
@@ -323,6 +343,7 @@ impl ProviderFacts {
         Self {
             location: ProviderLocation::of(config),
             reasoning_efforts: config.reasoning_efforts(),
+            thinking: None,
             chatgpt_plan: config.provider_type.is_chatgpt_plan(),
             leaves_effort_out: false,
             api: config.openai_api(),
@@ -426,6 +447,7 @@ mod tests {
             location: ProviderLocation::Unknown,
             context_window: None,
             reasoning_efforts: efforts.to_vec(),
+            thinking: None,
             uses_chatgpt_plan: false,
         };
         let some = taking(&[Low, Medium]);

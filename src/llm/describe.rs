@@ -1,6 +1,6 @@
 //! Asking a provider actor what its model can take.
 
-use acton_llm::{ModelLimits, ReasoningEffort};
+use acton_llm::{ModelLimits, ReasoningEffort, ThinkingDefault};
 use acton_reactive::prelude::*;
 
 /// Asks a provider actor to settle how much its model takes.
@@ -43,6 +43,26 @@ impl Request for DescribeModel {
     type Response = ModelDescription;
 }
 
+/// Asks a provider what its model does when a request names no reasoning
+/// effort, where its server says so only when it is asked for that alone.
+///
+/// The question runs beside the provider's requests, and what is found is
+/// kept, so a server is asked once. The answer goes to the return address.
+#[acton_message]
+pub(crate) struct AskThinking {
+    /// The provider's name, which comes back with the answer.
+    pub(crate) name: String,
+}
+
+/// A provider's answer to [`AskThinking`]. `None` when its server did not
+/// say, and may when it is asked later: one that is still loading its model
+/// answers nothing.
+#[acton_message]
+pub(crate) struct ThinkingLearned {
+    pub(crate) name: String,
+    pub(crate) thinking: Option<ThinkingDefault>,
+}
+
 /// A provider's answer to [`DescribeModel`].
 #[acton_message]
 #[derive(Default, PartialEq, Eq)]
@@ -54,7 +74,10 @@ pub struct ModelDescription {
     /// The reasoning levels the server says the model takes. `None` when it
     /// does not say.
     pub reasoning_efforts: Option<Vec<ReasoningEffort>>,
-    /// The same for the fallback model.
+    /// What the server says the model does when a request names no reasoning
+    /// effort. `None` when it does not say.
+    pub thinking: Option<ThinkingDefault>,
+    /// The reasoning levels of the fallback model, when the server says.
     pub fallback_reasoning_efforts: Option<Vec<ReasoningEffort>>,
     /// What the person running the model should know about the window that
     /// was settled: that a smaller one was loaded because the larger did not
