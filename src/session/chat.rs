@@ -1128,7 +1128,6 @@ fn went_in(actor: &mut Chat, turn: &TurnId, ids: &[MessageId]) {
 /// Puts a question to the model.
 fn ask(actor: &mut Chat, turn: TurnId, said: &Question, again: bool, doing: &mut Doing) {
     let setup = actor.model.setup();
-    let content = said.content();
     if let Some(why) = said.unfit_image() {
         // One from a saved chat, since no new one is taken. The conversation
         // would not take it, and say nothing of how it ended.
@@ -1139,6 +1138,8 @@ fn ask(actor: &mut Chat, turn: TurnId, said: &Question, again: bool, doing: &mut
         return;
     }
     let history = setup.conversation.history();
+    let stands = again.then(|| said.as_it_stands(&history)).flatten();
+    let content = stands.unwrap_or_else(|| said.content());
     let question = Message::user(content.clone());
     let mut options = TurnOptions::new()
         .report_to(actor.handle())
