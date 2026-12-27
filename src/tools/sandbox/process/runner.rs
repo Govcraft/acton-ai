@@ -84,6 +84,7 @@ fn sandbox_tool(tool_name: &str, root: Option<&Path>) -> Option<Box<dyn ToolExec
     // tools refuse them as well, for a kernel that enforces nothing.
     let kept_out = paths_from_env(env_vars::KEPT_OUT_PATHS);
     let shielded = || paths_from_env(env_vars::SHIELDED_PATHS);
+    let unwritable = || paths_from_env(env_vars::UNWRITABLE_PATHS);
     match tool_name {
         "bash" => Some(Box::new({
             let bash = BashTool::new().in_callers_group().with_kept_out(kept_out);
@@ -95,7 +96,8 @@ fn sandbox_tool(tool_name: &str, root: Option<&Path>) -> Option<Box<dyn ToolExec
         "write_file" => Some(Box::new({
             let tool = WriteFileTool::new()
                 .with_kept_out(kept_out)
-                .with_shielded(shielded());
+                .with_shielded(shielded())
+                .with_unwritable(unwritable());
             match root {
                 Some(root) => tool.with_root(root),
                 None => tool,
@@ -104,7 +106,8 @@ fn sandbox_tool(tool_name: &str, root: Option<&Path>) -> Option<Box<dyn ToolExec
         "edit_file" => Some(Box::new({
             let tool = EditFileTool::new()
                 .with_kept_out(kept_out)
-                .with_shielded(shielded());
+                .with_shielded(shielded())
+                .with_unwritable(unwritable());
             match root {
                 Some(root) => tool.with_root(root),
                 None => tool,

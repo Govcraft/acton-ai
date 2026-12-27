@@ -124,6 +124,13 @@ pub struct ProcessSandboxConfig {
     /// them, and in return can create entries in the directories above
     /// them, which [`kept_out_paths`](Self::kept_out_paths) prevents.
     pub shielded_paths: Vec<PathBuf>,
+
+    /// Files and directories whose names are handed to the tools the child
+    /// runs, for them to read and not change, in
+    /// [`UNWRITABLE_PATHS`](crate::runner::env_vars::UNWRITABLE_PATHS).
+    /// As with [`shielded_paths`](Self::shielded_paths), nothing else about
+    /// the child changes.
+    pub unwritable_paths: Vec<PathBuf>,
 }
 
 impl Default for ProcessSandboxConfig {
@@ -142,6 +149,7 @@ impl Default for ProcessSandboxConfig {
             read_write_paths: Vec::new(),
             kept_out_paths: Vec::new(),
             shielded_paths: Vec::new(),
+            unwritable_paths: Vec::new(),
         }
     }
 }
@@ -190,6 +198,7 @@ impl ProcessSandboxConfig {
         validate_paths(&self.read_write_paths, "read_write_paths")?;
         validate_paths(&self.kept_out_paths, "kept_out_paths")?;
         validate_paths(&self.shielded_paths, "shielded_paths")?;
+        validate_paths(&self.unwritable_paths, "unwritable_paths")?;
         Ok(())
     }
 }

@@ -34,6 +34,12 @@ pub mod hardening {
     pub fn apply(_cfg: &ProcessSandboxConfig) -> Result<(), SandboxError> {
         Ok(())
     }
+
+    /// Whether this system can keep a process out of a folder: here, never.
+    #[must_use]
+    pub const fn system_confines() -> bool {
+        false
+    }
 }
 
 pub use command::{stop_all, RunningCommand};

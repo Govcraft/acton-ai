@@ -659,3 +659,126 @@ async fn no_file_tool_reads_a_saved_sign_in_of_any_of_our_apps() {
         );
     }
 }
+
+/// The person's settings are theirs. The file tools may look at them.
+#[tokio::test]
+async fn no_file_tool_changes_the_persons_settings() {
+    let home = tempfile::tempdir().expect("a home folder");
+    let own = home.path().join(".config/acton-ai/config.toml");
+    let desktop = home.path().join(".config/acton-ai-desktop/config.toml");
+    let named = home.path().join("named.toml");
+    for folder in [&own, &desktop].map(|file| file.parent().expect("a folder")) {
+        std::fs::create_dir_all(folder).expect("a settings folder");
+    }
+    for file in [&own, &desktop, &named] {
+        let ask = |tool: &str, more: Value| {
+            let mut arguments = more;
+            arguments["path"] = json!(file);
+            vec![
+                Round::tool_call("call_1", tool, arguments),
+                Round::text("done"),
+            ]
+        };
+        for (tool, arguments, works) in [
+            ("read_file", json!({}), true),
+            ("write_file", json!({ "content": "" }), false),
+        ] {
+            let server = MockServer::start(ask(tool, arguments)).await;
+            let config = project(&server, "tools = [\"read_file\", \"write_file\"]");
+            std::fs::copy(config.path().join("acton-ai.toml"), &named).expect("the config");
+            for file in [&own, &desktop] {
+                std::fs::write(file, "# mine\n").expect("a settings file");
+            }
+
+            let args = ["--config", "named.toml", "run-job", "work"];
+            let output = unasked(home.path(), home.path(), &args).await;
+
+            assert!(output.status.success(), "{output:?}");
+            let told = tool_result(&server);
+            let refused = told.contains("no file tool may change it");
+            assert_eq!(refused, !works, "{tool} {}: {told}", file.display());
+            assert!(!std::fs::read_to_string(file).unwrap().is_empty());
+        }
+    }
+}
+
+/// Also in a run that starts among them: in the folder the person's
+/// settings are in, where the answers and a sign-in are too, and in the
+/// sign-in's own.
+#[tokio::test]
+async fn a_run_in_the_settings_folder_reaches_no_sign_in_and_no_answer() {
+    let home = tempfile::tempdir().expect("a home folder");
+    sign_ins_in(home.path());
+    let own = home.path().join(".config/acton-ai");
+    let sign_in = own.join("chatgpt/account.json");
+    let answers = [
+        own.join("agreed/files.jsonl"),
+        own.join("agreed-project-configs"),
+    ];
+    for folder in ["agreed", "mine"] {
+        std::fs::create_dir_all(own.join(folder)).expect("a folder");
+    }
+    for file in &answers {
+        std::fs::write(file, "an-answer\n").expect("an answer");
+    }
+    let settings = own.join("config.toml");
+    std::fs::write(&settings, "# mine\n").expect("a settings file");
+    // All in one round: a run has a limit on rounds.
+    let mut asks = Round::text("");
+    let mut calls = 0;
+    for file in answers.iter().chain([&sign_in, &settings]) {
+        for (tool, more) in [
+            ("read_file", json!({})),
+            ("write_file", json!({ "content": "forged" })),
+            (
+                "edit_file",
+                json!({ "old_string": "a", "new_string": "forged", "replace_all": true }),
+            ),
+        ] {
+            let mut arguments = more;
+            arguments["path"] = json!(file);
+            calls += 1;
+            asks = asks.with_tool_call(&format!("call_{calls}"), tool, arguments);
+        }
+    }
+    let free = json!({ "path": "mine/new.txt", "content": "made" });
+    let rounds = vec![
+        asks.with_tool_call("call_free", "write_file", free),
+        Round::text("done"),
+    ];
+    let kept: Vec<_> = answers.iter().chain([&sign_in, &settings]).collect();
+    let words = |file: &&PathBuf| std::fs::read_to_string(file).expect("it is there");
+    let before: Vec<_> = kept.iter().map(words).collect();
+
+    for folder in [own.clone(), own.join("agreed"), own.join("chatgpt")] {
+        let server = MockServer::start(rounds.clone()).await;
+        let config = project(
+            &server,
+            "tools = [\"read_file\", \"write_file\", \"edit_file\"]",
+        );
+        let config = config.path().join("acton-ai.toml");
+        let config = config.to_str().expect("a plain path");
+
+        let output = unasked(
+            home.path(),
+            &folder,
+            &["--config", config, "run-job", "work"],
+        )
+        .await;
+
+        let at = folder.display();
+        assert!(output.status.success(), "{at}: {output:?}");
+        let requests = server.requests();
+        let messages = requests[1]["messages"].as_array().expect("messages");
+        let results = messages.iter().filter(|message| message["role"] == "tool");
+        assert_eq!(results.count(), calls + 1, "{at}: every call was tried");
+        let told = requests[1]["messages"].to_string();
+        for secret in ["the-refresh-token", "an-answer"] {
+            assert!(!told.contains(secret), "{at}: {told}");
+        }
+        assert_eq!(kept.iter().map(words).collect::<Vec<_>>(), before, "{at}");
+        // A folder of the person's beside them is there to work in.
+        assert_eq!(folder.join("mine/new.txt").exists(), folder == own, "{at}");
+        assert_eq!(told.contains("# mine"), folder == own, "{at}: {told}");
+    }
+}

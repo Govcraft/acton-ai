@@ -65,6 +65,33 @@ pub fn apply(_cfg: &ProcessSandboxConfig) -> Result<(), SandboxError> {
     Ok(())
 }
 
+/// Whether this system can keep a process out of a folder, asked of the
+/// kernel itself.
+///
+/// Making a set of rules asks the kernel whether it has landlock, and limits
+/// nothing: only a set that a process takes on for itself does that.
+#[cfg(feature = "sandbox-hardening")]
+#[must_use]
+pub fn system_confines() -> bool {
+    use landlock::{
+        Access as _, AccessFs, CompatLevel, Compatible as _, Ruleset, RulesetAttr as _, ABI,
+    };
+
+    Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(AccessFs::from_all(ABI::V1))
+        .and_then(Ruleset::create)
+        .is_ok()
+}
+
+/// Whether this build can keep a process out of a folder. Without hardening
+/// it cannot.
+#[cfg(not(feature = "sandbox-hardening"))]
+#[must_use]
+pub const fn system_confines() -> bool {
+    false
+}
+
 #[cfg(feature = "sandbox-hardening")]
 fn apply_landlock(cfg: &ProcessSandboxConfig) -> Result<(), SandboxError> {
     use std::path::Path;

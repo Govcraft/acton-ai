@@ -331,6 +331,48 @@ It applies the configuration, sets the workspace, turns on `safe_defaults::defau
 
 Who is asked is settled at launch, from the tool policy that is in force. An `allow` list is approval in writing and takes the place of asking, whether it is in `[tool_policy]` or on a policy given to `.tool_policy(..)`. A builder policy replaces the file's section, so a list in the file that was replaced approves nothing. With a list in force the hook from `ask` is left out, also when it would have refused. An `approval = "deny"` under `[cli]` comes before the list all the same: every call that can change something is refused. A front end that wants the last word gives its hook to `.on_tool_approval(..)`, which is always installed and is asked about every call the list lets through. After launch, `runtime.approval_in_force()` says which applies (`Asked`, `ChangesRefused`, `Allowlist` or `NotAsked`), and `runtime.sandbox_config()` returns the sandbox in force, or `None`.
 
+### A chat with a person
+
+`with_safe_defaults` holds the tools to a folder. An application that a person works in has more to close, and `safe_start` does both. The `acton-ai` command starts every chat and job with it:
+
+```rust
+use acton_ai::approval::desk::Approvals;
+use acton_ai::safe_defaults::SafeStart;
+
+let approvals = Approvals::as_configured();
+let runtime = ActonAI::builder()
+    .app_name("my-app")
+    .safe_start(
+        config,
+        SafeStart::new("/path/to/project")
+            .ask_through(&approvals)
+            .own_files("/home/dana/.local/share/my-app")
+            .sign_in("/home/dana/.config/my-app/chatgpt"),
+    )?
+    .launch()
+    .await?;
+
+for notice in runtime.safeguards().notices {
+    println!("{notice}");
+}
+```
+
+| What | File tools | Shell commands |
+|---|---|---|
+| ChatGPT sign-ins: the ones `sign_in_folders()` lists and each `sign_in` | Closed | Closed by the sandbox on Linux. Elsewhere, or with the sandbox off, each command is asked about when the folder is inside the one the tools work in. |
+| What the person agreed to, and each `own_files` | Closed | Can be read. Can be changed where the sandbox lets a command write. |
+| The `config.toml` of `acton-ai` and its desktop app, and each `settings_file` | Can be read, can't be changed | The same |
+
+- **Keep keys in the environment.** The model can read a configuration file, so name a key's variable with `api_key_env` instead of writing the key there.
+- **`approval = "auto"`** in the file doesn't count unless you call `follow_auto()`. Until then the desk asks.
+- **A job, an evaluation or a service** adds `unattended()`. The same folders are closed. With a person there, a sign-in that could still be made during the chat counts as if it were there already, because an "always" given now would outlive it. `unattended()` leaves that out.
+- **A chat without tools** starts with `SafeStart::without_tools()`. It leaves out the file's sandbox, tool rules, MCP servers and skills.
+- **`own_files` never closes the folder the tools work in.** A folder of yours that holds it stays open, and `safeguards().left_open` names it.
+- **`runtime.safeguards()`** says what came of it: what keeps a command in, whether every command is asked about, and which paths are closed. With a hook of your own from `ask`, look at `shell_each_time` and don't offer an "always" for the shell when it is set. The desk is told by itself.
+- **`WorkFolder::of(folder)`** says whether a folder is the home folder, the root, or one a sign-in is kept in, so that you can ask before you give a model tools there.
+
+Not covered: MCP servers and tools of your own, which run outside the sandbox, and the sign-in of another program built on this library that keeps it in a folder of its own.
+
 ### Asking about a call
 
 The hook from `ask` is given every call. `acton_ai::approval` has the parts that are the same in a terminal and a window:

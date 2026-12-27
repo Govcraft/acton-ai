@@ -32,6 +32,8 @@ pub struct EditFileTool {
     kept_out: Vec<PathBuf>,
     /// Folders this tool refuses and a shell command can reach.
     shielded: Vec<PathBuf>,
+    /// Files and folders this tool may not change, and others may read.
+    unwritable: Vec<PathBuf>,
 }
 
 /// Arguments for the edit_file tool.
@@ -146,6 +148,14 @@ impl EditFileTool {
         self
     }
 
+    /// Has this tool refuse to change `paths`, which may be read: the
+    /// person's own settings, say.
+    #[must_use]
+    pub fn with_unwritable(mut self, paths: Vec<PathBuf>) -> Self {
+        self.unwritable = paths;
+        self
+    }
+
     /// The directory this tool is confined to, if any.
     #[must_use]
     pub fn root(&self) -> Option<&Path> {
@@ -157,6 +167,7 @@ impl EditFileTool {
         super::scoped_validator(self.root.as_ref())
             .with_kept_out(self.kept_out.clone())
             .with_kept_out(self.shielded.clone())
+            .with_unwritable(self.unwritable.clone())
     }
 
     /// Returns the tool configuration for registration.

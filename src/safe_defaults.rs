@@ -22,6 +22,10 @@
 //! tools. The `acton-ai` command line launches through the same call, so
 //! an application that uses it starts as safe as the command line does.
 //!
+//! An application that a person works in starts with
+//! [`ActonAIBuilder::safe_start`], which does this and closes what the
+//! person's tools must not reach: see [`SafeStart`].
+//!
 //! The sandbox starts a second copy of your program for each sandboxed
 //! call. `main` has to begin with
 //! [`run_if_sandbox_child`](crate::tools::sandbox::process::runner::run_if_sandbox_child),
@@ -56,6 +60,8 @@
 //! }
 //! ```
 
+mod start;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -69,6 +75,9 @@ use crate::facade::ActonAIBuilder;
 use crate::policy::{ApprovalDecision, ApprovalHookFn, ToolInvocation};
 use crate::tools::builtins::BuiltinTools;
 use crate::tools::sandbox::{HardeningMode, ProcessSandboxConfig};
+
+pub(crate) use start::AtLaunch;
+pub use start::{Confinement, SafeStart, Safeguards, WorkFolder};
 
 /// What [`ActonAIBuilder::with_safe_defaults`] sets up beside the
 /// configuration.
