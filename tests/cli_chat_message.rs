@@ -20,11 +20,15 @@ fn configure(dir: &Path, provider: &str) {
 
 /// Sends one message to the session `s`.
 async fn chat(dir: &Path, more: &[&str], message: &str) -> Output {
+    let args = [&["chat", "--session", "s"], more, &["-m", message]].concat();
+    acton_ai(dir, &args).await
+}
+
+async fn acton_ai(dir: &Path, args: &[&str]) -> Output {
     tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
         .current_dir(dir)
-        .args(["--config", "acton-ai.toml", "chat", "--session", "s"])
-        .args(more)
-        .args(["-m", message])
+        .args(["--config", "acton-ai.toml"])
+        .args(args)
         .env_remove("ACTON_SESSION")
         .env_remove("ACTON_PROVIDER")
         .env_remove("ANTHROPIC_API_KEY")
@@ -262,4 +266,37 @@ async fn another_message_follows_the_unanswered_one_with_the_roles_in_order() {
         assert!(said.contains("Never mind, say hello."), "{said}");
         assert_eq!(said.contains("tool_result"), works_first, "{said}");
     }
+}
+
+/// The audit trail names a chat as the session database does, each time the
+/// chat is opened.
+#[tokio::test]
+async fn the_audit_trail_has_the_id_the_session_has() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let server = MockServer::start(vec![a_sum("one"), Round::text("42"), Round::text("ok")]).await;
+    let trail = dir.path().join("audit.jsonl");
+    let provider = server.provider_toml("mock", "scripted");
+    let config = format!("{provider}\n[audit]\npath = {trail:?}\n");
+    configure(dir.path(), &config);
+
+    for message in ["Add 20 and 22.", "Thanks."] {
+        let output = chat(dir.path(), &["--create"], message).await;
+        assert!(output.status.success(), "{output:?}");
+    }
+    let shown = acton_ai(dir.path(), &["--json", "session", "show", "s"]).await;
+    assert!(shown.status.success(), "{shown:?}");
+
+    let shown: Value = serde_json::from_slice(&shown.stdout).expect("JSON");
+    let session = shown["conversation_id"].as_str().expect("an ID");
+    let trail = std::fs::read_to_string(&trail).expect("a trail");
+    let entries: Vec<Value> = trail
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("an entry"))
+        .collect();
+    let named: Vec<&str> = entries
+        .iter()
+        .filter_map(|entry| entry["conversation_id"].as_str())
+        .collect();
+    assert!(named.len() >= 3, "a call and two turns: {trail}");
+    assert!(named.iter().all(|id| *id == session), "{session}: {trail}");
 }
