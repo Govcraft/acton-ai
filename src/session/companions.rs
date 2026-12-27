@@ -152,8 +152,19 @@ impl Companions {
         }
     }
 
+    /// The instruction files in force now, with nobody asked about any.
+    pub(super) async fn in_force(&self) -> Result<Option<InForce>, String> {
+        in_force(self.instructions.as_ref()).await
+    }
+
+    /// The facts of the project's memory, as the prompt has them.
+    pub(super) fn facts(&self) -> &str {
+        let memory = self.memory.as_ref();
+        memory.map_or("", |(_, told)| told.text.as_str())
+    }
+
     /// The chat's own text, then the instructions, then the facts.
-    fn prompt_with(&self, given: Option<&InForce>) -> Option<String> {
+    pub(super) fn prompt_with(&self, given: Option<&InForce>) -> Option<String> {
         if self.instructions.is_none() && self.memory.is_none() {
             return None;
         }

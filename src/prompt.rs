@@ -709,6 +709,49 @@ pub struct PromptBuilder {
     origin: Origin,
 }
 
+/// What a turn's first request holds besides its messages.
+#[derive(Clone, Debug)]
+pub(crate) struct SentBeside {
+    /// The provider, by its name in the runtime.
+    pub(crate) provider: String,
+    /// The whole system message, today's date included. `None` when there is
+    /// none.
+    pub(crate) system: Option<String>,
+    /// The sampling settings, the provider's own among them.
+    pub(crate) sampling: SamplingParams,
+    /// The most tool rounds the turn may take.
+    pub(crate) max_tool_rounds: usize,
+}
+
+/// What the caller wrote, for a turn that has these `tools`: without the
+/// lines of the default prompt that name a tool the turn doesn't have.
+fn fitted(runtime: &ActonAI, tools: &[ToolSpec], written: &str) -> String {
+    let policy = runtime.tool_policy();
+    let permitted = |name: &str| policy.is_none_or(|policy| policy.permits_name(name));
+    let offered = tools
+        .iter()
+        .map(|tool| &tool.definition)
+        .filter(|tool| permitted(&tool.name));
+    let named = offered.clone().map(|tool| tool.name.as_str());
+    let offered = crate::conversation::DefaultPromptTools {
+        propose_settings: offered
+            .into_iter()
+            .any(crate::config::tool::may_propose_with),
+        ..crate::conversation::DefaultPromptTools::offered(named)
+    };
+    crate::conversation::fit_to_tools(written, offered).into_owned()
+}
+
+/// The system message with `system`, and the date where it is told.
+fn system_message(runtime: &ActonAI, system: Option<&str>, date_in_prompt: bool) -> Option<String> {
+    if !date_in_prompt {
+        return system.map(ToString::to_string);
+    }
+    let now = runtime.now();
+    let note = today::date_note(now, today::local_offset(now));
+    Some(today::with_date(system, &note))
+}
+
 impl PromptBuilder {
     /// Creates a new prompt builder with the given content.
     ///
@@ -748,6 +791,24 @@ impl PromptBuilder {
             add_from: None,
             refused_images: None,
             origin: Origin::default(),
+        }
+    }
+
+    /// What the turn's first request would hold besides its messages, if it
+    /// were sent now.
+    pub(crate) fn sent_beside(&self) -> SentBeside {
+        let provider = self.provider_name.as_deref();
+        let provider = provider.unwrap_or_else(|| self.runtime.default_provider_name());
+        let written = self.system_prompt.as_deref();
+        let system = written.map(|written| fitted(&self.runtime, &self.tools, written));
+        SentBeside {
+            provider: provider.to_string(),
+            system: system_message(&self.runtime, system.as_deref(), self.date_in_prompt),
+            sampling: self
+                .runtime
+                .sampling_sent(provider, self.sampling.as_ref())
+                .unwrap_or_default(),
+            max_tool_rounds: self.max_tool_rounds,
         }
     }
 
@@ -2103,36 +2164,9 @@ impl PromptBuilder {
         // lines about any of them this request does not offer; like the
         // date, that is done to the message and not to what the caller
         // wrote. The same tools give the same text on every turn.
-        let system_prompt = system_prompt.map(|system| {
-            let permitted = |name: &str| {
-                policy
-                    .as_ref()
-                    .is_none_or(|policy| policy.permits_name(name))
-            };
-            let offered = tools
-                .iter()
-                .map(|tool| &tool.definition)
-                .filter(|tool| permitted(&tool.name));
-            let named = offered.clone().map(|tool| tool.name.as_str());
-            let offered = crate::conversation::DefaultPromptTools {
-                propose_settings: offered
-                    .into_iter()
-                    .any(crate::config::tool::may_propose_with),
-                ..crate::conversation::DefaultPromptTools::offered(named)
-            };
-            crate::conversation::fit_to_tools(&system, offered).into_owned()
-        });
-        let mut messages = Vec::new();
-        if date_in_prompt {
-            let now = runtime.now();
-            let note = today::date_note(now, today::local_offset(now));
-            messages.push(Message::system(today::with_date(
-                system_prompt.as_deref(),
-                &note,
-            )));
-        } else if let Some(ref system) = system_prompt {
-            messages.push(Message::system(system));
-        }
+        let system_prompt = system_prompt.map(|written| fitted(&runtime, &tools, &written));
+        let system = system_message(&runtime, system_prompt.as_deref(), date_in_prompt);
+        let mut messages: Vec<Message> = system.into_iter().map(Message::system).collect();
 
         // Use conversation history if provided, otherwise use user_content
         if let Some(history) = conversation_history {

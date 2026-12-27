@@ -1081,6 +1081,11 @@ impl Rules {
         self.running.is_some() || self.saving.is_some() || self.going_back != GoingBack::No
     }
 
+    /// Whether nothing runs, waits or closes.
+    pub(super) fn is_at_rest(&self) -> bool {
+        !self.is_busy() && self.queue.is_empty() && self.closing == Closing::Open
+    }
+
     /// Whether it is open which model a question would go to.
     const fn has_nobody_to_ask(&self) -> bool {
         self.asks_nobody || self.choosing

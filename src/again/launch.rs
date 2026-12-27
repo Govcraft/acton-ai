@@ -16,6 +16,7 @@ use crate::facade::ActonAI;
 use crate::job::rules::live_tools;
 use crate::llm::SamplingParams;
 use crate::policy::{ApprovalDecision, ToolInvocation};
+use crate::providers::ProviderInfo;
 use crate::record::RunRecord;
 use crate::safe_defaults::{refuse_changes, ApprovalInForce, SafeDefaults};
 
@@ -92,8 +93,8 @@ pub(super) struct Launch {
     /// The runtime the runs are made beside.
     pub(super) ai: ActonAI,
     pub(super) how: Arc<RunsConfig>,
-    /// The provider the runs ask.
-    pub(super) provider: String,
+    /// The provider the runs ask, as the plan shows it.
+    pub(super) provider: ProviderInfo,
     pub(super) sent: Sent,
     /// The system prompt when the record holds none.
     pub(super) system: Option<String>,
@@ -239,7 +240,7 @@ impl Launch {
         builder = builder
             .with_safe_defaults(config.clone(), defaults)
             .map_err(|error| error.to_string())?
-            .default_provider(&self.provider)
+            .default_provider(&self.provider.name)
             // What the turn was sent is laid over what the provider was
             // started with.
             .sampling_stays()
@@ -294,7 +295,7 @@ impl Launch {
             let _ = ai.shutdown().await;
             return Err(format!(
                 "the provider {} is not the one in the plan any more",
-                self.provider
+                self.provider.name
             ));
         }
         Ok(Launched {
@@ -305,14 +306,12 @@ impl Launch {
         })
     }
 
-    /// Whether `ai` asks the model that the plan names, where it says.
+    /// Whether `ai` asks what the person was shown in the plan.
     fn asks_as_planned(&self, ai: &ActonAI) -> bool {
-        let of = |ai: &ActonAI| {
-            let mut all = ai.providers().into_iter();
-            all.find(|info| info.name == self.provider)
-                .map(|info| (info.model, info.location))
-        };
-        of(ai) == of(&self.ai)
+        let asks = ai.provider_info(&self.provider.name);
+        asks.is_some_and(|asks| {
+            asks.model == self.provider.model && asks.location == self.provider.location
+        })
     }
 
     /// The configuration of one run: the conversation's, without what acts
