@@ -489,7 +489,26 @@ let left = session.close(CLOSE_LIMIT).await;
 - **Files the tools change** are kept as they were with `keeping_files(&kept)`, where `kept` is a `kept_files::KeptFiles` actor. Its list names each turn as `answer.turn` does. Where files cannot be kept, the chat goes on without.
 - `SessionOpened`, `TurnSaved` and `SessionClosed` are broadcast for other actors.
 
-From the moment a session has a conversation, only the session sends to it. Tool approvals still go to whoever staffs the approval desk.
+From the moment a session has a conversation, only the session sends to it.
+
+**What the chat asks.** While a front end holds the `Presence` that `session.attend()` returns, the chat's questions come to the session. `view.asked_calls` holds the tool calls that wait for a yes, and `AnswerCall` answers one. The first answer counts, whichever front end gives it. When the last `Presence` is dropped, open questions are refused. A chat nobody attends asks whoever staffs the approval desk for the whole runtime.
+
+**Model, effort and temperature.** Send `ChooseForConversation` to change one for this chat, from the next question on. It is saved with the chat. `view.settings` has what the chat uses, with where each value came from.
+
+```rust
+use acton_ai::config::conversation::ConversationChoice;
+use acton_ai::session::choices::{ChoiceMade, ChooseForConversation};
+
+let large = runtime.provider_info("large").expect("it is configured");
+let choice = ChooseForConversation::new(ConversationChoice::provider(&large));
+if let ChoiceMade::Refused(why) = chat.ask(choice).await? {
+    window.say(&why.to_string());
+}
+```
+
+A saved chat can name a provider that the configuration no longer has. When the default provider would send a chat away that never left the person's machine or network, `view.settings.provider` is `OpensOn::AskFirst`, and nothing is sent until they have chosen one.
+
+**Settings the model proposes.** Start a `SettingsTool` with `Asker::of_the_chat()`, install it in the conversation, and pass it to `OpenSession::with_settings_tool`. What the model proposes is then in `view.asked_settings`, and `AnswerSetting` answers it: no, for this chat, or saved as the default. The session makes the change.
 
 ### What a turn's tools returned
 

@@ -277,7 +277,7 @@ pub const WORDS_MAX_CHARS: usize = 4_000;
 
 /// What the person wrote with a no, as everybody else gets it. `None` when
 /// they wrote nothing.
-fn said(words: &str, keys: &Secrets) -> Option<String> {
+pub(crate) fn said(words: &str, keys: &Secrets) -> Option<String> {
     let words = words.trim();
     if words.is_empty() {
         return None;
