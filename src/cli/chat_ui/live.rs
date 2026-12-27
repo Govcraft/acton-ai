@@ -31,14 +31,14 @@ use crate::approval::desk::{Answered, Question};
 use crate::attention::{
     Attention, Happened, Happening, Notice, Presence, Standing, StandingChanged, WorkEnd,
 };
-use crate::case::suggest::{
-    ProposedCheck, SkipSuggestion, Suggest, Suggested, SuggestionErrorKind, SuggestionOutcome,
-    Suggestions,
+use crate::case::suggest::SuggestionErrorKind;
+use crate::case::{
+    CaseError, CaseErrorKind, Cases, CasesConfig, CasesErrorKind, Expect, KeepCheck, KeepWritten,
+    ProposeCheck, ReadCheck, SkipCheck,
 };
-use crate::case::{Expect, Observed};
 use crate::cli::chat_changes::ChatChanges;
 use crate::cli::chat_records::ChatRecords;
-use crate::cli::commands::eval::case::RecordedTurn;
+use crate::cli::commands::eval::case::notes;
 use crate::cli::error::CliError;
 use crate::cli::setup;
 use crate::cli::turn_shelf;
@@ -59,7 +59,7 @@ use crate::shell::{
     self, CommandEnded, CommandPrinted, CommandStarted, Ending, OutputShown, RunCommand, Shell,
     ShellOptions, StopCommand,
 };
-use crate::types::{MessageId, TurnId};
+use crate::types::{CheckId, MessageId, TurnId};
 
 use super::again::{Ear, Report};
 use super::ansi::line_of;
@@ -718,12 +718,17 @@ pub(super) async fn run(
     let ticking =
         Interval::new(TICK).map(|every| screen.send_every(Tick, every, Cadence::FixedDelay));
 
-    // Suggestions are asked of an actor of their own, in a request of
-    // their own. With them off there is nobody to ask.
-    let suggestions = if cases.suggest {
-        Some(Suggestions::start(ai).await)
-    } else {
-        None
+    // Cases are proposed and kept by an actor of their own, from the
+    // records of the chat's turns.
+    let keeper_of_cases = match &records {
+        Some(records) => {
+            let mut how = CasesConfig::new(&cases.dataset);
+            if !cases.suggest {
+                how = how.without_suggestions();
+            }
+            Some(Cases::start(ai, records.handle(), how).await)
+        }
+        None => None,
     };
 
     // The runs of `/again` are made by an actor of their own, from the
@@ -745,7 +750,7 @@ pub(super) async fn run(
         ai,
         cases,
         again: again.as_ref(),
-        suggestions: suggestions.as_ref(),
+        keeper_of_cases: keeper_of_cases.as_ref(),
         screen: &screen,
         shell: &shell,
         files: &files,
@@ -767,7 +772,7 @@ pub(super) async fn run(
     drop(open);
     // A command of the person's that is still running stops with its shell.
     let _ = shell.stop().await;
-    for helper in [&suggestions, &again].into_iter().flatten() {
+    for helper in [&keeper_of_cases, &again].into_iter().flatten() {
         let _ = helper.stop().await;
     }
     let _ = files.stop().await;
@@ -1361,26 +1366,17 @@ struct Chat<'a> {
     /// Who owns what the model was told of the project's memory, when it
     /// can change that memory.
     memory: Option<ActorHandle>,
-    /// The actor that asks the model for suggestions, unless they are off.
-    suggestions: Option<&'a ActorHandle>,
+    /// The actor that keeps turns as cases, when turns are recorded.
+    keeper_of_cases: Option<&'a ActorHandle>,
     /// The actor that runs a turn again, when turns are recorded.
     again: Option<&'a ActorHandle>,
 }
 
-/// A check the model proposed for a turn, waiting for `/case keep`.
-struct Proposed {
-    /// The turn it was proposed for. A later turn makes it stale.
-    turn: String,
-    check: ProposedCheck,
-}
-
 /// What the loop carries from one message to the next.
 struct Carried {
-    /// What `/case` last proposed.
-    proposed: Option<Proposed>,
-    /// The last check proposed or written for a turn, by the turn's id.
-    /// `/again` holds its runs to it.
-    check: Option<(String, serde_json::Value)>,
+    /// What `/case` last proposed, and for which turn. `/case keep` means
+    /// the last turn, so a later turn makes it stale.
+    proposed: Option<(TurnId, CheckId)>,
     /// Runs `/again` has described and not started. `/again go` starts
     /// them.
     again: Option<RunPlan>,
@@ -1392,6 +1388,25 @@ struct Carried {
     agents: Option<AgentsDesk>,
 }
 
+/// A check as a person writes it.
+fn as_json(expect: &Expect) -> String {
+    serde_json::to_string(expect).unwrap_or_default()
+}
+
+/// Why `/case` kept nothing.
+fn not_kept(why: &CasesErrorKind) -> String {
+    match why {
+        CasesErrorKind::NoCase(why) => format!("The last turn makes no case: {why}."),
+        CasesErrorKind::BadCheck(
+            why @ CaseError {
+                kind: CaseErrorKind::NotChecks { .. },
+                ..
+            },
+        ) => format!("The case was not kept: the case is not one `eval` can run: {why}"),
+        why => format!("The case was not kept: {why}"),
+    }
+}
+
 impl Chat<'_> {
     async fn run(
         &self,
@@ -1401,7 +1416,6 @@ impl Chat<'_> {
         let mut last_message: Option<String> = None;
         let mut carried = Carried {
             proposed: None,
-            check: None,
             again: None,
             saved: saved_so_far(self.conv, &self.persist),
             receipt: None,
@@ -1956,15 +1970,7 @@ impl Chat<'_> {
                 }
             },
         };
-        let check = carried
-            .check
-            .as_ref()
-            .filter(|(checked, _)| *checked == last.turn.to_string())
-            .map(|(_, expect)| expect);
-        let expect = match check.map(Expect::from_json).transpose() {
-            Ok(expect) => expect,
-            Err(why) => return vec![refused(format!("This turn cannot be run again: {why}"))],
-        };
+        let expect = self.check_of(records, &last.turn).await;
 
         // A check changed since the runs were described is the one meant.
         let described = go.is_some();
@@ -1978,7 +1984,7 @@ impl Chat<'_> {
                     .and_then(|desk| desk.config.cli.as_ref()?.default_system_prompt.clone())
                     .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string());
                 let asked = PlanRuns::new(
-                    self.conv.id().clone(),
+                    records.conversation().clone(),
                     last.turn,
                     last.record,
                     records.workspace(),
@@ -2001,7 +2007,7 @@ impl Chat<'_> {
                 }
             }
         };
-        let brief = super::again::brief(&plan, check.map(ToString::to_string).as_deref());
+        let brief = super::again::brief(&plan, plan.expect.as_ref().map(as_json).as_deref());
         if !described && !plan.needs_yes.is_empty() {
             carried.again = Some(plan);
             return brief;
@@ -2127,92 +2133,78 @@ impl Chat<'_> {
         carried: &mut Carried,
         leaving: &mut bool,
     ) -> Vec<Line> {
-        let Some(records) = &self.records else {
+        let (Some(records), Some(cases)) = (&self.records, self.keeper_of_cases) else {
             return vec![Line::dim(
                 "  A case is made from a turn's record, and turns are not recorded: \
                  record_chat is off under [cli] in your config.",
             )];
         };
-        let Some(StoredRecord { record, .. }) = records.last().await else {
+        let Some(StoredRecord { turn, .. }) = records.last().await else {
             return vec![Line::dim(
                 "  No turn of this conversation is on record yet.",
             )];
         };
-        let turn = match RecordedTurn::of(record) {
-            Ok(turn) => turn,
-            Err(why) => {
-                return vec![refused(format!(
-                    "The turn's record could not be read: {why}"
-                ))]
-            }
-        };
-        // Said before anything is asked of the model for it.
-        if let Some(why) = turn.no_case() {
-            return vec![refused(format!("The last turn makes no case: {why}."))];
-        }
+        let proposed = carried
+            .proposed
+            .as_ref()
+            .filter(|(proposed_for, _)| *proposed_for == turn)
+            .map(|(_, check)| check.clone());
 
-        match rest {
-            "" => self.propose(turn, heard, carried, leaving).await,
-            "keep" => match carried.proposed.take() {
-                Some(proposed) if proposed.turn == turn.id() => {
-                    let ProposedCheck { id, expect, .. } = proposed.check;
-                    match serde_json::to_value(expect) {
-                        Ok(expect) => self.keep(turn, id, expect).await.1,
-                        Err(error) => vec![refused(error.to_string())],
-                    }
-                }
-                _ => vec![Line::dim(
+        let kept = match (rest, proposed) {
+            ("", _) => {
+                let ask = ProposeCheck::for_turn(records.conversation().clone(), turn);
+                return self.propose(cases, ask, heard, carried, leaving).await;
+            }
+            ("keep", Some(check)) => cases.ask(KeepCheck::new(check)).await,
+            ("keep", None) => {
+                return vec![Line::dim(
                     "  Nothing is proposed for the last turn. /case asks the model for a check.",
-                )],
-            },
-            written => match serde_json::from_str::<serde_json::Value>(written) {
+                )]
+            }
+            (written, _) => match serde_json::from_str::<serde_json::Value>(written) {
                 Ok(expect) if expect.is_object() => {
-                    // A name the model proposed for this turn is kept.
-                    let id = carried
-                        .proposed
-                        .take()
-                        .filter(|proposed| proposed.turn == turn.id())
-                        .and_then(|proposed| proposed.check.id);
-                    // `/again` holds its runs to a check only once it is
-                    // kept.
-                    let checked = (turn.id().to_string(), expect.clone());
-                    let (kept, lines) = self.keep(turn, id, expect).await;
-                    if kept {
-                        carried.check = Some(checked);
-                    }
-                    lines
+                    let of = records.conversation().clone();
+                    let keep = KeepWritten::for_turn(of, turn, expect);
+                    cases.ask(keep).await
                 }
-                _ => vec![refused(
-                    "After /case comes nothing, keep, or the checks as JSON, such as \
-                     /case {\"contains\": \"5 days\"}"
-                        .to_string(),
-                )],
+                _ => {
+                    return vec![refused(
+                        "After /case comes nothing, keep, or the checks as JSON, such as \
+                         /case {\"contains\": \"5 days\"}"
+                            .to_string(),
+                    )]
+                }
             },
+        };
+        match kept.map(|kept| kept.result) {
+            Ok(Ok(kept)) => {
+                carried.proposed = None;
+                notes(Some((&kept.dataset, &kept.case)), &kept.made)
+                    .into_iter()
+                    .map(|note| Line::dim(format!("  {note}")))
+                    .collect()
+            }
+            Ok(Err(why)) => vec![refused(not_kept(&why.kind))],
+            Err(why) => vec![refused(format!("The case was not kept: {why}"))],
         }
     }
 
-    /// Asks the model what a case made from `turn` should check, and shows
-    /// what it proposed. Esc or Ctrl+C skips the wait.
+    /// Has the model propose what a case should check, and shows it. Esc or Ctrl+C skips the wait.
     async fn propose(
         &self,
-        turn: RecordedTurn,
+        cases: &ActorHandle,
+        ask: ProposeCheck,
         heard: &mut mpsc::Receiver<Signal>,
         carried: &mut Carried,
         leaving: &mut bool,
     ) -> Vec<Line> {
         let own_check = "  Write the check yourself: /case {\"contains\": \"…\"}";
-        let Some(suggestions) = self.suggestions else {
+        if !self.cases.suggest {
             return vec![
                 Line::dim("  Suggestions are off (suggestions under [cli] in your config)."),
                 Line::dim(own_check),
             ];
-        };
-        // The model that answered the turn is the one asked about it, while
-        // this chat still has that provider.
-        let suggest = match Suggest::of(self.conv.id().clone(), turn.record()) {
-            Ok(suggest) => suggest,
-            Err(why) => return vec![refused(format!("This turn cannot be a case: {why}"))],
-        };
+        }
         self.say(vec![Line::dim(
             "  Asking the model what a right answer must pass. Ctrl+C skips.",
         )])
@@ -2220,33 +2212,45 @@ impl Chat<'_> {
 
         // From here Ctrl+C stops the asking, and does not leave the chat.
         self.screen.send(Working).await;
-        let id = suggest.turn.clone();
-        let asking = suggestions.ask(suggest);
+        let conversation = ask.conversation.clone();
+        let asking = cases.ask(ask);
         tokio::pin!(asking);
         let mut skipped = false;
-        let suggested = loop {
+        let proposed = loop {
             tokio::select! {
-                suggested = &mut asking => break suggested,
+                proposed = &mut asking => break proposed,
                 // The actor answers once the request has stopped.
-                signal = heard.recv(), if !skipped => match signal {
-                    Some(Signal::Interrupt) => {
-                        suggestions.send(SkipSuggestion::new(id.clone())).await;
-                        skipped = true;
+                signal = heard.recv(), if !skipped => {
+                    match signal {
+                        Some(Signal::Interrupt) => {}
+                        Some(Signal::Quit) | None => *leaving = true,
+                        // The screen holds messages back until the loop is
+                        // ready, so none is lost here.
+                        Some(Signal::Submit(_)) => continue,
                     }
-                    Some(Signal::Quit) | None => {
-                        *leaving = true;
-                        suggestions.send(SkipSuggestion::new(id.clone())).await;
-                        skipped = true;
-                    }
-                    // The screen holds messages back until the loop is
-                    // ready, so none is lost here.
-                    Some(Signal::Submit(_)) => {}
+                    skipped = true;
+                    cases.send(SkipCheck::new(conversation.clone())).await;
                 },
             }
         };
 
-        let Suggested { outcome, usage, .. } = match suggested {
-            Ok(suggested) => suggested,
+        let proposal = match proposed.map(|proposed| proposed.result) {
+            Ok(Ok(proposal)) => proposal,
+            Ok(Err(why)) => {
+                let said = match why.kind {
+                    CasesErrorKind::Skipped => Line::dim("  Skipped."),
+                    kind @ CasesErrorKind::NoCase(_) => return vec![refused(not_kept(&kind))],
+                    CasesErrorKind::NoCheck(error) => refused(match error.kind {
+                        // A check `eval` cannot read is not offered.
+                        SuggestionErrorKind::NotChecks { why } => {
+                            format!("The model proposed a check eval does not know: {why}")
+                        }
+                        kind => format!("The model proposed no check: {kind}"),
+                    }),
+                    kind => refused(format!("The model was not asked: {kind}")),
+                };
+                return vec![said, Line::dim(own_check)];
+            }
             Err(error) => {
                 return vec![
                     refused(format!("The suggestion was lost: {error}")),
@@ -2254,50 +2258,25 @@ impl Chat<'_> {
                 ];
             }
         };
-        let check = match outcome {
-            SuggestionOutcome::Check(check) => check,
-            SuggestionOutcome::Skipped => {
-                return vec![Line::dim("  Skipped."), Line::dim(own_check)]
-            }
-            SuggestionOutcome::Failed(error) => {
-                return vec![
-                    refused(match error.kind {
-                        // A check `eval` cannot read is not offered.
-                        SuggestionErrorKind::NotChecks { why } => {
-                            format!("The model proposed a check eval does not know: {why}")
-                        }
-                        kind => format!("The model proposed no check: {kind}"),
-                    }),
-                    Line::dim(own_check),
-                ];
-            }
-        };
 
-        let expect = match serde_json::to_value(&check.expect) {
-            Ok(expect) => expect,
-            Err(error) => return vec![refused(error.to_string())],
-        };
         let mut lines = vec![
-            Line::dim("    case     ").with(
-                Tone::Plain,
-                check.id.clone().unwrap_or_else(|| turn.id().to_string()),
-            ),
-            Line::dim("    check    ").with(Tone::Plain, expect.to_string()),
+            Line::dim("    case     ").with(Tone::Plain, proposal.name),
+            Line::dim("    check    ").with(Tone::Plain, as_json(&proposal.expect)),
         ];
-        let failures = check.expect.failures(&Observed::of(turn.record()));
-        if failures.is_empty() {
+        if proposal.failures.is_empty() {
             lines.push(Line::dim("             this turn's answer passes it"));
         } else {
             lines.push(Line::dim("             this turn's answer fails it:"));
             lines.extend(
-                failures
+                proposal
+                    .failures
                     .iter()
                     .map(|failure| Line::dim(format!("             {failure}"))),
             );
         }
         lines.push(Line::dim(format!(
             "    asked    {} · counted in what you have spent",
-            super::receipt::tokens(&usage)
+            super::receipt::tokens(&proposal.usage)
         )));
         lines.push(
             Line::dim("  Keep it with ")
@@ -2307,40 +2286,20 @@ impl Chat<'_> {
                     ", or write your own: /case {\"contains\": \"…\"}",
                 ),
         );
-        carried.check = Some((turn.id().to_string(), expect));
-        carried.proposed = Some(Proposed {
-            turn: turn.id().to_string(),
-            check,
-        });
+        carried.proposed = Some((proposal.turn, proposal.check));
         lines
     }
 
-    /// Adds `turn` to the dataset as a case that makes the checks in
-    /// `expect`.
-    async fn keep(
-        &self,
-        turn: RecordedTurn,
-        id: Option<String>,
-        expect: serde_json::Value,
-    ) -> (bool, Vec<Line>) {
-        let dataset = self.cases.dataset.clone();
-        let secrets = self.ai.secrets().await;
-        let id = id.filter(|id| !id.is_empty());
-        let kept =
-            on_a_blocking_thread(move || turn.keep(id.as_deref(), &expect, &dataset, secrets))
-                .await;
-        match kept {
-            Ok(notes) => (
-                true,
-                notes
-                    .into_iter()
-                    .map(|note| Line::dim(format!("  {note}")))
-                    .collect(),
-            ),
-            Err(why) => (
-                false,
-                vec![refused(format!("The case was not kept: {why}"))],
-            ),
+    /// The check `/again` holds the runs of `turn` to: the one proposed or
+    /// kept for it last.
+    async fn check_of(&self, records: &ChatRecords, turn: &TurnId) -> Option<Expect> {
+        let asked = ReadCheck::new(records.conversation().clone(), turn.clone());
+        match self.keeper_of_cases?.ask(asked).await {
+            Ok(read) => read.expect,
+            Err(error) => {
+                tracing::warn!(%error, "the turn's check could not be read");
+                None
+            }
         }
     }
 
@@ -2550,16 +2509,6 @@ fn refused(why: String) -> Line {
     Line::plain("  ")
         .with(Tone::Bad, "✗ ")
         .with(Tone::Plain, why)
-}
-
-/// Runs work that reads or writes files off the chat's task. A task that
-/// is lost reports as a failure of the work.
-async fn on_a_blocking_thread<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Result<T, String> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .unwrap_or_else(|error| Err(error.to_string()))
 }
 
 /// The room a command's output has on the screen, in columns and rows: the

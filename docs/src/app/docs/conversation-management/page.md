@@ -1199,6 +1199,31 @@ if let SuggestionOutcome::Check(check) = suggested.outcome {
 - **To stop one,** send `SkipSuggestion::new(turn)`. Its asker is answered with `Skipped`.
 - **A proposal is only that.** Hold it against the turn's own answer with `Expect::failures`, and let the person decide.
 
+### Letting an actor keep the steps
+
+A front end usually wants all of it: propose a check for the last turn, show it, keep it or take the person's own. `Cases` is the actor that does the steps, for every conversation of the runtime. It reads the turns from [`TurnRecords`](#recording-every-turn).
+
+```rust
+use acton_ai::case::{Cases, CasesConfig, KeepCheck, KeepWritten, ProposeCheck};
+
+let cases = Cases::start(&runtime, &records, CasesConfig::new("cases.jsonl")).await;
+
+let proposal = cases.ask(ProposeCheck::for_last(conversation)).await?.result?;
+// Show `proposal.name`, `proposal.expect` and `proposal.failures`.
+
+let kept = cases.ask(KeepCheck::new(proposal.check)).await?.result?;
+// Or with the person's own check:
+let expect = json!({ "contains": "5 days" });
+let kept = cases.ask(KeepWritten::for_last(conversation, expect)).await?.result?;
+```
+
+- **A proposal has an ID,** `proposal.check`, and names its turn. It stays open while the conversation goes on, until it is kept, a newer one is asked for in the same conversation, or the session is deleted. When the dataset cannot be written it stays open too.
+- **`SkipCheck`** stops asking the model. Whoever waits is answered with `CasesErrorKind::Skipped`.
+- **A turn that makes no case** is refused before a model is asked. `CasesConfig::without_suggestions` asks none at all.
+- **One dataset or several:** `KeepCheck::in_dataset` and `KeepWritten::in_dataset` name another file than the one it was started with. Cases are added one after the other, so two at once don't take the same name.
+- **Keys** the runtime knows are looked for just before the case is written, and never reach the file.
+- **`ReadCheck`** gives the check proposed or kept last for a turn, to hold more runs of it to.
+
 ## Running a turn again
 
 One answer is an anecdote. `RunsAgain` is an actor that runs a recorded turn several more times beside its conversation and says how often it went the same way. It decides what may run and what needs a yes. Your front end shows the plan, asks its person and starts it.
