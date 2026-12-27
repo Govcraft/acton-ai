@@ -15,7 +15,7 @@ use super::asked::{AskedCall, SettingAnswer};
 use super::choices::ChatSettings;
 use super::note::{AnsweredBy, Consent, Ending, Receipt, Returned, Tool};
 use super::row::{sources, Added, Answer, Command, Question, Row, RowId, What};
-use super::view::{Retry, RunningCommand, RunningTurn, Step, Unsaved, View};
+use super::view::{Retry, RunningCommand, RunningTurn, Step, Unsaved, View, Without};
 use crate::approval::desk::{Answer as Answers, DecidedBy};
 use crate::clock::EventTime;
 use crate::config::tool::ProposeSetting;
@@ -117,6 +117,17 @@ pub enum Event {
         name: String,
         /// What it was called with.
         arguments: Value,
+    },
+    /// The turn's question goes to the model now, with what the chat's
+    /// companions had for it.
+    Prepared {
+        /// The turn.
+        turn: TurnId,
+        /// What changed in the project's memory, as the model is told it. It
+        /// becomes a row before the question, where the history has it too.
+        memory: Option<Arc<str>>,
+        /// What it goes without.
+        without: Vec<Without>,
     },
     /// A tool returned, failed, or was refused.
     ToolEnded {
@@ -368,6 +379,7 @@ pub struct Rules {
     questions_only: bool,
     asked: Vec<AskedCall>,
     proposed: Vec<ProposeSetting>,
+    went_without: Arc<[Without]>,
     unsaved: Unsaved,
     /// The first of the unsaved, while the store is asked to keep it.
     saving: Option<RowId>,
@@ -603,6 +615,7 @@ impl Rules {
             queue: self.queue.clone(),
             asked_calls: Arc::from(self.asked.as_slice()),
             asked_settings: Arc::from(self.proposed.as_slice()),
+            went_without: Arc::clone(&self.went_without),
             unsaved: self.unsaved.clone(),
             settings: ChatSettings::default(),
             closing: self.closing != Closing::Open,
@@ -705,6 +718,16 @@ impl Rules {
                     if let Some(why) = refused {
                         *tool = tool.clone().refused(why);
                     }
+                }
+            }
+            Event::Prepared {
+                turn,
+                memory,
+                without,
+            } => {
+                if self.live(&turn).is_some() {
+                    self.went_without = Arc::from(without);
+                    self.told_of_memory(memory);
                 }
             }
             Event::CallAsked(asked) => self.call_asked(asked),
@@ -1035,6 +1058,16 @@ impl Rules {
         }
         self.closing = Closing::Done;
         Some(Effect::Close)
+    }
+
+    /// Puts what the model hears of memory before the last question.
+    fn told_of_memory(&mut self, changes: Option<Arc<str>>) {
+        let Some(changes) = changes else { return };
+        let mut rows = self.rows.to_vec();
+        let question = |row: &Row| matches!(row.what, What::Question(_));
+        let at = rows.iter().rposition(question).unwrap_or(rows.len());
+        rows.insert(at, Row::new(What::MemoryChanged(changes)));
+        self.rows = Arc::from(rows);
     }
 
     fn push(&mut self, row: Row) {
