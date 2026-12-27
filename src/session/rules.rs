@@ -1413,7 +1413,8 @@ impl Rules {
     /// Makes the other try that waits, or sends the next message that does,
     /// if nothing runs and it may go.
     fn go_on(&mut self, at: EventTime) -> Vec<Effect> {
-        if !self.queue.is_paused() && !self.has_nobody_to_ask() {
+        if !self.queue.is_paused() && !self.choosing {
+            // With no model to ask it comes to nothing.
             if let Some(row) = self.tries_again.take() {
                 let again = self.retried(row, at);
                 if !again.is_empty() {

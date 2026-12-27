@@ -472,6 +472,20 @@ fn another_try_that_waits_stays_through_a_pause() {
 }
 
 #[test]
+fn another_try_does_not_wait_for_a_model_to_be_picked() {
+    let (mut rules, row) = while_saving(Outcome::failed("no server"));
+    let may_ask = |may_ask| Event::MayAsk { may_ask, at: at(9) };
+    rules.apply(may_ask(false));
+    rules.apply(try_again());
+
+    assert_eq!(saved(&mut rules, row), []);
+
+    // Nothing is about to begin, now or once there is a model.
+    assert_eq!(rules.apply(may_ask(true)), []);
+    assert_eq!(rules.apply(Event::GoBackRequested), [Effect::GoBack]);
+}
+
+#[test]
 fn a_held_message_sent_while_the_store_is_at_work_goes_after_it() {
     let mut rules = Rules::default();
     let (turn, ..) = asked(&submit(&mut rules, "one").1);
