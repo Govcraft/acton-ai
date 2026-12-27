@@ -11,6 +11,7 @@ use crate::messages::{
     UsageReport,
 };
 use crate::prompt::RequestRefused;
+use crate::remedy::{ModelUnfit, Remedy};
 use crate::types::CorrelationId;
 use acton_llm::breaker::{next_state, phase, BreakerPhase, BreakerState};
 use acton_llm::{
@@ -35,6 +36,11 @@ pub struct InitLLMProvider {
     /// vendor — usage reports are keyed by it so a runtime with two Anthropic
     /// providers can tell them apart.
     pub name: String,
+    /// The entry of the configuration it is reached through: another
+    /// provider's name for one of that entry's further models, and its own
+    /// name for any other. What a person can do about a failure is said of
+    /// this one, since the key and the sign-in are kept there.
+    pub service: String,
     /// Provider configuration
     pub config: ProviderConfig,
     /// The client to send requests through, when the application supplies
@@ -51,11 +57,20 @@ impl InitLLMProvider {
     /// describes.
     #[must_use]
     pub fn new(name: impl Into<String>, config: ProviderConfig) -> Self {
+        let name = name.into();
         Self {
-            name: name.into(),
+            service: name.clone(),
+            name,
             config,
             client: None,
         }
+    }
+
+    /// Says which entry of the configuration this is a further model of.
+    #[must_use]
+    pub fn with_service(mut self, service: impl Into<String>) -> Self {
+        self.service = service.into();
+        self
     }
 
     /// Has the provider send its requests through this client.
@@ -298,6 +313,9 @@ pub struct LLMProvider {
     /// The configured name this provider answers to, used to key usage
     /// reports. Empty until [`InitLLMProvider`] lands.
     pub name: String,
+    /// The configuration's entry it is reached through; see
+    /// [`InitLLMProvider::service`].
+    service: String,
     /// Configuration
     pub config: Option<ProviderConfig>,
     /// The LLM client (trait object for provider abstraction)
@@ -397,7 +415,7 @@ impl LLMProvider {
         name: impl Into<String>,
         config: ProviderConfig,
     ) -> ActorHandle {
-        Self::spawn_inner(runtime, name.into(), config, None).await
+        Self::spawn_as(runtime, InitLLMProvider::new(name, config)).await
     }
 
     /// Spawns the LLM Provider actor around a client the application
@@ -425,15 +443,12 @@ impl LLMProvider {
         config: ProviderConfig,
         client: Arc<dyn LLMClient>,
     ) -> ActorHandle {
-        Self::spawn_inner(runtime, name.into(), config, Some(client)).await
+        let init = InitLLMProvider::new(name, config).with_client(client);
+        Self::spawn_as(runtime, init).await
     }
 
-    async fn spawn_inner(
-        runtime: &mut ActorRuntime,
-        name: String,
-        config: ProviderConfig,
-        client: Option<Arc<dyn LLMClient>>,
-    ) -> ActorHandle {
+    /// Spawns the LLM Provider actor and starts it with `init`.
+    pub(crate) async fn spawn_as(runtime: &mut ActorRuntime, init: InitLLMProvider) -> ActorHandle {
         let mut builder = runtime.new_actor_with_name::<LLMProvider>("llm_provider".to_string());
 
         // Set up lifecycle hooks
@@ -467,13 +482,7 @@ impl LLMProvider {
         let handle = builder.start().await;
 
         // Initialize with config
-        handle
-            .send(InitLLMProvider {
-                name,
-                config,
-                client,
-            })
-            .await;
+        handle.send(init).await;
 
         handle
     }
@@ -521,6 +530,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
     builder.mutate_on::<InitLLMProvider>(|actor, envelope| {
         let config = envelope.message().config.clone();
         let name = envelope.message().name.clone();
+        actor.model.service.clone_from(&envelope.message().service);
 
         let supplied = envelope.message().client.clone();
 
@@ -728,6 +738,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                 .unwrap_or_default();
             // An open circuit or a full queue: the caller is told which.
             let told = failure_reason(error, &model);
+            let remedy = remedy(error, &actor.model.service, &model);
             let rate_limit = error.retry_after().map(|retry_after| {
                 (
                     actor
@@ -766,6 +777,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                         // refused identically.
                         transient_error: None,
                         failure_reason: told,
+                        remedy,
                         sign_in_required: false,
                         user_after_tools_refused: false,
                         request_refused: None,
@@ -942,8 +954,10 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         // of retries on top would just extend the same rate limit.
         let broker = actor.broker().clone();
         let model = configured_model(actor);
+        let limited = LLMError::rate_limited(Duration::ZERO);
         let end = LLMStreamEnd {
-            failure_reason: failure_reason(&LLMError::rate_limited(Duration::ZERO), &model),
+            failure_reason: failure_reason(&limited, &model),
+            remedy: remedy(&limited, &actor.model.service, &model),
             ..failed_round(request.correlation_id, model)
         };
         Reply::pending(async move {
@@ -1339,6 +1353,7 @@ fn dispatch_request(
         dispatch,
         provider_name: client.provider_name().to_string(),
         configured_name: actor.model.name.clone(),
+        service: actor.model.service.clone(),
         model,
         client,
         broker: actor.broker().clone(),
@@ -1610,6 +1625,9 @@ struct DispatchContext {
     /// The runtime-configured name this provider is registered under. Usage
     /// reports are keyed by this, never by the vendor.
     configured_name: String,
+    /// The configuration's entry this provider is reached through. What a
+    /// person can do about a failure names it.
+    service: String,
     /// The model serving **this dispatch**, which is the fallback model when
     /// the provider degraded. Carried on usage reports and on the round's
     /// terminal event, so what gets billed and what gets charted are the same
@@ -1759,6 +1777,7 @@ fn failed_round(correlation_id: CorrelationId, model: String) -> LLMStreamEnd {
         model,
         transient_error: None,
         failure_reason: None,
+        remedy: None,
         sign_in_required: false,
         user_after_tools_refused: false,
         request_refused: None,
@@ -1908,21 +1927,10 @@ fn failure_reason(error: &LLMError, model: &str) -> Option<String> {
     const REPLY_TOO_LARGE: &str = "the reply the model was asked for is longer than it can \
         give; lower `max_tokens` on the provider";
 
-    // What the server said, for a refusal that may be about size. A server's
-    // own failure is not one, whatever its words.
-    let refusal = match &error.kind {
-        Kind::InvalidRequest { reason } => Some(reason.as_str()),
-        Kind::ApiError {
-            status_code,
-            message,
-            ..
-        } if *status_code < 500 => Some(message.as_str()),
-        _ => None,
-    };
-    match refusal.map(size_named) {
-        Some(Size::Request) => return Some(TOO_LARGE.to_string()),
-        Some(Size::Reply) => return Some(REPLY_TOO_LARGE.to_string()),
-        Some(Size::Neither) | None => {}
+    match refused_size(error) {
+        Size::Request => return Some(TOO_LARGE.to_string()),
+        Size::Reply => return Some(REPLY_TOO_LARGE.to_string()),
+        Size::Neither => {}
     }
 
     if request_refusal(error) == Some(RequestRefused::TakesNoImages) {
@@ -2015,6 +2023,115 @@ impl DispatchContext {
             .flatten()
             .or_else(|| failure_reason(error, &self.model))
     }
+
+    /// What a person can do about this request's failure.
+    fn remedy(&self, error: &LLMError) -> Option<Remedy> {
+        if self.asks_for_reasoning_field && reasoning_refused(error, self.reasoning_field).is_some()
+        {
+            // The way out is a setting or a new chat, and the words say
+            // which.
+            return None;
+        }
+        remedy(error, &self.service, &self.model)
+    }
+}
+
+/// What a person can do about a failed request to `provider`, which is
+/// configured with `model`. It goes with the words of [`failure_reason`].
+///
+/// A wrong step is worse than none, so a step is named only where the kind,
+/// the status or the code of the failure settles it. The server's words
+/// count where nothing else tells, and then only words that leave no doubt.
+fn remedy(error: &LLMError, provider: &str, model: &str) -> Option<Remedy> {
+    use acton_llm::LLMErrorKind as Kind;
+
+    let provider = || provider.to_string();
+    let unfit = |because| Remedy::PickModel {
+        provider: provider(),
+        model: model.to_string(),
+        because,
+    };
+    let check = || Remedy::CheckProvider {
+        provider: provider(),
+    };
+    let again = |after| Remedy::TryAgain { after };
+
+    if request_refusal(error) == Some(RequestRefused::TakesNoImages) {
+        return Some(unfit(ModelUnfit::TakesNoImages));
+    }
+
+    match &error.kind {
+        Kind::AuthenticationFailed { .. } => Some(Remedy::AddKey {
+            provider: provider(),
+        }),
+        Kind::QuotaExhausted { .. } => Some(Remedy::AddCredit {
+            provider: provider(),
+        }),
+        Kind::PlanLimitReached { .. } => Some(Remedy::WaitForPlan {
+            provider: provider(),
+            after: None,
+        }),
+        Kind::PlanNotEligible { .. } => Some(Remedy::SetUpProvider),
+        Kind::SignInRequired { .. } => Some(Remedy::SignIn {
+            provider: provider(),
+        }),
+        Kind::ConnectionFailed { .. } | Kind::InvalidConfig { .. } => Some(check()),
+        Kind::RateLimited { retry_after } => Some(again(Some(*retry_after))),
+        Kind::CircuitOpen { remaining, .. } => Some(again(Some(*remaining))),
+        Kind::Network { .. } | Kind::Timeout { .. } | Kind::ModelOverloaded { .. } => {
+            Some(again(None))
+        }
+        // A connection that was lost, unless the server said what failed.
+        Kind::StreamError { message } => (!message.contains("(code: ")
+            || message.contains("(code: server_error)"))
+        .then(|| again(None)),
+        Kind::InvalidRequest { reason } => match size_named(reason) {
+            Size::Request if names_the_context(reason) => Some(Remedy::Shorten),
+            Size::Reply => Some(check()),
+            _ => None,
+        },
+        Kind::ApiError {
+            status_code,
+            message,
+            error_type,
+        } => {
+            let code = error_type.as_deref();
+            let names_the_model = !model.is_empty() && message.contains(model);
+            match status_code {
+                401 => Some(Remedy::AddKey {
+                    provider: provider(),
+                }),
+                402 => Some(Remedy::AddCredit {
+                    provider: provider(),
+                }),
+                _ if matches!(
+                    code,
+                    Some("context_length_exceeded" | "exceed_context_size_error")
+                ) =>
+                {
+                    Some(Remedy::Shorten)
+                }
+                413 => Some(Remedy::Shorten),
+                404 if code == Some("model_not_found") || names_the_model => {
+                    Some(unfit(ModelUnfit::NotFound))
+                }
+                403 if code == Some("model_not_found") || names_the_model => {
+                    Some(unfit(ModelUnfit::NotAllowed))
+                }
+                408 | 429 | 500 | 502 | 503 | 504 | 529 => Some(again(None)),
+                400 | 422 if names_the_context(message) => Some(Remedy::Shorten),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether a refusal speaks of the model's context window, and not only of
+/// something that is too large.
+fn names_the_context(said: &str) -> bool {
+    let said = said.to_ascii_lowercase();
+    CONTEXT_WORDS.iter().any(|words| said.contains(words))
 }
 
 /// What to tell the caller when a provider refused a request over the
@@ -2099,6 +2216,22 @@ fn reasoning_field_named(said: &str) -> Option<ReasoningField> {
     None
 }
 
+/// Which size a failure is about: what the server said, where it refused
+/// the request. A server's own failure is not one, whatever its words.
+fn refused_size(error: &LLMError) -> Size {
+    use acton_llm::LLMErrorKind as Kind;
+
+    match &error.kind {
+        Kind::InvalidRequest { reason } => size_named(reason),
+        Kind::ApiError {
+            status_code,
+            message,
+            ..
+        } if *status_code < 500 => size_named(message),
+        _ => Size::Neither,
+    }
+}
+
 /// Which size a server's refusal is about, if any.
 #[derive(Debug, PartialEq, Eq)]
 enum Size {
@@ -2108,6 +2241,20 @@ enum Size {
     Reply,
     Neither,
 }
+
+/// How servers say that a conversation does not fit the model's context
+/// window: OpenAI, Anthropic, llama.cpp, vLLM and Ollama.
+const CONTEXT_WORDS: [&str; 9] = [
+    "context length",
+    "context_length",
+    "context window",
+    "context size",
+    "maximum context",
+    "too many tokens",
+    "prompt is too long",
+    "input is too long",
+    "reduce the length",
+];
 
 /// Reads a server's refusal for the few ways servers say that something is
 /// too large. They agree on no code for it.
@@ -2119,17 +2266,7 @@ enum Size {
 fn size_named(said: &str) -> Size {
     let said = said.to_ascii_lowercase();
     let says = |ways: &[&str]| ways.iter().any(|way| said.contains(way));
-    if says(&[
-        "context length",
-        "context_length",
-        "context window",
-        "context size",
-        "maximum context",
-        "too many tokens",
-        "prompt is too long",
-        "input is too long",
-        "reduce the length",
-    ]) {
+    if says(&CONTEXT_WORDS) {
         return Size::Request;
     }
     let too_much = says(&[
@@ -2221,6 +2358,7 @@ async fn process_streaming_request(
             let mut transient_error: Option<String> = None;
             // What the caller may be told about a failure, if anything.
             let mut told: Option<String> = None;
+            let mut remedy = None;
             let mut sign_in_required = false;
             let mut user_after_tools_refused = false;
             let mut request_refused = None;
@@ -2368,6 +2506,7 @@ async fn process_streaming_request(
                             || crate::llm::describes_model_tool_fault(&reason))
                         .then_some(reason);
                         told = ctx.failure_reason(&e);
+                        remedy = ctx.remedy(&e);
                         sign_in_required = needs_sign_in(&e);
                         user_after_tools_refused = wants_roles_in_turn(&e);
                         request_refused = request_refusal(&e);
@@ -2431,6 +2570,7 @@ async fn process_streaming_request(
                     model: ctx.model.clone(),
                     transient_error,
                     failure_reason: told,
+                    remedy,
                     sign_in_required,
                     user_after_tools_refused,
                     request_refused,
@@ -2494,6 +2634,7 @@ async fn process_streaming_request(
                 broker
                     .broadcast(LLMStreamEnd {
                         failure_reason: ctx.failure_reason(&e),
+                        remedy: ctx.remedy(&e),
                         sign_in_required: needs_sign_in(&e),
                         user_after_tools_refused: wants_roles_in_turn(&e),
                         request_refused: request_refusal(&e),
@@ -2586,6 +2727,7 @@ async fn process_non_streaming_request(
                     model: ctx.model.clone(),
                     transient_error: told.clone(),
                     failure_reason: told,
+                    remedy: None,
                     sign_in_required: false,
                     user_after_tools_refused: false,
                     request_refused: None,
@@ -2616,6 +2758,7 @@ async fn process_non_streaming_request(
                 broker
                     .broadcast(LLMStreamEnd {
                         failure_reason: ctx.failure_reason(&e),
+                        remedy: ctx.remedy(&e),
                         sign_in_required: needs_sign_in(&e),
                         user_after_tools_refused: wants_roles_in_turn(&e),
                         request_refused: request_refusal(&e),
@@ -2973,6 +3116,64 @@ mod tests {
         )
         .expect("a reason");
         assert!(told.contains("(HTTP 500)"), "{told}");
+    }
+
+    #[test]
+    fn each_failure_a_person_can_do_something_about_says_what() {
+        let provider = || "main".to_string();
+        let again = |seconds: Option<u64>| Remedy::TryAgain {
+            after: seconds.map(Duration::from_secs),
+        };
+        let check = Remedy::CheckProvider {
+            provider: provider(),
+        };
+        let cases = [
+            (LLMError::connection_failed("refused"), check.clone()),
+            (LLMError::invalid_request("max_tokens is too large"), check),
+            (LLMError::network("reset"), again(None)),
+            (LLMError::stream_error("the connection closed"), again(None)),
+            (LLMError::api_error(503, "busy", None), again(None)),
+            (
+                LLMError::rate_limited(Duration::from_secs(20)),
+                again(Some(20)),
+            ),
+            (
+                LLMError::sign_in_required("ended"),
+                Remedy::SignIn {
+                    provider: provider(),
+                },
+            ),
+            (
+                LLMError::plan_limit_reached("none left"),
+                Remedy::WaitForPlan {
+                    provider: provider(),
+                    after: None,
+                },
+            ),
+            (LLMError::plan_not_eligible("no"), Remedy::SetUpProvider),
+        ];
+
+        for (error, step) in cases {
+            assert_eq!(remedy(&error, "main", "m"), Some(step), "{error}");
+            assert!(failure_reason(&error, "m").is_some(), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_failure_that_settles_no_step_names_none() {
+        for error in [
+            LLMError::shutting_down(),
+            LLMError::invalid_request("a tool's schema is not valid"),
+            LLMError::invalid_request("the image is too large"),
+            LLMError::stream_error("the response failed: no (code: invalid_prompt)"),
+            LLMError::parse_error("not JSON"),
+            // The address may be wrong as well.
+            LLMError::api_error(404, "404 page not found", None),
+            LLMError::api_error(403, "Country, region, or territory not supported", None),
+            LLMError::api_error(501, "This server does not support that", None),
+        ] {
+            assert_eq!(remedy(&error, "main", "a-model"), None, "{error}");
+        }
     }
 
     #[test]

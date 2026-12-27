@@ -44,6 +44,7 @@ use crate::memory::{is_request, CompactionRecord, ContextWindow};
 use crate::messages::{
     ContentPart, Image, Message, MessageRole, StopReason, ToolCall, ToolChoice, Usage,
 };
+use crate::remedy::Remedy;
 use crate::stream::{CollectedResponse, ExecutedToolCall};
 use crate::tools::builtins::{
     inject_context_state, mark_unchanged_plan, sent_before, EDIT_FILE_TOOL,
@@ -112,6 +113,8 @@ struct WithoutImages {
     takes_none: bool,
     /// Why it was refused, for the caller, should this be refused too.
     failure_reason: Option<String>,
+    /// What a person can do about that.
+    remedy: Option<Remedy>,
 }
 
 /// Where the turn starts: a fresh prompt, or an earlier attempt's progress.
@@ -251,7 +254,7 @@ pub(super) enum Event {
     /// The provider's stream ended, successfully or not.
     RoundEnded {
         correlation_id: CorrelationId,
-        result: RoundResult,
+        result: Box<RoundResult>,
     },
     /// The delay before a retry has passed.
     BackoffElapsed,
@@ -275,7 +278,11 @@ pub(super) enum Event {
 #[derive(Debug)]
 pub(super) enum Unserved {
     /// It cannot be used now: its circuit is open, or its rounds keep failing.
-    Unavailable(String),
+    Unavailable {
+        reason: String,
+        /// What a person can do about it, where that is known.
+        remedy: Option<Remedy>,
+    },
     /// The budget refused, or the request could not be sent.
     Rejected(ActonAIError),
 }
@@ -608,7 +615,7 @@ impl TurnMachine {
                     correlation_id,
                     result,
                 },
-            ) => self.round_ended(walk, correlation_id, result),
+            ) => self.round_ended(walk, correlation_id, *result),
             (Phase::BackingOff(walk), Event::BackoffElapsed) => self.dispatch(walk),
             (Phase::RunningTools(mut round), Event::ToolAdmitted { position }) => {
                 round.decided(position);
@@ -828,6 +835,7 @@ impl TurnMachine {
                 images,
                 takes_none: refused == RequestRefused::TakesNoImages,
                 failure_reason: result.failure_reason.clone(),
+                remedy: result.remedy.clone(),
             },
         );
         true
@@ -925,16 +933,17 @@ impl TurnMachine {
     /// one-entry list of providers that failed.
     fn unserved(&mut self, mut walk: Walk, why: Unserved) -> Step {
         let chained = self.config.providers.len() > 1;
-        let reason = match why {
+        let (reason, remedy) = match why {
             Unserved::Rejected(error) if !chained => return Step::fail(error),
-            Unserved::Rejected(error) => error.to_string(),
-            Unserved::Unavailable(reason) => reason,
+            Unserved::Rejected(error) => (error.to_string(), error.remedy()),
+            Unserved::Unavailable { reason, remedy } => (reason, remedy),
         };
 
         let provider = self.provider(walk.candidate);
         tracing::warn!(%provider, %reason, "provider did not serve the round");
-        walk.failures
-            .push(ProviderAttempt::new(provider.clone(), reason));
+        let mut attempt = ProviderAttempt::new(provider.clone(), reason);
+        attempt.remedy = remedy;
+        walk.failures.push(attempt);
         walk.candidate += 1;
 
         let Some(next) = self.config.providers.get(walk.candidate) else {
@@ -995,14 +1004,10 @@ impl TurnMachine {
                 if let Some(first) = self.without_images.remove(&walk.candidate) {
                     self.refused_anyway.insert(walk.candidate);
                     result.failure_reason = first.failure_reason;
+                    result.remedy = first.remedy;
                 }
             }
-            return self.round_failed(
-                walk,
-                result.transient_error,
-                result.failure_reason,
-                result.sign_in_required,
-            );
+            return self.round_failed(walk, result);
         }
         if walk.candidate > 0 {
             tracing::info!(
@@ -1016,13 +1021,14 @@ impl TurnMachine {
     }
 
     /// Retries a failed round when another request could succeed.
-    fn round_failed(
-        &mut self,
-        mut walk: Walk,
-        transient_error: Option<String>,
-        failure_reason: Option<String>,
-        sign_in_required: bool,
-    ) -> Step {
+    fn round_failed(&mut self, mut walk: Walk, result: RoundResult) -> Step {
+        let RoundResult {
+            transient_error,
+            failure_reason,
+            remedy,
+            sign_in_required,
+            ..
+        } = result;
         let provider = self.provider(walk.candidate);
 
         if let Some(reason) = transient_error {
@@ -1066,20 +1072,27 @@ impl TurnMachine {
             // that is failing: the person signs in again and nothing else
             // helps. In a chain the next provider may still answer.
             (false, Some(reason)) if sign_in_required => {
-                Unserved::Rejected(ActonAIError::sign_in_required(provider.clone(), reason))
+                // A further model of a provider signs in as that provider.
+                let entry = match remedy {
+                    Some(Remedy::SignIn { provider }) => provider,
+                    _ => provider,
+                };
+                Unserved::Rejected(ActonAIError::sign_in_required(entry, reason))
             }
             // In a chain the reason is listed beside the provider's name.
-            (true, Some(reason)) => Unserved::Unavailable(reason),
-            (true, None) => {
-                Unserved::Unavailable("the round failed; see provider logs for details".to_string())
-            }
+            (true, Some(reason)) => Unserved::Unavailable { reason, remedy },
+            (true, None) => Unserved::Unavailable {
+                reason: "the round failed; see provider logs for details".to_string(),
+                remedy,
+            },
             // A provider's failure, named as one: a caller deciding whether
             // to run again has to tell it from a failure of the turn itself.
             // Alone, the provider is named with what it reported, since a
             // key that was refused is fixed in that provider's settings.
-            (false, Some(reason)) => Unserved::Rejected(ActonAIError::provider_error(format!(
-                "provider '{provider}': {reason}"
-            ))),
+            (false, Some(reason)) => Unserved::Rejected(
+                ActonAIError::provider_error(format!("provider '{provider}': {reason}"))
+                    .with_remedy(remedy),
+            ),
             (false, None) => Unserved::Rejected(ActonAIError::provider_error(
                 "the request failed; see provider logs for details",
             )),
@@ -1709,7 +1722,7 @@ mod tests {
     fn round(text: &str, stop_reason: StopReason, tool_calls: Vec<ToolCall>) -> Event {
         Event::RoundEnded {
             correlation_id: CorrelationId::new(),
-            result: RoundResult {
+            result: Box::new(RoundResult {
                 text: text.to_string(),
                 stop_reason,
                 token_count: 2,
@@ -1722,11 +1735,12 @@ mod tests {
                 model: "model".to_string(),
                 transient_error: None,
                 failure_reason: None,
+                remedy: None,
                 sign_in_required: false,
                 user_after_tools_refused: false,
                 request_refused: None,
                 reasoning_state: None,
-            },
+            }),
         }
     }
 
@@ -1866,7 +1880,7 @@ mod tests {
         );
 
         // A failover target is measured against its own, smaller window.
-        let step = machine.step(Event::Unserved(Unserved::Unavailable("down".to_string())));
+        let step = machine.step(Event::Unserved(unavailable("down")));
         assert!(matches!(command(step), Command::Admit { candidate: 1 }));
         let step = machine.step(Event::Admitted);
         let Command::Dispatch {
@@ -2525,6 +2539,14 @@ mod tests {
         }
     }
 
+    /// A provider that cannot be used now, for `reason`.
+    fn unavailable(reason: &str) -> Unserved {
+        Unserved::Unavailable {
+            reason: reason.to_string(),
+            remedy: None,
+        }
+    }
+
     /// A round that failed for want of a sign-in.
     fn failed_for_a_sign_in() -> Event {
         let mut event = failed_because("the sign-in has ended; sign in again");
@@ -2544,6 +2566,51 @@ mod tests {
         assert!(error.is_sign_in_required(), "{error}");
         assert!(error.to_string().contains("sign in again"), "{error}");
         assert_eq!(machine.dispatches(), 1);
+    }
+
+    /// A round that failed because the key of `provider` was refused.
+    fn failed_for_its_key(provider: &str) -> Event {
+        let mut event = failed_because("the API key was refused");
+        if let Event::RoundEnded { result, .. } = &mut event {
+            result.remedy = Some(key_for(provider));
+        }
+        event
+    }
+
+    fn key_for(provider: &str) -> Remedy {
+        Remedy::AddKey {
+            provider: provider.to_string(),
+        }
+    }
+
+    #[test]
+    fn what_to_do_about_a_failed_round_reaches_the_caller() {
+        let mut machine = start(config());
+        admit(&mut machine);
+        let Next::Finish(Err(error)) = machine.step(failed_for_its_key("main")).next else {
+            panic!("the turn did not fail");
+        };
+        assert_eq!(error.remedies(), [key_for("main")]);
+    }
+
+    #[test]
+    fn a_chain_that_failed_says_what_to_do_about_each_provider() {
+        let mut machine = start(TurnConfig {
+            providers: vec!["primary".to_string(), "backup".to_string()],
+            ..config()
+        });
+        admit(&mut machine);
+        machine.step(failed_for_its_key("primary"));
+
+        let refusal = ActonAIError::sign_in_required("backup", "nobody is signed in");
+        let step = machine.step(Event::Unserved(Unserved::Rejected(refusal)));
+        let Next::Finish(Err(error)) = step.next else {
+            panic!("the turn did not fail");
+        };
+        let sign_in = Remedy::SignIn {
+            provider: "backup".to_string(),
+        };
+        assert_eq!(error.remedies(), [key_for("primary"), sign_in]);
     }
 
     #[test]
@@ -2578,9 +2645,7 @@ mod tests {
             ..config()
         });
 
-        let step = machine.step(Event::Unserved(Unserved::Unavailable(
-            "circuit open".to_string(),
-        )));
+        let step = machine.step(Event::Unserved(unavailable("circuit open")));
         assert!(matches!(
             step.notices.as_slice(),
             [Notice::FailedOver { from, to }] if from == "primary" && to == "backup"
@@ -2620,7 +2685,7 @@ mod tests {
             providers: vec!["primary".to_string(), "backup".to_string()],
             ..config()
         });
-        machine.step(Event::Unserved(Unserved::Unavailable("open".to_string())));
+        machine.step(Event::Unserved(unavailable("open")));
         admit(&mut machine);
         machine.step(round("", StopReason::ToolUse, vec![read.clone()]));
         let step = machine.step(ran(0, &read, json!(1)));

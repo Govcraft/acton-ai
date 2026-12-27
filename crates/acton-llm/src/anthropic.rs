@@ -363,6 +363,48 @@ struct ApiErrorDetail {
     #[serde(rename = "type")]
     error_type: String,
     message: String,
+    /// What the API adds to some errors whose type has several causes. Read
+    /// as any value, so that another server's `details` never costs the
+    /// message.
+    #[serde(default)]
+    details: serde_json::Value,
+}
+
+impl ApiErrorDetail {
+    /// The code that names one of those causes.
+    fn error_code(&self) -> Option<&str> {
+        self.details.get("error_code")?.as_str()
+    }
+}
+
+/// Whether a refused request says that the account can pay for no more.
+///
+/// The API sends this as an `invalid_request_error` like any other, so only
+/// its words tell. The first two are how its documentation says that the
+/// message starts when a limit the customer set is reached:
+/// <https://platform.claude.com/docs/en/api/rate-limits#setting-your-own-spend-limit>
+fn says_nothing_left_to_spend(message: &str) -> bool {
+    [
+        "You have reached your specified API usage limits",
+        "You have reached your specified workspace API usage limits",
+        "Your credit balance is too low",
+    ]
+    .iter()
+    .any(|start| message.starts_with(start))
+}
+
+/// What a 429 means. One that says the month's spending cap is reached keeps
+/// failing until the next month, so it is not waited out:
+/// <https://platform.claude.com/docs/en/api/errors#error-codes>
+fn too_many_requests(body: &str, retry_after: Duration) -> LLMError {
+    match serde_json::from_str::<ApiErrorResponse>(body) {
+        Ok(ApiErrorResponse { error })
+            if error.error_code() == Some("enforced_spend_limit_reached") =>
+        {
+            LLMError::quota_exhausted(error.message)
+        }
+        _ => LLMError::rate_limited(retry_after),
+    }
 }
 
 /// Turns a failed response's status and body into the error to report.
@@ -391,6 +433,9 @@ fn classify_error(status: reqwest::StatusCode, body: &str, model: &str) -> LLMEr
     match detail.error_type.as_str() {
         "authentication_error" => LLMError::authentication_failed(&detail.message),
         _ if unauthorized => LLMError::authentication_failed(&detail.message),
+        "invalid_request_error" if says_nothing_left_to_spend(&detail.message) => {
+            LLMError::quota_exhausted(detail.message)
+        }
         "invalid_request_error" => LLMError::invalid_request(&detail.message),
         "overloaded_error" => LLMError::model_overloaded(model),
         _ => LLMError::api_error(status_code, detail.message, Some(detail.error_type)),
@@ -933,23 +978,19 @@ impl AnthropicClient {
     /// Parses an error response from the API.
     async fn parse_error_response(&self, response: reqwest::Response) -> LLMError {
         let status = response.status();
-        let status_code = status.as_u16();
-
-        // Check for rate limit headers
-        if status_code == 429 {
-            let retry_after = response
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(60);
-
-            return LLMError::rate_limited(Duration::from_secs(retry_after));
-        }
+        let retry_after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(60);
 
         let error_body = response.text().await.unwrap_or_default();
         let error_body =
             crate::openai::without_key(&error_body, Some(self.config.api_key.as_str()));
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return too_many_requests(&error_body, Duration::from_secs(retry_after));
+        }
         classify_error(status, &error_body, &self.config.model)
     }
 
@@ -1570,6 +1611,58 @@ mod tests {
                 matches!(error.kind, LLMErrorKind::AuthenticationFailed { .. }),
                 "{status} {body}: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn an_anthropic_account_with_nothing_left_to_spend_is_not_waited_out() {
+        // From https://platform.claude.com/docs/en/api/rate-limits, and what
+        // the API answers an account without credit.
+        let cap = r#"{"type":"error","error":{"type":"rate_limit_error","message":"You have reached your API usage limits: your organization has crossed its monthly API usage threshold, set based on your organization's API tier. You will regain access on 2026-09-01 at 00:00 UTC.","details":{"error_code":"enforced_spend_limit_reached"}},"request_id":"req_018EeWyXxfu5pfWkrYcMdjWG"}"#;
+        let own_limit = r#"{"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified API usage limits. You will regain access on 2026-09-01 at 00:00 UTC."}}"#;
+        let no_credit = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}"#;
+        let bad = reqwest::StatusCode::BAD_REQUEST;
+        for error in [
+            too_many_requests(cap, Duration::from_secs(60)),
+            classify_error(bad, own_limit, "claude-test"),
+            classify_error(bad, no_credit, "claude-test"),
+        ] {
+            assert!(
+                matches!(error.kind, LLMErrorKind::QuotaExhausted { .. }),
+                "{error}"
+            );
+            assert!(!error.is_retriable(), "{error}");
+        }
+
+        for limited in [
+            r#"{"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}"#,
+            r#"{"type":"error","error":{"type":"rate_limit_error","message":"later","details":{"error_code":"schema_compilation_rate_limit_exceeded"}}}"#,
+            "",
+        ] {
+            let error = too_many_requests(limited, Duration::from_secs(7));
+            assert_eq!(error.retry_after(), Some(Duration::from_secs(7)), "{error}");
+        }
+    }
+
+    #[test]
+    fn details_of_any_shape_leave_the_message_readable() {
+        for details in [
+            "null",
+            r#""why""#,
+            r#"["why"]"#,
+            r#"{"error_code":7}"#,
+            r#"{"other":true}"#,
+        ] {
+            let body = format!(
+                r#"{{"error":{{"type":"invalid_request_error","message":"bad field","details":{details}}}}}"#
+            );
+            let error = classify_error(reqwest::StatusCode::BAD_REQUEST, &body, "claude-test");
+            assert!(
+                matches!(error.kind, LLMErrorKind::InvalidRequest { ref reason } if reason == "bad field"),
+                "{details}: {error}"
+            );
+            let limited = too_many_requests(&body, Duration::from_secs(7));
+            assert_eq!(limited.retry_after(), Some(Duration::from_secs(7)));
         }
     }
 
