@@ -18,7 +18,7 @@ use acton_ai::memory::{InitMemoryStore, MemoryStore, PersistenceConfig};
 use acton_ai::prelude::*;
 use acton_ai::session::asked::{AnswerSetting, SettingAnswer};
 use acton_ai::session::back::GoBack;
-use acton_ai::session::chat::{SendNext, Submit, CLOSE_LIMIT};
+use acton_ai::session::chat::{Clear, SendNext, Submit, CLOSE_LIMIT};
 use acton_ai::session::choices::{ChoiceMade, ChooseForConversation};
 use acton_ai::session::note::Sent;
 use acton_ai::session::open::OpenChat;
@@ -275,7 +275,10 @@ async fn a_message_right_behind_a_refused_move_waits_for_the_person() {
     let folder = tempfile::tempdir().expect("a folder");
     let elsewhere = App::new(&provider_toml("gone", &one, "none"), &folder).await;
     let gone = provider(&elsewhere.ai, "gone");
+    // The chat hears of both before the configuration can answer.
+    let gate = hold_the_chat(&app.ai, &session).await;
     choose_and_say(&session, gone, "for you alone").await;
+    gate.send_replace(true);
     let view = once(&session, |view| view.settings.not_made.is_some()).await;
     assert!(!view.settings.choosing && view.queue.is_held());
     assert_eq!(texts(&view), ["for you alone"]);
@@ -708,7 +711,7 @@ async fn a_chat_that_goes_back_keeps_what_was_chosen_for_it() {
     assert_eq!(settings.provider, OpensOn::Chosen("other".to_string()));
 }
 
-/// Keeps the broker from handing anything on until the gate opens.
+/// Keeps whoever sends to it waiting until the gate opens.
 #[acton_actor]
 struct Slow {
     gate: Option<watch::Receiver<bool>>,
@@ -719,6 +722,32 @@ struct Stone;
 
 /// Holds back every broadcast from here on, and returns what lets them go.
 async fn hold_the_broker(ai: &ActonAI) -> watch::Sender<bool> {
+    let (slow, open) = slow(ai).await;
+    slow.subscribe::<Stone>().await;
+    // One is in hand, one is in the mailbox, and the broker waits with the
+    // third.
+    for _ in 0..3 {
+        ai.runtime().broker().broadcast(Stone).await;
+    }
+    open
+}
+
+/// Keeps the chat from hearing anything more until the gate opens: it waits
+/// to hand over an answer.
+async fn hold_the_chat(ai: &ActonAI, session: &Session) -> watch::Sender<bool> {
+    let (slow, open) = slow(ai).await;
+    // One is in hand, and one is in the mailbox.
+    slow.send(Stone).await;
+    slow.send(Stone).await;
+    let chat = session.running().await.expect("it runs");
+    let asks = slow.create_envelope(Some(chat.reply_address()));
+    asks.send(Clear).await;
+    open
+}
+
+/// An actor with room for one message, which stops at each [`Stone`] until
+/// the gate opens.
+async fn slow(ai: &ActonAI) -> (ActorHandle, watch::Sender<bool>) {
     let (open, gate) = watch::channel(false);
     let mut runtime = ai.runtime().clone();
     let config = ActorConfig::new_with_name("slow")
@@ -734,14 +763,7 @@ async fn hold_the_broker(ai: &ActonAI) -> watch::Sender<bool> {
             }
         })
     });
-    slow.handle().subscribe::<Stone>().await;
-    slow.start().await;
-    // One is in hand, one is in the mailbox, and the broker waits with the
-    // third.
-    for _ in 0..3 {
-        ai.runtime().broker().broadcast(Stone).await;
-    }
-    open
+    (slow.start().await, open)
 }
 
 /// The keeper of the settings waits for the runtime to take a change. A
