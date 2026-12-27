@@ -39,8 +39,8 @@ pub struct LoginArgs {
     #[arg(long)]
     pub make_default: bool,
 
-    /// Cap that provider at this many tokens, under [budget.provider_tokens].
-    /// A config with a dollar budget needs it, because a plan has no price.
+    /// Cap what all the providers on your ChatGPT plan use together at this
+    /// many tokens, as chatgpt_tokens under [budget]. A config with a dollar budget needs it, because a plan has no price.
     #[arg(long, value_name = "TOKENS", value_parser = clap::value_parser!(u64).range(1..))]
     pub token_cap: Option<u64>,
 
@@ -84,6 +84,10 @@ pub struct LogoutArgs {
 /// it. Only a build that can sign in has a use for it.
 #[cfg(any(feature = "tls-ring", feature = "fips"))]
 mod setup {
+    use std::collections::BTreeMap;
+
+    use crate::config::list::grouped;
+
     /// What `login` did to the config file.
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
     pub(crate) struct ProviderWritten {
@@ -95,18 +99,82 @@ mod setup {
         pub(crate) file: std::path::PathBuf,
         /// Whether it is now the provider used when none is named.
         pub(crate) default: bool,
-        /// The token cap written with it, when one was.
+        /// The token cap on the whole sign-in written with it, when one was.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub(crate) token_cap: Option<u64>,
+        /// The cap that one replaced.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub(crate) previous_token_cap: Option<u64>,
+        /// Providers on the sign-in that a lower cap of their own still
+        /// holds, with that cap.
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        pub(crate) own_token_caps: BTreeMap<String, u64>,
+    }
+
+    impl ProviderWritten {
+        /// What the person is told of the cap: what it counts, the one it
+        /// replaced, and every cap that refuses sooner. The new number may
+        /// not be all there is.
+        pub(crate) fn cap_said(&self) -> Vec<String> {
+            let Some(tokens) = self.token_cap else {
+                return Vec::new();
+            };
+            let new = grouped(tokens);
+            let mut said = vec![match self.previous_token_cap {
+                Some(old) if old == tokens => format!(
+                    "The providers on your ChatGPT plan may use {new} tokens together, as before."
+                ),
+                Some(old) => format!(
+                    "The providers on your ChatGPT plan may use {new} tokens together. It was {}.",
+                    grouped(old)
+                ),
+                None => format!(
+                    "The providers on your ChatGPT plan may use {new} tokens together, under \
+                     [budget] chatgpt_tokens."
+                ),
+            }];
+            said.extend(self.own_token_caps.iter().map(|(name, cap)| {
+                format!(
+                    "`{name}` still has a lower cap of its own, {} tokens, and stops there.",
+                    grouped(*cap)
+                )
+            }));
+            said
+        }
+    }
+
+    /// The providers on the sign-in, `name` among them, whose own token cap
+    /// is lower than `tokens`.
+    pub(crate) fn lower_caps(
+        config: &crate::config::ActonAIConfig,
+        name: &str,
+        tokens: u64,
+    ) -> BTreeMap<String, u64> {
+        let on_sign_in = |other: &String| {
+            other == name
+                || config
+                    .providers
+                    .get(other)
+                    .is_some_and(crate::config::NamedProviderConfig::uses_chatgpt_plan)
+        };
+        config
+            .budget
+            .iter()
+            .flat_map(|budget| &budget.provider_tokens)
+            .filter(|(other, cap)| **cap < tokens && on_sign_in(other))
+            .map(|(other, cap)| (other.clone(), *cap))
+            .collect()
     }
 
     /// Whether adding a plan's provider called `name` would stop `config`
     /// from launching: it has a dollar budget, a plan has no price, and
-    /// nothing says that is accepted or caps the provider in tokens.
+    /// nothing says that is accepted, or caps the provider or the whole
+    /// sign-in in tokens.
     pub(crate) fn needs_token_cap(config: &crate::config::ActonAIConfig, name: &str) -> bool {
         config.budget.as_ref().is_some_and(|budget| {
             (budget.total_usd.is_some() || !budget.providers.is_empty())
                 && budget.allow_unpriced != Some(true)
+                && budget.chatgpt_tokens.is_none()
                 && !budget.provider_tokens.contains_key(name)
         })
     }
@@ -150,7 +218,7 @@ mod setup {
             let mut plans: Vec<(&String, &crate::config::NamedProviderConfig)> = config
                 .providers
                 .iter()
-                .filter(|(_, provider)| provider.provider_type == "chatgpt")
+                .filter(|(_, provider)| provider.uses_chatgpt_plan())
                 .collect();
             plans.sort_by_key(|(name, _)| name.as_str());
             if let Some((name, provider)) = plans.first() {
@@ -204,7 +272,7 @@ mod setup {
         if let Some(tokens) = token_cap {
             // TOML's integers are signed. A cap past that is past any use.
             let tokens = i64::try_from(tokens).unwrap_or(i64::MAX);
-            edits.push(Edit::set(["budget", "provider_tokens", name], tokens));
+            edits.push(Edit::set(["budget", "chatgpt_tokens"], tokens));
         }
         edits
     }
@@ -239,7 +307,7 @@ mod imp {
 #[cfg(any(feature = "tls-ring", feature = "fips"))]
 mod imp {
     use super::setup::{
-        needs_token_cap, picked, provider_edits, tokens_typed, ProviderWritten, Setup,
+        lower_caps, needs_token_cap, picked, provider_edits, tokens_typed, ProviderWritten, Setup,
     };
     use super::{CliError, ConfigSource, LoginArgs, LogoutArgs, OutputWriter};
     use crate::actor_host::ActorHost;
@@ -457,13 +525,15 @@ mod imp {
             Some(tokens) => Some(tokens),
             None if current.is_some() || !needs_token_cap(&config, &name) => None,
             None if interactive => {
-                let answer = typed(format!(
+                let answer = typed(
                     "\nYour config has a dollar budget, and a ChatGPT plan has no price, so \
                      that budget cannot cover it. acton-ai will not start with such a provider \
-                     until it has a cap in tokens.\nHow many tokens may `{name}` use in all? \
+                     until it has a cap in tokens.\nHow many tokens may the providers on \
+                     your plan use in all? \
                      Type a number such as 2000000, or press Enter to leave the config as it \
                      is: "
-                ))
+                        .to_string(),
+                )
                 .await;
                 match tokens_typed(&answer) {
                     Some(tokens) => Some(tokens),
@@ -485,8 +555,9 @@ mod imp {
                      budget, and a ChatGPT plan has no price, so {program} would not start \
                      with this provider in it. Run `{program} login chatgpt --model {model} \
                      --token-cap <TOKENS>` to add it with a cap in tokens, or add these \
-                     lines yourself:\n\n[providers.{name}]\ntype = \"chatgpt\"\nmodel = \
-                     \"{model}\"\n\n[budget.provider_tokens]\n{name} = 2000000"
+                     lines yourself, the last one under the [budget] you have:\n\n\
+                     [providers.{name}]\ntype = \"chatgpt\"\nmodel = \"{model}\"\n\n\
+                     [budget]\nchatgpt_tokens = 2000000"
                 )));
             }
         };
@@ -515,12 +586,20 @@ mod imp {
         if let Some(note) = note {
             output.status(&note)?;
         }
+        let own_token_caps = token_cap
+            .map(|tokens| lower_caps(&config, &name, tokens))
+            .unwrap_or_default();
+        let previous_token_cap = token_cap
+            .and(config.budget.as_ref())
+            .and_then(|budget| budget.chatgpt_tokens);
         Ok(Some(ProviderWritten {
             name,
             model,
             file,
             default: only || already_default || make_default,
             token_cap,
+            previous_token_cap,
+            own_token_caps,
         }))
     }
 
@@ -652,10 +731,8 @@ mod imp {
                     written.model,
                     written.file.display()
                 ))?;
-                if let Some(tokens) = written.token_cap {
-                    output.write_line(&format!(
-                        "It may use {tokens} tokens in all, under [budget.provider_tokens]."
-                    ))?;
+                for line in written.cap_said() {
+                    output.write_line(&line)?;
                 }
                 output.write_line(&if written.default {
                     format!("Start with `{program} chat`.")
@@ -811,6 +888,8 @@ mod tests {
                 true,
             ),
             ("[budget.provider_tokens]\nother = 10\n", false),
+            // One on the whole sign-in covers whatever is on it.
+            ("[budget]\ntotal_usd = 5.0\nchatgpt_tokens = 10\n", false),
         ] {
             assert_eq!(needs_token_cap(&config(toml), plan), needed, "{toml}");
         }
@@ -827,16 +906,48 @@ mod tests {
     }
 
     #[test]
-    fn the_cap_is_written_under_the_providers_own_name() {
+    fn the_cap_is_written_for_the_whole_sign_in() {
         let edits = provider_edits("chatgpt", "gpt-a", false, Some(2_000_000));
         let text = crate::config::config_file::edited("[budget]\ntotal_usd = 5.0\n", &edits)
             .expect("the edits apply");
 
         let written = config(&text);
         assert!(!needs_token_cap(&written, "chatgpt"), "{text}");
-        assert_eq!(
-            written.budget.unwrap().provider_tokens["chatgpt"],
-            2_000_000
+        assert_eq!(written.budget.unwrap().chatgpt_tokens, Some(2_000_000));
+    }
+
+    /// The new number may not be all there is: the cap it replaced is said,
+    /// and so is each lower one that still holds a provider on the sign-in.
+    #[test]
+    fn what_is_said_of_a_cap_names_the_old_one_and_every_tighter_one() {
+        let held = config(
+            "[providers.fast]\ntype = \"chatgpt\"\nmodel = \"a\"\n\
+             [providers.careful]\ntype = \"chatgpt\"\nmodel = \"b\"\n\
+             [providers.local]\ntype = \"ollama\"\nmodel = \"m\"\n\
+             [budget.provider_tokens]\nfast = 500000\ncareful = 9000000\nlocal = 10\n",
         );
+        let written = |previous| ProviderWritten {
+            name: "fast".into(),
+            model: "a".into(),
+            file: "acton-ai.toml".into(),
+            default: true,
+            token_cap: Some(2_000_000),
+            previous_token_cap: previous,
+            own_token_caps: lower_caps(&held, "fast", 2_000_000),
+        };
+        assert_eq!(
+            written(Some(1_000_000)).cap_said(),
+            [
+                "The providers on your ChatGPT plan may use 2,000,000 tokens together. It was \
+                 1,000,000.",
+                "`fast` still has a lower cap of its own, 500,000 tokens, and stops there.",
+            ]
+        );
+        assert!(written(None).cap_said()[0].contains("[budget] chatgpt_tokens"));
+        let none = ProviderWritten {
+            token_cap: None,
+            ..written(None)
+        };
+        assert!(none.cap_said().is_empty());
     }
 }

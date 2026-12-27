@@ -15,7 +15,7 @@
 use super::{schema, ApiToolChoice, MessagesResponse, ResponseContentBlock, StreamEvent};
 use crate::claude::{claude_name, ClaudeName};
 use crate::config::{JsonSchemaFormat, ResponseFormat};
-use crate::error::LLMError;
+use crate::error::{LLMError, LLMErrorKind};
 use crate::messages::{ToolCall, ToolChoice, ToolDefinition};
 use futures::StreamExt;
 use mti::prelude::*;
@@ -27,6 +27,18 @@ use std::collections::BTreeMap;
 /// [discard it](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/troubleshooting#schema-enforcement-failed)
 /// and to run none of its calls.
 pub(super) const SCHEMA_ENFORCEMENT_FAILED: &str = "schema_enforcement_failed";
+
+/// Whether `error` is the service's refusal of a schema that has an accepted
+/// form and is still
+/// [too complex](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/troubleshooting#the-schema-is-too-complex)
+/// for it. Its limits depend on the whole request, so only it can tell.
+pub(super) fn too_complex(error: &LLMError) -> bool {
+    matches!(
+        &error.kind,
+        LLMErrorKind::InvalidRequest { reason }
+            if reason.contains("Schema is too complex for compilation")
+    )
+}
 
 /// The one field of a reply that chooses between tools.
 const CALL: &str = "call";
@@ -99,12 +111,7 @@ impl Form {
                     schema: Some(schema),
                     answer: Some(answer),
                 },
-                // The most that is left is to let Claude decide.
-                None => Self {
-                    tool_choice: Some(ApiToolChoice::Auto),
-                    schema: None,
-                    answer: None,
-                },
+                None => Self::left_to_claude(),
             };
         }
         let ResponseFormat::JsonSchema {
@@ -124,6 +131,16 @@ impl Form {
         Self {
             tool_choice: choice.map(ApiToolChoice::from),
             schema: Some(schema::accepted(schema).unwrap_or_else(|| schema.clone())),
+            answer: None,
+        }
+    }
+
+    /// The most that is left of a forced call when there is no schema to
+    /// ask for it with: the tools are offered and Claude decides.
+    pub(super) const fn left_to_claude() -> Self {
+        Self {
+            tool_choice: Some(ApiToolChoice::Auto),
+            schema: None,
             answer: None,
         }
     }

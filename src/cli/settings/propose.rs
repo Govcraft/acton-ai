@@ -5,6 +5,8 @@ use super::{Entry, Id, Keep, Kind, Live, Sheet, When};
 use crate::config::config_file::Edit;
 use crate::config::list::{price_from, price_shown, price_typed, INPUT_PRICE, OUTPUT_PRICE};
 use crate::config::loosening_words::price_down;
+use std::collections::BTreeSet;
+
 use crate::config::redact::Unprinted;
 use crate::config::ApprovalMode;
 use crate::llm::ReasoningEffort;
@@ -15,7 +17,11 @@ pub(crate) struct Context {
     /// The provider in use.
     pub(crate) provider: String,
     /// Providers the configuration gives no prices for.
-    pub(crate) unpriced: Vec<String>,
+    pub(crate) no_price: BTreeSet<String>,
+    /// Providers with a cap in tokens of their own.
+    pub(crate) token_capped: BTreeSet<String>,
+    /// Providers that use the ChatGPT sign-in.
+    pub(crate) on_sign_in: BTreeSet<String>,
     /// Whether spending that cannot be priced is let through.
     pub(crate) allow_unpriced: bool,
     /// Whether the configuration file has a cap in dollars on a provider
@@ -41,8 +47,8 @@ pub(crate) struct Context {
     /// The token cap the configuration file holds for the provider in
     /// use.
     pub(crate) saved_token_cap: Option<u64>,
-    /// Whether the configuration gives the provider in use prices.
-    pub(crate) priced: bool,
+    /// The token cap the file holds for the whole ChatGPT sign-in.
+    pub(crate) saved_sign_in_cap: Option<u64>,
     /// The reasoning effort and the temperature the chat's provider was
     /// started with, as they are shown. A request that sets neither is
     /// sent with these, so a running chat cannot go back to sending none.
@@ -57,6 +63,24 @@ impl Context {
     /// this run was started with.
     fn capped(&self) -> bool {
         self.saved_cap.is_some() || self.saved_provider_cap.is_some() || self.capped_elsewhere
+    }
+
+    /// The providers with no price that no cap in tokens counts either,
+    /// with `sign_in_capped` saying whether the ChatGPT sign-in has one:
+    /// what a cap in dollars cannot see.
+    fn unpriced(&self, sign_in_capped: bool) -> Vec<&str> {
+        self.no_price
+            .iter()
+            .filter(|name| !self.token_capped.contains(*name))
+            .filter(|name| !(sign_in_capped && self.on_sign_in.contains(*name)))
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// Whether the token cap on the ChatGPT sign-in counts the provider in
+    /// use.
+    fn under_sign_in_cap(&self) -> bool {
+        self.saved_sign_in_cap.is_some() && self.on_sign_in.contains(&self.provider)
     }
 }
 
@@ -220,7 +244,7 @@ fn parse(entry: &Entry, raw: &str) -> Result<Wanted, Refusal> {
     let reset = lowered == "default"
         || (matches!(
             entry.id,
-            Id::SpendCap | Id::ProviderCap | Id::TokenCap | Id::Price
+            Id::SpendCap | Id::ProviderCap | Id::TokenCap | Id::SignInCap | Id::Price
         ) && lowered == "none");
     if reset && entry.resets {
         return Ok(Wanted::Default);
@@ -357,7 +381,7 @@ impl Sheet {
         // Nor one the runtime takes from the saved configuration only.
         let cap = matches!(
             entry.id,
-            Id::SpendCap | Id::ProviderCap | Id::TokenCap | Id::Price
+            Id::SpendCap | Id::ProviderCap | Id::TokenCap | Id::SignInCap | Id::Price
         );
         // What the runtime follows from the saved configuration by itself.
         let limit = matches!(entry.id, Id::Window | Id::Summaries | Id::ToolRounds);
@@ -495,6 +519,7 @@ impl Sheet {
         let first = match entry.id {
             Id::SpendCap | Id::ProviderCap => !self.context.capped(),
             Id::TokenCap => !self.context.capped() && self.context.saved_token_cap.is_none(),
+            Id::SignInCap => self.context.saved_sign_in_cap.is_none(),
             _ => false,
         };
         (first && self.in_chat && entry.when == When::AtOnce).then(|| {
@@ -616,10 +641,11 @@ impl Sheet {
             (Id::AgentsMd, Wanted::Default) => "read".to_string(),
             (Id::SpendCap | Id::ProviderCap, Wanted::Decimal(amount)) => exact_dollars(*amount),
             (_, Wanted::Price(input, output)) => price_shown(*input, *output),
-            (Id::SpendCap | Id::ProviderCap | Id::TokenCap | Id::Price, Wanted::Default) => {
-                "none".to_string()
-            }
-            (Id::Window | Id::AnswerLimit | Id::TokenCap, Wanted::Whole(count)) => {
+            (
+                Id::SpendCap | Id::ProviderCap | Id::TokenCap | Id::SignInCap | Id::Price,
+                Wanted::Default,
+            ) => "none".to_string(),
+            (Id::Window | Id::AnswerLimit | Id::TokenCap | Id::SignInCap, Wanted::Whole(count)) => {
                 format!("{} tokens", grouped(*count))
             }
             (Id::ToolRounds, Wanted::Whole(count)) => format!("{} a turn", grouped(*count)),
@@ -647,19 +673,26 @@ impl Sheet {
     /// What a launch would refuse, found now instead of at the next start.
     fn would_break(&self, entry: &Entry, value: Option<&str>) -> Result<(), Refusal> {
         let context = &self.context;
+        let unpriced = context.unpriced(context.saved_sign_in_cap.is_some());
         if matches!(entry.id, Id::SpendCap | Id::ProviderCap)
             && value.is_some()
             && !context.allow_unpriced
-            && !context.unpriced.is_empty()
+            && !unpriced.is_empty()
         {
-            let theirs = context.unpriced.join(" and ");
+            let theirs = unpriced.join(" and ");
             // The list has a row for the price of the provider in use.
-            let how = if context.unpriced == [context.provider.as_str()] {
+            let how = if unpriced
+                .iter()
+                .all(|name| context.on_sign_in.contains(*name))
+            {
+                // A plan has no price to give.
+                "Set `sign-in-cap` first, such as 2000000: it holds your ChatGPT plan in tokens."
+                    .to_string()
+            } else if unpriced == [context.provider.as_str()] {
                 "Set its `price` first, such as 3/15 for $3 a million tokens in and $15 out."
                     .to_string()
             } else {
-                let tables: Vec<String> = context
-                    .unpriced
+                let tables: Vec<String> = unpriced
                     .iter()
                     .map(|name| format!("[providers.{name}.pricing]"))
                     .collect();
@@ -673,11 +706,7 @@ impl Sheet {
                 why: format!(
                     "A cap is counted with the prices in the configuration, and {theirs} {} \
                      none, so the next chat would refuse to start. {how}",
-                    if context.unpriced.len() == 1 {
-                        "has"
-                    } else {
-                        "have"
-                    },
+                    if unpriced.len() == 1 { "has" } else { "have" },
                 ),
             });
         }
@@ -687,6 +716,7 @@ impl Sheet {
             && value.is_none()
             && context.capped()
             && context.saved_token_cap.is_none()
+            && !context.under_sign_in_cap()
             && !context.allow_unpriced
         {
             return Err(Refusal::WouldBreak {
@@ -698,13 +728,42 @@ impl Sheet {
                 ),
             });
         }
+        // Providers on the sign-in that only its cap lets past a dollar
+        // cap.
+        if entry.id == Id::SignInCap
+            && value.is_none()
+            && context.capped()
+            && !context.allow_unpriced
+        {
+            let left: Vec<&str> = context
+                .unpriced(false)
+                .into_iter()
+                .filter(|name| context.on_sign_in.contains(*name))
+                .collect();
+            if !left.is_empty() {
+                return Err(Refusal::WouldBreak {
+                    name: entry.name,
+                    why: format!(
+                        "The configuration has a cap in dollars, and {} no prices to count it \
+                         with. This cap is what lets a chat start. Lower or raise it, or take \
+                         the cap in dollars away first.",
+                        if left.len() == 1 {
+                            format!("{} has", left[0])
+                        } else {
+                            format!("{} have", left.join(" and "))
+                        },
+                    ),
+                });
+            }
+        }
         // A provider with no prices is let past a dollar cap only by a
-        // cap in tokens of its own.
+        // cap in tokens, its own or the one on its sign-in.
         if entry.id == Id::TokenCap
             && value.is_none()
             // A cap on the whole run or on any one provider.
             && context.capped()
-            && !context.priced
+            && context.no_price.contains(&context.provider)
+            && !context.under_sign_in_cap()
             && !context.allow_unpriced
         {
             return Err(Refusal::WouldBreak {
@@ -841,6 +900,24 @@ impl Sheet {
                 vec![format!(
                     "A run may use up to {to} on {} before it is stopped.",
                     context.provider
+                )]
+            }
+            (Id::SignInCap, None) if context.saved_sign_in_cap.is_some() => {
+                vec![
+                    "Nothing will stop a run on the tokens your ChatGPT plan's providers have \
+                     used together."
+                        .to_string(),
+                ]
+            }
+            (Id::SignInCap, Some(new)) => {
+                let before = context.saved_sign_in_cap?;
+                let after: u64 = new.parse().ok()?;
+                if after <= before {
+                    return None;
+                }
+                vec![format!(
+                    "The providers on your ChatGPT plan may use up to {to} together before a \
+                     run is stopped."
                 )]
             }
             (Id::SpendCap, Some(new)) => {
@@ -1612,6 +1689,59 @@ total_usd = 5.0
         assert!(refusal.contains("Take the cap away first"), "{refusal}");
     }
 
+    /// The cap on the sign-in is listed where a provider uses it, lets a
+    /// provider's own token cap go, and cannot go itself while a cap in
+    /// dollars has nothing else to count a plan with.
+    #[test]
+    fn the_cap_on_the_sign_in_stands_in_for_a_providers_own() {
+        assert!(sheet_of(FILE, None).entry(Id::SignInCap).is_none());
+
+        let plan = |budget: &str| {
+            format!(
+                "default_provider = \"fast\"\n\
+                 [providers.fast]\ntype = \"chatgpt\"\nmodel = \"a\"\n\
+                 [providers.careful]\ntype = \"chatgpt\"\nmodel = \"b\"\n{budget}"
+            )
+        };
+        let mut sheet = sheet_of(&plan(""), None);
+        assert_eq!(sheet.entry(Id::SignInCap).expect("listed").shown, "none");
+        let said = sheet
+            .propose("cap", "5", Keep::Saved)
+            .expect_err("a plan has no price")
+            .said();
+        assert!(said.contains("`sign-in-cap` first"), "{said}");
+        let first = sheet
+            .propose("sign-in-cap", "2,000,000", Keep::Saved)
+            .expect("an amount");
+        assert_eq!(first.loosens, None);
+        sheet.accept(&first, Keep::Saved);
+        assert!(sheet.propose("cap", "5", Keep::Saved).is_ok());
+        let more = sheet.propose("sign-in-cap", "3000000", Keep::Saved);
+        let means = more.expect("fits").loosens.expect("it loosens").means;
+        assert!(means[0].contains("3,000,000 tokens together"), "{means:?}");
+
+        let both = "[budget]\ntotal_usd = 5.0\nchatgpt_tokens = 1000\n\
+                    [budget.provider_tokens]\nfast = 10\n";
+        let mut sheet = sheet_of(&plan(both), None);
+        let own = sheet.propose("token-cap", "none", Keep::Saved);
+        let own = own.expect("the sign-in's cap covers it");
+        assert!(own.loosens.is_some());
+        let refused = |sheet: &Sheet| {
+            sheet
+                .propose("sign-in-cap", "none", Keep::Saved)
+                .expect_err("the next chat could not start")
+                .said()
+        };
+        assert!(refused(&sheet).contains("careful has no prices"));
+        sheet.accept(&own, Keep::Saved);
+        assert!(refused(&sheet).contains("careful and fast have no prices"));
+
+        // Where the sign-in has no cap, the provider's own still has to stay.
+        let alone = both.replace("chatgpt_tokens = 1000\n", "");
+        let sheet = sheet_of(&plan(&alone), None);
+        assert!(sheet.propose("token-cap", "none", Keep::Saved).is_err());
+    }
+
     /// A first cap over a model with no price names the row that sets one,
     /// and is taken once it is set, in the same chat.
     #[test]
@@ -1682,9 +1812,6 @@ total_usd = 5.0
         );
     }
 
-    /// A plan paid for by the month has no prices: a cap in tokens holds
-    /// it. The cap is a setting like the others, raising it loosens, and
-    /// it cannot be taken away from under a dollar cap that needs it.
     #[test]
     fn a_cap_on_the_provider_is_changed_like_the_spend_cap() {
         let text = format!("{PRICED}providers = {{ local = 2.0 }}\n");
@@ -1713,6 +1840,9 @@ total_usd = 5.0
             .is_err());
     }
 
+    /// A plan paid for by the month has no prices: a cap in tokens holds
+    /// it. The cap is a setting like the others, raising it loosens, and
+    /// it cannot be taken away from under a dollar cap that needs it.
     #[test]
     fn a_token_cap_is_changed_like_the_spend_cap() {
         let plan = format!("{FILE}\n[budget.provider_tokens]\nlocal = 1000\n");

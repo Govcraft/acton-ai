@@ -274,6 +274,63 @@ async fn a_schema_with_no_accepted_form_leaves_the_call_to_claude() -> Result<()
     Ok(())
 }
 
+const TOO_COMPLEX: &str = "Schema is too complex for compilation.";
+
+#[tokio::test]
+async fn a_schema_too_complex_for_the_service_leaves_the_call_to_claude() -> Result<(), LLMError> {
+    for streams in [false, true] {
+        let mut claude = Claude::answering(|body| {
+            if body["output_config"]["format"].is_object() {
+                return Err(TOO_COMPLEX);
+            }
+            let call = json!({"type": "tool_use", "id": "t", "name": "record", "input": {"n": 3}});
+            Ok(("tool_use", vec![call]))
+        })
+        .await;
+        let tools = [tool("record", "n")];
+        let effort = SamplingParams::default().with_reasoning_effort(ReasoningEffort::Low);
+        let messages = [Message::user("Count.")];
+        let request = ClientRequest::new(&messages)
+            .tools(&tools)
+            .sampling(&effort)
+            .tool_choice(&ToolChoice::Any);
+        let got = ask(&*claude.client("claude-opus-5-6"), request, streams).await?;
+        assert_eq!(got.calls, [("record".to_string(), json!({"n": 3}))]);
+
+        assert_eq!(claude.received()["tool_choice"], json!({"type": "none"}));
+        let again = claude.received();
+        assert_eq!(again["tool_choice"], json!({"type": "auto"}));
+        assert_eq!(again["output_config"], json!({"effort": "low"}));
+        assert!(claude.bodies.try_recv().is_err(), "two requests, no more");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn any_other_refusal_and_a_schema_of_the_callers_own_end_the_request() {
+    let format = ResponseFormat::json_schema("count", tool("record", "n").input_schema);
+    let own = SamplingParams::default().with_response_format(format);
+    let force = ToolChoice::Any;
+    for (refusal, sampling, choice) in [
+        ("output_config: something else", None, Some(&force)),
+        (TOO_COMPLEX, Some(&own), None),
+    ] {
+        let mut claude =
+            Claude::answering(move |_| Err::<(&'static str, Vec<Value>), _>(refusal)).await;
+        let tools = [tool("record", "n")];
+        let messages = [Message::user("Count.")];
+        let mut request = ClientRequest::new(&messages).tools(&tools);
+        request.sampling = sampling;
+        request.tool_choice = choice;
+        let error = ask(&*claude.client("claude-opus-5-6"), request, false)
+            .await
+            .expect_err("it is refused");
+        assert!(error.to_string().contains(refusal), "{error}");
+        claude.received();
+        assert!(claude.bodies.try_recv().is_err(), "one request, no more");
+    }
+}
+
 #[tokio::test]
 async fn a_response_format_holds_the_reply_to_its_schema() -> Result<(), LLMError> {
     let format = |schema| {

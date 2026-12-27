@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use super::UsageSnapshot;
+use super::{TokenStatus, UsageSnapshot, CHATGPT_SIGN_IN};
 
 /// What one provider that is a ChatGPT plan has used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,9 +14,20 @@ pub struct PlanUse {
     pub used_tokens: u64,
     /// The person's cap on it, in tokens, when they set one.
     pub cap_tokens: Option<u64>,
+    /// Whether that cap is the one on the whole ChatGPT sign-in. The tokens
+    /// used are then those of every provider on it.
+    pub shared: bool,
 }
 
 impl PlanUse {
+    fn against(cap: &TokenStatus, shared: bool) -> Self {
+        Self {
+            used_tokens: cap.spent_tokens,
+            cap_tokens: Some(cap.limit_tokens),
+            shared,
+        }
+    }
+
     /// Whether the cap is used up, so that the next request is refused.
     #[must_use]
     pub fn at_cap(self) -> bool {
@@ -30,31 +41,70 @@ impl UsageSnapshot {
     /// The names are the providers that are a ChatGPT plan, for which
     /// [`ActonAI::uses_chatgpt_plan`](crate::facade::ActonAI::uses_chatgpt_plan)
     /// is true. One that was not asked yet is listed with nothing used.
+    ///
+    /// A provider can be held by a token cap of its own and by the one on
+    /// the whole sign-in. It is listed against the one with the least left,
+    /// which is the one that refuses first.
     #[must_use]
     pub fn plan_use<'a>(
         &self,
         plans: impl IntoIterator<Item = &'a str>,
     ) -> BTreeMap<String, PlanUse> {
+        let shared = self.sign_in_cap();
         plans
             .into_iter()
             .map(|name| {
-                let capped = self
+                let own = self
                     .budget
                     .as_ref()
                     .and_then(|budget| budget.provider_tokens.get(name));
-                let used = match capped {
-                    Some(standing) => standing.spent_tokens,
-                    None => self.provider(name).map_or(0, |provider| {
-                        acton_inference_accounting::counted_tokens(&provider.usage)
-                    }),
-                };
-                let plan = PlanUse {
-                    used_tokens: used,
-                    cap_tokens: capped.map(|standing| standing.limit_tokens),
+                let plan = match (own, shared) {
+                    (Some(own), Some(shared))
+                        if own.remaining_tokens() <= shared.remaining_tokens() =>
+                    {
+                        PlanUse::against(own, false)
+                    }
+                    (_, Some(shared)) => PlanUse::against(shared, true),
+                    (Some(own), None) => PlanUse::against(own, false),
+                    (None, None) => PlanUse {
+                        used_tokens: self.tokens_of(name),
+                        cap_tokens: None,
+                        shared: false,
+                    },
                 };
                 (name.to_string(), plan)
             })
             .collect()
+    }
+
+    /// What the providers named in `plans` used together, against the cap
+    /// on the ChatGPT sign-in when there is one.
+    ///
+    /// `plans` is as for [`plan_use`](Self::plan_use).
+    #[must_use]
+    pub fn sign_in_use<'a>(&self, plans: impl IntoIterator<Item = &'a str>) -> PlanUse {
+        match self.sign_in_cap() {
+            Some(standing) => PlanUse::against(standing, true),
+            None => PlanUse {
+                used_tokens: plans
+                    .into_iter()
+                    .fold(0, |sum, name| sum.saturating_add(self.tokens_of(name))),
+                cap_tokens: None,
+                shared: true,
+            },
+        }
+    }
+
+    /// Where the sign-in stands against its cap, when it has one.
+    fn sign_in_cap(&self) -> Option<&TokenStatus> {
+        self.budget.as_ref()?.shared_tokens.get(CHATGPT_SIGN_IN)
+    }
+
+    /// The tokens this runtime used on the provider `name`.
+    fn tokens_of(&self, name: &str) -> u64 {
+        self.provider(name).map_or(0, |provider| {
+            acton_inference_accounting::counted_tokens(&provider.usage)
+        })
     }
 }
 
@@ -98,14 +148,16 @@ mod tests {
             plans["plan"],
             PlanUse {
                 used_tokens: 1_050,
-                cap_tokens: None
+                cap_tokens: None,
+                shared: false,
             }
         );
         assert_eq!(
             plans["unused"],
             PlanUse {
                 used_tokens: 0,
-                cap_tokens: None
+                cap_tokens: None,
+                shared: false,
             }
         );
         // A provider that is no plan is not in it, whatever it used.
@@ -125,8 +177,39 @@ mod tests {
             usage.plan_use(["plan"])["plan"],
             PlanUse {
                 used_tokens: 700_000,
-                cap_tokens: Some(2_000_000)
+                cap_tokens: Some(2_000_000),
+                shared: false,
             }
         );
+
+        // Beside it, the cap on the whole sign-in counts the other plans
+        // too, and each is shown against what it reaches first.
+        let budget = usage.budget.as_mut().expect("set above");
+        budget.shared_tokens.insert(
+            CHATGPT_SIGN_IN.to_string(),
+            TokenStatus {
+                limit_tokens: 3_000_000,
+                spent_tokens: 1_900_000,
+            },
+        );
+        let whole = PlanUse {
+            used_tokens: 1_900_000,
+            cap_tokens: Some(3_000_000),
+            shared: true,
+        };
+        let plans = usage.plan_use(["plan", "unused"]);
+        assert_eq!((plans["plan"], plans["unused"]), (whole, whole));
+        assert_eq!(usage.sign_in_use(["plan", "unused"]), whole);
+        let budget = usage.budget.as_mut().expect("set above");
+        budget
+            .provider_tokens
+            .get_mut("plan")
+            .expect("set above")
+            .limit_tokens = 1_000_000;
+        assert!(!usage.plan_use(["plan"])["plan"].shared);
+
+        // Without a cap it is what all of them used here.
+        usage.budget = None;
+        assert_eq!(usage.sign_in_use(["plan", "unused"]).used_tokens, 1_050);
     }
 }

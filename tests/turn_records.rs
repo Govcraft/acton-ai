@@ -23,8 +23,8 @@ use acton_ai::policy::{Refused, ToolPolicy};
 use acton_ai::prelude::*;
 use acton_ai::record::{
     KeepConversation, LetGo, ListRecords, ReadRecord, RecordKept, Recorded, RecordsConfig,
-    RecordsErrorKind, RecordsRemoved, RecordsRemover, RunRecord, TurnBegan, TurnEnding, TurnOver,
-    TurnRecorded, TurnRecords, WhenKept,
+    RecordsErrorKind, RecordsRemoved, RecordsRemover, RunRecord, SetupPart, TurnBegan, TurnEnding,
+    TurnOver, TurnRecorded, TurnRecords, WhenKept,
 };
 use acton_ai::safe_defaults::SafeDefaults;
 use mock_llm::{MockServer, Round};
@@ -787,5 +787,120 @@ async fn what_goes_with_a_no_reaches_the_model_the_screen_and_the_record() {
     );
     let text = std::fs::read_to_string(&file).expect("it reads");
     assert!(!text.contains(KEY));
+    ai.shutdown().await.expect("a clean shutdown");
+}
+
+/// Two providers, each with a server of its own, and a tool that waits.
+async fn two_providers(app: &str, near: &MockServer, far: &MockServer, gate: &Gate) -> ActonAI {
+    let config = acton_ai::config::from_str(&format!(
+        "default_provider = \"near\"\n{}context_window_tokens = 32768\nfailover = [\"far\"]\n{}\
+         context_window_tokens = 65536\n",
+        near.provider_toml("near", "near-model"),
+        far.provider_toml("far", "far-model"),
+    ))
+    .expect("it parses");
+    let gate = gate.clone();
+    ActonAI::builder()
+        .app_name(app)
+        .apply_config(config)
+        .expect("it applies")
+        .with_tool(tool("slow"), move |_| {
+            let gate = gate.clone();
+            async move {
+                let _ = gate.began.send(());
+                let _go = gate.go.acquire().await;
+                Ok(json!("slow"))
+            }
+        })
+        .launch()
+        .await
+        .expect("launches")
+}
+
+/// The record states what its turn ran under from the start, also when the
+/// person changes a setting before it is over. The next turn's has the
+/// change, and another setup code.
+#[tokio::test]
+async fn a_change_in_the_middle_of_a_turn_is_in_the_next_ones_record() {
+    let near = MockServer::start(vec![
+        Round::tool_call("call_1", "slow", json!({})),
+        Round::text("done"),
+        Round::text("again"),
+    ])
+    .await;
+    let far = MockServer::start(vec![]).await;
+    let (gate, mut begins) = Gate::new();
+    let ai = two_providers("records-mid-turn", &near, &far, &gate).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let records = TurnRecords::start(&ai, RecordsConfig::new(folder.path())).await;
+    let chat = ai.conversation().build().await;
+    keep(&records, &chat).await;
+
+    let change = async {
+        begins.recv().await.expect("the tool runs");
+        let window = SettingChange::set(["providers", "near", "context_window_tokens"], 16_384);
+        let changed = ai
+            .change_settings(ChangeSettings::for_this_run([window], Caller::Person))
+            .await
+            .expect("answered");
+        assert!(
+            matches!(changed, SettingsOutcome::Changed { .. }),
+            "{changed:?}"
+        );
+        gate.open();
+    };
+    let ((first, before), ()) = tokio::join!(turn(&records, &chat, "please"), change);
+    let (second, after) = turn(&records, &chat, "and now").await;
+
+    for (id, window) in [(&first, 32_768), (&second, 16_384)] {
+        let record = stored(&kept(&records, &chat, id).await.result.expect("written"));
+        let effective = &record.meta["config"]["effective"];
+        assert_eq!(
+            effective["providers"]["near"]["context_window_tokens"],
+            window
+        );
+        for round in &record.rounds {
+            let limits = round.limits.expect("a request says its limits");
+            assert_eq!(limits.context_window_tokens, Some(window));
+        }
+    }
+    let (before, after) = (&before.receipt.setups[0], &after.receipt.setups[0]);
+    assert_ne!(before.id(), after.id());
+    assert_eq!(after.changed_since(before), [SetupPart::Limits]);
+    ai.shutdown().await.expect("a clean shutdown");
+}
+
+/// The record names the provider its conversation is on, and each request
+/// the one that served it, which is another when the first one failed.
+#[tokio::test]
+async fn a_record_names_the_conversations_provider_and_each_requests_own() {
+    let near = MockServer::start(vec![Round::server_error()]).await;
+    let far = MockServer::start(vec![Round::text("stood in"), Round::text("moved")]).await;
+    let (gate, _begins) = Gate::new();
+    let ai = two_providers("records-providers", &near, &far, &gate).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let records = TurnRecords::start(&ai, RecordsConfig::new(folder.path())).await;
+    let chat = ai.conversation().build().await;
+    keep(&records, &chat).await;
+
+    let (stood_in, _) = turn(&records, &chat, "who is there?").await;
+    chat.set_provider("far").await.expect("it is known");
+    let (moved, _) = turn(&records, &chat, "and now?").await;
+
+    let record = stored(&kept(&records, &chat, &stood_in).await.result.expect("kept"));
+    assert_eq!(record.meta["provider"]["name"], "near");
+    assert_eq!(record.meta["provider"]["model"], "near-model");
+    let last = record.rounds.last().expect("a request");
+    assert_eq!(last.provider, "far");
+    assert_eq!(last.instead_of.as_deref(), Some("near"));
+    let limits = last.limits.expect("a request says its limits");
+    assert_eq!(limits.context_window_tokens, Some(65_536));
+
+    let record = stored(&kept(&records, &chat, &moved).await.result.expect("kept"));
+    assert_eq!(record.meta["provider"]["name"], "far");
+    assert_eq!(record.meta["provider"]["model"], "far-model");
+    let last = record.rounds.last().expect("a request");
+    assert_eq!(last.provider, "far");
+    assert_eq!(last.instead_of, None);
     ai.shutdown().await.expect("a clean shutdown");
 }

@@ -328,11 +328,14 @@ pub struct CreateSession {
     /// in a project that already has chats. `None` for a session of no
     /// project.
     pub project: Option<String>,
+    /// The ID its conversation already runs under. `None` has the store
+    /// give it a new one.
+    pub conversation: Option<ConversationId>,
 }
 
 impl CreateSession {
     /// A session by this name for this agent, with no system prompt, no
-    /// metadata and no project.
+    /// metadata and no project, and a new conversation.
     #[must_use]
     pub fn named(name: impl Into<String>, agent_id: AgentId) -> Self {
         Self {
@@ -341,6 +344,7 @@ impl CreateSession {
             system_prompt: None,
             metadata: None,
             project: None,
+            conversation: None,
         }
     }
 
@@ -364,12 +368,26 @@ impl CreateSession {
         self.project = Some(project.into());
         self
     }
+
+    /// Creates the session behind a conversation that already runs, under
+    /// [the ID it has](crate::conversation::Conversation::id).
+    ///
+    /// An application can start a chat, and create its session once there is
+    /// something to save. What was recorded under the ID until then belongs
+    /// to the session. The request is refused with
+    /// [`ConversationExists`](crate::memory::PersistenceErrorKind::ConversationExists)
+    /// when the store has a conversation with that ID.
+    #[must_use]
+    pub fn for_conversation(mut self, conversation: ConversationId) -> Self {
+        self.conversation = Some(conversation);
+        self
+    }
 }
 
 /// Reply to [`CreateSession`].
 #[acton_message]
 pub struct SessionCreated {
-    /// The conversation minted for the session, or why none was.
+    /// The session's conversation, or why there is none.
     pub result: Result<ConversationId, PersistenceError>,
 }
 
@@ -1688,6 +1706,7 @@ fn configure_session_write_handlers(builder: &mut ManagedActor<Idle, MemoryStore
         let system_prompt = msg.system_prompt.clone();
         let metadata = msg.metadata.clone();
         let project = msg.project.clone();
+        let conversation = msg.conversation.clone().unwrap_or_default();
 
         let conn = match actor.model.ready_connection() {
             Ok(conn) => conn,
@@ -1702,15 +1721,17 @@ fn configure_session_write_handlers(builder: &mut ManagedActor<Idle, MemoryStore
             .fetch_add(1, Ordering::Relaxed);
 
         Reply::pending(async move {
-            let result = persistence::create_session_in(
+            let result = persistence::create_session_for(
                 &conn,
+                &conversation,
                 &name,
                 &agent_id,
                 system_prompt.as_deref(),
                 metadata.as_deref(),
                 project.as_deref(),
             )
-            .await;
+            .await
+            .map(|()| conversation);
             log_failure("create_session", &result);
             reply.send(SessionCreated { result }).await;
         })

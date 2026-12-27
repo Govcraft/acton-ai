@@ -126,12 +126,21 @@ pub struct PersistCtx<'a> {
     pub store: &'a ActorHandle,
     pub conversation_id: &'a ConversationId,
     pub session_name: &'a str,
+    /// How far the conversation is saved as the chat begins.
+    pub saved: Saved,
     /// The runtime whose keys and sign-in tokens are taken out of a turn's
     /// messages before they are stored. Asked for each turn, because a
     /// token is renewed while the chat is open.
     pub runtime: Option<&'a ActonAI>,
     /// Secrets to take out besides.
     pub secrets: Secrets,
+}
+
+/// How far `conv` is saved as a chat with it begins.
+fn saved_so_far(conv: &Conversation, persist: &Option<PersistCtx<'_>>) -> Saved {
+    persist
+        .as_ref()
+        .map_or_else(|| Saved::all_of(&conv.history()), |ctx| ctx.saved.clone())
 }
 
 /// Options bag for [`run`]. Passing a struct keeps the signature stable as
@@ -524,8 +533,7 @@ pub async fn run(
     settle_files(&mut agents, &theme).await;
 
     let mut last_user_message: Option<String> = None;
-    // Index of the next history message to flush. Reset to 0 on /clear.
-    let mut saved = Saved::all_of(&conv.history());
+    let mut saved = saved_so_far(conv, &persist);
     // A change to a setting that waits for the person to type its word.
     let mut awaiting_word: Option<Pending> = None;
 
@@ -1208,6 +1216,17 @@ mod tests {
     };
     use crate::messages::StopReason;
 
+    /// What the session holds, as a chat that opens it is given it.
+    async fn as_opened(
+        store: &ActorHandle,
+        conversation_id: &ConversationId,
+    ) -> Result<Vec<Message>, crate::memory::PersistenceError> {
+        let request = crate::memory::LoadConversationHistory {
+            conversation_id: conversation_id.clone(),
+        };
+        store.ask(request).await.expect("the store answers").result
+    }
+
     /// `messages` as a session keeps them.
     fn cleaned(messages: &[Message], secrets: &Secrets) -> Vec<Message> {
         messages
@@ -1289,6 +1308,7 @@ mod tests {
                 system_prompt: None,
                 metadata: None,
                 project: None,
+                conversation: None,
             })
             .await
             .expect("the store answers")
@@ -1384,11 +1404,12 @@ mod tests {
             store: &store,
             conversation_id: &conversation_id,
             session_name: "main",
+            saved: Saved::all_of(&conv.history()).at(0),
             runtime: None,
             secrets: secrets.clone(),
         });
 
-        let mut cursor = Saved::all_of(&conv.history());
+        let mut cursor = saved_so_far(&conv, &persist);
         let mut summaries = 0;
         for turn in 1..=12 {
             let asked = format!("ask {turn:02} {}", "question ".repeat(110));
@@ -1426,9 +1447,7 @@ mod tests {
 
             // What a later start loads is that history, with the key the
             // tool printed taken out.
-            let resumed = crate::cli::chat_session::history(&store, &conversation_id)
-                .await
-                .expect("loads");
+            let resumed = as_opened(&store, &conversation_id).await.expect("loads");
             assert_eq!(resumed, cleaned(&history, &secrets), "turn {turn}");
         }
         // Some of those turns summarized, which is the harder case to save.
@@ -1556,11 +1575,12 @@ mod tests {
             store: &store,
             conversation_id: &conversation_id,
             session_name: "main",
+            saved: Saved::all_of(&conv.history()).at(0),
             runtime: None,
             secrets: secrets.clone(),
         });
 
-        let mut cursor = Saved::all_of(&conv.history());
+        let mut cursor = saved_so_far(&conv, &persist);
         let mut summaries = 0;
         for turn in 1..=14 {
             // Every third turn is stopped once its tool has run.
@@ -1599,9 +1619,7 @@ mod tests {
                 let again = Sent::again(&conv, &asked, &cursor);
                 assert_eq!(again.turn(&[]).attempt, Attempt::Again, "turn {turn}");
             }
-            let resumed = crate::cli::chat_session::history(&store, &conversation_id)
-                .await
-                .expect("loads");
+            let resumed = as_opened(&store, &conversation_id).await.expect("loads");
             assert_eq!(resumed, cleaned(&history, &secrets), "turn {turn}");
         }
         assert!(summaries >= 1, "{summaries} summaries");
@@ -1688,11 +1706,12 @@ mod tests {
             store: &store,
             conversation_id: &conversation_id,
             session_name: "main",
+            saved: Saved::all_of(&conv.history()).at(0),
             runtime: None,
             secrets: Secrets::default(),
         });
 
-        let mut cursor = Saved::all_of(&conv.history());
+        let mut cursor = saved_so_far(&conv, &persist);
         let mut summaries = 0;
         for turn in 1..=24 {
             let asked = format!("ask {turn:02} {}", "question ".repeat(110));
@@ -1721,9 +1740,7 @@ mod tests {
                     .filter(|message| message.text() == asked)
                     .count();
                 assert_eq!(times_asked, 1, "turn {turn}, attempt {attempt}");
-                let resumed = crate::cli::chat_session::history(&store, &conversation_id)
-                    .await
-                    .expect("loads");
+                let resumed = as_opened(&store, &conversation_id).await.expect("loads");
                 assert_eq!(resumed, history, "turn {turn}, attempt {attempt}");
             }
         }
@@ -1775,11 +1792,12 @@ mod tests {
             store: &store,
             conversation_id: &conversation_id,
             session_name: "main",
+            saved: Saved::all_of(&conv.history()).at(0),
             runtime: None,
             secrets: Secrets::default(),
         });
 
-        let mut cursor = Saved::all_of(&conv.history());
+        let mut cursor = saved_so_far(&conv, &persist);
         let mut summaries = 0;
         for turn in 1..=30 {
             let asked = format!("ask {turn:02} {}", "question ".repeat(110));
@@ -1790,9 +1808,7 @@ mod tests {
                 .await
                 .expect("the turn is saved");
 
-            let resumed = crate::cli::chat_session::history(&store, &conversation_id)
-                .await
-                .expect("loads");
+            let resumed = as_opened(&store, &conversation_id).await.expect("loads");
             assert_eq!(resumed, conv.history(), "after turn {turn}");
         }
         assert!(summaries >= 2, "{summaries} summaries");

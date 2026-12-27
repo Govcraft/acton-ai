@@ -363,6 +363,33 @@ pub enum ActonAIErrorKind {
         /// The most the refused request could have used.
         request_tokens: u64,
     },
+    /// The token cap on the ChatGPT sign-in is spent, by all the providers
+    /// that use it together, so the request was refused before it was sent.
+    ///
+    /// Raise it with
+    /// [`Budget::chatgpt_tokens`](crate::accounting::Budget::chatgpt_tokens)
+    /// or `chatgpt_tokens` under `[budget]` in your config file.
+    /// [`ActonAIError::is_budget_exceeded`] is true for this kind too.
+    SignInTokenCapReached {
+        /// The cap, in tokens.
+        limit_tokens: u64,
+        /// Tokens counted when the request was refused.
+        spent_tokens: u64,
+    },
+    /// The request could have taken the providers that use the ChatGPT
+    /// sign-in past the token cap on it, so it was refused before it was
+    /// sent.
+    ///
+    /// Only raised when the budget keeps a ledger. Nothing is over the cap
+    /// yet. [`ActonAIError::is_budget_exceeded`] is true for this kind too.
+    SignInTokenCapWouldBeExceeded {
+        /// The cap, in tokens.
+        limit_tokens: u64,
+        /// Tokens counted plus those set aside for requests in flight.
+        committed_tokens: u64,
+        /// The most the refused request could have used.
+        request_tokens: u64,
+    },
     /// The turn used every tool round it was allowed and the model still
     /// had not finished.
     ///
@@ -745,6 +772,8 @@ impl ActonAIError {
                 | ActonAIErrorKind::BudgetWouldBeExceeded { .. }
                 | ActonAIErrorKind::TokenCapReached { .. }
                 | ActonAIErrorKind::TokenCapWouldBeExceeded { .. }
+                | ActonAIErrorKind::SignInTokenCapReached { .. }
+                | ActonAIErrorKind::SignInTokenCapWouldBeExceeded { .. }
         )
     }
 
@@ -768,10 +797,15 @@ impl ActonAIError {
                 match scope {
                     BudgetScope::Total => ("total_usd", None),
                     BudgetScope::Provider(name) => ("providers", Some(name)),
+                    // No cap in dollars is shared.
+                    _ => return None,
                 }
             }
             Kind::TokenCapReached { provider, .. }
             | Kind::TokenCapWouldBeExceeded { provider, .. } => ("provider_tokens", Some(provider)),
+            Kind::SignInTokenCapReached { .. } | Kind::SignInTokenCapWouldBeExceeded { .. } => {
+                ("chatgpt_tokens", None)
+            }
             _ => return None,
         };
         let key = ["budget", section].map(String::from).into_iter();
@@ -912,6 +946,33 @@ impl fmt::Display for ActonAIError {
                     "token cap reached for provider `{provider}`: {spent_tokens} tokens used \
                      against a cap of {limit_tokens}; the request was refused before it was \
                      sent. {}",
+                    self.raise_the_cap(),
+                )
+            }
+            ActonAIErrorKind::SignInTokenCapReached {
+                limit_tokens,
+                spent_tokens,
+            } => {
+                write!(
+                    f,
+                    "token cap reached for the ChatGPT sign-in: {spent_tokens} tokens used by \
+                     the providers on it, against a cap of {limit_tokens}; the request was \
+                     refused before it was sent. {}",
+                    self.raise_the_cap(),
+                )
+            }
+            ActonAIErrorKind::SignInTokenCapWouldBeExceeded {
+                limit_tokens,
+                committed_tokens,
+                request_tokens,
+            } => {
+                write!(
+                    f,
+                    "token cap would be exceeded for the ChatGPT sign-in: {committed_tokens} \
+                     tokens are used or set aside for requests in flight by the providers on \
+                     it, and this request could use up to {request_tokens}, against a cap of \
+                     {limit_tokens}; the request was refused before it was sent. {}, or lower \
+                     the provider's `max_tokens` so that a request can use fewer",
                     self.raise_the_cap(),
                 )
             }
