@@ -221,6 +221,33 @@ impl AgentsDesk {
         ))
     }
 
+    /// The actor that keeps them.
+    pub(crate) const fn files(&self) -> &ActorHandle {
+        &self.files
+    }
+
+    /// What the person was not told yet of files that are there and cannot
+    /// be used, one line each. They count as told from here on.
+    pub(crate) async fn left_out(&self) -> Vec<String> {
+        // That nobody could look is said with the turn.
+        let Ok(view) = self.look().await else {
+            return Vec::new();
+        };
+        let news = view.news;
+        if news.is_empty() {
+            return Vec::new();
+        }
+        let mut said: Vec<String> = news
+            .trouble
+            .as_deref()
+            .map(not_looked_at)
+            .into_iter()
+            .collect();
+        said.extend(news.files.iter().map(left_out));
+        self.files.send(LeftOutTold { news }).await;
+        said
+    }
+
     /// Gives the model what is in force, for the message sent next. Returns
     /// the names of those files, and what the person has to know.
     pub(crate) async fn give(&self, conv: &Conversation) -> (Vec<ContextSource>, Vec<String>) {
@@ -247,7 +274,7 @@ impl AgentsDesk {
     }
 }
 
-fn not_looked_at(why: &str) -> String {
+pub(super) fn not_looked_at(why: &str) -> String {
     format!(
         "AGENTS.md files were left out, because they could not be looked at: {}",
         super::printable(why)

@@ -32,6 +32,7 @@ pub mod style;
 mod text;
 pub mod tool_render;
 mod tool_view;
+mod turn_news;
 mod viewer;
 
 pub(crate) use agents_md::{left_out, AgentsDesk, Around};
@@ -57,6 +58,7 @@ use crate::messages::{
 };
 use crate::secrets::Secrets;
 use crate::session::row::{LastExchange, What};
+use crate::session::sessions::OpenSession;
 use crate::session::turn::{Attempt, Saved};
 use crate::types::{ConversationId, TurnId};
 
@@ -149,6 +151,10 @@ fn saved_so_far(conv: &Conversation, persist: &Option<PersistCtx<'_>>) -> Saved 
 /// Options bag for [`run`]. Passing a struct keeps the signature stable as
 /// new toggles land in follow-up PRs.
 pub struct RunOptions<'a> {
+    /// The chat, to be opened for the pinned input box. Given when
+    /// [`pinned`] says that this terminal can show it. Without it the chat
+    /// gets the line prompt.
+    pub(crate) open: Option<OpenSession>,
     /// Who keeps what is typed, and what was typed before.
     pub(crate) typed: Option<(ChatTyped, Vec<String>)>,
     pub persist: Option<PersistCtx<'a>>,
@@ -358,14 +364,15 @@ pub fn pinned() -> bool {
 pub async fn run(
     conv: &Conversation,
     ai: &ActonAI,
-    options: RunOptions<'_>,
+    mut options: RunOptions<'_>,
 ) -> Result<(), ActonAIError> {
     // A terminal gets the input box pinned at its bottom. Anything else,
     // and a terminal that cannot move its cursor, gets the line prompt.
-    if live::usable() {
-        return live::run(conv, ai, options).await;
+    if let Some(open) = options.open.take() {
+        return live::run(conv, ai, open, options).await;
     }
     let RunOptions {
+        open: _,
         typed,
         persist,
         render_markdown,
@@ -476,7 +483,7 @@ pub async fn run(
             &msg.summary,
             &theme_for_result,
         );
-        if let Some(hint) = screen::search_setup_hint(msg) {
+        if let Some(hint) = screen::search_setup_hint(&msg.into()) {
             tool_render::render_search_hint(&hint, &theme_for_result);
         }
     });
@@ -831,8 +838,7 @@ async fn confirm_at_the_prompt(desk: &SettingsDesk, pending: &Pending, typed: &s
 /// A message on its way to the model: new, or sent again with `/retry`
 /// after its turn failed or was stopped.
 #[derive(Debug, Clone)]
-pub(crate) struct Sent<'a> {
-    pub(crate) text: &'a str,
+pub(crate) struct Sent {
     /// The message as it is sent: the text, and any pictures it names.
     pub(crate) content: Content,
     /// Whether the message is already at the end of the conversation,
@@ -841,11 +847,10 @@ pub(crate) struct Sent<'a> {
     kept: bool,
 }
 
-impl<'a> Sent<'a> {
+impl Sent {
     /// A message the person has just entered.
-    pub(crate) fn new(text: &'a str) -> Self {
+    pub(crate) fn new(text: &str) -> Self {
         Self {
-            text,
             content: text.into(),
             kept: false,
         }
@@ -853,7 +858,7 @@ impl<'a> Sent<'a> {
 
     /// `text` sent again. `saved` is how much of the conversation has been
     /// saved: a message that is its last, and saved, is not added again.
-    pub(crate) fn again(conv: &Conversation, text: &'a str, saved: &Saved) -> Self {
+    pub(crate) fn again(conv: &Conversation, text: &str, saved: &Saved) -> Self {
         let history = conv.history();
         // With the pictures it was sent with, whatever has become of their
         // files.
@@ -864,7 +869,6 @@ impl<'a> Sent<'a> {
             .unwrap_or_else(|| Message::user(text));
         let kept = saved.awaits_answer(&history, &conv.added_while_it_worked(), &asked);
         Self {
-            text,
             content: if kept { asked.content } else { text.into() },
             kept,
         }
@@ -932,7 +936,7 @@ pub(crate) async fn clear(conv: &Conversation, memory: Option<&ActorHandle>) {
 async fn tell_memory_news(
     conv: &Conversation,
     memory: Option<&ActorHandle>,
-    sent: &Sent<'_>,
+    sent: &Sent,
     persist: &Option<PersistCtx<'_>>,
     saved: &mut Saved,
 ) -> Result<Option<String>, ActonAIError> {
@@ -1013,7 +1017,7 @@ enum Next {
 /// carrying on would lose what is said from here.
 async fn take_turn(
     ctx: &TurnContext<'_>,
-    sent: &Sent<'_>,
+    sent: &Sent,
     persist: &Option<PersistCtx<'_>>,
     saved: &mut Saved,
     agents: &Option<AgentsDesk>,
@@ -1100,7 +1104,7 @@ struct TurnContext<'a> {
 
 async fn send_turn(
     ctx: &TurnContext<'_>,
-    sent: &Sent<'_>,
+    sent: &Sent,
     files: Vec<crate::audit::ContextSource>,
 ) -> Result<TurnOutcome, ActonAIError> {
     // Reset the screen for this turn: the label is due again, a previous
@@ -1489,7 +1493,7 @@ mod tests {
             let asked = format!("ask {turn:02} {}", "question ".repeat(110));
             let sent = Sent::new(&asked);
             let answer = conv
-                .send_with(sent.text, sent.options())
+                .send_with(sent.content.clone(), sent.options())
                 .await
                 .expect("an answer");
             summaries += answer.compactions.len();
@@ -1664,14 +1668,14 @@ mod tests {
             let sent = Sent::new(&asked);
             let records = if stopped {
                 tokio::select! {
-                    _ = conv.send_with(sent.text, sent.options()) => {
+                    _ = conv.send_with(sent.content.clone(), sent.options()) => {
                         panic!("turn {turn} was to be stopped")
                     }
                     () = client.waiting.notified() => Vec::new(),
                 }
             } else {
                 let answer = conv
-                    .send_with(sent.text, sent.options())
+                    .send_with(sent.content.clone(), sent.options())
                     .await
                     .expect("an answer");
                 answer.compactions
@@ -1800,7 +1804,7 @@ mod tests {
                     Sent::again(&conv, &asked, &cursor)
                 };
                 assert_eq!(sent.kept, attempt > 0, "turn {turn}, attempt {attempt}");
-                let outcome = conv.send_with(sent.text, sent.options()).await;
+                let outcome = conv.send_with(sent.content.clone(), sent.options()).await;
                 assert_eq!(outcome.is_err(), attempt < refusals, "turn {turn}");
                 let records = outcome.map(|answer| answer.compactions).unwrap_or_default();
                 summaries += records.len();
