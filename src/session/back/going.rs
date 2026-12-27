@@ -19,7 +19,8 @@ use crate::kept_files::{
 };
 use crate::memory::note::wrap_within;
 use crate::memory::{
-    BranchSession, Branched, ReleaseSession, SaveSessionTurn, SessionBranch, SessionTurn,
+    BranchSession, Branched, ListSessions, ReleaseSession, SaveSessionTurn, SessionBranch,
+    SessionInfo, SessionTurn,
 };
 use crate::messages::Message;
 use crate::prompt::BackgroundTurn;
@@ -268,6 +269,9 @@ pub struct GoneBack {
     pub files: Option<FilesBack>,
     /// The conversation. `None` when it was not asked for.
     pub conversation: Option<ConversationBack>,
+    /// After an undoing, which brings only files back: the session that has
+    /// the conversation as it was before it went back, when it did.
+    pub earlier: Option<String>,
 }
 
 impl GoneBack {
@@ -670,8 +674,24 @@ async fn put_back(setup: &Setup, rows: &[Row], wanted: &Wanted) -> Result<Looked
         let note = done.note(said.map_or("", |said| &*said.text));
         looked.told = tell(&setup.conversation, note).await;
     }
+    if matches!(wanted, Wanted::Undo(_)) {
+        looked.gone.earlier = earlier(setup).await;
+    }
     looked.gone.files = Some(FilesBack::Done(done));
     Ok(looked)
+}
+
+/// The session this chat goes on from, with what was said since. `None` when
+/// this chat never went back, and when the store doesn't say.
+async fn earlier(setup: &Setup) -> Option<String> {
+    let place = setup.place.as_ref()?;
+    let listed = place.store.ask_with_timeout(ListSessions, STORE_REPLY);
+    let sessions = listed.await.ok()?.result.ok()?;
+    let is_it = |session: &SessionInfo| {
+        let mark = session.set_aside.as_ref();
+        mark.is_some_and(|mark| mark.by == place.conversation)
+    };
+    Some(sessions.into_iter().find(is_it)?.name)
 }
 
 /// Says what is left to say when nobody knows which files went back. The

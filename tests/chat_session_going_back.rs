@@ -439,6 +439,9 @@ async fn files_that_went_back_with_the_conversation_can_be_had_again_from_either
         assert_eq!(names(done(&undone)), [("a", true), ("b", true)]);
         assert_eq!(app.file("a").as_deref(), Some("two"));
         assert_eq!(app.file("b").as_deref(), Some("three"));
+        // The conversation stays back, and where the rest of it is, is said.
+        let earlier = (!from_the_old_one).then_some("main-before");
+        assert_eq!(undone.earlier.as_deref(), earlier);
 
         assert_eq!(places(other).await.undo, None);
         let twice = go(other, GoBack::undoing(undo)).await;

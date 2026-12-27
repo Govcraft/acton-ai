@@ -76,7 +76,10 @@ impl Chats {
 
     /// The question or the list, above the box.
     pub(super) fn panel_rows(&self, open: &str, room: usize, most: usize) -> Vec<Line> {
-        let most = most.saturating_sub(1);
+        // A row of air goes under it, unless there is room for no more than
+        // one.
+        let air = usize::from(most > 1);
+        let most = most - air;
         let mut rows = match &self.step {
             Step::Choosing(panel) => panel.rows(room, most),
             Step::Leaving(_) => {
@@ -90,7 +93,7 @@ impl Chats {
             _ => return Vec::new(),
         };
         rows.truncate(most);
-        rows.push(Line::new());
+        rows.extend((air > 0).then(Line::new));
         rows
     }
 
@@ -107,10 +110,20 @@ impl Chats {
         Some(Line::plain("  ").with(Tone::Dim, truncate(&said, inner)))
     }
 
+    /// What the bottom row says meanwhile. The keys of a turn or a command
+    /// that goes on behind it do something else here.
     pub(super) fn status_row(&self, spin: usize) -> Option<Line> {
-        let spin = SPINNER[spin % SPINNER.len()];
-        matches!(self.step, Step::Going)
-            .then(|| Line::plain("  ").with(Tone::Busy, format!("{spin} Closing this chat")))
+        let said = match &self.step {
+            Step::Here => return None,
+            Step::Going => {
+                let spin = SPINNER[spin % SPINNER.len()];
+                let row = Line::plain("  ");
+                return Some(row.with(Tone::Busy, format!("{spin} Closing this chat")));
+            }
+            Step::Leaving(_) => "  enter leaves this chat · esc stays in it",
+            _ => "  esc goes back to this chat",
+        };
+        Some(Line::dim(said))
     }
 }
 
@@ -296,6 +309,7 @@ mod tests {
         assert_eq!(wants(&mut screen), [ForChats::Open(1, other)]);
         screen.another_ready(1, Ok(ready(true)));
         assert!(text(&screen).contains("1 question"), "{}", text(&screen));
+        assert!(text(&screen).contains("enter leaves this chat"));
         screen.key(press(KeyCode::Enter), Instant::now());
         assert!(wants(&mut screen).is_empty());
         assert!(text(&screen).contains("api.example.com"));

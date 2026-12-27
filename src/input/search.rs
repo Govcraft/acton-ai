@@ -108,6 +108,12 @@ impl Search {
         self.look_from(0);
     }
 
+    /// The person took all they typed back, to search for something else.
+    pub fn clear(&mut self) {
+        self.words.clear();
+        self.look_from(0);
+    }
+
     /// Shows the one before. Whether there is one: at the oldest, what is
     /// shown stays.
     pub fn older(&mut self) -> bool {

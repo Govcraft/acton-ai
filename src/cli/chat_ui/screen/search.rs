@@ -188,6 +188,7 @@ impl Screen {
             }
             KeyCode::Backspace => search.take_back(),
             KeyCode::Char('h') if control => search.take_back(),
+            KeyCode::Char('u') if control => search.clear(),
             // One that came with other keys is the end of a paste.
             KeyCode::Enter | KeyCode::Tab if !self.burst => {
                 if let Some(found) = search.found() {
@@ -334,5 +335,17 @@ mod tests {
         assert!(shown.contains("search: line 33"), "{shown}");
         screen.pasted("\u{1b}[2J", Instant::now());
         assert!(!text(&screen).contains('\u{1b}'));
+    }
+
+    #[test]
+    fn ctrl_u_takes_back_all_that_was_typed_and_the_search_goes_on() {
+        let mut screen = screen(&["add a flag"]);
+        key(&mut screen, control('r'));
+        type_text(&mut screen, "nothing", Instant::now());
+        key(&mut screen, control('u'));
+        type_text(&mut screen, "flag", Instant::now());
+        let text = shown(&screen, Instant::now()).join("\n");
+        assert!(text.contains("› add a flag"), "{text}");
+        assert!(text.contains("search: flag"), "{text}");
     }
 }

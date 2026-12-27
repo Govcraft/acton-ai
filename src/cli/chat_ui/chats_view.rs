@@ -140,6 +140,10 @@ impl Panel {
                 self.typed.clear();
                 self.at = 0;
             }
+            KeyCode::Char('u') if control => {
+                self.typed.clear();
+                self.at = 0;
+            }
             KeyCode::Backspace => {
                 self.typed.pop();
                 self.at = 0;
@@ -166,29 +170,36 @@ impl Panel {
 
     /// The list's rows, no more than `most` of them.
     pub(crate) fn rows(&self, room: usize, most: usize) -> Vec<Line> {
+        if most == 0 {
+            return Vec::new();
+        }
         let choices = self.choices();
         let names = self.name_columns();
         let list = choices.iter().enumerate();
         let list: Vec<Line> = list
             .map(|(place, choice)| self.row(*choice, place == self.at, names, room))
             .collect();
-        let title = format!("  Chats of {}", make_safe(&self.project));
-        let mut rows = vec![Line::of(Tone::Strong, truncate(&title, room))];
-        // The title and the line on other projects are always there.
-        let window = most.saturating_sub(2);
-        let shown = if list.len() <= window {
-            list.len()
-        } else {
-            window.saturating_sub(1)
-        };
+        // The chat with the mark comes before anything around the list. As
+        // the window gets lower the count of those that are left out goes
+        // first, then the line on other projects, then the title.
+        let (titled, others) = (most > 1, most > 2);
+        let window = most - usize::from(titled) - usize::from(others);
+        let counted = list.len() > window && window > 1;
+        let shown = list.len().min(window - usize::from(counted));
         let from = (self.at + 1).saturating_sub(shown);
         let hidden = list.len() - shown;
+        let mut rows = Vec::new();
+        if titled {
+            let title = format!("  Chats of {}", make_safe(&self.project));
+            rows.push(Line::of(Tone::Strong, truncate(&title, room)));
+        }
         rows.extend(list.into_iter().skip(from).take(shown));
-        if hidden > 0 {
+        if counted {
             rows.push(Line::dim(format!("    … {} more", count(hidden as u64))));
         }
-        rows.push(elsewhere(room));
-        rows.truncate(most);
+        if others {
+            rows.push(elsewhere(room));
+        }
         rows
     }
 
@@ -508,7 +519,7 @@ mod tests {
     }
 
     #[test]
-    fn typing_finds_a_chat_by_its_name_or_what_was_said() {
+    fn typing_finds_a_chat_by_its_name_or_what_was_asked() {
         let mut panel = panel();
         for c in "Flag ADD".chars() {
             assert_eq!(press(&mut panel, KeyCode::Char(c)), Did::Stay);
@@ -520,6 +531,10 @@ mod tests {
         assert!(panel.keys().contains("nothing"));
         assert_eq!(press(&mut panel, KeyCode::Enter), Did::Stay);
         assert_eq!(press(&mut panel, KeyCode::Esc), Did::Stay);
+        press(&mut panel, KeyCode::Char('x'));
+        let clears = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(panel.key(clears), Did::Stay);
+        assert!(panel.typed.is_empty());
         assert_eq!(press(&mut panel, KeyCode::Esc), Did::Close);
     }
 
@@ -537,6 +552,14 @@ mod tests {
             rows.iter().any(|row| row.contains("› chat-29")),
             "{rows:#?}"
         );
+        // Also where there is room for little else.
+        for most in 1..10 {
+            let rows: Vec<String> = panel.rows(80, most).iter().map(Line::text).collect();
+            assert_eq!(rows.len(), most, "{rows:#?}");
+            let marked = rows.iter().any(|row| row.contains("› chat-29"));
+            assert!(marked, "{most}: {rows:#?}");
+        }
+        assert!(panel.rows(80, 0).is_empty());
     }
 
     #[test]

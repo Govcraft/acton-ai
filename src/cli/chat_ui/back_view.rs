@@ -544,6 +544,13 @@ pub(crate) fn outcome_lines(went: &WentBack, workspace: &Path) -> Vec<Line> {
         ))),
         None => {}
     }
+    if let Some(earlier) = &gone.earlier {
+        let earlier = make_safe(earlier);
+        lines.push(Line::dim(format!(
+            "  Only files come forward again. The conversation from before it went back is in \
+             the session '{earlier}': /sessions {earlier} opens it."
+        )));
+    }
     lines
 }
 

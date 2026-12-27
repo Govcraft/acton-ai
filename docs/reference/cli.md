@@ -199,7 +199,7 @@ A chat that ends prints the command that resumes it, named as the program was st
 
 ### Change to another chat
 
-`/sessions` lists the chats of the project and those of no project, the one used last first. Type to find one by its name or by what was said in it, choose with the arrows, and press Enter. `/sessions NAME` goes there without the list, and `/new` starts another chat of the project. The program stays open: the window is emptied and the other chat shows its last exchange, as it does when it is started. At the line prompt the list is text, and both commands work.
+`/sessions` lists the chats of the project and those of no project, the one used last first. Type to find one by its name, its title, or the start of your first or last message in it, choose with the arrows, and press Enter. `/sessions NAME` goes there without the list, and `/new` starts another chat of the project. The program stays open: the window is emptied and the other chat shows its last exchange, as it does when it is started. At the line prompt the list is text, and both commands work.
 
 - **What was chosen for a chat stays with it**: its model, effort and temperature come back when you do. An approval mode set with `--session` ends when you leave its chat, and the banner of the next one shows the mode that holds there.
 - **A chat you leave stops.** When it still works, you are told first what is cut short: the turn, a call or a command that runs, a question, messages that wait. What a call has done by then stays done, and what the turn did so far is saved. The up arrow brings back the messages that were not sent.
@@ -508,7 +508,7 @@ A chat reads skills from three places. When two skills have one name, the first 
 
 **A project's skill asks first.** Somebody else may have written it. When you type its name for the first time, the chat shows you its text and asks. Until you say yes, the model does not learn that the skill exists. Your answer holds until the file changes, and `/agents` asks again. The answer covers `SKILL.md` alone: other files in the skill's folder are read by the model like any file of the project. `chat -m` has nobody to ask and refuses such a skill unless you agreed to it before. A link that leads out of the project is not followed.
 
-**No file tool changes your skills.** Every later chat reads `~/.agents/skills`, so `write_file` and `edit_file` refuse to write there in every command that runs a model, also to a skill that is only linked there. They can read it. Start `acton-ai chat` in a skill's own folder to work on that skill with a model.
+**No file tool changes your skills.** Every later chat reads `~/.agents/skills`, so `write_file` and `edit_file` refuse to write there in every command that runs a model, also to a skill, or its `SKILL.md`, that is only linked there. They can read it. Start `acton-ai chat` in a skill's own folder to work on that skill with a model.
 
 `folders = false` under `[skills]` turns the two folders off. A project's own config can turn them off for you, and not on. `eval`, `run-job` and `serve` never read them, so that a run does the same on another machine.
 
