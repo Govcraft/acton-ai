@@ -157,6 +157,49 @@ struct Choosing {
     /// Where the person said to keep the change, with Tab. Until they
     /// do, it is where the highlighted value is kept by default.
     keep: Option<Keep>,
+    /// What was typed to shorten the list. `None` for a list where letters
+    /// are keys.
+    find: Option<String>,
+}
+
+impl Choosing {
+    /// The words typed, as they are compared.
+    fn words(&self) -> Vec<String> {
+        let typed = self.find.as_deref().unwrap_or_default().to_lowercase();
+        typed.split_whitespace().map(str::to_string).collect()
+    }
+
+    /// The options that have every word typed, in their name or in what is
+    /// said beside it, with where each is among all.
+    fn found(&self) -> Vec<(usize, &Choice)> {
+        let words = self.words();
+        let has_all = |choice: &Choice| {
+            let said = format!("{} {}", choice.value, choice.note).to_lowercase();
+            words.iter().all(|word| said.contains(word))
+        };
+        let options = self.options.iter().enumerate();
+        options.filter(|(_, choice)| has_all(choice)).collect()
+    }
+
+    /// The highlighted value. There is none when nothing was found.
+    fn marked(&self) -> Option<&Choice> {
+        let found = self.found();
+        let at = found.iter().find(|(index, _)| *index == self.at)?;
+        Some(at.1)
+    }
+
+    /// Moves the mark among what is shown: `to` is given the place it is at
+    /// and the last there is.
+    fn go(&mut self, to: impl FnOnce(usize, usize) -> usize) {
+        let found: Vec<usize> = self.found().into_iter().map(|(index, _)| index).collect();
+        let last = found.len().saturating_sub(1);
+        let at = found.iter().position(|index| *index == self.at);
+        // A mark on what is no longer shown goes to the first that is.
+        let next = at.map_or(0, |at| to(at, last).min(last));
+        if let Some(index) = found.get(next) {
+            self.at = *index;
+        }
+    }
 }
 
 /// The list of settings, while it is open.
@@ -312,6 +355,8 @@ impl Panel {
                     at,
                     // A value read when a chat starts can only be saved.
                     keep: (entry.when == When::NextChat).then_some(Keep::Saved),
+                    // A provider can have hundreds of models.
+                    find: (entry.id == Id::Provider).then(String::new),
                 });
                 None
             }
@@ -386,6 +431,7 @@ impl Panel {
             .iter()
             .position(|choice| Some(choice) == marked.as_ref())
             .unwrap_or(0);
+        choosing.go(|at, _| at);
     }
 
     /// Whether the highlighted value is a model that is not in the
@@ -393,7 +439,7 @@ impl Panel {
     fn on_an_offer(&self) -> bool {
         self.choosing
             .as_ref()
-            .and_then(|choosing| choosing.options.get(choosing.at))
+            .and_then(Choosing::marked)
             .is_some_and(|choice| choice.of.is_some())
     }
 
@@ -416,53 +462,19 @@ impl Panel {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let kept = self.keeping();
         if let Some(choosing) = self.choosing.as_mut() {
-            let last = choosing.options.len().saturating_sub(1);
-            match key.code {
-                KeyCode::Up | KeyCode::Char('k') => choosing.at = choosing.at.saturating_sub(1),
-                KeyCode::Char('p') if control => choosing.at = choosing.at.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => choosing.at = (choosing.at + 1).min(last),
-                KeyCode::Char('n') if control => choosing.at = (choosing.at + 1).min(last),
-                KeyCode::PageUp => choosing.at = choosing.at.saturating_sub(PAGE),
-                KeyCode::PageDown => choosing.at = (choosing.at + PAGE).min(last),
-                KeyCode::Home => choosing.at = 0,
-                KeyCode::End => choosing.at = last,
-                KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
-                    let at_once = self
-                        .sheet
-                        .entries
-                        .get(self.at)
-                        .is_some_and(|entry| entry.when == When::AtOnce);
-                    if at_once {
-                        choosing.keep = Some(match kept {
-                            Keep::ThisChat => Keep::Saved,
-                            Keep::Saved => Keep::ThisChat,
-                        });
-                    }
+            let alt = key.modifiers.contains(KeyModifiers::ALT);
+            if let (Some(find), false) = (choosing.find.as_mut(), control || alt) {
+                match key.code {
+                    KeyCode::Char(typed) => find.push(typed),
+                    KeyCode::Backspace => drop(find.pop()),
+                    // The first one shows the whole list again.
+                    KeyCode::Esc if !find.is_empty() => find.clear(),
+                    _ => return self.choosing_key(key, kept),
                 }
-                KeyCode::Enter => {
-                    let Some(chosen) = choosing.options.get(choosing.at).cloned() else {
-                        return Did::Stay;
-                    };
-                    let Some(entry) = self.entry() else {
-                        return Did::Close;
-                    };
-                    // What the panel showed is what is asked for. A move to
-                    // a model that is not in the configuration stays with
-                    // the session and adds the model, which is what the
-                    // keeper does when nothing is said.
-                    let adds = chosen.of.is_some() && kept == Keep::ThisChat;
-                    return Did::Ask(Ask::Change(Change {
-                        named: entry.word.to_string(),
-                        value: chosen.value,
-                        keep: (!adds).then_some(kept),
-                    }));
-                }
-                KeyCode::Esc => self.choosing = None,
-                KeyCode::Char('c' | 'd') if control => return Did::Close,
-                KeyCode::Char('q') => return Did::Close,
-                _ => {}
+                choosing.go(|at, _| at);
+                return Did::Stay;
             }
-            return Did::Stay;
+            return self.choosing_key(key, kept);
         }
 
         let last = self.sheet.entries.len().saturating_sub(1);
@@ -489,9 +501,67 @@ impl Panel {
         Did::Stay
     }
 
+    /// A key that is no letter of a search, while values are shown. The
+    /// highlighted one would be kept where `kept` says.
+    fn choosing_key(&mut self, key: KeyEvent, kept: Keep) -> Did {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(choosing) = self.choosing.as_mut() else {
+            return Did::Stay;
+        };
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => choosing.go(|at, _| at.saturating_sub(1)),
+            KeyCode::Char('p') if control => choosing.go(|at, _| at.saturating_sub(1)),
+            KeyCode::Down | KeyCode::Char('j') => choosing.go(|at, _| at + 1),
+            KeyCode::Char('n') if control => choosing.go(|at, _| at + 1),
+            KeyCode::PageUp => choosing.go(|at, _| at.saturating_sub(PAGE)),
+            KeyCode::PageDown => choosing.go(|at, _| at + PAGE),
+            KeyCode::Home => choosing.go(|_, _| 0),
+            KeyCode::End => choosing.go(|_, last| last),
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
+                let at_once = self
+                    .sheet
+                    .entries
+                    .get(self.at)
+                    .is_some_and(|entry| entry.when == When::AtOnce);
+                if at_once {
+                    choosing.keep = Some(match kept {
+                        Keep::ThisChat => Keep::Saved,
+                        Keep::Saved => Keep::ThisChat,
+                    });
+                }
+            }
+            KeyCode::Enter => {
+                let Some(chosen) = choosing.marked().cloned() else {
+                    return Did::Stay;
+                };
+                let Some(entry) = self.entry() else {
+                    return Did::Close;
+                };
+                // What the panel showed is what is asked for. A move to
+                // a model that is not in the configuration stays with
+                // the session and adds the model, which is what the
+                // keeper does when nothing is said.
+                let adds = chosen.of.is_some() && kept == Keep::ThisChat;
+                return Did::Ask(Ask::Change(Change {
+                    named: entry.word.to_string(),
+                    value: chosen.value,
+                    keep: (!adds).then_some(kept),
+                }));
+            }
+            KeyCode::Esc => self.choosing = None,
+            KeyCode::Char('c' | 'd') if control => return Did::Close,
+            KeyCode::Char('q') => return Did::Close,
+            _ => {}
+        }
+        Did::Stay
+    }
+
     /// What the row under the panel says the keys do.
     pub(crate) fn keys(&self) -> &'static str {
         match &self.choosing {
+            Some(choosing) if choosing.find.is_some() => {
+                "type to find · ↑↓ choose · Tab where to keep it · Enter apply · Esc back"
+            }
             Some(_) if self.entry().is_some_and(|entry| entry.id.remembered()) => {
                 "↑↓ choose · Tab this session or every chat · Enter apply · Esc back"
             }
@@ -510,7 +580,19 @@ impl Panel {
         };
         // A list too long for the screen moves under its heading, so that
         // where the choice is kept stays in view.
-        let foot = self.keeping_rows();
+        let mut foot = self.keeping_rows();
+        // What was typed, too.
+        if let Some(find) = choosing.find.as_ref().filter(|find| !find.is_empty()) {
+            let count = match choosing.found().len() {
+                0 => "nothing has that · /model PROVIDER/MODEL takes any name".to_string(),
+                found => format!("{found} of {}", choosing.options.len()),
+            };
+            let row = Line::plain("  Find  ").with(Tone::Accent, find.as_str());
+            foot.splice(
+                0..0,
+                [row.with(Tone::Dim, format!("   {count}")), Line::new()],
+            );
+        }
         let rows = self.choosing_rows(choosing, room);
         if rows.len() + foot.len() <= most || most < foot.len() + 6 {
             let foot = foot.into_iter().map(|line| (line, false));
@@ -589,15 +671,22 @@ impl Panel {
         }
         rows.push((Line::new(), false));
 
-        let widest = choosing
-            .options
+        let found = choosing.found();
+        let widest = found
             .iter()
-            .map(|choice| width(&choice.value))
+            .map(|(_, choice)| width(&choice.value))
             .max()
             .unwrap_or(0);
-        let mut services = choosing.services.iter().peekable();
+        // While something is typed, a service that has nothing like it is
+        // not shown, unless it may still say so.
+        let all = choosing.words().is_empty();
+        let has_some = |service: &&Service| {
+            let mut offers = found.iter().filter_map(|(_, choice)| choice.of.as_ref());
+            all || service.said.is_none() || offers.any(|of| *of == service.provider)
+        };
+        let mut services = choosing.services.iter().filter(has_some);
         let mut under: Option<&String> = None;
-        for (index, Choice { value, note, of }) in choosing.options.iter().enumerate() {
+        for (index, Choice { value, note, of }) in &found {
             if of.as_ref() != under {
                 under = of.as_ref();
                 // Those before it that have nothing to choose.
@@ -608,7 +697,7 @@ impl Panel {
                     }
                 }
             }
-            let marked = index == choosing.at;
+            let marked = *index == choosing.at;
             let now = entry.value.as_deref() == Some(value.as_str())
                 || (entry.value.is_none() && value == "default");
             let mut line = if marked {
@@ -1448,6 +1537,53 @@ approval = "ask"
             };
             assert_eq!(last, Some(Did::Ask(Ask::Change(wanted))));
         }
+    }
+
+    /// Letters shorten the list to what has them, and the mark is always on
+    /// something shown. The first Esc brings the whole list back.
+    #[test]
+    fn typing_finds_a_model_in_a_long_list() {
+        let mut panel = providers_open();
+        let kind = |panel: &mut Panel, typed: &str| {
+            for letter in typed.chars() {
+                assert_eq!(panel.key(press(KeyCode::Char(letter))), Did::Stay);
+            }
+        };
+        kind(&mut panel, "Qjk");
+        assert_eq!(panel.key(press(KeyCode::Enter)), Did::Stay, "nothing yet");
+        let text = text_of(&panel, 40);
+        assert!(text.contains("nothing has that"), "{text}");
+        assert!(text.contains("Asking for its models…"), "{text}");
+
+        // An answer that has it is found when it comes.
+        panel.offered(&offer("local", &["phi", "qjk-7b", "qjk-70b"], ""));
+        panel.offered(&offer(
+            "claude",
+            &["haiku"],
+            "Not in your configuration yet.",
+        ));
+        let text = text_of(&panel, 40);
+        assert!(text.contains("› local/qjk-7b"), "{text}");
+        assert!(text.contains("Find  Qjk   2 of "), "{text}");
+        assert!(!text.contains("phi") && !text.contains("claude"), "{text}");
+        panel.key(press(KeyCode::Down));
+        panel.key(press(KeyCode::Down));
+        assert!(text_of(&panel, 40).contains("› local/qjk-70b"));
+
+        panel.key(press(KeyCode::Esc));
+        let text = text_of(&panel, 40);
+        assert!(text.contains("› local/qjk-70b"), "the mark stays: {text}");
+        assert!(
+            text.contains("claude/haiku") && !text.contains("Find"),
+            "{text}"
+        );
+
+        kind(&mut panel, "claude haikuu");
+        panel.key(press(KeyCode::Backspace));
+        let Did::Ask(Ask::Change(change)) = panel.key(press(KeyCode::Enter)) else {
+            panic!("the only one left is chosen");
+        };
+        assert_eq!(change.value, "claude/haiku");
     }
 
     /// With more models than rows, the list moves and what the choice
