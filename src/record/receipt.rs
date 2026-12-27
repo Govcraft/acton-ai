@@ -98,6 +98,116 @@ impl DecidedCall {
             decider,
         }
     }
+
+    /// Whether the call ran, and on whose word. It puts what the approval
+    /// desk said and what the tool policy said into one answer.
+    #[must_use]
+    pub const fn verdict(&self) -> Verdict {
+        use DecidedBy::{
+            Declined, Listed, Mode, Person, PersonAlways, Program, ReadOnly, TooLong, Unanswered,
+        };
+        match (self.decided_by, self.ran) {
+            (Some(Person), true) => Verdict::AllowedByPerson,
+            (Some(PersonAlways), true) => Verdict::AllowedAlways,
+            (Some(Listed), true) => Verdict::AllowedByAllowlist,
+            (Some(ReadOnly | Mode | Program), true) => Verdict::AllowedUnasked,
+            (Some(Declined), false) => Verdict::RefusedByPerson,
+            (Some(Unanswered), false) => Verdict::RefusedUnanswered,
+            (Some(Mode), false) => Verdict::RefusedByMode,
+            (Some(TooLong), false) => Verdict::RefusedTooLong,
+            _ => self.by_the_policy(),
+        }
+    }
+
+    /// The same, from the step of the tool policy that decided.
+    const fn by_the_policy(&self) -> Verdict {
+        match (self.decider, self.ran) {
+            (Some(Decider::Rules), true) => Verdict::AllowedByRules,
+            (Some(Decider::Allowlist), true) => Verdict::AllowedByAllowlist,
+            (Some(Decider::NoPolicy), true) => Verdict::AllowedWithoutPolicy,
+            (Some(Decider::Callback), true) => Verdict::AllowedUnasked,
+            (Some(Decider::Settlement), true) => Verdict::SettledAfterRestart,
+            (_, true) => Verdict::Allowed,
+            (Some(Decider::Rules), false) => Verdict::RefusedByRules,
+            (Some(Decider::Allowlist), false) => Verdict::RefusedNotListed,
+            (Some(Decider::Denylist), false) => Verdict::RefusedByDenylist,
+            (Some(Decider::PerTurnCap), false) => Verdict::RefusedOverLimit,
+            (Some(Decider::AuditGuard), false) => Verdict::RefusedUnaudited,
+            (_, false) => Verdict::Refused,
+        }
+    }
+}
+
+/// Whether a tool call ran, and on whose word: [`DecidedCall::verdict`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum Verdict {
+    /// The person said yes to the call.
+    AllowedByPerson,
+    /// The person said "always" to the tool earlier.
+    AllowedAlways,
+    /// The tool was allowed in writing, by an allowlist or for the run.
+    AllowedByAllowlist,
+    /// A rule of the tool policy let it run.
+    AllowedByRules,
+    /// Nobody had to be asked.
+    AllowedUnasked,
+    /// It ran in a runtime that has no tool policy.
+    AllowedWithoutPolicy,
+    /// It had begun before a restart, and was settled after it.
+    SettledAfterRestart,
+    /// It ran, and the record does not say on whose word.
+    Allowed,
+    /// The person said no to the call.
+    RefusedByPerson,
+    /// Somebody had to be asked, and nobody answered.
+    RefusedUnanswered,
+    /// The approval mode refused it.
+    RefusedByMode,
+    /// It was too long for a person to read before a yes.
+    RefusedTooLong,
+    /// A rule of the tool policy refused it.
+    RefusedByRules,
+    /// There is an allowlist, and the tool is not on it.
+    RefusedNotListed,
+    /// The tool is on the denylist.
+    RefusedByDenylist,
+    /// The turn had made as many calls as it may.
+    RefusedOverLimit,
+    /// The audit log could not be written, and nothing runs unlogged.
+    RefusedUnaudited,
+    /// It did not run, and the record does not say why.
+    Refused,
+}
+
+impl Verdict {
+    /// Whether the call ran.
+    #[must_use]
+    pub const fn ran(self) -> bool {
+        matches!(
+            self,
+            Self::AllowedByPerson
+                | Self::AllowedAlways
+                | Self::AllowedByAllowlist
+                | Self::AllowedByRules
+                | Self::AllowedUnasked
+                | Self::AllowedWithoutPolicy
+                | Self::SettledAfterRestart
+                | Self::Allowed
+        )
+    }
+}
+
+/// The tools of a turn that ran, or did not, on the same word:
+/// [`TurnReceipt::decisions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DecidedAlike {
+    /// Whether they ran, and on whose word.
+    pub verdict: Verdict,
+    /// Each tool once with how often it was called, in the order of their
+    /// first calls.
+    pub tools: Vec<(String, usize)>,
 }
 
 /// [`DecidedBy::Rule`] for a step of the policy that asks nobody.
@@ -154,6 +264,28 @@ impl TurnReceipt {
         }
     }
 
+    /// The tools the turn called, grouped by whether they ran and on whose
+    /// word, in the order each group's first call was made.
+    #[must_use]
+    pub fn decisions(&self) -> Vec<DecidedAlike> {
+        let mut groups: Vec<DecidedAlike> = Vec::new();
+        for call in &self.calls {
+            let verdict = call.verdict();
+            let at = groups.iter().position(|group| group.verdict == verdict);
+            let at = at.unwrap_or_else(|| {
+                let tools = Vec::new();
+                groups.push(DecidedAlike { verdict, tools });
+                groups.len() - 1
+            });
+            let tools = &mut groups[at].tools;
+            match tools.iter_mut().find(|(name, _)| *name == call.name) {
+                Some((_, times)) => *times += 1,
+                None => tools.push((call.name.clone(), 1)),
+            }
+        }
+        groups
+    }
+
     /// The plan that answered this turn, when every provider that answered
     /// is one of `plans`. `None` for a turn that another provider had a
     /// part in: its cost is then a matter of prices.
@@ -168,5 +300,59 @@ impl TurnReceipt {
         answered
             .all(|provider| plans.contains_key(provider))
             .then_some(*first)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calls_are_grouped_by_whether_they_ran_and_on_whose_word() {
+        let turn = TurnId::new();
+        let mut receipt = TurnReceipt::empty(&turn);
+        let calls = [
+            ("read_file", true, Some(DecidedBy::ReadOnly), None),
+            ("bash", true, Some(DecidedBy::Person), None),
+            ("glob", true, None, Some(Decider::Callback)),
+            ("bash", false, Some(DecidedBy::TooLong), None),
+            ("read_file", true, Some(DecidedBy::ReadOnly), None),
+            (
+                "bash",
+                false,
+                Some(DecidedBy::Rule),
+                Some(Decider::Denylist),
+            ),
+            // What does not go together is not made up.
+            ("bash", false, Some(DecidedBy::Person), None),
+        ];
+        receipt.calls = calls
+            .map(|(name, ran, decided_by, decider)| DecidedCall {
+                id: String::new(),
+                name: name.to_string(),
+                ran,
+                decided_by,
+                decider,
+            })
+            .to_vec();
+        let groups = receipt.decisions();
+        let said: Vec<_> = groups
+            .iter()
+            .map(|group| {
+                let tools = group.tools.iter().map(|(name, times)| (&name[..], *times));
+                (group.verdict, tools.collect::<Vec<_>>())
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (Verdict::AllowedUnasked, vec![("read_file", 2), ("glob", 1)]),
+                (Verdict::AllowedByPerson, vec![("bash", 1)]),
+                (Verdict::RefusedTooLong, vec![("bash", 1)]),
+                (Verdict::RefusedByDenylist, vec![("bash", 1)]),
+                (Verdict::Refused, vec![("bash", 1)]),
+            ]
+        );
+        assert!(Verdict::AllowedUnasked.ran() && !Verdict::RefusedTooLong.ran());
     }
 }

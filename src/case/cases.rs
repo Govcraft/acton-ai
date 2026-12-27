@@ -382,6 +382,8 @@ pub enum CasesErrorKind {
     SuggestionsOff,
     /// There is no record of the turn, or of any turn of the conversation.
     NotOnRecord,
+    /// The turn still runs, and only a turn that is over makes a case.
+    StillRuns,
     /// The turn's record cannot be read.
     RecordNotRead {
         /// Why.
@@ -438,6 +440,7 @@ impl fmt::Display for CasesErrorKind {
         match self {
             Self::SuggestionsOff => f.write_str("no model is asked for checks here"),
             Self::NotOnRecord => f.write_str("the turn is not on record"),
+            Self::StillRuns => f.write_str("the turn still runs"),
             Self::RecordNotRead { why } => write!(f, "the turn's record cannot be read: {why}"),
             Self::NoCase(why) => write!(f, "the turn makes no case: {why}"),
             Self::CarriesCalls(proposal) => {
@@ -1016,7 +1019,9 @@ async fn read(
     let mut asked = ReadRecord::last(conversation);
     asked.turn = turn;
     match records.ask(asked).await.map_err(lost)?.result {
-        Ok(stored) => stored.ok_or_else(|| CasesErrorKind::NotOnRecord.into()),
+        Ok(None) => Err(CasesErrorKind::NotOnRecord.into()),
+        Ok(Some(stored)) if stored.running => Err(CasesErrorKind::StillRuns.into()),
+        Ok(Some(stored)) => Ok(stored),
         Err(error) => {
             let why = error.to_string();
             Err(CasesErrorKind::RecordNotRead { why }.into())

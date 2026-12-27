@@ -14,17 +14,13 @@ pub(crate) fn said_of_turn(earlier: Option<&Setup>, setups: &[Setup]) -> Vec<Str
     let Some((first, others)) = setups.split_first() else {
         return said;
     };
-    if let Some(earlier) = earlier.filter(|earlier| earlier.id() != first.id()) {
+    if let Some(change) = earlier.and_then(|earlier| first.change_from(earlier)) {
+        let parts = change.parts.iter().map(|changed| changed.part.to_string());
         said.push(format!(
             "setup changed since the last turn: {} · was …{}, now …{}",
-            first
-                .changed_since(earlier)
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", "),
-            earlier.id().short(),
-            first.id().short(),
+            parts.collect::<Vec<_>>().join(", "),
+            change.from.id().short(),
+            change.to.id().short(),
         ));
     }
     for other in others {

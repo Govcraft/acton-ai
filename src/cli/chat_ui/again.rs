@@ -11,10 +11,10 @@ use acton_reactive::prelude::*;
 use tokio::sync::mpsc;
 
 use crate::again::{
-    Doubt, NotOnRecord, PassRate, Run, RunEnding, RunFinished, RunPlan, RunsFinished, ToolsRun,
+    NotOnRecord, Run, RunEnding, RunFinished, RunPlan, RunsFinished, Tally, ToolsRun,
 };
 use crate::case::CheckFailure;
-use crate::cli::commands::eval::trust;
+use crate::cli::commands::eval::doubted;
 use crate::cli::settings::tilde;
 use crate::facade::ActonAI;
 
@@ -221,7 +221,10 @@ pub(crate) fn row(run: &Run) -> Vec<Line> {
         Some(cost) => took.push(usd(cost)),
         // A run that asked no model took no tokens worth a column.
         None if run.usage.is_empty() => {}
-        None => took.push(tokens_in_short(sent(run), run.usage.output_tokens)),
+        None => took.push(tokens_in_short(
+            run.usage.sent_tokens(),
+            run.usage.output_tokens,
+        )),
     }
     let took = took.join(" · ");
 
@@ -230,7 +233,7 @@ pub(crate) fn row(run: &Run) -> Vec<Line> {
         RunEnding::Answered => (
             "·",
             Tone::Dim,
-            first_line(run).unwrap_or("(no text)").to_string(),
+            run.first_line().unwrap_or("(no text)").to_string(),
         ),
         RunEnding::Failed(failures) => ("✗", Tone::Bad, what_was_wrong(failures)),
         RunEnding::Broke { why } => ("✗", Tone::Bad, format!("did not finish: {why}")),
@@ -273,37 +276,9 @@ pub(crate) fn row(run: &Run) -> Vec<Line> {
     lines
 }
 
-/// Everything a run was sent, in tokens: the whole prompt, the part read
-/// from a cache included.
-fn sent(run: &Run) -> u64 {
-    run.usage
-        .input_tokens
-        .saturating_add(run.usage.cache_read_tokens)
-        .saturating_add(run.usage.cache_creation_tokens)
-}
-
-/// The first line of a run's answer that holds anything.
-fn first_line(run: &Run) -> Option<&str> {
-    run.answer
-        .as_deref()?
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-}
-
 fn what_was_wrong(failures: &[CheckFailure]) -> String {
     let said: Vec<String> = failures.iter().map(ToString::to_string).collect();
     said.join("; ")
-}
-
-/// How far a pass rate can be trusted, in the words `eval` uses. Each run
-/// is one draw of pass or fail.
-fn how_far(rate: &PassRate) -> Option<String> {
-    let error = match rate.doubt {
-        Doubt::StandardError(error) => Some(error),
-        _ => None,
-    };
-    trust(rate.passed, rate.of, (rate.of, "runs"), error)
 }
 
 /// `text` broken at spaces into lines no wider than `room`. A word wider
@@ -324,26 +299,17 @@ fn wrapped(text: &str, room: usize) -> Vec<String> {
 
 /// What the runs add up to.
 pub(crate) fn summary(over: &RunsFinished, checked: bool, home: Option<&Path>) -> Vec<Line> {
-    // A run that did not finish says nothing about the answer. It is
-    // counted apart, as a stopped one is.
-    let finished: Vec<&Run> = over
-        .runs
-        .iter()
-        .filter(|run| {
-            matches!(
-                run.ending,
-                RunEnding::Answered | RunEnding::Passed | RunEnding::Failed(_)
-            )
-        })
-        .collect();
-    let stopped = over
-        .runs
-        .iter()
-        .filter(|run| run.ending == RunEnding::Stopped)
-        .count();
-    let errored = over.runs.len() - finished.len() - stopped;
+    let Tally {
+        answered,
+        broke: errored,
+        stopped,
+        began_alike,
+        usage,
+        cost_microusd,
+        ..
+    } = over.tally();
     let mut lines = Vec::new();
-    if finished.is_empty() {
+    if answered == 0 {
         lines.push(Line::dim(match (errored, stopped) {
             (0, _) => "  Stopped before a run finished.".to_string(),
             (errored, 0) => format!("  None of the {errored} runs finished."),
@@ -354,26 +320,16 @@ pub(crate) fn summary(over: &RunsFinished, checked: bool, home: Option<&Path>) -
         return lines;
     }
     let mut said = match &over.rate {
-        Some(rate) if checked => match how_far(rate) {
-            Some(trust) if rate.of > 1 => format!(
-                "  {} of {} passed, pass rate {:.1}% ({trust})",
-                rate.passed,
-                rate.of,
-                rate.rate * 100.0
-            ),
-            _ => format!("  {} of {} passed", rate.passed, rate.of),
-        },
+        Some(rate) if checked && rate.of > 1 => format!(
+            "  {} of {} passed, pass rate {:.1}% ({})",
+            rate.passed,
+            rate.of,
+            rate.rate * 100.0,
+            doubted(rate.doubt, (rate.of, "runs"))
+        ),
+        Some(rate) if checked => format!("  {} of {} passed", rate.passed, rate.of),
         // Without a check, how alike the answers began is what can be said.
-        _ => {
-            let mut firsts: Vec<&str> = finished.iter().filter_map(|run| first_line(run)).collect();
-            firsts.sort_unstable();
-            let most = firsts
-                .chunk_by(|a, b| a == b)
-                .map(<[&str]>::len)
-                .max()
-                .unwrap_or(0);
-            format!("  {most} of {} answers began the same way", finished.len())
-        }
+        _ => format!("  {began_alike} of {answered} answers began the same way"),
     };
     if errored > 0 {
         said.push_str(&format!(" · {errored} did not finish"));
@@ -383,18 +339,9 @@ pub(crate) fn summary(over: &RunsFinished, checked: bool, home: Option<&Path>) -
     }
     lines.push(Line::plain(said));
 
-    let cost: Option<u64> = finished
-        .iter()
-        .map(|run| run.cost_microusd)
-        .try_fold(0_u64, |sum, cost| cost.map(|cost| sum.saturating_add(cost)));
-    let spent = match cost {
+    let spent = match cost_microusd {
         Some(cost) => format!("{} · counted in what you have spent", usd(cost)),
-        None => {
-            let (tokens_in, tokens_out) = finished.iter().fold((0_u64, 0_u64), |sum, run| {
-                (sum.0 + sent(run), sum.1 + run.usage.output_tokens)
-            });
-            tokens_in_short(tokens_in, tokens_out)
-        }
+        None => tokens_in_short(usage.sent_tokens(), usage.output_tokens),
     };
     lines.push(Line::dim(format!("  {spent}")));
     if stopped > 0 {
@@ -414,6 +361,7 @@ pub(crate) fn summary(over: &RunsFinished, checked: bool, home: Option<&Path>) -
 
 #[cfg(test)]
 mod tests {
+    use crate::again::PassRate;
     use std::path::PathBuf;
     use std::time::Duration;
 
