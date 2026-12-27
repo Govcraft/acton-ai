@@ -11,7 +11,9 @@
 mod chats;
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::io::Write as _;
+use std::pin::Pin;
 use std::time::Duration;
 
 use acton_reactive::prelude::*;
@@ -433,6 +435,12 @@ impl<'a> Turns<'a> {
         // Before anything is sent, so that the message goes out with what
         // the person decided.
         self.settle_files().await;
+        // One listener for the whole turn, which hears from its first poll
+        // on. A new one for each round of the loop would miss a Ctrl+C that
+        // comes while a round draws.
+        let interrupted = tokio::signal::ctrl_c().fuse();
+        tokio::pin!(interrupted);
+        let _ = futures::poll!(&mut interrupted);
         let mut views = self.chat.watch();
         let before = self.chat.view();
         let shown = Shown {
@@ -447,7 +455,10 @@ impl<'a> Turns<'a> {
             return Next::Prompt;
         }
         let ended = before.last_turn.as_ref().map(|last| last.turn.clone());
-        let Some((view, canceled)) = self.follow(&mut views, shown, ended.as_ref()).await else {
+        let Some((view, canceled)) = self
+            .follow(&mut views, shown, ended.as_ref(), interrupted)
+            .await
+        else {
             let _ = self.printer.ask(TurnOver { canceled: false }).await;
             self.dim("(the chat did not answer)");
             return Next::Prompt;
@@ -500,12 +511,14 @@ impl<'a> Turns<'a> {
 
     /// Prints the turn as it goes, and passes the person's answers and their
     /// Ctrl+C on. Returns the chat with the turn over, and whether they
-    /// stopped it. `ended` is the turn that ended before.
+    /// stopped it. `ended` is the turn that ended before, and `interrupted`
+    /// comes with the first Ctrl+C.
     async fn follow(
         &self,
         views: &mut runtime::sync::watch::Receiver<View>,
         mut shown: Shown,
         ended: Option<&TurnId>,
+        mut interrupted: Pin<&mut impl Future<Output = std::io::Result<()>>>,
     ) -> Option<(View, bool)> {
         // Each question that is open, by its ticket. It leaves the terminal
         // when its leash is dropped.
@@ -565,7 +578,7 @@ impl<'a> Turns<'a> {
                 Some(()) = asking.next() => {}
                 // The prompt gives raw mode up while a turn runs, so Ctrl+C
                 // is a signal here.
-                _ = tokio::signal::ctrl_c(), if !canceled => {
+                Ok(()) = &mut interrupted, if !canceled => {
                     canceled = true;
                     // The turn as it is now, and before the question that
                     // may be up comes down, which says no to its call.
