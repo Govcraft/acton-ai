@@ -271,9 +271,26 @@ impl OpenSession {
     /// The facts follow the prompt the conversation was built with, and the
     /// instructions. For a chat that goes on, build the conversation with
     /// the history that [`MemoryTold::resume`] gives.
+    ///
+    /// A question about a tool call that forgets or corrects a fact shows
+    /// what the fact says.
     #[must_use]
     pub fn with_memory(mut self, memory: &ActorHandle, told: MemoryTold) -> Self {
         self.companions.memory = Some((memory.clone(), Arc::new(told)));
+        self
+    }
+
+    /// Has `records`, a [`TurnRecords`](crate::record::TurnRecords), record
+    /// each turn. Ask it first to
+    /// [keep](crate::record::KeepConversation) the conversation, which says
+    /// where its tools work and who hears of each record.
+    ///
+    /// The session begins and ends the records, and lets go of the
+    /// conversation when it closes. Its last record is written before
+    /// anybody else can open the chat, unless closing takes too long.
+    #[must_use]
+    pub fn with_records(mut self, records: &ActorHandle) -> Self {
+        self.companions.records = Some(records.clone());
         self
     }
 
