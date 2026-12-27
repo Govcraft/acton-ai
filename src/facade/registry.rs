@@ -17,7 +17,8 @@
 //! step, and the front end's to take: a change of settings like any other.
 
 use super::listing::{
-    AskService, ListProviderModels, Lists, NotListed, ProviderModels, ServiceAnswered,
+    AskService, ListProviderModels, Lists, NotListed, ProviderModels, ServiceAnswered, Unheard,
+    ANSWER_LIMIT,
 };
 use super::roster::{Roster, Running};
 use super::{limits, setting_refused, CheckedEffort, WindowSeed};
@@ -90,6 +91,11 @@ pub enum ModelAdded {
         /// window is small to work in, or that it doesn't take the
         /// provider's reasoning effort.
         notices: Vec<String>,
+        /// Whether the model is on the last list its provider's service
+        /// [gave](super::ListProviderModels). `Some(false)` may be a name
+        /// that was typed wrong, though some services list less than they
+        /// serve. `None` when there is no list.
+        listed: Option<bool>,
     },
     /// It was not added, and nothing changed.
     Refused {
@@ -304,11 +310,27 @@ impl ProviderRegistry {
                 });
             };
             let entry = running.service.clone();
-            if !actor.model.lists.wait(&entry, asker) {
+            let Some(asked) = actor.model.lists.wait(&entry, asker) else {
                 return Reply::ready();
-            }
+            };
+            // Fires whether or not the service answers. One that did in
+            // time finds nobody waiting, or a later question.
+            let unheard = Unheard {
+                entry: entry.clone(),
+                asked,
+            };
+            let _limit = actor.handle().send_after(unheard, ANSWER_LIMIT);
             let to = ctx.new_envelope(&running.handle.reply_address());
-            Reply::pending(async move { to.send(AskService { entry }).await })
+            Reply::pending(async move { to.send(AskService { entry, asked }).await })
+        });
+
+        builder.mutate_on::<Unheard>(|actor, ctx| {
+            let (answer, askers) = actor.model.lists.unheard(ctx.message().clone());
+            Reply::pending(async move {
+                for asker in askers {
+                    asker.send(answer.clone()).await;
+                }
+            })
         });
 
         builder.mutate_on::<ServiceAnswered>(|actor, ctx| {
@@ -370,6 +392,7 @@ impl ProviderRegistry {
             Step::Answer(ModelAdded::Added {
                 name: name.to_string(),
                 notices: Vec::new(),
+                listed: self.lists.has(entry, model),
             })
         };
         if provider.model == model {
@@ -506,6 +529,7 @@ impl ProviderRegistry {
         tracing::info!(provider = %name, "a model was added while running");
         let mut notices = made.notices;
         notices.extend(settled.notices);
+        let listed = self.lists.has(&coming.entry, &coming.model);
         Some((
             ModelTaken {
                 entry: coming.entry,
@@ -515,6 +539,7 @@ impl ProviderRegistry {
             ModelAdded::Added {
                 name: name.to_string(),
                 notices,
+                listed,
             },
             coming.askers,
         ))
@@ -653,5 +678,63 @@ mod tests {
             assert_eq!(added, expanded[&name].to_provider_config(), "{model}");
             assert_eq!(lacks.is_some(), model == "claude-haiku-4-5");
         }
+    }
+
+    /// A service that is asked and says nothing until the test is over.
+    #[derive(Debug)]
+    struct Silent {
+        asked: tokio::sync::Notify,
+        over: tokio::sync::Semaphore,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::llm::LLMClient for Silent {
+        async fn send_request(
+            &self,
+            _: crate::llm::ClientRequest<'_>,
+        ) -> Result<crate::llm::LLMClientResponse, crate::llm::LLMError> {
+            std::future::pending().await
+        }
+
+        async fn available_models(
+            &self,
+        ) -> Result<Option<Vec<crate::llm::ListedModel>>, crate::llm::LLMError> {
+            self.asked.notify_one();
+            // Closed at the end, which is the only way out.
+            let _closed = self.over.acquire().await;
+            Ok(None)
+        }
+
+        fn provider_name(&self) -> &'static str {
+            "silent"
+        }
+    }
+
+    /// Whoever waits for a list is told when the service's time is up, and
+    /// the next question goes to the service again.
+    #[tokio::test]
+    async fn who_waits_for_a_list_is_told_when_its_time_is_up() {
+        let service = std::sync::Arc::new(Silent {
+            asked: tokio::sync::Notify::new(),
+            over: tokio::sync::Semaphore::new(0),
+        });
+        let ai = crate::facade::ActonAI::builder()
+            .app_name("silent-service")
+            .provider_client("main", ProviderConfig::custom("first"), service.clone())
+            .launch()
+            .await
+            .expect("it launches");
+        for asked in [1, 2] {
+            let time_is_up = async {
+                service.asked.notified().await;
+                let entry = "main".to_string();
+                ai.provider_registry().send(Unheard { entry, asked }).await;
+            };
+            let (answer, ()) = tokio::join!(ai.list_models("main"), time_is_up);
+            let none = answer.expect("an answer").listed.expect_err("no list");
+            assert!(none.why.contains("'main' did not answer"), "{}", none.why);
+        }
+        service.over.close();
+        ai.shutdown().await.expect("a clean shutdown");
     }
 }

@@ -171,6 +171,8 @@ Every configured provider as someone choosing between them sees it, the default 
 
 `location` is `ProviderLocation::ThisMachine`, `PrivateNetwork { host }` for another machine on a private network, `Hosted { host }` for anything beyond, or `Unknown` for a client the application supplied. `location.host()` names the machine for the two that have one, and `hosted_host()` only for `Hosted`. It is judged from the address alone. No key and no address is in a `ProviderInfo`.
 
+For a picker shown before a launch, `ActonAIConfig::provider_infos()` lists what a runtime launched with the configuration will have, in the same order. Nothing is started or asked, so `context_window` is always `None` and an Ollama model is listed with every effort. A provider the program adds itself is not in it.
+
 #### `add_model()` {% #add-model %}
 
 ```rust
@@ -190,7 +192,7 @@ conversation.set_provider(&added.name).await?;
 - **Window.** The model's server is asked what the model takes, as at a launch. An Ollama server loads the model, which can take a while.
 - **Saving.** Nothing is written, so the next start does not know the model. Until this runtime ends the model stays, also when the configuration file is edited from outside, and its settings stay in `list_settings()`. To keep it, save its table, empty or not, with `change_settings()`: `SettingChange::set(["providers", "claude", "models", "claude-opus-5-6"], toml::Table::new())`.
 
-An actor sends `AddModel::new(provider, model, Caller::Person)` to `provider_registry()` instead and handles the `ModelAdded` that comes back. `ModelAdded::Added` carries notices to show, and `Refused` says why. The model behind a conversation is refused: `Caller::Model` can't add one. Every model that joins is announced with a `ProvidersChanged`, so a list of models on a screen can be drawn again. A provider whose client the application supplied takes no further models.
+An actor sends `AddModel::new(provider, model, Caller::Person)` to `provider_registry()` instead and handles the `ModelAdded` that comes back. `ModelAdded::Added` carries notices to show and `listed`, which is `Some(false)` when the provider's last list doesn't have the model, perhaps because the name was typed wrong, and `Refused` says why. The model behind a conversation is refused: `Caller::Model` can't add one. Every model that joins is announced with a `ProvidersChanged`, so a list of models on a screen can be drawn again. A provider whose client the application supplied takes no further models.
 
 #### `list_models()` {% #list-models %}
 
@@ -214,7 +216,7 @@ match &answer.listed {
 ```
 
 - **The list.** A `ModelList` has the `models`, `at`, the time the service gave them, and `from`, where the service is. A `ListedModel` has a `name`, which `add_model()` takes, and where the service says so a `label` for people and its size on disk in `bytes`. Models known to be for other work, such as embeddings, are left out. `not_added()` leaves out those the runtime has already.
-- **No list.** A `NotListed` has `why`, a sentence to show as it is, a `remedy` when there is something to do about it, and `last`, the last list the service gave in this run. An error is returned only when there is no such provider or the runtime has ended.
+- **No list.** A `NotListed` has `why`, a sentence to show as it is, a `remedy` when there is something to do about it, and `last`, the last list the service gave in this run. A service that never answers is given up on after 20 seconds, and asked again by the next call. An error is returned only when there is no such provider or the runtime has ended.
 - **Which services.** Anthropic, OpenAI, a ChatGPT plan, Ollama, and servers with OpenAI's `/v1/models`. A client of your own implements `LLMClient::available_models()`.
 
 An actor sends `ListProviderModels::new(provider)` to `provider_registry()` and handles the `ProviderModels` that comes back.

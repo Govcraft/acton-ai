@@ -12,6 +12,7 @@ use crate::providers::{ProviderInfo, ProviderLocation};
 use crate::remedy::Remedy;
 use acton_reactive::prelude::*;
 use std::collections::HashMap;
+use std::time::Duration;
 
 /// Asks which models a provider's service has.
 ///
@@ -103,12 +104,16 @@ pub struct NotListed {
 pub(crate) struct AskService {
     /// The entry the answer is for.
     pub(crate) entry: String,
+    /// Tells this question from a later one.
+    pub(crate) asked: u64,
 }
 
 /// Answers an [`AskService`].
 #[acton_message]
 pub(crate) struct ServiceAnswered {
     pub(crate) entry: String,
+    /// The question's own number.
+    pub(crate) asked: u64,
     /// `None` when the client can't say.
     pub(crate) outcome: Result<Option<Vec<ListedModel>>, Unanswered>,
 }
@@ -120,20 +125,85 @@ pub(crate) struct Unanswered {
     pub(crate) remedy: Option<Remedy>,
 }
 
+/// The service asked last has had its time. Its provider's actor may have
+/// been restarted meanwhile, and then no answer comes.
+#[acton_message]
+pub(super) struct Unheard {
+    pub(super) entry: String,
+    pub(super) asked: u64,
+}
+
+/// How long a service has: longer than any client lets it take, and less
+/// than [`ActonAI::list_models`](super::ActonAI::list_models) waits.
+pub(super) const ANSWER_LIMIT: Duration = Duration::from_secs(20);
+
 /// The lists a runtime has, and who waits for one.
 #[derive(Debug, Default)]
 pub(super) struct Lists {
     last: HashMap<String, ModelList>,
-    waiting: HashMap<String, Vec<OutboundEnvelope>>,
+    waiting: HashMap<String, Waiting>,
+    /// How many questions were sent.
+    asked: u64,
+}
+
+/// A question that is out.
+#[derive(Debug)]
+struct Waiting {
+    asked: u64,
+    askers: Vec<OutboundEnvelope>,
 }
 
 impl Lists {
-    /// Notes that `asker` waits for the list of `entry`. Returns whether its
-    /// service has to be asked, which it isn't twice at once.
-    pub(super) fn wait(&mut self, entry: &str, asker: OutboundEnvelope) -> bool {
-        let waiting = self.waiting.entry(entry.to_string()).or_default();
-        waiting.push(asker);
-        waiting.len() == 1
+    /// Notes that `asker` waits for the list of `entry`. Returns the number
+    /// of the question when its service has to be asked, which it isn't
+    /// twice at once.
+    pub(super) fn wait(&mut self, entry: &str, asker: OutboundEnvelope) -> Option<u64> {
+        if let Some(waiting) = self.waiting.get_mut(entry) {
+            waiting.askers.push(asker);
+            return None;
+        }
+        self.asked += 1;
+        let waiting = Waiting {
+            asked: self.asked,
+            askers: vec![asker],
+        };
+        self.waiting.insert(entry.to_string(), waiting);
+        Some(self.asked)
+    }
+
+    /// Those who wait for the answer to the question `asked`. Nobody does
+    /// when it was given up on, or answered.
+    fn askers(&mut self, entry: &str, asked: u64) -> Vec<OutboundEnvelope> {
+        match self.waiting.get(entry) {
+            Some(waiting) if waiting.asked == asked => self
+                .waiting
+                .remove(entry)
+                .map(|waiting| waiting.askers)
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Gives up on a service: what to say, and to whom.
+    pub(super) fn unheard(
+        &mut self,
+        Unheard { entry, asked }: Unheard,
+    ) -> (ProviderModels, Vec<OutboundEnvelope>) {
+        let askers = self.askers(&entry, asked);
+        let listed = Err(NotListed {
+            why: format!("'{entry}' did not answer when it was asked for its models."),
+            remedy: None,
+            last: self.last.get(&entry).cloned(),
+        });
+        let provider = entry;
+        (ProviderModels { provider, listed }, askers)
+    }
+
+    /// Whether the last list of `entry` has `model`. `None` when it gave
+    /// none in this run.
+    pub(super) fn has(&self, entry: &str, model: &str) -> Option<bool> {
+        let list = self.last.get(entry)?;
+        Some(list.models.iter().any(|listed| listed.name == model))
     }
 
     /// Takes a service's answer: what to say, and to whom.
@@ -143,7 +213,11 @@ impl Lists {
         at: EventTime,
         from: ProviderLocation,
     ) -> (ProviderModels, Vec<OutboundEnvelope>) {
-        let ServiceAnswered { entry, outcome } = said;
+        let ServiceAnswered {
+            entry,
+            asked,
+            outcome,
+        } = said;
         let last = self.last.get(&entry).cloned();
         let listed = match outcome {
             Ok(Some(models)) => {
@@ -159,8 +233,80 @@ impl Lists {
             }),
             Err(Unanswered { why, remedy }) => Err(NotListed { why, remedy, last }),
         };
-        let askers = self.waiting.remove(&entry).unwrap_or_default();
+        // A list that comes too late is still the newest there is.
+        let askers = self.askers(&entry, asked);
         let provider = entry;
         (ProviderModels { provider, listed }, askers)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::ListedModel;
+
+    fn answer(asked: u64, name: &str) -> ServiceAnswered {
+        ServiceAnswered {
+            entry: "claude".to_string(),
+            asked,
+            outcome: Ok(Some(vec![ListedModel::named(name)])),
+        }
+    }
+
+    fn list(said: ServiceAnswered, lists: &mut Lists) -> (ProviderModels, usize) {
+        let (answer, askers) = lists.answered(
+            said,
+            EventTime::parse_rfc3339("2026-01-01T00:00:00Z").expect("a time"),
+            ProviderLocation::Unknown,
+        );
+        (answer, askers.len())
+    }
+
+    /// A provider that was restarted while it was asked never answers.
+    /// Whoever waits is told, and the next question goes out.
+    #[tokio::test]
+    async fn a_service_that_never_answers_is_given_up_on_and_asked_again() {
+        let mut app = ActonApp::launch_async().await;
+        let asker = app.new_actor::<Nobody>().start().await;
+        let ask = || OutboundEnvelope::new(asker.reply_address(), Default::default());
+        let mut lists = Lists::default();
+        let unheard = |asked| Unheard {
+            entry: "claude".to_string(),
+            asked,
+        };
+
+        assert_eq!(lists.wait("claude", ask()), Some(1));
+        assert_eq!(lists.wait("claude", ask()), None, "it is being asked");
+        assert_eq!(lists.has("claude", "opus"), None);
+        let (told, askers) = lists.unheard(unheard(1));
+        assert_eq!(askers.len(), 2);
+        let none = told.listed.expect_err("no list");
+        assert!(none.why.contains("did not answer"), "{}", none.why);
+        assert_eq!(none.last, None);
+
+        // The next question is a new one, which neither the first one's
+        // limit nor its late answer ends.
+        assert_eq!(lists.wait("claude", ask()), Some(2));
+        assert_eq!(lists.unheard(unheard(1)).1.len(), 0);
+        assert_eq!(list(answer(1, "opus"), &mut lists).1, 0);
+        assert_eq!(lists.has("claude", "opus"), Some(true), "it is a list");
+        assert_eq!(lists.has("claude", "opuss"), Some(false));
+
+        let (told, askers) = lists.unheard(unheard(2));
+        assert_eq!(askers.len(), 1);
+        let last = told
+            .listed
+            .expect_err("no list")
+            .last
+            .expect("the late one");
+        assert_eq!(last.models[0].name, "opus");
+
+        assert_eq!(lists.wait("claude", ask()), Some(3));
+        assert_eq!(list(answer(3, "haiku"), &mut lists).1, 1);
+        assert_eq!(lists.unheard(unheard(3)).1.len(), 0, "it was answered");
+        app.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[acton_actor]
+    struct Nobody;
 }

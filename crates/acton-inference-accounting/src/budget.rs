@@ -1279,6 +1279,35 @@ impl TokenStatus {
     }
 }
 
+/// A cap in dollars that holds a provider, and where it stands.
+///
+/// Read it from [`BudgetStatus::nearest_dollar_cap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DollarCap<'a> {
+    /// The provider the cap is set on. `None` for the process-wide one.
+    pub provider: Option<&'a str>,
+    /// Whether it counts what other providers use as well: every one for the
+    /// process-wide cap, and for a cap on a provider its further models.
+    pub counts_others: bool,
+    /// The cap, and what it has counted.
+    pub status: ScopeStatus,
+}
+
+/// A cap in tokens that holds a provider, and where it stands.
+///
+/// Read it from [`BudgetStatus::nearest_token_cap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TokensCapped<'a> {
+    /// The provider the cap is set on.
+    pub provider: &'a str,
+    /// Whether it counts what the provider's further models use as well.
+    pub counts_others: bool,
+    /// The cap, and what it has counted.
+    pub status: TokenStatus,
+}
+
 /// Current spend and limits for each configured scope.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -1315,10 +1344,66 @@ impl BudgetStatus {
     /// The token caps that count what the provider `name` uses, each with
     /// its standing: its own, and that of the provider it belongs to.
     pub fn token_caps_on<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a TokenStatus> {
-        let service = self.services.get(name).filter(|service| *service != name);
         std::iter::once(name)
-            .chain(service.map(String::as_str))
+            .chain(self.service_of(name))
             .filter_map(|capped| self.provider_tokens.get(capped))
+    }
+
+    /// The cap in dollars that refuses the provider `name` first: of the
+    /// process-wide one, its own, and that of the provider it belongs to,
+    /// the one with the least left. The narrower one when two have the same.
+    ///
+    /// `None` when none of them is set. Its figures are those of everything
+    /// the cap counts, which can be more than this provider's.
+    #[must_use]
+    pub fn nearest_dollar_cap<'a>(&'a self, name: &'a str) -> Option<DollarCap<'a>> {
+        let on = |capped: &'a str| {
+            Some(DollarCap {
+                provider: Some(capped),
+                counts_others: self.counts_others(capped),
+                status: *self.providers.get(capped)?,
+            })
+        };
+        let total = self.total.map(|status| DollarCap {
+            provider: None,
+            counts_others: true,
+            status,
+        });
+        std::iter::once(on(name))
+            .chain(self.service_of(name).map(on))
+            .chain([total])
+            .flatten()
+            .min_by_key(|cap| cap.status.remaining_microusd())
+    }
+
+    /// The cap in tokens that refuses the provider `name` first, of its own
+    /// and that of the provider it belongs to. A cap that
+    /// [providers share](Self::shared_tokens) is not among them.
+    #[must_use]
+    pub fn nearest_token_cap<'a>(&'a self, name: &'a str) -> Option<TokensCapped<'a>> {
+        std::iter::once(name)
+            .chain(self.service_of(name))
+            .filter_map(|capped| {
+                Some(TokensCapped {
+                    provider: capped,
+                    counts_others: self.counts_others(capped),
+                    status: *self.provider_tokens.get(capped)?,
+                })
+            })
+            .min_by_key(|cap| cap.status.remaining_tokens())
+    }
+
+    /// The other provider that `name` belongs to.
+    fn service_of(&self, name: &str) -> Option<&str> {
+        let service = self.services.get(name)?;
+        (service != name).then_some(service)
+    }
+
+    /// Whether a cap on `name` also counts what others use.
+    fn counts_others(&self, name: &str) -> bool {
+        self.services
+            .iter()
+            .any(|(other, service)| service == name && other != name)
     }
 
     /// Headroom under the process-wide cap, in dollars.
@@ -1524,6 +1609,46 @@ mod tests {
             .map(TokenStatus::remaining_tokens)
             .collect();
         assert_eq!(on_the_model, [400]);
+    }
+
+    #[test]
+    fn the_nearest_cap_is_the_one_with_the_least_left_and_says_whom_it_counts() {
+        let config = Budget::usd(5.0)
+            .provider("a", 2.0)
+            .provider("b", 9.0)
+            .provider_tokens("a", 1_000)
+            .provider_tokens("b", 1_000)
+            .to_config()
+            .unwrap()
+            .with_services(under(&[("a/x", "a")]));
+        let used = spend(
+            1_500_000,
+            &[("a", 500_000), ("a/x", 700_000), ("b", 300_000)],
+            &[],
+        );
+        let standing = status(&config, &used);
+
+        for name in ["a", "a/x"] {
+            let cap = standing.nearest_dollar_cap(name).expect("capped");
+            assert_eq!(
+                (cap.provider, cap.counts_others),
+                (Some("a"), true),
+                "{name}"
+            );
+            assert_eq!(cap.status.spent_microusd, 1_200_000, "{name}");
+            let cap = standing.nearest_token_cap(name).expect("capped");
+            assert_eq!((cap.provider, cap.counts_others), ("a", true), "{name}");
+        }
+        let cap = standing.nearest_dollar_cap("b").expect("capped");
+        assert_eq!((cap.provider, cap.status.spent_microusd), (None, 1_500_000));
+        let cap = standing.nearest_token_cap("b").expect("capped");
+        assert_eq!((cap.provider, cap.counts_others), ("b", false));
+        let cap = standing
+            .nearest_dollar_cap("c")
+            .expect("the total counts it");
+        assert_eq!(cap.provider, None);
+        assert_eq!(standing.nearest_token_cap("c"), None);
+        assert_eq!(BudgetStatus::default().nearest_dollar_cap("a"), None);
     }
 
     /// A model that is gone from the configuration is no longer among those
