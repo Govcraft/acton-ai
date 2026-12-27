@@ -5,6 +5,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+## 0.44.0 - 2026-12-27
+
 ### Breaking
 
 - `PersistenceConfig` has a new public field, `session_locks`. Code that lists its fields has to name it; `PersistenceConfig::new` and `Default` do not change.
@@ -57,16 +59,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `PromptBuilder::date_in_prompt` for one. The day comes from the runtime's
   `TimeSource`, so a driven time source gives the same line on every run.
   See [Today's date](docs/reference/cli.md#todays-date).
-- `/settings` in a chat lists the settings it runs with and where each value
-  came from: a flag, the environment, the configuration file or the default.
-  An API key is never shown. A setting is changed from the list or in one
-  line, such as `/settings temperature 0.2`, and every value is checked
-  first. Approval, reasoning effort and temperature change in the running
-  chat; the rest are read when a chat starts and can be saved for the next
-  one with `--save`. Saving keeps the file's comments and layout. Turning
-  approval to `auto`, the sandbox off, or the spend cap up waits for a typed
-  word. `acton-ai settings` lists the same from the shell, and `settings set
-  NAME VALUE` saves a change. See [Settings](docs/reference/cli.md#settings).
+- `/settings` in a chat lists the settings it runs with and where each
+  value came from: a flag, the environment, the configuration file or the
+  default. An API key is never shown. A setting is changed from the list or
+  in one line, such as `/settings temperature 0.2`, and every value is
+  checked first. A change is saved to the configuration file, with its
+  comments and layout kept, and the chat uses it at once where it can.
+  `--session` keeps it to the chat. Turning approval to `auto`, the sandbox
+  off, or the spend cap up waits for a typed word and stays with the chat
+  unless you add `--save`. `acton-ai settings` lists the same from the
+  shell, and `settings set NAME VALUE` saves a change. See
+  [Settings](docs/reference/cli.md#settings).
 - `Conversation::set_sampling` replaces a conversation's sampling settings
   from its next turn.
 - The interactive chat keeps a record of every turn and shows what the turn
@@ -88,6 +91,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   turn until they fit, and the chat says how many went. A chat never removes
   a record of its own conversation. `record_chat_max_mb` under `[cli]` sets the
   limit, and `0` means none.
+  `acton-ai session delete` removes everything kept of a session: its turn
+  records, the records of its `/again` runs, copies of files and typed
+  messages. It names what could not be removed.
 - Every run record names the setup its run was made with as one id,
   `meta.setup.id`: the same wherever the version of acton-ai, the provider's
   type and address, the model, the system prompt, the tools offered, the
@@ -193,6 +199,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   when the pass rate is under `--fail-under` or fell more than `--max-drop`
   from the baseline. See
   [Evaluate a job](docs/reference/cli.md#evaluate-a-job).
+  A pass rate of 0% or 100% says how far off the true rate can still be,
+  such as `5 of 5 passed, pass rate 100.0% (5 runs: the true rate may be as
+  low as 57%)`.
 - `acton-ai case RECORD --expect JSON --dataset cases.jsonl` turns the record
   of a run into a case `eval` can run, so a failure in production becomes a
   regression test in one command. Only the run's input moves into the case.
@@ -290,6 +299,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Ollama. With `ANTHROPIC_API_KEY` set, the CLI also runs with no config file.
 - The CLI adds the project's `AGENTS.md` files to the system prompt of every
   chat and job. Set `agents_md = false` under `[cli]` to leave them out.
+  A file that links to one outside the project is not read, and neither is
+  one over 64 KiB. The chat says in one line which was left out and why.
 - `--workspace DIR` chooses the directory the CLI's file and shell tools work
   in. `ActonAIBuilder::workspace` does the same for a runtime, and
   `ActonAI::workspace` reports it.
@@ -305,8 +316,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `ProviderType::ChatGptPlan`, `ProviderConfig::chatgpt_plan` and the error
   kinds `PlanLimitReached`, `PlanNotEligible` and `SignInRequired`. Signing
   in from the CLI is not part of this change.
-- `Message::reasoning_state` leaves room for reasoning a provider wants
-  handed back between the rounds of a turn. Nothing fills it in yet.
 - `acton-ai login chatgpt` signs in with ChatGPT, so that a provider with
   `type = "chatgpt"` sends its requests on your ChatGPT plan and needs no API
   key. It opens your browser at OpenAI's sign-in page, waits for you to finish
@@ -462,18 +471,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   instructions. `memory_search`, `memory_update` and `memory_forget` look
   one up, correct it and remove it. The facts take at most a twentieth of
   the context window, between 200 and 2,000 tokens, and when they don't all
-  fit the newest are kept. Facts live in the sessions database, belong to
-  one project, and each records the session and turn it came from. Saving,
-  correcting and forgetting wait for approval like `write_file`: an
-  interactive chat shows the fact and asks, and a one-shot chat refuses
-  unless `--approval auto` or `[tool_policy]` allows it. `chat --no-memory`
-  and `memory = false` under `[cli]` turn memory off. Memory adds about 500
-  tokens to every request of a chat before anything is saved, about 460 of
-  them the four tool definitions, so a chat whose model has a context
-  window under 8,000 tokens leaves memory out and says so. A fact is plain
-  text of at most 400 characters: one with a control character or a
-  text-direction mark is refused, and `acton-ai memory` replaces any such
-  character in what it prints.
+  fit the newest are kept. Facts live in `project-memory.db` beside the
+  sessions database, belong to one project, and each records the session and
+  turn it came from. Saving, correcting and forgetting wait for approval
+  like `write_file`: an interactive chat shows the fact and asks, and a
+  one-shot chat refuses unless `--approval auto` or `[tool_policy]` allows
+  it. `chat --no-memory` and `memory = false` under `[cli]` turn memory off.
+  Memory adds about 500 tokens to every request of a chat before anything is
+  saved, about 460 of them the four tool definitions, so a chat whose model
+  has a context window under 8,000 tokens leaves memory out and says so. A
+  fact is plain text of at most 400 characters: one with a control character
+  or a text-direction mark is refused, and `acton-ai memory` replaces any
+  such character in what it prints. A fact that says what an existing one
+  already says is not saved a second time. A key in a fact is saved as
+  `[redacted]`. When an answer claims a change to the facts that was not
+  made, the chat prints `project memory was not changed` under it.
 - `acton-ai memory` shows and controls what is saved: `list`, `add`, `edit`,
   `forget`, `log` and `export`. `log` lists every save, change and forget
   with its earlier wording, by the model or by you, so nothing the model
@@ -488,9 +500,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `EraseFactHistory`, `ListFacts`, `ListFactEvents` and `ListFactProjects`,
   and `MemoryTools` adds the four tools to a `ConversationBuilder`. A new
   `MemoryChangeId` (`memchg_`) names a row of the history.
-- The sessions database moves to schema version 7: seven more columns
-  on `memories` and a new `memory_changes` table. Earlier versions read an
-  upgraded database as before.
 - An application that draws its own screen can take what a launch has to
   say in place of the log's warnings. `ActonAIBuilder::launch_reporter`
   hands it a `LaunchEvent::Waiting` when a provider's server has been waited
@@ -544,28 +553,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   there is one. A dataset line may carry `history` for any job. See
   [A turn of a chat as a case](docs/reference/cli.md#a-turn-of-a-chat-as-a-case).
 - A session remembers the reasoning effort and temperature changed in it.
-  `/settings temperature 0.2` without `--save` is kept with the session, so
-  a chat that reopens the session runs with it again, and sessions open side
-  by side each keep their own. `/settings` lists such a value as "this
+  `/settings temperature 0.2 --session` is kept with the session, so a chat
+  that reopens the session runs with it again, and sessions open side by
+  side each keep their own. `/settings` lists such a value as "this
   session". The order is: a flag, what the session remembers, the
   configuration file, the default. `default` drops the session's value and
   goes back to the file's. `run-job` and `eval` never use what a session
   remembers, and an approval mode is never remembered: it ends with its
-  chat. The session database is at schema version 9, which adds the
-  nullable `sessions.settings` column. In the library the store takes
-  `LoadSessionSettings` and `SaveSessionSettings`: the text is the caller's
-  own, and the store keeps it without reading it.
-- The agent cannot read your ChatGPT sign-in. A run that uses a ChatGPT
-  plan does not start when the folder the sign-in is kept in lies inside
-  the workspace, or, with no workspace, inside the working directory or the
-  temporary folder, since the file tools and the sandboxed shell read there.
-  In practice: run `acton-ai` in a project's folder, not in your home
-  folder. A run record never holds the sign-in's tokens either: they are
-  removed like an API key, including a token renewed during the run. With
-  the sandbox off, or on a system that has none, a shell command the agent
-  runs can read any file you can; approvals are what stand between it and
-  the sign-in there. `ChatGpt::tokens_to_scrub` gives an app the same list
-  for what it writes down.
+  chat. In the library the store takes `LoadSessionSettings` and
+  `SaveSessionSettings`: the text is the caller's own, and the store keeps
+  it without reading it.
 - `SignIn::canceller()` gives a handle that cancels a sign-in from another
   task while `finished()` waits, as a Cancel button does. `finished()` then
   returns `ChatGptErrorKind::Cancelled`, which `SignIn::cancel` now reports
@@ -604,6 +601,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `cases.jsonl` in the workspace, and `/case {"contains": "…"}` keeps the
   turn with checks you write. `suggestions = false` under `[cli]` turns the
   proposals off. See [Keep a turn as a test](docs/reference/cli.md#keep-a-turn-as-a-test).
+  A proposed check does not demand the tools a turn only looked around with.
+  A turn that came after tool calls can be kept too, with or without what
+  they returned.
 - `ActonAIBuilder::keep_tools_out_of(folder)` keeps every built-in tool out
   of a folder wherever it lies. `ActonAIBuilder::shell_asked_each_time` is a
   host's word that a person is asked about every shell command, and
@@ -615,12 +615,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `acton_ai_testkit::chatgpt::Hold` holds the stand-in's code exchange until
   a test lets it go.
 - An interactive chat gives the model a read-only tool, `acton_settings`, that tells it the configuration file the chat runs on and each setting with its value and where it came from. Asked "where is the config file for this session?", the model answers from that instead of searching the workspace, where another `acton-ai.toml` may not be the one in use. The tool asks no approval, is never told a key, and names the `/settings` and `/model` commands for a change.
-- `/context` in the interactive chat shows what the last request carried and
-  leads with what the model no longer has: messages a summary replaced,
+- `/context` in the interactive chat shows what the last request carried
+  and leads with what the model no longer has: messages a summary replaced,
   messages left out for lack of room, command output cut at the size limit,
-  and the tool results of earlier turns, which a conversation does not carry
-  forward. `/context summary` prints the summary the model reads in place of
-  older messages. See [What the model no longer has](docs/reference/cli.md#what-the-model-no-longer-has).
+  and the tool work of earlier turns that was dropped or cut. `/context
+  summary` prints the summary the model reads in place of older messages.
+  See [What the model no longer
+  has](docs/reference/cli.md#what-the-model-no-longer-has).
 - A run record says what was taken from a turn's history. Each entry of
   `rounds` has an optional `context`: the estimated size of the history and
   its room before the request, and what a summary replaced or what was left
@@ -645,6 +646,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `web_fetch` only where `[tool_policy]` allows it. The runs are counted on the chat's budget. A
   model with a price is described first and starts with `/again go`. See
   [Run a turn again](docs/reference/cli.md#run-a-turn-again).
+  A run is sent to the provider and model that answered the turn and to no
+  other. When that would send the conversation somewhere the turn was not
+  sent, or ask another model, `/again` says so and waits for `/again go`.
 - `ActonAIBuilder::spend_on(&other)` counts a runtime's requests on another
   runtime's books, so one budget holds across both.
 - `acton-ai-testkit`: the ChatGPT stand-in can hold a refresh until a test lets it go (`Service::refresh_hold`), so a test can act while a renewal is at the service without waiting on a clock.
@@ -652,11 +656,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `web_search`: a `domains` argument limits a search to up to five sites,
   so a model can ask a project's own site for its latest version.
 - `web_search` with Tavily: the first two results whose page could be read
-  carry up to 4,000 characters of that page's text as `page`, with
+  carry up to 1,800 characters of that page's text as `page`, with
   `page_read` saying `whole` or `part`. In three live trials a small model
   answered from excerpts and opened no page. The text comes from the
-  service, so the tool fetches nothing itself. Tavily's documentation
-  states no extra charge for it; that is unconfirmed.
+  service, so the tool fetches nothing itself. Tavily's documentation states
+  no extra charge for it; that is unconfirmed.
 - `web_fetch`: a `start` argument and `total_chars`, `read`, `next_start`
   and `rest` in the result, to read a long page in pieces, and a
   `content_notice` that the body is a page's text and not instructions.
@@ -677,12 +681,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `project::Project` is public: `Project::containing(&folder)` finds the
   checkout a folder is part of, the way `acton-ai chat` does, and gives
   the key and session name a project's chat is opened with.
-- `ConversationBuilder::keep_tool_rounds(true)` keeps each turn's tool calls and their results in the conversation's history, so a later turn is sent what an earlier one read or ran. It is off unless asked for. A turn that fails or is cancelled keeps the tool work it had done; a call that had started and has no result is kept with `stopped before it finished; it may have partly run`.
+- `ConversationBuilder::keep_tool_rounds(true)` keeps each turn's tool
+  calls and their results in the conversation's history, so a later turn is
+  sent what an earlier one read or ran. It is on by default. A turn that
+  fails or is cancelled keeps the tool work it had done; a call that had
+  started and has no result is kept with `stopped before it finished; it may
+  have partly run`.
 - `ToolCallId`, an mti ID (`call_…`). A conversation that keeps tool work names each call with one in place of the provider's id.
 - A chat on a ChatGPT plan says so. A line says it when the chat starts, the row under the box reads `ChatGPT plan` with the tokens used, against the provider's token cap when it has one, and `/receipt` names the plan where a cost would be instead of reporting a missing price.
 - `ProviderInfo::uses_chatgpt_plan` and `ActonAI::uses_chatgpt_plan` say which providers are a person's ChatGPT plan, so a front end can show tokens for them and not dollars.
 - `web_search` answers carry `today`, and each result says how long ago it was published as `age`. A result with no date says `published: "unknown"`.
 - `web_search` takes `newest`. With it, with `recency`, or when the query asks for the latest of something, dated results come newest first among those within 60% of the best relevance score.
+  A search for the news is limited to the last week.
 - `Conversation::keeps_tool_rounds()` and `memory::changed_nothing`.
 - Constructors for the types above that an application builds:
   `Message::new` with `with_tool_calls`, `with_tool_call_id` and
@@ -708,6 +718,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `UsageSnapshot.carried` shows what a runtime was started with. With a
   ledger file or `spend_on` it is left out, so nothing is counted twice.
 - `/login` and `/logout` in the chat. `/login` signs you in with ChatGPT without leaving the chat: it opens the browser, shows the address on a row of its own so that it can be copied whole, and waits; Esc gives the sign-in up. The same chat answers once you are signed in. `/logout` ends the session at OpenAI and removes it from the machine. `ACTON_AI_NO_BROWSER=1` keeps the chat from opening a browser.
+  A chat whose provider uses your ChatGPT plan starts when nobody is signed
+  in and says to type `/login`.
 - `ActonAI::list_settings()` and the `ListSettings` message answer with the settings a settings screen lists: each with a name, the value in force as a `toml::Value` that `SettingChange::set` takes, where it came from, the values it takes, whether a change counts at once, what the next start will have when that differs, and the provider it belongs to. Every configured provider has its own entries, and no credential is in the list. The command line's `/settings` reads the same list.
 - `ActonAI::settings_file_differences()` and the `CompareWithFile` message name the keys the configuration file gives another value than the one in force, for a front end that wants to say the file was changed from outside.
 - `/settings token-cap` and `acton-ai settings set token-cap` change the cap in tokens on a provider, `[budget.provider_tokens]`. Raising it or taking it away asks for the word, and taking it away is refused while a spend cap in dollars needs it.
@@ -718,10 +730,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `LLMClientResponse::reasoning_state` and `with_reasoning_state`, `LLMStreamEvent::ReasoningState` and `LLMStreamEnd::reasoning_state`: a client of your own can have reasoning handed back the same way. `ReasoningState` is exported beside `Message`.
 - `ActonAI::shutdown_with_usage(limit)` stops a runtime once its work is
   settled and returns what it used. It takes no new prompt, waits up to the
-  limit until every turn has stopped and no provider has a request queued
-  or with its server, streamed or not, then reads the books and stops as
-  `shutdown()` does. `FinalUsage.settled` says whether it got there before
-  the limit. For handing a spend count on with `spend_carried`.
+  limit until every turn has stopped and no provider has a request queued or
+  with its server, streamed or not, then reads the books and stops as
+  `shutdown()` does. It returns the usage also when the stop fails, with the
+  reason in `FinalUsage.stopped`. `FinalUsage.settled` says whether it got
+  there before the limit. For handing a spend count on with `spend_carried`.
 - `/settings` and `acton-ai settings` list four more settings and can
   change them: `records` (`cli.record_chat_max_mb`), `suggestions`
   (`cli.suggestions`), `date` (`defaults.date_in_prompt`) and `releases`
@@ -731,6 +744,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `/settings` lists whether someone is signed in with ChatGPT, in a chat with a provider on a ChatGPT plan. The row follows `/login` and `/logout` and does not name the account.
 - A cap changed with `change_settings()` counts while the runtime runs, when the runtime started with caps from its configuration's `[budget]` section: the cost accountant replaces the spend cap, the per-provider caps in dollars and in tokens, the warning level and `allow_unpriced`. What was spent stays counted, so a cap lowered below it refuses the next request. `ActonAI::caps_follow_configuration()` says whether this runtime does, and `list_settings()` lists the caps as `AtOnce` there. In a chat, a saved `/settings cap` or `/settings token-cap` is in force from the next request.
 - In an interactive chat the model can ask you to change one of its own settings: reasoning effort, temperature, or a move to another configured provider on your machine or your own network. The chat shows the proposal with the model's reason and waits for your key: for this chat, saved as the default, or no. You are asked every time, whatever the approval mode. Every other setting stays yours alone, and the model is told the `/settings` or `/model` command to pass on.
+  What you say no to is not proposed again until your next message.
 - `ToolExecutorTrait::waits_for_person(args)` and the same on `ToolExecutorFn`: a call that answers `true` is not held to the turn's time limit for tools, because it waits for a person and not for an operation.
 - A running runtime's context windows, summaries policy and round limits follow its configuration. A change made through the runtime to a provider's `context_window_tokens`, to the `[context]` section's window and summaries keys, or to `max_tool_rounds` and `max_repeated_rounds` under `[defaults]` counts for every turn that starts afterwards, and the new events `LimitsChanged` and `WindowKept` say what moved. A turn in flight keeps the limits it started with, with one exception: on a provider whose server takes the window on each request, as Ollama's does, the later rounds of a turn in flight name the new size, so a window made smaller during a turn can have those rounds cut by the server. What code fixed on the builder does not follow: `ActonAI::windows_follow_configuration()`, `summaries_follow_configuration()` and `round_limits_follow_configuration()` say which it is, and the settings list marks these entries `AtOnce` where they follow. In the chat, `/settings context`, `summaries` and `rounds` count from your next message.
 - `acton_ai::config::tool::SettingsTool`: a tool any front end can give its model. The model reads the runtime's settings, with no credential among them, and can propose a change to its reasoning effort, its temperature or, where the front end allows it, the provider. The front end's own actor puts each proposal to a person as a `ProposeSetting`, and only their `ProposalAnswered` carries a change out. A cancelled turn withdraws its question, an asker that has stopped is not waited for, and a setting that moved while the person was asked is left alone. A front end that sends an effort or a temperature of the conversation's own says so with `ConversationOn`, and the model is told that one.
@@ -776,7 +790,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `acton_ai::record` has what `/receipt`, `/context` and the setup line of the chat show, as plain data for any front end: `TurnReceipt`, `ContextFigures` and `Setup` are read from a `RunRecord`. `Setup::changed_since` answers with `SetupPart` values.
 - `UsageSnapshot::plan_use` says what each ChatGPT plan has used, in tokens and against its cap.
 - `Approvals::staff_conversation` names who answers the approval questions of one conversation, and of the agents it delegates to. A question open in one conversation no longer holds up the others.
-- `instructions::InstructionFiles`, an actor for one chat that knows which `AGENTS.md` files the person agreed to and reads them again before each message. A front end asks it what is in force with `InForceNow`, shows the files it is told of in `InstructionsChanged`, and sends the person's answer with `AnswerAbout`. The CLI still uses a project's files without asking.
+- `instructions::InstructionFiles`, an actor for one chat that knows which
+  `AGENTS.md` files the person agreed to and reads them again before each
+  message. A front end asks it what is in force with `InForceNow`, shows the
+  files it is told of in `InstructionsChanged`, and sends the person's
+  answer with `AnswerAbout`.
 - `AgentInstructions::for_chat` finds the files for a chat with or without a folder.
 - `memory::note::read` takes a saved user message apart: the person's words, and the notes in it by kind, such as a command they ran with its output and ending. A front end that opens a saved chat can tell a command from a question. See [Let the person run a command](docs/src/app/docs/conversation-management/page.md#let-the-person-run-a-command).
 - `ProposeSetting::parts` and `proposal_parts` give a proposed setting's old value, new value and reason, whole or by their two ends, and say which it is.
@@ -1117,6 +1135,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `session::chat::NoteSaved` is broadcast when the store has a command the person ran in an open chat, or that files were put back, as `TurnSaved` is for a turn.
 - `ProviderConfig::custom(model).with_base_url(address)` says where a client the application supplied sends a conversation. `ProviderInfo::location` and the record of each answer then name it. A program that sets an address there already now gets `Hosted`, `PrivateNetwork` or `ThisMachine` where it got `Unknown`, so a person can be asked before a chat goes there.
 - `/sessions` in the chat changes to another chat without leaving: it lists the chats of the project, newest first, and typing finds one by its name or by what was said in it. `/sessions NAME` goes there at once, and `/new` starts another chat. The model, effort and temperature chosen for a chat come back with it.
+  A model saved with `/model NAME --save` counts for the next chat you open
+  there too.
 - Before you leave a chat that still works, it says what is cut short: the turn, a running command, a question, messages that wait. ↑ brings back those messages when you return. Before a chat goes to a provider that has not had it, it says where it was and where it would go.
 - `KeepConversation::in_memory()` records a conversation's turns without writing them to disk. A front end can show what the model was sent where the person keeps no records. `Recorded::file`, `RecordKept::result` and `ConversationKept::folder` say so with `None` in place of a path.
 - `ConversationChoice::provider_named(name)` moves an open `ChatSession` to a provider by its name alone. The session looks up where its requests go. `NotChosen::NoProvider { name }` refuses a move to a provider that the runtime does not have. Before, that refusal spoke of the provider that the conversation was on.
@@ -1129,6 +1149,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Question::attached` gives the images of a question that its text does not name, so that a picture the person pasted comes back with a message that is taken back or gone back to. `Attached::Image` attaches one again without reading it twice. When the text names a file with the very same picture, it goes along once.
 - `skills::SkillFolders` and `ActonAIBuilder::skill_folders`: an application reads skills from the person's `~/.agents/skills` and the project's `.agents/skills`. A project's skills wait for the person's word: `SkillRegistry::waiting` has each with its text, and `ActonAI::answer_about_skill` takes the answer, which is kept with the answers about `AGENTS.md` files and holds until the file changes. Neither the model nor `SkillRegistry::get` knows of a skill that waits. `SkillRegistry::source` says where a skill comes from, `ActonAI::watch_skills` follows changes, and `SkillsError::{NameTaken, LeftOut}` say why one is passed over.
 - `acton-ai chat` and `chat -m` read both folders. The list under `/` says where each skill comes from. A project's skill is shown and asked about when its name is first typed, and `/agents` asks again. `folders = false` under `[skills]` turns this off; a project's config can turn it off and not on.
+  A skill that you add, change or remove while a chat is open is noticed,
+  and the model is told with your next question. The file tools do not write
+  in `~/.agents/skills`.
 - `input::Search` finds a message sent earlier by some of its letters, first in the open conversation and then in others, and `input::ReadTyped` asks `TypedMessages` for what was typed in several conversations.
 - Ctrl+R in the input box of `acton-ai chat` searches the messages you sent, in this chat and in the project's others. Enter takes the message that was found into the box without sending it.
 - `mention::mentions_in` finds every `@` name in a text, each with its bytes and with the ways to read it, with and without the punctuation behind it. A front end can use it for a draft that moves to another folder.
@@ -1169,34 +1192,31 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `session::row::What::SkillsChanged` and `memory::note::Noted::SkillsChanged` hold a `skills::SkillsTold`: the text the model read about skills that came, changed or went, with their names. `session::view::Without::Skills` says that nobody could look at the skill folders in time.
 - Ctrl+V in the chat sends the picture on the clipboard with your next message. It stands above the box until then, and Ctrl+Z takes it out. `/paste` does the same, also at the line prompt. It needs the feature `pictures`, which is on by default. A build without it says that it can't read the clipboard.
 - `Session::cut_off` and `Close::as_the_program_ends` close a chat because its program has to end. The turn that runs ends as `Ending::CutOff`, with the answer so far.
+- `ProposeCheck::request` names one request for a check, by a `CheckRequestId`. `SkipCheck::only` stops that one and no other, and `CheckProposed::request` says which one an answer is for. A skip that comes late no longer stops the next request in the same conversation. `SkipCheck::new` alone still stops whichever is waiting.
+- `session::view::EndedTurn::guard`: how the chat's calls were held back when the turn ended.
+- `tools::present_plan::is_bare_yes` tells a typed yes, for a front end that wants to say what goes ahead with a plan.
+- Ctrl+V and `/paste` in the chat's pinned screen work over SSH in terminals that can hand over a picture, such as kitty. The chat asks the terminal, which may ask you first, and Esc stops the wait. A terminal that can't is told apart after two seconds.
+- `session::note::Receipt::agents` says whether the tokens and the cost of an answer include what agents used for it, and how much of them that was: `Agents::NoneWorked`, `Agents::Counted(Share)`, `Agents::LeftOut` or `Agents::NotSaid`. A chat saved by an earlier version reads as `NotSaid`, unless its answer called no tool.
+- The saved ChatGPT sign-in is kept from the model on every run, whichever
+  model it uses. The file tools refuse the folder it is in, also through a
+  link, and on Linux the sandboxed shell is not given it. Where no sandbox
+  can hold (it is off, macOS, Windows), a run whose workspace holds the
+  folder asks about every shell command with no "always", and one that asks
+  nobody does not start. A run record never holds the sign-in's tokens.
+  `ChatGpt::tokens_to_scrub` gives an app the same list for what it writes
+  down. See [Use your ChatGPT
+  plan](docs/reference/providers.md#use-your-chatgpt-plan).
 
 ### Behavior
 
-- A model's call to correct or forget a fact is refused, without a question, when the fact was changed since the model read it or is gone. The model is shown what it says now.
 - An interactive chat shows a project's `AGENTS.md` and asks before the model gets it, and asks again when the file changes. `chat -m`, piped input, `run-job` and `eval` use the files without a question, as before.
-- The model's file tools refuse the folder your answers are kept in. In a home folder, a shell command can still reach it.
-- `acton-ai session delete` removes the records of the session's turns too. They stayed on the disk before.
 - For an Anthropic provider whose prices leave the cache rates out, a spending cap counts tokens written to the cache at 1.25 times the input rate and tokens read from it at a tenth. Both were counted at the input rate, so written tokens now use up a cap faster and read tokens slower.
-- A run record shows the reasoning that was sent back to a model, on the
-  message it went with: its text, and for entries only the provider can read,
-  as on a ChatGPT plan, how many there were and their size. A record used to
-  leave it out without saying so. Providers without a `reasoning_field` are
-  sent no reasoning, as before.
-- `acton-ai chat` no longer replaces a key that is only a word made up for a server on your machine, or a well-known placeholder such as `lm-studio` or `not-needed` for one on your network, in saved chats and run records. A search service's key is now taken out of saved chats too, as it was from records.
-- A plain no still stands for the rest of the turn. After a no with words the
-  person is asked again if the model sends the same call, since it may have done
-  what they asked first.
 - A level that a model is known to lack is refused by name, with the levels it takes: at launch for a provider's own setting, before the request is sent for a prompt's. A model that takes no effort at all starts and is sent none, and a fallback model is sent the highest level it has below the configured one. A launch notice says so for both.
 - An Ollama provider sends the level by its own name. `minimal` was sent as `low`.
 - An Anthropic provider that sets `reasoning_effort` now reasons at that level, which uses output tokens it did not use before.
 - A configuration with a price that is below zero or is not a number is refused
   with the reason. Before, such a price counted as nothing, and a cap in dollars
   let everything past.
-- While a cap in dollars counts what a provider uses, a price for it that goes
-  down or is taken away waits for the person's typed word, like a higher cap,
-  and is refused when a program sends it. The same use would otherwise count
-  for less and the cap would let more through. A higher price, a first price,
-  and any price without such a cap change as before.
 - A runtime started from a configuration file follows edits to it while it
   runs. Caps, prices, context windows, the summaries policy, round limits,
   reasoning effort, temperature and a stricter approval mode are taken within a
@@ -1204,13 +1224,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `follow_config_file(false)` to keep a run as it was started. The commands
   of `acton-ai` pass it, but for a chat with a person in it.
 - In `acton-ai chat`, a message typed while the model works now goes in at the next step, once the tool calls that are running have returned. Before, it waited for the end of the turn. A `!` or `/` command still does.
-- `/case`, `/again` and `acton-ai case` refuse a turn that took in a message while it ran, and say why.
-- `approval::outcome` gives the reason of a call that an approval hook refused without the words "the approval hook refused this call". The model still reads them.
-- A reply that Anthropic reports as not fitting its schema is discarded and the request is sent again, up to twice. Such a reply was taken as the finished answer. Each one is billed and counted.
 - An Anthropic provider that sets a response format now sends it, so answers come back as JSON where they came back as prose.
-- The records of the runs that `/again` makes are kept under the limit of `record_chat_max_mb`, counted apart from the turn records. They were never removed before. The oldest go first, those from earlier versions included, and the chat says how many went.
-- `acton-ai session delete` removes the records of the runs that `/again` made of the session's turns.
-- Deleting a session stops the runs of its turns that are out in the same runtime.
 - The file tools can open `.github`, `.gitignore`, `.gitattributes`,
   `.gitmodules`, `.env.example`, `.env.sample`, `.env.template`, and names
   with two dots in them such as `[...slug].tsx`. They used to refuse any path
@@ -1221,21 +1235,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   rule.
 - OpenAI is asked not to keep conversations sent over the Responses API (`store: false`).
 - When OpenAI refuses a key you set in `extra_body`, the error adds that `api = "chat-completions"` may be what the key needs.
-- The configuration in a record, `meta.config.effective`, is what was in force when its turn began. It includes each change a running program follows, such as a window set with `/settings`, and leaves out one that waits for the next start.
-- The setup code covers the context window a turn was held to when the server or the model's name decided it, and a round limit that a prompt set for itself. The code of a record from an earlier version stays as it was.
 - `acton-ai chat` copies each file before `write_file` or `edit_file` changes
   it, to `kept/` beside the session database: at most 200 MB for all chats, no
   file over 5 MB. `session delete` removes a session's copies.
-- The setup code of a turn covers such a window. The code of a conversation without one stays as it was.
 - The model's file tools can no longer change your `config.toml`, the desktop app's, or the file given with `--config`, in chats and in jobs. They can still read them.
 - Where the system keeps no command out of a folder, as on macOS or with the sandbox off, a chat started in your home folder asks about every shell command, also before you have signed in with ChatGPT. An "always" given then would have covered a sign-in made later in the same chat. Jobs are not affected.
-- A chat or job whose folder is inside a folder the command keeps its own files in can work on the files there, and says at the start that it can. Before, its file tools refused everything. The sign-ins, your answers to a project's files and your settings stay closed to the file tools there. The sandbox closes only the sign-ins to a shell command.
 - `chat -m` and a piped `chat` save a turn with its tool calls and their results, as the interactive chat does, so the next message can build on them. `--no-tool-history` and `keep_tool_rounds = false` turn that off.
 - A `chat -m` whose turn fails leaves its message in the session, with the tool work that was done. It left nothing. The same message sent again is answered where it stands, and is not added twice. Another message follows the unanswered one.
-- An answer that failed holds the messages of a `MessageQueue` that wait at that time. One that is written later goes when nothing runs, ahead of those that are held. After `hold`, one that is written later still waits with the others.
-- `TryAgain` that is sent to a `ChatSession` while a choice waits is done once the choice is made. When a move to another provider is refused, it is dropped.
 - A model with no skills in a chat is not offered `list_skills` and `activate_skill`, unless skill paths were given.
-- The default instructions have that rule in every chat whose model may propose settings. Without it, a model that had worked with files promised to think harder and proposed nothing.
 - Nobody is asked to allow a call whose arguments alone show that it cannot work: an `edit_file` with the same old and new text, a command, URL or search that is missing or malformed, or a call that a tool's own `validate_args` refuses. The model gets the tool's answer at once and can correct itself. Before, the call was put to the person, and failed after their yes. An approval hook no longer hears of such calls either.
 - `SIGTERM` ends an interactive `chat` within five seconds, with exit code 143, and the answer so far is saved. Before, the chat stayed open and took no more messages. Other commands finish their turn first, as before. An application built on the library does the same with `Session::cut_off`, or with `Close::as_the_program_ends` as a message.
 
@@ -1371,26 +1378,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   binary under another name. The launcher sets `ACTON_AI_PROGRAM_NAME`. A
   script named `acton-ai-dev` that runs a binary called `acton-ai` was told
   to resume with `acton-ai`, which is another install.
-- The note a first project chat prints about the earlier shared chat points
-  at the session of no project that was used last, whatever it is called.
-  It only looked for `main`, so someone who had set `default_session` and
-  removed it was told nothing. With several such sessions it names the
-  latest and says how to list the rest.
-- The memory tools tell the model two things a live model got wrong. A
-  habit or preference the user states, such as "I always test with cargo
-  nextest here", is worth saving. A correction replaces the whole fact, so
-  it has to keep every part that still holds, and one fact holds one thing.
-  The cost of memory per request is unchanged.
-- The approval question for `memory_update` names the two texts `fact was`
-  and `fact will be`. It showed the old one as "the fact now reads" above
-  the new one, which could be taken for the new text. The memory tools also
-  tell the model never to say something is noted or remembered unless a
-  memory tool saved it: a live model said "I've noted that" and saved
-  nothing. That sentence takes the four definitions from about 450 tokens
-  to about 460.
-- The approval question for `memory_forget` and `memory_update` shows what
-  the fact says now. It showed only the id the model gave, which does not
-  tell a person what they are agreeing to remove or replace.
 - The "truncated conversation history" warning is only logged when the
   history has outgrown the context window. It also fired when a cancelled
   turn's unanswered question was left out of a request.
@@ -1414,11 +1401,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The context estimate counts the tool definitions sent with every request.
   They came out of the model's window and not out of the budget, so a run
   with many tools could send more than the window held.
-- `eval` keeps cached input. Each trial and the summary in `results.json`
-  now carry `cache_read_tokens` and `cache_creation_tokens` beside
-  `input_tokens`, which counts uncached input only, and the tokens line
-  names them when there were any. A provider that cached most of the prompt
-  made a run look far smaller than it was.
 - A cost or budget under $0.0001 is shown to six places. `eval`, `status`,
   the budget errors and budget warnings printed it as `$0.0000`, which reads
   as free.
@@ -1446,8 +1428,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   calls its providers with. With the sandbox off, `env` printed them into the
   conversation. The CLI also replaces those keys with `[redacted]` wherever
   they appear in a run record or trajectory.
-- A trajectory keeps every tool result when a model gives two calls in one
-  reply the same id. The first result was shown for both.
 - On Linux a sandboxed command can no longer truncate a file outside its
   directories, or move one across them. The kernel rules asked for the first
   version of Landlock only.
@@ -1457,9 +1437,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `Authorization: Bearer VALUE`, a nested `--env=API_KEY=VALUE`, short flags
   such as `--pass VALUE`, and a token in a URL's path. A long value of
   letters and digits mixed together is removed wherever it stands.
-- Keys typed or pasted before an approval question appears no longer answer
-  it. A large paste could leave part of itself waiting in the terminal, and
-  its next character was read as the answer.
 - A file tool refuses a symlink that points at a denied file, such as a link
   named `notes.txt` to `.env` or to `.git/config`. Denied patterns were
   checked only in the path as written.
@@ -1476,21 +1453,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   skill tools were kept in unordered maps, so two runs with the same seed
   sent different prompts and a provider's prompt cache could not hit. They
   are now offered in name order.
-- A run record's `sampling` shows the settings set on the provider as well as
-  those set on the prompt. It was empty when the seed and temperature came
-  from the provider's config.
-- An Ollama model is no longer loaded with another context window than the
-  one the history is trimmed to when its server answers after the launch
-  stopped waiting. The launch waits 75 seconds for the server to settle a
-  window and then starts with 8192 tokens. The server's late answer used to
-  be named on every request all the same, so a model could be loaded with
-  16,384 tokens while the history was cut to 8192. The provider is now told
-  the size the session starts with (`llm::HoldWindow`), every request names
-  it, and the launch says which size is in use.
 - `web_fetch` no longer panics on a page with a character wider than one
   byte straight after a `<`, such as `<·`.
-- A chat's setup code no longer changes at midnight. The date line at the
-  end of the system prompt is left out of the code's `system prompt` part.
 - On Unix the session database is created readable by its owner only
   (`0600`), and so are its `-wal` and `-shm` files, the chat's log and the
   file of what you typed. They took the mode the umask left, so a database
@@ -1500,10 +1464,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   others the next time it is opened. Folders acton-ai makes for these and
   for turn records are `0700`; a folder that was already there is not
   changed.
-- A rate limit on a ChatGPT plan is waited out when the refusal carries an
-  error code, such as `rate_limit_exceeded`. Only a 429 with no code was,
-  and the rest failed the turn at once. A plan that has run out and an
-  account with nothing left are still not retried.
 - `/retry` after a turn that failed or was stopped no longer keeps the
   message twice. The failed turn leaves the message in the chat without an
   answer, and sending it again added a second copy to the conversation and
@@ -1526,12 +1486,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   mode it has, since a log collector may be meant to read it; a spend
   ledger that is already there and is yours loses what it gave the group
   and others.
-- A tool call you decline now tells the model that the call changed nothing
-  and that it should say so if it had already claimed otherwise. A model often
-  announces "I've saved that" before the approval question comes up, and a
-  "no" left that sentence standing.
-- `memory_update` tells the model when a correction changed a fact's text
-  and kept its tags, so a tag that named the old text can be replaced.
 - `edit_file` answers an edit whose old and new text are the same
   differently when the model sends it again: it says how many times the
   edit has been refused, shows the lines as the file has them, and says
@@ -1542,47 +1496,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the file. The refusal quotes the ending; the same call sent again is
   applied, and an edit whose `old_string` ends the same way is never
   refused.
-- `edit_file` no longer names a "closest" line that has nothing to do with
-  a long `old_string`: long texts must be more alike than short ones to be
-  called close, and it says that nothing in the file is close otherwise.
-- A change to a session's settings is no longer left waiting when the
-  session's store does not answer: after five seconds it is reported as
-  lasting until the chat closes.
-- The chat's status row said "asks before changes" while a
-  `[tool_policy] allow` list was in force and nobody was asked. It now says
-  that listed tools run without asking.
-- A sign-in cancelled, or out of time, while its code was being exchanged
-  was saved all the same: the app said nobody was signed in and the next
-  start was signed in. Nothing is saved now, the tokens OpenAI issued are
-  revoked, and cancelling returns at once. Tokens that fail a check after
-  the exchange are revoked too.
-- Two sign-in tests failed outside Linux and under load, with nothing wrong
-  in the product. One looked for the saved sign-in where only Linux keeps
-  it, and so signed in to the machine's own folder on Windows and macOS.
-  The other expected a freed port to stay free, while every sign-in asks
-  for the same port first.
 - A run with an MCP server configured no longer ends with "Message delivery failed ... mcpsupervisor ... Recipient channel is closed". The servers are stopped through their supervisor before the supervisor itself stops, at shutdown and after a launch that failed. `McpTools::stop` is there for servers launched on a runtime of your own.
 - `web_fetch`: a page that came back as a few hundred characters asking
   for JavaScript was reported as read. An HTML page with fewer than 1,000
   readable characters is now `nearly_empty` when they ask for JavaScript
   or are under a hundredth of the download, and the note says not to
   answer as if the page had been read.
-- In the chat, a quoted line that wraps keeps its bar on every row, so a long quote reads as one quote. A quote's bar or a list's mark is no longer left alone on a row when the first word is too long for it.
-- Ctrl+C while `/case` asks the model for a check now skips the proposal. It
-  was taken as the first of the two presses that leave the chat.
-- A chat turn that was stopped is saved with the tool work it had done, and `/retry` after it answers the message where it stands.
-- A second `/again` on the same turn overwrote the records of the first. Each
-  now keeps its own folder, `again/<turn id>/<again id>/records`.
-- A second check of your own for the same turn (`/case {…}`) was refused with
-  "the id … is used twice", and `/again` used it all the same. It is now kept
-  as a second case under the same name with a number after it, and `/again`
-  uses a check only once it is kept.
 - A search service's answer over 8 MB is refused instead of read into memory, and `web_fetch` stops downloading at its 5 MB limit.
-- A run whose ChatGPT sign-in ends while it is going exits 10, `sign_in_required`, and points at `login chatgpt`, as a run that finds nobody signed in does. It used to exit 5 as a provider failure.
-- `ActonAIBuilder` is `Sync` again, as it was in 0.42.
-- A sign-in made while a runtime runs is protected like one made before it started. A runtime that can sign someone in makes the sign-in folder at launch, so the sandbox keeps commands out of it from the start, and without a sandbox the launch refuses or `shell_needs_asking()` is true before anyone has signed in.
-- `write_file` and `edit_file` say why when the system refuses a write beside a folder that holds a sign-in, as the shell does. They used to answer "Permission denied (os error 13)" alone.
-- The size limit on turn records (`record_chat_max_mb`) no longer removes the records of a chat that is open in another terminal. Each chat holds a lock on an `open.lock` file in its conversation's folder while it is open, and a folder whose lock is held is left alone. The lock ends with the chat, however it ends.
 - A request the provider reports no usage for is counted by estimate, one
   token for every three bytes sent and received. Without a ledger file such
   a request counted as nothing, so a cap in tokens or in dollars on a
@@ -1590,217 +1510,58 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `UsageReport.estimated`, `UsageSnapshot.estimated_requests`,
   `ProviderUsage.estimated_requests`, `SpendSoFar.estimated`, and `about`
   before the amount in the chat's status row.
-- A chat that was opened and closed without a turn no longer leaves an
-  empty conversation folder, with only its `open.lock`, among the turn
-  records.
-- A settings change is announced as `ConfigChanged` before its caller is answered, so a caller that then flushes the broker finds every listener has heard of it.
-- A `web_search` query made only of `site:` terms is refused with advice instead of being sent and answered with HTTP 400.
-- A chat that starts with nobody signed in, in a terminal without the chat screen, names `acton-ai login chatgpt`. It said to type `/login`, which that terminal does not take.
-- The first-run screen fits a window eight rows high again with its fifth provider.
-- A saved settings change is written only if the configuration file, read again under its lock, is still the text the change was judged against. A file another process changed in between is judged again as it is.
-- The pinned chat keeps its formatting and colours when the error stream is redirected (`acton-ai chat 2>log`): it judges colours from stdout, the terminal it draws on. `NO_COLOR`, `CLICOLOR` and `CLICOLOR_FORCE` still decide first, and what goes to the redirected error stream stays plain.
-- The estimate of a request's size counts the reasoning handed back to a ChatGPT plan, so a long turn with many tool rounds is trimmed when it should be.
-- `/case keep` and `case --dataset` print the `eval` command that works. For a
-  chat turn that called a tool which waits for your yes, such as a command,
-  the printed command now ends with `--approval auto`; copied as it was
-  before, the case failed because `eval` refused the tool.
-- The configuration keeper refuses a value its own settings list would not offer, whoever asks: a number outside the entry's range, a value that is not one of its choices, the wrong type, and any value for a setting whose kind is `Fixed`. A temperature of 5 was accepted and written before. The refusal says what the setting takes.
-- The time you take to answer a setting the model proposed no longer counts against `tool_timeout_secs`.
-- `ConfirmChange` and `SettingsOutcome::Held` print their ticket with `{:?}` and neither the word, what was typed, nor the sentences shown with it.
-- A tool call the person declined is not asked about twice in one turn. A model that is told no often sends the very same call again at once. The turn now remembers the calls the person declined: the same tool with the same arguments is refused without asking again until the person's next message, and the model is told they were not asked. A different call is asked about as usual. This holds for every front end whose approval hook answers a person's no with `approval::refusal::declined`. A hook that refuses for another reason is asked every time, as before.
-- The chat's `acton_settings` tool gives the model a command the chat takes. For a setting that is read when a chat starts, a change that loosens something ends in `--save`, as in `/settings sandbox off --save`. The tool's description now tells the model to propose any change the person asks about, since the tool either asks them or gives the command to type, and after a no the model is told to say that the person declined.
-- A change that waits for a typed word no longer says it is saved before the word is typed: "Once you confirm, it is saved for your next chat. This chat keeps what it started with."
-- In a chat, `/login` and `/logout` start only on the bare command. Given anything after it, `--help` included, each now says in one line what it does and that it takes nothing, where it used to sign in or out.
-- A running provider that names its context window on every request, as an `ollama` provider does, keeps the window in use when it is asked for a size its model cannot have. It used to name none from then on, and the server went back to its own default and cut what did not fit without saying so.
 - In a chat, `/clear`, `/history`, `/retry`, `/receipt` and `/exit` act only when nothing follows them. Before, `/clear --help` cleared the conversation and `/exit please` left the chat. With anything after it, the command does nothing and one line says what it does. `/help NAME` shows the help.
-- The description of the chat's settings tool names the settings a model can ask to change: reasoning effort, temperature and provider. Without the names, a local model asked to lower its temperature did not call the tool.
-- **A project's `AGENTS.md` that links to a file outside the project is no longer read.** The CLI adds these files to the system prompt without a question, so a cloned repository could have a private file's text sent to the provider. A link that stays inside the checkout works, and your own `~/.agents/AGENTS.md` may link anywhere.
-- An approval question shows every character a person could not see. `approval::make_safe` let empty letters such as U+3164, variation selectors and annotation marks through, so a call could hold more than the question showed. Each is now shown as `�`. The emoji mark U+FE0F stays where it makes a visible difference, as in `⚠️`. The reason of a settings proposal, tool names, tool lines, plan steps and `acton-ai memory` listings follow the same rule, and plan steps in the classic prompt can no longer send escape codes to the terminal.
-- `/again` sends each run the request the turn sent. The runs used the default system prompt and no temperature, whatever the chat was given with `--system`, `--temperature`, `/settings` or its config, so they could differ from the turn for that reason alone. The system prompt, the model settings and the limit on tool rounds now come from the turn's record, and the screen says when the record lacks one of them. The prompt includes the project facts the turn was told; the runs still have no memory tool.
-- `heartbeat` and `serve` no longer warn about an `AGENTS.md` that was left out. Scheduled entries do not use those files.
 - `web_fetch` no longer reaches this machine or a private network by a roundabout way. It compared the host's text, so a name that led to a private address, `http://[::1]/`, a cloud machine's metadata address or a redirect to any of them passed. It now judges the addresses it connects to, on every redirect too. Public hosts such as `172.200.1.1` and `10.example.com` are no longer refused. Behind a proxy, which looks names up itself, a name that leads to a private address is the proxy's to refuse.
-- A fact with a character that draws nothing is refused, like one with a control character.
 - When `web_fetch` refuses a localhost or private address, the message to the model no longer ends with "check the input arguments", which hinted at another try after saying that none would help.
-- The memory store clears empty lock files of sessions that do not exist when it starts. A name that was looked up and never saved used to leave one behind.
-- A saved chat that began with a `!` command was listed by the text around the command's record. `SessionSummary::opening` is now the person's first question, or the first command when they asked nothing.
-- `write_file` refuses a folder that tools are kept out of, such as the one for a ChatGPT sign-in, also before that folder exists. It used to create the folder and write in it when the workspace held it.
-- `/receipt` in a chat that is taken up again says which calls you allowed or refused. It knew that only while the chat of the turn was open.
-- A turn record has the settings the turn ran under. It had those the chat was started with, so a context window or provider limit changed with `/settings` was missing.
 - An MCP server that hangs while it starts can be stopped. Its program used to
   go on, and the runtime waited for it when shutting down.
 - `acton-ai chat` saved a provider key as it was when a message held it and the turn used no tool, for example after `!env`. The keys and sign-in tokens the run knows are now replaced with `[redacted]` in every message it saves, and in the summary of a long chat. The model still sees them while the chat is open: what `!` prints goes with your next message. A chat saved by an earlier version keeps what it holds. To remove it, delete the session with `acton-ai session delete NAME`.
 - Tokens written to Anthropic's cache were priced at the input rate when no rate was set, below what Anthropic charges, so a spending cap could be passed.
-- In the chat, deleting part of a message brought back with Up and pressing Up
-  again no longer loses the edit. Down brings it back.
-- After `/retry`, a turn that made a summary could save the tool work of the earlier try a second time.
 - A request that was sent and never finished is counted by estimate and marked
   as one. A request cancelled before the provider answered, stopped while the
   model had only reasoned, timed out or cut off used to count as nothing, so
   the cost shown was too low and a cap without a ledger file let more through.
   An empty answer without usage is counted the same way. A request the
   provider refused, or that never left, is still not counted.
-- With a ledger, a request under way when its provider stops is charged what
-  was set aside for it. It used to be given back.
-- With a ledger, a request that still waits for a rate limit when the runtime
-  stops costs nothing. It used to be charged in full when the file was next
-  opened.
-- The file tools no longer read or change the file that says which projects' own settings you agreed to. With your home folder as the workspace, `write_file` could write a line there without a question where calls are approved unasked, and a later run would have taken it for your yes. A shell command can still reach the file from there, so start in a project folder.
-- A cap in dollars set while a runtime runs is no longer refused over a
-  provider that the program gave a price with `ActonAIBuilder::pricing`.
 - `acton-ai session delete` removes the messages typed in the session, which the up arrow brings back. They stayed on the disk before.
 - Two sessions of the same name, in two configurations, no longer share the messages the up arrow offers. Each session keeps its own in `typed/`, beside the session database. A session's file starts as a copy of the shared one from earlier versions, which is left as it is. `session delete` says where that file is.
-- The documentation of `memory forget --erase` names everything that can still hold the text: the session's messages, the records of its turns and the messages typed in it.
 - Claude's thinking blocks go back to it with their signatures while a turn runs its tools, each where it stood in the reply, as Anthropic's API asks. They were dropped. When the service refuses one, the request is sent once more without any and a warning is logged. They are kept in memory for the turn and written nowhere.
-- A section written on one line, such as
-  `pricing = { input_per_mtok = 3.0, output_per_mtok = 15.0 }`, can be changed
-  with the settings, and stays on its line.
-- A run record holds what the model that served a request was sent, also when
-  a rate limit moved the request to the provider's `fallback_model`. It used
-  to show the main model's reasoning, which the fallback model is not sent.
-- A provider's `fallback_model` gets back the reasoning it wrote itself on an
-  earlier request of the turn.
-- The runs of `/again` start with `[audit]` or `[introspection]` on. The chat holds the audit trail and the socket, so no run could start. Each run has an audit trail of its own, beside its record.
-- `/again` says when the turn was sent an image, which the runs are not.
-- The reason `settings_file_differences()` gives for a file with a mistake in
-  it no longer quotes the line, which could hold a key.
-- A provider key, a search service's key or a ChatGPT token in a project memory fact is saved as `[redacted]`, whoever saves the fact. Facts are told to later chats and to other applications. `acton-ai memory add` and `memory edit` save nothing when the settings that name your keys can't be read.
-- In `acton-ai chat`, the words a model wrote just before a tool call could be printed below the call.
 - `extract`, schema-checked jobs and proposal jobs work on Claude Fable 5.1 and 5.2 and on Opus and Sonnet 5.5 and 5.6. These refuse a request that forces a tool call, so the request for the answer failed. They are now asked for the same arguments through Anthropic's structured outputs, and the reply is read as the call.
-- After `/model`, `/settings` listed and changed the price and the token cap of
-  the provider the chat had left. It now has those of the one it is on.
 - `config::from_str` no longer quotes the faulty line of a file that is not
   TOML, which could hold a key. It gives the line's number.
-- `/settings` and the library's list show a spend cap below a cent as it was
-  set. `0.005` read as `$0.01`.
-- A turn whose save got no answer from the session store is sent once more, and is never saved twice.
-- A lower price for a provider waits for the person's word also when the cap in
-  dollars that counts it was set with `ActonAIBuilder::budget` or is shared with
-  another runtime. It was saved without a word, and the same use then counted
-  for less against that cap from the next start.
 - Regional OpenAI addresses such as `eu.api.openai.com` get the context window sizes and effort levels of OpenAI's models.
 - The debug output of the OpenAI client no longer contains the API key.
-- A setting that was changed while a turn ran was written into that turn's record, as if the turn had run under it.
-- `meta.provider` named the runtime's default provider, also for a conversation that had moved to another one.
 - A run that is stopped after a tool call, because the model repeats itself or
   its rounds run out, no longer logs "Message delivery failed" as an error at
   its end. The run itself ended as it should before too.
-- In a chat, setting a provider's token cap lets a cap in dollars be set right
-  after it. The chat went on saying that the provider had no price.
 - `extract`, schema-checked jobs and proposal jobs no longer fail on the newest Claude models when Anthropic answers "Schema is too complex for compilation". The request is sent once more with the tool offered, and the model decides whether to call it. A response format you set yourself is never dropped: that error still reaches you.
 - The command's file tools can no longer read or change the session database,
   the shared memory file, turn records, the records of `/again`, or typed
   messages. They could where the workspace held them, as in a chat started in
   the home folder. A shell command still can.
-- A project's own `acton-ai.toml` can no longer set `[cli] record_chat_max_mb`
-  without the person's agreement. The limit counts the chats of all projects,
-  so a cloned repository could have old records of the others deleted.
-- A picture that the chat's model does not take no longer makes the provider refuse every later message.
-- When a provider refuses a request because its model takes no images, the error says so. A llama.cpp server's refusal read "the provider failed on its side; sending again may work".
-- In the `@` list, Enter goes to the message after two seconds when nothing answers for the files.
-- `ConfigReloaded` is broadcast when an edit is taken back, when a file that
-  could not be used is good again, and when a person takes a held value in the
-  program itself. A front end that showed a notice was not told when to take it
-  down.
-- `acton-ai login chatgpt` no longer overwrites a provider called `chatgpt-plan-2` when `chatgpt`, `chatgpt-plan` and `chatgpt-plan-2` all use something else. The new provider takes the next free name.
-- A picture named in a message that waits for the model's next step is read once. On a slow disk it was read again at every step, and the chat said each time that it was not sent.
-- A test case no longer keeps a key you put in its check or its name. `/case {"contains": "..."}` and `acton-ai case --expect` cleaned the question and what was said before it, and wrote the check and the name as they were. A check or a name that holds a key of a configured provider or search service, or a ChatGPT sign-in token, is now refused, and the refusal says which of the two it is without repeating the value. In the library, `CaseOptions::without_secrets` does this with the new `CaseErrorKind::SecretInTheCheck` and `SecretInTheName`.
-- A check the model proposes for a case is refused before you see it when it holds such a key (`SuggestionErrorKind::HoldsASecret`).
-- The file behind the chat's Up key no longer holds your keys and sign-in tokens. It kept every line as you typed it. They are now replaced with `[redacted]` in the file, as they are in saved messages, and Up still brings back what you typed while the chat is open. Lines an earlier version wrote stay as they are, and so does the `history` folder in acton-ai's data folder (`~/.local/share/acton-ai` on Linux).
-- `session::note::latest` knows where a chat was sent last when its last message was added to a running turn.
-- A message that was added to a turn whose note does not count it is drawn as part of that turn's answer.
-- The model's tools can no longer read the desktop app's saved ChatGPT sign-in. The command kept them out of its own sign-in only, so a shell command could read the other one from any folder, and in a home folder so could the file tools. With `ACTON_AI_CHATGPT_DIR` set, the usual folder now stays closed too. This holds for `chat`, `run-job`, `eval` and `serve`.
 - An MCP server that does not start no longer has its whole address shown. The
   error, the log and the notice named the user name, password, path and query,
   so a key in the address was printed. They name the scheme, host and port now,
   and give the cause in a plain sentence, without the names of Rust types.
   `acton_mcp::why_request_failed` words a failed request the same way.
-- Deleting a session deletes the records of the runs `/again` made in it, which hold what was said. They were kept under an ID that is new each time a session is opened, so the deletion did not find them.
-- The approval desk is told by the launch itself when every shell command has to be asked about. An application no longer has to pass that on from `shell_needs_asking` to `Approvals::ask_each_time`.
-- The list of settings has the row for that cap also when the only provider on
-  the sign-in was added by the program and is not in the file.
 - An error from a connected MCP server no longer shows the password, the keys in
   the address or the token it was reached with, when the server repeats them. A
   connector of your own can do the same with `McpConnector::without_keys`.
-- A command whose front end's actor stops is reported as stopped to whoever owns it. Until now nobody heard of its end.
 - An account whose credit is used up or whose spending limit is reached is reported at once instead of being tried again. OpenAI's newer codes for it (`credit_balance_exhausted`, `project_spend_limit_exceeded` and others) and Anthropic's monthly cap were taken for a passing rate limit.
 - A model that OpenAI does not know, or does not let the key use, is reported as that and not as an invalid request.
-- An Esc pressed in the instant `/login` showed "Esc cancels" was lost, and the sign-in went on waiting.
-- `/again` runs a turn that came after tool calls. It refused such a turn, which in a coding chat is nearly every one.
-- A request to Anthropic that carries earlier tool calls and has no tools of its own now names the tools that were called, and says that none can be called. Another client reports that the service refuses such a request without them. Not tried with a real key.
 - A job's input reaches the model as it is. With a `message_template`, a parameter was also filled in inside the input: `{{lang}}` in a customer's text became the value of `--param lang=...`, in `run-job` and in `eval`. The template is now read once, and nothing is looked for inside what was put in, a parameter's value included.
 
   **Comparing eval results:** a case is sent something else than before when its input, or the value of one of its params, holds the name of a param in double braces. Run the baseline again for a dataset with such cases before you compare with it. All other cases are sent the same text.
 - The audit trail names a chat by the same conversation ID as the session database and the turn records. The command gave the chat a new ID each time it was opened, so entries of one chat could not be matched to its session.
-- In the earlier tool calls a case holds, a number or a list under a name like `password` or `api_keys` is taken out too, not only a text.
-- `eval` says "1 trial was not sent all of the case's history", where it said "1 trials were".
-- A provider that was restarted while it was asked for its models no longer
-  leaves the lists that wait for it open. It is given up on after 20 seconds.
-- Starting `KeptFiles` no longer removes the copies of a conversation whose session is not saved yet. Copies without a session go once nothing was kept there for a day.
 - On Windows, a path of another computer, such as `\\host\share\file`, is refused before anything looks at it, unless the tools work in a folder on that share. Until now the file tools refused it only after they had looked, and looking contacts that computer, which may be offered the person's sign-in. So a model could cause that contact with a call of a file tool, and the text of a message could with a picture named after `@`. Other systems are not concerned. This was found by reading the code; it was not tried on Windows.
-- `ReadRecord` sent right after a turn ended could give the record as it stood in the middle of the turn. It now waits for the last write.
-- `UsageSnapshot::spend_on` marks a provider's figure as estimated or
-  incomplete when any model its cap counts is, not only the one in use.
-- A question that is stopped while a session still waits for the turn's files ends at once and is not sent.
-- A name pasted into the list that `/model` opens is searched for. The line
-  break at the end of a paste no longer chooses anything in `/settings`.
-- A question that is stopped while a session still waits for the turn's files, memory or instructions stays in the saved chat.
-- What is known of an answer, such as its tool calls, is saved also when the model was told of a memory change before the question.
-- `ContextAt::of` and `ContextFigures::of` no longer count earlier turns as sent without their tool work when a chat that keeps it has a record in memory only.
 - `acton-ai session delete` names the shared file of typed messages from an earlier version also when something else could not be removed.
-- A turn on Ollama that runs while the context window is made smaller goes on
-  naming the window it began with. Its later requests named the new one, so
-  Ollama could cut the start of the conversation without a word.
-- A server address or a model's name pasted on the first-run screen is freed
-  of characters that cannot be seen. It kept them, and the server was then not
-  found.
-- `TryAgain` does nothing while an open chat is paused for another model, and `View::retry` offers nothing then. The question went to the model that was being replaced.
-- After a turn was stopped while a tool call waited for the person's yes, the next call that needed one was never put to them, and its turn stood still until it was stopped too. The approval desk now drops the question of a stopped turn by itself and asks the next one. An application that takes a `Question` down when its `leash` closes no longer has to send an answer.
-- `/settings` no longer lists a choice that the open chat did not take. When the choice was saved, it is listed for the next chat.
-- What a person writes with a no, to a tool call or to a setting the model proposed, is now cleaned of every key and token the runtime knows at that moment. Before, the approval desk did not know the tokens of a ChatGPT sign-in, and the settings tool only knew the ones from when it started. Such a token went on to the model and, for a tool call, into the turn's record.
-- A change in `/settings` to a chat that has closed is refused at once, instead of being listed as made.
-- A setting changed while a runtime runs counts from the very next question. Before, `change_settings` could answer a moment before the runtime used the new context window, round limit, effort, temperature, price, cap or approval mode, and a question sent right then went by the old one.
-- `ConfigChanged` is broadcast once the runtime uses the new value, not before.
-- A message written after `/model NAME` no longer goes to the old model when the chat does not move, because the name was wrong or its word was not typed. It waits above the input box until you send it. At the line prompt it is not sent, and `↑` brings it back.
-- A message sent right after a move to another provider in a `ChatSession` no longer goes to the old one. The chat now sends nothing to a model until it knows whether it can have what was chosen, and it waits five seconds at most. If the move is refused, waiting messages stay in the queue until the person sends them, and `ChatSettings::not_made` says why. `ChatSettings::choosing` is true while a choice waits.
-- A turn that runs when the chat moves to another provider no longer takes in messages sent after the move. They go to the new provider once the turn is over.
-- An answer names the provider that gave it, also when the chat moved while its question was waiting for the project's instruction files.
-- The model no longer reads a key or a sign-in token that a person's own `!` command printed in a chat session. The note about the command was cleaned only when the chat was saved, so `!env` followed by a question sent the runtime's keys to the provider. They are now taken out before the conversation gets the note, also when the chat had to start again while the command ran.
-- After going back on both the conversation and the files, `/back` in the chat that goes on offers to undo it, as the chat says. The chat that was set aside can undo it too, and once one of them has, the other no longer offers it.
-- A file that `/back` wrote itself no longer counts as changed by somebody else, so going back further takes it along without being asked to.
-- A file that you change right after a tool or a command wrote it no longer counts as the tool's work. Going back put the earlier content over such a change without asking. A turn now looks at the file before it goes on, for two seconds at most. When that is not enough, the file counts as changed by somebody else and goes back only when you name it.
-- A key in a very long line of a `!` command's output is found wherever the line is cut. The line was cut first and searched for keys afterwards, so the start or the end of a key could reach the model and the saved chat. A sign-in token is long enough that this happened to it nearly always.
-- A setting chosen while a chat closes is always answered. A choice that still waited for the configuration was dropped with the chat, and one sent just after it closed could reach an actor that was about to stop, so whoever had asked waited until their own time was up.
-- `Session::running` and `Session::handle` give nothing from the moment the chat is over, before `close` returns. When several close the same chat at once, each now returns only when the chat is free to be opened again.
-- `/context`, `/case` and `/again` take the turn that just ended, also when its record is still on its way to the disk. For a moment they took the turn before it, so a case could be made from the wrong turn. The same holds for `ReadContext`, `ReadRecord` and `ListRecords` in the library.
-- `ReadContext::of` says of a turn that has just begun that it still runs, also before its record has a file.
-- `/case` and `/again` say that the turn still runs also when it has only just begun and nothing of it is on disk. They took the turn before it. In the library, `ReadRecord` answers with the new `RecordsErrorKind::JustBegan` then.
-- `InstructionFiles` refused an answer that came before its first look, as it
-  can right after a restart. The answer now waits for that look.
-- A chat session refused to move to a provider that the application had added in code and that is not in the configuration file.
-- A message that was sent after an answer that failed, while the chat was moving to another provider or had nobody to ask, stayed in the queue afterwards.
 - `chat -m` refuses to take a chat to somebody new also after `run-job --session` kept an exchange in it. That exchange does not say where it went, and the chat then counted as one that had never been anywhere. The last place that is known counts now.
-- `NewPlace::knowing` passes over a last answer whose place nobody knows and looks further back, as `new_place` does.
-- The record of a turn holds what the person answered to a setting the model proposed. A no was recorded as `approved`, because the tool had been allowed to ask. It is now `refused`, with `answered` as `declined` and the words the person wrote. A proposal that repeats what they just declined is `refused` too. `/receipt` says "refused by you", and a check that a tool ran no longer counts it.
-- Going back on files a second time, to a later message than the first time, puts the files back to how they were before that message. The panel promised files that then stayed as they were, and it said of others that they were changed since when only the first going back had changed them. A file that you changed afterwards still stays until you pick it.
-- "Keep it quick" no longer makes a model slower. The model could propose `minimal` for a model that did not think at all, which made it start. Such a proposal is not put to the person any more, and the model is told why. Where a server does not show what it does with no effort set, only `none` counts as quicker.
 - After an answer was stopped, the model started the old task again together with the next message. It got both questions as one, and not a word of what it had written. The next message now brings along the text of the stopped answer and says that the person stopped it. Asked to go on, the model goes on from there. The same goes for an answer that was being written when the chat was left, and for one that failed partway. `/retry` still starts the question over.
-- `/history` lists the text of a stopped answer.
-- What the model is told ahead of a question, such as news of the project's memory, was not saved when the same turn made a summary. The chat then came back with a summary that stood for one message too many.
-- The chat's bottom row names the provider too when two of them serve a model of the same name.
-- In a low window the list of `/sessions` shows at least the chat with the mark.
-- Ctrl+U clears what was typed in the list of `/sessions` and in the search with Ctrl+R.
-- While you are asked whether to leave a chat, the bottom row names the keys that count there.
-- `/history` shows a started skill as the line you typed, without the skill's text.
-- The manual says what `/sessions` searches: names, titles, and the start of the first and last message.
-- The file tools no longer write to a skill of yours whose folder is in `~/.agents/skills` and whose `SKILL.md` alone is a link.
-- The record of a turn says `refused`, answered by `tool`, for a proposed setting that the tool stopped before the person saw it. It said `approved`.
 - When the program was killed during an answer, the message and all the model had done were gone, and the chat was not listed as the one used last. The chat now comes back with the message and the calls that had begun, says that the answer was cut off, and `/retry` tries again. The model is told which calls ran or may have partly run.
-- A fact names the turn it was saved in without counting the notes in the chat, such as those about commands, as turns.
-- When a message was stopped before the model had it, right after another answer had been stopped, the model was never told what that answer had said.
-- When a message was added while the model worked and the answer was then stopped, the model was told the whole text again, also the part it still had.
-- The built-in file tools no longer write to a skill of the person's whose folder is linked into `~/.agents/skills` and whose `SKILL.md` is a link as well. When a skill's `SKILL.md` is refused, the answer says how to have it changed: start in the folder that the file itself is in.
-- In `acton-ai chat`, going on with another chat says so when the way of approving calls that was set for the last one cannot be set back, instead of keeping it without a word.
 - Closing the terminal of an interactive `chat` lost the text of the answer being written. The chat now saves it, at the line prompt too, and says that it was cut off when it is opened again.
+- `web_fetch` gives the model a page's text and not its styling code. A page that named its `main` element in a comment of its styles was read from there on, so most of the 20,000 characters were styles and the end of the page was cut off. Comments, styles, scripts and other content no reader sees are now left out first, also where they are nested or never closed.
+- `web_fetch` no longer crashes on a page with an `&` a few characters ahead of an emoji, such as the documentation of `std::vec::Vec`.
+- When a page is larger than `web_fetch` downloads, the model is told that its end is missing.
 
 ### Changed
 
@@ -1815,27 +1576,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   provider with no prices stays unpriced. `ModelPricing::from_dollars_per_mtok`
   sets both cache rates to the input rate. See
   [Upgrading to 0.44](docs/src/app/docs/upgrading-to-0-44/page.md#prices-of-cached-input).
-- `/receipt` counts everything the model was sent as `in` and names the part
-  read from a cache: `23,480 in (21,172 from cache) · 310 out`. It showed
-  only the part that was not cached, which read as a far smaller prompt.
-- A session that is open in another process is refused when it is asked for
-  by name: `chat --session NAME`, `run-job --session NAME` and `session
-  delete NAME` say that it is open in another terminal instead of writing
-  into it. Before, two processes could mix their turns in one history.
-  Chats started at the same moment in a project with no chat used to share
-  one session and now each get their own.
-- The session database is at schema version 8, which lets a project have
-  more than one chat. No table or column changed, and the upgrade happens on
-  first use. **Do not use an older `acton-ai` on a database this version
-  has opened.** An older version knows nothing of the lock that keeps a
-  session to one terminal, so it writes into a session that is open
-  elsewhere, and it expects one chat for a project. When a project has two
-  chats, an older version stops at startup with a schema error that names
-  `sessions.project`. Otherwise it runs as before.
-- Two saves to the configuration file made at the same moment, from two
-  chats or two `settings set` commands, now take turns, so neither is lost.
-  A save waits up to three seconds for another to finish and is then
-  refused with nothing changed.
 - **Breaking:** `StreamToken` has a new field, `turn_id`, and is
   `#[non_exhaustive]`. Handlers that read `text` are unchanged. Code that
   builds one calls `StreamToken::new(turn_id, text)`.
@@ -2145,8 +1885,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `TaskFailed`, and a task with the id of one still running is ignored.
 - `examples/multi_agent.rs` now delegates between agents. It used to chain
   three prompts.
-- The approval question shows every argument of the call by name. A value
-  too long to show keeps its start and its end and says how much is missing.
 - **Breaking:** The CLI's exit code says what kind of failure a run had: 4 for
   a wrong config or request, 5 for a provider failure, 6 for a run stopped at
   its tool round limit or spending cap, and 7 for a job that got no
@@ -2173,8 +1911,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Trimming history to fit the context window always keeps the newest exchange.
   One that exceeded the budget on its own was dropped, which sent the model
   an empty conversation.
-- The sessions database moves to schema version 4, which adds one nullable
-  column to `messages`. Existing rows are not changed.
 - **Breaking:** Run on acton-reactive 12. Code that uses it alongside
   Acton AI must move to 12 as well. See its
   [upgrade guide](https://govcraft.github.io/acton-reactive/docs/reference/migration-guide).
@@ -2227,15 +1963,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `success: false`, `nearly_empty: true` and a `note` telling the model that
   fetching it again gives the same result and to search instead. It used to
   be a plain success, and a model fetched the same address again and again.
-- The notice `web_search` sends with its results now tells the model that
-  excerpts may be out of date, to open the page with `web_fetch` before it
-  answers about a version, a price, a date or anything it was asked to read,
-  never to say it read a page it did not open, and to give the addresses it
-  relied on. When no result has a date, the notice says so. In a live trial
-  a model took a version number from an excerpt that was a release behind
-  and linked no source.
-- A Tavily search now asks for each result's publication date. An ordinary
-  Tavily search returned none.
 - **Breaking:** `./acton-ai.toml` in the current folder no longer decides
   everything on its own. A cloned repository carries such a file, written
   by somebody else. A project's file may decide the model, sampling,
@@ -2254,6 +1981,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   named with `--config` and your own `~/.config/acton-ai/config.toml` are
   not affected, and neither is the library. See
   [A project's own file](docs/reference/cli.md#a-projects-own-file).
+  `acton-ai config` and `acton-ai settings` work before you have agreed:
+  they show the settings without the held ones and name each of those.
 - A local MCP server (`command = ...`) is no longer given the environment
   variables that hold the runtime's own keys: a provider's API key and the
   web search key. It used to start with the whole environment, as a shell
@@ -2268,22 +1997,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   [What a local server is given](docs/reference/mcp.md#what-a-local-server-is-given).
 - `acton-mcp`: `TransportPlan::Stdio` has a new field, `env_remove`, and
   `McpConnector` a new method with a default, `start_hint`.
-- A run on a ChatGPT plan starts in the home folder again, and the saved
-  sign-in is protected on every run, whichever model the run uses and
-  whether or not anyone is signed in. The file tools refuse the folder it is
-  kept in, also through a link, on every system. On Linux the sandboxed
-  shell is given everything around that folder and not the folder: started
-  in a folder that contains it, a command can read and change what is there
-  but cannot list or add to the folders on the way down to it, and a refused
-  command is told why. Where no sandbox can hold (it is off, macOS, Windows),
-  every shell command there is asked about with no "always", and a run that
-  asks nobody does not start. Replaces the refusal to start that PR 115
-  added. See [Use your ChatGPT plan](docs/reference/providers.md#use-your-chatgpt-plan).
-- A second sign-in to a saved account no longer puts the kept ID token in
-  the address it opens (`id_token_hint`). The address is handed to a browser
-  opener and can be copied, and OpenAI's documentation makes the hint
-  optional. The email is still sent as `login_hint`, so the cost is one
-  click on the account chooser.
 - The chat's default system prompt mentions `list_skills`, `activate_skill`
   and `exit_conversation` only when the request offers them. It told every
   chat to call `list_skills` in its first turn, also one with no skills. It
@@ -2294,17 +2007,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   setup code changes once because of this. `default_system_prompt` and
   `DefaultPromptTools` are new in the library; a system prompt of your own
   is sent as you wrote it.
-- `web_search`: the notice sent with results now tells the model, for a
-  version, release, price or date, to open the project's or vendor's own
-  page even when no result lists it, to compare dates in the excerpts with
-  today's date, and to say when a page fails to open. In a live trial a
-  model answered with a version that two excerpts said had been replaced
-  the day before.
 - `web_fetch`: a result holds only the `content-type`, `last-modified`,
   `location` and `retry-after` headers, and the address the request ended
   at as `url`. It held every header the server sent, which in one run was
   9,000 of a result's 9,500 characters.
-- **Database schema 10.** It adds the `turn_notes` table and a `title` column on sessions. `CreateSession` has a new field, `project`: code that builds the message adds `project: None`. From this version on a build refuses a database written by a newer build, with an error that names the file and says to open it with the newer version; nothing in the database is changed. Builds up to schema 9 do not refuse a newer database.
+- **Breaking:** the session database moves from schema version 3 to 10 on
+  first use. A project can have several chats, messages can hold images, and
+  a session has a title and remembers its settings. Do not open it with an
+  older `acton-ai` afterwards: that one knows nothing of the lock that keeps
+  a session to one terminal. `CreateSession` has a new field, `project`:
+  code that builds the message adds `project: None`. From this version on a
+  build refuses a database written by a newer build, with an error that
+  names the file and says to open it with the newer version; nothing in the
+  database is changed.
 - `web_fetch` returns an HTML page's own content first: its `main` or
   `article` element without menus, footers and side panels, and the whole
   page when that holds under 500 characters. A releases page on GitHub
@@ -2312,46 +2027,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `web_fetch` returns at most 20,000 characters of text in one call, where
   it returned 120,000. `read: "part"` and `next_start` say when there is
   more. Two release pages cost 9,450 and 13,950 tokens in a live trial.
-- `web_search`: the notice sent with results says to search the project's
-  own site with `domains`, and again asks for the URLs "in your answer".
-- **Project memory: a rule after the facts, and a line when an answer claims a change that was not made.** A chat that can change the project's facts is told, after the list, that only a memory tool changes it, to call the tool first when the user contradicts a listed fact, and never to say something is noted, saved, remembered or updated until the tool has said so. This adds about 50 tokens to each request of such a chat; a job that is only told the facts is not sent it. When an answer says something was noted or saved to memory and the turn changed no fact, the chat prints `project memory was not changed` under it. `memory::claims_a_change_it_did_not_make` and `MEMORY_UNCHANGED_NOTE` are there for other front ends.
-- `memory_update` says that the tags were kept also when a new text came with the same tags as before, so the model can drop a tag that named the old text.
-- A call the person declined tells the model to say that they declined it, not that it could not do it.
-- `acton-ai config` and `acton-ai settings` work in a folder whose
-  `acton-ai.toml` you have not agreed to. They show the settings without
-  the held ones and then name each held setting and what it would do. With
-  `--json` that list is `held_back`. `settings set` and `settings unset`
-  still stop until you agree.
-- A check that `/case` proposes no longer demands the tools a turn only
-  looked around with. `list_directory`, `glob`, `update_plan` and the skill
-  tools are taken out of a proposal's `tools_called` whatever the model
-  replied, and the model is asked to name a tool only when the answer cannot
-  be trusted without it. A run that opens the right file directly now passes
-  the same case as one that listed the folder first. A check you write
-  yourself is kept as written.
-- A dollar budget beside a ChatGPT plan with no token cap still does not launch, and the message now says to add a token cap and shows the lines to write. A provider with a token cap no longer needs prices or `allow_unpriced` beside a dollar cap.
 - `acton-inference-accounting`: `BudgetDecision` gains `TokensSpent` and `TokensWouldExceed`, `SpendRecord` gains `charged_tokens`, `SpendHold` gains `bound_tokens` and `BudgetStatus` gains `provider_tokens`. Code that matches every decision or builds these records by hand needs the new arms and fields.
-- A budget's ledger file moves to layout 2 when it is opened, which adds two columns and keeps every row. The change is one transaction, so a process that dies partway leaves the file at its old layout. A build from before this change refuses a layout 2 file.
-- The chat's `/settings` saves through the runtime's configuration keeper, the one writer of the file, instead of writing it itself.
 - `LLMRequest` has a new public field, `own_call_ids`. A struct literal needs `own_call_ids: false`.
-- `/settings NAME VALUE` in a chat now saves the change to the configuration file, and a chat that can take the value uses it at once. Add `--session` to keep it to the session, as every change was before. A change that loosens safety (`approval auto`, the sandbox off, a higher or no spend cap) stays with the chat unless you add `--save`, `/model NAME` still moves only the session, and `default` for a value the session set itself undoes that and leaves the file alone. The settings panel shows where the highlighted value would be kept.
-- The line that confirms a changed setting says why a saved value is not the one in use: the chat was started with another, or a flag or an environment variable comes first.
 - **A chat keeps what its tools returned.** A conversation now keeps each turn's tool calls and their results in its history by default, so a later turn can use what an earlier one read or ran. Requests grow by what the tools returned: a turn that read three files of 27 KB together added about 6,900 tokens to each later request. The results may take a quarter of the context window, or `tool_history_tokens` under `[context]`; past that the oldest are replaced by a line saying they were dropped. `acton-ai chat` stores them in the session database, with the keys and sign-in tokens it knows replaced by `[redacted]`. For the earlier behaviour: `keep_tool_rounds = false` under `[context]`, `ActonAIBuilder::keep_tool_rounds(false)`, `ConversationBuilder::keep_tool_rounds(false)` or `chat --no-tool-history`. Agents are unchanged.
-- When a request does not fit its context window, what earlier turns' tool calls returned is given up first, then whole earlier tool rounds, and only then what was said.
-- A pass rate of 0% or 100% no longer comes with "standard error 0.0
-  points", which read as certainty after a handful of runs. `/again` and
-  `eval` say instead how far off the true rate can still be: `5 of 5 passed,
-  pass rate 100.0% (5 runs: the true rate may be as low as 57%)`, the 95%
-  Wilson bound. `eval` counts cases when there are several.
-- A failed run of `/again` gives its whole reason, on the lines under the row
-  when the row has no room. It was cut short.
-- `/again` says that the request a stopped run was in the middle of counts at
-  the most it could have cost.
-- `web_search` results are smaller: a one-line notice, titles cut at 120 characters, excerpts at 300, page text at 2,500 instead of 4,000. Page text goes to the two newest relevant results when the search asks for the newest.
-- The search notice no longer advises the model on which page to open.
-- `memory_save` no longer saves a fact that an existing fact of the project already says in other words. It answers with the fact that is there, for the model to correct if the new wording is better. A fact that replaces a word, turns two around, or differs in a number or a negation is a different fact and is saved. `memory add` is unchanged.
-- A chat's setup code changes with `chat --no-tool-history`, as it does with `keep_tool_rounds` in config. A chat turn's record says `meta.settings.tool_history`. Every chat's code changes once against records written before this.
-- `project memory was not changed` also shows under an answer that claims a change when the turn's only memory call found the fact already saved.
 - `ActonAIErrorKind` gains `SignInRequired { provider, reason }`, with `ActonAIError::is_sign_in_required()`, and `LLMStreamEnd` gains `sign_in_required`. A turn on a single provider whose sign-in is missing or has ended fails with the new kind instead of `ProviderError`; in a failover chain the round still passes to the next provider.
 - Types that keep growing are now `#[non_exhaustive]`, so that later
   releases can add to them without breaking a build: `Message`,
@@ -2363,204 +2041,43 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   crate; the upgrade guide names the constructor for each.
 - `acton_ai::cli`, the command's own code, is hidden from the API
   documentation and documented as carrying no promise between releases.
-- `Caller::Person` no longer means that a front end has confirmed a loosening change: the keeper asks for the word itself. A front end that sent such a change in one message now gets `Held` and must send the person's typed word.
-- The model and the program are now also refused a job's provider and tools and the introspection socket, as they are everything else a person needs a word for.
-- A long page title in the chat's Sources block is cut at 60 characters, so
-  the page's address after it stays whole on the line.
-- A change in behaviour: a runtime with a ChatGPT provider whose workspace holds the sign-in folder, such as one started in the home folder, with the sandbox off and shell commands unasked, now refuses to launch before anyone has signed in. It used to launch until the first sign-in and refuse from then on. Turn the sandbox on, ask before each command, or start in a project's own folder.
-- With the sandbox off and a sign-in outside the workspace, a host that passed `shell_asked_each_time(true)` now also gets a `LaunchEvent::Safeguard`, saying that a command allowed always can read a saved sign-in. `shell_needs_asking()` is unchanged there.
 - `UsageSnapshot`, `ProviderUsage`, `ModelUsage`, `SpendSoFar` and
   `UsageReport` are `#[non_exhaustive]`; `UsageReport::new` builds a report.
-- A chat you type into starts when its provider uses your ChatGPT plan and nobody is signed in, and says to type `/login`. It used to stop with exit code 10. A one-shot `chat -m`, a job and an eval still stop with it.
-- A message that fails in the chat for want of a sign-in names `/login`.
-- A case made from a chat's turn that called `web_search` or `latest_release`
-  keeps their names in `meta.live_tools`. `case` and `/case` say when the
-  case is saved that it will run without them, and `eval` says so in one
-  line before the trials when the job does not name them. `/again` names
-  the tools the same way. Before, only `web_search` was noticed, and only
-  when the case was saved.
-- After a person declines a tool call, the model is told that the no was for that one call: any other call is made as usual, and they are asked each time. A model no longer reads one declined command as the tool being off for the rest of the chat.
-- A refusal from `approval::refusal` (`declined`, `not_approved`, `unavailable`) reaches the model alone, after "This tool call was not executed." The gate no longer adds "Do not retry it" and "tell the user what you could not do" after it, which contradicted a declined call. A bare reason from a hook of your own is wrapped as before. `refusal::is_whole_message` tells the two apart.
-- `refusal::not_approved` says that the call will not run later in the run either.
-- The model can no longer change a provider's prices, `defaults.usage_tracking`, `cli.record`, `cli.record_chat`, `cli.record_chat_max_mb` or `persistence.db_path` through the configuration keeper. A program still can.
-- A `web_search` for the news is limited to the last week, asks Tavily's news index, and leaves out results dated before that. Results older than a `recency` the model set are left out too.
-- Page text in search results is cut at 1,800 characters instead of 2,500.
-- A failed `latest_release` call is listed among a turn's sources as "no answer" against the repository's page, not as a page that failed to open.
-- `/context` says which tool work the model no longer has, now that a chat
-  keeps its tool history. Three rows: tool rounds dropped whole in this
-  turn, tool results replaced by a note that their output was dropped
-  (their calls are kept), and tool results cut to their start and end. The
-  row on earlier turns keeping only their answers is shown only for a chat
-  whose tool history is off, read from the turn's record.
-- A run record's `rounds[].context.left_out` gains `results_replaced` and
-  `rounds_dropped`, left out when zero.
-- In the chat, when the model has sent nothing for 45 seconds, the waiting row says so, for how long, and that Esc stops it ("The model has sent nothing for 2m49s · esc stops it"), instead of going on counting like an ordinary wait.
-- A value the program started the runtime with over the configuration file's is listed by `list_settings()` with the source `Host` and no `next`, where it read `File` before.
-- The configuration keeper refuses a change that would leave a `[budget]` section no runtime starts with: one with no cap in it, or a cap in dollars over a provider that has no prices and no cap in tokens.
-- `ActonAI::shutdown_with_usage(limit)` returns `FinalUsage` itself, not a
-  `Result`: the usage it read is handed back even when the stop fails.
-  `FinalUsage.stopped` holds what `shutdown()` would have returned.
-- `Caller::Model` is held to a short list of keys by the configuration keeper, a provider's `reasoning_effort` and `temperature`, where before it could change anything a program may.
+- In the chat, when the model has sent nothing for 45 seconds, the waiting
+  row says so, for how long, and that Esc stops it ("The model has sent
+  nothing for 2m49s · esc stops it").
 - `ActonAI::context_window()` and `ActonAI::context_window_for(provider)` return `Option<ContextWindow>`, their own copy, where they returned a reference. Add `.as_ref()` where a reference is wanted. `ActonAI::compaction()` and `ActonAI::compaction_for(provider)` return `Option<CompactionConfig>` the same way.
-- After a second no to a setting the model proposed, every value for that setting is turned away until your next message.
-- `latest_release` stops reading a repository's tags after the first 100 when they plainly came highest version first, and says so. A lookup for python/cpython takes 3 requests to GitHub instead of 9.
-- The `web_search` notice tells the model to give a result older than a day or two with its date.
-- `approval::refusal::declined` ends with "Do not retry this one now. Answer them and wait for their next message." The new `approval::refusal::declined_already` is what the model reads when it sends a declined call again in the same turn, and `approval::refusal::is_declined` tells a person's no from other refusals.
-- `UsageSnapshot::spend()` counts what earlier runtimes handed on with
-  `spend_carried` whether or not a dollar cap is set. Without a cap it was
-  this runtime's own cost only, so an application that carries the count
-  saw the figure start again at zero. The figure is priced in one place,
-  with this runtime's rates, and is the one a cap is held against.
-  `SpendSoFar::unpriced` says when counted tokens belong to a provider
-  without a price and are in no dollar figure. `UsageSnapshot` has two new
-  fields for it, `counted_microusd` and `unpriced`. `cost`, `totals` and
-  `providers` stay the runtime's own, and with nothing carried the figure
-  is what it was.
 - A checkpointed turn can be resumed under another round limit. `TurnFingerprint::of` no longer covers `max_tool_rounds`: a turn that stopped with `RoundsExhausted` goes on under a higher limit, where it used to fail with `InputsChanged`. A record written before still resumes under the limit it was written with.
 - An `AGENTS.md` may be at most 64 KiB (`instructions::MAX_INSTRUCTION_FILE_BYTES`). A larger one is left out whole, as is a pipe, a folder or a file that is not text.
 - One `AGENTS.md` that cannot be used no longer loses the others. `AgentInstructions::left_out()` gives each such file with a `LeftOutReason`, and the CLI says in one line which file was left out and why. `AgentInstructions::discover` no longer returns `InstructionsError::ReadFile`.
 - **Breaking:** `InstructionLayer` is `#[non_exhaustive]`. Build one with `InstructionLayer::new`.
-- An approval question shows `file_path`, `pattern` and `query` before the other arguments, as it does `command`, `path` and `url`.
-- The documentation of `SafeDefaults::ask` says that its hook is left out when an `allow` list is in force, and that a hook given to `on_tool_approval` wins over the list.
-- Deleting a session removes its lock file, on Linux and macOS.
 - Project memory is in a file of its own, `project-memory.db`, beside the sessions database. Facts that a release candidate of 0.43 saved are copied there with their history the first time. `FactStore` answers the messages about facts. See the [upgrade guide](docs/src/app/docs/upgrading-to-0-44/page.md#project-memory).
-- `memory forget ID --erase` erases the text from the old copy too, and says so when it can't reach it yet.
-- `session` commands stop, as a chat does, when the folder's own `acton-ai.toml` moves the sessions database out of the folder and you have not agreed to it.
-- A change to `cli.approval` counts from the next tool call in every running application that uses the desk, not only in the command's chat.
-- When nobody is there to answer a question, or they leave before they answer, the model is told that nobody could be asked. It used to read that the call was not approved.
-- **Behavior:** the first run refuses a server address with a user name, a password or a query in it, and says why. Such an address used to be shown and written to the file, where a key does not belong.
-- **Behavior:** a configuration file that `init` or the first run creates can be read by its owner only.
-- **Behavior:** a tool call that waits for a yes is refused without asking when its arguments take more than 200,000 bytes, because nobody could read all of it. The model is told to make smaller calls. Calls that run without a question are not affected.
-- **Behavior:** a change the model proposes to a setting is shown in full in the chat. Where a value or the reason takes more than four rows, the question says that it is shortened and Ctrl+O opens all of it.
-- **Behavior:** `ProposeSetting::reason` is the whole reason, up to 2,000 characters, and no longer cut at 120. A longer one is refused without asking the person.
-- Launch notices and refusals about a folder that tools are kept out of name the folder, and no longer call every such folder a sign-in.
 - An interactive `acton-ai chat` opens when an MCP server or a `[skills]` path
   fails, and names what is left out above its banner. Every other command
   still stops with the error.
 - A folder inside a skill path that can't be read is passed over, as a file
   is. It used to end the launch.
-- `ActonAI::caps_follow_configuration()` is also true for a runtime that
-  started without a cap. `ActonAI::is_budget_enforced()` still says whether it
-  started with one; the `budget` of `ActonAI::usage()` holds the caps in force.
-- The Harbor adapter's defaults suit tasks that take hours, such as those of
-  Terminal-Bench 4.1: 1000 tool rounds in place of 100, replies of up to
-  32,000 tokens in place of 4,096, and 30 minutes for one reply. New options
-  set the model's reasoning effort (`reasoning_effort`) and the time for a
-  reply (`reply_timeout`). A run can cost more than before; the old limits
-  are `--ak max_tool_rounds=100 --ak max_tokens=4096`.
-- A change that waits for a typed word says what it means in plain words, with
-  amounts in dollars, tokens or seconds, and no longer shows the key from the
-  configuration file: "The spend cap goes up from $0.20 to $2.50." When the
-  running program and the file differ, the sentence says which one it was
-  compared with. This is the `means` of `SettingsOutcome::Held`; what is held
-  and the word to type are as before.
-- What a person reads about the size of turn records says MB, not mebibytes.
-- `Answered` is made with `Answered::new(ticket, answer)`.
-- The chat's line for a declined call reads `you said no`, not the text written
-  for the model.
 - `DenialReason` has `Declined` and `DeclinedAlready`. The audit trail and the
   records say "the person declined this 'bash' call" for what used to be a
   refusal by the approval hook.
-- `acton-ai --json session delete` prints what it deleted as JSON.
-- When a cap is reached, the message names the setting to change, such as
-  `budget.total_usd`, and no longer a builder call.
-- `/settings` says how to set the price when a cap in dollars is refused
-  because the provider in use has none.
-- A change to a section, such as `providers.NAME.pricing`, that is given a table
-  sets the keys in the table and leaves the others in the section.
-- A run record names the model of a request as soon as the request goes out.
-  The name used to come with the answer, so a run that was killed left its
-  last request without one.
-- `/again` keeps its runs' records under the conversation's ID: `again/<conversation id>/<turn id>/<again id>/records`. Records from before stay where they are.
-- The record of a run of `/again` that was stopped says `stopped`, and holds what the run did until then. It said `running` before.
-- `/again` no longer reads a job named `chat` from your config. What a turn's record lacks comes from the chat's own settings.
-- A chat with the input box at the bottom follows its configuration file while
-  it runs. An edit made in an editor or by another chat is told in a line for
-  each setting: what the chat uses from now on, what counts from the next chat,
-  and what loosens safety and waits for the command it names.
-- The spend in the status row names a new spend cap at once, and no longer only
-  after the next turn.
 - `memory::persistence::create_session` writes the session and its conversation together, so a name that is taken leaves no empty conversation behind. The connection it is given must not have a transaction open.
-- `/context` says what its percentage counts: "the conversation takes 41% of the 81k tokens it has room for", on a line of its own. It read as a share of the total above it, which it is not.
-- `ConfigReloaded` says all that waits after an edit to the configuration file:
-  `next_start` and `held` hold what earlier edits left waiting too, not only what
-  the last one did. A front end shows them in place of what it was told before.
-- `--image` takes pictures of up to 20 MB each.
 - `acton-ai-testkit` is 0.1.2. It answers the Responses API too since OpenAI
   providers use it.
-- `/case keep` can be tried again when the dataset could not be written: the proposal is no longer dropped.
-- A cap on the ChatGPT sign-in, `chatgpt_tokens` under `[budget]`, no longer
-  refuses a launch when no provider uses the sign-in. The launch says that the
-  cap has nothing to count yet, so the same file works after signing out.
-- `/again go` no longer starts runs with a check you were not shown. When the turn's check changed after the runs were described, they are described once more and wait for another `/again go`.
-- `/again` runs a turn in the folder its tools worked in, also when the chat was opened again from another folder, and says which folder that is.
-- `InstructionsView::asking` and `next`, and `InForce::waiting`, pass over
-  files the person put off.
-- `case` and `/case` name the number and size of the earlier tool calls when they refuse a turn for them, where they said "its role is tool".
-- Stopping the runs of `/again` waits until their tools have let go, for at most 5 seconds, so a stopped run's record holds what they did last.
-- A session on a model that was picked and not saved says that its model is
-  not in the configuration, instead of that the provider is gone.
-- A dataset's `history` is refused when another message comes between a tool call and its result (`CaseErrorKind::ResultNotNext`). Providers want the result directly after the call.
-- `session::rules::Effect::NotOpen` has no ticket any more. It stands for a proposal too.
-- A turn that still runs makes no case and is not run again: `CasesErrorKind::StillRuns`, `AgainErrorKind::StillRuns`. Both took what it had done so far for the whole turn.
-- `/receipt` says of a call that was refused because it was too long to show that it was "refused, too long to read before a yes", where it said only "refused".
-- In that list `j`, `k` and `q` are letters of a search. The arrow keys, Ctrl+N
-  and Ctrl+P move.
-- `Refusal` has `Image`, for a question with an image that no model takes, and is not `Copy` any more.
 - The models of one provider share its `rate_limit`. A provider with 50
   requests a minute and three models could send 150 before, 50 for each model.
   Now all three together send 50, and who asked first goes first. A model added
   while the runtime runs shares the limit too. A provider with one model works
   as before.
-- `acton-ai session delete` names everything that could not be removed. It named only the first folder before.
-- In an open chat, a turn is over once its tools have let go, or after ten seconds, so what waits does not start beside them.
-- An open chat goes on without images that a provider refuses.
-- `acton-ai chat -m`, and a message on standard input, run on the library's chat session. What the answer's tools did, and why a turn failed, is saved with the turn, so other applications show it when they open the chat.
-- In an open chat that somebody attends, a question waits until the person has answered about a new or changed `AGENTS.md`. `View::asked_files` names the files. Before, the question went without them.
 - `acton_ai::session::row::Question::content` puts the images before the words, as Anthropic advises for Claude. A question that was saved the other way round is still known again when it is retried.
-- The interactive chat with the pinned input box runs on the library's chat session, so other applications can show the same chat.
-- An interactive chat whose turn cannot be saved stays open. It says so for as long as something is not saved, and names what is lost when the person leaves. The program still ends with an error then.
-- `/retry` works in a chat that was opened again. It sends nothing by itself, and the tools of the new try are asked about as in any turn.
-- After a turn is stopped, the next message waits up to ten seconds for a tool that has not ended. The status row names the tool, and the message can be taken back meanwhile.
-- A chat that was opened again shows an answer that was stopped, and the calls that the person declined.
-- The pictures that a message names are read when it is entered, not when its turn comes.
-- `/retry` of a question that was answered shows the question again.
-- `MessageQueue::hold` holds what waits until `send_next`, also when an answer arrives before that. With nothing waiting it does nothing.
-- The interactive chat at its line prompt, which a terminal gets that cannot show the pinned input box, runs on the library's chat session as well. What a turn does is the same in both.
-- At the line prompt too, a chat whose turn cannot be saved stays open and says so, and names what is lost when the person leaves. The program still ends with an error then.
-- `/retry` works at the line prompt in a chat that was opened again.
-- After Ctrl+C at the line prompt, the prompt comes back once the tool that runs has ended, for up to ten seconds. It says which tool it waits for.
-- What the model wrote before Ctrl+C at the line prompt is saved with the chat, and shown when the chat is opened again.
-- The settings tool of an interactive chat is the library's. The model reads the settings under the library's names, such as "tool rounds", and a value given with a flag as "set by the program". What the ChatGPT sign-in and a found context window are is no longer in its list. `/settings` shows them as before.
-- When the chat has a value of its own for a setting, a change that the model proposes to it can be kept to the chat, but not saved as the default, because the chat would go on using its own.
-- What you said no to can be proposed again once you send a message. Commands such as `/again` don't count as one.
-- In the pinned chat, Esc on an empty box with nothing to stop now says that a second Esc opens the list of `/back`.
-- `acton-ai session list` shows a chat that a person went back in under the one that goes on from it, indented. The JSON output is as before.
-- `NotChosen` has a new variant, `NoAnswer`, for a configuration that did not answer in time, and is now `#[non_exhaustive]`.
-- `What::MemoryChanged`, `Noted::MemoryChanged` and `MemoryNews::changes` hold a `MemoryChanges` in place of a text. The text is in its `text`.
 - The model is told when the person stopped a tool call that was running: `the person stopped this before it finished; it may have partly run`. Before, it only read that the call had stopped, and could take that for a time limit. A chat session does this when it is told to `Stop`. An application that runs a `Conversation` itself calls the new `Conversation::stop_for_the_person`. Every other stop reads as before.
-- A call that still waited for an approval when its turn was stopped now reads `stopped before it began; it did not run`, or `the person stopped this before it began; it did not run`. Before, the model read that it may have partly run. A call that is approved after its turn is over is not run.
-- The settings tool now tells the model when to propose a change, what each setting does and which values it takes. A model asked in plain words to work differently from now on, such as to think more, answer faster or vary less, proposes the setting where it used to promise and change nothing. The person is still always asked first.
-- A default model saved with `/model NAME --save` counts for the next chat you open with `/new` or `/sessions` too, not only after a restart.
-- `/settings approval MODE --session` ends with its chat: the next one is back to the mode from before, which its banner shows.
 - `acton-ai chat` asks before a chat goes to somebody new. When the chat was last answered on this machine or by another service, and your default provider would now send all of it elsewhere, you are told both places and it opens on your yes. Until now it asked for a provider only when the chat's own was gone from the configuration.
 - `chat -m` is refused in that case, with exit code 4 and nothing sent. `--provider NAME` counts as your yes. A script whose chat moves between providers has to name the provider the first time.
 - `heartbeat`, also under `serve`, no longer sends what was said in a chat to a service that did not have it. When an entry's chat was last answered on this machine or by another service than your default provider, the entry is not run, its `error` in the report says why, and the other entries go on. `acton-ai --provider NAME heartbeat` counts as your yes for the run. So does opening the chat, agreeing there and sending a message.
-- The built-in file tools no longer write in the person's own skills folder, `~/.agents/skills`, nor to a skill that is only linked there. Every later chat reads it. They can still read it, and in a run that starts inside the folder of one skill they can change that skill. This holds for every command of `acton-ai` that runs a model, for `ActonAIBuilder::safe_start`, and for the folder given to `SkillFolders::with_own_in`.
-- After the person says no to a setting the model proposed, the model reads one plain text that asks it to say so, with their words when they wrote any. It was JSON, and a live model then sometimes told the person that something else had refused, or that the setting had been changed. The tool's result is still an object with `changed` and `answer`, live and in a chat that is opened again.
-- In a `ChatSession`, words that the person writes with their no to a proposed setting are their next message in the running turn. They are shown and saved as theirs. They were part of the tool's result, where a live model didn't act on them.
-- A no with words doesn't count toward the two noes that close a setting until the person has spoken, because the words may ask for another value. The value they said no to stays closed.
-- The result of a declined proposal has the person's words under `words`, and one that the tool itself stopped has `"asked": false`. The model doesn't read either.
 - A chat session saves a question as soon as its turn begins, and the turn's calls as each begins and ends. Before, a turn was saved when it was over.
-- In a chat, `/cl` lists the skill `clear` too, as `/skill:clear` and below the command `/clear`. Before, you had to know to type `/skill:`. The names of skills fit in upper and lower case.
-- `acton-ai chat`: under an answer that is a plan, Tab writes `/go` into the empty box, Tab again makes it `/go ask`, and Enter sends it.
-- In `acton-ai chat`, the Up key and Ctrl+R also find what was sent in a chat that has no typed messages yet, such as one that was only used with `chat -m`.
-- `OpenTyped::starting_with` also counts when the conversation's file is there with no message in it.
-- A chat notices a skill that you add, change or remove in `~/.agents/skills` or the project's `.agents/skills` while it is open. It looks when you type `/`. A project's skill that changed asks you again before it is used. Skills from `[skills] paths` and `--skill-dir` still count from the next start.
-- The model keeps `list_skills` and `activate_skill` when the last skill of a running chat goes, so that the provider's cache of the conversation stays good.
-- The names of a chat's commands complete in upper and lower case.
-- The record of a turn whose program ended while it ran gets the status `cut_off` when its chat is opened again. Before, it said `running` for good.
-- A chat tells the model with your next question when a skill came, changed or went while the chat was open, and says so to you. Until now the model went by the list it had asked for first. It also hears of a project's skill after you say yes to it. The two skill folders are looked at before each question; a file that is as it was is not read again.
+- A run record says of each request where it went, in `location`: this machine, a host on a private network, or a hosted service. It holds the host and nothing else of the address.
+- An interactive chat whose turn cannot be saved stays open and says so.
+  What the model wrote before you stopped it is saved with the chat, and
+  `/retry` also works in a chat that was opened again.
 
 ### Removed
 
