@@ -784,11 +784,16 @@ mod tests {
 
         let mut place = place().await;
         place.write("own", "notes", "x");
-        for name in ["known", "late"] {
+        for name in ["known", "late", "twice"] {
             place.write("shop/tools", name, "x");
         }
         let at = place.dir.path().to_path_buf();
         symlink(at.join("shop/tools/known"), at.join("own/known")).expect("a link");
+        // A linked folder whose file is a link too is closed with the rest.
+        std::fs::create_dir(at.join("half")).expect("a folder");
+        let half = at.join("half/SKILL.md");
+        symlink(at.join("shop/tools/twice/SKILL.md"), half).expect("a link");
+        symlink(at.join("half"), at.join("own/twice")).expect("a link");
         let skills = place.read().await;
         assert!(skills.now().get("known").is_some());
 
@@ -803,7 +808,7 @@ mod tests {
                 looked.get("known").expect("there").content.trim(),
                 "Changed."
             );
-            assert!(looked.get("late").is_none());
+            assert!(looked.get("twice").is_some() && looked.get("late").is_none());
             let waits = looked.skipped().iter();
             let waits = waits.filter(|s| matches!(s.error, SkillsError::NextStart { .. }));
             assert_eq!(waits.count(), 2, "{:?}", looked.skipped());

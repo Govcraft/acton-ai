@@ -74,13 +74,11 @@ pub(crate) fn own_folder() -> Option<PathBuf> {
 }
 
 /// The skills in `folder` that are only linked there and lie somewhere else:
-/// the link to a skill's folder, or to its `SKILL.md` alone.
+/// the link to a skill's folder, and the link that a `SKILL.md` alone is,
+/// also in a folder that is linked itself.
 pub(crate) fn linked_in(folder: &Path) -> Vec<PathBuf> {
     let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
-    let paths = entries.map(|entry| match entry.file_type() {
-        Ok(kind) if kind.is_dir() => entry.path().join(SKILL_FILE),
-        _ => entry.path(),
-    });
+    let paths = entries.flat_map(|entry| [entry.path(), entry.path().join(SKILL_FILE)]);
     paths.filter(|path| path.is_symlink()).collect()
 }
 
@@ -173,7 +171,7 @@ impl SkillFolders {
         // The answers may have been changed by another application.
         seen.answers = self.answers().and_then(stamp_of);
         if seen.closed.is_none() {
-            seen.closed = Some(own.map(|own| seen.places_of(own)).unwrap_or_default());
+            seen.closed = Some(own.map(places_of).unwrap_or_default());
         }
         seen.leave_out_what_is_open();
         seen
@@ -214,16 +212,6 @@ pub(super) struct SkillRead {
 }
 
 impl Seen {
-    /// The places that the person's own skills are in now.
-    fn places_of(&self, own: &Path) -> Arc<[PathBuf]> {
-        let linked = linked_in(own).into_iter();
-        let linked = linked.filter_map(|link| link.canonicalize().ok());
-        let read = self.files.iter().filter(|file| file.standing.is_none());
-        let read = read.filter_map(SeenFile::lies_at);
-        let folder = acton_sandbox::resolved(own);
-        std::iter::once(folder).chain(linked).chain(read).collect()
-    }
-
     /// Passes over a skill of the person's that lies where the model's tools
     /// may write: it counts without a question, so the model could write
     /// one. The next start closes that place too.
@@ -363,6 +351,15 @@ impl SkillRead {
             None => shown,
         }
     }
+}
+
+/// The places that the person's own skills are in now: just those that a safe
+/// start closes to the model's tools.
+fn places_of(own: &Path) -> Arc<[PathBuf]> {
+    let linked = linked_in(own).into_iter();
+    let linked = linked.filter_map(|link| link.canonicalize().ok());
+    let folder = acton_sandbox::resolved(own);
+    std::iter::once(folder).chain(linked).collect()
 }
 
 /// Which version of the file at `path` there is, wherever a link leads.

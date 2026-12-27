@@ -509,7 +509,7 @@ A chat reads skills from three places. When two skills have one name, the first 
 
 **A project's skill asks first.** Somebody else may have written it. When you type its name for the first time, the chat shows you its text and asks. Until you say yes, the model does not learn that the skill exists. Your answer holds until the file changes, and `/agents` asks again. The answer covers `SKILL.md` alone: other files in the skill's folder are read by the model like any file of the project. `chat -m` has nobody to ask and refuses such a skill unless you agreed to it before. A link that leads out of the project is not followed.
 
-**No file tool changes your skills.** Every later chat reads `~/.agents/skills`, so `write_file` and `edit_file` refuse to write there in every command that runs a model, also to a skill, or its `SKILL.md`, that is only linked there. They can read it. Start `acton-ai chat` in a skill's own folder to work on that skill with a model.
+**No file tool changes your skills.** Every later chat reads `~/.agents/skills`, so `write_file` and `edit_file` refuse to write there in every command that runs a model, also to a skill, or its `SKILL.md`, that is only linked there. They can read it. Start `acton-ai chat` in the folder that a skill's file really lies in, not a link to it, to work on that skill with a model.
 
 `folders = false` under `[skills]` turns the two folders off. A project's own config can turn them off for you, and not on. `eval`, `run-job` and `serve` never read them, so that a run does the same on another machine.
 

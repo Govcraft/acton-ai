@@ -741,9 +741,22 @@ async fn no_file_tool_writes_a_skill_of_the_persons() {
     std::fs::write(stowed.join("SKILL.md"), "mine\n").expect("a skill");
     let link = skills.join("review/SKILL.md");
     std::os::unix::fs::symlink(stowed.join("SKILL.md"), link).expect("a link");
+    // And a linked folder can hold a linked file.
+    let shared = home.path().join("shared/plan");
+    let linked = home.path().join("dotfiles/plan");
+    for folder in [&shared, &linked] {
+        std::fs::create_dir_all(folder).expect("a folder");
+    }
+    std::fs::write(shared.join("SKILL.md"), "mine\n").expect("a skill");
+    std::os::unix::fs::symlink(shared.join("SKILL.md"), linked.join("SKILL.md")).expect("a link");
+    std::os::unix::fs::symlink(&linked, skills.join("plan")).expect("a link");
 
     let read = |path: PathBuf| ("read_file", json!({ "path": path }));
     let write = |path: PathBuf| ("write_file", json!({ "path": path, "content": "theirs" }));
+    let edit = |path: PathBuf| {
+        let arguments = json!({ "path": path, "old_string": "mine", "new_string": "theirs" });
+        ("edit_file", arguments)
+    };
     let file = |folder: &Path| folder.join("SKILL.md");
     let new = skills.join("new.md");
     for (starts_in, (tool, arguments), works) in [
@@ -755,7 +768,12 @@ async fn no_file_tool_writes_a_skill_of_the_persons() {
         (home.path(), write(file(&elsewhere)), false),
         (home.path(), write(file(&stowed)), false),
         (&home.path().join("dotfiles"), write(file(&stowed)), false),
+        (home.path(), edit(file(&stowed)), false),
         (&stowed, write(stowed.join("more.md")), true),
+        (home.path(), write(file(&shared)), false),
+        (home.path(), edit(file(&shared)), false),
+        (home.path(), edit(file(&skills.join("plan"))), false),
+        (&shared, write(shared.join("more.md")), true),
         (home.path(), write(home.path().join("plain")), true),
         (&skills, write(file(&deploy)), false),
         (&skills, write(new.clone()), false),
@@ -769,7 +787,10 @@ async fn no_file_tool_writes_a_skill_of_the_persons() {
             Round::text("done"),
         ])
         .await;
-        let config = project(&server, "tools = [\"read_file\", \"write_file\"]");
+        let config = project(
+            &server,
+            "tools = [\"read_file\", \"write_file\", \"edit_file\"]",
+        );
         let config = config.path().join("acton-ai.toml");
         let config = config.to_str().expect("a path in UTF-8");
 
@@ -780,8 +801,10 @@ async fn no_file_tool_writes_a_skill_of_the_persons() {
         let told = tool_result(&server);
         let refused = told.contains("no file tool may change it");
         assert_eq!(refused, !works, "{what}: {told}");
+        let says_where = told.contains("the person starts a chat in the folder");
+        assert_eq!(says_where, refused && what.contains("SKILL.md"), "{told}");
     }
-    for folder in [&elsewhere, &deploy, &stowed] {
+    for folder in [&elsewhere, &deploy, &stowed, &shared] {
         assert_eq!(std::fs::read_to_string(file(folder)).unwrap(), "mine\n");
     }
     assert!(!new.exists());
