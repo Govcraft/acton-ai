@@ -161,6 +161,17 @@ are kept in memory for that turn only, and written nowhere. If Anthropic
 refuses one, the request is sent once more without any and the log has a
 warning. Reasoning is billed as output.
 
+### A fixed answer format
+
+`SamplingParams::with_response_format` holds the answer to a JSON Schema. For a
+Claude model it is sent as `output_config.format`, on Opus and Haiku 4.5 and
+later, Sonnet 4.6 and later, and every Fable. Older Claude models have no such
+setting, and it is left out. Anthropic takes only a part of JSON Schema, so the
+schema is sent in the form it accepts, and limits such as `minimum` are told to
+the model in words. Check the answer against your own schema. For a typed
+answer that is checked for you, use
+[`extract`](tools.md#structured-output).
+
 ## Override settings for one call
 
 Pass `--seed`, `--temperature`, `--max-tokens` and

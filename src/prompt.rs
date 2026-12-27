@@ -1280,7 +1280,9 @@ impl PromptBuilder {
         self
     }
 
-    /// Requests schema-constrained output from a compatible endpoint.
+    /// Holds the answer to a JSON Schema, on a model that can.
+    ///
+    /// See [`SamplingParams::response_format`].
     #[must_use]
     pub fn response_format(mut self, format: crate::llm::ResponseFormat) -> Self {
         self.sampling
@@ -1289,7 +1291,7 @@ impl PromptBuilder {
         self
     }
 
-    /// Sets reasoning effort for an OpenAI-compatible endpoint.
+    /// Sets how much the model reasons before it answers.
     #[must_use]
     pub fn reasoning_effort(mut self, effort: crate::llm::ReasoningEffort) -> Self {
         self.sampling
@@ -1598,6 +1600,11 @@ impl PromptBuilder {
     /// terminal step. While other tools are available the model chooses
     /// freely; if a round ends in prose with no answer recorded, it is asked
     /// once more with the choice forced.
+    ///
+    /// The newest Claude models refuse a forced call. They are asked for the
+    /// same arguments as the reply itself, through Anthropic's structured
+    /// outputs. For a `T` that those cannot describe, such as one with a map,
+    /// the model decides for itself whether to call the tool.
     ///
     /// `T` must implement [`serde::Deserialize`] and
     /// [`schemars::JsonSchema`]. Add `schemars` to your own dependencies and

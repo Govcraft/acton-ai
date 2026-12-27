@@ -149,9 +149,32 @@ pub(crate) fn remove(folder: &Path, held: Option<&OpenMark>) -> std::io::Result<
     Ok(removed)
 }
 
-/// Whether a chat in another process has `folder` open: its mark is
-/// there and the lock on it is held.
-fn open_elsewhere(folder: &Path) -> bool {
+/// Takes `mark` off `folder`, and removes the folder when nothing else is
+/// in it.
+pub(crate) fn unmark(folder: &Path, mark: OpenMark) {
+    // While it is still held: nobody else can have taken it.
+    let _ = std::fs::remove_file(folder.join(MARK));
+    drop(mark);
+    let _ = std::fs::remove_dir(folder);
+}
+
+/// The turns with a record in a conversation's `folder`, by the names of
+/// their files.
+pub(crate) fn turns_in(folder: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| is_a_record(name))
+        .filter_map(|name| Some(name.strip_suffix(".json")?.to_string()))
+        .collect()
+}
+
+/// Whether somebody has `folder` open, in this process or another: its mark
+/// is there and the lock on it is held.
+pub(crate) fn open_elsewhere(folder: &Path) -> bool {
     File::options()
         .write(true)
         .open(folder.join(MARK))
@@ -161,7 +184,7 @@ fn open_elsewhere(folder: &Path) -> bool {
 /// Removes a conversation's folder once no record is left in it. A mark
 /// nobody holds goes with it, removed while this pass holds it, so that a
 /// chat opening the conversation at that instant takes a new one.
-fn forget(folder: &Path) {
+pub(crate) fn forget(folder: &Path) {
     let only_the_mark = std::fs::read_dir(folder).is_ok_and(|entries| {
         entries
             .flatten()
@@ -251,7 +274,7 @@ fn records_under(root: &Path) -> Vec<Kept> {
 
 /// One pass over the shelf: removes what is over the limit and says what
 /// went.
-fn sweep(root: &Path, open: &[PathBuf], limit: u64) -> Tidied {
+pub(crate) fn sweep(root: &Path, open: &[PathBuf], limit: u64) -> Tidied {
     let mut tidied = Tidied::default();
     let kept = records_under(root);
     // What the caller has open, and every conversation with a held mark.
@@ -302,6 +325,10 @@ struct Swept {
     tidied: Tidied,
 }
 
+/// One pass under a root: removes the oldest until the rest fit in this
+/// many bytes, sparing what is in these folders, and says what went.
+pub(crate) type Sweep = fn(&Path, &[PathBuf], u64) -> Tidied;
+
 /// The actor that removes old records.
 ///
 /// One pass runs at a time, off the mailbox. Whoever asks while a pass is
@@ -312,6 +339,8 @@ struct Swept {
 struct Shelf {
     /// The folder that holds a folder of records per conversation.
     root: PathBuf,
+    /// How a pass is made. Set before the actor starts.
+    sweep: Option<Sweep>,
     limit: u64,
     /// The folders the next pass removes nothing from.
     spare: Vec<PathBuf>,
@@ -323,10 +352,17 @@ struct Shelf {
     waiting: Vec<OutboundEnvelope>,
 }
 
-/// Starts the shelf for the records under `root`. `limit_mb` is not 0.
-pub(crate) async fn shelf(runtime: &mut ActorRuntime, root: PathBuf, limit_mb: u64) -> ActorHandle {
+/// Starts the shelf for what is kept under `root`, which `sweep` knows how
+/// to go through. `limit_mb` is not 0.
+pub(crate) async fn shelf(
+    runtime: &mut ActorRuntime,
+    root: PathBuf,
+    limit_mb: u64,
+    sweep: Sweep,
+) -> ActorHandle {
     let mut shelf = runtime.new_actor::<Shelf>();
     shelf.model.root = root;
+    shelf.model.sweep = Some(sweep);
     shelf.model.limit = limit_mb.saturating_mul(MIB);
 
     shelf.mutate_on_sync::<Tidy>(|actor, ctx| {
@@ -360,6 +396,9 @@ pub(crate) async fn shelf(runtime: &mut ActorRuntime, root: PathBuf, limit_mb: u
 /// Starts a pass, on a thread that may block. It reports back with a
 /// [`Swept`].
 fn sweep_next(actor: &mut ManagedActor<Started, Shelf>) {
+    let Some(sweep) = actor.model.sweep else {
+        return;
+    };
     actor.model.sweeping = true;
     let spare = std::mem::take(&mut actor.model.spare);
     let (root, limit) = (actor.model.root.clone(), actor.model.limit);
@@ -569,7 +608,7 @@ mod tests {
         std::fs::write(&notes, "mine").expect("a file");
 
         let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let shelf = shelf(&mut runtime, root.clone(), 1).await;
+        let shelf = shelf(&mut runtime, root.clone(), 1, sweep).await;
         let tidy = || tidy(&shelf, vec![root.join("conv_open")]);
 
         // 2 MiB of records against 1 MiB: the two oldest go.
@@ -608,7 +647,7 @@ mod tests {
         write(&root, "conv_open", "turn_02", 16);
 
         let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let shelf = shelf(&mut runtime, root.clone(), 1).await;
+        let shelf = shelf(&mut runtime, root.clone(), 1, sweep).await;
         let tidy = || tidy(&shelf, vec![root.join("conv_open")]);
         let (first, second, third) = tokio::join!(tidy(), tidy(), tidy());
         // One pass removed it, and nobody is told of a record twice.
