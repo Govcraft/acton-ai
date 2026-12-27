@@ -50,6 +50,13 @@
 //! [`ActonAIBuilder::chatgpt`](crate::facade::ActonAIBuilder::chatgpt) and
 //! reads the service from [`ActonAI::chatgpt`](crate::facade::ActonAI::chatgpt).
 //!
+//! # A provider in a configuration
+//!
+//! An application that keeps its providers in a configuration also needs
+//! one there that uses the plan. [`PlanProvider`] says what a
+//! configuration needs for that and gives the changes, for the application
+//! to save where it keeps its settings.
+//!
 //! # Where credentials are kept
 //!
 //! In the folder the app names, readable by its owner only: a host ID for
@@ -68,6 +75,7 @@ mod crypto;
 mod error;
 mod http;
 mod oauth;
+mod provider;
 mod secret;
 mod session;
 mod sign_in;
@@ -75,7 +83,11 @@ mod store;
 
 pub use error::{ChatGptError, ChatGptErrorKind};
 pub use oauth::Endpoints;
-pub use session::{AccountStatus, SessionEnded, SessionStatus, SignedOut};
+pub use provider::{
+    needs_token_cap, PlanProvider, PlanProviderChange, PlanProviderChoice, PlanProviderError,
+    PlanProviderErrorKind,
+};
+pub use session::{AccountStatus, PlanUnavailable, SessionEnded, SessionStatus, SignedOut};
 
 use crate::clock::TimeSource;
 use acton_llm::{LLMError, ProviderConfig};
