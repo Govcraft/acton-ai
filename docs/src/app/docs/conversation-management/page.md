@@ -729,6 +729,32 @@ let restored = kept.ask(back).await?.result?;
 - A new file takes the place of the old one, with the same permission bits and nothing beyond them. Another owner, access lists and extended attributes are not carried over, and a hard link to the old file keeps the old content.
 - A crash in the middle can leave a file named `.acton-ai-turn_…` beside the original. It may be deleted.
 
+### Go back in an open chat
+
+A [session](#let-a-session-run-the-chat) does all of this itself, in the right order. Ask it where it can go, show the person the points, and send what they picked:
+
+```rust
+use acton_ai::session::back::{ConversationBack, GoBack, WhereTo};
+
+let chat = session.running().await.expect("the chat is open");
+let places = chat.ask(WhereTo).await?.places;
+
+// After the person picked a point, and both the files and the conversation.
+let mut back = GoBack::both(point.at.clone(), "main-before-1431").titled("main, before 14:31");
+for file in picked_by_the_person {
+    back = back.naming(file);
+}
+let went = chat.ask_with_timeout(back, Duration::from_secs(300)).await?.result;
+```
+
+- **`GoBack::files`**, **`GoBack::conversation`** and **`GoBack::both`** say what goes back, and **`GoBack::undoing(turn)`** undoes the last going back on files, which `places.undo` names.
+- **`Work::goes_back`** gives the files that go back by themselves, **`asks_for`** those that stay unless the person names them, and **`stays`** those that stay in any case.
+- An `Err` says why nothing was changed: a turn runs, a message waits, or something could not be saved, say. Going back never stops a turn.
+- While the chat goes back, `View::going_back` is true and `Submit` is refused with `Refusal::GoingBack`.
+- After `ConversationBack::GoesOn` the session is over. Open the chat again by its name, and put `went.message` in the input box. Everybody else hears of it from `SessionClosed::goes_on`. The new conversation has the "always" answers of the old one and the copies of its files.
+- `FilesBack::Unknown` means that nobody knows which files went back, as when a disk doesn't answer. Say so. The conversation stays then.
+- The model is told which files changed, or which changes still stand that it no longer sees. The note is saved with the chat and is a row, `What::Noted`.
+
 ## Context window management
 
 Every turn of a `Conversation` sends the **entire accumulated history** to the LLM. Without bounds, a long-lived session eventually exceeds the provider's context window and fails at the model boundary, and token cost per turn grows linearly with session length.

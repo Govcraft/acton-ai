@@ -202,7 +202,7 @@ impl OpenedChat {
 }
 
 /// All that `store` holds of a chat: its messages and its notes.
-async fn everything(
+pub(super) async fn everything(
     store: &ActorHandle,
     conversation_id: &ConversationId,
 ) -> Result<(Vec<Message>, Vec<Kept>), OpenError> {

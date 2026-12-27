@@ -612,7 +612,7 @@ A larger window means larger requests: a long run on a one-million-token model s
 
 ## Rate limiting configuration
 
-Each provider has its own rate limiter. `ollama` and `openai-compatible` have no client-side limit by default. `anthropic` and `openai` default to 50 requests per minute. All providers still honor server-reported rate limits, including HTTP 429 responses.
+Each provider has its own rate limit, which [its models](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/providers.md#several-models-under-one-provider) share. `ollama` and `openai-compatible` have no client-side limit by default. `anthropic` and `openai` default to 50 requests per minute. All providers still honor server-reported rate limits, including HTTP 429 responses.
 
 To cap requests for a local model, add a `rate_limit` table under its provider. Set `requests_per_minute = 0` to disable the local request cap. The TOML table requires both keys. The runtime tracks estimated tokens but only the request count controls queueing.
 

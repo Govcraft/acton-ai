@@ -15,6 +15,7 @@
 //! not saved is saved.
 
 use super::asked;
+use super::back::{self, Going};
 use super::choices::{self, Choices};
 use super::companions::{Companions, Prepared};
 use super::ledger::{Entry, Ledger, NotKept, Place};
@@ -253,6 +254,9 @@ pub struct TurnSaved {
 pub struct SessionClosed {
     /// The conversation.
     pub conversation: ConversationId,
+    /// The conversation the chat goes on as, under the same name, when the
+    /// person [went back](super::back::GoBack) on it. Open that name again.
+    pub goes_on: Option<ConversationId>,
 }
 
 /// To itself: take the chat up, if nothing else has come yet.
@@ -360,6 +364,8 @@ pub(super) struct Carried {
     asked_of: Option<AnsweredBy>,
     /// The chat's own settings, as the store has them.
     pub(super) choices: Option<String>,
+    /// The going back that was asked for, until it is answered.
+    pub(super) going_back: Option<Going>,
 }
 
 impl Carried {
@@ -377,7 +383,7 @@ impl Carried {
 pub struct ChatSession {
     setup: Option<Arc<Setup>>,
     number: usize,
-    rules: Rules,
+    pub(super) rules: Rules,
     pub(super) carried: Carried,
     /// Whether this run of the actor has [taken the chat up](take_up).
     taken_up: bool,
@@ -386,7 +392,7 @@ pub struct ChatSession {
     /// Work that answers with a message. The save has a place of its own,
     /// because the next one replaces it.
     saving: Option<BackgroundTurn>,
-    working: Option<BackgroundTurn>,
+    pub(super) working: Option<BackgroundTurn>,
     /// The question that goes once the chat's companions have answered.
     asking: Option<Asking>,
     pub(super) choices: Choices,
@@ -469,6 +475,7 @@ pub(super) fn configure(
     from_the_rest(chat);
     asked::handlers(chat);
     choices::handlers(chat);
+    back::handlers(chat);
 
     chat.after_start(|actor| {
         let me = actor.handle().clone();
@@ -786,7 +793,7 @@ fn from_the_rest(chat: &mut ManagedActor<Idle, ChatSession>) {
         actor.model.carried.command = None;
         if actor.model.setup().place.is_some() {
             let ledger = &mut actor.model.carried.ledger;
-            ledger.keep_command(row.clone(), &history);
+            ledger.keep_note(row.clone(), &history);
         }
         apply(actor, |at| Event::CommandEnded { row, ran, at })
             .0
@@ -931,6 +938,8 @@ fn carry_out(actor: &mut Chat, effects: Vec<Effect>, doing: &mut Doing) -> Answe
             }
             Effect::NotOpen => answer.not_open = true,
             Effect::NotCleared => answer.not_cleared = true,
+            Effect::GoBack => back::go(actor),
+            Effect::NotBack(why) => back::refuse(actor, why, doing),
             Effect::Close => close(actor, doing),
         }
     }
@@ -1264,6 +1273,7 @@ pub(super) fn close(actor: &mut Chat, doing: &mut Doing) {
     actor.model.asking_person = asked::Asking::default();
     let view = actor.model.view();
     let askers = std::mem::take(&mut actor.model.closing);
+    let went_back = actor.model.carried.going_back.take().map(Going::over);
     let conversation = setup.conversation.id().clone();
     let broker = actor.broker().clone();
     let number = actor.model.number;
@@ -1283,7 +1293,15 @@ pub(super) fn close(actor: &mut Chat, doing: &mut Doing) {
             let name = place.session.clone();
             place.store.send(ReleaseSession { name }).await;
         }
-        broker.broadcast(SessionClosed { conversation }).await;
+        let goes_on = went_back.as_ref().and_then(|(_, went)| went.goes_on());
+        let closed = SessionClosed {
+            conversation,
+            goes_on: goes_on.cloned(),
+        };
+        broker.broadcast(closed).await;
+        if let Some((asker, went)) = went_back {
+            asker.send(went).await;
+        }
         for asker in askers {
             asker.send(Closed { view: view.clone() }).await;
         }

@@ -6,6 +6,7 @@
 
 mod describe;
 pub(crate) mod failover;
+pub(crate) mod pacer;
 mod provider;
 mod streaming;
 
@@ -20,6 +21,7 @@ pub(crate) use acton_llm::{describes_model_tool_fault, sanitize};
 pub(crate) use describe::TakeSampling;
 pub use describe::{DescribeModel, HoldWindow, ModelDescription};
 pub use failover::{CheckHealth, FailoverEvent, ProviderHealth};
+pub(crate) use pacer::RequestPacer;
 pub use provider::{InitLLMProvider, LLMProvider};
-pub(crate) use provider::{SendNothingMore, WhenIdle};
+pub(crate) use provider::{SendNothingMore, ShareLimit, WhenIdle};
 pub use streaming::{ActiveStream, StreamAccumulator};

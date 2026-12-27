@@ -2,13 +2,26 @@
 //!
 //! [`points`] joins two things: the [rows](super::row) of a chat, and what
 //! its turns did to files, which [`KeptFiles`](crate::kept_files::KeptFiles)
-//! lists. It only reads. Going back itself has two halves that are asked for
-//! apart: the conversation, with
-//! [`BranchSession`](crate::memory::BranchSession), and the files, with
-//! [`PutBack`](crate::kept_files::PutBack).
+//! lists. It only reads, and an open chat does it when it is asked
+//! [`WhereTo`].
+//!
+//! Going back itself has two halves that can be asked for apart: the
+//! conversation, and the files the model changed. [`GoBack`] asks an open
+//! chat for either or both, and [`WentBack`] says what became of them. All
+//! of it is data. The one text here is what the model is told, because what
+//! it remembers of its files is not what is on disk any more.
+
+mod going;
+mod told;
+
+pub(super) use going::{go, handlers, refuse, Going};
+pub use going::{
+    ConversationBack, FilesBack, GoBack, GoneBack, NotBack, Places, PlacesFound, WentBack, WhereTo,
+};
+pub use told::{Did, Done, PutFile};
 
 use super::row::{Answer, Question, Row, RowId, What};
-use crate::kept_files::{FileChange, TurnChanges};
+use crate::kept_files::{FileChange, FileNow, TurnChanges};
 use crate::memory::{MEMORY_FORGET_TOOL, MEMORY_SAVE_TOOL, MEMORY_UPDATE_TOOL};
 use crate::types::TurnId;
 use std::collections::HashSet;
@@ -58,6 +71,34 @@ pub struct Work {
     /// How many facts they saved to project memory, corrected or forgot.
     /// Those stay, because other chats may have used them since.
     pub facts: usize,
+}
+
+impl Work {
+    /// The files that go back without a word more from the person: those
+    /// that are as the model, or a command of its, left them.
+    pub fn goes_back(&self) -> impl Iterator<Item = &FileChange> {
+        self.files.iter().filter(|file| goes(file))
+    }
+
+    /// The files that stay unless the person names them, with
+    /// [`GoBack::naming`], because somebody else changed or removed them.
+    pub fn asks_for(&self) -> impl Iterator<Item = &FileChange> {
+        self.files.iter().filter(|file| can_be_named(file))
+    }
+
+    /// The files that stay whatever the person picks.
+    pub fn stays(&self) -> impl Iterator<Item = &FileChange> {
+        let picked = |file: &FileChange| goes(file) || can_be_named(file);
+        self.files.iter().filter(move |file| !picked(file))
+    }
+}
+
+const fn goes(file: &FileChange) -> bool {
+    matches!(file.now, FileNow::AsLeft | FileNow::CommandToo)
+}
+
+const fn can_be_named(file: &FileChange) -> bool {
+    matches!(file.now, FileNow::ChangedSince | FileNow::Gone)
 }
 
 /// The messages of a chat that can be gone back to, oldest first.
