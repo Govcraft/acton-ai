@@ -9,15 +9,15 @@
 //!
 //! - [`trial`] makes one run and holds its answer against its case.
 //! - [`bench`](crate::again::bench) is the actor that runs trials side by side.
-//! - [`results`] adds the trials up and compares them with a baseline.
+//! - [`crate::eval`] adds the trials up, compares them with a baseline and
+//!   holds them against the bar.
 //! - [`report`] prints what was found.
 
 pub mod case;
 mod report;
-mod results;
 mod trial;
 
-pub(crate) use results::doubted;
+pub(crate) use report::doubted;
 
 use super::job::{self, JobFlags};
 use super::sampling::SamplingArgs;
@@ -27,9 +27,9 @@ use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
 use crate::cli::{stopping, ConfigSource};
 use crate::error::ActonAIError;
+use crate::eval::{by_case, Bar, Baseline, DatasetFile, EvalResults, Missed, RanAs};
 use crate::job::Job;
 use crate::record::writer::write_whole;
-use results::{Bar, Baseline, Comparison, DatasetInfo, Results, Summary, Verdict};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -163,7 +163,11 @@ pub async fn execute<'a>(
 ) -> Result<(), CliError> {
     // Everything that can be wrong before a model is called is found
     // first: a trial costs money and a typo should not.
-    let (cases, dataset) = read_dataset(&args.dataset)?;
+    let DatasetFile {
+        dataset: Dataset { cases },
+        info: dataset,
+    } = DatasetFile::read(&args.dataset)
+        .map_err(|problem| CliError::request(problem.to_string()))?;
     if args.grader.is_none() {
         // A case that checks nothing passes whatever the model says, and a
         // pass rate with such cases in it reads better than it is.
@@ -271,74 +275,37 @@ pub async fn execute<'a>(
             return Err(CliError::request(why));
         }
     };
-    let done = scored.len();
     // A trial comes home without a score only when the evaluation was ended.
-    let interrupted = done < planned;
-    if done == 0 && interrupted {
+    if scored.is_empty() && planned > 0 {
         // Results of an earlier run in the same place are left as they are.
         let _ = job::stop(&work.job).await;
-        return Err(CliError::eval_undecided(
-            Verdict::interrupted(done, planned).reasons,
-        ));
+        let stopped = Missed::Interrupted { done: 0, planned };
+        return Err(CliError::eval_undecided(vec![stopped.to_string()]));
     }
 
-    let mut cases = results::by_case(&ids, scored);
-    if interrupted {
-        // A case nothing is known of would read as one that failed.
-        cases.retain(|case| !case.trials.is_empty());
+    // With nothing else to hold the run to, every trial has to pass.
+    let bar = match (args.fail_under, &baseline) {
+        (Some(rate), _) => Bar::default().fail_under(rate),
+        (None, None) => Bar::every_trial(),
+        (None, Some(_)) => Bar::default(),
     }
-    let summary = Summary::of(&cases);
-    let compared = |cases: &[results::CaseResult]| match (&args.baseline, &baseline) {
-        // A part of the cases says nothing about all of them.
-        (Some(path), Some(baseline)) if !interrupted => {
-            Comparison::between(&path.display().to_string(), baseline, &dataset, cases)
-        }
-        _ => None,
-    };
-    let comparison = compared(&cases);
-    let bar = Bar {
-        // With nothing else to hold the run to, every trial has to pass.
-        fail_under: args
-            .fail_under
-            .or_else(|| baseline.is_none().then_some(1.0)),
-        max_drop: args.max_drop,
-    };
-    let verdict = Verdict::of(&summary, comparison.as_ref(), bar);
-    let verdict = if interrupted {
-        Verdict::interrupted(done, planned)
-    } else {
-        verdict
-    };
-    // A missed bar is the job's doing only if it is still missed with the
-    // runs the provider failed counted as passes.
-    let verdict = match results::had_the_provider_held(&cases) {
-        Some((best, lost))
-            if !interrupted
-                && !verdict.passed
-                && Verdict::of(&Summary::of(&best), compared(&best).as_ref(), bar).passed =>
-        {
-            verdict.left_undecided(lost)
-        }
-        _ => verdict,
-    };
-    let results = Results {
-        schema_version: results::RESULTS_SCHEMA_VERSION,
-        acton_ai_version: env!("CARGO_PKG_VERSION"),
-        job: args.name.clone(),
-        started_at,
-        duration_ms,
-        interrupted,
-        dataset,
-        trials_per_case: args.trials,
-        concurrency: args.concurrency,
-        provider,
-        sampling,
-        grader: args.grader.clone(),
-        summary,
-        comparison,
-        verdict,
-        cases,
-    };
+    .max_drop(args.max_drop);
+    let results = EvalResults::of(
+        RanAs {
+            job: args.name.clone(),
+            started_at,
+            duration_ms,
+            dataset,
+            trials_per_case: args.trials,
+            concurrency: args.concurrency,
+            provider,
+            sampling,
+            grader: args.grader.clone(),
+        },
+        by_case(&ids, scored),
+        bar,
+        baseline.as_ref(),
+    );
 
     // Written before anything is printed: the file is what a later run
     // compares itself with.
@@ -371,7 +338,12 @@ pub async fn execute<'a>(
     let failure = if results.verdict.passed {
         written.err().map(CliError::from).or(stopped.err())
     } else {
-        let reasons = results.verdict.reasons.clone();
+        let reasons = results
+            .verdict
+            .reasons
+            .iter()
+            .map(ToString::to_string)
+            .collect();
         Some(if results.verdict.undecided {
             CliError::eval_undecided(reasons)
         } else {
@@ -457,60 +429,17 @@ fn goes_on_without(cases: &[Case], job: &str, has: &[String]) -> Option<String> 
     ))
 }
 
-/// Reads the dataset and says which file it was.
-fn read_dataset(path: &Path) -> Result<(Vec<Case>, DatasetInfo), CliError> {
-    let bytes = std::fs::read(path).map_err(|error| {
-        CliError::request(format!(
-            "could not read the dataset '{}': {error}",
-            path.display()
-        ))
-    })?;
-    let text = std::str::from_utf8(&bytes).map_err(|error| {
-        CliError::request(format!(
-            "dataset '{}' is not UTF-8 text: {error}",
-            path.display()
-        ))
-    })?;
-    let cases = Dataset::parse(text)
-        .map_err(|problem| CliError::request(format!("dataset '{}': {problem}", path.display())))?
-        .cases;
-    let info = DatasetInfo {
-        path: path.display().to_string(),
-        blake3: blake3::hash(&bytes).to_hex().to_string(),
-        cases: cases.len(),
-    };
-    Ok((cases, info))
-}
-
 /// Reads an earlier run's results and checks they can be compared with
 /// this dataset.
 fn read_baseline(path: &Path, cases: &[Case]) -> Result<Baseline, CliError> {
-    let unusable = |problem: &dyn std::fmt::Display| {
-        CliError::request(format!("baseline '{}': {problem}", path.display()))
-    };
-    let text = std::fs::read_to_string(path).map_err(|error| unusable(&error))?;
-    let baseline: Baseline = serde_json::from_str(&text)
-        .map_err(|error| unusable(&format!("it is not an eval results file: {error}")))?;
-    if baseline.schema_version != results::RESULTS_SCHEMA_VERSION {
-        return Err(unusable(&format!(
-            "its schemaVersion is {}, and this version reads {}",
-            baseline.schema_version,
-            results::RESULTS_SCHEMA_VERSION
+    let baseline =
+        Baseline::read(path).map_err(|problem| CliError::request(problem.to_string()))?;
+    if !baseline.shares_a_case(cases.iter().map(|case| case.id.as_str())) {
+        return Err(CliError::request(format!(
+            "baseline '{}': it has no case with an id that is in this dataset, so there is \
+             nothing to compare",
+            path.display()
         )));
-    }
-    if baseline.interrupted {
-        return Err(unusable(
-            &"that evaluation was stopped before it was done, so it is no measure for this one",
-        ));
-    }
-    let shares_a_case = baseline
-        .cases
-        .iter()
-        .any(|before| cases.iter().any(|case| case.id == before.id));
-    if !shares_a_case {
-        return Err(unusable(
-            &"it has no case with an id that is in this dataset, so there is nothing to compare",
-        ));
     }
     Ok(baseline)
 }

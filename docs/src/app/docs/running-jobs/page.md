@@ -120,6 +120,20 @@ acton-ai --config jobs.toml --set providers.local.model=qwen3:8b \
 
 The first command exits with code 8 if any trial fails. The second compares its pass rate with the first run, case by case, and exits with code 8 only if it fell by more than five points. `--out` keeps `results.json` and a run record for every trial. The [CLI guide](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#evaluate-a-job) lists the checks, the grader command and how the numbers are worked out.
 
+A Rust program can open those results with [`acton_ai::eval`](https://docs.rs/acton-ai/latest/acton_ai/eval/index.html), compare two runs and hold one against another bar:
+
+```rust
+use acton_ai::eval::{Bar, Baseline, EvalResults};
+
+let main = Baseline::read(Path::new("eval/main/results.json"))?;
+let candidate = EvalResults::read(Path::new("eval/candidate/results.json"))?;
+
+let verdict = candidate.held_to(Bar::default().max_drop(0.05), Some(&main));
+println!("passed: {}, undecided: {}", verdict.passed, verdict.undecided);
+```
+
+It reads every `results.json` since 0.44. A file that a later version wrote in another layout is refused, and the message says so.
+
 When a run goes wrong in production, turn its record into a case:
 
 ```sh

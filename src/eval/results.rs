@@ -1,0 +1,459 @@
+//! What an evaluation found: every trial and the numbers they add up to.
+
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use super::compare::{Baseline, Comparison};
+use super::error::{EvalError, EvalErrorKind, EvalFile};
+use super::stats::{mean, standard_error};
+use super::verdict::{Bar, Judged, Verdict};
+use crate::again::PassRate;
+
+/// The layout of `results.json` that this version writes and reads.
+pub const RESULTS_LAYOUT: u32 = 1;
+
+/// One run of one case.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TrialResult {
+    /// Which run of its case this was, counted from 1.
+    pub trial: usize,
+    /// Whether the run finished and its answer met every check.
+    pub passed: bool,
+    /// Why the answer did not pass, a sentence for each check it did not
+    /// meet and one from the grader.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<String>,
+    /// Why the run did not finish, when it did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<TrialError>,
+    /// The answer, as `run-job` would have printed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    /// The run's record, relative to the results file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<String>,
+    /// How long the run took.
+    pub duration_ms: u64,
+    /// Uncached input tokens, over every request of the run. Input served
+    /// from or written to a prompt cache is counted in the two fields below
+    /// instead, as the run record counts it.
+    pub input_tokens: u64,
+    /// Input tokens the provider served from its prompt cache.
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    /// Input tokens the provider wrote to its prompt cache.
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
+    /// Tokens received.
+    pub output_tokens: u64,
+    /// What the run cost, when every request could be priced.
+    pub cost_microusd: Option<u64>,
+    /// The tools the model called, in the order the calls finished.
+    #[serde(default)]
+    pub tool_calls: Vec<String>,
+    /// Whether a part of the case's earlier conversation was left out or
+    /// summed up, because it did not fit the model's window.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub history_shortened: bool,
+    /// Whether the answer ended at its token limit. It is checked like any
+    /// other.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut_off: bool,
+}
+
+/// Why a run did not finish.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TrialError {
+    /// The failure's class, as a failed `run-job --json` names it.
+    pub kind: String,
+    /// What went wrong.
+    pub message: String,
+}
+
+impl TrialResult {
+    /// Where the trial's [record](crate::record::RunRecord) lies, when
+    /// `results_file` is where the results were read from.
+    ///
+    /// `None` when none was kept, and when the name leads out of the
+    /// results' folder: a results file someone sent is not to choose what
+    /// is opened.
+    #[must_use]
+    pub fn record_beside(&self, results_file: &Path) -> Option<PathBuf> {
+        let record = Path::new(self.record.as_ref()?);
+        let inside = record
+            .components()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
+        inside.then(|| results_file.with_file_name(record))
+    }
+}
+
+/// A finished trial and the case it belongs to, by position in the dataset.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Scored {
+    pub(crate) case: usize,
+    pub(crate) result: TrialResult,
+}
+
+/// Every trial of one case.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CaseResult {
+    /// The case's ID in its dataset.
+    pub id: String,
+    /// How many trials passed.
+    pub passed: usize,
+    /// `passed` over the number of trials.
+    pub pass_rate: f64,
+    /// Its trials, in the order they were numbered.
+    pub trials: Vec<TrialResult>,
+}
+
+impl CaseResult {
+    /// The case called `id`, with `trials` put in the order of their
+    /// numbers and counted.
+    pub(super) fn of(id: String, mut trials: Vec<TrialResult>) -> Self {
+        trials.sort_by_key(|trial| trial.trial);
+        let passed = trials.iter().filter(|trial| trial.passed).count();
+        Self {
+            id,
+            passed,
+            pass_rate: rate(passed, trials.len()),
+            trials,
+        }
+    }
+}
+
+/// Groups finished trials under their cases, in dataset order.
+pub(crate) fn by_case(ids: &[String], scored: Vec<Scored>) -> Vec<CaseResult> {
+    let mut trials: BTreeMap<usize, Vec<TrialResult>> = BTreeMap::new();
+    for Scored { case, result } in scored {
+        trials.entry(case).or_default().push(result);
+    }
+    ids.iter()
+        .enumerate()
+        .map(|(index, id)| CaseResult::of(id.clone(), trials.remove(&index).unwrap_or_default()))
+        .collect()
+}
+
+/// `passed` of `of` trials as a fraction. A case with none has passed none.
+pub(super) fn rate(passed: usize, of: usize) -> f64 {
+    PassRate::of(passed, of).map_or(0.0, |rate| rate.rate)
+}
+
+/// The whole evaluation in a few numbers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Summary {
+    /// How many cases ran.
+    pub cases: usize,
+    /// How many trials ran, over every case.
+    pub trials: usize,
+    /// How many of the trials passed.
+    pub passed: usize,
+    /// Trials whose run did not finish. They are counted as not passed.
+    pub errors: usize,
+    /// Trials that were not sent all of their case's earlier conversation.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub history_shortened: usize,
+    /// Trials whose answer ended at its token limit.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cut_off: usize,
+    /// The mean of the cases' pass rates.
+    pub pass_rate: f64,
+    /// The standard error of `pass_rate`, taking each case as one
+    /// observation. Absent with fewer than two cases.
+    pub pass_rate_stderr: Option<f64>,
+    /// Uncached input tokens over every trial.
+    pub input_tokens: u64,
+    /// Input tokens served from a prompt cache over every trial.
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    /// Input tokens written to a prompt cache over every trial.
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
+    /// Tokens received over every trial.
+    pub output_tokens: u64,
+    /// What every trial cost together. Absent when any could not be priced.
+    pub cost_usd: Option<f64>,
+    /// How long one trial took.
+    pub duration_ms: Spread,
+}
+
+/// Where a set of durations sits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Spread {
+    /// The mean, in milliseconds.
+    pub mean: u64,
+    /// The median, in milliseconds.
+    pub p50: u64,
+    /// Nineteen of twenty were no longer than this, in milliseconds.
+    pub p95: u64,
+}
+
+impl Summary {
+    /// Adds up `cases`.
+    pub(super) fn of(cases: &[CaseResult]) -> Self {
+        let trials = || cases.iter().flat_map(|case| case.trials.iter());
+        let rates: Vec<f64> = cases.iter().map(|case| case.pass_rate).collect();
+        let cost = trials()
+            .map(|trial| trial.cost_microusd)
+            .sum::<Option<u64>>()
+            .filter(|_| trials().next().is_some());
+        let mut durations: Vec<u64> = trials().map(|trial| trial.duration_ms).collect();
+        durations.sort_unstable();
+        Self {
+            cases: cases.len(),
+            trials: trials().count(),
+            passed: trials().filter(|trial| trial.passed).count(),
+            errors: trials().filter(|trial| trial.error.is_some()).count(),
+            history_shortened: trials().filter(|trial| trial.history_shortened).count(),
+            cut_off: trials().filter(|trial| trial.cut_off).count(),
+            pass_rate: mean(&rates),
+            pass_rate_stderr: standard_error(&rates),
+            input_tokens: trials().map(|trial| trial.input_tokens).sum(),
+            cache_read_tokens: trials().map(|trial| trial.cache_read_tokens).sum(),
+            cache_creation_tokens: trials().map(|trial| trial.cache_creation_tokens).sum(),
+            output_tokens: trials().map(|trial| trial.output_tokens).sum(),
+            cost_usd: cost.map(crate::accounting::pricing::microusd_to_usd),
+            duration_ms: Spread::of(&durations),
+        }
+    }
+}
+
+impl Summary {
+    /// How many trials passed and how far that can be trusted.
+    ///
+    /// Cases are the independent observations when there are several, so
+    /// more trials of the same few cases do not make the rate look more
+    /// certain. With one case its trials are. `None` when nothing ran.
+    #[must_use]
+    pub fn trust(&self) -> Option<PassRate> {
+        if self.cases > 1 {
+            PassRate::over(self.passed, self.trials, self.cases, self.pass_rate_stderr)
+        } else {
+            PassRate::of(self.passed, self.trials)
+        }
+    }
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
+impl Spread {
+    /// Summarises `sorted`, which is in rising order.
+    fn of(sorted: &[u64]) -> Self {
+        let Some(count) = u64::try_from(sorted.len()).ok().filter(|count| *count > 0) else {
+            return Self {
+                mean: 0,
+                p50: 0,
+                p95: 0,
+            };
+        };
+        Self {
+            mean: sorted.iter().sum::<u64>() / count,
+            p50: percentile(sorted, 50),
+            p95: percentile(sorted, 95),
+        }
+    }
+}
+
+/// The value `percent` of the way up `sorted`, by nearest rank.
+fn percentile(sorted: &[u64], percent: usize) -> u64 {
+    let rank = (sorted.len() * percent).div_ceil(100).max(1);
+    sorted.get(rank - 1).copied().unwrap_or_default()
+}
+
+/// The dataset an evaluation ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct DatasetInfo {
+    /// The file, as it was named on the command line.
+    pub path: String,
+    /// A BLAKE3 digest of the file, so two runs can be told to have used
+    /// the same cases.
+    pub blake3: String,
+    /// How many cases it held.
+    pub cases: usize,
+}
+
+/// Everything one evaluation found. This is `results.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct EvalResults {
+    /// The layout of the file, [`RESULTS_LAYOUT`] when this version wrote it.
+    #[serde(rename = "schemaVersion")]
+    pub schema_version: u32,
+    /// The version of acton-ai that ran it.
+    pub acton_ai_version: String,
+    /// The job that was evaluated.
+    pub job: String,
+    /// When the first trial started, RFC 3339 in UTC.
+    pub started_at: String,
+    /// How long the whole evaluation took.
+    pub duration_ms: u64,
+    /// Set when a person ended the evaluation before every trial was done.
+    /// Only the trials that finished are here, and the cases they belong to.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
+    /// The dataset it ran.
+    pub dataset: DatasetInfo,
+    /// How many times each case ran.
+    pub trials_per_case: usize,
+    /// How many trials ran at once.
+    pub concurrency: usize,
+    /// The provider and model the job was addressed to.
+    pub provider: serde_json::Value,
+    /// The sampling settings the job and the command line asked for.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub sampling: serde_json::Value,
+    /// The grader, when one judged the answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grader: Option<String>,
+    /// The whole in a few numbers.
+    pub summary: Summary,
+    /// The comparison with an earlier run, when there was one to compare with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<Comparison>,
+    /// Whether the bar was met.
+    pub verdict: Verdict,
+    /// Every case with its trials, in the dataset's order.
+    pub cases: Vec<CaseResult>,
+}
+
+/// How an evaluation was run, for its results to say.
+pub(crate) struct RanAs {
+    pub(crate) job: String,
+    pub(crate) started_at: String,
+    pub(crate) duration_ms: u64,
+    pub(crate) dataset: DatasetInfo,
+    pub(crate) trials_per_case: usize,
+    pub(crate) concurrency: usize,
+    pub(crate) provider: serde_json::Value,
+    pub(crate) sampling: serde_json::Value,
+    pub(crate) grader: Option<String>,
+}
+
+impl EvalResults {
+    /// Adds up `cases` and holds them against `bar`. With fewer trials than
+    /// were planned the evaluation was ended early, and the cases that have
+    /// none are left out: nothing known would read as failed.
+    pub(crate) fn of(
+        ran: RanAs,
+        mut cases: Vec<CaseResult>,
+        bar: Bar,
+        baseline: Option<&Baseline>,
+    ) -> Self {
+        let done: usize = cases.iter().map(|case| case.trials.len()).sum();
+        let planned = ran.dataset.cases.saturating_mul(ran.trials_per_case);
+        let interrupted = done < planned;
+        if interrupted {
+            cases.retain(|case| !case.trials.is_empty());
+        }
+        let Judged {
+            summary,
+            comparison,
+            verdict,
+        } = if interrupted {
+            Judged::interrupted(&cases, planned)
+        } else {
+            Judged::of(&ran.dataset, &cases, bar, baseline)
+        };
+        Self {
+            schema_version: RESULTS_LAYOUT,
+            acton_ai_version: env!("CARGO_PKG_VERSION").to_string(),
+            job: ran.job,
+            started_at: ran.started_at,
+            duration_ms: ran.duration_ms,
+            interrupted,
+            dataset: ran.dataset,
+            trials_per_case: ran.trials_per_case,
+            concurrency: ran.concurrency,
+            provider: ran.provider,
+            sampling: ran.sampling,
+            grader: ran.grader,
+            summary,
+            comparison,
+            verdict,
+            cases,
+        }
+    }
+
+    /// Reads the `results.json` of an earlier run, whichever version of
+    /// this layout wrote it. Counts that an older version did not keep are
+    /// zero.
+    ///
+    /// This reads the file on the calling thread. In an actor or a task,
+    /// call it through `tokio::task::spawn_blocking`.
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be read, holds no results, or has
+    /// [another layout](EvalErrorKind::OtherLayout).
+    pub fn read(path: &Path) -> Result<Self, EvalError> {
+        read_layout(EvalFile::Results, path)
+    }
+
+    /// Compares these results with an earlier run, over the cases both ran.
+    /// `None` when they share no case, and when this run was
+    /// [interrupted](Self::interrupted): a part of the cases says nothing
+    /// about all of them.
+    #[must_use]
+    pub fn compared_with(&self, baseline: &Baseline) -> Option<Comparison> {
+        if self.interrupted {
+            return None;
+        }
+        Comparison::between(baseline, &self.dataset, &self.cases)
+    }
+
+    /// Holds these results against another bar than the one they were run
+    /// with. `baseline` is what [`Bar::max_drop`] is measured from.
+    ///
+    /// A run that was [interrupted](Self::interrupted) is undecided,
+    /// whatever the bar.
+    #[must_use]
+    pub fn held_to(&self, bar: Bar, baseline: Option<&Baseline>) -> Verdict {
+        if self.interrupted {
+            let planned = self.dataset.cases.saturating_mul(self.trials_per_case);
+            return Judged::interrupted(&self.cases, planned).verdict;
+        }
+        Judged::of(&self.dataset, &self.cases, bar, baseline).verdict
+    }
+}
+
+/// Reads a results file as `T`. The layout is looked at first, so that a
+/// file of a later layout is named as that, whatever else is in it.
+pub(super) fn read_layout<T: DeserializeOwned>(
+    file: EvalFile,
+    path: &Path,
+) -> Result<T, EvalError> {
+    #[derive(Deserialize)]
+    struct Layout {
+        #[serde(rename = "schemaVersion")]
+        schema_version: u32,
+    }
+    let wrong = |kind| EvalError::new(file, path, kind);
+    let not_results = |error: serde_json::Error| {
+        wrong(EvalErrorKind::NotResults {
+            why: error.to_string(),
+        })
+    };
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        wrong(EvalErrorKind::NotRead {
+            why: error.to_string(),
+        })
+    })?;
+    let layout: Layout = serde_json::from_str(&text).map_err(not_results)?;
+    if layout.schema_version != RESULTS_LAYOUT {
+        return Err(wrong(EvalErrorKind::OtherLayout {
+            found: layout.schema_version,
+        }));
+    }
+    serde_json::from_str(&text).map_err(not_results)
+}

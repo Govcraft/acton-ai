@@ -1,0 +1,222 @@
+//! One run against an earlier one, case by case.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use super::error::{EvalError, EvalErrorKind, EvalFile};
+use super::results::{read_layout, CaseResult, DatasetInfo, EvalResults};
+use super::stats::{mean, standard_error, TOLERANCE};
+
+/// The z value for a two-sided 95% interval.
+const Z_95: f64 = 1.96;
+
+/// An earlier run, as far as a comparison looks at it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[non_exhaustive]
+pub struct Baseline {
+    /// What the run is called in a [`Comparison`]: its results file.
+    #[serde(skip)]
+    pub name: String,
+    /// The dataset it ran.
+    pub dataset: DatasetInfo,
+    /// The cases it ran.
+    pub cases: Vec<BaselineCase>,
+}
+
+/// One case of an earlier run.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[non_exhaustive]
+pub struct BaselineCase {
+    /// The case's ID in its dataset.
+    pub id: String,
+    /// How often it passed, from 0 to 1.
+    pub pass_rate: f64,
+}
+
+impl Baseline {
+    /// Reads the `results.json` of an earlier run. Only what a comparison
+    /// needs has to be in it.
+    ///
+    /// This reads the file on the calling thread. In an actor or a task,
+    /// call it through `tokio::task::spawn_blocking`.
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be read, holds no results, has another layout
+    /// than this version reads, or is of a run that was
+    /// [interrupted](EvalErrorKind::Interrupted).
+    pub fn read(path: &Path) -> Result<Self, EvalError> {
+        #[derive(Deserialize)]
+        struct Saved {
+            #[serde(default)]
+            interrupted: bool,
+            #[serde(flatten)]
+            run: Baseline,
+        }
+        let saved: Saved = read_layout(EvalFile::Baseline, path)?;
+        if saved.interrupted {
+            let kind = EvalErrorKind::Interrupted;
+            return Err(EvalError::new(EvalFile::Baseline, path, kind));
+        }
+        Ok(Self {
+            name: path.display().to_string(),
+            ..saved.run
+        })
+    }
+
+    /// `results` as what a later run is compared with, under `name`. `None`
+    /// when they are of a run that was
+    /// [interrupted](EvalResults::interrupted), which is no measure for
+    /// another.
+    #[must_use]
+    pub fn of(name: impl Into<String>, results: &EvalResults) -> Option<Self> {
+        (!results.interrupted).then(|| Self {
+            name: name.into(),
+            dataset: results.dataset.clone(),
+            cases: results
+                .cases
+                .iter()
+                .map(|case| BaselineCase {
+                    id: case.id.clone(),
+                    pass_rate: case.pass_rate,
+                })
+                .collect(),
+        })
+    }
+
+    /// Whether the earlier run has any of the cases called `ids`. Without
+    /// one there is nothing to compare.
+    pub fn shares_a_case<'a>(&self, ids: impl IntoIterator<Item = &'a str>) -> bool {
+        ids.into_iter()
+            .any(|id| self.cases.iter().any(|before| before.id == id))
+    }
+}
+
+/// This run against an earlier one, over the cases both ran.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Comparison {
+    /// The earlier run's results file.
+    pub baseline: String,
+    /// How many cases both runs have.
+    pub shared_cases: usize,
+    /// The earlier run's pass rate over the shared cases.
+    pub baseline_pass_rate: f64,
+    /// This run's pass rate over the shared cases.
+    pub pass_rate: f64,
+    /// `pass_rate` less `baseline_pass_rate`. Negative is worse.
+    pub change: f64,
+    /// The standard error of `change`, from the case-by-case differences.
+    /// Absent with fewer than two shared cases.
+    pub change_stderr: Option<f64>,
+    /// A 95% interval for `change`. A run is not shown to be better or
+    /// worse while this holds zero.
+    pub change_interval_95: Option<[f64; 2]>,
+    /// Cases whose pass rate fell, largest fall first.
+    pub regressed: Vec<CaseChange>,
+    /// Cases whose pass rate rose, largest rise first.
+    pub improved: Vec<CaseChange>,
+    /// Cases the earlier run has and this one does not.
+    pub only_in_baseline: Vec<String>,
+    /// Cases this run has and the earlier one does not.
+    pub only_in_this_run: Vec<String>,
+    /// Whether the two runs read different dataset files.
+    pub dataset_changed: bool,
+}
+
+/// One case's pass rate in both runs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CaseChange {
+    /// The case's ID in the dataset.
+    pub id: String,
+    /// Its rate in the earlier run.
+    pub baseline: f64,
+    /// Its rate in this run.
+    pub now: f64,
+}
+
+impl Comparison {
+    /// Compares `cases` with `baseline`. `None` when the two runs share no
+    /// case, which leaves nothing to compare.
+    pub(super) fn between(
+        baseline: &Baseline,
+        dataset: &DatasetInfo,
+        cases: &[CaseResult],
+    ) -> Option<Self> {
+        let before: BTreeMap<&str, f64> = baseline
+            .cases
+            .iter()
+            .map(|case| (case.id.as_str(), case.pass_rate))
+            .collect();
+        let now: BTreeMap<&str, f64> = cases
+            .iter()
+            .map(|case| (case.id.as_str(), case.pass_rate))
+            .collect();
+
+        // In this run's dataset order, so the lists read like the dataset.
+        let shared: Vec<CaseChange> = cases
+            .iter()
+            .filter_map(|case| {
+                before.get(case.id.as_str()).map(|baseline| CaseChange {
+                    id: case.id.clone(),
+                    baseline: *baseline,
+                    now: case.pass_rate,
+                })
+            })
+            .collect();
+        if shared.is_empty() {
+            return None;
+        }
+        let differences: Vec<f64> = shared.iter().map(|case| case.now - case.baseline).collect();
+        let change = mean(&differences);
+        let change_stderr = standard_error(&differences);
+
+        let moved = |worse: bool| {
+            let mut moved: Vec<CaseChange> = shared
+                .iter()
+                .filter(|case| {
+                    let difference = case.now - case.baseline;
+                    if worse {
+                        difference < -TOLERANCE
+                    } else {
+                        difference > TOLERANCE
+                    }
+                })
+                .cloned()
+                .collect();
+            moved.sort_by(|a, b| {
+                let size = |case: &CaseChange| (case.now - case.baseline).abs();
+                size(b).total_cmp(&size(a))
+            });
+            moved
+        };
+
+        Some(Self {
+            baseline: baseline.name.clone(),
+            shared_cases: shared.len(),
+            baseline_pass_rate: mean(&shared.iter().map(|case| case.baseline).collect::<Vec<_>>()),
+            pass_rate: mean(&shared.iter().map(|case| case.now).collect::<Vec<_>>()),
+            change,
+            change_stderr,
+            change_interval_95: change_stderr
+                .map(|error| [change - Z_95 * error, change + Z_95 * error]),
+            regressed: moved(true),
+            improved: moved(false),
+            only_in_baseline: baseline
+                .cases
+                .iter()
+                .filter(|case| !now.contains_key(case.id.as_str()))
+                .map(|case| case.id.clone())
+                .collect(),
+            only_in_this_run: cases
+                .iter()
+                .filter(|case| !before.contains_key(case.id.as_str()))
+                .map(|case| case.id.clone())
+                .collect(),
+            dataset_changed: baseline.dataset.blake3 != dataset.blake3,
+        })
+    }
+}
