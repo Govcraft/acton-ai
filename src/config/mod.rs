@@ -136,8 +136,8 @@ pub use reload::{ConfigFileInvalid, ConfigReloaded, HeldInFile};
 pub(crate) use reload::{Stamp, LOOK_EVERY};
 
 pub use keeper::{
-    Caller, ChangeSettings, ConfigChanged, ConfirmChange, KeepSetting, ReadSettings, Setting,
-    SettingChange, Settings, SettingsOutcome, WithdrawChange,
+    Caller, ChangeSettings, ConfigChanged, ConfirmChange, EndForThisRun, KeepSetting, ReadSettings,
+    Setting, SettingChange, Settings, SettingsOutcome, WithdrawChange,
 };
 
 pub use models::{model_name, ModelFileConfig};

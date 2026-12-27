@@ -1616,9 +1616,16 @@ impl SettingProposals {
                              change is written to. Another config file in the workspace is \
                              not in use.",
                 }),
-                None => json!({
-                    "note": "There is no configuration file. Nothing is saved.",
-                }),
+                None => match &list.only_read {
+                    Some(file) => json!({
+                        "path": file.display().to_string(),
+                        "note": "The file these settings were read from. This program never \
+                                 writes to it. Nothing is saved.",
+                    }),
+                    None => json!({
+                        "note": "There is no configuration file. Nothing is saved.",
+                    }),
+                },
             },
             "settings": settings,
             "to_change": propose,

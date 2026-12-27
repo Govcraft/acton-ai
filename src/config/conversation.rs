@@ -562,6 +562,7 @@ mod tests {
             revision: 0,
             file: None,
             file_exists: true,
+            only_read: None,
             entries: listed(&Facts {
                 config: &config,
                 held: &held,

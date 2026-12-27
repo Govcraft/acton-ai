@@ -727,6 +727,31 @@ impl ActonAI {
         })
     }
 
+    /// Ends what was changed about the setting `key` for this run, so that
+    /// it is again what it was before.
+    ///
+    /// `key` is a setting's as the list of settings gives it. See
+    /// [`EndForThisRun`](crate::config::EndForThisRun) for what a setting
+    /// goes back to, and for when this needs a person's word.
+    ///
+    /// # Errors
+    ///
+    /// When the keeper does not answer, which means the runtime is shutting
+    /// down.
+    pub async fn end_for_this_run<K: Into<String>>(
+        &self,
+        key: impl IntoIterator<Item = K>,
+        by: crate::config::Caller,
+    ) -> Result<crate::config::SettingsOutcome, ActonAIError> {
+        let end = crate::config::EndForThisRun::new(key, by);
+        self.inner.config_keeper.ask(end).await.map_err(|error| {
+            ActonAIError::configuration(
+                "settings",
+                format!("the configuration keeper did not answer: {error}"),
+            )
+        })
+    }
+
     /// Sends the word a person typed for a change the configuration
     /// keeper is holding: the one
     /// [`SettingsOutcome::Held`](crate::config::SettingsOutcome::Held)
@@ -4240,6 +4265,22 @@ impl ActonAIBuilder {
         self
     }
 
+    /// Says that the file named with [`config_file`](Self::config_file) or
+    /// [`from_config_file`](Self::from_config_file) belongs to somebody
+    /// else, and is only read.
+    ///
+    /// For a program that starts on another program's configuration. The
+    /// runtime lists its values as the file's, knows what the next start
+    /// has, and [follows](Self::follow_config_file) its edits, but never
+    /// writes to it: a setting can be changed for this run only, unless
+    /// [`save_settings_to`](Self::save_settings_to) names another file.
+    /// That other file is then the one the next start is taken to read.
+    #[must_use]
+    pub fn config_file_is_only_read(mut self) -> Self {
+        self.config_kept.file_is_only_read = true;
+        self
+    }
+
     /// Names the file a saved change to a setting is written to, when that
     /// is not the file the configuration was read from.
     ///
@@ -4347,6 +4388,7 @@ impl ActonAIBuilder {
         let kept = std::mem::take(&mut self.config_kept);
         self.config_kept = crate::config::keeper::Kept {
             save_to: kept.save_to,
+            file_is_only_read: kept.file_is_only_read,
             records: kept.records,
             ..crate::config::keeper::Kept::of(&config, kept.file)
         };
