@@ -242,7 +242,8 @@ impl Picker {
         }
     }
 
-    /// Picks the chosen match. `text` is what is in the box.
+    /// Picks the chosen match. `text` is what is in the box. Nothing is
+    /// picked for one that no longer has the name where it was last heard of.
     ///
     /// The picker is as it was until it hears of the new text. So make the
     /// change and say [`typed`](Self::typed): a file ends the mention, and a
@@ -263,14 +264,19 @@ impl Picker {
             return Pick::Nothing;
         };
         let range = open.range.clone();
-        if text.get(range.clone()) == Some(one.insert.as_str()) {
+        // A text the picker has not heard of may have no such place.
+        let place = text.get(range.clone()).zip(text.get(range.end..));
+        let Some((named, behind)) = place.filter(|(named, _)| named.starts_with('@')) else {
+            return Pick::Nothing;
+        };
+        if named == one.insert {
             return Pick::Nothing;
         }
         let mut put = one.insert.clone();
         let mut cursor = range.start + put.len();
         if one.kind != MatchKind::Folder {
             // The person goes on writing behind the name.
-            match text[range.end..].chars().next() {
+            match behind.chars().next() {
                 Some(' ') => cursor += 1,
                 Some(next) if next.is_whitespace() => self.left_alone = Some(range.start),
                 _ => {
@@ -398,6 +404,21 @@ mod tests {
         assert_eq!(picker.pick("@main.rs"), Pick::Nothing);
         let _ = picker.found("@main.rs", files("main.rs", &[]));
         assert_eq!(picker.pick("@main.rs"), Pick::Nothing);
+    }
+
+    #[test]
+    fn a_text_the_picker_has_not_heard_of_is_left_as_it_is() {
+        let mut picker = at_the_end_of("read @ma");
+        let _ = picker.found("read @ma", files("ma", &["@main.rs"]));
+        // Shorter, with the end inside a letter, and with another word there.
+        for text in ["read", "read @mé", "", "read them"] {
+            assert_eq!(picker.pick(text), Pick::Nothing, "{text}");
+        }
+
+        let mut waits = at_the_end_of("read @ma");
+        assert_eq!(waits.pick("read @ma"), Pick::Waits);
+        let found = files("ma", &["@main.rs"]);
+        assert!(!matches!(waits.found("rea", found), Some(Pick::Put(_))));
     }
 
     #[test]
