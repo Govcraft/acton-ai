@@ -3,14 +3,16 @@
 use std::ops::Range;
 use std::path::{Component, Path};
 
-/// The mention a cursor is in. See [`mention_at`].
+/// A mention in a text: the one a cursor is in, as [`mention_at`] finds it,
+/// or one of a finished text, as [`mentions_in`] does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Mention {
-    /// The bytes of the text that a pick replaces, from the `@` on.
+    /// Its bytes in the text, from the `@` on and with any quotes. A pick
+    /// replaces them.
     pub range: Range<usize>,
-    /// What was typed after the `@`, up to the cursor, without quotes and
-    /// with escapes read.
+    /// What was typed after the `@`, without quotes and with escapes read.
+    /// For the one a cursor is in, only up to the cursor.
     pub typed: String,
 }
 
@@ -58,38 +60,64 @@ pub fn mention_at(text: &str, cursor: usize) -> Option<Mention> {
     None
 }
 
-/// The names a finished text mentions, in order, each as the ways to read
-/// it, the likeliest first.
+/// The mentions in a finished text, in order, each as the ways to read it,
+/// the likeliest first.
 ///
 /// Punctuation right behind a name without quotes may belong to the
-/// sentence: `look at @plan.png.` names `plan.png.` or `plan.png`.
-pub(super) fn mentioned(text: &str) -> Vec<Vec<String>> {
-    let mut names = Vec::new();
+/// sentence: `look at @plan.png.` names `plan.png.` or `plan.png`. So take
+/// the first reading that names a file, as
+/// [`PrepareMessage`](super::PrepareMessage) does. With none the `@` may be
+/// only a word, as in `@someone`. A quote that is still open names nothing.
+///
+/// ```
+/// use acton_ai::mention::mentions_in;
+///
+/// let text = "Is @plan.png in @\"my notes.md\"?";
+/// let found = mentions_in(text);
+/// assert_eq!(found[0][0].typed, "plan.png");
+/// assert_eq!(found[1][0].typed, "my notes.md");
+/// assert_eq!(&text[found[1][0].range.clone()], "@\"my notes.md\"");
+///
+/// let read: Vec<_> = mentions_in("See @a.md).").remove(0);
+/// let read: Vec<_> = read.iter().map(|one| one.typed.as_str()).collect();
+/// assert_eq!(read, ["a.md).", "a.md)", "a.md"]);
+/// ```
+#[must_use]
+pub fn mentions_in(text: &str) -> Vec<Vec<Mention>> {
+    let mut mentions = Vec::new();
     let mut after = 0;
     while let Some(start) = next_start(text, after) {
         let word = read_word(text, start);
         after = word.end.max(start + 1);
         if word.quoted {
             if word.closed {
-                names.push(vec![unescape(&text[start + 2..word.end - 1])]);
+                mentions.push(vec![Mention {
+                    range: start..word.end,
+                    typed: unescape(&text[start + 2..word.end - 1]),
+                }]);
             }
             continue;
         }
-        let whole = &text[start + 1..word.end];
-        let mut readings = vec![whole];
-        readings.extend(
-            whole
-                .char_indices()
-                .rev()
-                .take_while(|(_, c)| ends_a_phrase(*c))
-                .map(|(at, _)| &whole[..at]),
-        );
-        readings.retain(|reading| !reading.is_empty());
+        let from = start + 1;
+        let whole = &text[from..word.end];
+        let shorter = whole
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| ends_a_phrase(*c))
+            .map(|(at, _)| at);
+        let readings: Vec<_> = std::iter::once(whole.len())
+            .chain(shorter)
+            .filter(|length| *length > 0)
+            .map(|length| Mention {
+                range: start..from + length,
+                typed: whole[..length].to_string(),
+            })
+            .collect();
         if !readings.is_empty() {
-            names.push(readings.into_iter().map(str::to_string).collect());
+            mentions.push(readings);
         }
     }
-    names
+    mentions
 }
 
 /// `path` as a mention, when it lies in `folder`: `@src/main.rs`, or
@@ -260,6 +288,22 @@ fn unicode_escape(rest: &str) -> Option<(char, &str)> {
 mod tests {
     use super::*;
 
+    /// The names in `text`, each as the ways to read it.
+    fn names(text: &str) -> Vec<Vec<String>> {
+        let found = mentions_in(text).into_iter();
+        found
+            .map(|readings| {
+                let read = readings.into_iter().map(|one| {
+                    // The bytes it stands at are read the same alone.
+                    let alone = &mentions_in(&text[one.range.clone()])[0][0];
+                    assert_eq!(alone.typed, one.typed);
+                    one.typed
+                });
+                read.collect()
+            })
+            .collect()
+    }
+
     /// The mention at the `|` in `marked`: what it covers, and what was typed.
     fn at(marked: &str) -> Option<(String, String)> {
         let cursor = marked.find('|').expect("a cursor");
@@ -327,7 +371,7 @@ mod tests {
             "naïve/日本.md",
         ] {
             let text = format!("look at {} please", written(path, false));
-            assert_eq!(mentioned(&text), [[path]], "{text}");
+            assert_eq!(names(&text), [[path]], "{text}");
             assert!(!text.chars().any(is_hidden), "{text:?}");
         }
     }
@@ -343,12 +387,9 @@ mod tests {
     #[test]
     fn the_end_of_a_sentence_may_not_belong_to_the_name() {
         assert_eq!(
-            mentioned("(see @a.png). And me@example.com, @"),
+            names("(see @a.png). And me@example.com, @"),
             [["a.png).", "a.png)", "a.png"]]
         );
-        assert_eq!(
-            mentioned("an open @\"quote is none"),
-            Vec::<Vec<String>>::new()
-        );
+        assert_eq!(names("an open @\"quote is none"), Vec::<Vec<String>>::new());
     }
 }

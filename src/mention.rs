@@ -12,6 +12,8 @@
 //!   [`FilesFound`].
 //! - [`PrepareMessage`] turns the text into what is sent: the pictures that
 //!   were [`Attached`], those it names, then the text as written.
+//! - [`mentions_in`] finds all of a finished text, as for a draft that
+//!   moves to another folder.
 //! - [`mention_of`] writes a file of the project as a mention, for one that
 //!   was dropped or chosen another way.
 //! - [`ReadPaste`] says whether a paste is the path of a picture, which is
@@ -64,5 +66,5 @@ pub use picker::{Looking, Pick, Picker, Put};
 pub(crate) use pictures::attached_of;
 pub use pictures::{Attached, LeftOut, WhyLeftOut, MAX_PICTURE_BYTES};
 pub use rank::{FileMatch, MatchKind};
-pub use text::{mention_at, mention_of, Mention};
+pub use text::{mention_at, mention_of, mentions_in, Mention};
 pub use walk::Coverage;

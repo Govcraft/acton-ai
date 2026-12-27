@@ -1,6 +1,6 @@
 //! The pictures a message names, read as they are sent.
 
-use super::text::{is_hidden, mentioned};
+use super::text::{is_hidden, mentions_in};
 use super::walk::Reach;
 use crate::messages::{Content, Image};
 use crate::tools::security::PathValidationError;
@@ -172,9 +172,9 @@ pub(super) fn looks_like_a_picture(path: &Path) -> bool {
 /// attached one of the same name is another picture.
 pub(crate) fn attached_of(text: &str, images: &[Image]) -> Vec<Image> {
     let mut named = HashSet::new();
-    for readings in mentioned(text) {
+    for readings in mentions_in(text) {
         let last = readings.iter().find_map(|name| {
-            let name = shown(name);
+            let name = shown(&name.typed);
             let called = |image: &Image| image.name.as_ref() == Some(&name);
             images.iter().rposition(called)
         });
@@ -219,11 +219,12 @@ pub(super) fn prepare(
         content.push_text(text);
         return (content, left_out);
     };
-    for readings in mentioned(text) {
+    for readings in mentions_in(text) {
         // A name with no file behind it is only text: `@someone`, or a file
         // that is gone by now.
         let named = readings
             .into_iter()
+            .map(|reading| reading.typed)
             .filter(|name| looks_like_a_picture(Path::new(name)))
             .map(|name| (reach.root().join(&name), name))
             .find(|(path, _)| {
