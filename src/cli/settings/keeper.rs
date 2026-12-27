@@ -30,10 +30,12 @@ use super::{ConversationSettings, Id, Keep, Live, Proposal, Sheet, Source, When}
 use crate::approval::desk::{Answer, Answered, Approvals};
 use crate::config::config_file;
 use crate::config::conversation::{ChosenProvider, ConversationChoice};
+use crate::config::keeper::{ConfigHeld, FileRead};
 use crate::config::redact::Unprinted;
 use crate::config::tool::{reason_in_full, said_back, Noes, DECLINED};
 use crate::config::{
-    Caller, ChangeSettings, ConfirmChange, SettingChange, SettingsOutcome, WithdrawChange,
+    ApprovalMode, Caller, ChangeSettings, ConfirmChange, SettingChange, SettingsOutcome,
+    WithdrawChange,
 };
 use crate::conversation::Conversation;
 use crate::memory::{OperationCompleted, SaveSessionSettings};
@@ -216,6 +218,38 @@ pub(crate) struct SettingChanged {
     /// Whether the running chat is using the new value. `false` for a
     /// value that was saved for the next chat.
     pub(crate) in_effect: bool,
+}
+
+/// Someone else edited the configuration file, and this is what it does
+/// to the chat. Broadcast for each edit that changes a setting.
+#[acton_message]
+pub(crate) struct FileNews {
+    pub(crate) file: PathBuf,
+    pub(crate) settings: Vec<FromTheFile>,
+}
+
+/// One setting the file was edited to another value of. A setting the
+/// list has no row for goes by its key and says no values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FromTheFile {
+    /// The chat uses the new value.
+    Taken {
+        name: String,
+        values: Option<(String, String)>,
+    },
+    /// The new value counts from the next chat.
+    NextChat { name: String, value: Option<String> },
+    /// The new value loosens something, so it counts from the next chat
+    /// unless the person makes the change here as well.
+    Held {
+        name: String,
+        /// The value here, and the file's.
+        values: Option<(String, String)>,
+        /// What it would mean, a sentence for each thing it loosens.
+        means: Vec<String>,
+        /// What to type to have it here.
+        command: Option<String>,
+    },
 }
 
 /// What became of a change.
@@ -637,6 +671,9 @@ impl Keeper {
             Keep::ThisChat => None,
         };
         sheet.accept(proposal, keep);
+        if let (Keep::Saved, Some(relist)) = (keep, self.reach.relist.as_mut()) {
+            relist.origins.wrote(&proposal.edits);
+        }
 
         let live = proposal.live.clone();
         if let Some(Live::Provider(name)) = &live {
@@ -729,6 +766,88 @@ impl Keeper {
         relist.running.tool_rounds = ai.default_max_tool_rounds();
     }
 
+    /// Someone else edited the file. The rows it changed say what the
+    /// chat has now and what the next one will have. Answers with what
+    /// there is to tell the person.
+    fn file_read(&mut self, read: &FileRead) -> Option<FileNews> {
+        let sheet = self.sheet.as_mut()?;
+        let relist = self.reach.relist.as_mut()?;
+        relist.origins.in_file.clone_from(&read.written);
+        let provider = sheet.context.provider.clone();
+        let made = relist
+            .by_config(&read.run, &provider)
+            .and_then(|run| Ok((run, relist.by_config(&read.file, &provider)?)));
+        let (run, mut next) = match made {
+            Ok(made) => made,
+            Err(error) => {
+                tracing::warn!("the edited file could not be listed: {error}");
+                return None;
+            }
+        };
+        sheet.learn(&run.context);
+        sheet.context.sandbox_saved = next.context.sandbox_saved;
+        // The two are lists of the chat's provider. Which one a new chat
+        // starts on is for the file to say.
+        if let Some(row) = next.entries.iter_mut().find(|row| row.id == Id::Provider) {
+            row.value = read.file.effective_default().map(str::to_string);
+            row.shown = row.value.clone().unwrap_or_else(|| "none".to_string());
+        }
+
+        let told = &read.told;
+        let mut settings = Vec::new();
+        for key in &told.taken {
+            let row = sheet.with_key(key).zip(run.row(key));
+            settings.push(FromTheFile::Taken {
+                name: named(row.as_ref().map(|(row, _)| &**row), key),
+                values: row.map(|(row, now)| {
+                    row.next = None;
+                    row.value.clone_from(&now.value);
+                    row.source.clone_from(&now.source);
+                    (
+                        std::mem::replace(&mut row.shown, now.shown.clone()),
+                        now.shown.clone(),
+                    )
+                }),
+            });
+        }
+        // Also a row whose edit was taken back, of which nothing is told.
+        for row in &mut sheet.entries {
+            let edited = |key: &Vec<String>| {
+                told.next_start.contains(key) || told.held.iter().any(|one| one.key == *key)
+            };
+            let waits = row.next.is_some() || row.key.as_ref().is_some_and(edited);
+            if let Some(later) = next.entries.iter().find(|one| one.id == row.id && waits) {
+                row.next = (later.shown != row.shown).then(|| later.shown.clone());
+            }
+        }
+        for key in &told.next_start {
+            settings.push(FromTheFile::NextChat {
+                name: named(sheet.row(key), key),
+                value: next.row(key).map(|row| row.shown.clone()),
+            });
+        }
+        for held in &told.held {
+            let row = sheet.row(&held.key).zip(next.row(&held.key));
+            settings.push(FromTheFile::Held {
+                name: named(row.map(|(row, _)| row), &held.key),
+                values: row.map(|(here, later)| (here.shown.clone(), later.shown.clone())),
+                means: held.means.clone(),
+                command: row.and_then(|(here, later)| {
+                    let value = later.value.as_deref().unwrap_or("default");
+                    let keep = sheet.keeps(here.word, value);
+                    sheet
+                        .propose(here.word, value, keep)
+                        .is_ok()
+                        .then(|| format!("/settings {} {value}", here.word))
+                }),
+            });
+        }
+        (!settings.is_empty()).then(|| FileNews {
+            file: sheet.file.clone(),
+            settings,
+        })
+    }
+
     /// The chat is on another provider from its next message. What the
     /// list says of the model, its window and the provider's own settings
     /// is read again for that provider. A value the session or a flag
@@ -755,6 +874,8 @@ impl Keeper {
                     *old = new;
                     old.next = next;
                 }
+                // Kept under the provider's own name.
+                Id::Price | Id::TokenCap => *old = new,
                 Id::Effort | Id::Temperature => {
                     let own = matches!(
                         old.source,
@@ -770,6 +891,7 @@ impl Keeper {
                 _ => {}
             }
         }
+        sheet.learn(&fresh.context);
         sheet.context.provider = fresh.context.provider;
         sheet.context.started_with = fresh.context.started_with;
     }
@@ -795,6 +917,12 @@ impl Keeper {
             ..Step::default()
         }
     }
+}
+
+/// What the person calls the setting: its name in the list, or the key
+/// of one that is not listed.
+fn named(row: Option<&super::Entry>, key: &[String]) -> String {
+    row.map_or_else(|| key.join("."), |row| row.name.to_string())
 }
 
 /// What a request is told while an earlier change is still being written.
@@ -1001,6 +1129,41 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
     keeper.mutate_on_sync::<crate::facade::LimitsChanged>(|actor, _| {
         actor.model.limits_changed();
     });
+    keeper.mutate_on_sync::<ConfigHeld>(|actor, ctx| {
+        if let Some(relist) = actor.model.reach.relist.as_mut() {
+            relist.follow(&ctx.message().after);
+        }
+    });
+    keeper.mutate_on::<FileRead>(|actor, ctx| {
+        let read = ctx.message();
+        let news = actor.model.file_read(read);
+        // What the chat uses from now on is announced as after a change
+        // made here: the status row follows the approval mode and the cap.
+        let sheet = actor.model.sheet.as_ref();
+        let taken: Vec<SettingChanged> = read
+            .told
+            .taken
+            .iter()
+            .filter_map(|key| sheet?.row(key))
+            .map(|row| SettingChanged {
+                key: row.key_shown().unwrap_or_default(),
+                value: row.value.clone().or_else(|| {
+                    // The mode a chat asks by when nothing names one.
+                    (row.id == Id::Approval).then(|| ApprovalMode::Ask.as_str().to_string())
+                }),
+                in_effect: true,
+            })
+            .collect();
+        let broker = actor.broker().clone();
+        Reply::pending(async move {
+            for changed in taken {
+                broker.broadcast(changed).await;
+            }
+            if let Some(news) = news {
+                broker.broadcast(news).await;
+            }
+        })
+    });
     keeper.mutate_on::<Change>(|actor, ctx| {
         let step = actor.model.change(ctx.message());
         settle(actor, step, ctx.reply_envelope())
@@ -1182,6 +1345,10 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
             .subscribe::<crate::facade::LimitsChanged>()
             .await;
     }
+    if keeper.model.reach.relist.is_some() {
+        keeper.handle().subscribe::<ConfigHeld>().await;
+        keeper.handle().subscribe::<FileRead>().await;
+    }
     keeper.start().await
 }
 
@@ -1211,7 +1378,6 @@ pub(crate) mod tests {
     use crate::actor_host::ActorHost;
     use crate::approval::desk::ApprovalRules;
     use crate::config::keeper::{ConfigKeeper, Kept};
-    use crate::config::ApprovalMode;
     use crate::policy::{ApprovalDecision, ToolInvocation};
     use crate::types::{CorrelationId, TurnId};
 
@@ -2004,6 +2170,151 @@ pub(crate) mod tests {
         );
         let sheet = keeper.ask(Look).await.expect("the keeper answers");
         assert_eq!(sheet.find("temperature").expect("listed").shown, "0.7");
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// Prices and token caps are kept by provider, so a chat that moved
+    /// lists and changes those of the provider it is on.
+    #[tokio::test]
+    async fn a_price_saved_after_a_move_is_the_new_providers() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, _store) = keeper_of_a_session(&mut runtime, folder.path(), "api").await;
+        let Outcome::Pending(pending) =
+            ask(&keeper, change("provider", "claude", Keep::ThisChat)).await
+        else {
+            panic!("a move to a hosted model has to be confirmed");
+        };
+        let ticket = pending.ticket;
+        keeper.ask(Confirm { ticket }).await.expect("moved");
+        let sheet = keeper.ask(Look).await.expect("the keeper answers");
+        assert_eq!(
+            sheet.find("price").and_then(super::super::Entry::key_shown),
+            Some("providers.claude.pricing".to_string())
+        );
+        assert_eq!(
+            sheet
+                .find("token-cap")
+                .and_then(super::super::Entry::key_shown),
+            Some("budget.provider_tokens.claude".to_string())
+        );
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// Hears what the chat is told of an edit to its file.
+    #[acton_actor]
+    struct AtTheChat {
+        told: Option<tokio::sync::mpsc::UnboundedSender<FileNews>>,
+    }
+
+    /// The file is edited by hand while the chat runs. What tightens is in
+    /// force and listed so, what loosens waits with the command that takes
+    /// it, and what a chat reads at its start is listed for the next one.
+    #[tokio::test]
+    async fn an_edit_to_the_file_is_listed_and_told() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let folder = tempfile::tempdir().expect("a folder");
+        let file = folder.path().join("config.toml");
+        let text = format!(
+            "{FILE}\n[budget]\nproviders = {{ local = 3.0 }}\ntotal_usd = 5.0\n\
+             allow_unpriced = true\n"
+        );
+        let put = |text: &str| {
+            let whole = file.with_extension("new");
+            std::fs::write(&whole, text).expect("written");
+            std::fs::rename(&whole, &file).expect("moved");
+        };
+        put(&text);
+        let config = crate::config::from_str(&text).expect("a configuration");
+        let kept = Kept {
+            turns: Some(config_file::Turns::kept_in(&folder.path().join("locks"))),
+            caps_live: true,
+            look_every: Some(std::time::Duration::from_millis(5)),
+            ..Kept::of(&config, Some(file.clone()))
+        };
+        let mut relist = super::super::catalog::tests::relist();
+        relist.config = config;
+        relist.origins = super::super::catalog::tests::origins(&text, &[]);
+        relist.running.caps_live = true;
+        let mut sheet = relist.sheet("local").expect("a sheet");
+        sheet.file.clone_from(&file);
+        let (told, mut hears) = tokio::sync::mpsc::unbounded_channel();
+        let mut listener = runtime.new_actor::<AtTheChat>();
+        listener.model.told = Some(told);
+        listener.mutate_on_sync::<FileNews>(|actor, ctx| {
+            if let Some(told) = &actor.model.told {
+                let _ = told.send(ctx.message().clone());
+            }
+        });
+        listener.handle().subscribe::<FileNews>().await;
+        listener.start().await;
+        let reach = Reach {
+            relist: Some(relist),
+            config: Some(ConfigKeeper::spawn(&mut runtime, kept).await),
+            ..Reach::default()
+        };
+        let keeper = start(&mut runtime, sheet, reach).await;
+
+        put(&text
+            .replace("total_usd = 5.0", "total_usd = 2.0")
+            .replace("\"gemma\"", "\"gemma-next\"")
+            .replace("approval = \"ask\"", "approval = \"auto\""));
+        let news = hears.recv().await.expect("the edit is told");
+        assert_eq!(news.file, file);
+        let [cap, model, approval] = news.settings.as_slice() else {
+            panic!("three settings: {:?}", news.settings);
+        };
+        assert_eq!(
+            cap,
+            &FromTheFile::Taken {
+                name: "spend cap".to_string(),
+                values: Some(("$5.00".to_string(), "$2.00".to_string())),
+            }
+        );
+        assert_eq!(
+            model,
+            &FromTheFile::NextChat {
+                name: "model".to_string(),
+                value: Some("gemma-next".to_string()),
+            }
+        );
+        let FromTheFile::Held { command, means, .. } = approval else {
+            panic!("it asks less: {approval:?}");
+        };
+        assert_eq!(command.as_deref(), Some("/settings approval auto"));
+        assert!(!means.is_empty());
+        let listed = |sheet: &Sheet, named: &str| {
+            let entry = sheet.find(named).expect("listed");
+            (entry.shown.clone(), entry.next.clone())
+        };
+        let sheet = keeper.ask(Look).await.expect("the keeper answers");
+        assert_eq!(listed(&sheet, "cap"), ("$2.00".to_string(), None));
+        assert_eq!(listed(&sheet, "model").1.as_deref(), Some("gemma-next"));
+        assert!(listed(&sheet, "approval").1.is_some());
+
+        // The model is put back and the cap goes up: the first says
+        // nothing, and its row no longer waits.
+        put(&text.replace("total_usd = 5.0", "total_usd = 9.0"));
+        let news = hears.recv().await.expect("the edit is told");
+        let [FromTheFile::Held {
+            values, command, ..
+        }] = news.settings.as_slice()
+        else {
+            panic!("only the cap: {:?}", news.settings);
+        };
+        assert_eq!(values, &Some(("$2.00".to_string(), "$9.00".to_string())));
+        assert_eq!(command.as_deref(), Some("/settings cap 9"));
+        let sheet = keeper.ask(Look).await.expect("the keeper answers");
+        assert_eq!(listed(&sheet, "model").1, None);
+        let outcome = ask(&keeper, change("cap", "9", Keep::Saved)).await;
+        let Outcome::Pending(pending) = outcome else {
+            panic!("it loosens this chat: {outcome:?}");
+        };
+        let ticket = pending.ticket;
+        let taken = keeper.ask(Confirm { ticket }).await.expect("answered");
+        assert!(matches!(taken, Outcome::Changed(_)), "{taken:?}");
+        let sheet = keeper.ask(Look).await.expect("the keeper answers");
+        assert_eq!(listed(&sheet, "cap"), ("$9.00".to_string(), None));
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 

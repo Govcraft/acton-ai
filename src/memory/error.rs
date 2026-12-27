@@ -123,6 +123,12 @@ pub enum PersistenceErrorKind {
         /// The conversation's ID
         id: String,
     },
+    /// A session was to go back to a message, and what is at that position
+    /// is no message of the person's
+    NoMessageToGoBackTo {
+        /// How many messages were to be kept before it
+        position: usize,
+    },
     /// Another store has the session open and may write to it
     SessionOpenElsewhere {
         /// The session's name
@@ -470,6 +476,13 @@ impl fmt::Display for PersistenceError {
                     f,
                     "the store already holds the conversation {id}, so no session was created \
                      for it"
+                )
+            }
+            PersistenceErrorKind::NoMessageToGoBackTo { position } => {
+                write!(
+                    f,
+                    "there is no message of yours after the first {position} to go back to; \
+                     nothing was changed"
                 )
             }
             PersistenceErrorKind::SessionOpenElsewhere { name } => {

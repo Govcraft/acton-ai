@@ -354,7 +354,8 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
     6 tool results                                   7.6k
     total, counted by the provider                    33k
 
-  41% of the 81k tokens there is room for · request 4 of turn …9edd1r
+  the conversation takes 41% of the 81k tokens it has room for
+  request 4 of turn …9edd1r
   only the total is counted by the provider; the parts are estimates
 ```
 
@@ -364,6 +365,7 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
 - A chat started with tool history off keeps what you wrote and what the model answered, and none of a turn's tool work for the turns after it. Then a row says so: `tool results    of 3 earlier turns: answers only, tool history is off`. It is read from the turn's record, which states the setting the turn ran under. A record written before the setting was kept does not state it, and the row is then shown when the turn's first request carried no tool result.
 - `nothing` in a row means the loop took nothing of that kind from this turn.
 - The total is what the provider counted for the request, the part it read from its cache included. The parts are estimates made without the provider's tokenizer, so they do not add up to it.
+- The percentage is of the conversation alone, by the same estimates: the summary, the messages and the tool results, against the room that the instructions, the tool definitions and the reply leave them.
 - All of it is read from the turn's [record](#what-a-turn-took), so a chat you take up again shows it for its last turn, and nothing is shown when `record_chat` is off.
 
 ### The setup a turn was made with
@@ -458,6 +460,19 @@ Move with the arrow keys and press Enter to change the marked setting, or do it 
 Every value is checked before it is used, and a value that would stop the next chat from starting is refused with the reason. `/config` and `/options` are other names for the same command.
 
 **Saved, or this session only.** A change is saved to the configuration file the chat was started with, so every chat has it, and a chat that can take it uses it at once. Add `--session` (or pick "this session" in the panel) to keep it out of the file. Three kinds of change stay with the chat unless you say otherwise: one that takes away something that holds the model back (`approval auto`, the sandbox off, a higher or no spend cap or token cap), which is saved only with `--save`; a move to another model, which `--save` makes the default for new chats; and `default` for a value the session set itself, which undoes that and leaves the file alone. The line that confirms a change always says where it went: "saved to" with the file, "this session" or "this chat". When a saved value is not the one in use, because the chat was started with another, or a flag or an environment variable comes first, the line under it says so and why. A session remembers the `effort` and `temperature` changed in it: close the chat, open the session again, and it runs with them, and `/settings` lists them as "this session". So two sessions open side by side can each keep their own. A flag on the command line still comes first, then what the session remembers, then the configuration file. `chat -m` on a session uses what it remembers too. `run-job` and `eval` never do: they run with what their command and the configuration say. A change to `approval` is never remembered. It lasts until the chat closes, and the next chat starts with the mode from its flag or the file. Saving a value takes the session's own away, so the session follows the file again. Saving changes that one key and leaves the comments, the order and everything else in the file as they were.
+
+**Editing the file while a chat runs.** A chat with the input box at the bottom follows its configuration file. Change it in an editor, or save a setting from another chat, and within a few seconds a line in this one says what the edit did:
+
+```text
+  ~/.config/acton-ai/config.toml was edited.
+  ✓ spend cap  $5.00 → $2.00
+  – model  qwen from your next chat
+  ! approval  asks before changes in this chat, changes without asking from your next chat
+    Approval goes from ask to auto: tools run without asking you first.
+    To have it here too, type /settings approval auto
+```
+
+Caps, prices, the context window, `summaries`, `rounds` and a stricter `approval` are used at once. A change that takes away something that holds the model back is not, because nobody knows who made the edit: the chat keeps what it has until you type the command it names, and its word. Everything else counts from your next chat, and so do `effort` and `temperature`. A value given on the command line stays as it is. When the file cannot be read as a configuration, the chat says why and keeps its settings. The line prompt, `chat -m`, `run-job`, `eval` and `serve` do not follow the file: they run with what they were started with.
 
 **Another model in the same chat.** `/model` lists the providers in your configuration with the model each serves, and `/model NAME` moves the chat to one from your next message. `NAME` is a provider's name, or its model's name when only one provider has that model. It is the `provider` setting, so `/settings provider NAME` does the same. The conversation so far goes along, the window and the summaries policy become the new provider's, and the status row names the new model. The session remembers the move: it reopens on that provider, says so under the banner, and `chat -m` on the session asks it too. `--provider` on the command line still wins for that run, and `--save` makes the provider the default for every new chat. A session whose provider is no longer in the configuration opens on the default and says so, on the status stream for `chat -m`. One case is refused instead: the session's provider was on this machine or your own network and the default is not. Nothing is sent, and the message asks you to name a provider with `--provider NAME`.
 

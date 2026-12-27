@@ -39,6 +39,13 @@ const RUNS_WAIT: Duration = Duration::from_millis(200);
 /// kept, here or in another program, are left, and the [`RecordsRemoved`]
 /// says so.
 ///
+/// Runs that are out have to be stopped first too. A
+/// [`RunsAgain`](crate::again::RunsAgain) hears of the deletion only in its
+/// own runtime. Where it runs in another, send it a
+/// [`StopRuns`](crate::again::StopRuns) for each batch before the session is
+/// deleted. Runs that have not ended within ten seconds of the deletion are
+/// left as well.
+///
 /// ```rust,no_run
 /// use acton_ai::prelude::*;
 /// use acton_ai::record::{RecordsConfig, RecordsRemover};

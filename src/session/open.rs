@@ -642,6 +642,7 @@ mod tests {
                 created_at: String::new(),
                 last_active: String::new(),
                 message_count: 0,
+                set_aside: None,
                 metadata: None,
                 project: Some(PROJECT.to_string()),
                 title: None,
