@@ -3,11 +3,17 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use super::folder::{needs, turns_of, Folder};
 use super::Digest;
 use crate::record::shelf::{self, OpenMark};
 use crate::types::TurnId;
+
+/// How long ago something must have been kept last in a conversation without
+/// a session before it goes. A session is saved after its first turn, and
+/// until then only this tells a new conversation from one that was deleted.
+const LEFT_OVER_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Turns that have to go, by their conversation's folder.
 pub(super) type Going = HashMap<PathBuf, HashSet<TurnId>>;
@@ -151,13 +157,23 @@ pub(crate) fn remove(path: &Path, held: Option<&OpenMark>) -> std::io::Result<us
 /// folders, and `before` the folders that were there when it was asked.
 ///
 /// A folder that names another database, or none, stays, and so does one
-/// that can't be marked: somebody may have it open.
+/// that can't be marked: somebody may have it open. One in which something
+/// was kept in the last [day](LEFT_OVER_AFTER) stays for a later start: its
+/// session may not be saved yet.
 pub(super) fn remove_orphans(before: &[PathBuf], database: &Path, sessions: &HashSet<String>) {
+    let now = SystemTime::now();
     for path in before {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let folder = Folder::new(path.clone(), 0);
         let ours = || folder.of().and_then(|of| of.database).as_deref() == Some(database);
-        if sessions.contains(name.as_ref()) || !ours() {
+        // A time ahead of the clock says nothing about how old it is.
+        let left_over = || {
+            let ago = folder.last_kept().map(|last| now.duration_since(last));
+            matches!(ago, Some(Ok(ago)) if ago >= LEFT_OVER_AFTER)
+        };
+        // Looked at before it is marked, so that who opens a new
+        // conversation meanwhile doesn't find it taken.
+        if sessions.contains(name.as_ref()) || !ours() || !left_over() {
             continue;
         }
         let Some(mark) = OpenMark::take(path) else {

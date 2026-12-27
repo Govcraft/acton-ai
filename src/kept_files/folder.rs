@@ -14,6 +14,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -176,6 +177,15 @@ impl Folder {
     /// Which database the conversation belongs to, when it says.
     pub(super) fn of(&self) -> Option<Of> {
         serde_json::from_slice(&std::fs::read(self.path.join(OF)).ok()?).ok()
+    }
+
+    /// When something was last kept here. `None` when that can't be told.
+    pub(super) fn last_kept(&self) -> Option<SystemTime> {
+        [CHANGES, OF]
+            .iter()
+            .filter_map(|name| std::fs::metadata(self.path.join(name)).ok())
+            .filter_map(|about| about.modified().ok())
+            .max()
     }
 
     pub(super) fn say_of(&self, of: &Of) -> io::Result<()> {

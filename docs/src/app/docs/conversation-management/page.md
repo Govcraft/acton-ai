@@ -661,7 +661,7 @@ Each `FileChange` has the path, whether the file was there before the turn, and 
 - **Commands.** `TurnChanges::others` counts the calls that may have changed files nobody can name. A tool of your own counts as one unless its executor says otherwise in `may_change`.
 - **When keeping fails.** The turn goes on. A tool waits at most two seconds for a copy.
 - **Going back.** After `BranchSession`, send `CopyKept` so that the new conversation has the changes of the turns it took over.
-- **Deleting.** Copies go with their session when the `MemoryStore` is in the same runtime. Where it is in another, start a `RecordsRemover` there with `RecordsConfig::with_kept_files`. With `with_sessions_in`, copies of sessions that are gone from that database are removed at the start.
+- **Deleting.** Copies go with their session when the `MemoryStore` is in the same runtime. Where it is in another, start a `RecordsRemover` there with `RecordsConfig::with_kept_files`. With `with_sessions_in`, copies of sessions that are gone from that database are removed at the start, once nothing was kept there for a day. A chat that is not saved yet keeps its copies that way.
 
 The copies hold whatever was in the files. Close the folder to the model's file tools with `ActonAIBuilder::shield_from_tools`.
 
