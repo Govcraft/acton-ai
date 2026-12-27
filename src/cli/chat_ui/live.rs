@@ -29,6 +29,9 @@ use crate::again::{
     StopRuns, MOST_RUNS,
 };
 use crate::approval::desk::{Answered, Question};
+use crate::attention::{
+    Attention, Happened, Happening, Notice, Presence, Standing, StandingChanged, WorkEnd,
+};
 use crate::case::suggest::{
     ProposedCheck, SkipSuggestion, Suggest, Suggested, SuggestionErrorKind, SuggestionOutcome,
     Suggestions,
@@ -58,6 +61,7 @@ use crate::types::TurnId;
 
 use super::again::{Ear, Report};
 use super::ansi::line_of;
+use super::calling::{Calling, KEEP_TITLE, RESTORE_TITLE};
 use super::composer::{append_history, load_history};
 use super::painter::Painter;
 use super::receipt::{Brief, Plans, Receipt, Spend};
@@ -128,6 +132,11 @@ struct LiveScreen {
     about_files: HashMap<u64, mpsc::Sender<Said>>,
     /// How many instruction files were asked about.
     files_asked: u64,
+    /// Who decides when to call the person back, and how this terminal
+    /// does it. `None` when the chat is not to.
+    calling: Option<(ActorHandle, Calling)>,
+    /// What happened that the first of them has not been told yet.
+    happened: Vec<Happened>,
 }
 
 impl Default for LiveScreen {
@@ -146,6 +155,8 @@ impl Default for LiveScreen {
             command_over: None,
             about_files: HashMap::new(),
             files_asked: 0,
+            calling: None,
+            happened: Vec::new(),
         }
     }
 }
@@ -158,6 +169,9 @@ struct Mail {
     /// What to ask the settings keeper, and the envelope its answer comes
     /// back to this actor in.
     asks: Vec<(OutboundEnvelope, Ask)>,
+    /// What happened, for the actor that decides when to call the person
+    /// back.
+    happened: Option<(ActorHandle, Vec<Happened>)>,
 }
 
 impl Mail {
@@ -166,6 +180,13 @@ impl Mail {
     async fn send(self) {
         for (asker, answered) in self.answers {
             asker.send(answered).await;
+        }
+        if let Some((attention, happened)) = self.happened {
+            for what in happened {
+                // The program holds one conversation.
+                let conversation = None;
+                attention.send(Happening { conversation, what }).await;
+            }
         }
         for (keeper, ask) in self.asks {
             match ask {
@@ -204,6 +225,7 @@ impl LiveScreen {
                     answer,
                     words,
                 } => {
+                    self.happened.push(Happened::Answered(ticket));
                     if let Some(asker) = self.asked.remove(&ticket) {
                         let mut answered = Answered::new(ticket, answer);
                         answered.words = words;
@@ -211,6 +233,7 @@ impl LiveScreen {
                     }
                 }
                 Effect::SaidOfFile { ticket, said } => {
+                    self.happened.push(Happened::Answered(ticket));
                     if let Some(loops) = self.about_files.remove(&ticket) {
                         // It has room for one, and one is what it gets. A
                         // loop that no longer waits has left the chat.
@@ -239,7 +262,7 @@ impl LiveScreen {
     }
 
     /// As [`settle`](Self::settle), with what the change left for the
-    /// settings keeper. `own` is this actor's handle: the keeper's answers
+    /// settings keeper and for the actor that calls the person back. `own` is this actor's handle: the keeper's answers
     /// come back to it as messages.
     fn mail(&mut self, own: &ActorHandle) -> Mail {
         let answers = self.settle();
@@ -255,7 +278,17 @@ impl LiveScreen {
                 .collect(),
             None => Vec::new(),
         };
-        Mail { answers, asks }
+        let happened = std::mem::take(&mut self.happened);
+        let happened = self
+            .calling
+            .as_ref()
+            .filter(|_| !happened.is_empty())
+            .map(|(attention, _)| (attention.clone(), happened));
+        Mail {
+            answers,
+            asks,
+            happened,
+        }
     }
 
     /// Tells the loop something without waiting for it. The loop may be in
@@ -435,7 +468,10 @@ fn emptied(rows: u16) -> String {
 
 /// Puts the terminal in the mode the chat needs, and back when dropped,
 /// whichever way the chat ends.
-pub(super) struct TerminalMode;
+pub(super) struct TerminalMode {
+    /// Whether the title the terminal had is kept.
+    title_kept: bool,
+}
 
 impl TerminalMode {
     pub(super) fn enter() -> Result<Self, ActonAIError> {
@@ -443,7 +479,19 @@ impl TerminalMode {
             ActonAIError::prompt_failed(format!("the terminal could not be set up: {error}"))
         })?;
         let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
-        Ok(Self)
+        Ok(Self { title_kept: false })
+    }
+
+    /// Has the terminal say when its window gains or loses the focus, and
+    /// keeps its title when `titled`. Codes it does not know it leaves out.
+    fn call_the_person(&mut self, titled: bool) {
+        let mut out = std::io::stdout();
+        let _ = crossterm::execute!(out, crossterm::event::EnableFocusChange);
+        if titled {
+            self.title_kept = true;
+            let _ = out.write_all(KEEP_TITLE.as_bytes());
+            let _ = out.flush();
+        }
     }
 }
 
@@ -451,9 +499,15 @@ impl Drop for TerminalMode {
     fn drop(&mut self) {
         let _ = crossterm::execute!(
             std::io::stdout(),
+            crossterm::event::DisableFocusChange,
             crossterm::event::DisableBracketedPaste,
             crossterm::cursor::Show
         );
+        if self.title_kept {
+            let mut out = std::io::stdout();
+            let _ = out.write_all(RESTORE_TITLE.as_bytes());
+            let _ = out.flush();
+        }
         let _ = crossterm::terminal::disable_raw_mode();
     }
 }
@@ -502,6 +556,7 @@ pub(super) async fn run(
         agents,
         cases,
         memory,
+        notify,
     } = options;
 
     // A terminal that reports no size is taken to be the usual one.
@@ -536,6 +591,19 @@ pub(super) async fn run(
     let keeper = settings.as_ref().map(|desk| desk.keeper.clone());
     screen.model.settings = settings;
     handle_messages(&mut screen);
+    let attention = if notify {
+        let attention = Attention::start(&mut runtime).await;
+        let calling = Calling::here(workspace.as_deref());
+        attention
+            .happened(None, Happened::Presence(calling.presence()))
+            .await;
+        screen.model.calling = Some((attention.handle().clone(), calling));
+        screen.handle().subscribe::<Notice>().await;
+        screen.handle().subscribe::<StandingChanged>().await;
+        Some(attention)
+    } else {
+        None
+    };
 
     screen.handle().subscribe::<LLMStreamStart>().await;
     screen.handle().subscribe::<LLMStreamEnd>().await;
@@ -548,7 +616,14 @@ pub(super) async fn run(
     // From here the terminal belongs to the screen, and log lines written
     // to it would land in the middle of the rows it keeps.
     crate::cli::runtime::divert_logs();
-    let mode = TerminalMode::enter()?;
+    let mut mode = TerminalMode::enter()?;
+    if let Some((_, calling)) = &screen.model.calling {
+        mode.call_the_person(calling.is_titled());
+        screen
+            .model
+            .painter
+            .send_code(&calling.title(Standing::Quiet));
+    }
     let screen = screen.start().await;
     let mut commands = ShellOptions::new();
     if let Some(workspace) = workspace {
@@ -624,6 +699,9 @@ pub(super) async fn run(
     // stopped has nothing on it to take off.
     let _ = screen.ask(Close).await;
     let _ = screen.stop().await;
+    if let Some(attention) = attention {
+        let _ = attention.handle().stop().await;
+    }
     drop(mode);
     result
 }
@@ -633,6 +711,10 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         let own = actor.handle().clone();
         let model = &mut actor.model;
         model.screen.input(&ctx.message().events);
+        let events = ctx.message().events.iter();
+        model
+            .happened
+            .extend(events.filter_map(|(event, _)| said_of_the_person(event)));
         model.painter.resized(
             model.screen.width(),
             model.screen.height(),
@@ -662,17 +744,32 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         Reply::pending(mail.send())
     });
 
-    screen.mutate_on_sync::<Ready>(|actor, _ctx| {
-        actor.model.screen.ready();
-        actor.model.settle();
+    screen.mutate_on::<Ready>(|actor, _ctx| {
+        let own = actor.handle().clone();
+        let model = &mut actor.model;
+        // Work of the chat's own, such as the runs of `/again`, says that
+        // it began and not that it ended. A turn has ended before this.
+        model
+            .happened
+            .push(Happened::WorkEnded(if model.screen.work_was_stopped() {
+                WorkEnd::Stopped
+            } else {
+                WorkEnd::Finished
+            }));
+        model.screen.ready();
+        Reply::pending(model.mail(&own).send())
     });
-    screen.mutate_on_sync::<Working>(|actor, _ctx| {
+    screen.mutate_on::<Working>(|actor, _ctx| {
+        let own = actor.handle().clone();
         actor.model.screen.work_began();
-        actor.model.settle();
+        actor.model.happened.push(Happened::WorkBegan);
+        Reply::pending(actor.model.mail(&own).send())
     });
-    screen.mutate_on_sync::<TurnBegan>(|actor, _ctx| {
+    screen.mutate_on::<TurnBegan>(|actor, _ctx| {
+        let own = actor.handle().clone();
         actor.model.screen.turn_began(actor.model.clock.now());
-        actor.model.settle();
+        actor.model.happened.push(Happened::WorkBegan);
+        Reply::pending(actor.model.mail(&own).send())
     });
     screen.mutate_on::<TurnOver>(|actor, ctx| {
         let TurnOver {
@@ -699,9 +796,18 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         screen.noted(notes);
         screen.sourced(sources);
         screen.turn_over(ended, now);
-        actor.model.settle();
+        actor.model.happened.push(Happened::WorkEnded(match ended {
+            Ended::Completed => WorkEnd::Finished,
+            Ended::Failed => WorkEnd::Failed,
+            Ended::Stopped => WorkEnd::Stopped,
+        }));
+        let own = actor.handle().clone();
+        let mail = actor.model.mail(&own);
         let reply = ctx.reply_envelope();
-        Reply::pending(async move { reply.send(Settled).await })
+        Reply::pending(async move {
+            mail.send().await;
+            reply.send(Settled).await;
+        })
     });
     screen.mutate_on_sync::<Spent>(|actor, ctx| {
         let Spent { spend, plans } = ctx.message().clone();
@@ -821,13 +927,15 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
     screen.mutate_on_sync::<AwaitsCommand>(|actor, ctx| {
         actor.model.command_over = Some(ctx.message().over.clone());
     });
-    screen.mutate_on_sync::<CommandStarted>(|actor, ctx| {
+    screen.mutate_on::<CommandStarted>(|actor, ctx| {
+        let own = actor.handle().clone();
         let now = actor.model.clock.now();
         actor
             .model
             .screen
             .command_began(&ctx.message().command, now);
-        actor.model.settle();
+        actor.model.happened.push(Happened::WorkBegan);
+        Reply::pending(actor.model.mail(&own).send())
     });
     screen.mutate_on::<CommandPrinted>(|actor, ctx| {
         let printed = ctx.message().clone();
@@ -847,24 +955,31 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         let reply = ctx.reply_envelope();
         Reply::pending(async move { reply.send(shown).await })
     });
-    screen.mutate_on_sync::<CommandEnded>(|actor, ctx| {
+    screen.mutate_on::<CommandEnded>(|actor, ctx| {
+        let own = actor.handle().clone();
         let now = actor.model.clock.now();
         let ended = ctx.message();
         actor
             .model
             .screen
             .command_ended(&ended.ending, ended.shared, now);
-        actor.model.settle();
+        actor
+            .model
+            .happened
+            .push(Happened::WorkEnded(how_it_ended(&ended.ending)));
+        let mail = actor.model.mail(&own);
         // The loop waits for one command at a time, so there is room.
         if let Some(over) = actor.model.command_over.take() {
             let _ = over.try_send(ended.clone());
         }
+        Reply::pending(mail.send())
     });
 
     // A tool call is waiting for a yes. The question goes on screen and the
     // mailbox stays open: the answer is a key like any other, and the
     // asker's envelope is kept until it comes.
-    screen.mutate_on_sync::<Question>(|actor, ctx| {
+    screen.mutate_on::<Question>(|actor, ctx| {
+        let own = actor.handle().clone();
         let Question {
             ticket,
             invocation,
@@ -878,13 +993,15 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             .model
             .screen
             .asked(ticket, &invocation, actor.model.clock.now());
-        actor.model.settle();
-        watch_leash(actor.handle(), ticket, leash, actor.model.closed.clone());
+        actor.model.happened.push(Happened::Asked(ticket));
+        watch_leash(&own, ticket, leash, actor.model.closed.clone());
+        Reply::pending(actor.model.mail(&own).send())
     });
     // The model proposes a change to one of its own settings. Asked and
     // answered like a call, by the same keys, with the settings keeper
     // waiting for the answer.
-    screen.mutate_on_sync::<SettingQuestion>(|actor, ctx| {
+    screen.mutate_on::<SettingQuestion>(|actor, ctx| {
+        let own = actor.handle().clone();
         let question = ctx.message().clone();
         question::discard_terminal_input();
         actor
@@ -895,16 +1012,18 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             .model
             .screen
             .asked_setting(&question, actor.model.clock.now());
-        actor.model.settle();
+        actor.model.happened.push(Happened::Asked(question.ticket));
         watch_leash(
-            actor.handle(),
+            &own,
             question.ticket,
             question.leash,
             actor.model.closed.clone(),
         );
+        Reply::pending(actor.model.mail(&own).send())
     });
     // Asked between two turns, by the loop. No call waits meanwhile.
-    screen.mutate_on_sync::<AskAboutFile>(|actor, ctx| {
+    screen.mutate_on::<AskAboutFile>(|actor, ctx| {
+        let own = actor.handle().clone();
         let AskAboutFile { question, over } = ctx.message().clone();
         question::discard_terminal_input();
         actor.model.files_asked += 1;
@@ -916,7 +1035,8 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             .model
             .screen
             .asked_file(ticket, &question, actor.model.clock.now());
-        actor.model.settle();
+        actor.model.happened.push(Happened::Asked(ticket));
+        Reply::pending(actor.model.mail(&own).send())
     });
     screen.mutate_on::<Withdrawn>(|actor, ctx| {
         let own = actor.handle().clone();
@@ -924,6 +1044,41 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         actor.model.screen.withdrawn(ctx.message().ticket, now);
         Reply::pending(actor.model.mail(&own).send())
     });
+
+    // The person is wanted, or the chat stands differently. Neither moves
+    // the cursor or changes a row.
+    screen.mutate_on_sync::<Notice>(|actor, ctx| {
+        let model = &mut actor.model;
+        if let Some((_, calling)) = &model.calling {
+            model.painter.send_code(&calling.call(ctx.message().about));
+        }
+    });
+    screen.mutate_on_sync::<StandingChanged>(|actor, ctx| {
+        let model = &mut actor.model;
+        if let Some((_, calling)) = &model.calling {
+            let title = calling.title(ctx.message().standing);
+            model.painter.send_code(&title);
+        }
+    });
+}
+
+/// What an event from the terminal says about where the person is.
+const fn said_of_the_person(event: &Event) -> Option<Happened> {
+    match event {
+        Event::FocusGained => Some(Happened::Presence(Presence::Here)),
+        Event::FocusLost => Some(Happened::Presence(Presence::Away)),
+        Event::Key(_) | Event::Paste(_) => Some(Happened::Typed),
+        _ => None,
+    }
+}
+
+/// How a command of the person's own ended.
+const fn how_it_ended(ending: &Ending) -> WorkEnd {
+    match ending {
+        Ending::Exited(Some(0)) => WorkEnd::Finished,
+        Ending::Stopped => WorkEnd::Stopped,
+        _ => WorkEnd::Failed,
+    }
 }
 
 /// Takes a question down when the call it is about is abandoned, as a
@@ -2426,6 +2581,76 @@ mod tests {
         for c in text.chars() {
             screen.send(key(KeyCode::Char(c), at)).await;
         }
+    }
+
+    #[acton_actor(no_default)]
+    struct HearsWhatHappens {
+        heard: mpsc::UnboundedSender<Happened>,
+    }
+
+    impl Default for HearsWhatHappens {
+        fn default() -> Self {
+            Self {
+                heard: mpsc::unbounded_channel().0,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn what_happens_in_the_chat_is_told_to_whoever_calls_the_person() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let (heard, mut happened) = mpsc::unbounded_channel();
+        let mut listener = runtime.new_actor::<HearsWhatHappens>();
+        listener.model.heard = heard;
+        listener.mutate_on_sync::<Happening>(|actor, ctx| {
+            let _ = actor.model.heard.send(ctx.message().what);
+        });
+        let listener = listener.start().await;
+        let mut screen = runtime.new_actor::<LiveScreen>();
+        screen.model.calling = Some((listener, Calling::here(None)));
+        handle_messages(&mut screen);
+        let screen = screen.start().await;
+
+        screen.send(TurnBegan).await;
+        screen
+            .send(Input {
+                events: vec![(Event::FocusLost, Instant::now())],
+                cursor_row: None,
+            })
+            .await;
+        let (over, _said) = mpsc::channel(1);
+        let question = FileQuestion {
+            why: "The project has instructions.",
+            places: vec!["AGENTS.md".to_string()],
+            text: vec!["Use tabs.".to_string()],
+            whole: None,
+            answered: false,
+        };
+        screen.send(AskAboutFile { question, over }).await;
+        let asked = u64::MAX / 2 + 1;
+        screen.send(Withdrawn { ticket: asked }).await;
+        screen
+            .ask(super::tests::over(Ended::Failed))
+            .await
+            .expect("it answers");
+        screen.send(Working).await;
+        screen.send(key(KeyCode::Char('c'), Instant::now())).await;
+        screen.send(Ready).await;
+
+        for expected in [
+            Happened::WorkBegan,
+            Happened::Presence(Presence::Away),
+            Happened::Asked(asked),
+            Happened::Answered(asked),
+            Happened::WorkEnded(WorkEnd::Failed),
+            Happened::WorkBegan,
+            Happened::Typed,
+            Happened::WorkEnded(WorkEnd::Finished),
+        ] {
+            let heard = tokio::time::timeout(Duration::from_secs(20), happened.recv());
+            assert_eq!(heard.await.expect("told in time"), Some(expected));
+        }
+        runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
     #[tokio::test]

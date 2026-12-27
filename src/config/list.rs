@@ -22,6 +22,7 @@ use std::path::PathBuf;
 
 use acton_reactive::prelude::*;
 
+use super::loosening;
 use super::project_config::{is_section, looser_of, Looser};
 use super::{ActonAIConfig, NamedProviderConfig};
 use crate::safe_defaults::SANDBOX_BY_DEFAULT;
@@ -435,6 +436,17 @@ pub(crate) fn price_in(value: &toml::Value) -> Option<(f64, f64)> {
     Some((of(INPUT_PRICE)?, of(OUTPUT_PRICE)?))
 }
 
+/// A price as a person types it: input, then output.
+pub(crate) fn price_typed(input: f64, output: f64) -> String {
+    format!("{input}/{output}")
+}
+
+/// What [`price_typed`] wrote.
+pub(crate) fn price_from(typed: &str) -> Option<(f64, f64)> {
+    let (input, output) = typed.split_once('/')?;
+    Some((input.parse().ok()?, output.parse().ok()?))
+}
+
 /// A price as a list shows it.
 pub(crate) fn price_shown(input: f64, output: f64) -> String {
     format!(
@@ -595,6 +607,7 @@ enum What {
     ToolRounds,
     RecordsLimit,
     Suggestions,
+    Notify,
     DateLine,
     Releases,
 }
@@ -616,7 +629,9 @@ impl What {
     fn effective(self, set: Option<&toml::Value>) -> Option<toml::Value> {
         match (self, set) {
             (_, Some(value)) => Some(value.clone()),
-            (Self::AgentsMd | Self::Suggestions | Self::Releases, None) => Some(true.into()),
+            (Self::AgentsMd | Self::Suggestions | Self::Notify | Self::Releases, None) => {
+                Some(true.into())
+            }
             // Off for a program that embeds the library. The `acton-ai`
             // command turns it on in a chat, and says so in its own list.
             (Self::DateLine, None) => Some(false.into()),
@@ -689,7 +704,7 @@ impl What {
             Self::RecordsLimit => value
                 .and_then(count)
                 .map_or_else(|| value.map(text).unwrap_or_default(), mebibytes),
-            Self::Suggestions | Self::Releases => {
+            Self::Suggestions | Self::Notify | Self::Releases => {
                 if on == Some(false) { "off" } else { "on" }.to_string()
             }
             Self::DateLine => if on == Some(true) { "on" } else { "off" }.to_string(),
@@ -948,6 +963,10 @@ impl Facts<'_> {
             entry.shown = "set by the program".to_string();
             entry.source = SettingSource::Host;
             entry.next = None;
+        } else {
+            // Only one that goes down under a cap in dollars.
+            entry.loosens =
+                entry.value.is_some() && loosening::capped_in_dollars(self.held, &mark.name);
         }
         entry
     }
@@ -1258,6 +1277,23 @@ pub(crate) fn listed(facts: &Facts<'_>) -> Vec<SettingEntry> {
             kind: switch(
                 "each suggestion is a request of its own and counts toward spend",
                 "/case takes the check you write",
+            ),
+            when: SettingWhen::NextStart,
+            resets: true,
+        },
+        None,
+    ));
+    entries.push(facts.entry(
+        key(["cli", "notify"]),
+        Described {
+            what: What::Notify,
+            name: "notify",
+            group: SettingGroup::Chat,
+            about: "Whether a chat calls you back when you are in another window: an answer \
+                    is needed, or long work is done.",
+            kind: switch(
+                "with a notification or the bell, and a mark in the title",
+                "the chat waits quietly",
             ),
             when: SettingWhen::NextStart,
             resets: true,

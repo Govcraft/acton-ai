@@ -2123,6 +2123,15 @@ pub struct CliFileConfig {
     /// Default: true
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggestions: Option<bool>,
+
+    /// Whether the chat calls you back when you have gone to another window:
+    /// when an answer is needed, and when work that took ten seconds or more
+    /// is done. The terminal sends a notification of the system or rings,
+    /// and its title says how the chat stands.
+    ///
+    /// Default: true
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<bool>,
 }
 
 /// What the CLI does when the model asks for a tool that can change

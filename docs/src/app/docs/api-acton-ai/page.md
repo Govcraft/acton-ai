@@ -205,7 +205,7 @@ Each `SettingEntry` has:
 | `loosens` | Whether some change to it is answered with `SettingsOutcome::Held` until the person types its word. |
 | `provider` | For a setting kept under a provider, its name and whether it is the one that answers when a prompt names none. |
 
-Every provider in the configuration has its own entries: model, reasoning effort, temperature, answer limit, context window, token cap, price, and whether its key is set. A `value`, and the `value` of a choice, is what `SettingChange::set(entry.key.clone(), value)` takes as it is. A price is two amounts in dollars for a million tokens, input and output, which `SettingKind::price(input, output)` puts into one value. An entry of the kind `Price` takes that and leaves the prices for cached input as they are. Half a price, an amount below zero and one that is not a number are refused. No credential is in the list: a key is only said to be `set` or `not set`, with where it is read from as the source.
+Every provider in the configuration has its own entries: model, reasoning effort, temperature, answer limit, context window, token cap, price, and whether its key is set. A `value`, and the `value` of a choice, is what `SettingChange::set(entry.key.clone(), value)` takes as it is. A price is two amounts in dollars for a million tokens, input and output, which `SettingKind::price(input, output)` puts into one value. An entry of the kind `Price` takes that and leaves the prices for cached input as they are. While a cap in dollars counts what the provider uses, a price that goes down or is taken away is answered with `SettingsOutcome::Held` for a person and refused for a program. Half a price, an amount below zero and one that is not a number are refused. No credential is in the list: a key is only said to be `set` or `not set`, with where it is read from as the source.
 
 `AtOnce` says a running program can take the value. The caps are applied by the library: unless the program set them itself, `caps_follow_configuration()` is true, the spend cap and the token caps are listed `AtOnce`, and the cost accountant replaces its caps as soon as a change to the `[budget]` section is made. That holds for a first cap too, in a runtime that started without one. A cap counts everything since the runtime started, and what was carried into it with `spend_carried`, whenever the cap was set; tell the person so when they set their first. The warning level, `allow_unpriced` and the per-provider dollar caps follow the same way. What was spent stays counted and requests in flight keep what was set aside for them, so a cap lowered below what is spent refuses the next request with the usual budget error. `ActonAIError::cap_setting()` gives the key of the cap that refused it, and its `kind` the amounts. A program that set its caps with `Budget` raises them there. Caps set on the builder with `budget(..)` are the program's and do not follow. Neither do those of a runtime that spends on another's books or has usage tracking off. A change that would leave a budget no runtime starts with is refused: a section with no cap in it, or a cap in dollars over a provider with no prices and no cap in tokens. The prices under `[providers.NAME.pricing]` follow wherever the caps do, except one that the program set with `ActonAIBuilder::pricing(..)`. A new price counts for everything used since the start, so a price that was missing or wrong is put right for the whole run, and a first cap in dollars can follow it, or come in the same change. Say so next to the row where the person sets it; its `about` does. A finished turn's record keeps the cost it was written with, and so does what a ledger file already holds. `LimitsChanged::prices` names the provider, and `ActonAI::pricing()` gives the prices in force. The limits follow the same way: a provider's `context_window_tokens`, the `[context]` section's window and summaries keys, and the round limits under `[defaults]` are listed `AtOnce` where the runtime's limits keeper follows them, which is wherever code did not fix them on the builder. `windows_follow_configuration()`, `summaries_follow_configuration()` and `round_limits_follow_configuration()` say so, a turn that starts after the change takes the new value, and `LimitsChanged` is broadcast. A provider's reasoning effort and temperature follow as well: a changed one goes out with the provider's next request, also in a turn that has already started, and `LimitsChanged::sampling` names the provider. A value that a conversation or a prompt sets for itself still comes first. See [Changing the window while a runtime runs](/docs/conversation-management#changing-the-window-while-a-runtime-runs). Two other entries say `AtOnce`: the provider and approval. The approval desk applies approval; a program with an approval hook of its own applies it when it hears `ConfigChanged`. The provider belongs to a conversation: the `acton-ai` chat applies it itself, and another program does so with `Conversation::set_provider`. A `Host` source means the program started the runtime with that value over the file's, and gives it again at the next start, so such an entry has no `next`.
 
@@ -738,6 +738,28 @@ if let Some(next) = queue.pop() {
 - An application that starts another runtime to change the model calls `pause`, or `hand_over` once it moves the conversation. `carried` gives the queue to the new runtime, which calls `resume`.
 
 `Recall` is the way back through the messages sent before. `older` gives the one before, and `newer` leads down again, to what was being written. Call `forget` when the person changes the text. `sent_list` makes the list, with a message sent several times in a row in it once.
+
+## When to call a person back
+
+`acton_ai::attention` decides when someone who has gone to another window should hear that an answer is needed or that long work is over. The CLI's chat goes by the same rules. Start its actor once, and send it what happens in each conversation:
+
+```rust
+use acton_ai::attention::{Attention, Happened, Notice, Presence, WorkEnd};
+
+let attention = Attention::start(&mut runtime).await;
+my_window.handle().subscribe::<Notice>().await;
+
+let chat = Some(conversation_id);
+attention.happened(chat.clone(), Happened::Presence(Presence::Away)).await;
+attention.happened(chat.clone(), Happened::WorkBegan).await;
+attention.happened(chat, Happened::WorkEnded(WorkEnd::Finished)).await;
+```
+
+- It broadcasts a `Notice` when the person should be told something, once for each question and each piece of work. `about` says which: `Question`, `Finished` or `Failed`.
+- It broadcasts a `StandingChanged` when a conversation stands differently, for a mark in a list or a title.
+- Say `Presence::Here` and `Presence::Away` as the window gains and loses the focus. Without that, the person counts as away once no `Typed` has come for ten seconds.
+- Neither message holds anything a person, a model or a tool wrote. A notification can show on a locked screen, so keep it that way.
+- `Watch` has the rules without an actor, with the time given to it.
 
 ## Common patterns
 

@@ -529,6 +529,11 @@ impl Screen {
         self.working = Some(false);
     }
 
+    /// Whether the person asked for that work to stop.
+    pub(crate) fn work_was_stopped(&self) -> bool {
+        self.working == Some(true)
+    }
+
     /// The loop has something to say: the outcome of a command, or why a
     /// turn failed.
     pub(crate) fn say(&mut self, lines: Vec<Line>) {

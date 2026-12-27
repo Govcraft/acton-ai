@@ -234,6 +234,7 @@ pub(crate) fn sheet(
         book.tool_rounds(),
         book.plain(["cli", "record_chat_max_mb"], Id::RecordsLimit, "records"),
         book.plain(["cli", "suggestions"], Id::Suggestions, "suggestions"),
+        book.plain(["cli", "notify"], Id::Notify, "notify"),
         book.plain(["web_search", "latest_release"], Id::Releases, "releases"),
     ];
     if let Some(running) = running {
@@ -260,6 +261,12 @@ pub(crate) fn sheet(
         .in_file(&["budget", "provider_tokens", provider.as_str()])
         .and_then(toml::Value::as_integer)
         .and_then(|cap| u64::try_from(cap).ok());
+    let file_caps_this_one = origins
+        .in_file(&["budget", "providers", provider.as_str()])
+        .is_some();
+    let file_price = origins
+        .in_file(&["providers", provider.as_str(), "pricing"])
+        .and_then(list::price_in);
     let file_caps_a_provider = origins
         .in_file(&["budget", "providers"])
         .and_then(toml::Value::as_table)
@@ -298,6 +305,8 @@ pub(crate) fn sheet(
             sandbox_saved,
             workspace: running.map(|running| tilde(&running.workspace)),
             saved_cap: file_cap,
+            saved_price: file_price,
+            capped_here: file_caps_this_one,
             saved_token_cap: file_token_cap,
             priced: chosen.is_some_and(|provider| provider.pricing.is_some()),
             providers: running.map_or_else(Vec::new, |running| {
@@ -897,16 +906,12 @@ fn typed(value: &toml::Value) -> String {
         toml::Value::String(text) => text.clone(),
         toml::Value::Boolean(on) => if *on { "on" } else { "off" }.to_string(),
         toml::Value::Float(amount) => number(*amount),
-        toml::Value::Table(_) => {
-            list::price_in(value).map_or_else(String::new, |(input, output)| price(input, output))
-        }
+        toml::Value::Table(_) => list::price_in(value)
+            .map_or_else(String::new, |(input, output)| {
+                list::price_typed(input, output)
+            }),
         other => other.to_string(),
     }
-}
-
-/// A price as it is typed: input, then output.
-pub(crate) fn price(input: f64, output: f64) -> String {
-    format!("{input}/{output}")
 }
 
 /// A source the library names, as this list names it.
@@ -1148,6 +1153,7 @@ approval = "ask"
         assert_eq!(said(Id::ToolRounds), pair("50 a turn", "default"));
         assert_eq!(said(Id::RecordsLimit), pair("1,024 MB", "default"));
         assert_eq!(said(Id::Suggestions), pair("on", "default"));
+        assert_eq!(said(Id::Notify), pair("on", "default"));
         // The library leaves the date line off when nothing sets it; this
         // command turns it on, and the list says what the chat does.
         assert_eq!(said(Id::DateLine), pair("on", "default"));
@@ -1155,13 +1161,14 @@ approval = "ask"
 
         // `FILE` ends in its `[cli]` table.
         let set = format!(
-            "{FILE}record_chat_max_mb = 0\nsuggestions = false\n\
+            "{FILE}record_chat_max_mb = 0\nsuggestions = false\nnotify = false\n\
              [defaults]\ndate_in_prompt = false\n[web_search]\nlatest_release = false\n"
         );
         let sheet = sheet_of(&set, None);
         let said = |id| shown(&sheet, id);
         assert_eq!(said(Id::RecordsLimit), pair("no limit", "config file"));
         assert_eq!(said(Id::Suggestions), pair("off", "config file"));
+        assert_eq!(said(Id::Notify), pair("off", "config file"));
         assert_eq!(said(Id::DateLine), pair("off", "config file"));
         assert_eq!(said(Id::Releases), pair("off", "config file"));
     }

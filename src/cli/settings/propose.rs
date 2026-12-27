@@ -3,7 +3,8 @@
 use super::catalog::{approval_shown, dollars, grouped, number};
 use super::{Entry, Id, Keep, Kind, Live, Sheet, When};
 use crate::config::config_file::Edit;
-use crate::config::list::{price_shown, INPUT_PRICE, OUTPUT_PRICE};
+use crate::config::list::{price_from, price_shown, price_typed, INPUT_PRICE, OUTPUT_PRICE};
+use crate::config::loosening_words::price_down;
 use crate::config::redact::Unprinted;
 use crate::config::ApprovalMode;
 use crate::llm::ReasoningEffort;
@@ -33,6 +34,10 @@ pub(crate) struct Context {
     /// The cap the configuration file holds, which the next chat starts
     /// with. A chat that is running may still have another.
     pub(crate) saved_cap: Option<f64>,
+    /// Whether the file has a cap in dollars for the provider in use.
+    pub(crate) capped_here: bool,
+    /// The price the file gives the provider in use, input and output.
+    pub(crate) saved_price: Option<(f64, f64)>,
     /// The token cap the configuration file holds for the provider in
     /// use.
     pub(crate) saved_token_cap: Option<u64>,
@@ -414,7 +419,12 @@ impl Sheet {
             (Id::Sandbox, Some("on")) | (_, None) => vec![Edit::remove(key)],
             (Id::Sandbox, Some(_)) => vec![Edit::set(key, false)],
             (
-                Id::Summaries | Id::AgentsMd | Id::Suggestions | Id::DateLine | Id::Releases,
+                Id::Summaries
+                | Id::AgentsMd
+                | Id::Suggestions
+                | Id::Notify
+                | Id::DateLine
+                | Id::Releases,
                 Some(word),
             ) => vec![Edit::set(key, word == "on")],
             (_, Some(_)) => match wanted {
@@ -567,7 +577,7 @@ impl Sheet {
             Wanted::Word(word) => Some(word.clone()),
             Wanted::Whole(count) => Some(count.to_string()),
             Wanted::Decimal(amount) => Some(number(*amount)),
-            Wanted::Price(input, output) => Some(super::catalog::price(*input, *output)),
+            Wanted::Price(input, output) => Some(price_typed(*input, *output)),
         };
         let shown = match (entry.id, wanted) {
             (Id::Approval, Wanted::Word(word)) => word.parse::<ApprovalMode>().map_or_else(
@@ -592,7 +602,9 @@ impl Sheet {
             (Id::RecordsLimit, Wanted::Default) => {
                 crate::config::list::mebibytes(crate::config::list::DEFAULT_RECORDS_LIMIT_MB)
             }
-            (Id::Suggestions | Id::DateLine | Id::Releases, Wanted::Default) => "on".to_string(),
+            (Id::Suggestions | Id::Notify | Id::DateLine | Id::Releases, Wanted::Default) => {
+                "on".to_string()
+            }
             (Id::Effort, Wanted::Default) => "the model's own".to_string(),
             (Id::Window, Wanted::Default) => "the model's own".to_string(),
             (Id::Summaries, Wanted::Default) => "on for a known window".to_string(),
@@ -757,6 +769,15 @@ impl Sheet {
                  your environment, API keys included."
                     .to_string(),
             ],
+            (Id::Price, _) => {
+                let capped = context.saved_cap.is_some() || context.capped_here;
+                let old = context.saved_price.filter(|_| capped)?;
+                let price = value.and_then(price_from);
+                if price.is_some_and(|new| new.0 >= old.0 && new.1 >= old.1) {
+                    return None;
+                }
+                vec![price_down(&context.provider, old, price).1]
+            }
             (Id::SpendCap, None) if context.capped => {
                 vec!["Nothing will stop a run on what it has spent.".to_string()]
             }
@@ -1487,7 +1508,7 @@ total_usd = 5.0
                 .unwrap_or_else(|refusal| panic!("{typed}: {}", refusal.said()));
             assert_eq!(priced.to, "$3.00 in, $15.00 out per million tokens");
             assert_eq!(priced.live, Some(Live::Caps));
-            assert_eq!(priced.loosens, None);
+            assert_eq!(priced.loosens, None, "no cap counts with it");
             let said = priced.comes_first.expect("it says what it counts");
             assert!(said.contains("since you last opened it"), "{said}");
         }
@@ -1499,7 +1520,18 @@ total_usd = 5.0
             assert!(refusal.contains("input and then output"), "{refusal}");
         }
 
-        // Under a cap in dollars the price has to stay.
+        // Under a cap in dollars a lower price waits for its word, in the
+        // chat as from the shell, and is not saved unless that is asked.
+        let capped = sheet_of(PRICED, Some(&running));
+        assert_eq!(capped.keeps("price", "0/2"), Keep::ThisChat);
+        let lower = capped.propose("price", "0/2", Keep::Saved).expect("fits");
+        let loosens = lower.loosens.expect("it loosens");
+        assert_eq!(loosens.word, "0/2");
+        assert!(loosens.means[0].contains("counts for less"), "{loosens:?}");
+        let higher = capped.propose("price", "1/3", Keep::Saved).expect("fits");
+        assert_eq!(higher.loosens, None);
+
+        // And it has to stay.
         let refusal = sheet_of(PRICED, Some(&running))
             .propose("price", "none", Keep::Saved)
             .expect_err("the cap needs it")
