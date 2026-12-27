@@ -872,6 +872,25 @@ mod tests {
         let prepared = place.files.ask(again(old.attached())).await;
         assert_eq!(prepared.expect("a message").content.images().count(), 3);
 
+        // A picture from elsewhere has the name of one of the project's.
+        write(
+            place.dir.path(),
+            "my plan.png",
+            &[&PNG[..], b"else"].concat(),
+        );
+        let elsewhere = Attached::file(place.dir.path().join("my plan.png"));
+        let message = PrepareMessage::new(text).attach(elsewhere);
+        let sent = place.files.ask(message).await.expect("a message").content;
+        let attached = Asked::from(&sent).attached();
+        assert_eq!(attached.len(), 1);
+        assert_eq!(sent.images().next(), attached.first());
+        let prepared = place.files.ask(again(attached)).await;
+        assert_eq!(prepared.expect("a message").content, sent);
+        // Naming the project's twice makes it no second picture.
+        let twice = Asked::new(format!("{text} {text}"));
+        let twice = twice.with_images(sent.images().cloned().collect::<Vec<_>>());
+        assert_eq!(twice.attached().len(), 1);
+
         let broken = Attached::Image(Image::from_base64("image/tiff", "AAAA"));
         assert_eq!(broken.read(), Err(WhyLeftOut::NotAPicture));
         assert_eq!(broken.shown(), "copied picture");

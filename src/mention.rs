@@ -61,7 +61,7 @@ pub use files::{
     StopFinding,
 };
 pub use picker::{Looking, Pick, Picker, Put};
-pub(crate) use pictures::is_named_in;
+pub(crate) use pictures::attached_of;
 pub use pictures::{Attached, LeftOut, WhyLeftOut, MAX_PICTURE_BYTES};
 pub use rank::{FileMatch, MatchKind};
 pub use text::{mention_at, mention_of, Mention};

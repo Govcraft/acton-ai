@@ -165,10 +165,24 @@ pub(super) fn looks_like_a_picture(path: &Path) -> bool {
         .is_some_and(|ending| ENDINGS.iter().any(|one| ending.eq_ignore_ascii_case(one)))
 }
 
-/// Whether `text` names this picture, going by what [`prepare`] called it.
-pub(crate) fn is_named_in(text: &str, image: &Image) -> bool {
-    let called = |name: &String| image.name.as_ref() == Some(&shown(name));
-    mentioned(text).iter().flatten().any(called)
+/// Those of a message's `images` that its `text` does not name.
+///
+/// [`prepare`] puts the attached ones first and reads a named file once. So
+/// each name in the text stands for the last image that is called so, and an
+/// attached one of the same name is another picture.
+pub(crate) fn attached_of(text: &str, images: &[Image]) -> Vec<Image> {
+    let mut named = HashSet::new();
+    for readings in mentioned(text) {
+        let last = readings.iter().find_map(|name| {
+            let name = shown(name);
+            let called = |image: &Image| image.name.as_ref() == Some(&name);
+            images.iter().rposition(called)
+        });
+        named.extend(last);
+    }
+    let attached = images.iter().enumerate();
+    let attached = attached.filter(|(at, _)| !named.contains(at));
+    attached.map(|(_, image)| image.clone()).collect()
 }
 
 /// The `attached` pictures, those `text` names, then the text as it is, and

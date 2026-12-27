@@ -161,7 +161,9 @@ impl Question {
     /// puts these beside the text and sends each as
     /// [`Attached::Image`](crate::mention::Attached::Image). The others are
     /// read again by their names. One that can't be told from a pasted one,
-    /// as it has no name, is here too, so that none is lost.
+    /// as it has no name, is here too, so that none is lost. The other way
+    /// round can't be seen: when a named file could not be read, a pasted
+    /// one that is called the same is taken for it.
     ///
     /// ```
     /// use acton_ai::messages::Image;
@@ -174,9 +176,7 @@ impl Question {
     /// ```
     #[must_use]
     pub fn attached(&self) -> Vec<Image> {
-        let named = |image: &&Image| crate::mention::is_named_in(&self.text, image);
-        let attached = self.images.iter().filter(|image| !named(image));
-        attached.cloned().collect()
+        crate::mention::attached_of(&self.text, &self.images)
     }
 
     /// The question as a message holds it: the images, then the words. A
