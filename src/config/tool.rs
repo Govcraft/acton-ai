@@ -2196,7 +2196,7 @@ mod tests {
         // The refusal was not the person's no, so this one is put to them.
         let long = "x".repeat(REASON_MAX_CHARS);
         assert_eq!(
-            propose(&long).await.unwrap(),
+            propose(&long).await.unwrap()["answer"],
             Proposed::declined(None).answer
         );
         assert_eq!(hears.recv().await.unwrap(), long);
