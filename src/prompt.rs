@@ -2060,15 +2060,22 @@ impl PromptBuilder {
         // date, that is done to the message and not to what the caller
         // wrote. The same tools give the same text on every turn.
         let system_prompt = system_prompt.map(|system| {
+            let permitted = |name: &str| {
+                policy
+                    .as_ref()
+                    .is_none_or(|policy| policy.permits_name(name))
+            };
             let offered = tools
                 .iter()
-                .map(|tool| tool.definition.name.as_str())
-                .filter(|name| {
-                    policy
-                        .as_ref()
-                        .is_none_or(|policy| policy.permits_name(name))
-                });
-            let offered = crate::conversation::DefaultPromptTools::offered(offered);
+                .map(|tool| &tool.definition)
+                .filter(|tool| permitted(&tool.name));
+            let named = offered.clone().map(|tool| tool.name.as_str());
+            let offered = crate::conversation::DefaultPromptTools {
+                propose_settings: offered
+                    .into_iter()
+                    .any(crate::config::tool::may_propose_with),
+                ..crate::conversation::DefaultPromptTools::offered(named)
+            };
             crate::conversation::fit_to_tools(&system, offered).into_owned()
         });
         let mut messages = Vec::new();

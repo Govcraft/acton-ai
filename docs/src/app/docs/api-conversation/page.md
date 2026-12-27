@@ -24,7 +24,7 @@ A request is never told about a tool it is not offered. When a system prompt hol
 pub fn default_system_prompt(tools: DefaultPromptTools) -> String
 ```
 
-The default prompt for a given set of offered tools. `DefaultPromptTools::all()` gives `DEFAULT_SYSTEM_PROMPT`; `DefaultPromptTools::offered(names)` reads the three flags off a list of tool names.
+The default prompt for a given set of offered tools. `DefaultPromptTools::all()` gives `DEFAULT_SYSTEM_PROMPT`; `DefaultPromptTools::offered(names)` reads the three flags off a list of tool names. `propose_settings` is a flag of its own: it adds the rule that a wish to work differently from now on goes through the settings tool. A request that offers that tool with proposals is sent the rule; the constant is without it.
 
 ---
 

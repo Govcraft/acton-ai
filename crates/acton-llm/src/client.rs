@@ -508,6 +508,18 @@ pub trait LLMClient: Send + Sync + std::fmt::Debug {
         Ok(self.model_limits().await.map(WindowSettlement::fixed))
     }
 
+    /// Asks the server what its model does when a request names no reasoning
+    /// effort, for a server that says so only when asked again.
+    ///
+    /// [`settle_window`](Self::settle_window) carries the answer where it
+    /// comes with the size of the window. This one may take several
+    /// requests, so a program asks beside its other work and goes on without
+    /// the answer. It never runs the model and sends nothing of a person's.
+    /// `None`, which is the default, when the server does not say.
+    async fn model_thinking(&self) -> Option<ThinkingDefault> {
+        None
+    }
+
     /// Asks the service which models it has, for a person to choose from.
     ///
     /// `None` means that the client can't say, which is the default. A

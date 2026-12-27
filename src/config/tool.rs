@@ -34,7 +34,7 @@
 //! - The person agreed to go from one value to another. When the setting
 //!   is no longer at the value they were shown, the change is not made.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -57,7 +57,7 @@ use crate::conversation::ConversationBuilder;
 use crate::error::ActonAIError;
 use crate::facade::roster::RosterView;
 use crate::facade::ActonAI;
-use crate::llm::ReasoningEffort;
+use crate::llm::{AskThinking, ReasoningEffort, ThinkingDefault, ThinkingLearned};
 use crate::messages::ToolDefinition;
 use crate::providers::ProviderLocation;
 use crate::secrets::SecretSource;
@@ -736,6 +736,7 @@ impl SettingsTool {
             may: may.clone(),
             local,
             roster: Some(self.runtime.inner.roster.clone()),
+            shown: HashMap::new(),
             on: ConversationOn::provider(self.runtime.default_provider_name()),
             words: self.words,
             how: self.how,
@@ -748,6 +749,10 @@ impl SettingsTool {
             stopping: watch::Sender::new(()),
         };
         handlers(&mut builder);
+        builder.after_start(|actor| {
+            let me = actor.handle().clone();
+            Reply::pending(async move { me.send(LearnThinking).await })
+        });
         StartedSettingsTool {
             proposals: builder.start().await,
             may,
@@ -937,6 +942,12 @@ impl StartedSettingsTool {
 /// with a promise and no call until the text began with when to propose and
 /// the schema said what each setting does and takes. This wording was
 /// chosen by trying four with a live model: a change to it needs a new try.
+/// Whether `tool` is the settings tool, offered so that a model can propose
+/// a change with it.
+pub(crate) fn may_propose_with(tool: &ToolDefinition) -> bool {
+    tool.name == SETTINGS_TOOL && tool.input_schema["properties"].get("propose").is_some()
+}
+
 fn definition(may: &[Proposable], app: Option<&str>) -> ToolDefinition {
     let whose = app.map_or_else(
         || "this application's own settings".to_string(),
@@ -1152,6 +1163,10 @@ impl Request for Read {
     type Response = Told;
 }
 
+/// The actor is there, and can ask what the first provider's model does.
+#[acton_message]
+struct LearnThinking;
+
 /// The settings as the model reads them.
 #[acton_message]
 struct Told(Value);
@@ -1217,6 +1232,9 @@ struct SettingProposals {
     local: HashSet<String>,
     /// The providers that run, for what their servers say of their models.
     roster: Option<RosterView>,
+    /// What the servers of local providers showed when asked for it alone,
+    /// and how often each was asked.
+    shown: HashMap<String, (u8, Option<ThinkingDefault>)>,
     /// The provider the conversation is on, and what it holds itself.
     on: ConversationOn,
     words: Words,
@@ -1337,8 +1355,10 @@ impl SettingProposals {
             return Err(Unjudged::Say(why.to_string()));
         }
         if setting == Proposable::Effort {
-            self.check_effort(&value, value_now.is_some())
-                .map_err(Unjudged::Say)?;
+            let now = value_now
+                .as_ref()
+                .and_then(|now| now.clone().try_into().ok());
+            self.check_effort(&value, now).map_err(Unjudged::Say)?;
         }
         Ok(Judged {
             setting,
@@ -1359,9 +1379,22 @@ impl SettingProposals {
         })
     }
 
+    /// What the server of the conversation's provider says its model does
+    /// unasked.
+    fn thinking(&self) -> Option<ThinkingDefault> {
+        let name = &self.on.provider;
+        let told = self.roster.as_ref().and_then(|roster| roster.get(name));
+        told.and_then(|running| running.facts.thinking.clone())
+            .or_else(|| self.shown.get(name)?.1.clone())
+    }
+
     /// Whether another effort would do what the model means by it. The
     /// error is what the model is told.
-    fn check_effort(&self, value: &toml::Value, is_set: bool) -> Result<(), String> {
+    fn check_effort(
+        &self,
+        value: &toml::Value,
+        now: Option<ReasoningEffort>,
+    ) -> Result<(), String> {
         let running = self
             .roster
             .as_ref()
@@ -1370,10 +1403,11 @@ impl SettingProposals {
         else {
             return Ok(());
         };
+        let thinking = self.thinking();
         let known = effort_proposal::Thinking {
             levels: &running.facts.reasoning_efforts,
-            default: running.facts.thinking,
-            is_set,
+            default: thinking.as_ref(),
+            now,
         };
         effort_proposal::check(asked, known).map_err(|unhelpful| {
             let mut told = format!("{} Nothing changed.", unhelpful.why);
@@ -1417,10 +1451,7 @@ impl SettingProposals {
             map.insert("value".to_string(), json!(shown));
             map.insert("from".to_string(), json!("this conversation"));
         } else if entry.name == EFFORT_ROW && entry.value.is_none() {
-            let roster = self.roster.as_ref();
-            let default = roster
-                .and_then(|roster| roster.get(&self.on.provider))
-                .and_then(|running| running.facts.thinking?.unset);
+            let default = self.thinking().and_then(|thinking| thinking.unset);
             if let (Value::Object(map), Some(unset)) = (&mut told, default) {
                 map.insert(
                     "when_not_set".to_string(),
@@ -1533,6 +1564,31 @@ fn row(entry: &SettingEntry) -> Value {
 }
 
 type Proposals = ManagedActor<Started, SettingProposals>;
+
+/// How often a server that did not say what its model does unasked is asked
+/// for it: it may be loading the model, and may be one that never says.
+const THINKING_ASKED: u8 = 3;
+
+/// Asks the server of the conversation's provider what its model does
+/// unasked, when nothing is known of it. Nobody waits for the answer. Only
+/// a server on this machine or the person's own network is asked.
+fn learn_thinking(actor: &mut Proposals) -> Step {
+    let name = actor.model.on.provider.clone();
+    if !actor.model.local.contains(&name) || actor.model.thinking().is_some() {
+        return Reply::ready();
+    }
+    let roster = actor.model.roster.as_ref();
+    let Some(running) = roster.and_then(|roster| roster.get(&name)) else {
+        return Reply::ready();
+    };
+    let asked = &mut actor.model.shown.entry(name.clone()).or_default().0;
+    if *asked == THINKING_ASKED {
+        return Reply::ready();
+    }
+    *asked += 1;
+    let ask = envelope_to(actor, &running.handle);
+    Reply::pending(async move { ask.send(AskThinking { name }).await })
+}
 
 /// What a handler has left to send once the actor's state is settled.
 type Step = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -1823,11 +1879,18 @@ fn handlers(builder: &mut ManagedActor<Idle, SettingProposals>) {
             taken_down.await;
         })
     });
-    builder.mutate_on_sync::<PersonSpoke>(|actor, _| {
+    builder.mutate_on::<PersonSpoke>(|actor, _| {
         actor.model.declined.clear();
+        learn_thinking(actor)
     });
-    builder.mutate_on_sync::<ConversationOn>(|actor, ctx| {
+    builder.mutate_on::<ConversationOn>(|actor, ctx| {
         actor.model.on = ctx.message().clone();
+        learn_thinking(actor)
+    });
+    builder.mutate_on::<LearnThinking>(|actor, _| learn_thinking(actor));
+    builder.mutate_on_sync::<ThinkingLearned>(|actor, ctx| {
+        let ThinkingLearned { name, thinking } = ctx.message().clone();
+        actor.model.shown.entry(name).or_default().1 = thinking;
     });
 
     builder.before_stop(|actor| {

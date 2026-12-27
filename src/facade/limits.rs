@@ -857,7 +857,7 @@ fn sized(
     };
     let outcome = outcome.map(|notices| Sized {
         notices,
-        thinking: answer.as_ref().and_then(|answer| answer.thinking),
+        thinking: answer.as_ref().and_then(|answer| answer.thinking.clone()),
         efforts: answer.and_then(|answer| answer.reasoning_efforts),
     });
     Reply::pending(async move {

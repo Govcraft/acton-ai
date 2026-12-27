@@ -27,9 +27,9 @@ pub(crate) struct Thinking<'a> {
     /// The levels it is offered, least first.
     pub(crate) levels: &'a [ReasoningEffort],
     /// What its server says it does when no effort is named.
-    pub(crate) default: Option<ThinkingDefault>,
-    /// Whether an effort is set now.
-    pub(crate) is_set: bool,
+    pub(crate) default: Option<&'a ThinkingDefault>,
+    /// The effort that is set now.
+    pub(crate) now: Option<ReasoningEffort>,
 }
 
 /// Why a proposal is not put to the person.
@@ -45,56 +45,96 @@ pub(crate) struct Unhelpful {
 /// Whether `asked` would do what a model means by proposing it, as far as
 /// that is known.
 pub(crate) fn check(asked: ReasoningEffort, thinking: Thinking<'_>) -> Result<(), Unhelpful> {
-    let because = |why: String| Unhelpful {
-        why,
-        least_already: false,
+    let because = |why: String| {
+        Err(Unhelpful {
+            why,
+            least_already: false,
+        })
     };
-    let default = thinking.default;
-    if asked == Off && default.is_some_and(|default| !default.can_turn_off) {
-        return Err(because(
-            "This model always thinks, so `none` does nothing for it.".to_string(),
-        ));
-    }
-    if thinking.is_set {
-        return Ok(());
-    }
+    let nothing_quicker = |why: String| {
+        Err(Unhelpful {
+            why,
+            least_already: true,
+        })
+    };
     let few = matches!(asked, Minimal | Low);
-    match default.and_then(|default| default.unset) {
-        Some(Unset::Off) if asked == Off => Err(Unhelpful {
-            why: "No effort is set, and this model then does not think, so `none` changes \
-                  nothing."
-                .to_string(),
-            least_already: true,
-        }),
-        Some(Unset::Off) if few => Err(Unhelpful {
-            why: format!(
-                "No effort is set, and this model then does not think. `{asked}` would make it \
-                 think, which is slower. For deeper answers propose `medium` or higher."
-            ),
-            least_already: true,
-        }),
-        Some(Unset::On) if asked != Off => Err(because(format!(
-            "No effort is set, and this model then thinks. Its server knows only on and off, so \
-             `{asked}` changes nothing.{}",
-            if default.is_some_and(|default| default.can_turn_off) {
-                " For quicker answers propose `none`."
-            } else {
-                ""
-            }
-        ))),
-        Some(Unset::At(level)) if asked == level => Err(because(format!(
-            "No effort is set, and this model then thinks at `{level}` already."
-        ))),
-        Some(_) => Ok(()),
+    let Some(default) = thinking.default else {
+        let least = thinking.levels.first().copied().unwrap_or(Off);
         // A model whose least level is this one thinks whatever is asked,
         // and no level is quicker.
-        None if few && thinking.levels.first() != Some(&asked) => Err(because(format!(
+        if thinking.now.is_some() || !few || asked == least {
+            return Ok(());
+        }
+        return because(format!(
             "No effort is set, and it is not known whether this model then thinks, so `{asked}` \
-             could make it slower. For quicker answers propose `{}`, for deeper ones `medium` or \
-             higher.",
-            thinking.levels.first().copied().unwrap_or(Off)
-        ))),
-        None => Ok(()),
+             could make it slower. For quicker answers propose `{least}`, for deeper ones \
+             `medium` or higher."
+        ));
+    };
+    let groups = default.alike.as_ref().map(Vec::len);
+    if groups == Some(0) {
+        return nothing_quicker(format!(
+            "An effort does nothing for this model, so `{asked}` changes nothing."
+        ));
+    }
+    if asked == Off && !default.can_turn_off {
+        return because("This model always thinks, so `none` does nothing for it.".to_string());
+    }
+    let only_on_or_off = groups == Some(1);
+    if let Some(now) = thinking.now {
+        if !default.same(now, asked) {
+            return Ok(());
+        }
+        return because(if only_on_or_off {
+            format!(
+                "This model only thinks or does not, and at `{now}` it thinks, so `{asked}` \
+                 changes nothing.{}",
+                quicker(default)
+            )
+        } else {
+            format!("For this model `{asked}` is the same as `{now}`, which is set.")
+        });
+    }
+    match default.unset {
+        Some(Unset::Off) if asked == Off => nothing_quicker(
+            "No effort is set, and this model then does not think, so `none` changes nothing."
+                .to_string(),
+        ),
+        Some(Unset::Off) if few => nothing_quicker(format!(
+            "No effort is set, and this model then does not think. `{asked}` would make it \
+             think, which is slower. {}",
+            if only_on_or_off {
+                "It only thinks or does not, so for deeper answers propose `high`."
+            } else {
+                "For deeper answers propose `medium` or higher."
+            }
+        )),
+        Some(Unset::On) if asked != Off => because(format!(
+            "No effort is set, and this model then thinks. It only thinks or does not, so \
+             `{asked}` changes nothing.{}",
+            quicker(default)
+        )),
+        Some(Unset::At(level)) if default.same(level, asked) => because(format!(
+            "No effort is set, and this model then does what `{asked}` does."
+        )),
+        Some(_) => Ok(()),
+        // The server says something, but not this.
+        None => check(
+            asked,
+            Thinking {
+                default: None,
+                ..thinking
+            },
+        ),
+    }
+}
+
+/// What to propose to a model that thinks, for quicker answers.
+fn quicker(default: &ThinkingDefault) -> &'static str {
+    if default.can_turn_off {
+        " For quicker answers propose `none`."
+    } else {
+        ""
     }
 }
 
@@ -102,87 +142,81 @@ pub(crate) fn check(asked: ReasoningEffort, thinking: Thinking<'_>) -> Result<()
 mod tests {
     use super::*;
     use crate::llm::ReasoningEffort::{High, Max, Medium, XHigh};
+    use serde_json::json;
 
-    /// Which of the levels may be proposed while no effort is set.
-    fn open(unset: Option<Unset>, can_turn_off: bool) -> Vec<ReasoningEffort> {
-        let mut default = ollama(json(&[]));
-        default.unset = unset;
-        default.can_turn_off = can_turn_off;
-        ReasoningEffort::ALL
-            .into_iter()
-            .filter(|asked| check(*asked, unset_with(Some(default))).is_ok())
-            .collect()
-    }
-
-    fn json(values: &[bool]) -> serde_json::Value {
-        serde_json::json!({"thinking": {"values": values, "default": true}})
-    }
-
-    fn ollama(shown: serde_json::Value) -> ThinkingDefault {
+    /// What a server says that names these values and this default.
+    fn server(values: serde_json::Value, default: serde_json::Value) -> ThinkingDefault {
+        let shown = json!({"thinking": {"values": values, "default": default}});
         acton_llm::thinking_from_ollama_show(&shown).expect("said")
     }
 
-    fn unset_with(default: Option<ThinkingDefault>) -> Thinking<'static> {
-        Thinking {
-            levels: &ReasoningEffort::ALL,
+    /// Which of the levels may be proposed, with `now` set.
+    fn open(
+        levels: &[ReasoningEffort],
+        default: Option<&ThinkingDefault>,
+        now: Option<ReasoningEffort>,
+    ) -> Vec<ReasoningEffort> {
+        let known = Thinking {
+            levels,
             default,
-            is_set: false,
-        }
+            now,
+        };
+        let fits = |asked: &ReasoningEffort| check(*asked, known).is_ok();
+        levels.iter().copied().filter(fits).collect()
     }
+
+    const ALL: [ReasoningEffort; 7] = ReasoningEffort::ALL;
 
     #[test]
     fn a_model_that_does_not_think_unasked_is_never_made_to_for_speed() {
-        assert_eq!(open(Some(Unset::Off), true), [Medium, High, XHigh, Max]);
-        let said = check(
-            Minimal,
-            unset_with(Some(ollama(serde_json::json!(
-                {"thinking": {"values": [false, true], "default": false}}
-            )))),
-        )
-        .expect_err("slower");
+        let off = server(json!([false, true]), json!(false));
+        assert_eq!(open(&ALL, Some(&off), None), [Medium, High, XHigh, Max]);
+        let known = Thinking {
+            levels: &ALL,
+            default: Some(&off),
+            now: None,
+        };
+        let said = check(Minimal, known).expect_err("slower");
         assert!(said.least_already, "{said:?}");
         assert!(said.why.contains("slower"), "{said:?}");
     }
 
     #[test]
     fn what_a_model_does_already_is_not_proposed() {
-        assert_eq!(open(Some(Unset::On), true), [Off]);
-        assert!(open(Some(Unset::On), false).is_empty());
+        let on = server(json!([false, true]), json!(true));
+        assert_eq!(open(&ALL, Some(&on), None), [Off]);
+        let always = server(json!([true]), json!(true));
+        assert!(open(&ALL, Some(&always), None).is_empty());
+
+        let high = server(json!([false, "low", "medium", "high"]), json!("high"));
         let but_high = [Off, Minimal, Low, Medium, XHigh, Max];
-        assert_eq!(open(Some(Unset::At(High)), true), but_high);
-        assert_eq!(open(Some(Unset::At(High)), false), but_high[1..]);
+        assert_eq!(open(&ALL, Some(&high), None), but_high);
+        let no_off = server(json!(["low", "medium", "high"]), json!("high"));
+        assert_eq!(open(&ALL, Some(&no_off), None), but_high[1..]);
+        // An effort that does nothing is worth nobody's time.
+        let deaf = acton_llm::thinking_from_prompts(|_| Some(String::new()));
+        assert!(open(&ALL, deaf.as_ref(), None).is_empty());
+        assert!(open(&ALL, deaf.as_ref(), Some(High)).is_empty());
     }
 
     #[test]
     fn where_nothing_is_known_only_none_is_quicker() {
-        let taken = |levels: &'static [ReasoningEffort]| -> Vec<ReasoningEffort> {
-            let known = Thinking {
-                levels,
-                default: None,
-                is_set: false,
-            };
-            let fits = |asked: &ReasoningEffort| check(*asked, known).is_ok();
-            levels.iter().copied().filter(fits).collect()
-        };
-        assert_eq!(
-            taken(&ReasoningEffort::ALL),
-            [Off, Medium, High, XHigh, Max]
-        );
+        let taken = |levels: &[ReasoningEffort]| open(levels, None, None);
+        assert_eq!(taken(&ALL), [Off, Medium, High, XHigh, Max]);
         // It cannot stop thinking, so its least level is the quickest.
         assert_eq!(taken(&[Low, Medium, High]), [Low, Medium, High]);
         assert_eq!(taken(&[Minimal, Low, Medium]), [Minimal, Medium]);
+        // On, at a level the server does not name, is as good as unknown.
+        let some = server(json!([false, "low", "high"]), json!(true));
+        assert_eq!(open(&ALL, Some(&some), None), taken(&ALL));
     }
 
     #[test]
-    fn a_level_that_is_set_may_go_either_way() {
-        for default in [None, Some(ollama(json(&[false, true])))] {
-            let known = Thinking {
-                is_set: true,
-                ..unset_with(default)
-            };
-            for asked in ReasoningEffort::ALL {
-                assert_eq!(check(asked, known), Ok(()));
-            }
-        }
+    fn from_a_level_that_is_set_it_may_go_either_way() {
+        assert_eq!(open(&ALL, None, Some(High)), ALL);
+        // Unless there is only on and off.
+        let off = server(json!([false, true]), json!(false));
+        assert_eq!(open(&ALL, Some(&off), Some(High)), [Off]);
+        assert_eq!(open(&ALL, Some(&off), Some(Off)), ALL[1..]);
     }
 }

@@ -4,7 +4,9 @@
 //! rate limiting, retry logic, and streaming support.
 
 use crate::facade::listing::{AskService, ServiceAnswered, Unanswered};
-use crate::llm::describe::{DescribeModel, HoldWindow, ModelDescription, TakeSampling};
+use crate::llm::describe::{
+    AskThinking, DescribeModel, HoldWindow, ModelDescription, TakeSampling, ThinkingLearned,
+};
 use crate::llm::failover::{CheckHealth, FailoverEvent, ProviderHealth};
 use crate::llm::pacer::{
     AskPermit, ModelGone, PermitBack, PermitId, PermitSaid, SentAnyway, SentBefore, Wait,
@@ -21,7 +23,7 @@ use crate::types::CorrelationId;
 use acton_llm::breaker::{next_state, phase, BreakerPhase, BreakerState};
 use acton_llm::{
     build_client, ClientRequest, LLMClient, LLMError, LLMStreamEvent, ProviderConfig,
-    SamplingParams, WindowSettlement,
+    SamplingParams, ThinkingDefault, WindowSettlement,
 };
 use acton_llm::{ReasoningEffort, ReasoningField};
 use acton_reactive::prelude::*;
@@ -193,6 +195,15 @@ struct WindowSettled {
     fallback_window: Option<usize>,
     /// The answer for whoever asked.
     description: ModelDescription,
+    /// Where the answer goes.
+    reply_to: OutboundEnvelope,
+}
+
+/// Internal message carrying what an [`AskThinking`] question found, from
+/// the task that asked the server back to the provider, which keeps it.
+#[acton_message]
+struct ThinkingFound {
+    answer: ThinkingLearned,
     /// Where the answer goes.
     reply_to: OutboundEnvelope,
 }
@@ -384,6 +395,8 @@ pub struct LLMProvider {
     request_efforts: Option<Vec<ReasoningEffort>>,
     /// The same for the fallback model.
     fallback_request_efforts: Option<Vec<ReasoningEffort>>,
+    /// What the server showed its model to do with no effort named.
+    thinking: Option<ThinkingDefault>,
     /// This provider's circuit breaker.
     ///
     /// State per actor, never a shared registry behind a lock: the actor that
@@ -1220,6 +1233,37 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                 })
                 .await;
         });
+    });
+
+    // What its model does unasked. On the tracker as well, for it takes
+    // several requests, and nobody waits for it.
+    builder.mutate_on::<AskThinking>(|actor, envelope| {
+        let name = envelope.message().name.clone();
+        let reply_to = envelope.reply_envelope();
+        let known = actor.model.thinking.clone();
+        let client = actor.model.client.clone();
+        if let (None, Some(client)) = (&known, client) {
+            let provider = actor.handle().clone();
+            actor.handle().tracker().spawn(async move {
+                let asked = std::panic::AssertUnwindSafe(client.model_thinking());
+                // A client that panics while asking is one that does not say.
+                let thinking = asked.catch_unwind().await.unwrap_or_default();
+                let answer = ThinkingLearned { name, thinking };
+                provider.send(ThinkingFound { answer, reply_to }).await;
+            });
+            return Reply::ready();
+        }
+        let answer = ThinkingLearned {
+            name,
+            thinking: known,
+        };
+        Reply::pending(async move { reply_to.send(answer).await })
+    });
+
+    builder.mutate_on::<ThinkingFound>(|actor, envelope| {
+        let ThinkingFound { answer, reply_to } = envelope.message().clone();
+        actor.model.thinking = answer.thinking.clone();
+        Reply::pending(async move { reply_to.send(answer).await })
     });
 
     // Which models its service has. On the tracker, as the question about

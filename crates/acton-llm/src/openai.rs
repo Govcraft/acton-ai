@@ -6,7 +6,7 @@
 use crate::client::{
     ClientRequest, LLMClient, LLMClientResponse, LLMEventStream, LLMStreamEvent, WindowSettlement,
 };
-use crate::config::{ProviderConfig, ReasoningField};
+use crate::config::{ProviderConfig, ReasoningEffort, ReasoningField};
 use crate::content::{Content, ContentPart, Image, ImageDetail};
 use crate::error::LLMError;
 use crate::limits::{self, ModelLimits};
@@ -803,7 +803,10 @@ impl OpenAIClient {
         {
             return Some(Described { limits, thinking });
         }
-        let sized = |limits| Described { limits, thinking };
+        let sized = |limits| Described {
+            limits,
+            thinking: thinking.clone(),
+        };
 
         let root = limits::server_root(&self.base_url);
         let (props, running, lm_studio) = futures::join!(
@@ -840,6 +843,54 @@ impl OpenAIClient {
             Some(found) => Some(sized(found)),
             None => self.ollama_limits_once_loaded(root).await.map(sized),
         }
+    }
+
+    /// Compares the prompts llama.cpp renders for each effort.
+    ///
+    /// Its `/apply-template` lays out a request as the model would get it
+    /// and runs nothing. Only a server whose `/props` are llama.cpp's is
+    /// asked, with a message made up here.
+    async fn rendered_thinking(&self) -> Option<crate::ThinkingDefault> {
+        if limits::host_of(&self.base_url).is_some_and(|host| limits::is_openai_host(&host)) {
+            return None;
+        }
+        let root = limits::server_root(&self.base_url);
+        let props = self
+            .client
+            .get(format!("{root}/props"))
+            .query(&[("model", &self.model)]);
+        let props = self.fetch_json(props, limits::PROBE_TIMEOUT).await?;
+        if !(props["default_generation_settings"].is_object() && props["chat_template"].is_string())
+        {
+            return None;
+        }
+        let mut prompts = Vec::new();
+        for effort in std::iter::once(None).chain(ReasoningEffort::ALL.map(Some)) {
+            let mut body = serde_json::json!({
+                "model": self.model,
+                "messages": [{"role": "user", "content": "Hello."}],
+            });
+            if let Some(effort) = effort {
+                body["reasoning_effort"] = serde_json::json!(effort);
+            }
+            let ask = self
+                .client
+                .post(format!("{root}/apply-template"))
+                .json(&body);
+            let answer = self
+                .reach(ask, limits::PROBE_TIMEOUT)
+                .await
+                // One question without an answer leaves nothing to compare.
+                .ok()?;
+            let prompt = answer.and_then(|answer| answer["prompt"].as_str().map(str::to_string));
+            prompts.push((effort, prompt));
+        }
+        crate::thinking_from_prompts(|asked| {
+            prompts
+                .iter()
+                .find(|(effort, _)| *effort == asked)
+                .and_then(|(_, prompt)| prompt.clone())
+        })
     }
 
     /// Learns the window of an Ollama model that is not running yet.
@@ -1507,6 +1558,10 @@ impl LLMClient for OpenAIClient {
             thinking: described.thinking,
             ..WindowSettlement::fixed(described.limits)
         }))
+    }
+
+    async fn model_thinking(&self) -> Option<crate::ThinkingDefault> {
+        self.rendered_thinking().await
     }
 
     async fn available_models(&self) -> Result<Option<Vec<ListedModel>>, LLMError> {

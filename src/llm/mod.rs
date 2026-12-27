@@ -18,7 +18,7 @@ pub use acton_llm::{
     ThinkingDefault, Unset, WindowSettlement, DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
 };
 pub(crate) use acton_llm::{describes_model_tool_fault, sanitize};
-pub(crate) use describe::TakeSampling;
+pub(crate) use describe::{AskThinking, TakeSampling, ThinkingLearned};
 pub use describe::{DescribeModel, HoldWindow, ModelDescription};
 pub use failover::{CheckHealth, FailoverEvent, ProviderHealth};
 pub(crate) use pacer::RequestPacer;

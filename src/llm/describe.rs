@@ -43,6 +43,26 @@ impl Request for DescribeModel {
     type Response = ModelDescription;
 }
 
+/// Asks a provider what its model does when a request names no reasoning
+/// effort, where its server says so only when it is asked for that alone.
+///
+/// The question runs beside the provider's requests, and what is found is
+/// kept, so a server is asked once. The answer goes to the return address.
+#[acton_message]
+pub(crate) struct AskThinking {
+    /// The provider's name, which comes back with the answer.
+    pub(crate) name: String,
+}
+
+/// A provider's answer to [`AskThinking`]. `None` when its server did not
+/// say, and may when it is asked later: one that is still loading its model
+/// answers nothing.
+#[acton_message]
+pub(crate) struct ThinkingLearned {
+    pub(crate) name: String,
+    pub(crate) thinking: Option<ThinkingDefault>,
+}
+
 /// A provider's answer to [`DescribeModel`].
 #[acton_message]
 #[derive(Default, PartialEq, Eq)]

@@ -87,6 +87,11 @@ const LIST_SKILLS_RULE: &str = "Call `list_skills` once, in the first turn, and 
 
 const ACTIVATE_SKILL_RULE: &str = "If the user's request matches one of those skills, call `activate_skill` with its name first, then follow the instructions it returns.";
 
+/// Without it a model that has worked with files promises to be quicker or
+/// to think more and proposes nothing. Found with a live model, so another
+/// wording needs another try.
+const PROPOSE_RULE: &str = "When the user wants you to work differently from now on, such as quicker or with more thought, call `acton_settings` with `propose`. Saying that you will changes nothing.";
+
 /// The rules that hold whatever tools there are.
 const RULES: [&str; 7] = [
     "Use a tool when the answer depends on information you cannot know from general knowledge: file contents, directory listings, current web pages, shell output, or exact arithmetic. In those cases, call the tool — do not guess.",
@@ -116,20 +121,27 @@ pub struct DefaultPromptTools {
     pub activate_skill: bool,
     /// `exit_conversation` is offered.
     pub exit_conversation: bool,
+    /// The settings tool is offered, and with it a model may propose a
+    /// change. [`DEFAULT_SYSTEM_PROMPT`] and [`all`](DefaultPromptTools::all)
+    /// leave this out, since only a program with that tool has it.
+    pub propose_settings: bool,
 }
 
 impl DefaultPromptTools {
-    /// Every tool the prompt names.
+    /// Every tool that [`DEFAULT_SYSTEM_PROMPT`] names.
     #[must_use]
     pub const fn all() -> Self {
         Self {
             list_skills: true,
             activate_skill: true,
             exit_conversation: true,
+            propose_settings: false,
         }
     }
 
-    /// Reads them off the names of the tools a request offers.
+    /// Reads them off the names of the tools a request offers. A name does
+    /// not say whether the settings tool takes proposals, so
+    /// [`propose_settings`](Self::propose_settings) stays off.
     #[must_use]
     pub fn offered<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
         let mut tools = Self::default();
@@ -160,7 +172,12 @@ pub fn default_system_prompt(tools: DefaultPromptTools) -> String {
             rules.push(ACTIVATE_SKILL_RULE);
         }
     }
-    rules.extend(RULES);
+    let (when_to_call, the_rest) = RULES.split_at(2);
+    rules.extend(when_to_call);
+    if tools.propose_settings {
+        rules.push(PROPOSE_RULE);
+    }
+    rules.extend(the_rest);
 
     let mut prompt = String::with_capacity(DEFAULT_SYSTEM_PROMPT.len());
     prompt.push_str(OPENING);
@@ -267,6 +284,26 @@ mod tests {
         // "I've saved that", with no call made.
         assert!(DEFAULT_SYSTEM_PROMPT
             .contains("Never say you checked, saved or did something unless you called the tool"));
+    }
+
+    #[test]
+    fn the_rule_about_wishes_stands_there_only_with_the_tool() {
+        use crate::approval::SETTINGS_TOOL;
+
+        let with = default_system_prompt(DefaultPromptTools {
+            propose_settings: true,
+            ..DefaultPromptTools::default()
+        });
+        assert!(with.contains("\n3. When the user wants you to work differently"));
+        assert!(with.contains(SETTINGS_TOOL) && with.contains("\n4. Call one tool per turn"));
+        assert!(!DEFAULT_SYSTEM_PROMPT.contains(SETTINGS_TOOL));
+
+        // A chat whose saved prompt is the constant is sent the rule too.
+        let every = DefaultPromptTools {
+            propose_settings: true,
+            ..DefaultPromptTools::all()
+        };
+        assert!(fit_to_tools(DEFAULT_SYSTEM_PROMPT, every).contains(PROPOSE_RULE));
     }
 
     #[test]

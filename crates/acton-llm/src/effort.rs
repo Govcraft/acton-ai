@@ -26,9 +26,10 @@ use serde_json::Value;
 ///
 /// It is the server's answer about the model as it runs it: the same model
 /// can think unasked on one server and not on another. Read with
-/// [`thinking_from_ollama_show`], [`thinking_from_model_list`] and
-/// [`thinking_from_lmstudio_models`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// [`thinking_from_ollama_show`], [`thinking_from_model_list`],
+/// [`thinking_from_lmstudio_models`] and, for llama.cpp,
+/// [`thinking_from_prompts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ThinkingDefault {
     /// What a request that names no effort gets. `None` when the server
@@ -37,6 +38,11 @@ pub struct ThinkingDefault {
     /// Whether [`ReasoningEffort::None`] turns the thinking off. `false`
     /// for a model that always thinks, which may refuse such a request.
     pub can_turn_off: bool,
+    /// The levels a model thinks at, with those that do the same standing
+    /// together, least first. One group is a model that only thinks or does
+    /// not, and no group one for which an effort does nothing. `None` when
+    /// the server does not say.
+    pub alike: Option<Vec<Vec<ReasoningEffort>>>,
 }
 
 /// What a request that names no effort gets.
@@ -52,6 +58,13 @@ pub enum Unset {
 }
 
 impl ThinkingDefault {
+    /// Whether the server says that these two levels do the same.
+    #[must_use]
+    pub fn same(&self, one: ReasoningEffort, other: ReasoningEffort) -> bool {
+        let together = |group: &Vec<_>| group.contains(&one) && group.contains(&other);
+        one == other || self.alike.iter().flatten().any(together)
+    }
+
     /// Reads a list of what a model can be asked for and the one it does
     /// unasked, where `off` and `on` stand for thinking without a level.
     fn read(values: &Value, default: &Value) -> Option<Self> {
@@ -69,6 +82,10 @@ impl ThinkingDefault {
                 }),
             },
             can_turn_off: values.iter().any(is_off),
+            alike: on_or_off.then(|| {
+                let on = values.iter().any(is_on);
+                on.then(|| LEVELS_OF_THOUGHT.to_vec()).into_iter().collect()
+            }),
         })
     }
 }
@@ -125,8 +142,51 @@ pub fn thinking_from_model_list(body: &Value, model: &str) -> Option<ThinkingDef
             None => None,
         },
         can_turn_off: !always,
+        alike: None,
     })
 }
+
+/// Reads the same from the prompts a server renders for one short message:
+/// `render` gives the prompt for an effort, or for none named, and `None`
+/// where the server refuses to.
+///
+/// llama.cpp turns an effort into a different prompt and does nothing else
+/// with it, so two efforts with one prompt do the same.
+#[must_use]
+pub fn thinking_from_prompts(
+    render: impl Fn(Option<ReasoningEffort>) -> Option<String>,
+) -> Option<ThinkingDefault> {
+    let unset = render(None)?;
+    let off = render(Some(Off));
+    let mut alike: Vec<(String, Vec<ReasoningEffort>)> = Vec::new();
+    for level in LEVELS_OF_THOUGHT {
+        let Some(prompt) = render(Some(level)).filter(|prompt| off.as_ref() != Some(prompt)) else {
+            continue;
+        };
+        match alike.iter_mut().find(|(other, _)| *other == prompt) {
+            Some((_, group)) => group.push(level),
+            None => alike.push((prompt, vec![level])),
+        }
+    }
+    let at = alike.iter().find(|(prompt, _)| *prompt == unset);
+    let does = if off.as_ref() == Some(&unset) {
+        // Where nothing changes the prompt, it tells nothing either.
+        (!alike.is_empty()).then_some(Unset::Off)
+    } else {
+        at.map(|(_, group)| match alike.len() {
+            1 => Unset::On,
+            _ => Unset::At(group[0]),
+        })
+    };
+    Some(ThinkingDefault {
+        unset: does,
+        can_turn_off: off.is_some() && !alike.is_empty(),
+        alike: Some(alike.into_iter().map(|(_, group)| group).collect()),
+    })
+}
+
+/// Every level but the one that turns thinking off.
+const LEVELS_OF_THOUGHT: [ReasoningEffort; 6] = [Minimal, Low, Medium, High, XHigh, Max];
 
 /// What a Claude model takes, by its name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -509,7 +569,56 @@ mod tests {
         Some(ThinkingDefault {
             unset,
             can_turn_off,
+            alike: None,
         })
+    }
+
+    /// The same for a model that only thinks or does not.
+    fn on_or_off(unset: Option<Unset>, can_turn_off: bool) -> Option<ThinkingDefault> {
+        Some(ThinkingDefault {
+            alike: Some(vec![LEVELS_OF_THOUGHT.to_vec()]),
+            ..says(unset, can_turn_off)?
+        })
+    }
+
+    #[test]
+    fn llama_cpp_shows_it_in_the_prompts_it_renders() {
+        // As Gemma's template does under `--reasoning off`.
+        let gemma = |effort| match effort {
+            None | Some(Off) => Some("plain".to_string()),
+            Some(_) => Some("think".to_string()),
+        };
+        assert_eq!(
+            thinking_from_prompts(gemma),
+            on_or_off(Some(Unset::Off), true)
+        );
+        // The same without the flag.
+        let thinks = |effort| match effort {
+            Some(Off) => Some("plain".to_string()),
+            _ => Some("think".to_string()),
+        };
+        assert_eq!(
+            thinking_from_prompts(thinks),
+            on_or_off(Some(Unset::On), true)
+        );
+
+        // Levels, some of them one and the same, and medium unasked.
+        let levels = |effort| match effort {
+            Some(Off) => None,
+            Some(Minimal | Low) => Some("low".to_string()),
+            None | Some(Medium) => Some("medium".to_string()),
+            Some(_) => Some("high".to_string()),
+        };
+        let read = thinking_from_prompts(levels).expect("rendered");
+        assert_eq!(read.unset, Some(Unset::At(Medium)));
+        assert!(!read.can_turn_off);
+        assert!(read.same(Minimal, Low) && read.same(High, Max) && !read.same(Low, Medium));
+
+        // A template that knows nothing of thinking.
+        let read = thinking_from_prompts(|_| Some("same".to_string())).expect("rendered");
+        assert_eq!((read.unset, read.alike), (None, Some(Vec::new())));
+        // A server that renders nothing.
+        assert_eq!(thinking_from_prompts(|_| None), None);
     }
 
     #[test]
@@ -519,11 +628,11 @@ mod tests {
         };
         assert_eq!(
             shown(json!([false, true]), json!(true)),
-            says(Some(Unset::On), true)
+            on_or_off(Some(Unset::On), true)
         );
         assert_eq!(
             shown(json!([false, true]), json!(false)),
-            says(Some(Unset::Off), true)
+            on_or_off(Some(Unset::Off), true)
         );
         assert_eq!(
             shown(json!(["low", "medium", "high"]), json!("medium")),
@@ -547,8 +656,8 @@ mod tests {
             {"key": "plain", "loaded_instances": [], "capabilities": {"vision": false}},
         ]});
         let read = |model| thinking_from_lmstudio_models(&body, model);
-        assert_eq!(read("deepseek-r1"), says(Some(Unset::On), false));
-        assert_eq!(read("gemma"), says(Some(Unset::Off), true));
+        assert_eq!(read("deepseek-r1"), on_or_off(Some(Unset::On), false));
+        assert_eq!(read("gemma"), on_or_off(Some(Unset::Off), true));
         assert_eq!(read("google/gemma-4-26b-a4b"), read("gemma"));
         assert_eq!(read("plain"), None);
         assert_eq!(read("absent"), None);

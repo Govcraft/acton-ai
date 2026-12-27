@@ -19,7 +19,7 @@ use acton_ai::config::{Caller, ChangeSettings, KeepSetting, SettingChange, Setti
 use acton_ai::prelude::*;
 use acton_ai::record::ToolDecision;
 use acton_ai::tools::ToolExecutorTrait;
-use axum::routing::get;
+use axum::routing::{get, post};
 use mock_llm::{MockServer, Round};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -595,12 +595,103 @@ async fn a_model_that_does_not_think_is_not_made_to_for_speed() {
     desk.answer(&question, ProposalAnswer::Keep(KeepSetting::ThisRun))
         .await;
     assert!(said(&call.await.unwrap()).0);
-    // From a level that is set, a lower one is quicker.
-    let call = desk.propose("effort", "low");
+    // Now that it thinks, there is something to turn off.
+    let call = desk.propose("effort", "none");
     let question = desk.question().await;
     desk.answer(&question, ProposalAnswer::Declined).await;
     call.await.unwrap();
     desk.close().await;
+}
+
+/// llama.cpp with a model that thinks or does not, started so that it does
+/// not. It says so only in the prompts it renders.
+async fn a_llama_cpp_started_without_reasoning() -> String {
+    let props = json!({
+        "default_generation_settings": {"n_ctx": 8192},
+        "chat_template": "{{ messages }}",
+    });
+    let render = |axum::Json(body): axum::Json<Value>| async move {
+        assert_eq!(body["messages"][0]["content"], "Hello.");
+        let thinks = body["reasoning_effort"]
+            .as_str()
+            .is_some_and(|effort| effort != "none");
+        axum::Json(json!({"prompt": if thinks { "<think>" } else { "" }}))
+    };
+    let app = axum::Router::new()
+        .route("/props", get(|| async { axum::Json(props) }))
+        .route("/apply-template", post(render));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let address = listener.local_addr().expect("an address");
+    // Ends with the test's runtime.
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    format!("http://{address}/v1")
+}
+
+/// The size of the window is configured, so the launch asks this server
+/// nothing. The tool does, beside the chat.
+#[tokio::test]
+async fn a_llama_cpp_is_asked_beside_the_chat_what_its_model_does() {
+    let server = a_llama_cpp_started_without_reasoning().await;
+    let config = CONFIG.replacen("http://127.0.0.1:9/v1", &server, 1);
+    let mut desk = desk_on(&config, |tool| tool).await;
+
+    // Until the answer is in, the list says nothing of it.
+    let learned = async {
+        loop {
+            let read = desk.tool.executor().execute(json!({})).await.expect("read");
+            let rows = read["settings"].as_array().expect("rows").clone();
+            let known = rows.iter().find_map(|row| row.get("when_not_set").cloned());
+            if let Some(known) = known {
+                break known;
+            }
+        }
+    };
+    let learned = tokio::time::timeout(std::time::Duration::from_secs(20), learned).await;
+    assert_eq!(learned.expect("asked"), "the model does not think");
+
+    let answer = desk.propose("effort", "minimal").await.unwrap();
+    let (changed, told) = said(&answer);
+    assert!(!changed && told.contains("propose `high`"), "{told}");
+    assert!(desk.asked.try_recv().is_err(), "nobody is asked");
+
+    let call = desk.propose("effort", "high");
+    let question = desk.question().await;
+    desk.answer(&question, ProposalAnswer::Keep(KeepSetting::ThisRun))
+        .await;
+    assert!(said(&call.await.unwrap()).0);
+    // Thinking is on now, and there is only on and off.
+    let answer = desk.propose("effort", "low").await.unwrap();
+    assert!(said(&answer).1.contains("propose `none`"), "{answer}");
+    desk.close().await;
+}
+
+/// The default instructions tell of the tool where a model can propose
+/// with it, and only there.
+#[tokio::test]
+async fn the_default_instructions_name_the_tool_when_it_can_propose() {
+    for with_tool in [true, false] {
+        let server = MockServer::start(vec![Round::text("Hello.")]).await;
+        let config = CONFIG.replacen("http://127.0.0.1:9/v1", server.base_url(), 1);
+        let desk = desk_on(&config, |tool| tool).await;
+        let chat = desk
+            .ai
+            .conversation()
+            .system(acton_ai::conversation::DEFAULT_SYSTEM_PROMPT);
+        let chat = if with_tool {
+            desk.tool.install(chat).expect("installed")
+        } else {
+            chat
+        };
+        let chat = chat.build().await;
+        chat.send("Hello.").await.expect("answered");
+        let sent = &server.requests()[0]["messages"][0]["content"];
+        let told = sent.as_str().expect("text").contains("acton_settings");
+        assert_eq!(told, with_tool, "{sent}");
+        drop(chat);
+        desk.close().await;
+    }
 }
 
 /// Hears that a provider sends another temperature now.
