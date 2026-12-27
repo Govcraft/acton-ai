@@ -4,13 +4,9 @@
 //! every key is a method call, so editing is tested without a terminal.
 
 use std::ops::Range;
-use std::path::{Path, PathBuf};
 
-use crate::input::{add_sent, Recall};
+use crate::input::{add_sent, Recall, TYPED_BROUGHT_BACK};
 use crate::mention::Put;
-
-/// How many past messages the up arrow can reach, and the history file keeps.
-const HISTORY_SIZE: usize = 1000;
 
 /// The message being written.
 #[derive(Debug, Default)]
@@ -229,8 +225,8 @@ impl Composer {
             return;
         }
         add_sent(&mut self.history, text.to_string());
-        if self.history.len() > HISTORY_SIZE {
-            let extra = self.history.len() - HISTORY_SIZE;
+        if self.history.len() > TYPED_BROUGHT_BACK {
+            let extra = self.history.len() - TYPED_BROUGHT_BACK;
             self.history.drain(..extra);
         }
     }
@@ -296,40 +292,6 @@ impl Composer {
             .next()
             .map(|c| self.cursor + c.len_utf8())
     }
-}
-
-/// Reads the messages a session's history file holds, oldest first.
-///
-/// The file is the one the line editor has always written: one message per
-/// line, with a line break inside a message written as `<\n>`. A file that
-/// cannot be read is no history, not an error.
-pub(crate) fn load_history(path: &Path) -> Vec<String> {
-    let Ok(contents) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let mut history: Vec<String> = contents
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| line.replace("<\\n>", "\n"))
-        .collect();
-    if history.len() > HISTORY_SIZE {
-        let extra = history.len() - HISTORY_SIZE;
-        history.drain(..extra);
-    }
-    history
-}
-
-/// Adds one message to a session's history file.
-pub(crate) fn append_history(path: &PathBuf, message: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
-
-    // What the person typed, so the owner's alone.
-    let _ = crate::owner_only::keep(path);
-    let mut file = crate::owner_only::options()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    writeln!(file, "{}", message.trim().replace('\n', "<\\n>"))
 }
 
 #[cfg(test)]
@@ -554,24 +516,5 @@ mod tests {
         let mut middle = typed("a\\b");
         middle.left();
         assert!(!middle.ends_with_continuation());
-    }
-
-    #[test]
-    fn history_written_by_the_line_editor_is_read_back() {
-        let dir = tempfile::tempdir().expect("a temp dir");
-        let path = dir.path().join("main.txt");
-        std::fs::write(&path, "one\ntwo<\\n>lines\n").expect("the file is written");
-
-        append_history(&path, "three\nlines\nnow").expect("the message is added");
-
-        assert_eq!(
-            load_history(&path),
-            ["one", "two\nlines", "three\nlines\nnow"]
-        );
-    }
-
-    #[test]
-    fn a_missing_history_file_is_no_history() {
-        assert!(load_history(Path::new("/nonexistent/acton/history.txt")).is_empty());
     }
 }

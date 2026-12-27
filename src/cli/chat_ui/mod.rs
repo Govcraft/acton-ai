@@ -46,6 +46,7 @@ use reedline::{DefaultPrompt, DefaultPromptSegment, Signal};
 use crate::approval::desk::{Answered, Approvals, Question};
 use crate::cli::settings::keeper::{Confirm, Look, Outcome, Pending, Withdraw};
 use crate::cli::settings::Id;
+use crate::cli::typed::ChatTyped;
 use crate::conversation::{Conversation, StreamToken, TurnOptions};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
@@ -148,7 +149,8 @@ fn saved_so_far(conv: &Conversation, persist: &Option<PersistCtx<'_>>) -> Saved 
 /// Options bag for [`run`]. Passing a struct keeps the signature stable as
 /// new toggles land in follow-up PRs.
 pub struct RunOptions<'a> {
-    pub history_path: Option<PathBuf>,
+    /// Who keeps what is typed, and what was typed before.
+    pub(crate) typed: Option<(ChatTyped, Vec<String>)>,
     pub persist: Option<PersistCtx<'a>>,
     /// When true, buffer each turn's response and render it as markdown
     /// once streaming completes. Token-by-token display is suppressed —
@@ -364,7 +366,7 @@ pub async fn run(
         return live::run(conv, ai, options).await;
     }
     let RunOptions {
-        history_path,
+        typed,
         persist,
         render_markdown,
         approvals,
@@ -530,17 +532,9 @@ pub async fn run(
         approvals.staff(&token_handle).await;
     }
 
-    let earlier = history_path
-        .as_deref()
-        .map(composer::load_history)
-        .unwrap_or_default();
+    let (typed, earlier) = typed.unzip();
+    let earlier = earlier.unwrap_or_default();
     let mut editor = editor::build(earlier);
-    let writer = match history_path {
-        Some(file) => {
-            Some(crate::cli::typed::keep_in(&mut actor_runtime, file, ai.secret_source()).await)
-        }
-        None => None,
-    };
     let left_prompt = DefaultPrompt::new(
         DefaultPromptSegment::Basic(theme.user_prompt_label.clone()),
         DefaultPromptSegment::Empty,
@@ -616,9 +610,8 @@ pub async fn run(
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(writer) = &writer {
-            let text = trimmed.to_string();
-            writer.send(crate::cli::typed::TypedJustNow { text }).await;
+        if let Some(typed) = &typed {
+            typed.keep(trimmed).await;
         }
 
         let turn_ctx = TurnContext {
@@ -725,8 +718,8 @@ pub async fn run(
     };
 
     let _ = token_handle.stop().await;
-    if let Some(writer) = writer {
-        let _ = writer.stop().await;
+    if let Some(typed) = typed {
+        typed.stop().await;
     }
     result
 }

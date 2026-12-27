@@ -805,6 +805,33 @@ if let Some(next) = queue.pop() {
 
 `Recall` is the way back through the messages sent before. `older` gives the one before, and `newer` leads down again, to what was being written. Call `forget` when the person changes the text. `sent_list` makes the list, with a message sent several times in a row in it once.
 
+### Keeping what was typed
+
+`TypedMessages` is an actor that keeps what a person typed on the disk, so that the Up key still brings it back when the conversation is opened again. Start one for the program:
+
+```rust
+use acton_ai::input::{sent_list, KeepTyped, OpenTyped, TypedMessages};
+use acton_ai::record::ChatFiles;
+
+let files = ChatFiles::beside("/home/me/app/sessions.db");
+let typed =
+    TypedMessages::start(runtime.runtime(), &files.typed, runtime.secret_source()).await;
+
+// When a conversation is opened.
+let opened = typed.ask(OpenTyped::new(id.clone())).await?;
+let up_key = sent_list(opened.result?);
+
+// For each message or command the person sends.
+typed.send(KeepTyped::new(id, "Why does the build fail?")).await;
+```
+
+- **Each conversation has a file** of its own, `<folder>/<conversation>.txt`, readable by its owner only. The last 1,000 messages come back.
+- **Known keys are taken out** on the way to the disk. Until the program ends, bring back what was typed from your own list.
+- **What was sent before a stop is written.** Send the last message before you stop the actor or the runtime.
+- **A program that kept them elsewhere** passes that file to `starting_with`. A conversation without messages of its own begins with a copy, and the file is left as it is.
+
+`ChatFiles` names the folders beside a session database that hold what is kept of its conversations: `turns`, `runs`, `kept_files` and `typed`. The CLI has them there too, so two programs that open the same database find the same files. Close them to the model's file tools with `ActonAIBuilder::shield_from_tools`; `ChatFiles::all` lists them.
+
 ### Pointing at a file with `@`
 
 `acton_ai::mention` lists a project's files while a person types, and sends the pictures they name. `ProjectFiles` is an actor for one folder. It walks and ranks beside its mailbox, so typing never waits for it:

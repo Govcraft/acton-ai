@@ -1,0 +1,472 @@
+//! The messages a person typed in a conversation, kept so that they come
+//! back when it is opened again.
+
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+
+use acton_reactive::prelude::*;
+
+use crate::owner_only;
+use crate::secrets::{SecretSource, Secrets};
+use crate::types::ConversationId;
+
+/// How many typed messages come back when a conversation is opened. The
+/// file keeps the older ones too.
+pub const TYPED_BROUGHT_BACK: usize = 1000;
+
+/// How a line break inside a message is written, because the file has one
+/// message on each line.
+const LINE_BREAK: &str = "<\\n>";
+
+// -- What is asked ---------------------------------------------------------
+
+/// Asks for what was typed in a conversation, and makes its file ready for
+/// more. Answered with [`TypedOpened`].
+#[acton_message]
+#[non_exhaustive]
+pub struct OpenTyped {
+    /// The conversation.
+    pub conversation: ConversationId,
+    /// A file to begin with a copy of when the conversation has none yet.
+    /// It is only read. One that is not there is nothing to begin with.
+    pub starting_with: Option<PathBuf>,
+}
+
+impl OpenTyped {
+    /// What was typed in `conversation`.
+    #[must_use]
+    pub const fn new(conversation: ConversationId) -> Self {
+        Self {
+            conversation,
+            starting_with: None,
+        }
+    }
+
+    /// Begins with a copy of `file` when the conversation has no messages
+    /// of its own yet: for a program that kept them elsewhere before. It
+    /// has one message on each line, with a line break inside a message
+    /// written as `<\n>`.
+    #[must_use]
+    pub fn starting_with(mut self, file: impl Into<PathBuf>) -> Self {
+        self.starting_with = Some(file.into());
+        self
+    }
+}
+
+/// The person typed this and sent it. Tell it to keep the message; ask it
+/// to know what became of that, in a [`TypedKept`].
+///
+/// Say it for everything that the Up key should bring back, a command for
+/// the front end as much as a message for the model.
+#[acton_message]
+#[non_exhaustive]
+pub struct KeepTyped {
+    /// The conversation it was typed in.
+    pub conversation: ConversationId,
+    /// What was typed.
+    pub text: String,
+}
+
+impl KeepTyped {
+    /// Keeps `text`, which was typed in `conversation`.
+    #[must_use]
+    pub fn new(conversation: ConversationId, text: impl Into<String>) -> Self {
+        Self {
+            conversation,
+            text: text.into(),
+        }
+    }
+}
+
+impl Request for OpenTyped {
+    type Response = TypedOpened;
+}
+
+impl Request for KeepTyped {
+    type Response = TypedKept;
+}
+
+// -- What is answered ------------------------------------------------------
+
+/// Answers an [`OpenTyped`].
+#[acton_message]
+#[non_exhaustive]
+pub struct TypedOpened {
+    /// The conversation.
+    pub conversation: ConversationId,
+    /// What was typed in it, the oldest first: the last
+    /// [`TYPED_BROUGHT_BACK`]. Or why its file cannot be used, and then
+    /// what is typed now would not be kept.
+    pub result: Result<Vec<String>, TypedError>,
+}
+
+/// Answers a [`KeepTyped`].
+#[acton_message]
+#[non_exhaustive]
+pub struct TypedKept {
+    /// The conversation.
+    pub conversation: ConversationId,
+    /// Whether the message is in its file now.
+    pub result: Result<(), TypedError>,
+}
+
+/// Why typed messages cannot be read or kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedError {
+    /// What went wrong.
+    pub kind: TypedErrorKind,
+}
+
+/// What can go wrong with typed messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TypedErrorKind {
+    /// The conversation's file could not be made or read.
+    NotOpened {
+        /// The file.
+        file: PathBuf,
+        /// Why.
+        why: String,
+    },
+    /// A message could not be added.
+    NotKept {
+        /// The file.
+        file: PathBuf,
+        /// Why.
+        why: String,
+    },
+}
+
+impl std::fmt::Display for TypedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.kind {
+            TypedErrorKind::NotOpened { file, why } => {
+                write!(
+                    f,
+                    "the typed messages in '{}' cannot be used: {why}",
+                    file.display()
+                )
+            }
+            TypedErrorKind::NotKept { file, why } => {
+                write!(
+                    f,
+                    "the message was not added to '{}': {why}",
+                    file.display()
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for TypedError {}
+
+// -- The actor -------------------------------------------------------------
+
+/// Keeps what the person types, each conversation in a file of its own.
+///
+/// One actor for one folder, and the only one that writes in it, so the
+/// messages are in the order they were sent. What it was sent before it is
+/// stopped is still written. The files are the owner's alone, and known
+/// keys and sign-in tokens are taken out on the way to the disk. A front
+/// end that wants to bring back a message just as it was typed keeps it
+/// for as long as it runs: see [`Recall`](super::Recall).
+///
+/// ```rust,no_run
+/// use acton_ai::input::{KeepTyped, OpenTyped, TypedMessages};
+/// use acton_ai::prelude::*;
+///
+/// # async fn example(ai: ActonAI, conversation: ConversationId) -> Result<(), Box<dyn std::error::Error>> {
+/// let typed = TypedMessages::start(ai.runtime(), "/home/me/app/typed", ai.secret_source()).await;
+///
+/// let opened = typed.ask(OpenTyped::new(conversation.clone())).await?;
+/// let up_key = opened.result?;
+///
+/// typed.send(KeepTyped::new(conversation, "Why does the build fail?")).await;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct TypedMessages;
+
+impl TypedMessages {
+    /// Starts keeping typed messages in `folder`, without what `secrets`
+    /// knows at the moment each is written. The folder is made when it is
+    /// needed.
+    ///
+    /// It stops with the runtime.
+    pub async fn start(
+        runtime: &ActorRuntime,
+        folder: impl Into<PathBuf>,
+        secrets: SecretSource,
+    ) -> ActorHandle {
+        let mut keeper = runtime.clone().new_actor::<Keeper>();
+        keeper.model.folder = folder.into();
+        keeper.model.secrets = secrets;
+        // Each change waits for the one before it, so a file has the
+        // messages in the order they were sent.
+        keeper.mutate_on::<OpenTyped>(|actor, ctx| {
+            let OpenTyped {
+                conversation,
+                starting_with,
+            } = ctx.message().clone();
+            let file = file_of(&actor.model.folder, &conversation);
+            let secrets = actor.model.secrets.clone();
+            let reply = ctx.reply_envelope();
+            Reply::pending(async move {
+                let secrets = secrets.now().await;
+                let at = file.clone();
+                let result = off_thread(move || open(&at, starting_with.as_deref(), &secrets))
+                    .await
+                    .map_err(|why| TypedError {
+                        kind: TypedErrorKind::NotOpened { file, why },
+                    });
+                reply
+                    .send(TypedOpened {
+                        conversation,
+                        result,
+                    })
+                    .await;
+            })
+        });
+        keeper.mutate_on::<KeepTyped>(|actor, ctx| {
+            let KeepTyped { conversation, text } = ctx.message().clone();
+            let file = file_of(&actor.model.folder, &conversation);
+            let secrets = actor.model.secrets.clone();
+            let reply = ctx.reply_envelope();
+            Reply::pending(async move {
+                let text = secrets.now().await.taken_out_of(&text).unwrap_or(text);
+                let at = file.clone();
+                let result = off_thread(move || add(&at, &text)).await.map_err(|why| {
+                    tracing::debug!(error = %why, "a typed message was not kept");
+                    TypedError {
+                        kind: TypedErrorKind::NotKept { file, why },
+                    }
+                });
+                reply
+                    .send(TypedKept {
+                        conversation,
+                        result,
+                    })
+                    .await;
+            })
+        });
+        keeper.start().await
+    }
+}
+
+/// The actor's state. Both are set before it starts.
+#[acton_actor]
+struct Keeper {
+    folder: PathBuf,
+    secrets: SecretSource,
+}
+
+/// The file of `conversation` in `folder`.
+pub(crate) fn file_of(folder: &Path, conversation: &ConversationId) -> PathBuf {
+    folder.join(format!("{conversation}.txt"))
+}
+
+/// Runs `work` on a thread that may block.
+async fn off_thread<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T, String> {
+    runtime::task::spawn_blocking(work)
+        .await
+        .map_err(io::Error::other)
+        .and_then(|done| done)
+        .map_err(|error| error.to_string())
+}
+
+/// Makes `file` ready to be added to, and gives what is in it.
+fn open(file: &Path, start: Option<&Path>, secrets: &Secrets) -> io::Result<Vec<String>> {
+    if let Some(folder) = file.parent() {
+        owner_only::create_dir_all(folder)?;
+    }
+    if let Some(start) = start.filter(|_| !file.exists()) {
+        copy(start, file, secrets)?;
+    }
+    owner_only::file(file)?;
+    match std::fs::read_to_string(file) {
+        Ok(text) => Ok(messages_in(&text)),
+        // One that is no text holds nothing that could be brought back.
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+/// The messages in the text of a file, the oldest first.
+fn messages_in(text: &str) -> Vec<String> {
+    let mut messages: Vec<String> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.replace(LINE_BREAK, "\n"))
+        .collect();
+    let older = messages.len().saturating_sub(TYPED_BROUGHT_BACK);
+    messages.drain(..older);
+    messages
+}
+
+/// Adds one message to `file`. A blank one is nothing to keep.
+fn add(file: &Path, message: &str) -> io::Result<()> {
+    let message = message.trim();
+    if message.is_empty() {
+        return Ok(());
+    }
+    if let Some(folder) = file.parent() {
+        owner_only::create_dir_all(folder)?;
+    }
+    // What the person typed, so the owner's alone.
+    owner_only::keep(file)?;
+    let line = format!("{}\n", message.replace('\n', LINE_BREAK));
+    owner_only::options()
+        .create(true)
+        .append(true)
+        .open(file)?
+        .write_all(line.as_bytes())
+}
+
+/// Copies the file at `from` to a new file at `to`, for the owner only and
+/// without `secrets`. Nothing there is nothing to copy.
+fn copy(from: &Path, to: &Path, secrets: &Secrets) -> io::Result<()> {
+    let text = match std::fs::read(from) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let text = match std::str::from_utf8(&text).map(|text| secrets.taken_out_of(text)) {
+        Ok(Some(cleaned)) => cleaned.into_bytes(),
+        _ => text,
+    };
+    owner_only::options()
+        .create_new(true)
+        .write(true)
+        .open(to)?
+        .write_all(&text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "sk-live-0123456789";
+
+    async fn keeper(folder: &Path) -> (ActorRuntime, ActorHandle) {
+        let runtime = ActonApp::launch_async().await;
+        let secrets = Secrets::new([KEY]).into();
+        let keeper = TypedMessages::start(&runtime, folder.join("typed"), secrets).await;
+        (runtime, keeper)
+    }
+
+    async fn opened(keeper: &ActorHandle, ask: OpenTyped) -> Vec<String> {
+        let opened = keeper.ask(ask).await.expect("an answer");
+        opened.result.expect("a file")
+    }
+
+    #[tokio::test]
+    async fn what_was_typed_comes_back_in_its_own_conversation() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let (one, two) = (ConversationId::new(), ConversationId::new());
+        let (mut runtime, typed) = keeper(folder.path()).await;
+        assert!(opened(&typed, OpenTyped::new(one.clone())).await.is_empty());
+        for text in ["first", "two\nlines", "  "] {
+            typed.send(KeepTyped::new(one.clone(), text)).await;
+        }
+        // Without being opened first.
+        typed.send(KeepTyped::new(two.clone(), "other")).await;
+        // At once, as when a program ends.
+        typed.stop().await.expect("it stops");
+        runtime.shutdown_all().await.expect("it shuts down");
+
+        let (mut runtime, typed) = keeper(folder.path()).await;
+        assert_eq!(
+            opened(&typed, OpenTyped::new(one)).await,
+            ["first", "two\nlines"]
+        );
+        assert_eq!(opened(&typed, OpenTyped::new(two)).await, ["other"]);
+        runtime.shutdown_all().await.expect("it shuts down");
+    }
+
+    #[tokio::test]
+    async fn a_known_key_does_not_reach_the_disk() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let before = folder.path().join("before.txt");
+        std::fs::write(&before, format!("my key is {KEY}\n")).expect("written");
+        let conversation = ConversationId::new();
+        let (mut runtime, typed) = keeper(folder.path()).await;
+
+        opened(
+            &typed,
+            OpenTyped::new(conversation.clone()).starting_with(&before),
+        )
+        .await;
+        let kept = typed
+            .ask(KeepTyped::new(
+                conversation.clone(),
+                format!("again: {KEY}"),
+            ))
+            .await
+            .expect("an answer");
+
+        assert_eq!(kept.result, Ok(()));
+        let file = file_of(&folder.path().join("typed"), &conversation);
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("readable"),
+            "my key is [redacted]\nagain: [redacted]\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&file).expect("there").permissions();
+            assert_eq!(mode.mode() & 0o777, 0o600);
+        }
+        runtime.shutdown_all().await.expect("it shuts down");
+    }
+
+    #[tokio::test]
+    async fn an_earlier_file_is_copied_once_and_left_as_it_is() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let before = folder.path().join("before.txt");
+        std::fs::write(&before, "typed before\n").expect("written");
+        let conversation = ConversationId::new();
+        let (mut runtime, typed) = keeper(folder.path()).await;
+        let open = || OpenTyped::new(conversation.clone()).starting_with(&before);
+
+        assert_eq!(opened(&typed, open()).await, ["typed before"]);
+        typed
+            .send(KeepTyped::new(conversation.clone(), "since"))
+            .await;
+
+        assert_eq!(opened(&typed, open()).await, ["typed before", "since"]);
+        let left = std::fs::read_to_string(&before).expect("still there");
+        assert_eq!(left, "typed before\n");
+        runtime.shutdown_all().await.expect("it shuts down");
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_used_is_named() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let conversation = ConversationId::new();
+        let in_the_way = file_of(&folder.path().join("typed"), &conversation);
+        std::fs::create_dir_all(&in_the_way).expect("a folder of that name");
+        let (mut runtime, typed) = keeper(folder.path()).await;
+
+        let opened = typed.ask(OpenTyped::new(conversation.clone())).await;
+        let kept = typed.ask(KeepTyped::new(conversation, "text")).await;
+
+        let opened = opened.expect("an answer").result.expect_err("a folder");
+        let kept = kept.expect("an answer").result.expect_err("a folder");
+        for said in [opened.to_string(), kept.to_string()] {
+            assert!(said.contains(&in_the_way.display().to_string()), "{said}");
+        }
+        runtime.shutdown_all().await.expect("it shuts down");
+    }
+
+    #[test]
+    fn the_newest_messages_come_back() {
+        let text: String = (0..=TYPED_BROUGHT_BACK).map(|n| format!("{n}\n")).collect();
+        let back = messages_in(&text);
+        assert_eq!(back.len(), TYPED_BROUGHT_BACK);
+        assert_eq!(back.first().map(String::as_str), Some("1"));
+    }
+}
