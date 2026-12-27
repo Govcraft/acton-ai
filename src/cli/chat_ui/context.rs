@@ -103,7 +103,7 @@ pub(crate) fn lines(context: &ContextFigures) -> Vec<Line> {
     let which = {
         let turn = context.turn.to_string();
         let end = &turn[turn.len().saturating_sub(SHORT_ID)..];
-        format!("request {} of turn …{end}", context.request)
+        format!("  request {} of turn …{end}", context.request)
     };
     lines.push(Line::dim(match context.room {
         Some(HistoryRoom {
@@ -111,7 +111,7 @@ pub(crate) fn lines(context: &ContextFigures) -> Vec<Line> {
             available: room,
             ..
         }) if used >= room => format!(
-            "  the history filled the {} tokens there is room for · {which}",
+            "  the conversation fills the {} tokens it has room for",
             count(room)
         ),
         Some(HistoryRoom {
@@ -119,12 +119,13 @@ pub(crate) fn lines(context: &ContextFigures) -> Vec<Line> {
             available: room,
             ..
         }) => format!(
-            "  {}% of the {} tokens there is room for · {which}",
+            "  the conversation takes {}% of the {} tokens it has room for",
             used.saturating_mul(100) / room,
             count(room)
         ),
-        None => format!("  the model's window is not known · {which}"),
+        None => "  the model's window is not known".to_string(),
     }));
+    lines.push(Line::dim(which));
     lines.push(Line::dim(
         "  only the total is counted by the provider; the parts are estimates",
     ));
@@ -356,7 +357,9 @@ mod tests {
         assert!(shown
             .iter()
             .any(|l| l.contains("counted by the provider") && l.ends_with("500")));
-        assert!(shown.iter().any(|l| l.contains("41% of the 1.0k tokens")));
+        assert!(shown
+            .iter()
+            .any(|l| l.contains("the conversation takes 41% of the 1.0k tokens it has room for")));
         assert!(!shown.iter().any(|l| l.contains("/context summary")));
         assert!(
             shown.iter().all(|l| super::super::text::width(l) <= 80),

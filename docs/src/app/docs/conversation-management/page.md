@@ -965,7 +965,7 @@ let recorded = records.ask(TurnOver::new(id, turn, ending)).await?;
 - **The limit** counts all records in the folder. The oldest go first, and never those of a conversation that this program or another one has open.
 - **`LetGo`** ends the recording of a conversation and is answered once its last record is written. Send it before you shut the runtime down.
 - **Deleting a session** with a `MemoryStore` of the same runtime removes the records of its conversation too, and those of the [runs](#running-a-turn-again) made of its turns when `RecordsConfig::with_runs` names their folder. `RecordsRemoved` is broadcast, and says which folder is left when that fails. Keep a saved conversation under the ID of its session for this to work.
-- **Sessions kept in another runtime,** such as a desktop app's that outlives each engine, need a `RecordsRemover` there. `RecordsRemover::start(&store_runtime, config)` needs no `ActonAI`: it hears each deleted session and removes and tells as `TurnRecords` does. Let go of the conversation before you delete its session.
+- **Sessions kept in another runtime,** such as a desktop app's that outlives each engine, need a `RecordsRemover` there. `RecordsRemover::start(&store_runtime, config)` needs no `ActonAI`: it hears each deleted session and removes and tells as `TurnRecords` does. Let go of the conversation before you delete its session, and send `StopRuns` for each batch of runs of it that is still out: `RunsAgain` hears of the deletion only in its own runtime, and runs that go on for ten seconds after it are left behind.
 - **`ListRecords`** and **`ReadRecord`** read the records of any conversation in the folder, open or not.
 
 ## Making a test case of a turn
