@@ -13,7 +13,6 @@ use terminal::{at_a_prompt, on_a_terminal, words, Then};
 const CTRL_D: Then = Then::Press(b"\x04");
 const CTRL_O: Then = Then::Press(b"\x0f");
 const ENTER: Then = Then::Press(b"\r");
-const ESC: Then = Then::Press(b"\x1b");
 
 /// A folder with two skills, one of them called like a command of the chat.
 fn project(server: &MockServer) -> TempDir {
@@ -90,7 +89,8 @@ async fn a_skill_is_offered_sent_shown_and_shown_again_when_the_chat_is_reopened
             (&["About release-notes"], Then::Press(b"\t v1.2")),
             (&["/release-notes v1.2"], ENTER),
             (&["Notes are written.", "recorded"], CTRL_O),
-            (&["Keep them brief."], ESC),
+            // Esc right before a `/` would be read as one key with it.
+            (&["Keep them brief."], Then::Press(b"q")),
             (&["Message the model"], Then::Enter("/skill:clear")),
             (&["The desk is clear."], Then::Enter("/skill:nothing")),
             (&["There is no skill nothing."], CTRL_D),

@@ -331,6 +331,33 @@ fn nothing_is_sent_for_nothing() {
 }
 
 #[test]
+fn what_is_sent_after_a_failure_is_not_held_while_the_turn_is_saved() {
+    let mut rules = Rules::default();
+    let (_, effects) = submit(&mut rules, "one");
+    let (turn, ..) = asked(&effects);
+    let effects = end(&mut rules, &turn, Outcome::failed("no such host"));
+    let [Effect::Save { row: saving }] = &effects[..] else {
+        panic!("expected a save, got {effects:?}");
+    };
+
+    // The failure is on the screen, and the store has not answered yet.
+    let row = RowId::new();
+    let sent = Event::ErrandSent {
+        row: row.clone(),
+        text: "/login".into(),
+        at: at(1),
+    };
+    assert_eq!(rules.apply(sent), []);
+    assert!(!rules.holds_what_waits());
+
+    let text = "/login".into();
+    assert_eq!(
+        saved(&mut rules, saving.clone()),
+        [Effect::BeginErrand { row, text }]
+    );
+}
+
+#[test]
 fn an_image_that_no_model_takes_is_refused_before_it_is_a_question() {
     let mut rules = Rules::default();
     let row = RowId::new();
