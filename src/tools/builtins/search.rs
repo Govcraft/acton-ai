@@ -4,6 +4,7 @@
 //! before it has seen them all. It stops when its time is up, and when nobody
 //! is waiting for the result any more.
 
+use crate::tools::security::is_git_dir;
 use crate::tools::ToolError;
 use ignore::{DirEntry, WalkBuilder, WalkParallel, WalkState};
 use serde_json::{json, Value};
@@ -20,8 +21,6 @@ pub(super) const INCLUDE_IGNORED: &str =
 
 /// How long one search may take before it returns what it has.
 const TIME_LIMIT: Duration = Duration::from_secs(20);
-
-const GIT_DIR: &str = ".git";
 
 /// The first bytes of a valid `CACHEDIR.TAG`, from the cache directory
 /// tagging specification. Cargo writes one into every `target` directory.
@@ -159,7 +158,7 @@ impl Scope<'_> {
             .filter_entry(move |entry| {
                 // No tool may read a repository's own files, so the walk
                 // spends no time on them.
-                entry.file_name() != GIT_DIR
+                !is_git_dir(entry.file_name())
                     && !is_kept_out(entry, &kept_out)
                     && (ignored || !is_dir(entry) || !has_cache_tag(entry.path()))
             })
@@ -170,7 +169,8 @@ impl Scope<'_> {
     fn left_some_out(&self, directory: &Path, seen: usize) -> bool {
         std::fs::read_dir(directory).is_ok_and(|entries| {
             let names = entries.flatten().map(|entry| entry.file_name());
-            let visible = names.filter(|name| name != GIT_DIR && (self.hidden || !is_hidden(name)));
+            let visible =
+                names.filter(|name| !is_git_dir(name) && (self.hidden || !is_hidden(name)));
             visible.count() > seen
         })
     }
