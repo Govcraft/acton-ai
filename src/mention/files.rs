@@ -1,11 +1,13 @@
 //! The actor that keeps one folder's list of files.
 
+use super::dropped::{read_paste, Dropped, PasteRead, ReadPaste};
 use super::pictures::{prepare, Attached, LeftOut};
 use super::rank::{matches, FileMatch, Parts};
 use super::walk::{walk, Coverage, Entry, Limits, Reach};
 use crate::messages::Content;
 use acton_reactive::prelude::runtime::sync::CancellationToken;
 use acton_reactive::prelude::*;
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -190,6 +192,9 @@ pub struct ProjectFiles {
     outdated: bool,
     /// What was last sent for the question.
     told: Option<FilesFound>,
+    /// The pictures the person dropped, with every link resolved. A message
+    /// may name these wherever they are.
+    dropped: Arc<HashSet<PathBuf>>,
     /// Says to the work under way that the actor is stopping.
     stopping: CancellationToken,
 }
@@ -221,6 +226,14 @@ struct Ranked {
     found: FilesFound,
 }
 
+/// What a paste turned out to be, for the one who asked.
+#[acton_message]
+struct PasteWasRead {
+    read: PasteRead,
+    files: Vec<PathBuf>,
+    asker: OutboundEnvelope,
+}
+
 impl ProjectFiles {
     /// Starts the actor. It walks the folder when it is first asked.
     pub async fn start(runtime: &mut ActorRuntime, config: ProjectFilesConfig) -> ActorHandle {
@@ -232,7 +245,8 @@ impl ProjectFiles {
     /// Sets up an actor that somebody else starts, such as a supervisor.
     ///
     /// Nothing is carried from one incarnation to the next. The next
-    /// [`FindFiles`] walks the folder again.
+    /// [`FindFiles`] walks the folder again, and pictures that were dropped
+    /// have to be dropped again.
     pub fn configure(files: &mut ManagedActor<Idle, Self>, config: &ProjectFilesConfig) {
         files.model.config = Some(config.clone());
 
@@ -294,6 +308,18 @@ impl ProjectFiles {
         files.act_on::<PrepareMessage>(|actor, ctx| {
             start_preparing(actor, ctx.message().clone(), ctx.reply_envelope());
             Reply::ready()
+        });
+        files.act_on::<ReadPaste>(|actor, ctx| {
+            start_reading(actor, ctx.message().text.clone(), ctx.reply_envelope());
+            Reply::ready()
+        });
+        files.mutate_on::<PasteWasRead>(|actor, ctx| {
+            let PasteWasRead { read, files, asker } = ctx.message().clone();
+            if !files.is_empty() {
+                Arc::make_mut(&mut actor.model.dropped).extend(files);
+            }
+            // Only now, so that a message that names them finds them known.
+            Reply::pending(async move { asker.send(read).await })
         });
 
         files.before_stop(|actor| {
@@ -416,16 +442,36 @@ fn start_preparing(
     let Some(config) = actor.model.config.clone() else {
         return;
     };
+    let dropped = Arc::clone(&actor.model.dropped);
     actor.handle().tracker().spawn(async move {
         let as_text = message.text.clone();
         let prepared = runtime::task::spawn_blocking(move || {
             let reach = Reach::new(&config.folder, &config.kept_out).ok();
-            prepare(reach.as_ref(), &message.text, &message.attached)
+            prepare(reach.as_ref(), &message.text, &message.attached, &dropped)
         });
         let (content, left_out) = prepared
             .await
             .unwrap_or_else(|_| (as_text.into(), Vec::new()));
         asker.send(MessagePrepared { content, left_out }).await;
+    });
+}
+
+/// Looks whether `text` is the paths of pictures.
+fn start_reading(
+    actor: &ManagedActor<Started, ProjectFiles>,
+    text: String,
+    asker: OutboundEnvelope,
+) {
+    let Some(config) = actor.model.config.clone() else {
+        return;
+    };
+    let me = actor.handle().clone();
+    actor.handle().tracker().spawn(async move {
+        let pasted = text.clone();
+        let read = runtime::task::spawn_blocking(move || read_paste(&config.folder, &pasted));
+        let Dropped { mentions, files } = read.await.unwrap_or_default();
+        let read = PasteRead { text, mentions };
+        me.send(PasteWasRead { read, files, asker }).await;
     });
 }
 
@@ -780,6 +826,44 @@ mod tests {
         assert_eq!(notes.shown, at("notes.txt").display().to_string());
         assert!(matches!(folder.why, WhyLeftOut::Unreadable { .. }));
         assert_eq!(broken.why, WhyLeftOut::NotAPicture);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_picture_may_be_anywhere_and_its_neighbours_may_not() {
+        let place = Place::with(&[], |dir, config| {
+            config.keep_out_of(dir.join("project/shut"))
+        })
+        .await;
+        for file in ["my shot.png", "other.png", "project/shut/a.png"] {
+            write(place.dir.path(), file, &PNG);
+        }
+        let at = place.dir.path().display();
+        let other = format!("@{at}/other.png");
+        let mut text = other.clone();
+        for pasted in [
+            format!("{at}/my\\ shot.png"),
+            format!("{at}/project/shut/a.png"),
+        ] {
+            let paste = ReadPaste::new(pasted).expect("a path");
+            let read = place.files.ask(paste).await.expect("an answer");
+            assert_eq!(read.mentions.len(), 1, "{read:?}");
+            text = format!("{} {text}", read.mentions[0]);
+        }
+        let prepared = place.prepare(&text).await;
+        assert_eq!(prepared.content.images().count(), 2, "{text}");
+        assert_eq!(
+            left_out(&prepared),
+            [(&other[1..], &WhyLeftOut::OutOfReach)]
+        );
+
+        // The name now leads to a file nobody dropped.
+        let shot = place.dir.path().join("my shot.png");
+        std::fs::remove_file(&shot).unwrap();
+        std::os::unix::fs::symlink(place.dir.path().join("other.png"), &shot).unwrap();
+        let prepared = place.prepare(&format!("@\"{}\"", shot.display())).await;
+        assert_eq!(prepared.content.images().count(), 0);
+        assert_eq!(prepared.left_out[0].why, WhyLeftOut::OutOfReach);
     }
 
     /// The name is the project's, the file is not.

@@ -176,6 +176,8 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      Tab               complete a command. At a question about a call: say\n  \
      \x20                 no, and what to do instead\n  \
      Alt+Enter, Ctrl+J start a new line in the message\n  \
+     Ctrl+Z            put back the path of a picture that was dropped on\n  \
+     \x20                 the window, so that it is only text\n  \
      Ctrl+C            stop the answer in progress\n  \
      Ctrl+O            open the whole output of a command, or all of\n  \
      \x20                 what a question is about, and close it\n  \
