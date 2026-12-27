@@ -89,7 +89,7 @@ use crate::config::{ActonAIConfig, ApprovalMode};
 use crate::memory::persistence::BUSY_WAIT;
 use crate::memory::{LookUpCall, MEMORY_FORGET_TOOL, MEMORY_UPDATE_TOOL};
 use crate::policy::{name_matches, ApprovalDecision, ToolInvocation};
-use crate::secrets::Secrets;
+use crate::secrets::{SecretSource, Secrets};
 use crate::types::{ConversationId, TurnId};
 
 /// How long the hook waits on the desk: as long as a person takes.
@@ -263,9 +263,10 @@ impl Answered {
     /// Adds what the person wrote: why not, or what to do instead.
     ///
     /// It counts with [`Answer::No`] alone. The desk takes the space around
-    /// it away, cuts it past [`WORDS_MAX_CHARS`] with a note that says so,
-    /// and takes the runtime's own provider keys out of it. The model then
-    /// reads it, the turn's record keeps it, and [`CallAnswered`] says it.
+    /// it away, takes out of it the [keys and tokens](crate::secrets) the
+    /// runtime knows at that moment, and cuts it past [`WORDS_MAX_CHARS`]
+    /// with a note that says so. The model then reads it, the turn's record
+    /// keeps it, and [`CallAnswered`] says it.
     #[must_use]
     pub fn saying(mut self, words: impl Into<String>) -> Self {
         self.words = Some(words.into());
@@ -511,8 +512,8 @@ impl Approvals {
 
     /// Starts the desk under the mode `named`, or the one these stand for
     /// where nobody named one. `listed` is the `allow` list of the tool
-    /// policy in force, when it has one, and `keys` are taken out of what
-    /// a person writes with a no. Until someone
+    /// policy in force, when it has one, and what `secrets` gives is taken
+    /// out of what a person writes with a no. Until someone
     /// [staffs](Self::staff) the desk, a call that would need asking about
     /// is refused.
     pub(crate) async fn open(
@@ -520,7 +521,7 @@ impl Approvals {
         runtime: &mut ActorRuntime,
         named: Option<ApprovalMode>,
         listed: Option<Vec<String>>,
-        keys: Secrets,
+        secrets: SecretSource,
     ) {
         if self.desk.get().is_some() {
             return;
@@ -530,7 +531,7 @@ impl Approvals {
         desk.model.named = named;
         desk.model.listed = listed;
         desk.model.never_unasked = self.never_unasked;
-        desk.model.keys = keys;
+        desk.model.secrets = secrets;
 
         desk.mutate_on::<Decide>(|actor, ctx| {
             let Decide { invocation, leash } = ctx.message().clone();
@@ -870,8 +871,28 @@ struct Open {
 enum Effect {
     /// A ruling, to the hook that asked, and what to announce about it.
     Decided(OutboundEnvelope, ApprovalDecision, Box<CallAnswered>),
+    /// A no with words, which are cleaned before anybody gets them.
+    Clean(Box<Worded>),
     /// A question, to the person.
     Ask(Box<Asking>),
+}
+
+/// A call the person declined, and what they wrote with their no.
+#[derive(Debug)]
+struct Worded {
+    invocation: ToolInvocation,
+    words: String,
+    secrets: SecretSource,
+    reply: OutboundEnvelope,
+}
+
+impl Worded {
+    /// The ruling, with every secret known now taken out of the words.
+    async fn cleaned(self) -> (OutboundEnvelope, ApprovalDecision, CallAnswered) {
+        let words = said(&self.words, &self.secrets.now().await);
+        let refused = Some(ApprovalDecision::Declined { words });
+        ruling(self.invocation, DecidedBy::Declined, refused, self.reply)
+    }
 }
 
 /// A ruling on `invocation` by `by`, which lets it run when `refused` is
@@ -882,6 +903,17 @@ fn decided(
     refused: Option<ApprovalDecision>,
     reply: OutboundEnvelope,
 ) -> Effect {
+    let (reply, decision, answered) = ruling(invocation, by, refused, reply);
+    Effect::Decided(reply, decision, Box::new(answered))
+}
+
+/// What [`decided`] sends: the decision, and what is announced of it.
+fn ruling(
+    invocation: ToolInvocation,
+    by: DecidedBy,
+    refused: Option<ApprovalDecision>,
+    reply: OutboundEnvelope,
+) -> (OutboundEnvelope, ApprovalDecision, CallAnswered) {
     let words = match &refused {
         Some(ApprovalDecision::Declined { words }) => words.clone(),
         _ => None,
@@ -896,7 +928,7 @@ fn decided(
         words,
     };
     let decision = refused.unwrap_or(ApprovalDecision::Approve);
-    Effect::Decided(reply, decision, Box::new(answered))
+    (reply, decision, answered)
 }
 
 /// A question and who it goes to.
@@ -959,11 +991,19 @@ fn deliver(
     async move {
         for effect in effects {
             match effect {
-                // Announced first: by the time the call runs, the broker
-                // has it for every listener.
                 Effect::Decided(reply, decision, answered) => {
-                    broker.broadcast(*answered).await;
-                    reply.send(decision).await;
+                    announce(&broker, reply, decision, *answered).await;
+                }
+                // Sign-in tokens are read from the disk, and nobody else's
+                // question waits for that. The call is off the desk
+                // already, so nothing that comes meanwhile can be taken for
+                // its answer. The desk's stop waits until it is told.
+                Effect::Clean(worded) => {
+                    let broker = broker.clone();
+                    desk.tracker().spawn(async move {
+                        let (reply, decision, answered) = worded.cleaned().await;
+                        announce(&broker, reply, decision, answered).await;
+                    });
                 }
                 Effect::Ask(asking) => {
                     let Asking { person, question } = *asking;
@@ -974,6 +1014,18 @@ fn deliver(
             }
         }
     }
+}
+
+/// Announces a ruling and gives it to the hook that asked. In this order:
+/// by the time the call runs, the broker has it for every listener.
+async fn announce(
+    broker: &ActorHandle,
+    reply: OutboundEnvelope,
+    decision: ApprovalDecision,
+    answered: CallAnswered,
+) {
+    broker.broadcast(answered).await;
+    reply.send(decision).await;
 }
 
 /// How the rules read for one tool, before anyone is asked.
@@ -1043,8 +1095,8 @@ struct Desk {
     /// Tools already reported as refused, so the hint appears once each.
     warned: BTreeSet<String>,
     tickets: u64,
-    /// The keys the runtime calls its services with.
-    keys: Secrets,
+    /// Asked for what a person's words are cleaned of, each time.
+    secrets: SecretSource,
 }
 
 impl Desk {
@@ -1311,9 +1363,10 @@ impl Desk {
         };
         let conversation = open.invocation.conversation.clone();
         let tool = open.invocation.tool_name.clone();
-        let (by, refused) = match answer {
-            Answer::Yes => (DecidedBy::Person, None),
-            Answer::Always => {
+        let words = words.filter(|words| !words.trim().is_empty());
+        let effect = match (answer, words) {
+            (Answer::Yes, _) => decided(open.invocation, DecidedBy::Person, None, open.reply),
+            (Answer::Always, _) => {
                 // "Always" for a tool that is asked about every time is
                 // a yes to this call.
                 if !self.each_time.contains(&tool) {
@@ -1322,17 +1375,20 @@ impl Desk {
                         .or_default()
                         .insert(tool);
                 }
-                (DecidedBy::Person, None)
+                decided(open.invocation, DecidedBy::Person, None, open.reply)
             }
-            Answer::No => {
-                let words = words.and_then(|words| said(&words, &self.keys));
-                (
-                    DecidedBy::Declined,
-                    Some(ApprovalDecision::Declined { words }),
-                )
+            (Answer::No, Some(words)) => Effect::Clean(Box::new(Worded {
+                invocation: open.invocation,
+                words,
+                secrets: self.secrets.clone(),
+                reply: open.reply,
+            })),
+            (Answer::No, None) => {
+                let refused = Some(ApprovalDecision::Declined { words: None });
+                decided(open.invocation, DecidedBy::Declined, refused, open.reply)
             }
         };
-        effects.push(decided(open.invocation, by, refused, open.reply));
+        effects.push(effect);
         let at = self.post_of(conversation.as_ref());
         self.advance(at.as_ref(), &mut effects);
         effects
@@ -1507,7 +1563,7 @@ mod tests {
                 runtime,
                 approvals.named_under(&crate::config::ActonAIConfig::default()),
                 None,
-                Secrets::default(),
+                SecretSource::default(),
             )
             .await;
         approvals
@@ -1517,7 +1573,7 @@ mod tests {
     async fn open_unattended(runtime: &mut ActorRuntime, named: &[&str]) -> Approvals {
         let approvals = Approvals::refusing_by_default(named.iter().copied());
         approvals
-            .open(runtime, None, None, Secrets::default())
+            .open(runtime, None, None, SecretSource::default())
             .await;
         approvals
     }
@@ -2088,7 +2144,7 @@ mod tests {
                 &mut runtime,
                 approvals.named_under(&crate::config::ActonAIConfig::default()),
                 None,
-                Secrets::default(),
+                SecretSource::default(),
             )
             .await;
         assert_eq!(approvals.mode().await, Some(ApprovalMode::Ask));
@@ -2134,7 +2190,7 @@ mod tests {
             .iter()
             .filter_map(|effect| match effect {
                 Effect::Ask(asking) => Some(asking.question.ticket),
-                Effect::Decided(..) => None,
+                Effect::Decided(..) | Effect::Clean(_) => None,
             })
             .collect()
     }
@@ -2162,6 +2218,28 @@ mod tests {
 
         // An answer for a question that is no longer open changes nothing.
         assert!(desk.answered(Answered::new(1, Answer::Yes)).is_empty());
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn words_being_cleaned_hold_up_no_question_and_are_answered_once() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let somebody = person(&mut runtime, Answer::Yes).await;
+        let tools = ["bash", "write_file", "bash"];
+        let (mut desk, _held, _taken) = desk_with_three_calls(&somebody, tools);
+
+        let next = desk.answered(Answered::new(1, Answer::No).saying("use make"));
+        assert!(matches!(&next[..], [Effect::Clean(_), Effect::Ask(_)]));
+        assert_eq!(questions(&next), [2]);
+        // Whatever else comes for it, it is answered, and the question in
+        // front of the person stays.
+        assert!(desk.answered(Answered::new(1, Answer::Always)).is_empty());
+        assert!(desk.abandoned(1).is_empty());
+        assert!(desk.remembered.is_empty());
+
+        // There is nothing to clean in a no without words.
+        let next = desk.answered(Answered::new(2, Answer::No).saying(" \n"));
+        assert!(matches!(&next[..], [Effect::Decided(..), Effect::Ask(_)]));
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 

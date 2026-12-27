@@ -131,6 +131,8 @@ pub enum NotChosen {
     /// The configuration has no such setting, because the provider the
     /// conversation is on is not in it.
     NotListed,
+    /// The configuration did not say in time what the setting takes.
+    NoAnswer,
 }
 
 impl fmt::Display for NotChosen {
@@ -141,6 +143,7 @@ impl fmt::Display for NotChosen {
             Self::NotListed => {
                 f.write_str("the provider this conversation is on is not in the configuration")
             }
+            Self::NoAnswer => f.write_str("the configuration did not answer"),
         }
     }
 }

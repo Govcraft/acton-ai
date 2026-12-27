@@ -175,7 +175,8 @@ pub struct SendNext;
 
 /// To the session: put the last question to the model again.
 /// [`View::retry`] says what that would be. It does nothing after
-/// [`Pause`], when the model is about to be replaced.
+/// [`Pause`], when the model is about to be replaced, or while a
+/// [choice](super::choices::ChatSettings::choosing) waits.
 #[acton_message]
 pub struct TryAgain;
 
@@ -578,6 +579,10 @@ pub(super) fn configure(
     if setup.shell.is_none() {
         rules = rules.questions_only();
     }
+    if setup.view.borrow().settings.choosing {
+        // They may have been meant for another model.
+        rules.apply(Event::Held);
+    }
     chat.model.rules = rules;
     chat.model.choices = Choices::resumed(setup.view.borrow().settings.clone());
     chat.model.carried = setup.carried.borrow().clone();
@@ -769,7 +774,15 @@ fn from_the_turn(chat: &mut ManagedActor<Idle, ChatSession>) {
     });
     chat.mutate_on::<AnythingToAdd>(|actor, ctx| {
         let asked = ctx.message();
-        let handed = actor.model.rules.hand_in(&asked.turn_id);
+        // The turn stays with the provider it began with. What is sent once
+        // the chat has moved to another is for that one.
+        let ai = &actor.model.setup().ai;
+        let has_moved = actor.model.choices.answers(ai) != actor.model.carried.asked_of;
+        let handed = if has_moved {
+            Vec::new()
+        } else {
+            actor.model.rules.hand_in(&asked.turn_id)
+        };
         let answer = asked.answer(handed.into_iter().filter_map(|waiting| {
             let said = Question::new(waiting.text).with_images(waiting.images);
             Some(Addition::new(waiting.id.as_message()?, said.content()))
@@ -913,6 +926,9 @@ fn from_the_rest(chat: &mut ManagedActor<Idle, ChatSession>) {
     });
     chat.mutate_on::<Prepared>(|actor, ctx| {
         let prepared = ctx.message().clone();
+        let Some(prepared) = actor.model.choices.keep_back(prepared) else {
+            return Reply::ready();
+        };
         let turn = prepared.turn.clone();
         let asking = actor.model.asking.take_if(|asking| asking.turn == turn);
         let Some(mut asking) = asking else {
@@ -944,6 +960,8 @@ fn from_the_rest(chat: &mut ManagedActor<Idle, ChatSession>) {
                 memory.send(NewsTold { news }).await;
             });
         }
+        // The person may have moved the chat while it was prepared.
+        actor.model.carried.asked_of = actor.model.choices.answers(&setup.ai);
         begin(&setup, asking, &mut doing);
         doing.all()
     });
@@ -1020,7 +1038,7 @@ impl ChatSession {
     /// The chat as a front end draws it.
     fn view(&self) -> View {
         View {
-            settings: self.choices.view(),
+            settings: self.choices.view(self.rules.holds_what_waits()),
             last_turn: self.carried.last.clone(),
             ..self.rules.view()
         }
@@ -1041,6 +1059,9 @@ impl ChatSession {
 /// need.
 pub(super) fn publish(model: &mut ChatSession) {
     model.writing.behind = false;
+    model
+        .choices
+        .keep_reason_while(model.rules.holds_what_waits());
     if let Some(setup) = &model.setup {
         setup.view.send_replace(model.view());
         setup.carried.send_replace(model.carried.clone());
