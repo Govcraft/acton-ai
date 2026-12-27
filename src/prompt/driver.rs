@@ -22,6 +22,7 @@ use crate::messages::{
 };
 use crate::policy::{ToolPolicy, TurnCounts};
 use crate::record::{ContextNote, LeftOut, Summarized};
+use crate::remedy::Remedy;
 use crate::telemetry::metrics;
 use crate::telemetry::spans::TurnSpan;
 use crate::types::{AgentId, ConversationId, CorrelationId, TurnId};
@@ -376,16 +377,21 @@ impl TurnDriver {
         if self.candidates.len() > 1 {
             match handle.ask(CheckHealth).await {
                 Ok(ProviderHealth::Open { remaining }) => {
-                    return Err(Unserved::Unavailable(format!(
-                        "circuit open for another {}s",
-                        remaining.as_secs(),
-                    )));
+                    return Err(Unserved::Unavailable {
+                        reason: format!("circuit open for another {}s", remaining.as_secs()),
+                        remedy: Some(Remedy::TryAgain {
+                            after: Some(remaining),
+                        }),
+                    });
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    return Err(Unserved::Unavailable(format!(
-                        "could not reach the provider to check its circuit: {error}"
-                    )));
+                    return Err(Unserved::Unavailable {
+                        reason: format!(
+                            "could not reach the provider to check its circuit: {error}"
+                        ),
+                        remedy: None,
+                    });
                 }
             }
         }
@@ -554,7 +560,7 @@ impl TurnDriver {
         match result {
             Ok(result) => Event::RoundEnded {
                 correlation_id,
-                result,
+                result: Box::new(result),
             },
             Err(error) => Event::Unserved(Unserved::Rejected(error)),
         }

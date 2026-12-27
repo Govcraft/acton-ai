@@ -1142,7 +1142,7 @@ impl Conversation {
         if !self.runtime.has_provider(&name) {
             let known: Vec<String> = self.runtime.provider_names().collect();
             return Err(ActonAIError::configuration(
-                "provider",
+                crate::remedy::NO_PROVIDER,
                 format!(
                     "no provider is named '{name}'. The runtime has: {}",
                     known.join(", ")

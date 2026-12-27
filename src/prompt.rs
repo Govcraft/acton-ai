@@ -3070,6 +3070,9 @@ pub(crate) struct RoundResult {
     /// Why the round failed, in words for the caller; see
     /// [`crate::messages::LLMStreamEnd::failure_reason`].
     pub(crate) failure_reason: Option<String>,
+    /// What a person can do about it; see
+    /// [`crate::messages::LLMStreamEnd::remedy`].
+    pub(crate) remedy: Option<crate::remedy::Remedy>,
     /// Whether the round failed for want of a sign-in; see
     /// [`crate::messages::LLMStreamEnd::sign_in_required`].
     pub(crate) sign_in_required: bool,

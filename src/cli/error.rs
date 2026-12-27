@@ -4,6 +4,7 @@
 
 use crate::error::ActonAIError;
 use crate::memory::PersistenceError;
+use crate::remedy::Remedy;
 use std::fmt;
 
 /// Exit codes for the CLI.
@@ -430,14 +431,7 @@ impl CliError {
             CliErrorKind::NoInput => Some(format!(
                 "pipe input (`echo hi | {program} chat`) or pass `-m \"...\"`"
             )),
-            CliErrorKind::SignInRequired { .. }
-            | CliErrorKind::Framework(ActonAIError {
-                kind: crate::error::ActonAIErrorKind::SignInRequired { .. },
-                ..
-            }) => Some(format!(
-                "run `{program} login chatgpt` in a terminal on this machine; it opens your \
-                 browser"
-            )),
+            CliErrorKind::SignInRequired { .. } => Some(sign_in_with(program)),
             CliErrorKind::ProviderUnavailable { .. } => Some(
                 "check the provider config in acton-ai.toml; run with `-vv` for details"
                     .to_string(),
@@ -453,16 +447,33 @@ impl CliError {
             CliErrorKind::Configuration(_) => {
                 Some("see acton-ai.toml search paths: ./acton-ai.toml then ~/.config/acton-ai/config.toml".to_string())
             }
-            CliErrorKind::Framework(error) if error.is_no_progress() => Some(
-                "the model was stuck, so sending the same request again is likely to end the \
-                 same way: say what to try instead, or use a stronger model. \
-                 `max_repeated_rounds` under [defaults] in acton-ai.toml sets the limit, and 0 \
-                 turns the check off"
-                    .to_string(),
-            ),
+            CliErrorKind::Framework(error) => error
+                .remedies()
+                .iter()
+                .find_map(|remedy| said_beside(remedy, program)),
             _ => None,
         }
     }
+}
+
+/// What a failure's own words leave out about the step to take. They name
+/// the setting or the account for the other steps already.
+fn said_beside(remedy: &Remedy, program: &str) -> Option<String> {
+    match remedy {
+        Remedy::SignIn { .. } => Some(sign_in_with(program)),
+        Remedy::SayItDifferently => Some(
+            "the model was stuck, so sending the same request again is likely to end the \
+             same way: say what to try instead, or use a stronger model. \
+             `max_repeated_rounds` under [defaults] in acton-ai.toml sets the limit, and 0 \
+             turns the check off"
+                .to_string(),
+        ),
+        _ => None,
+    }
+}
+
+fn sign_in_with(program: &str) -> String {
+    format!("run `{program} login chatgpt` in a terminal on this machine; it opens your browser")
 }
 
 /// Return the closest string in `candidates` to `input` above `threshold`,

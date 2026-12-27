@@ -54,6 +54,7 @@ use crate::messages::{
     PlanUpdated, TurnLifecycle,
 };
 use crate::record::{ContextFigures, StoredRecord, TurnEnding, TurnReceipt};
+use crate::remedy::Remedy;
 use crate::session::row::LastExchange;
 use crate::session::turn::Saved;
 use crate::shell::{
@@ -2544,18 +2545,20 @@ fn room_for_output() -> (u16, u16) {
 /// Why a turn failed, in the words the same failure gets when it ends a
 /// one-shot run, and how to send the message again.
 fn failure_lines(failure: &ActonAIError) -> Vec<Line> {
+    let steps: Vec<_> = failure.remedies().iter().filter_map(step_here).collect();
     let failure = CliError::from(failure.clone());
     let mut lines = vec![Line::plain("  ")
         .with(Tone::Bad, "✗ ")
         .with(Tone::Strong, failure.to_string())];
-    if failure.class() == crate::cli::error::FailureClass::SignInRequired {
-        // The chat can do what the hint for a script names a command for.
+    // The chat can do what the hint for a script names a command for.
+    for (command, does) in &steps {
         lines.push(
             Line::plain("    ")
-                .with(Tone::Accent, "/login")
-                .with(Tone::Plain, " signs you in, here."),
+                .with(Tone::Accent, *command)
+                .with(Tone::Plain, format!(" {does}")),
         );
-    } else if let Some(hint) = failure.hint() {
+    }
+    if let Some(hint) = failure.hint().filter(|_| steps.is_empty()) {
         lines.push(Line::plain("    ").with(Tone::Plain, hint));
     }
     lines.push(
@@ -2564,6 +2567,18 @@ fn failure_lines(failure: &ActonAIError) -> Vec<Line> {
             .with(Tone::Dim, " sends it again."),
     );
     lines
+}
+
+/// The command of this chat that takes the step, and what it does. `None`
+/// for a step that is taken elsewhere, which the error says in words.
+fn step_here(remedy: &Remedy) -> Option<(&'static str, &'static str)> {
+    match remedy {
+        Remedy::SignIn { .. } => Some(("/login", "signs you in, here.")),
+        Remedy::RaiseCap { .. } => Some(("/settings", "shows the cap and raises it, here.")),
+        Remedy::PickModel { .. } => Some(("/model", "moves this chat to another of your models.")),
+        Remedy::Shorten => Some(("/clear", "starts again, without the earlier messages.")),
+        _ => None,
+    }
 }
 
 fn help() -> Vec<Line> {
@@ -2674,6 +2689,34 @@ mod tests {
                 "    3 assistant Take an umbrella.",
             ]
         );
+    }
+
+    #[test]
+    fn a_failure_names_the_command_of_this_chat_that_helps() {
+        let shown = |failure: ActonAIError| -> Vec<String> {
+            failure_lines(&failure).iter().map(Line::text).collect()
+        };
+        let cap = shown(ActonAIError::budget_exceeded(
+            crate::accounting::BudgetScope::Total,
+            1,
+            2,
+        ));
+        assert_eq!(cap[1], "    /settings shows the cap and raises it, here.");
+        assert!(cap[2].contains("/retry"), "{cap:?}");
+
+        let sign_in = shown(ActonAIError::sign_in_required(
+            "plan",
+            "nobody is signed in",
+        ));
+        assert_eq!(sign_in[1], "    /login signs you in, here.");
+
+        // Taken elsewhere, so the error alone says it.
+        let key = shown(
+            ActonAIError::provider_error("the API key was refused").with_remedy(Remedy::AddKey {
+                provider: "main".to_owned(),
+            }),
+        );
+        assert_eq!(key.len(), 2, "{key:?}");
     }
 
     #[test]

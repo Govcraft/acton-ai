@@ -19,7 +19,9 @@ fn failed_step() -> HostError {
 
 fn rejected(why: Unserved) -> HostError {
     match why {
-        Unserved::Unavailable(reason) => ActonAIError::provider_error(reason).into(),
+        Unserved::Unavailable { reason, remedy } => ActonAIError::provider_error(reason)
+            .with_remedy(remedy)
+            .into(),
         Unserved::Rejected(error) => error.into(),
     }
 }
@@ -106,7 +108,9 @@ impl RoundHost {
                 result,
             } => {
                 if result.stop_reason == StopReason::Error {
-                    return Err(ActonAIError::provider_error("portable model round failed").into());
+                    return Err(ActonAIError::provider_error("portable model round failed")
+                        .with_remedy(result.remedy)
+                        .into());
                 }
                 let message = if result.tool_calls.is_empty() {
                     Message::assistant(result.text)
