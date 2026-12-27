@@ -208,6 +208,46 @@ struct ApiTool {
     cache_control: Option<CacheControl>,
 }
 
+/// The tools that `messages` hold calls of, each once, for a request that
+/// defines none. It goes with [`ApiToolChoice::None`], so none of them can
+/// be called.
+///
+/// A conversation can go on without the tools it began with, as when a test
+/// case is run by a job that has none. The service is said to refuse a
+/// request with tool blocks and no tools: another client,
+/// [LiteLLM](https://github.com/BerriAI/litellm), defines a made-up tool for
+/// this case. The
+/// [documentation](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools)
+/// does not mention it, and nobody has tried it here with a real key.
+fn tools_used(messages: &[ApiMessage]) -> Vec<ApiTool> {
+    let mut used: Vec<ApiTool> = Vec::new();
+    for message in messages {
+        let ApiContent::Blocks(blocks) = &message.content else {
+            continue;
+        };
+        for block in blocks {
+            let name = match block {
+                ContentBlock::ToolUse { name, .. } => name.as_str(),
+                // A reply sent back exactly as it came.
+                ContentBlock::Returned(block) if block["type"] == "tool_use" => {
+                    block["name"].as_str().unwrap_or_default()
+                }
+                _ => continue,
+            };
+            if !name.is_empty() && !used.iter().any(|tool| tool.name == name) {
+                used.push(ApiTool {
+                    name: name.to_string(),
+                    description: "Used earlier in this conversation. Not available now."
+                        .to_string(),
+                    input_schema: serde_json::json!({ "type": "object" }),
+                    cache_control: None,
+                });
+            }
+        }
+    }
+    used
+}
+
 /// Tool-choice constraint in the Anthropic Messages API format.
 ///
 /// The API models this as an object with a discriminating `type` key, so it
@@ -566,7 +606,14 @@ impl AnthropicClient {
         }
         let (system, mut api_messages, returned) = self.convert_messages(messages);
         let system = system.map(ApiSystem::Text);
-        let tools = tools.map(|t| self.convert_tools(t));
+        let mut tools = tools.map(|t| self.convert_tools(t));
+        if tools.as_ref().is_none_or(Vec::is_empty) {
+            let used = tools_used(&api_messages);
+            if !used.is_empty() {
+                tools = Some(used);
+                form.tool_choice = Some(ApiToolChoice::None);
+            }
+        }
         let fingerprint = thinking::settle(
             thinking::Opening {
                 base_url: &self.config.base_url,
@@ -1710,6 +1757,55 @@ mod tests {
             "empty text block reached the wire: {wire}"
         );
         assert!(wire.contains("tool_use"));
+    }
+
+    #[test]
+    fn a_request_without_tools_names_the_ones_its_history_called() {
+        let client = AnthropicClient::new(ProviderConfig::new("test-key")).unwrap();
+        let call = |id: &str, name: &str| ToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments: serde_json::json!({}),
+        };
+        let messages = [
+            Message::user("look around"),
+            Message::assistant_with_tools("", vec![call("1", "glob"), call("2", "read_file")]),
+            Message::tool("1", "a.rs"),
+            Message::tool("2", "fn main() {}"),
+            Message::assistant_with_tools("", vec![call("3", "glob")]),
+            Message::tool("3", "b.rs"),
+            Message::user("and now?"),
+        ];
+        let sent = |messages: &[Message], tools: Option<&[ToolDefinition]>| {
+            let request = request_of(messages, tools, None, None);
+            let (body, ..) = client
+                .request_body(request, false, Without::default())
+                .unwrap();
+            serde_json::to_value(&body).unwrap()
+        };
+
+        for none in [None, Some(&[][..])] {
+            let body = sent(&messages, none);
+            let tools = body["tools"].as_array().unwrap();
+            let names: Vec<_> = tools.iter().map(|tool| &tool["name"]).collect();
+            assert_eq!(names, ["glob", "read_file"]);
+            assert_eq!(body["tool_choice"], serde_json::json!({ "type": "none" }));
+        }
+
+        // Nothing is added where nothing was called, or where the request
+        // has tools of its own.
+        let body = sent(&messages[..1], None);
+        assert!(body.get("tools").is_none() && body.get("tool_choice").is_none());
+        let own = [ToolDefinition {
+            name: "bash".to_string(),
+            description: "Runs a command".to_string(),
+            input_schema: serde_json::json!({ "type": "object" }),
+            idempotent: false,
+            parallel: false,
+        }];
+        let body = sent(&messages, Some(&own));
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        assert!(body.get("tool_choice").is_none());
     }
 
     #[test]

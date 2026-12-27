@@ -321,6 +321,15 @@ impl JobPlan {
         self.names_live.contains(&tool)
     }
 
+    /// Every tool a run of this job is offered.
+    pub(crate) fn tool_names(&self) -> Vec<String> {
+        let mut names = self.rt.ai.injected_tool_names();
+        if let Some(only) = &self.tools {
+            names.retain(|name| only.contains(name));
+        }
+        names
+    }
+
     /// Reads the config, finds the job and launches the runtime it needs.
     pub(crate) async fn prepare(
         setup: &JobSetup<'_>,

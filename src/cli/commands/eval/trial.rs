@@ -6,7 +6,7 @@
 
 use super::results::{Scored, TrialError, TrialResult};
 use crate::again::bench::{Trial, Trials};
-use crate::case::{Case, Observed, Speaker};
+use crate::case::{Case, Observed, Said};
 use crate::cli::commands::run_job::{JobPlan, Ran, Structured};
 use crate::cli::error::CliError;
 use crate::cli::output::OutputWriter;
@@ -127,10 +127,7 @@ impl Work {
         if !case.history.is_empty() {
             // A case made from a turn of a chat goes on from what was said
             // before it. The system prompt is still the plan's.
-            let said = case.history.iter().map(|said| match said.role {
-                Speaker::User => Message::user(said.content.clone()),
-                Speaker::Assistant => Message::assistant(said.content.clone()),
-            });
+            let said = case.history.iter().map(Said::to_message);
             prompt = prompt.messages(said.chain([Message::user(message.clone())]));
         }
         let max_tool_rounds = prompt.current_max_tool_rounds();
@@ -180,6 +177,7 @@ impl Work {
             output_tokens: 0,
             cost_microusd: None,
             tool_calls: Vec::new(),
+            history_shortened: false,
         };
         let record = match kept {
             Ok((written, record)) => {
@@ -194,6 +192,12 @@ impl Work {
                     .iter()
                     .map(|call| call.name.clone())
                     .collect();
+                result.history_shortened = !case.history.is_empty()
+                    && record.rounds.iter().any(|round| {
+                        round.context.is_some_and(|context| {
+                            context.left_out.is_some() || context.summarized.is_some()
+                        })
+                    });
                 Ok(record)
             }
             Err(error) => Err(error),
@@ -297,6 +301,7 @@ fn errored(trial: Trial, error: TrialError, duration_ms: u64) -> Scored {
             output_tokens: 0,
             cost_microusd: None,
             tool_calls: Vec::new(),
+            history_shortened: false,
         },
     }
 }

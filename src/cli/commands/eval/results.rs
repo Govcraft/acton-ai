@@ -56,6 +56,10 @@ pub(crate) struct TrialResult {
     /// The tools the model called, in the order the calls finished.
     #[serde(default)]
     pub(super) tool_calls: Vec<String>,
+    /// Whether a part of the case's earlier conversation was left out or
+    /// summed up, because it did not fit the model's window.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) history_shortened: bool,
 }
 
 /// Why a run did not finish.
@@ -116,6 +120,9 @@ pub(super) struct Summary {
     pub(super) passed: usize,
     /// Trials whose run did not finish. They are counted as not passed.
     pub(super) errors: usize,
+    /// Trials that were not sent all of their case's earlier conversation.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub(super) history_shortened: usize,
     /// The mean of the cases' pass rates.
     pub(super) pass_rate: f64,
     /// The standard error of `pass_rate`, taking each case as one
@@ -158,6 +165,7 @@ impl Summary {
             trials: trials().count(),
             passed: trials().filter(|trial| trial.passed).count(),
             errors: trials().filter(|trial| trial.error.is_some()).count(),
+            history_shortened: trials().filter(|trial| trial.history_shortened).count(),
             pass_rate: mean(&rates),
             pass_rate_stderr: standard_error(&rates),
             input_tokens: trials().map(|trial| trial.input_tokens).sum(),
@@ -168,6 +176,10 @@ impl Summary {
             duration_ms: Spread::of(&durations),
         }
     }
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 impl Spread {
@@ -594,6 +606,7 @@ mod tests {
             output_tokens: 5,
             cost_microusd: Some(2_000),
             tool_calls: Vec::new(),
+            history_shortened: false,
         }
     }
 

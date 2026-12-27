@@ -1190,6 +1190,21 @@ are replaced in it as in the input, and the same warnings apply: an earlier
 message can hold private data, and a long history makes a long line. The
 system prompt stays out, because it belongs to the setup you are testing.
 
+A history can also hold tool calls and what they returned:
+
+```json
+{"role": "assistant", "content": "", "tool_calls": [{"id": "call_1", "name": "read_file", "arguments": {"path": "a.txt"}}]}
+{"role": "tool", "tool_call_id": "call_1", "content": "the answer is 42"}
+```
+
+`eval` sends them to the model as they are. Each call needs its result after
+it, and each result its call before it. Otherwise the dataset is not read, and
+the error names the line. The job need not have the tools: `eval` names the
+ones it lacks before the trials, and the model reads what they returned and
+cannot call them. A history that does not fit the model's context window is
+shortened as a chat's is. `results.json` marks such a trial with
+`history_shortened`, and the report counts them.
+
 `eval chat` runs such cases as the chat would: with the chat's system prompt
 (`default_system_prompt` under `[cli]`, or the built-in one) and every tool.
 If your configuration has a job named `chat`, that job runs instead. These
@@ -1200,9 +1215,10 @@ things differ from the chat the turn came from:
   allows it.
 - The files are as they are now. A case does not hold the state of the
   workspace at the time of the turn.
-- Tool calls and results of earlier turns are not in `history`, as they are
-  not in a chat's own history either. The project's facts are told only with
-  `--memory`.
+- `case` and `/case` make no case yet of a turn that came after tool calls,
+  because what those returned can be whole files, and a dataset is shared.
+  They say so.
+- The project's facts are told only with `--memory`.
 - The model is not told today's date, as a chat is, unless you pass
   `--date`.
 - `web_search` is not offered, as for any job that does not name it: what a
