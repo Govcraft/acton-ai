@@ -517,7 +517,7 @@ mod tests {
         history.push(Message::assistant(answered));
         let turn = chat
             .saved()
-            .added(&history, Attempt::First, &[])
+            .added(&history, &[], Attempt::First, &[])
             .into_session_turn(&chat.session.name, chat.session.conversation_id.clone());
         let saved = store.ask(SaveSessionTurn { turn }).await;
         saved

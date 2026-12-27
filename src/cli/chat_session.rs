@@ -492,7 +492,9 @@ mod tests {
             });
             let store = store.start().await;
             let turn = [Message::user("one"), Message::assistant("First.")];
-            let added = Saved::default().at(5).added(&turn, Attempt::First, &[]);
+            let added = Saved::default()
+                .at(5)
+                .added(&turn, &[], Attempt::First, &[]);
             let saved = save_turn(
                 &store,
                 "api",
