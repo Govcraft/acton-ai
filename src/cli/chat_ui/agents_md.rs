@@ -19,8 +19,8 @@ use crate::audit::ContextSource;
 use crate::cli::settings::tilde;
 use crate::conversation::Conversation;
 use crate::instructions::{
-    AnswerAbout, AnswerError, InForceNow, InstructionFile, InstructionFiles,
-    InstructionFilesConfig, InstructionsView, LeftOutInstructions, LookNow, Standing,
+    AnswerAbout, AnswerError, DecideLater, InForceNow, InstructionFile, InstructionFiles,
+    InstructionFilesConfig, InstructionsView, LeftOutInstructions, LeftOutTold, LookNow, Standing,
 };
 use crate::memory::MemoryTold;
 
@@ -128,10 +128,6 @@ pub(crate) struct Around {
 pub struct AgentsDesk {
     files: ActorHandle,
     around: Around,
-    /// The files the person wants to decide about later.
-    put_off: Vec<FileShown>,
-    /// What was last said of files that are there and cannot be used.
-    left_out: Vec<String>,
 }
 
 impl AgentsDesk {
@@ -151,8 +147,6 @@ impl AgentsDesk {
         Self {
             files: InstructionFiles::start(runtime, config).await,
             around,
-            put_off: Vec::new(),
-            left_out: Vec::new(),
         }
     }
 
@@ -178,9 +172,7 @@ impl AgentsDesk {
     pub(crate) async fn next(&self) -> Option<(FileShown, FileQuestion)> {
         // What went wrong is said with the message, by `give`.
         let view = self.look().await.ok()?;
-        let file = view
-            .asking()
-            .find(|file| !self.put_off.contains(&file.shown))?;
+        let file = view.next()?;
         Some((file.shown.clone(), FileQuestion::about(file)))
     }
 
@@ -198,13 +190,12 @@ impl AgentsDesk {
 
     /// Passes on what the person said. Returns a line for them when it did
     /// not take.
-    pub(crate) async fn answered(&mut self, shown: FileShown, said: Said) -> Option<String> {
-        self.put_off.retain(|file| *file != shown);
+    pub(crate) async fn answered(&self, shown: FileShown, said: Said) -> Option<String> {
         let answer = match said {
             Said::Use => Answer::Use,
             Said::LeaveOut => Answer::LeaveOut,
             Said::Later => {
-                self.put_off.push(shown);
+                self.files.send(DecideLater { shown }).await;
                 return None;
             }
         };
@@ -223,7 +214,7 @@ impl AgentsDesk {
             Err(error) => error.to_string(),
         };
         // Asking again would go the same way.
-        self.put_off.push(shown);
+        self.files.send(DecideLater { shown }).await;
         Some(format!(
             "AGENTS.md is left out of this chat: {}",
             super::printable(&why)
@@ -232,7 +223,7 @@ impl AgentsDesk {
 
     /// Gives the model what is in force, for the message sent next. Returns
     /// the names of those files, and what the person has to know.
-    pub(crate) async fn give(&mut self, conv: &Conversation) -> (Vec<ContextSource>, Vec<String>) {
+    pub(crate) async fn give(&self, conv: &Conversation) -> (Vec<ContextSource>, Vec<String>) {
         let mut said = Vec::new();
         let given = match self.files.ask_with_timeout(InForceNow, LOOK_WAIT).await {
             Ok(given) => given.in_force,
@@ -247,19 +238,11 @@ impl AgentsDesk {
         }
         conv.set_system_prompt(prompt).await;
 
-        // A file that cannot be used is said once, and again only when that
-        // is no longer what was said.
-        let now = match self.look().await {
-            Ok(view) => view.left_out.iter().map(left_out).collect(),
-            Err(why) => vec![why],
-        };
-        said.extend(
-            now.iter()
-                .filter(|line| !self.left_out.contains(line))
-                .cloned(),
-        );
-        said.dedup();
-        self.left_out = now;
+        said.extend(given.news.trouble.as_deref().map(not_looked_at));
+        said.extend(given.news.files.iter().map(left_out));
+        if !given.news.is_empty() {
+            self.files.send(LeftOutTold { news: given.news }).await;
+        }
         (given.sources, said)
     }
 }
@@ -311,6 +294,7 @@ mod tests {
             shown: FileShown::new("/work/api/AGENTS.md", text),
             text: text.into(),
             standing,
+            put_off: false,
         }
     }
 

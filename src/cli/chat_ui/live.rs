@@ -1454,7 +1454,7 @@ impl Chat<'_> {
             .await;
         // Asked before anything is written, so that the first message goes
         // out with what the person decided.
-        self.settle_files(&mut carried.agents).await;
+        self.settle_files(&carried.agents).await;
         loop {
             self.screen.send(Ready).await;
             let text = loop {
@@ -1603,7 +1603,7 @@ impl Chat<'_> {
                     Next::Go
                 }
                 slash::SlashAction::Agents => {
-                    self.agents(&mut carried.agents).await;
+                    self.agents(&carried.agents).await;
                     Next::Go
                 }
                 slash::SlashAction::Exit => Next::Leave,
@@ -1623,7 +1623,7 @@ impl Chat<'_> {
     }
 
     /// Asks about each instruction file that waits for the person's word.
-    async fn settle_files(&self, agents: &mut Option<AgentsDesk>) {
+    async fn settle_files(&self, agents: &Option<AgentsDesk>) {
         let Some(desk) = agents else { return };
         while let Some((shown, question)) = desk.next().await {
             let said = self.ask_about(question).await;
@@ -1643,7 +1643,7 @@ impl Chat<'_> {
 
     /// `/agents`: asks about the project's instruction files again, those
     /// the person has answered about included.
-    async fn agents(&self, agents: &mut Option<AgentsDesk>) {
+    async fn agents(&self, agents: &Option<AgentsDesk>) {
         let Some(desk) = agents else {
             return self.say(vec![Line::dim(format!("  {NOT_USED}"))]).await;
         };
@@ -1756,9 +1756,9 @@ impl Chat<'_> {
         let text = sent.text;
         // A file that changed since the last message is shown before this
         // one goes out.
-        self.settle_files(&mut carried.agents).await;
+        self.settle_files(&carried.agents).await;
         self.screen.send(TurnBegan).await;
-        let files = match &mut carried.agents {
+        let files = match &carried.agents {
             Some(desk) => {
                 let (files, said) = desk.give(self.conv).await;
                 if !said.is_empty() {
@@ -2354,6 +2354,9 @@ impl Chat<'_> {
         // a machine reached over SSH, whose browser is elsewhere.
         let opened = std::env::var_os("ACTON_AI_NO_BROWSER").is_none()
             && crate::cli::commands::login::open_browser(sign_in.url());
+        // From here Esc gives the sign-in up, and does not leave the chat.
+        // That holds before the words that say so are on the screen.
+        self.screen.send(Working).await;
         self.say(vec![
             Line::of(Tone::Strong, "  Continue with ChatGPT"),
             Line::dim(if opened {
@@ -2369,8 +2372,6 @@ impl Chat<'_> {
         ])
         .await;
 
-        // From here Esc gives the sign-in up, and does not leave the chat.
-        self.screen.send(Working).await;
         let cancel = sign_in.canceller();
         let finished = sign_in.finished();
         tokio::pin!(finished);

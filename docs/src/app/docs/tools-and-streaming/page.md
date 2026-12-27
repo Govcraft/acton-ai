@@ -367,7 +367,7 @@ for notice in runtime.safeguards().notices {
 - **`approval = "auto"`** in the file doesn't count unless you call `follow_auto()`. Until then the desk asks.
 - **A job, an evaluation or a service** adds `unattended()`. The same folders are closed. With a person there, a sign-in that could still be made during the chat counts as if it were there already, because an "always" given now would outlive it. `unattended()` leaves that out.
 - **A chat without tools** starts with `SafeStart::without_tools()`. It leaves out the file's sandbox, tool rules, MCP servers and skills.
-- **`own_files` never closes the folder the tools work in.** A folder of yours that holds it stays open, and `safeguards().left_open` names it.
+- **`own_files` never closes the folder the tools work in.** A folder of yours that holds it stays open, and `safeguards().left_open` names it. The sign-ins, the answers and the settings in it stay closed to the file tools. Only the sign-ins are closed to a shell command, which can change the others there.
 - **`runtime.safeguards()`** says what came of it: what keeps a command in, whether every command is asked about, and which paths are closed. With a hook of your own from `ask`, look at `shell_each_time` and don't offer an "always" for the shell when it is set. The desk is told by itself.
 - **`WorkFolder::of(folder)`** says whether a folder is the home folder, the root, or one a sign-in is kept in, so that you can ask before you give a model tools there.
 
