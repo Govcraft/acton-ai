@@ -251,7 +251,7 @@ class ActonAI(BaseInstalledAgent):
 
     @override
     def parse_version(self, stdout: str) -> str:
-        # "acton-ai 0.43.0"
+        # "acton-ai 0.44.0"
         return stdout.strip().removeprefix("acton-ai").strip()
 
     @override
@@ -318,7 +318,7 @@ class ActonAI(BaseInstalledAgent):
             'work="$(mktemp -d)"; '
             f'curl -fsSL -o "$work/release.tar.gz" "{RELEASES}/download/v${{version}}/${{name}}.tar.gz" '
             '|| { echo "could not download $name. The first release with a static Linux '
-            'build is 0.43.0; before it, pass a build with --ak binary_path=..." >&2; exit 1; }; '
+            'build is 0.44.0; before it, pass a build with --ak binary_path=..." >&2; exit 1; }; '
             'tar -xzf "$work/release.tar.gz" -C "$work"; '
             f'install -m 0755 "$work/$name/acton-ai" {self.BINARY}; '
             'rm -rf "$work"'

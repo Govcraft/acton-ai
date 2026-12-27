@@ -195,7 +195,7 @@ A chat that is opened again shows where it stopped: your last message and its an
 
 A chat that ends prints the command that resumes it, named as the program was started. A launcher script that runs the binary under another name sets `ACTON_AI_PROGRAM_NAME` to the name its user types, so the line names the launcher.
 
-**What you typed.** The up arrow brings back the messages you typed in a session, also after a restart. They are kept in `typed/<conversation>.txt` beside the session database, readable by you only, and `session delete` removes them with the session. Up to 0.43 there was one file for every session of a name, whichever configuration it was started with: `~/.local/share/acton-ai/history/<session>.txt` on Linux. A session's own file starts as a copy of it. The old file is never changed or removed, because an earlier version or another setup may still use it. `session delete` names it when there is one, with the command that removes it, and `--json` has its path as `typed_messages_left`.
+**What you typed.** The up arrow brings back the messages you typed in a session, also after a restart. They are kept in `typed/<conversation>.txt` beside the session database, readable by you only, and `session delete` removes them with the session. Before 0.44 there was one file for every session of a name, whichever configuration it was started with: `~/.local/share/acton-ai/history/<session>.txt` on Linux. A session's own file starts as a copy of it. The old file is never changed or removed, because an earlier version or another setup may still use it. `session delete` names it when there is one, with the command that removes it, and `--json` has its path as `typed_messages_left`.
 
 **Several chats at once.** A session is open in one terminal at a time, so two chats never write into one history. A second `acton-ai chat` in a project whose chat is open gets the project's next chat, `api-2` beside `api`, creates it when there is none, and says so in one line. Each chat shows its session's name at the start of the row at the bottom. With several chats in a project and none open, `chat` continues the one used last and says which; `acton-ai session list` shows them all, and `--session NAME` opens one by name. A session asked for by name that is open in another terminal is refused, and so are `run-job --session` and `session delete` for it: close it there first, or start another with `--session NAME --create`. The session is let go when its chat ends, however it ends. Where the file system cannot lock a file, the chat opens anyway and says that the session is not kept to one terminal.
 
@@ -295,7 +295,7 @@ Before `write_file` or `edit_file` changes a file, the chat keeps a copy of it, 
 - **Commands.** Nobody knows beforehand which files a shell command or an MCP tool changes, so those are not kept. When a command changes a file the model had written before, the copy from before the model's change is still there.
 - **What is in them.** Whatever was in the files, keys included. Only you can read the copies on Linux and macOS, and the model's file tools can't. A shell command can when the chat's folder holds them, such as a chat started in your home folder.
 - **Room.** Copies of all chats together take at most 200 MB. Those of the oldest turns go first. A file over 5 MB is not copied.
-- **Deleting.** `acton-ai session delete` removes the session's copies. If 0.43 deletes the session instead, they go when a chat on the same database next starts. The turn records that 0.43 left that way stay until the size limit removes them.
+- **Deleting.** `acton-ai session delete` removes the session's copies.
 
 ```toml
 [cli]
@@ -762,7 +762,7 @@ Two cases keep a memory of their own:
 - A program started with `--config FILE` keeps it beside that file. To share the usual one, set `memory_path` in that file, on Linux to `"~/.local/share/acton-ai/project-memory.db"`. The facts it had are copied there.
 - In a project whose own `acton-ai.toml` sets a `db_path` inside the project, the command line keeps the memory beside that database. Other applications don't read that file, so a fact saved in one is not there in the other.
 
-Up to 0.43, facts were in the sessions database. They are copied with their whole history the first time this version uses memory. The old copy stays where it is, for a 0.43 that still uses it. What such a version saves, corrects or forgets there later is brought over the next time memory is used here. If the same fact was changed in both places, it keeps what it says here, and the other text is a line in `memory log`. Nothing is copied back.
+The release candidates of 0.43 kept facts in the sessions database. They are copied with their whole history the first time this version uses memory, and the old copy stays where it is.
 
 `memory forget ID --erase` erases the text from the old copy too. If that database can't be reached at that moment, the command says so, and the text is erased there the next time memory is used.
 

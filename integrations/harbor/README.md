@@ -44,8 +44,8 @@ to its makers. `export HARBOR_TELEMETRY=off` turns that off.
 
 ### Which release of acton-ai
 
-The adapter needs acton-ai 0.43.0 or newer, which has `run-job --trajectory`.
-Until 0.43.0 is released, build acton-ai from this checkout for Linux and add
+The adapter needs acton-ai 0.44.0 or newer, which has `run-job --trajectory`.
+Until 0.44.0 is released, build acton-ai from this checkout for Linux and add
 `--ak binary_path=/path/to/acton-ai`. A static build works in every task image:
 
 ```sh
@@ -115,7 +115,7 @@ Each is passed as `--ak name=value`.
 | `api_key_env` | the provider's usual variable | The variable that holds the API key. |
 | `max_tool_rounds` | `1000` | How many times the model may ask for tools before the run stops. It is high so that a task's time limit ends a run, and not a count. A model that only repeats itself is stopped much earlier, see below. |
 | `max_tokens` | `32000`, or the model's own limit in LiteLLM's table when that is lower | The most tokens the model may write in one reply. With most providers its reasoning counts too. Lower it if a provider refuses the number. A model with a small context window needs no change: acton-ai asks for no more than the conversation leaves of the window. |
-| `reasoning_effort` | the model's own | How much the model reasons before it answers, such as `low` or `high`. It is passed to acton-ai as written: a level that your release of acton-ai does not know ends the run at its start. acton-ai 0.43 knows `none`, `minimal`, `low`, `medium` and `high`, and does not send it to Anthropic's own API. |
+| `reasoning_effort` | the model's own | How much the model reasons before it answers, such as `low` or `high`. It is passed to acton-ai as written: a level that your release of acton-ai does not know ends the run at its start. acton-ai 0.44 knows `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. |
 | `reply_timeout` | `1800` | How many seconds one reply may take, from the request to its last token. |
 | `context_window` | the model's size in LiteLLM's table, or 128000 for a model it does not list | How many tokens the model's context holds. Older messages and tool output are dropped to stay under it. With `api_base` nothing is set: acton-ai asks the server what the model is loaded with, which llama.cpp, LM Studio, vLLM and OpenRouter all report. A server that does not say leaves the run with 8192 tokens and a warning in its log, so set this for one. With `ollama/...` nothing is set either: acton-ai has Ollama load the model with 16,384 tokens, or fewer if that does not fit in memory. A size set here is the size Ollama loads the model with. |
 | `system_prompt` | a short autonomous-agent prompt | Replaces the system prompt. |
@@ -173,7 +173,7 @@ task's time limit leaves them as they stood, with `meta.status` still
   this during setup and stops with a message if the release is too old.
 - The adapter installs the static Linux build, for x86-64 or arm64, which
   starts in any image, including Alpine and old Debian and Ubuntu ones. The
-  first release that has it is 0.43.0. A build you pass with `binary_path`
+  first release that has it is 0.44.0. A build you pass with `binary_path`
   has to suit the image: build it for `x86_64-unknown-linux-musl` or
   `aarch64-unknown-linux-musl` and it suits them all.
 - The trajectory is ATIF 1.8. Images in messages are not part of it yet.

@@ -17,10 +17,10 @@ acton-ai --version
 
 ### Download a Linux binary
 
-From version 0.43.0, each [release](https://github.com/Govcraft/acton-ai/releases) has static binaries that run on any Linux distribution and in any container image, with nothing to install first. Use `x86_64` or `aarch64` for your machine.
+From version 0.44.0, each [release](https://github.com/Govcraft/acton-ai/releases) has static binaries that run on any Linux distribution and in any container image, with nothing to install first. Use `x86_64` or `aarch64` for your machine.
 
 ```bash
-version=0.43.0
+version=0.44.0
 name="acton-ai-${version}-$(uname -m)-unknown-linux-musl"
 curl -fsSL "https://github.com/Govcraft/acton-ai/releases/download/v${version}/${name}.tar.gz" | tar -xz
 "./${name}/acton-ai" --version
