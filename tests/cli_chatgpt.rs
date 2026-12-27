@@ -636,7 +636,7 @@ async fn login_does_not_add_the_plan_to_a_config_whose_dollar_budget_would_refus
         "{message}"
     );
     assert!(
-        message.contains("[budget.provider_tokens]\nchatgpt = 2000000"),
+        message.contains("[budget]\nchatgpt_tokens = 2000000"),
         "{message}"
     );
     assert_eq!(
@@ -658,7 +658,7 @@ async fn login_does_not_add_the_plan_to_a_config_whose_dollar_budget_would_refus
     let refused = run(dir.path(), &stand_in, &["--json", "run-job", "answer"]).await;
     assert!(!refused.status.success());
     let message = failure(&refused)["message"].as_str().unwrap().to_owned();
-    assert!(message.contains("[budget.provider_tokens]"), "{message}");
+    assert!(message.contains("chatgpt_tokens = 2000000"), "{message}");
     assert_eq!(stand_in.with(|service| service.bearers.len()), 0);
 }
 
@@ -687,7 +687,7 @@ async fn login_with_a_token_cap_adds_the_plan_beside_a_dollar_budget_and_it_laun
     let after = std::fs::read_to_string(&file).unwrap();
     let written: toml::Value = toml::from_str(&after).unwrap();
     assert_eq!(
-        written["budget"]["provider_tokens"]["chatgpt"].as_integer(),
+        written["budget"]["chatgpt_tokens"].as_integer(),
         Some(2_000_000),
         "{after}"
     );
@@ -834,7 +834,10 @@ async fn at_a_terminal_login_asks_for_the_model_the_cap_and_the_default() {
         &stand_in,
         &[
             ("Type a number, or press Enter", "1"),
-            ("How many tokens may `chatgpt` use in all?", "2_000_000"),
+            (
+                "How many tokens may the providers on your plan use in all?",
+                "2_000_000",
+            ),
             ("Use it when no provider is named?", "y"),
         ],
     )
@@ -842,7 +845,7 @@ async fn at_a_terminal_login_asks_for_the_model_the_cap_and_the_default() {
 
     assert!(shown.contains("1. gpt-stand-in"), "{shown}");
     assert!(
-        shown.contains("It may use 2000000 tokens in all"),
+        shown.contains("may use 2,000,000 tokens together"),
         "{shown}"
     );
     let after = std::fs::read_to_string(dir.path().join(PROJECT).join("acton-ai.toml")).unwrap();
@@ -854,7 +857,7 @@ async fn at_a_terminal_login_asks_for_the_model_the_cap_and_the_default() {
         Some("gpt-stand-in")
     );
     assert_eq!(
-        written["budget"]["provider_tokens"]["chatgpt"].as_integer(),
+        written["budget"]["chatgpt_tokens"].as_integer(),
         Some(2_000_000)
     );
     assert_eq!(written["default_provider"].as_str(), Some("chatgpt"));
@@ -871,7 +874,10 @@ async fn at_a_terminal_an_empty_answer_about_the_cap_leaves_the_config_alone() {
         &stand_in,
         &[
             ("Type a number, or press Enter", "1"),
-            ("How many tokens may `chatgpt` use in all?", ""),
+            (
+                "How many tokens may the providers on your plan use in all?",
+                "",
+            ),
         ],
     )
     .await;

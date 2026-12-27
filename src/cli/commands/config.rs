@@ -265,6 +265,9 @@ fn write_plain(output: &OutputWriter, report: &ConfigReport) -> Result<(), CliEr
         for (name, cap) in &budget.providers {
             output.write_line(&format!("  provider {name}: {cap:.2}"))?;
         }
+        if let Some(cap) = budget.chatgpt_tokens {
+            output.write_line(&format!("  ChatGPT sign-in: {cap} tokens"))?;
+        }
         for (name, cap) in &budget.provider_tokens {
             output.write_line(&format!("  provider {name}: {cap} tokens"))?;
         }

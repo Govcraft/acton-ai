@@ -75,6 +75,8 @@ impl TelemetryActor {
             let scope = match event.scope() {
                 BudgetScope::Total => "total",
                 BudgetScope::Provider(_) => "provider",
+                BudgetScope::Shared(_) => "shared",
+                _ => "other",
             };
             metrics::record_budget_event(kind, scope);
             Reply::ready()

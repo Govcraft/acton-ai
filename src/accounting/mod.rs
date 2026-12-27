@@ -67,13 +67,14 @@ pub(crate) mod prices;
 pub use acton_inference_accounting::ledger;
 pub use acton_inference_accounting::pricing;
 
-pub(crate) use actor::{stop_in_order, BudgetEventListener, DurableLedger, SpendRelay};
+pub(crate) use actor::{stop_in_order, BudgetEventListener, DurableLedger, Follows, SpendRelay};
 pub use actor::{
     CostAccountant, GetUsage, ModelUsage, ProviderUsage, SpendCarried, SpendSoFar, UsageSnapshot,
 };
 pub use budget::{
     Budget, BudgetConfig, BudgetDecision, BudgetEvent, BudgetScope, BudgetStatus, CheckBudget,
-    ReleaseBudget, ReserveBudget, ScopeStatus, TokenStatus, DEFAULT_WARN_AT_PERCENT,
+    ReleaseBudget, ReserveBudget, ScopeStatus, SharedTokenCap, TokenStatus, CHATGPT_SIGN_IN,
+    DEFAULT_WARN_AT_PERCENT,
 };
 pub(crate) use journal::SpendJournal;
 pub use plan::PlanUse;

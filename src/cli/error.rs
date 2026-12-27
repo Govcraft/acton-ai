@@ -250,6 +250,8 @@ impl CliError {
                 Kind::BudgetExceeded { .. }
                 | Kind::TokenCapReached { .. }
                 | Kind::TokenCapWouldBeExceeded { .. }
+                | Kind::SignInTokenCapReached { .. }
+                | Kind::SignInTokenCapWouldBeExceeded { .. }
                 | Kind::ToolRoundsExceeded { .. } => FailureClass::LimitReached,
                 Kind::NoProgress { .. } => FailureClass::NoProgress,
                 Kind::Extraction { .. } | Kind::EmptyAnswer { .. } => FailureClass::NoAnswer,

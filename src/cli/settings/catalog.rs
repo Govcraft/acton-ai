@@ -286,6 +286,15 @@ pub(crate) fn sheet(
         }
     }
 
+    // After the cap on the one provider, and only where it is listed.
+    if let Some(cap) = book.sign_in_cap() {
+        let at = entries
+            .iter()
+            .position(|entry| entry.id == Id::TokenCap)
+            .map_or(entries.len(), |at| at + 1);
+        entries.insert(at, cap);
+    }
+
     let budget = config.budget.as_ref();
     // What the file holds, which is what a saved change replaces. A flag,
     // `--set` or the session may have this run on something else.
@@ -302,6 +311,10 @@ pub(crate) fn sheet(
         .in_file(&["budget", "provider_tokens", provider.as_str()])
         .and_then(toml::Value::as_integer)
         .and_then(|cap| u64::try_from(cap).ok());
+    let file_sign_in_cap = origins
+        .in_file(&["budget", "chatgpt_tokens"])
+        .and_then(toml::Value::as_integer)
+        .and_then(|cap| u64::try_from(cap).ok());
     let file_price = origins
         .in_file(&["providers", provider.as_str(), "pricing"])
         .and_then(list::price_in);
@@ -313,17 +326,21 @@ pub(crate) fn sheet(
         .in_file(&["cli", "approval"])
         .and_then(toml::Value::as_str)
         .map(str::to_string);
-    let mut unpriced: Vec<String> = config
-        .providers
-        .iter()
-        .filter(|(_, provider)| provider.pricing.is_none())
-        // A provider capped in tokens is no blind spot of a dollar cap.
-        .filter(|(name, _)| {
-            budget.is_none_or(|budget| !budget.provider_tokens.contains_key(name.as_str()))
-        })
-        .map(|(name, _)| name.clone())
-        .collect();
-    unpriced.sort_unstable();
+    let named = |held: fn(&NamedProviderConfig) -> bool| -> std::collections::BTreeSet<String> {
+        config
+            .providers
+            .iter()
+            .filter(|(_, provider)| held(provider))
+            .map(|(name, _)| name.clone())
+            .collect()
+    };
+    let (no_price, on_sign_in) = (
+        named(|provider| provider.pricing.is_none()),
+        named(NamedProviderConfig::uses_chatgpt_plan),
+    );
+    let token_capped = budget
+        .map(|budget| budget.provider_tokens.keys().cloned().collect())
+        .unwrap_or_default();
     let sandbox_saved = match config.sandbox.as_ref() {
         Some(section) => section.enabled != Some(false),
         None => SANDBOX_BY_DEFAULT,
@@ -335,7 +352,10 @@ pub(crate) fn sheet(
         in_chat: running.is_some(),
         context: Context {
             provider,
-            unpriced,
+            no_price,
+            token_capped,
+            on_sign_in,
+            saved_sign_in_cap: file_sign_in_cap,
             allow_unpriced: budget.and_then(|budget| budget.allow_unpriced) == Some(true),
             capped_elsewhere: file_caps_another,
             saved_approval,
@@ -346,7 +366,6 @@ pub(crate) fn sheet(
             saved_provider_cap: file_provider_cap,
             saved_price: file_price,
             saved_token_cap: file_token_cap,
-            priced: chosen.is_some_and(|provider| provider.pricing.is_some()),
             providers: running.map_or_else(Vec::new, |running| {
                 names
                     .iter()
@@ -765,6 +784,17 @@ impl Book<'_> {
             kind: self.provider_kind(base.kind.clone()),
             ..base
         }
+    }
+
+    /// The cap in tokens on all the providers of the ChatGPT sign-in, when
+    /// the library lists it.
+    fn sign_in_cap(&self) -> Option<Entry> {
+        let key = key(["budget", "chatgpt_tokens"]);
+        self.listed.iter().find(|entry| entry.key == key)?;
+        Some(Entry {
+            source: self.source(&key),
+            ..self.base(&key, Id::SignInCap, "sign-in-cap")
+        })
     }
 
     fn workspace(&self, running: &Running) -> Entry {
