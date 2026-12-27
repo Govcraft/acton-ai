@@ -486,6 +486,7 @@ let left = session.close(CLOSE_LIMIT).await;
 - **Several front ends** can show one chat. `FindSession::named("work")` gives the session that runs, and every copy of a `Session` sees the same view.
 - **Closing** stops what runs, saves, and lets go of the store's claim. `close` gives the last view, whose `unsaved` names what the store does not have. A runtime that shuts down does not close its sessions for you.
 - **When the actor stops by a fault**, its supervisor starts it again. It takes the chat up from the last view: a turn that ran is stopped and kept with what it had written, what waited goes on, and what was not saved is saved. Ask `session.running()` for the actor each time you send, because it is another one then. It waits while the actor starts.
+- **Files the tools change** are kept as they were with `keeping_files(&kept)`, where `kept` is a `kept_files::KeptFiles` actor. Its list names each turn as `answer.turn` does. Where files cannot be kept, the chat goes on without.
 - `SessionOpened`, `TurnSaved` and `SessionClosed` are broadcast for other actors.
 
 From the moment a session has a conversation, only the session sends to it. Tool approvals still go to whoever staffs the approval desk.

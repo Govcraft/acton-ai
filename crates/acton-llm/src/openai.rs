@@ -541,6 +541,8 @@ fn classify_error(status: reqwest::StatusCode, body: &str) -> LLMError {
 
     if key_refused {
         LLMError::authentication_failed(&detail.message)
+    } else if let Some(code) = code.filter(|code| NAMED_REFUSALS.contains(code)) {
+        LLMError::api_error(status_code, detail.message, Some(code.to_owned()))
     } else if error_type == "invalid_request_error" {
         LLMError::invalid_request(&detail.message)
     } else {
@@ -548,19 +550,37 @@ fn classify_error(status: reqwest::StatusCode, body: &str) -> LLMError {
     }
 }
 
-/// What a 429 means. Most ask the caller to slow down and are waited out.
-/// One that says the account is out of quota is not: OpenAI sends it with
-/// the type and code `insufficient_quota`, and no wait refills an account,
-/// so retrying only keeps the person waiting for the same refusal.
-fn too_many_requests(body: &str, retry_after: Duration) -> LLMError {
-    const OUT_OF_QUOTA: &str = "insufficient_quota";
+/// The codes whose name tells more than the `invalid_request_error` that
+/// OpenAI sends with them. The error keeps them as its type.
+pub(crate) const NAMED_REFUSALS: [&str; 2] = ["model_not_found", "context_length_exceeded"];
 
+/// Whether an error's `type` or `code` says that the account can pay for no
+/// more: its credit is used up, or a limit on what it may spend is reached.
+/// <https://developers.openai.com/api/docs/guides/error-codes>
+pub(crate) fn is_out_of_quota(named: Option<&str>) -> bool {
+    matches!(
+        named,
+        Some(
+            "insufficient_quota"
+                | "credit_balance_exhausted"
+                | "organization_spend_limit_exceeded"
+                | "project_spend_limit_exceeded"
+                | "api_key_spend_limit_exceeded"
+                | "organization_usage_limit_exceeded"
+        )
+    )
+}
+
+/// What a 429 means. Most ask the caller to slow down and are waited out.
+/// One that says the account is out of quota is not: no wait refills an
+/// account, so retrying only keeps the person waiting for the same refusal.
+fn too_many_requests(body: &str, retry_after: Duration) -> LLMError {
     let Ok(said) = serde_json::from_str::<OpenAIErrorResponse>(body) else {
         return LLMError::rate_limited(retry_after);
     };
     let detail = said.error;
     let code = detail.code.as_ref().and_then(serde_json::Value::as_str);
-    if detail.error_type.as_deref() == Some(OUT_OF_QUOTA) || code == Some(OUT_OF_QUOTA) {
+    if is_out_of_quota(detail.error_type.as_deref()) || is_out_of_quota(code) {
         LLMError::quota_exhausted(detail.message)
     } else {
         LLMError::rate_limited(retry_after)
@@ -1467,6 +1487,8 @@ mod tests {
         for body in [
             r#"{"error":{"message":"no credit","type":"insufficient_quota"}}"#,
             r#"{"error":{"message":"no credit","type":"error","code":"insufficient_quota"}}"#,
+            r#"{"error":{"message":"no credit","type":"error","code":"credit_balance_exhausted"}}"#,
+            r#"{"error":{"message":"at its limit","type":"error","code":"project_spend_limit_exceeded"}}"#,
         ] {
             let error = too_many_requests(body, Duration::from_secs(20));
             assert!(
@@ -1485,6 +1507,34 @@ mod tests {
         ] {
             let error = too_many_requests(body, Duration::from_secs(20));
             assert_eq!(error.retry_after(), Some(Duration::from_secs(20)), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_openai_names_with_a_code_keeps_that_code() {
+        let cases = [
+            (
+                reqwest::StatusCode::NOT_FOUND,
+                r#"{"error":{"message":"The model `gpt-x` does not exist or you do not have access to it.","type":"invalid_request_error","param":null,"code":"model_not_found"}}"#,
+                "model_not_found",
+            ),
+            (
+                reqwest::StatusCode::BAD_REQUEST,
+                r#"{"error":{"message":"Your input exceeds the context window of this model.","type":"invalid_request_error","param":"input","code":"context_length_exceeded"}}"#,
+                "context_length_exceeded",
+            ),
+        ];
+        for (status, body, code) in cases {
+            let error = classify_error(status, body);
+            assert!(
+                matches!(
+                    error.kind,
+                    LLMErrorKind::ApiError { status_code, error_type: Some(ref named), .. }
+                        if status_code == status.as_u16() && named == code
+                ),
+                "{error}"
+            );
+            assert!(!error.is_retriable());
         }
     }
 
@@ -1570,15 +1620,6 @@ mod tests {
         assert!(
             matches!(invalid.kind, LLMErrorKind::InvalidRequest { .. }),
             "{invalid}"
-        );
-
-        let missing = classify_error(
-            StatusCode::NOT_FOUND,
-            r#"{"error":{"message":"The model `nope` does not exist","type":"invalid_request_error","code":"model_not_found"}}"#,
-        );
-        assert!(
-            matches!(missing.kind, LLMErrorKind::InvalidRequest { .. }),
-            "{missing}"
         );
 
         let server = classify_error(StatusCode::INTERNAL_SERVER_ERROR, "");

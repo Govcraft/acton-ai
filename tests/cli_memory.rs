@@ -229,11 +229,13 @@ async fn with_nobody_to_ask_a_chat_can_look_facts_up_and_cannot_change_them() {
     let requests = server.requests();
     let refused_save = tool_results(&requests[1]).join(" ");
     assert!(refused_save.contains("not approved"), "{refused_save}");
-    let found: Value = serde_json::from_str(tool_results(&requests[3])[0]).expect("JSON");
+    // Each message is sent with the tool work of the ones before it.
+    let newest = |request| *tool_results(request).last().expect("a result");
+    let found: Value = serde_json::from_str(newest(&requests[3])).expect("JSON");
     assert_eq!(found["found"], 1, "{found}");
     assert_eq!(found["facts"][0]["content"], "The release is cut from main");
     assert_eq!(found["facts"][0]["saved_by"], "person");
-    let refused_forget = tool_results(&requests[5]).join(" ");
+    let refused_forget = newest(&requests[5]);
     assert!(refused_forget.contains("not approved"), "{refused_forget}");
 
     assert_eq!(fixture.facts(&api).await, kept);

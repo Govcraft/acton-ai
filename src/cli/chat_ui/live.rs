@@ -54,6 +54,7 @@ use crate::messages::{
     PlanUpdated, TurnLifecycle,
 };
 use crate::record::{ContextFigures, StoredRecord, TurnEnding, TurnReceipt};
+use crate::remedy::Remedy;
 use crate::session::row::LastExchange;
 use crate::session::turn::Saved;
 use crate::shell::{
@@ -1528,7 +1529,7 @@ impl Chat<'_> {
             .await;
         // Asked before anything is written, so that the first message goes
         // out with what the person decided.
-        self.settle_files(&mut carried.agents).await;
+        self.settle_files(&carried.agents).await;
         loop {
             self.screen.send(Ready).await;
             let text = loop {
@@ -1677,7 +1678,7 @@ impl Chat<'_> {
                     Next::Go
                 }
                 slash::SlashAction::Agents => {
-                    self.agents(&mut carried.agents).await;
+                    self.agents(&carried.agents).await;
                     Next::Go
                 }
                 slash::SlashAction::Exit => Next::Leave,
@@ -1697,7 +1698,7 @@ impl Chat<'_> {
     }
 
     /// Asks about each instruction file that waits for the person's word.
-    async fn settle_files(&self, agents: &mut Option<AgentsDesk>) {
+    async fn settle_files(&self, agents: &Option<AgentsDesk>) {
         let Some(desk) = agents else { return };
         while let Some((shown, question)) = desk.next().await {
             let said = self.ask_about(question).await;
@@ -1717,7 +1718,7 @@ impl Chat<'_> {
 
     /// `/agents`: asks about the project's instruction files again, those
     /// the person has answered about included.
-    async fn agents(&self, agents: &mut Option<AgentsDesk>) {
+    async fn agents(&self, agents: &Option<AgentsDesk>) {
         let Some(desk) = agents else {
             return self.say(vec![Line::dim(format!("  {NOT_USED}"))]).await;
         };
@@ -1830,9 +1831,9 @@ impl Chat<'_> {
         let text = sent.text;
         // A file that changed since the last message is shown before this
         // one goes out.
-        self.settle_files(&mut carried.agents).await;
+        self.settle_files(&carried.agents).await;
         self.screen.send(TurnBegan).await;
-        let files = match &mut carried.agents {
+        let files = match &carried.agents {
             Some(desk) => {
                 let (files, said) = desk.give(self.conv).await;
                 if !said.is_empty() {
@@ -2422,6 +2423,9 @@ impl Chat<'_> {
         // a machine reached over SSH, whose browser is elsewhere.
         let opened = std::env::var_os("ACTON_AI_NO_BROWSER").is_none()
             && crate::cli::commands::login::open_browser(sign_in.url());
+        // From here Esc gives the sign-in up, and does not leave the chat.
+        // That holds before the words that say so are on the screen.
+        self.screen.send(Working).await;
         self.say(vec![
             Line::of(Tone::Strong, "  Continue with ChatGPT"),
             Line::dim(if opened {
@@ -2437,8 +2441,6 @@ impl Chat<'_> {
         ])
         .await;
 
-        // From here Esc gives the sign-in up, and does not leave the chat.
-        self.screen.send(Working).await;
         let cancel = sign_in.canceller();
         let finished = sign_in.finished();
         tokio::pin!(finished);
@@ -2613,18 +2615,20 @@ fn room_for_output() -> (u16, u16) {
 /// Why a turn failed, in the words the same failure gets when it ends a
 /// one-shot run, and how to send the message again.
 fn failure_lines(failure: &ActonAIError) -> Vec<Line> {
+    let steps: Vec<_> = failure.remedies().iter().filter_map(step_here).collect();
     let failure = CliError::from(failure.clone());
     let mut lines = vec![Line::plain("  ")
         .with(Tone::Bad, "✗ ")
         .with(Tone::Strong, failure.to_string())];
-    if failure.class() == crate::cli::error::FailureClass::SignInRequired {
-        // The chat can do what the hint for a script names a command for.
+    // The chat can do what the hint for a script names a command for.
+    for (command, does) in &steps {
         lines.push(
             Line::plain("    ")
-                .with(Tone::Accent, "/login")
-                .with(Tone::Plain, " signs you in, here."),
+                .with(Tone::Accent, *command)
+                .with(Tone::Plain, format!(" {does}")),
         );
-    } else if let Some(hint) = failure.hint() {
+    }
+    if let Some(hint) = failure.hint().filter(|_| steps.is_empty()) {
         lines.push(Line::plain("    ").with(Tone::Plain, hint));
     }
     lines.push(
@@ -2633,6 +2637,18 @@ fn failure_lines(failure: &ActonAIError) -> Vec<Line> {
             .with(Tone::Dim, " sends it again."),
     );
     lines
+}
+
+/// The command of this chat that takes the step, and what it does. `None`
+/// for a step that is taken elsewhere, which the error says in words.
+fn step_here(remedy: &Remedy) -> Option<(&'static str, &'static str)> {
+    match remedy {
+        Remedy::SignIn { .. } => Some(("/login", "signs you in, here.")),
+        Remedy::RaiseCap { .. } => Some(("/settings", "shows the cap and raises it, here.")),
+        Remedy::PickModel { .. } => Some(("/model", "moves this chat to another of your models.")),
+        Remedy::Shorten => Some(("/clear", "starts again, without the earlier messages.")),
+        _ => None,
+    }
 }
 
 fn help() -> Vec<Line> {
@@ -2743,6 +2759,34 @@ mod tests {
                 "    3 assistant Take an umbrella.",
             ]
         );
+    }
+
+    #[test]
+    fn a_failure_names_the_command_of_this_chat_that_helps() {
+        let shown = |failure: ActonAIError| -> Vec<String> {
+            failure_lines(&failure).iter().map(Line::text).collect()
+        };
+        let cap = shown(ActonAIError::budget_exceeded(
+            crate::accounting::BudgetScope::Total,
+            1,
+            2,
+        ));
+        assert_eq!(cap[1], "    /settings shows the cap and raises it, here.");
+        assert!(cap[2].contains("/retry"), "{cap:?}");
+
+        let sign_in = shown(ActonAIError::sign_in_required(
+            "plan",
+            "nobody is signed in",
+        ));
+        assert_eq!(sign_in[1], "    /login signs you in, here.");
+
+        // Taken elsewhere, so the error alone says it.
+        let key = shown(
+            ActonAIError::provider_error("the API key was refused").with_remedy(Remedy::AddKey {
+                provider: "main".to_owned(),
+            }),
+        );
+        assert_eq!(key.len(), 2, "{key:?}");
     }
 
     #[test]

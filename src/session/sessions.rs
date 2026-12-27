@@ -34,6 +34,7 @@ use super::view::View;
 use crate::conversation::Conversation;
 use crate::facade::ActonAI;
 use crate::input::MessageQueue;
+use crate::kept_files::KeepFilesOf;
 use crate::prompt::BackgroundTurn;
 use crate::shell::{Shell, ShellOptions};
 use crate::types::ConversationId;
@@ -151,6 +152,7 @@ pub struct OpenSession {
     queue: MessageQueue<RowId>,
     saved: Option<(OpenedChat, ActorHandle)>,
     commands: Option<ShellOptions>,
+    kept_files: Option<ActorHandle>,
 }
 
 impl OpenSession {
@@ -165,6 +167,7 @@ impl OpenSession {
             queue: MessageQueue::default(),
             saved: None,
             commands: None,
+            kept_files: None,
         }
     }
 
@@ -200,6 +203,18 @@ impl OpenSession {
     #[must_use]
     pub fn with_commands(mut self, options: ShellOptions) -> Self {
         self.commands = Some(options);
+        self
+    }
+
+    /// Has `kept`, a [`KeptFiles`](crate::kept_files::KeptFiles), keep the
+    /// files that each turn changes as they were, so that the person can go
+    /// back. The session lets go of them when it closes.
+    ///
+    /// They are kept under the conversation's ID. Where they cannot be kept, the chat goes on without, and the log says so. To know it
+    /// beforehand, ask [`KeepFilesOf`] yourself: asking twice is safe.
+    #[must_use]
+    pub fn keeping_files(mut self, kept: &ActorHandle) -> Self {
+        self.kept_files = Some(kept.clone());
         self
     }
 
@@ -245,12 +260,17 @@ impl OpenSession {
             ),
             None => (Saved::all_of(&self.conversation.history()), None),
         };
+        let files = match self.kept_files {
+            Some(kept) => keep_files(kept, conversation).await,
+            None => None,
+        };
         let carried = watch::Sender::new(Carried::new(Ledger::new(saved, &self.rows)));
         let setup = Setup {
             ai: self.ai,
             conversation: self.conversation,
             shell,
             place,
+            files,
             sessions: sessions.clone(),
             carried,
             view: watch::Sender::new(View {
@@ -271,6 +291,18 @@ impl OpenSession {
             .map_err(SessionError::not_started)?;
         Ok(session)
     }
+}
+
+/// Has the files of a conversation kept, if they can be.
+async fn keep_files(kept: ActorHandle, conversation: ConversationId) -> Option<ActorHandle> {
+    let asked = kept.ask(KeepFilesOf::new(conversation)).await;
+    let failed = match asked.map(|opened| opened.result) {
+        Ok(Ok(())) => return Some(kept),
+        Ok(Err(error)) => error.to_string(),
+        Err(error) => error.to_string(),
+    };
+    tracing::warn!(error = %failed, "files this chat changes are not kept");
+    None
 }
 
 /// Why a session was not opened.

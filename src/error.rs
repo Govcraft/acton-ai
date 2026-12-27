@@ -8,6 +8,7 @@
 use crate::accounting::pricing::Usd;
 use crate::accounting::BudgetScope;
 use crate::messages::StopReason;
+use crate::remedy::Remedy;
 use crate::types::AgentId;
 use std::fmt;
 
@@ -260,6 +261,9 @@ pub enum ActonAIErrorKind {
     ProviderError {
         /// Error from the LLM provider
         reason: String,
+        /// What a person can do about it, where the failure tells. Read it
+        /// with [`ActonAIError::remedies`], which covers every kind.
+        remedy: Option<Remedy>,
     },
     /// The provider needs a sign-in that is missing or has ended, such as a
     /// ChatGPT plan nobody is signed in to. The provider is not failing:
@@ -477,11 +481,14 @@ pub enum ActonAIErrorKind {
 /// Carried by [`ActonAIErrorKind::AllProvidersFailed`], which is only raised
 /// once every entry has one of these.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ProviderAttempt {
     /// The configured provider name.
     pub provider: String,
     /// Why this provider did not serve the round.
     pub reason: String,
+    /// What a person can do about it, where the failure tells.
+    pub remedy: Option<Remedy>,
 }
 
 impl ProviderAttempt {
@@ -491,6 +498,7 @@ impl ProviderAttempt {
         Self {
             provider: provider.into(),
             reason: reason.into(),
+            remedy: None,
         }
     }
 }
@@ -546,7 +554,18 @@ impl ActonAIError {
     pub fn provider_error(reason: impl Into<String>) -> Self {
         Self::new(ActonAIErrorKind::ProviderError {
             reason: reason.into(),
+            remedy: None,
         })
+    }
+
+    /// Says what a person can do about a provider's error. Any other kind
+    /// tells that by itself, and is left as it is.
+    #[must_use]
+    pub(crate) fn with_remedy(mut self, step: impl Into<Option<Remedy>>) -> Self {
+        if let ActonAIErrorKind::ProviderError { remedy, .. } = &mut self.kind {
+            *remedy = step.into();
+        }
+        self
     }
 
     /// Creates the error for a provider whose sign-in is missing or has
@@ -886,7 +905,7 @@ impl fmt::Display for ActonAIError {
             ActonAIErrorKind::StreamError { reason } => {
                 write!(f, "stream error: {}", reason)
             }
-            ActonAIErrorKind::ProviderError { reason } => {
+            ActonAIErrorKind::ProviderError { reason, .. } => {
                 write!(f, "LLM provider error: {}", reason)
             }
             ActonAIErrorKind::SignInRequired { provider, reason } => {

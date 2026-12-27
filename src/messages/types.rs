@@ -495,6 +495,12 @@ pub struct LLMStreamEnd {
     /// said stays in the provider's log.
     #[serde(default)]
     pub failure_reason: Option<String>,
+    /// What a person can do about the failure, where it tells.
+    ///
+    /// `Some` only alongside [`StopReason::Error`]. It reaches whoever ran
+    /// the turn through [`ActonAIError::remedies`](crate::error::ActonAIError::remedies).
+    #[serde(default)]
+    pub remedy: Option<crate::remedy::Remedy>,
     /// Whether the round failed because the sign-in it needs is missing or
     /// has ended, which only the person can mend by signing in again.
     ///
@@ -545,6 +551,7 @@ impl LLMStreamEnd {
             model: String::new(),
             transient_error: None,
             failure_reason: None,
+            remedy: None,
             sign_in_required: false,
             user_after_tools_refused: false,
             request_refused: None,

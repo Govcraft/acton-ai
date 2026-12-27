@@ -19,10 +19,10 @@ mod files;
 mod state;
 
 pub use files::{
-    AnswerAbout, AnswerError, AnswerTaken, AskAgain, InForceNow, InForceSaid, InstructionFiles,
-    InstructionFilesConfig, InstructionsChanged, LookNow, LookedNow,
+    AnswerAbout, AnswerError, AnswerTaken, AskAgain, DecideLater, InForceNow, InForceSaid,
+    InstructionFiles, InstructionFilesConfig, InstructionsChanged, LeftOutTold, LookNow, LookedNow,
 };
-pub use state::{InForce, InstructionFile, InstructionsView, Standing};
+pub use state::{InForce, InstructionFile, InstructionsView, LeftOutNews, Standing};
 
 use serde::{Deserialize, Serialize};
 use std::fmt;

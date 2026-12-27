@@ -369,7 +369,7 @@ pub async fn run(
         approvals,
         facts: _,
         settings,
-        mut agents,
+        agents,
         // The line prompt has nowhere to show a receipt, and records
         // nothing it could not show.
         records: _,
@@ -551,7 +551,7 @@ pub async fn run(
 
     // Asked before anything is written, so that the first message goes out
     // with what the person decided.
-    settle_files(&mut agents, &theme).await;
+    settle_files(&agents, &theme).await;
 
     let mut last_user_message: Option<String> = None;
     let mut saved = saved_so_far(conv, &persist);
@@ -646,7 +646,7 @@ pub async fn run(
                 last_user_message = Some(trimmed.to_string());
                 let sent = Sent::new(trimmed);
                 let saved = &mut saved;
-                match take_turn(&turn_ctx, &sent, &persist, saved, &mut agents).await {
+                match take_turn(&turn_ctx, &sent, &persist, saved, &agents).await {
                     Ok(Next::Prompt) => {}
                     Ok(Next::Exit) => break Ok(()),
                     Err(error) => break Err(error),
@@ -695,14 +695,14 @@ pub async fn run(
                  chatgpt` do the same from the shell.",
                 program = crate::cli::program_name()
             ),
-            slash::SlashAction::Agents => ask_about_files_again(&mut agents).await,
+            slash::SlashAction::Agents => ask_about_files_again(&agents).await,
             slash::SlashAction::TakesNothing(usage) => println!("{usage}"),
             slash::SlashAction::Exit => break Ok(()),
             slash::SlashAction::Retry => match last_user_message.clone() {
                 Some(prev) => {
                     let sent = Sent::again(conv, &prev, &saved);
                     let saved = &mut saved;
-                    match take_turn(&turn_ctx, &sent, &persist, saved, &mut agents).await {
+                    match take_turn(&turn_ctx, &sent, &persist, saved, &agents).await {
                         Ok(Next::Prompt) => {}
                         Ok(Next::Exit) => break Ok(()),
                         Err(error) => break Err(error),
@@ -939,7 +939,7 @@ async fn tell_memory_news(
 }
 
 /// Asks about each instruction file that waits for the person's word.
-async fn settle_files(agents: &mut Option<AgentsDesk>, theme: &Theme) {
+async fn settle_files(agents: &Option<AgentsDesk>, theme: &Theme) {
     let Some(desk) = agents else { return };
     while let Some((shown, file)) = desk.next().await {
         let said = question::ask_about_file(file).await;
@@ -951,7 +951,7 @@ async fn settle_files(agents: &mut Option<AgentsDesk>, theme: &Theme) {
 
 /// `/agents` at the line prompt: asks about the project's files again,
 /// those the person has answered about included.
-async fn ask_about_files_again(agents: &mut Option<AgentsDesk>) {
+async fn ask_about_files_again(agents: &Option<AgentsDesk>) {
     let Some(desk) = agents else {
         println!("{}", agents_md::NOT_USED);
         return;
@@ -993,7 +993,7 @@ async fn take_turn(
     sent: &Sent<'_>,
     persist: &Option<PersistCtx<'_>>,
     saved: &mut Saved,
-    agents: &mut Option<AgentsDesk>,
+    agents: &Option<AgentsDesk>,
 ) -> Result<Next, ActonAIError> {
     settle_files(agents, ctx.theme).await;
     let files = match agents {
