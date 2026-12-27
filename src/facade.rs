@@ -2503,6 +2503,8 @@ pub struct ActonAIBuilder {
     /// Whether the program lays its own effort and temperature over what
     /// each provider was started with, so that a provider keeps that.
     sampling_stays: bool,
+    /// Set by [`follow_config_file`](Self::follow_config_file).
+    follow_config_file: Option<bool>,
     /// Whether prompts are told today's date. Builder beats TOML.
     default_date_in_prompt: Option<bool>,
     /// How long one tool call may run. Builder beats TOML.
@@ -3977,6 +3979,41 @@ impl ActonAIBuilder {
         self
     }
 
+    /// Whether the runtime follows edits made to its configuration file
+    /// while it runs. It does by default, for the file named with
+    /// [`from_config_file`](Self::from_config_file),
+    /// [`config_file`](Self::config_file) or
+    /// [`save_settings_to`](Self::save_settings_to).
+    ///
+    /// The file is looked at every two seconds. Spend caps, prices,
+    /// context windows, the summaries policy, round limits, reasoning
+    /// effort, temperature and a stricter approval mode count within a few
+    /// seconds of the edit. An edit that loosens something, such as a
+    /// higher cap, is never taken this way. Everything else counts from the
+    /// next start. [`ConfigReloaded`](crate::config::ConfigReloaded) and
+    /// [`ConfigFileInvalid`](crate::config::ConfigFileInvalid) are
+    /// broadcast about it.
+    ///
+    /// Pass `false` for a run that has to stay what it was started as, such
+    /// as an evaluation. A runtime on a
+    /// [driven time source](crate::clock::TimeSource::driven) follows its
+    /// file only when this is `true`.
+    #[must_use]
+    pub fn follow_config_file(mut self, follow: bool) -> Self {
+        self.follow_config_file = Some(follow);
+        self
+    }
+
+    /// On a time source the program drives, nothing happens that it did not
+    /// ask for.
+    fn follows_config_file(&self) -> bool {
+        let driven = self
+            .time_source
+            .as_ref()
+            .is_some_and(crate::clock::TimeSource::is_driven);
+        self.follow_config_file.unwrap_or(!driven)
+    }
+
     /// Attempts to load from config file, ignoring errors if no config exists.
     ///
     /// This is useful when config files are optional. Parse errors are still
@@ -4800,6 +4837,9 @@ impl ActonAIBuilder {
                 || self.repeated_rounds_from_file,
         };
         self.config_kept.limits_live = limits_follow;
+        self.config_kept.look_every = self
+            .follows_config_file()
+            .then_some(crate::config::LOOK_EVERY);
         // The most output each provider may be asked for. With a ledger, the
         // accountant sets a request's worst case aside before it is sent,
         // and this is the output half of that worst case.
@@ -8458,6 +8498,23 @@ mod tests {
 
         assert!(ai.is_budget_enforced());
         ai.shutdown().await.expect("clean shutdown");
+    }
+
+    /// Following the file is the default for a program in real time, and
+    /// something to ask for on a time source the program drives.
+    #[test]
+    fn the_file_is_followed_unless_the_program_says_otherwise() {
+        let driven = || {
+            let start =
+                crate::clock::EventTime::parse_rfc3339("2026-01-01T00:00:00Z").expect("a time");
+            ActonAI::builder().time_source(crate::clock::TimeSource::driven(start))
+        };
+        assert!(ActonAI::builder().follows_config_file());
+        assert!(!ActonAI::builder()
+            .follow_config_file(false)
+            .follows_config_file());
+        assert!(!driven().follows_config_file());
+        assert!(driven().follow_config_file(true).follows_config_file());
     }
 
     #[tokio::test]

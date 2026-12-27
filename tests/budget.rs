@@ -431,6 +431,58 @@ async fn a_price_set_while_running_counts_what_was_used_before() {
     ai.shutdown().await.expect("clean shutdown");
 }
 
+/// A person lowers the cap in the file while the runtime runs, and the
+/// next request is held to it. Nobody sent a message.
+#[tokio::test]
+async fn a_cap_lowered_in_the_file_stops_a_runtime_that_is_running() {
+    let server = MockServer::start(vec![Round::text("first").with_usage(1_000_000, 0)]).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let file = folder.path().join("acton-ai.toml");
+    let text = toml_with_budget(&server, "[budget]\ntotal_usd = 9.0\n");
+    std::fs::write(&file, &text).expect("written");
+    let ai = ActonAI::builder()
+        .app_name("budget-file")
+        .from_config_file(&file)
+        .expect("it applies")
+        .launch()
+        .await
+        .expect("launch");
+    let (heard, mut hears) = mpsc::unbounded_channel();
+    let mut runtime = ai.runtime().clone();
+    let mut listener = runtime.new_actor::<AtTheFile>();
+    listener.model.heard = Some(heard);
+    listener.mutate_on_sync::<acton_ai::config::ConfigReloaded>(|actor, envelope| {
+        if let Some(heard) = &actor.model.heard {
+            let _ = heard.send(envelope.message().clone());
+        }
+    });
+    listener
+        .handle()
+        .subscribe::<acton_ai::config::ConfigReloaded>()
+        .await;
+    let listener = listener.start().await;
+    ai.prompt("first").collect().await.expect("under the cap");
+
+    std::fs::write(&file, text.replace("9.0", "2.0")).expect("written");
+    let told = hears.recv().await.expect("the file is followed");
+    assert_eq!(told.taken, [["budget", "total_usd"]]);
+    flush_broadcasts(&ai).await;
+    let refused = ai
+        .prompt("second")
+        .collect()
+        .await
+        .expect_err("three dollars are spent");
+    assert!(refused.to_string().contains("$2.00"), "{refused}");
+    listener.stop().await.expect("the listener stops");
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+/// Passes on what the configuration keeper says about its file.
+#[acton_actor]
+struct AtTheFile {
+    heard: Option<mpsc::UnboundedSender<acton_ai::config::ConfigReloaded>>,
+}
+
 /// A price or a cap that the program set is the program's: the
 /// configuration does not move it.
 #[tokio::test]
