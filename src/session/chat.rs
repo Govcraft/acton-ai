@@ -174,13 +174,25 @@ pub struct TakeBack {
 pub struct SendNext;
 
 /// To the session: put the last question to the model again.
-/// [`View::retry`] says what that would be.
+/// [`View::retry`] says what that would be. It does nothing after
+/// [`Pause`], when the model is about to be replaced.
 #[acton_message]
 pub struct TryAgain;
 
 /// To the session: what waits stays where it is until [`Resume`].
 #[acton_message]
 pub struct Pause;
+
+/// To the session: what waits stays until the person sends it with
+/// [`SendNext`], whatever is answered meanwhile.
+///
+/// For messages that were meant for a model that did not take over. Send it
+/// before [`Resume`]. When nothing waits it does nothing. What the person
+/// sends afterwards goes at once if nothing runs, ahead of what is held. An
+/// [errand](super::errand) among what is held waits with the rest, in its
+/// place. Once the next one is sent, the others follow as usual.
+#[acton_message]
+pub struct Hold;
 
 /// To the session: what waits may go again.
 #[acton_message]
@@ -671,6 +683,7 @@ fn from_a_front_end(chat: &mut ManagedActor<Idle, ChatSession>) {
         apply(actor, |at| Event::Retried { row, at }).0.all()
     });
     chat.mutate_on::<Pause>(|actor, _| apply(actor, |_| Event::Paused).0.all());
+    chat.mutate_on::<Hold>(|actor, _| apply(actor, |_| Event::Held).0.all());
     chat.mutate_on::<Resume>(|actor, _| apply(actor, |at| Event::Resumed { at }).0.all());
     chat.mutate_on::<Clear>(|actor, ctx| {
         let (mut doing, heard) = apply(actor, |_| Event::ClearRequested);

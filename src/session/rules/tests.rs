@@ -422,14 +422,69 @@ fn what_waits_stays_while_another_model_takes_over() {
     rules.apply(Event::Paused);
     assert_eq!(submit(&mut rules, "one").1, []);
     let carried = rules.view().queue.carried();
-    assert_eq!(rules.apply(Event::HandedOver), []);
-    assert!(rules.view().queue.is_handed_over());
 
     let mut next = Rules::default().unstored().queueing(carried);
     assert_eq!(submit(&mut next, "two").1, []);
 
     let effects = next.apply(Event::Resumed { at: at(5) });
     assert_eq!(asked(&effects).1, "one");
+}
+
+#[test]
+fn what_was_meant_for_another_model_stays_until_it_is_sent() {
+    let mut rules = Rules::default().unstored();
+    let (turn, ..) = asked(&submit(&mut rules, "one").1);
+    // The person picks a model while the answer is written.
+    rules.apply(Event::Paused);
+    submit(&mut rules, "two");
+    submit(&mut rules, "three");
+    rules.apply(Event::Held);
+    assert_eq!(rules.apply(Event::Resumed { at: at(5) }), []);
+    assert_eq!(end(&mut rules, &turn, Outcome::answered("1")), []);
+    assert!(rules.view().queue.is_held());
+
+    // What is sent now goes, and lets nothing else go with it.
+    let (turn, ..) = asked(&submit(&mut rules, "now").1);
+    assert_eq!(end(&mut rules, &turn, Outcome::answered("0")), []);
+
+    // An errand waits with them, and one that is sent now begins.
+    let errand = |rules: &mut Rules, text: &str| {
+        let row = RowId::new();
+        let sent = Event::ErrandSent {
+            row: row.clone(),
+            text: text.into(),
+            at: at(6),
+        };
+        (row, rules.apply(sent))
+    };
+    let (row, effects) = errand(&mut rules, "/receipt");
+    assert!(matches!(&effects[..], [Effect::BeginErrand { .. }]));
+    assert_eq!(rules.apply(Event::ErrandOver { row, at: at(7) }), []);
+
+    let (turn, ..) = asked(&rules.apply(Event::NextSent { at: at(8) }));
+    let effects = end(&mut rules, &turn, Outcome::answered("2"));
+    assert_eq!(asked(&effects).1, "three");
+}
+
+#[test]
+fn no_other_try_goes_to_a_model_that_is_being_replaced() {
+    let mut rules = Rules::default().unstored();
+    let (turn, ..) = asked(&submit(&mut rules, "one").1);
+    end(&mut rules, &turn, Outcome::answered("1"));
+    let again = || Event::Retried {
+        row: RowId::new(),
+        at: at(5),
+    };
+    rules.apply(Event::Paused);
+    assert_eq!(rules.view().retry(), None);
+    assert_eq!(rules.apply(again()), []);
+
+    // Nothing waits, so nothing is held.
+    rules.apply(Event::Held);
+    assert!(!rules.view().queue.is_held());
+    rules.apply(Event::Resumed { at: at(6) });
+    assert!(rules.view().retry().is_some());
+    assert_eq!(asked(&rules.apply(again())).1, "one");
 }
 
 #[test]

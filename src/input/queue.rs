@@ -126,6 +126,8 @@ pub struct MessageQueue<I = MessageId> {
     /// How many of them, from the first, a running turn was handed.
     on_the_way: usize,
     held: bool,
+    /// Held whatever is answered meanwhile.
+    kept: bool,
     paused: bool,
     handed_over: bool,
     taken: Option<Waiting<I>>,
@@ -137,6 +139,7 @@ impl<I> Default for MessageQueue<I> {
             waiting: Arc::from(Vec::new()),
             on_the_way: 0,
             held: false,
+            kept: false,
             paused: false,
             handed_over: false,
             taken: None,
@@ -168,7 +171,7 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
     /// not only for something to end.
     #[must_use]
     pub const fn is_held(&self) -> bool {
-        self.held
+        self.held || self.kept
     }
 
     /// Whether the messages wait for another model to take over.
@@ -193,6 +196,7 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
             waiting: Arc::clone(&self.waiting),
             on_the_way: 0,
             held: self.held,
+            kept: self.kept,
             paused: !self.is_empty(),
             handed_over: false,
             taken: None,
@@ -225,7 +229,7 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
     /// One that was handed in before and not named since is handed in
     /// again: the turn had stopped waiting for the answer.
     pub fn hand_in(&mut self) -> Vec<Waiting<I>> {
-        if self.held || self.paused {
+        if self.is_held() || self.paused {
             return Vec::new();
         }
         let handed: Vec<_> = self
@@ -253,6 +257,7 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
             .partition(|message| ids.contains(&message.id));
         self.on_the_way = self.on_the_way.saturating_sub(gone.len());
         self.waiting = Arc::from(rest);
+        self.kept &= !self.is_empty();
         gone
     }
 
@@ -290,14 +295,15 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
         self.handed_over = true;
     }
 
-    /// Holds the messages until the person sends the next one.
-    pub const fn hold(&mut self) {
-        self.held = true;
+    /// Holds the messages until the person sends the next one, also when
+    /// an answer arrives before that. With none there is nothing to hold.
+    pub fn hold(&mut self) {
+        self.kept = !self.is_empty();
     }
 
     /// The next message, if one may go now.
     pub fn pop(&mut self) -> Option<Waiting<I>> {
-        if self.held || self.paused {
+        if self.is_held() || self.paused {
             return None;
         }
         let (next, rest) = self.waiting.split_first()?;
@@ -313,6 +319,7 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
             return None;
         }
         self.held = false;
+        self.kept = false;
         self.pop()
     }
 
@@ -340,6 +347,7 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
             .filter(|message| &message.id != id)
             .cloned()
             .collect();
+        self.kept &= !self.is_empty();
         Some(found)
     }
 }
