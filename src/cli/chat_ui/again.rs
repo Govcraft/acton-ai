@@ -15,6 +15,7 @@ use crate::again::{
 };
 use crate::case::CheckFailure;
 use crate::cli::commands::eval::trust;
+use crate::cli::settings::tilde;
 use crate::facade::ActonAI;
 
 use super::receipt::{tokens_in_short, usd};
@@ -86,6 +87,7 @@ pub(crate) fn brief(plan: &RunPlan, check: Option<&str>) -> Vec<Line> {
     } else {
         format!("{} more times", plan.times)
     };
+    let folder = tilde(&plan.workspace);
     let mut lines = vec![Line::plain(format!(
         "  Turn …{} runs {times}, {}",
         turn,
@@ -97,7 +99,9 @@ pub(crate) fn brief(plan: &RunPlan, check: Option<&str>) -> Vec<Line> {
     ))];
     let mut note = |text: String| lines.push(Line::dim(format!("    {text}")));
     if plan.copies {
-        note("files as they are now · a copy is removed when its run ends".to_string());
+        note(format!(
+            "files as they are now in {folder} · a copy is removed when its run ends"
+        ));
         note("files git ignores (dependencies, build output, .env) are not in a copy".to_string());
         match plan.tools {
             ToolsRun::Unasked => {
@@ -126,7 +130,9 @@ pub(crate) fn brief(plan: &RunPlan, check: Option<&str>) -> Vec<Line> {
             ),
         }
     } else {
-        note("this folder is not in a git repository, so there is no copy to make".to_string());
+        note(format!(
+            "{folder} is not in a git repository, so there is no copy to make"
+        ));
         note("a tool call that could change something is refused".to_string());
     }
     if plan.not_on_record.is_empty() {
@@ -464,6 +470,7 @@ mod tests {
                 .expect("a turn's ID"),
             times: 3,
             at_once: 1,
+            workspace: PathBuf::from("/work/shop"),
             copies: false,
             tools: ToolsRun::NoSandbox,
             needs_yes: Vec::new(),
@@ -569,7 +576,9 @@ mod tests {
         let shown = text(&brief(&plan(), None));
 
         assert!(shown[0].ends_with("in place"), "{shown:#?}");
-        assert!(shown.iter().any(|l| l.contains("not in a git repository")));
+        assert!(shown
+            .iter()
+            .any(|l| l.contains("/work/shop is not in a git repository")));
         assert!(shown
             .iter()
             .any(|l| l.contains("could change something is refused")));

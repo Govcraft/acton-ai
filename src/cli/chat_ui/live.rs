@@ -24,7 +24,7 @@ use futures::StreamExt as _;
 use tokio::sync::{mpsc, watch};
 
 use crate::again::{
-    PlanRuns, RunPlan, RunsAgain, RunsConfig, RunsFinished, RunsPlanned, RunsStarted, StartRuns,
+    AgainErrorKind, PlanTurn, RunPlan, RunsAgain, RunsConfig, RunsFinished, RunsStarted, StartRuns,
     StopRuns, MOST_RUNS,
 };
 use crate::approval::desk::{Answered, Question};
@@ -34,7 +34,7 @@ use crate::attention::{
 use crate::case::suggest::SuggestionErrorKind;
 use crate::case::{
     CaseError, CaseErrorKind, Cases, CasesConfig, CasesErrorKind, Expect, KeepCheck, KeepWritten,
-    ProposeCheck, ReadCheck, SkipCheck,
+    ProposeCheck, SkipCheck,
 };
 use crate::cli::chat_changes::ChatChanges;
 use crate::cli::chat_records::ChatRecords;
@@ -748,6 +748,9 @@ pub(super) async fn run(
         (Some(records), Some(desk)) => {
             let mut how = RunsConfig::new(records.again(), desk.config.clone())
                 .with_limit_mb(records.limit_mb());
+            if let Some(cases) = &keeper_of_cases {
+                how = how.reading(records.handle(), cases);
+            }
             if let Some(file) = &desk.config_file {
                 how = how.config_file(file);
             }
@@ -1408,6 +1411,11 @@ fn as_json(expect: &Expect) -> String {
     serde_json::to_string(expect).unwrap_or_default()
 }
 
+/// What `plan` would do, with the check as a person writes it.
+fn brief_of(plan: &RunPlan) -> Vec<Line> {
+    super::again::brief(plan, plan.expect.as_ref().map(as_json).as_deref())
+}
+
 /// Why `/case` kept nothing.
 fn not_kept(why: &CasesErrorKind) -> String {
     match why {
@@ -1985,44 +1993,16 @@ impl Chat<'_> {
                 }
             },
         };
-        let expect = self.check_of(records, &last.turn).await;
-
-        // A check changed since the runs were described is the one meant.
         let described = go.is_some();
-        let plan = match go.filter(|plan| plan.expect == expect) {
+        let ask = PlanTurn::of(records.conversation().clone(), last.turn).times(times);
+        let plan = match go {
             Some(plan) => plan,
-            None => {
-                let system = self
-                    .cases
-                    .again
-                    .as_ref()
-                    .and_then(|desk| desk.config.cli.as_ref()?.default_system_prompt.clone())
-                    .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string());
-                let asked = PlanRuns::new(
-                    records.conversation().clone(),
-                    last.turn,
-                    last.record,
-                    records.workspace(),
-                    times,
-                )
-                .checking(expect)
-                .system_if_missing(system);
-                // Trying the sandbox takes a copy of the files, which can
-                // take a while in a large repository.
-                match runs.ask_with_timeout(asked, PLANNING).await {
-                    Ok(RunsPlanned {
-                        result: Ok(plan), ..
-                    }) => plan,
-                    Ok(RunsPlanned {
-                        result: Err(why), ..
-                    }) => return vec![refused(format!("This turn cannot be run again: {why}"))],
-                    Err(why) => {
-                        return vec![refused(format!("The runs could not be planned: {why}"))]
-                    }
-                }
-            }
+            None => match self.plan_runs(runs, ask.clone()).await {
+                Ok(plan) => plan,
+                Err(why) => return vec![refused(why)],
+            },
         };
-        let brief = super::again::brief(&plan, plan.expect.as_ref().map(as_json).as_deref());
+        let brief = brief_of(&plan);
         if !described && !plan.needs_yes.is_empty() {
             carried.again = Some(plan);
             return brief;
@@ -2045,6 +2025,24 @@ impl Chat<'_> {
             Ok(RunsStarted { result: Ok(()), .. }) => {
                 self.until_over(runs, &plan, &mut reports, heard, leaving)
                     .await
+            }
+            Ok(RunsStarted {
+                result: Err(why), ..
+            }) if why.kind == AgainErrorKind::CheckChanged => {
+                let _ = ear.stop().await;
+                // What starts is what the person was shown.
+                return match self.plan_runs(runs, ask).await {
+                    Ok(plan) => {
+                        let mut lines = vec![Line::dim(
+                            "  The turn's check changed since, so nothing was started. This \
+                             is what would run now:",
+                        )];
+                        lines.extend(brief_of(&plan));
+                        carried.again = Some(plan);
+                        lines
+                    }
+                    Err(why) => vec![refused(why)],
+                };
             }
             Ok(RunsStarted {
                 result: Err(why), ..
@@ -2071,6 +2069,25 @@ impl Chat<'_> {
                 lines
             }
             Err(why) => vec![refused(format!("The runs did not finish: {why}"))],
+        }
+    }
+
+    /// Has the runs that were asked for planned, or says why there are none.
+    async fn plan_runs(&self, runs: &ActorHandle, ask: PlanTurn) -> Result<RunPlan, String> {
+        let system = self
+            .cases
+            .again
+            .as_ref()
+            .and_then(|desk| desk.config.cli.as_ref()?.default_system_prompt.clone())
+            .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string());
+        // Trying the sandbox takes a copy of the files, which can take a
+        // while in a large repository.
+        let planned = runs.ask_with_timeout(ask.system_if_missing(system), PLANNING);
+        match planned.await {
+            Ok(planned) => planned
+                .result
+                .map_err(|why| format!("This turn cannot be run again: {why}")),
+            Err(why) => Err(format!("The runs could not be planned: {why}")),
         }
     }
 
@@ -2303,19 +2320,6 @@ impl Chat<'_> {
         );
         carried.proposed = Some((proposal.turn, proposal.check));
         lines
-    }
-
-    /// The check `/again` holds the runs of `turn` to: the one proposed or
-    /// kept for it last.
-    async fn check_of(&self, records: &ChatRecords, turn: &TurnId) -> Option<Expect> {
-        let asked = ReadCheck::new(records.conversation().clone(), turn.clone());
-        match self.keeper_of_cases?.ask(asked).await {
-            Ok(read) => read.expect,
-            Err(error) => {
-                tracing::warn!(%error, "the turn's check could not be read");
-                None
-            }
-        }
     }
 
     /// `/login`: signs the person in with ChatGPT without leaving the

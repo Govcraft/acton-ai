@@ -1237,13 +1237,14 @@ let kept = cases.ask(KeepWritten::for_last(conversation, expect)).await?.result?
 One answer is an anecdote. `RunsAgain` is an actor that runs a recorded turn several more times beside its conversation and says how often it went the same way. It decides what may run and what needs a yes. Your front end shows the plan, asks its person and starts it.
 
 ```rust
-use acton_ai::again::{PlanRuns, RunsAgain, RunsConfig, StartRuns, StopRuns};
+use acton_ai::again::{PlanTurn, RunsAgain, RunsConfig, StartRuns, StopRuns};
 
-let again = RunsAgain::start(&runtime, RunsConfig::new(data.join("again"), config)).await;
+// `records` and `cases` are the handles of `TurnRecords` and `Cases`.
+let how = RunsConfig::new(data.join("again"), config).reading(&records, &cases);
+let again = RunsAgain::start(&runtime, how).await;
 
-// `record` is the turn's, from `TurnRecords`.
 let plan = again
-    .ask(PlanRuns::new(conversation, turn, record, workspace, 5).checking(expect))
+    .ask(PlanTurn::last(conversation).times(5))
     .await?
     .result?;
 
@@ -1256,11 +1257,13 @@ again
 
 `screen` is an actor of yours. It hears a `RunFinished` for each run, in the order they end, then one `RunsFinished` with all of them and, when there is a check, the pass rate and how far it can be trusted.
 
+- **`PlanTurn` names a turn,** with `last` or `of`, and the rest is read: its record, the folder its tools worked in, and the check proposed or kept for it last. When the check is another one by the time you start the plan, `StartRuns` answers `AgainErrorKind::CheckChanged` and the plan is dropped. Plan again and show that, so that what runs is what the person saw.
+- **`PlanRuns`** takes a record, a workspace and a check of your own instead. Such a plan is not compared with anything.
 - **Nothing starts without its yes.** `needs_yes` holds `Cost` when the model has a price, and `UnaskedCommands` when commands would run that the conversation asks about. `StartRuns` is refused until `agreed` holds every one of them. A plan starts once, and a newer plan for the same conversation takes the place of one that was not started.
 - **Each run works on its own copy of the files,** a clone of the workspace's git repository without a remote. Outside a repository the runs work in place, and every call that could change something is refused.
 - **Commands run unasked only where that was tried.** Planning has a command in a copy try to write in the real workspace. `ToolsRun::Unasked` means the sandbox refused it. `web_fetch` is never run unasked.
 - **A run has no MCP server, no skill, no session and no memory.** `plan.left_out` and `plan.live_tools` name the tools the turn called that the runs do not have.
-- **What is sent comes from the record:** the system prompt, the sampling settings and the limit on tool rounds. `plan.not_on_record` names what the record lacks. Give a prompt for that case with `PlanRuns::system_if_missing`.
+- **What is sent comes from the record:** the system prompt, the sampling settings and the limit on tool rounds. `plan.not_on_record` names what the record lacks. Give a prompt for that case with `system_if_missing`.
 - **The runs' spend is on your runtime's books,** so one cap holds for the conversation and every run.
 - **To stop them,** send `StopRuns::new(plan.batch)`. The runs end as `RunEnding::Stopped`, and `RunsFinished` still comes.
 - **Records of runs** are kept until you say otherwise. `RunsConfig::with_limit_mb` removes the oldest once all of them take more, and `RunsFinished` says how many went. Deleting the session stops its runs, and `RecordsConfig::with_runs` has their records removed with it. `record::DEFAULT_RECORDS_LIMIT_MB` is the limit the CLI uses for both kinds.

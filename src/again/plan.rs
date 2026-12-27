@@ -5,15 +5,16 @@ use std::sync::Arc;
 
 use super::launch::{Launch, Sent};
 use super::{
-    files, AgainError, AgainErrorKind, NeedsYes, NotOnRecord, PlanRuns, RunPlan, RunsConfig,
+    files, AgainError, AgainErrorKind, NeedsYes, NotOnRecord, PlanRuns, Reads, RunPlan, RunsConfig,
     ToolsRun, MOST_RUNS,
 };
-use crate::case::{Case, CaseOptions};
+use crate::case::{Case, CaseOptions, ReadCheck};
 use crate::config::ApprovalMode;
 use crate::facade::ActonAI;
 use crate::safe_defaults::ApprovalInForce;
 use crate::tools::builtins::BuiltinTools;
 use crate::types::{BatchId, ConversationId};
+use acton_reactive::prelude::*;
 
 /// The most runs that are out at once.
 const AT_ONCE: usize = 3;
@@ -24,6 +25,8 @@ pub(super) struct Ready {
     pub(super) plan: RunPlan,
     pub(super) case: Case,
     pub(super) launch: Launch,
+    /// Whether the check is the turn's own, read when the plan was made.
+    checked_as_kept: bool,
 }
 
 // Not derived: what the runs are launched from holds the providers' keys.
@@ -36,11 +39,13 @@ impl fmt::Debug for Ready {
     }
 }
 
-/// Plans the runs `asked` for.
+/// Plans the runs `asked` for. `checked_as_kept` says that their check was
+/// read from the turn's.
 pub(super) async fn make(
     ai: &ActonAI,
     how: &Arc<RunsConfig>,
     asked: PlanRuns,
+    checked_as_kept: bool,
 ) -> Result<Ready, AgainError> {
     let PlanRuns {
         conversation,
@@ -118,7 +123,7 @@ pub(super) async fn make(
         sent,
         system,
         offered,
-        workspace,
+        workspace: workspace.clone(),
         copies,
         tools: ToolsRun::default(),
         folder: folder.clone(),
@@ -132,6 +137,7 @@ pub(super) async fn make(
         turn,
         times,
         at_once: if priced { times.min(AT_ONCE) } else { 1 },
+        workspace,
         copies,
         tools: launch.tools,
         needs_yes,
@@ -152,6 +158,7 @@ pub(super) async fn make(
         plan,
         case: made.case,
         launch,
+        checked_as_kept,
     })
 }
 
@@ -159,6 +166,18 @@ impl Ready {
     /// What needs a yes at this moment.
     pub(super) async fn needs_yes_now(&self) -> Vec<NeedsYes> {
         needs_yes(&self.launch.ai, &self.plan.provider, self.plan.tools).await
+    }
+
+    /// Whether the turn has another check by now. A plan that brought its
+    /// own is not compared.
+    pub(super) async fn check_changed(&self, reads: Option<&Reads>) -> bool {
+        let Some(reads) = reads.filter(|_| self.checked_as_kept) else {
+            return false;
+        };
+        let wanted = ReadCheck::new(self.conversation.clone(), self.plan.turn.clone());
+        // Where nobody keeps checks any more, none can have changed.
+        let now = reads.cases.ask(wanted).await;
+        now.is_ok_and(|now| now.expect != self.plan.expect)
     }
 }
 

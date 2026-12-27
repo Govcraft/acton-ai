@@ -1325,3 +1325,33 @@ async fn a_session_opened_twice_leaves_nothing_behind_when_it_is_deleted() {
         "it is the person's"
     );
 }
+
+/// Runs start with the check the person was shown, or are shown again.
+#[tokio::test]
+async fn runs_whose_check_changed_since_they_were_described_are_described_again() {
+    let server = MockServer::start(vec![
+        Round::text("first answer").with_usage(900, 12),
+        Round::text("another answer").with_usage(900, 12),
+    ])
+    .await;
+    let dir = project(&server, "");
+    let shown = on_a_terminal(dir.path(), |terminal| {
+        typing(
+            terminal,
+            &[
+                ("Message the model", b"go\r"),
+                ("recorded ", b"/again 1\r"),
+                ("Start with", b"/case {\"contains\": \"answer\"}\r"),
+                ("added case", b"/again go\r"),
+                // Nothing has been asked of the model by then.
+                ("check changed since", b"/again go\r"),
+                ("1 of 1 passed", b"\x04"),
+            ],
+        )
+    })
+    .await
+    .left;
+    assert!(shown.contains("nothing was started"), "{shown}");
+    assert!(shown.contains("1 of 1 passed"), "{shown}");
+    assert_eq!(server.requests().len(), 2, "the turn and one run");
+}
