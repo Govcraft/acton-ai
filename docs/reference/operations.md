@@ -73,7 +73,7 @@ Omit `socket_path` for a per-process address. Specify one for scripts or a syste
 
 ## Cargo features
 
-The default features include `derive` for `#[tool]`, `sandbox-hardening` for Linux subprocess restrictions, `otel`, `ipc`, and `tls-ring`. See the [manifest](../../Cargo.toml) for feature combinations and the [sandbox guide](https://govcraft.github.io/acton-ai/docs/secure-tool-execution) for process limits.
+The default features include `derive` for `#[tool]`, `sandbox-hardening` for Linux subprocess restrictions, `otel`, `ipc`, `pictures` for a copied picture, and `tls-ring`. See the [manifest](../../Cargo.toml) for feature combinations and the [sandbox guide](https://govcraft.github.io/acton-ai/docs/secure-tool-execution) for process limits.
 
 ## FIPS mode
 
@@ -81,7 +81,7 @@ The optional `fips` feature selects the AWS-LC FIPS provider for the framework's
 
 ```bash
 cargo build --release --no-default-features \
-    --features "fips,sandbox-hardening,derive,otel,ipc"
+    --features "fips,sandbox-hardening,derive,otel,ipc,pictures"
 ```
 
 The CLI and `ActonAIBuilder::launch()` call `acton_ai::fips::install_crypto_provider()`. If your application opens TLS connections earlier, call it first. Startup fails if an incompatible provider is already installed. Use `acton_ai::fips::is_fips_build()` to check the build.
