@@ -393,8 +393,10 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
   the conversation takes 41% of the 81k tokens it has room for
   request 4 of turn …9edd1r
   only the total is counted by the provider; the parts are estimates
+  /context earlier the turn before
 ```
 
+- `/context earlier` shows the same of the turn before, headed by what you wrote in it, and `/context later` goes the other way. So you can go back to where the model still had what it later lost. `/context` alone, and any new turn, bring you back to the last one. `/context summary` is of the turn shown.
 - A summary takes the place of older messages when a history nears its room. `/context summary` prints the summary as the model reads it.
 - Messages are left out, with nothing but a note in their place, when a history does not fit even so. A row that says "older parts" means a message was shortened and none was removed.
 - Tool work goes in three ways, each with its own row. A round, which is the model's request for calls together with their results, is dropped whole when the history does not fit; nothing in the request stands for it, so this row counts what the loop noted during this turn. A result is replaced by a note that its output was dropped, while its call stays, either for lack of room in this turn or because the chat's tool history passed its cap in an earlier one; this row counts the notes in the request, whenever they were written. And a large result of the newest calls keeps only its start and its end.
@@ -402,7 +404,7 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
 - `nothing` in a row means the loop took nothing of that kind from this turn.
 - The total is what the provider counted for the request, the part it read from its cache included. The parts are estimates made without the provider's tokenizer, so they do not add up to it.
 - The percentage is of the conversation alone, by the same estimates: the summary, the messages and the tool results, against the room that the instructions, the tool definitions and the reply leave them.
-- All of it is read from the turn's [record](#what-a-turn-took), so a chat you take up again shows it for its last turn, and nothing is shown when `record_chat` is off.
+- All of it is read from the turn's [record](#what-a-turn-took), so a chat you take up again shows it for its earlier turns, as far back as records are kept, and nothing is shown when `record_chat` is off.
 
 ### The setup a turn was made with
 

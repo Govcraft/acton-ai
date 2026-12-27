@@ -17,8 +17,8 @@ use crate::cli::trust::Trust;
 use crate::cli::turn_shelf;
 use crate::record::remover;
 use crate::record::{
-    KeepConversation, MemoryUse, ReadRecord, Recorded, RecordsConfig, RunRecorder, StoredRecord,
-    TurnBegan, TurnEnding, TurnOver, TurnRecords, WhenKept,
+    ContextAt, KeepConversation, MemoryUse, ReadContext, ReadRecord, Recorded, RecordsConfig,
+    RunRecorder, StoredRecord, TurnBegan, TurnEnding, TurnOver, TurnRecords, WhenKept, WhichTurn,
 };
 use crate::types::{ConversationId, TurnId};
 
@@ -197,6 +197,15 @@ impl ChatRecords {
             tracing::debug!(%error, "the last turn's record could not be read");
             None
         })
+    }
+
+    /// What a turn sent the model, and the turns beside it. `None` when
+    /// there is no such turn.
+    pub(super) async fn context(&self, which: WhichTurn) -> Option<ContextAt> {
+        let conversation = self.conversation.clone();
+        let mut asked = ReadContext::last(conversation);
+        asked.which = which;
+        self.records.ask(asked).await.ok()?.at
     }
 
     /// The session's conversation, which the records are kept under. The

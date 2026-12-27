@@ -55,7 +55,7 @@ use crate::messages::{
     Content, LLMStreamEnd, LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message,
     PlanUpdated, TurnLifecycle,
 };
-use crate::record::{ContextFigures, StoredRecord, TurnEnding, TurnReceipt};
+use crate::record::{StoredRecord, TurnEnding, TurnReceipt, WhichTurn};
 use crate::remedy::Remedy;
 use crate::session::row::LastExchange;
 use crate::session::turn::Saved;
@@ -1469,6 +1469,9 @@ struct Carried {
     /// What `/case` last proposed, and for which turn. `/case keep` means
     /// the last turn, so a later turn makes it stale.
     proposed: Option<(TurnId, CheckId)>,
+    /// The turn `/context` last showed, which its `earlier` and `later` go
+    /// on from. `None` for the last one.
+    looked_at: Option<TurnId>,
     /// Runs `/again` has described and not started. `/again go` starts
     /// them.
     again: Option<RunPlan>,
@@ -1588,6 +1591,7 @@ impl Chat<'_> {
         let mut last_message: Option<String> = None;
         let mut carried = Carried {
             proposed: None,
+            looked_at: None,
             again: None,
             saved: saved_so_far(self.conv, &self.persist),
             receipt: None,
@@ -1724,7 +1728,7 @@ impl Chat<'_> {
                     }
                 }
                 slash::SlashAction::Context(rest) => {
-                    let lines = self.context(rest).await;
+                    let lines = self.context(rest, &mut carried).await;
                     self.say(lines).await;
                     Next::Go
                 }
@@ -2075,6 +2079,8 @@ impl Chat<'_> {
                 .await;
             }
             carried.receipt = Some(receipt);
+            // `/context earlier` starts from the last turn again.
+            carried.looked_at = None;
         }
         let saved = &mut carried.saved;
 
@@ -2273,32 +2279,56 @@ impl Chat<'_> {
         }
     }
 
-    /// `/context`: what the last recorded turn's last request carried, led
-    /// by what the model no longer has. Read from the turn's record, so a
-    /// chat that was taken up again shows it too.
-    async fn context(&self, rest: &str) -> Vec<Line> {
+    /// `/context`: what a recorded turn's last request carried, led by what
+    /// the model no longer has. The last turn, or the one before or after
+    /// the turn that was shown. Read from the turns' records, so a chat that
+    /// was taken up again shows them too.
+    async fn context(&self, rest: &str, carried: &mut Carried) -> Vec<Line> {
         let Some(records) = &self.records else {
             return vec![Line::dim(
                 "  What the model was sent is read from a turn's record, and turns are not \
                  recorded: record_chat is off under [cli] in your config.",
             )];
         };
-        let Some(last) = records.last().await else {
-            return vec![Line::dim(
+        let shown = carried.looked_at.clone();
+        let (which, none) = match (rest, shown) {
+            ("", _) | ("summary", None) => (
+                Some(WhichTurn::Last),
                 "  No turn of this conversation is on record yet.",
-            )];
+            ),
+            ("summary", Some(shown)) => (Some(WhichTurn::This(shown)), ""),
+            ("earlier", shown) => {
+                let from = match shown {
+                    Some(shown) => Some(shown),
+                    None => records.context(WhichTurn::Last).await.map(|last| last.turn),
+                };
+                (
+                    from.map(WhichTurn::Before),
+                    "  No earlier turn of this conversation is on record.",
+                )
+            }
+            ("later", shown) => (
+                shown.map(WhichTurn::After),
+                "  That was the last turn. There is no later one on record.",
+            ),
+            (other, _) => {
+                return vec![refused(format!(
+                    "/context takes nothing, `earlier`, `later` or `summary`, not `{other}`."
+                ))]
+            }
         };
-        let Some(context) = ContextFigures::of(&last.turn, &last.record) else {
-            return vec![Line::dim(
-                "  The last turn asked no model, so nothing was sent.",
-            )];
+        let at = match which {
+            Some(which) => records.context(which).await,
+            None => None,
         };
-        match rest {
-            "" => super::context::lines(&context),
-            "summary" => super::context::summary_lines(&context),
-            other => vec![refused(format!(
-                "/context takes nothing or `summary`, not `{other}`."
-            ))],
+        let Some(at) = at else {
+            return vec![Line::dim(none)];
+        };
+        carried.looked_at = Some(at.turn.clone());
+        if rest == "summary" {
+            super::context::summary_lines(&at)
+        } else {
+            super::context::lines(&at)
         }
     }
 

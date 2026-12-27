@@ -42,6 +42,7 @@
 
 pub mod atif;
 mod context;
+mod look;
 pub(crate) mod meta;
 mod receipt;
 pub(crate) mod remover;
@@ -51,6 +52,7 @@ mod turns;
 pub(crate) mod writer;
 
 pub use context::{ContextCarried, ContextFigures, ContextLost, HistoryRoom, PartSize};
+pub use look::{ContextAt, ContextRead, ContextSent, ReadContext, WhichTurn};
 pub use meta::MemoryUse;
 pub use receipt::{AnsweredBy, DecidedAlike, DecidedCall, TurnReceipt, Verdict};
 pub use remover::RecordsRemover;
