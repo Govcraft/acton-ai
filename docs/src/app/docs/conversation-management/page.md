@@ -517,6 +517,8 @@ if let ChoiceMade::Refused(why) = chat.ask(choice).await? {
 }
 ```
 
+Nothing overtakes a choice. While `view.settings.choosing` is true, nothing goes to a model, and what the person sends waits in the queue. If a move to another provider is refused, the messages that waited stay in the queue. `view.settings.not_made` says why, and `SendNext` sends the first one to the provider the chat is still on. A turn that is running when the chat moves finishes on the provider it started with, and messages sent after the move go to the new one.
+
 A saved chat can name a provider that the configuration no longer has. When the default provider would send a chat away that never left the person's machine or network, `view.settings.provider` is `OpensOn::AskFirst`, and nothing is sent until they have chosen one.
 
 **Settings the model proposes.** Start a `SettingsTool` with `Asker::of_the_chat()`, install it in the conversation, and pass it to `OpenSession::with_settings_tool`. What the model proposes is then in `view.asked_settings`, and `AnswerSetting` answers it: no, for this chat, or saved as the default. The session makes the change.

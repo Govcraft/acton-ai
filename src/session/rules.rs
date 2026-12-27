@@ -94,6 +94,18 @@ pub enum Event {
         /// When.
         at: EventTime,
     },
+    /// The person chose another provider, effort or temperature, and it is
+    /// not known yet whether the chat can have it. Nothing goes to a model
+    /// meanwhile.
+    Choosing,
+    /// It is known now, for every choice that waited.
+    Chosen {
+        /// Whether what waits is held for the person, because the chat stays
+        /// on the provider they wanted to leave.
+        holds: bool,
+        /// When.
+        at: EventTime,
+    },
     /// What waits may go again.
     Resumed {
         /// When.
@@ -437,6 +449,9 @@ pub struct Rules {
     unstored: bool,
     /// Whether no model may be asked until the person has named one.
     asks_nobody: bool,
+    /// Whether a choice of the person's waits, which may be for another
+    /// model.
+    choosing: bool,
     /// Whether nothing the person sends is a command.
     questions_only: bool,
     asked: Vec<AskedCall>,
@@ -682,6 +697,12 @@ impl Rules {
         }
     }
 
+    /// Whether what waits is held until the person sends it.
+    #[must_use]
+    pub fn holds_what_waits(&self) -> bool {
+        self.queue.is_held() && !self.queue.is_empty()
+    }
+
     /// What a front end draws. The rules know nothing of the chat's
     /// [settings](View::settings) and leave them as they are by default.
     #[must_use]
@@ -720,7 +741,7 @@ impl Rules {
     /// The messages wait on until [`Event::WentIn`] says that they are in.
     /// Those that are not when the turn ends go after it.
     pub fn hand_in(&mut self, turn: &TurnId) -> Vec<Waiting<RowId>> {
-        if self.at_work(turn).is_none() {
+        if self.choosing || self.at_work(turn).is_none() {
             return Vec::new();
         }
         self.queue.hand_in()
@@ -781,6 +802,14 @@ impl Rules {
                 if may_go {
                     return self.go_on(at);
                 }
+            }
+            Event::Choosing => self.choosing = true,
+            Event::Chosen { holds, at } => {
+                self.choosing = false;
+                if holds {
+                    self.queue.hold();
+                }
+                return self.go_on(at);
             }
             Event::Resumed { at } => {
                 self.queue.resume();
@@ -956,6 +985,11 @@ impl Rules {
         self.running.is_some() || self.saving.is_some() || self.going_back != GoingBack::No
     }
 
+    /// Whether it is open which model a question would go to.
+    const fn has_nobody_to_ask(&self) -> bool {
+        self.asks_nobody || self.choosing
+    }
+
     /// Whether the store can be asked to keep something now.
     fn may_save(&self) -> bool {
         self.running.is_none() && self.saving.is_none() && self.going_back != GoingBack::Begun
@@ -981,7 +1015,7 @@ impl Rules {
         } else {
             // What was sent before goes first, so nothing overtakes a
             // message that waits for its save or for another model.
-            if self.is_busy() || self.queue.is_paused() || self.asks_nobody {
+            if self.is_busy() || self.queue.is_paused() || self.has_nobody_to_ask() {
                 let is_command = self.command_in(&said.text).is_some() && said.images.is_empty();
                 let goes = if is_command { Goes::AfterTheTurn } else { goes };
                 let waiting = Waiting::new(row, said.text)
@@ -1005,7 +1039,7 @@ impl Rules {
         } else if self.queue.waiting().iter().any(stands) {
             return Vec::new();
         } else {
-            let behind = self.asks_nobody && !self.queue.is_empty();
+            let behind = self.has_nobody_to_ask() && !self.queue.is_empty();
             if self.is_busy() || self.queue.is_paused() || behind {
                 self.queue.push(Waiting::new(row, text).as_errand());
                 return Vec::new();
@@ -1026,7 +1060,7 @@ impl Rules {
 
     /// Whether there is a model for what waits first, or it needs none.
     fn may_begin_next(&self) -> bool {
-        !self.asks_nobody || self.queue.waiting().first().is_some_and(|next| next.errand)
+        !self.has_nobody_to_ask() || self.queue.waiting().first().is_some_and(|next| next.errand)
     }
 
     /// Whether nothing runs but an errand, which may do more than the person
@@ -1089,7 +1123,8 @@ impl Rules {
     /// on record makes way.
     fn retried(&mut self, row: RowId, at: EventTime) -> Vec<Effect> {
         let busy = self.is_busy() && !self.is_on_an_errand();
-        if busy || self.queue.is_paused() || self.asks_nobody || self.closing != Closing::Open {
+        let nobody = self.queue.is_paused() || self.has_nobody_to_ask();
+        if busy || nobody || self.closing != Closing::Open {
             return Vec::new();
         }
         let asked = self.rows.iter().rev().find_map(|row| match &row.what {
