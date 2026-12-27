@@ -96,8 +96,6 @@ pub(super) struct ChatRecords {
     conversation: ConversationId,
     /// Where the conversation's records are.
     folder: PathBuf,
-    /// The folder the chat's tools work in.
-    workspace: PathBuf,
     /// The most all records may take, in MiB. 0 for no limit.
     limit_mb: u64,
 }
@@ -138,7 +136,6 @@ impl ChatRecords {
             records,
             conversation: kept.conversation,
             folder: kept.folder,
-            workspace: trust.workspace.clone(),
             limit_mb,
         })
     }
@@ -212,11 +209,6 @@ impl ChatRecords {
     /// The actor that keeps the records.
     pub(super) const fn handle(&self) -> &ActorHandle {
         &self.records
-    }
-
-    /// The folder the chat's tools work in.
-    pub(super) fn workspace(&self) -> &Path {
-        &self.workspace
     }
 
     /// Where `/again` keeps its runs.

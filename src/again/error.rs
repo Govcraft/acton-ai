@@ -1,6 +1,7 @@
 //! Why a turn cannot be run again.
 
 use std::fmt;
+use std::path::PathBuf;
 
 use super::NeedsYes;
 use crate::case::CaseError;
@@ -37,6 +38,31 @@ pub enum AgainErrorKind {
         /// What was not agreed to.
         missing: Vec<NeedsYes>,
     },
+    /// The turn has another check than the plan was made with. The plan is
+    /// dropped: make a new one, and show the person that.
+    CheckChanged,
+    /// [`PlanTurn`](super::PlanTurn) was sent, and the actor was not told
+    /// [where to read](super::RunsConfig::reading).
+    NothingToRead,
+    /// There is no record of the turn, or of any turn of the conversation.
+    NotOnRecord,
+    /// The turn's record cannot be read.
+    RecordNotRead {
+        /// Why.
+        why: String,
+    },
+    /// The record does not say in which folder the turn's tools worked.
+    NoWorkspace,
+    /// The folder the turn's tools worked in is not there any more.
+    WorkspaceGone {
+        /// The folder.
+        workspace: PathBuf,
+    },
+    /// The turn's check cannot be read.
+    CheckNotRead {
+        /// Why.
+        why: String,
+    },
     /// The actor stopped while it was planning.
     Stopped,
 }
@@ -72,6 +98,19 @@ impl fmt::Display for AgainErrorKind {
                 }
                 Ok(())
             }
+            Self::CheckChanged => f.write_str("its check changed since the runs were planned"),
+            Self::NothingToRead => f.write_str("nothing says where the turns are recorded"),
+            Self::NotOnRecord => f.write_str("the turn is not on record"),
+            Self::RecordNotRead { why } => write!(f, "the turn's record cannot be read: {why}"),
+            Self::NoWorkspace => {
+                f.write_str("its record does not say in which folder its tools worked")
+            }
+            Self::WorkspaceGone { workspace } => write!(
+                f,
+                "the folder its tools worked in, {}, is not there any more",
+                workspace.display()
+            ),
+            Self::CheckNotRead { why } => write!(f, "the turn's check cannot be read: {why}"),
             Self::Stopped => f.write_str("it stopped before the runs were planned"),
         }
     }
