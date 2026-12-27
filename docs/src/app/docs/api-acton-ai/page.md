@@ -150,6 +150,8 @@ pub async fn change_settings(&self, change: ChangeSettings) -> Result<SettingsOu
 
 Asks the configuration keeper to change settings while the runtime runs. `ChangeSettings::saved(changes, by)` writes the change to the configuration file; `ChangeSettings::for_this_run(changes, by)` holds it for this run only. A change is a `SettingChange::set(["providers", "local", "temperature"], 0.2)` or a `SettingChange::unset(key)`, which takes the key out so its default applies again. The changes of one message are made together or not at all.
 
+The answer comes once the runtime uses the new value, so the next question you send goes by it. One value can come later: a context window that a provider's server has to be asked about, which `LimitsChanged` tells.
+
 The keeper is the runtime's only writer of its file. It takes changes one at a time, keeps the file's comments and layout, and when a write fails it changes nothing and answers `SettingsOutcome::Refused { why }`. A change that is made is answered with `Changed { revision, note }` and broadcast as `ConfigChanged { revision, changes, keep, by }`; an actor that uses a value subscribes to that. Values in the event are written as in a TOML file and hold no credential.
 
 A value is held to what `list_settings()` says its setting takes, for every caller: a number inside the entry's range, one of its choices, the right type. A setting whose kind is `Fixed` is refused with the entry's reason. The refusal says what the setting takes. A key the list has no entry for is judged by the configuration's parser alone, and taking a key out is always a return to its default.

@@ -380,6 +380,7 @@ impl LimitsKeeper {
             let tell = actor.model.sampling_for(&moved.sampling);
             let announce = actor.model.publish(moved);
             let broker = actor.broker().clone();
+            let not_taken = held.not_taken.clone();
             Reply::pending(async move {
                 // The provider first: whoever hears of the change can count
                 // on its next request.
@@ -389,6 +390,7 @@ impl LimitsKeeper {
                 if let Some(changed) = announce {
                     broker.broadcast(changed).await;
                 }
+                drop(not_taken);
             })
         });
 
