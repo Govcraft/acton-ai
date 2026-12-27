@@ -32,6 +32,7 @@ use crate::again::{
     AgainErrorKind, PlanTurn, RunPlan, RunsAgain, RunsConfig, RunsFinished, RunsStarted, StartRuns,
     StopRuns, MOST_RUNS,
 };
+use crate::approval::desk::Guard;
 use crate::approval::make_safe;
 use crate::attention::{
     Attention, Happened, Happening, Notice, Presence, Standing, StandingChanged, WorkEnd,
@@ -60,7 +61,7 @@ use crate::messages::{
 };
 use crate::record::{StoredRecord, WhichTurn};
 use crate::remedy::Remedy;
-use crate::session::asked::{AnswerCall, AnswerSetting};
+use crate::session::asked::{AnswerCall, AnswerSetting, ChatGuarded, GuardChat};
 use crate::session::back::{GoBack, NotBack, Places, PlacesFound, WentBack, WhereTo};
 use crate::session::broke_off::Unfinished;
 use crate::session::chat::{
@@ -394,6 +395,7 @@ enum ForChat {
     Resume,
     Answer(AnswerCall),
     AnswerSetting(AnswerSetting),
+    Guard(Guard),
 }
 
 /// What a change to the screen leaves to be sent.
@@ -401,6 +403,8 @@ enum ForChat {
 struct Mail {
     /// What the person does in the chat, in order.
     chat: Option<(Session, Vec<ForChat>)>,
+    /// This actor, for what the chat answers to that.
+    own: Option<ActorHandle>,
     /// What they entered.
     entered: Option<(ActorHandle, Vec<Entered>)>,
     /// What to ask the settings keeper, and the envelope its answer comes
@@ -441,6 +445,13 @@ impl Mail {
                         ForChat::Pause => chat.send(Pause).await,
                         ForChat::Resume => chat.send(Resume).await,
                         ForChat::Answer(answer) => chat.send(answer).await,
+                        // Whether it is so comes back as a message.
+                        ForChat::Guard(guard) => {
+                            if let Some(own) = &self.own {
+                                let chat = own.create_envelope(Some(chat.reply_address()));
+                                chat.send(GuardChat(guard)).await;
+                            }
+                        }
                         ForChat::AnswerSetting(answer) => chat.send(answer).await,
                     }
                 }
@@ -588,6 +599,7 @@ impl LiveScreen {
                     self.to_go_back = Some(wanted.asked_of(self.screen.session_name(), now));
                 }
                 Effect::Chats(wanted) => self.for_others.push(wanted),
+                Effect::Guard(guard) => self.for_chat.push(ForChat::Guard(guard)),
                 Effect::Search(asked) => self.to_search = Some(asked),
                 Effect::UndoGoingBack(turn) => self.to_go_back = Some(GoBack::undoing(turn)),
                 Effect::Files(looking) => self.to_find = Some(looking),
@@ -675,6 +687,7 @@ impl LiveScreen {
         let entered = std::mem::take(&mut self.entered);
         let going_back = self.chat.clone().zip(self.to_go_back.take());
         Mail {
+            own: Some(own.clone()),
             going_back: going_back.map(|(chat, back)| (chat, own.clone(), back)),
             chat: self
                 .chat
@@ -1342,6 +1355,14 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         actor.model.screen.chats_found(ctx.message());
         Reply::pending(actor.model.mail(&own).send())
     });
+    screen.mutate_on::<ChatGuarded>(|actor, ctx| {
+        if ctx.message().held {
+            return Reply::ready();
+        }
+        let own = actor.handle().clone();
+        actor.model.screen.not_guarded(Instant::now());
+        Reply::pending(actor.model.mail(&own).send())
+    });
     screen.mutate_on::<OthersTyped>(|actor, ctx| {
         let own = actor.handle().clone();
         actor.model.screen.others_typed(ctx.message());
@@ -1885,9 +1906,11 @@ impl Chat<'_> {
                 .with(Tone::Plain, format!(" {name} is not a command. "))
                 .with(Tone::Dim, "/help lists them.")],
             // Only a command of the chat's own gets here, and the screen does
-            // these two itself.
+            // these itself.
             slash::SlashAction::NotSlash
             | slash::SlashAction::Sessions(_)
+            | slash::SlashAction::Plan(_)
+            | slash::SlashAction::Go(_)
             | slash::SlashAction::New => Vec::new(),
         };
         if !lines.is_empty() {
@@ -2658,6 +2681,10 @@ fn help(skills: &Skills) -> Vec<Line> {
         ),
         ("Ctrl+C", "clear the box; twice on an empty box leaves"),
         ("Up, Down", "earlier messages; Up takes a queued one back"),
+        (
+            "Shift+Tab",
+            "have the model show a plan before it changes anything, or no longer",
+        ),
         (
             "Ctrl+R",
             "find an earlier message, in the project's other chats too; Enter takes it into the box",

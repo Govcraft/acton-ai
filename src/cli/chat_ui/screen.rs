@@ -17,7 +17,8 @@ use unicode_width::UnicodeWidthChar;
 use super::agents_md::{self, FileQuestion, Said};
 use super::turn_news::News;
 use crate::approval::desk::Answer;
-use crate::approval::make_safe;
+use crate::approval::desk::Guard;
+use crate::approval::{make_safe, refusal};
 use crate::config::tool::ProposeSetting;
 use crate::conversation::EXIT_CONVERSATION_TOOL;
 use crate::input::{Goes, MessageQueue};
@@ -32,6 +33,7 @@ use crate::shell::{self, Ending, Shared};
 use crate::skills::StartedSkill;
 use crate::tools::builtins::{setup_hint, SetupHint, WEB_SEARCH_TOOL};
 use crate::tools::plan::{Plan, PlanStepStatus};
+use crate::tools::present_plan::{self, PRESENT_PLAN_TOOL};
 use crate::types::{ProposalId, TurnId};
 
 use super::composer::Composer;
@@ -46,6 +48,7 @@ mod back;
 mod chats;
 mod drops;
 mod files;
+mod plan;
 mod reopened;
 mod search;
 mod seen;
@@ -54,6 +57,7 @@ mod settings;
 pub(crate) use chats::ForChats;
 pub(crate) use files::FILES_SHOWN;
 use files::{is_typing, FileList};
+pub(super) use plan::{GO_AHEAD, NOT_HELD, NO_PLAN};
 pub(crate) use seen::{went_without, Happened, Latest, Over};
 
 /// How long what the person entered may take to reach the chat before it is
@@ -201,6 +205,8 @@ pub(crate) enum Effect {
     /// They search what they sent: the messages of the other chats are
     /// wanted, under this number.
     Search(u64),
+    /// They want the model's calls held to this.
+    Guard(Guard),
     /// Something for whoever lists the project's files.
     Files(Looking),
     /// A paste for them to read: it may be a picture that was dropped.
@@ -347,6 +353,8 @@ struct Shelling {
 enum About {
     /// A call that needs the person's OK.
     Call,
+    /// The plan that the person asked for.
+    Plan,
     /// A change the model proposes to a setting.
     Setting {
         /// Whether the person may also save the change.
@@ -507,6 +515,7 @@ pub(crate) struct Screen {
     /// `/sessions` and `/new`: the change to another chat.
     chats: chats::Chats,
     searching: search::Searching,
+    plan_first: plan::PlanFirst,
     /// How many calls of this turn the person said yes to when asked.
     approved: usize,
     /// What the turn's record adds to the line under it.
@@ -581,6 +590,7 @@ impl Screen {
             back: back::Back::default(),
             chats: chats::Chats::default(),
             searching: search::Searching::default(),
+            plan_first: plan::PlanFirst::default(),
             approved: 0,
             brief: None,
             failure: Vec::new(),
@@ -1236,6 +1246,12 @@ impl Screen {
             .iter()
             .position(|tool| tool.id == result.call)
             .map(|at| self.running.remove(at));
+        if result.tool == PRESENT_PLAN_TOOL && self.plan_finished(result.success, ran.as_ref()) {
+            if self.running.is_empty() {
+                self.step(Step::Waiting, now);
+            }
+            return;
+        }
         let args = ran
             .as_ref()
             .map_or(&serde_json::Value::Null, |ran| &ran.args);
@@ -1342,19 +1358,34 @@ impl Screen {
             .with(Tone::Busy, "?")
             .with(Tone::Plain, " ");
         let tool_name = make_safe(&call.tool).replace('\n', " ");
-        head.push(Tone::Strong, tool_name.clone());
-        head.push(Tone::Dim, "  needs your OK");
-        self.print(Block::Tool, head.clone(), 6);
-        let shown = question::rows(&call.tool, &call.arguments);
-        let opens = self.keep_whole(call.ticket, question::WHOLE_CALL, head, shown.whole);
-        for row in shown.rows {
-            let mut line = Line::plain("      ");
-            line.0.extend(row.0);
-            self.print(Block::Tool, line, 8);
+        let plan = (call.tool == PRESENT_PLAN_TOOL).then_some(&call.arguments);
+        let plan = plan.and_then(|arguments| present_plan::read(arguments).ok());
+        let mut opens = None;
+        let mut whole_edit = None;
+        if let Some(plan) = plan {
+            // All of it: it is what they asked to read.
+            head.push(Tone::Strong, "The plan");
+            head.push(Tone::Dim, "  nothing is changed before your yes");
+            self.print(Block::Tool, head, 6);
+            for row in self.plan_rows(plan) {
+                self.print(Block::Tool, row, 6);
+            }
+        } else {
+            head.push(Tone::Strong, tool_name.clone());
+            head.push(Tone::Dim, "  needs your OK");
+            self.print(Block::Tool, head.clone(), 6);
+            let shown = question::rows(&call.tool, &call.arguments);
+            opens = self.keep_whole(call.ticket, question::WHOLE_CALL, head, shown.whole);
+            for row in shown.rows {
+                let mut line = Line::plain("      ");
+                line.0.extend(row.0);
+                self.print(Block::Tool, line, 8);
+            }
+            whole_edit = Some(shown.whole_edit);
         }
         if let Some(tool) = self.running.iter_mut().find(|tool| tool.id == call.call) {
             tool.waiting = true;
-            tool.seen = shown.whole_edit;
+            tool.seen = whole_edit.unwrap_or(true);
         }
         self.asking.push_back(Asking {
             ticket: call.ticket,
@@ -1363,7 +1394,11 @@ impl Screen {
             asked: now,
             typing,
             chosen: None,
-            about: About::Call,
+            about: if plan.is_some() {
+                About::Plan
+            } else {
+                About::Call
+            },
             opens,
             saying: false,
             aside: Composer::default(),
@@ -1529,6 +1564,8 @@ impl Screen {
                 ("✓", Tone::Good, "yes, saved as the default")
             }
             (Answer::No, About::Setting { .. }) => ("✗", Tone::Bad, "no, nothing changes"),
+            (Answer::No, About::Plan) => ("✗", Tone::Bad, plan::outcome(answer)),
+            (_, About::Plan) => ("✓", Tone::Good, plan::outcome(answer)),
             (Answer::Yes, _) => ("✓", Tone::Good, "allowed"),
             (Answer::Always, _) => ("✓", Tone::Good, "allowed for the rest of this session"),
             (Answer::No, _) => ("✗", Tone::Bad, "not allowed"),
@@ -1536,12 +1573,26 @@ impl Screen {
         let mut line = Line::plain("      ").with(tone, mark);
         match &words {
             Some(words) => {
-                line.push(Tone::Dim, " you said no: ");
+                line.push(
+                    Tone::Dim,
+                    match asking.about {
+                        About::Plan => " you want it different: ",
+                        _ => " you said no: ",
+                    },
+                );
                 line.push(Tone::Plain, on_one_line(words));
             }
             None => line.push(Tone::Dim, format!(" {said}")),
         }
         self.print(Block::Tool, line, 8);
+        let answer = match (asking.about, answer) {
+            // Before the yes, which ends the wait for a plan.
+            (About::Plan, Answer::Always) => {
+                self.effects.push(Effect::Guard(Guard::EachChange));
+                Answer::Yes
+            }
+            (_, answer) => answer,
+        };
         self.answered_with(asking.ticket, answer, words);
         // A proposal is not a call, and is not counted as one approved.
         if asking.about == About::Call && answer != Answer::No {
@@ -1742,7 +1793,7 @@ impl Screen {
             }
             // A no with words, for a call. It is sent with Enter, so it needs
             // no wait of its own.
-            if key.code == KeyCode::Tab && asking.about == About::Call {
+            if key.code == KeyCode::Tab && matches!(asking.about, About::Call | About::Plan) {
                 asking.turn_over(&mut self.composer);
                 return;
             }
@@ -1762,7 +1813,9 @@ impl Screen {
                 // A proposal that cannot be saved has no third answer, and
                 // a file's yes stands anyway.
                 KeyCode::Char('a' | 'A') => match asking.about {
-                    About::Call | About::Setting { can_save: true } => Some(Answer::Always),
+                    About::Call | About::Plan | About::Setting { can_save: true } => {
+                        Some(Answer::Always)
+                    }
                     About::Setting { can_save: false } | About::File { .. } => None,
                 },
                 KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(Answer::No),
@@ -1813,6 +1866,7 @@ impl Screen {
             KeyCode::Char('j') if control => self.composer.insert('\n'),
             KeyCode::Enter => self.enter(at),
             KeyCode::Tab => self.complete(),
+            KeyCode::BackTab => self.turn_plan_over(),
             KeyCode::Char('z') if control => self.undo_drop(),
             KeyCode::Up => self.up(),
             KeyCode::Char('p') if control => self.up(),
@@ -2088,6 +2142,11 @@ impl Screen {
         if self.asks_for_another_chat(&text) {
             return;
         }
+        let text = match self.does_plan(&text, at) {
+            Some(Some(message)) => message,
+            Some(None) => return,
+            None => text,
+        };
         self.effects.push(Effect::Remember(text.clone()));
         self.entered.push_back((text.clone(), at));
         self.effects.push(Effect::Submit(text));
@@ -2407,6 +2466,9 @@ impl Screen {
         let front = self.asking.front();
         if let Some(asking) = front.filter(|asking| matches!(asking.about, About::File { .. })) {
             rows.push(file_row(asking, room));
+        } else if let Some(asking) = front.filter(|asking| asking.about == About::Plan) {
+            let chosen = asking.chosen.map(|(choice, _)| choice);
+            rows.push(plan::choices(asking.saying, chosen, room));
         } else if let Some((asking, can_save)) = front.and_then(|asking| match asking.about {
             About::Setting { can_save } => Some((asking, can_save)),
             _ => None,
@@ -2501,6 +2563,9 @@ impl Screen {
                 }
                 rows.push(row);
             }
+        }
+        if front.is_none() && !self.busy {
+            rows.extend(self.plan_first.row(room));
         }
         if let Some((notice, _)) = &self.notice {
             rows.push(Line::of(
@@ -2635,7 +2700,7 @@ impl Screen {
             } else if let Some(asking) = self.asking.front() {
                 let keys = match asking.about {
                     About::File { .. } | About::Setting { can_save: false } => "y or n",
-                    About::Call | About::Setting { can_save: true } => "y, a or n",
+                    About::Call | About::Plan | About::Setting { can_save: true } => "y, a or n",
                 };
                 match asking.opens {
                     Some(whole) => format!("Answer {keys}; Ctrl+O opens {whole}"),
@@ -2747,7 +2812,10 @@ impl Screen {
         // What is happening and how to stop it come first. The turn's own
         // time and the reminders about keys go when there is no room.
         let full = self.turn_status(turn, now, true);
-        let keys = Line::dim("enter queues · alt+enter new line");
+        let keys = Line::dim(match self.plan_first.word() {
+            Some(word) => format!("{word} · shift+tab ends it"),
+            None => "enter queues · alt+enter new line".to_string(),
+        });
         // The box takes no keys while a question is up.
         if self.asking.is_empty() && full.width() + 2 + keys.width() <= room {
             spread(full, keys, room)
@@ -2794,9 +2862,11 @@ impl Screen {
     /// form, then it goes too, and the setup after it.
     fn idle_row(&self, room: usize) -> Line {
         let facts = &self.facts;
+        let guard = self.plan_first.word();
+        let ends = guard.map(|word| format!("{word} · shift+tab ends it"));
         let lefts = [
-            self.idle_status(&facts.safety, true),
-            self.idle_status(&facts.safety_short, true),
+            self.idle_status(ends.as_deref().unwrap_or(&facts.safety), true),
+            self.idle_status(guard.unwrap_or(&facts.safety_short), true),
             self.idle_status("", true),
             self.idle_status("", false),
         ];
@@ -3031,6 +3101,7 @@ fn said_no(result: &Finished<'_>) -> Option<tool_view::View> {
     let note = match result.refused? {
         Refused::Declined { .. } => "you said no",
         Refused::DeclinedAlready => "you had said no",
+        Refused::Other if refusal::is_plan_first(result.summary) => "waits for the plan",
         _ => return None,
     };
     Some(tool_view::View {

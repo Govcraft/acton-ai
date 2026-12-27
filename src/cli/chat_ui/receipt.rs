@@ -349,6 +349,7 @@ const fn decided(verdict: Verdict) -> &'static str {
         Verdict::RefusedUnanswered => "refused, nobody answered",
         Verdict::RefusedByMode => "refused by the approval mode",
         Verdict::RefusedTooLong => "refused, too long to read before a yes",
+        Verdict::RefusedBeforeThePlan => "refused, a plan comes first",
         Verdict::RefusedByRules => "refused by your rules",
         Verdict::RefusedNotListed => "refused, not on your allowlist",
         Verdict::RefusedByDenylist => "refused by your denylist",
