@@ -54,6 +54,29 @@ struct EditFileArgs {
     sent_before: Option<u32>,
 }
 
+impl EditFileArgs {
+    fn parse(args: Value) -> Result<Self, ToolError> {
+        serde_json::from_value(args).map_err(|e| {
+            ToolError::validation_failed("edit_file", format!("invalid arguments: {e}"))
+        })
+    }
+
+    /// Whether the call ran two arguments together, and would put its own
+    /// syntax in the file. Text can really end that way, so it is refused
+    /// once: not when the text it replaces ends the same way, and not when
+    /// the model sends the call again. The answer promises that, so it is
+    /// given only where the turn counts the calls. A call nobody counted is
+    /// applied as it is: refused, it would be refused every time.
+    fn garbled(&self) -> Option<ToolError> {
+        let ends = |name, text: &str| edit_feedback::garbled_end(name, text, &ARGUMENTS);
+        if self.sent_before != Some(0) || ends("old_string", &self.old_string).is_some() {
+            return None;
+        }
+        let why = ends("new_string", &self.new_string)?;
+        Some(ToolError::execution_failed("edit_file", why))
+    }
+}
+
 /// The tool's name, as the model calls it.
 pub(crate) const EDIT_FILE_TOOL: &str = "edit_file";
 
@@ -239,6 +262,19 @@ impl ToolExecutorTrait for EditFileTool {
             .map_or(MayChange::Nothing, MayChange::File)
     }
 
+    fn cannot_work(&self, args: &Value) -> Option<ToolError> {
+        let args = match EditFileArgs::parse(args.clone()) {
+            Ok(args) => args,
+            Err(refused) => return Some(refused),
+        };
+        if args.old_string == args.new_string {
+            // Where the text is would take a look at the file.
+            let why = edit_feedback::identical_unread(args.sent_before.unwrap_or(0));
+            return Some(ToolError::execution_failed("edit_file", why));
+        }
+        args.garbled()
+    }
+
     fn execute(&self, args: Value) -> ToolExecutionFuture {
         // Built here, not inside the future: the block is `move` and
         // does not capture `self`.
@@ -246,9 +282,7 @@ impl ToolExecutorTrait for EditFileTool {
         let root = self.root.clone();
         let kept_out = self.kept_out.clone();
         Box::pin(async move {
-            let args: EditFileArgs = serde_json::from_value(args).map_err(|e| {
-                ToolError::validation_failed("edit_file", format!("invalid arguments: {e}"))
-            })?;
+            let args = EditFileArgs::parse(args)?;
 
             // Relative to the root for a confined tool; absolute otherwise.
             let path = super::named_path("edit_file", root.as_deref(), &args.path)?;
@@ -275,21 +309,8 @@ impl ToolExecutorTrait for EditFileTool {
                 return Err(ToolError::execution_failed("edit_file", answer));
             }
 
-            // A call that ran two arguments together would put its own
-            // syntax in the file. Text can really end that way, so it is
-            // refused once: not when the text it replaces ends the same
-            // way, and not when the model sends the call again. The answer
-            // promises that, so it is given only where the turn counts the
-            // calls. A call nobody counted is applied as it is: refused, it
-            // would be refused every time.
-            if args.sent_before == Some(0)
-                && edit_feedback::garbled_end("old_string", &args.old_string, &ARGUMENTS).is_none()
-            {
-                if let Some(why) =
-                    edit_feedback::garbled_end("new_string", &args.new_string, &ARGUMENTS)
-                {
-                    return Err(ToolError::execution_failed("edit_file", why));
-                }
+            if let Some(refused) = args.garbled() {
+                return Err(refused);
             }
 
             // Count occurrences
@@ -356,9 +377,7 @@ impl ToolExecutorTrait for EditFileTool {
     }
 
     fn validate_args(&self, args: &Value) -> Result<(), ToolError> {
-        let args: EditFileArgs = serde_json::from_value(args.clone()).map_err(|e| {
-            ToolError::validation_failed("edit_file", format!("invalid arguments: {e}"))
-        })?;
+        let args = EditFileArgs::parse(args.clone())?;
 
         if args.path.is_empty() {
             return Err(ToolError::validation_failed(

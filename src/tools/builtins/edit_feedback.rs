@@ -271,6 +271,26 @@ pub(super) fn identical_again(content: &str, text: &str, refusals: u32) -> Strin
     )
 }
 
+/// The answer when the old and the new text are the same and the file was
+/// not looked at, because nobody has allowed the edit yet. This very edit has
+/// been refused `refusals` times before in the turn.
+pub(super) fn identical_unread(refusals: u32) -> String {
+    if refusals == 0 {
+        return "old_string and new_string are the same text, so this edit would change \
+                nothing. If that text is what the file should say, there is nothing to edit \
+                here: go on to the next step. To change it, send a new_string that differs \
+                from old_string."
+            .to_string();
+    }
+    let times = refusals.saturating_add(1);
+    format!(
+        "The same edit again, refused {times} times now. old_string and new_string are the \
+         same text, so nothing can change. Do not send this edit again. If the text there is \
+         right, go on to the next step. To change it, new_string must be the new wording, \
+         different from old_string."
+    )
+}
+
 /// Why a text must not be written to a file as it stands: it ends with
 /// one of the tool's own argument names, written as the start of the next
 /// argument. `None` for every other text.

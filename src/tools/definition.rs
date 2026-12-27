@@ -132,6 +132,22 @@ pub trait ToolExecutorTrait: Send + Sync + Debug {
         Ok(())
     }
 
+    /// Why a call with these arguments is sure to be refused, when the
+    /// arguments alone show it. The error is the one
+    /// [`execute`](Self::execute) would come to, so the model can correct
+    /// itself.
+    ///
+    /// A turn asks this before it puts the call to a person, who is then not
+    /// asked about something that cannot work. Decide from `args` and
+    /// nothing else: no file is read and no service is called before the
+    /// person agreed. A tool registered with
+    /// [`with_tool_executor`](crate::facade::ActonAIBuilder::with_tool_executor)
+    /// has [`validate_args`](Self::validate_args) for this and need not
+    /// answer here. The default is `None`.
+    fn cannot_work(&self, _args: &Value) -> Option<ToolError> {
+        None
+    }
+
     /// Whether a call with these arguments puts a question to a person
     /// and waits for their answer.
     ///

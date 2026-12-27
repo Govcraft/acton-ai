@@ -1022,6 +1022,14 @@ impl ToolStep {
         self.refused_before.is_none() && self.needs_approval()
     }
 
+    /// What the tool says of a call whose arguments alone show that it
+    /// cannot work.
+    fn cannot_work(&self) -> Option<ToolError> {
+        let tool = self.tool.as_ref()?;
+        let arguments = &self.call.arguments;
+        tool.executor.cannot_work(arguments, self.sent_before)
+    }
+
     /// Whether the rules leave this call to a hook.
     fn needs_approval(&self) -> bool {
         self.policy.as_ref().is_some_and(|policy| {
@@ -1186,6 +1194,18 @@ impl ToolStep {
                 },
                 decided_by: Decider::Callback,
             };
+        }
+
+        // Nobody is asked to allow what would fail whatever they say. A call
+        // the rules let through unasked runs, and the tool says it itself.
+        if self.needs_approval() {
+            if let Some(error) = self.cannot_work() {
+                let why = error.to_string();
+                return GateOutcome::Deny {
+                    reason: DenialReason::CannotWork { why },
+                    decided_by: Decider::Rules,
+                };
+            }
         }
 
         let invocation = crate::policy::ToolInvocation {

@@ -52,6 +52,12 @@ pub enum DenialReason {
         /// The tool the model asked for.
         tool_name: String,
     },
+    /// Its arguments alone show that it cannot work, so nobody was asked
+    /// about it. The model reads what the tool would have answered.
+    CannotWork {
+        /// What the tool says of it.
+        why: String,
+    },
     /// The approval hook refused it.
     Callback {
         /// The reason the hook gave.
@@ -106,6 +112,7 @@ impl fmt::Display for DenialReason {
                 f,
                 "the person already declined this same '{tool_name}' call, and was not asked again"
             ),
+            Self::CannotWork { why } => f.write_str(why),
             Self::Callback { reason } => {
                 write!(f, "{HOOK_REFUSED}{reason}")
             }
@@ -190,6 +197,10 @@ pub enum Decider {
     /// Distinct from [`NoPolicy`](Self::NoPolicy) on purpose: "nobody was
     /// watching" and "the rules looked and were content" are different
     /// findings, and only the second one is evidence.
+    ///
+    /// On a refused call it means that the rules would have had somebody
+    /// asked, and nobody was: its arguments alone show that it
+    /// [cannot work](DenialReason::CannotWork).
     Rules,
     /// An allowlist admitted or refused it.
     Allowlist,

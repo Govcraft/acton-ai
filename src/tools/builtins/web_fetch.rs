@@ -5,6 +5,7 @@
 use super::public_only::{NotPublic, PublicOnly};
 use crate::tools::{ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -650,6 +651,31 @@ impl WebFetchTool {
         })
     }
 
+    /// What to ask for, and how. Nothing is looked up or sent for it.
+    fn to_send(&self, args: Value) -> Result<(WebFetchArgs, String, Method), ToolError> {
+        let args: WebFetchArgs = serde_json::from_value(args).map_err(|e| {
+            ToolError::validation_failed("web_fetch", format!("invalid arguments: {e}"))
+        })?;
+        if args.url.is_empty() {
+            return Err(ToolError::validation_failed(
+                "web_fetch",
+                "url cannot be empty",
+            ));
+        }
+        let url = self.validate_url(&args.url)?;
+        let method = match args.method.to_uppercase().as_str() {
+            "GET" => Method::GET,
+            "POST" => Method::POST,
+            method => {
+                return Err(ToolError::validation_failed(
+                    "web_fetch",
+                    format!("unsupported method: {method}; use GET or POST"),
+                ));
+            }
+        };
+        Ok((args, url, method))
+    }
+
     /// Validates and normalizes the URL.
     ///
     /// A host written as a name passes here. Where it leads is judged when
@@ -685,6 +711,10 @@ impl ToolExecutorTrait for WebFetchTool {
         crate::tools::MayChange::Nothing
     }
 
+    fn cannot_work(&self, args: &Value) -> Option<ToolError> {
+        self.to_send(args.clone()).err()
+    }
+
     fn execute(&self, args: Value) -> ToolExecutionFuture {
         let tool = self.clone();
         let client = self.client.clone();
@@ -692,34 +722,11 @@ impl ToolExecutorTrait for WebFetchTool {
         let max_body_chars = self.max_body_chars;
 
         Box::pin(async move {
-            let args: WebFetchArgs = serde_json::from_value(args).map_err(|e| {
-                ToolError::validation_failed("web_fetch", format!("invalid arguments: {e}"))
-            })?;
-
-            // Validate empty URL early
-            if args.url.is_empty() {
-                return Err(ToolError::validation_failed(
-                    "web_fetch",
-                    "url cannot be empty",
-                ));
-            }
-
-            // Validate URL
-            let url = tool.validate_url(&args.url)?;
+            let (args, url, method) = tool.to_send(args)?;
             let start = args.start.unwrap_or(0);
 
             // Build request
-            let method = args.method.to_uppercase();
-            let mut request = match method.as_str() {
-                "GET" => client.get(&url),
-                "POST" => client.post(&url),
-                _ => {
-                    return Err(ToolError::validation_failed(
-                        "web_fetch",
-                        format!("unsupported method: {method}; use GET or POST"),
-                    ));
-                }
-            };
+            let mut request = client.request(method.clone(), &url);
 
             // Add custom headers
             if let Some(headers) = args.headers {
@@ -744,7 +751,7 @@ impl ToolExecutorTrait for WebFetchTool {
 
             // Add body for POST
             if let Some(body) = args.body {
-                if method == "POST" {
+                if method == Method::POST {
                     request = request.body(body);
                 }
             }
