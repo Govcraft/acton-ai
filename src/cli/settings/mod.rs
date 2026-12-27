@@ -18,7 +18,8 @@
 //! the spending cap) carries a [`Loosening`]: the words to show and the
 //! word a person has to type. Nothing here can be reached by the model. The
 //! chat sends a change from a key press and the command from its
-//! arguments, and no tool leads to either.
+//! arguments, and no tool leads to either. What the model may propose goes
+//! through the library's own tool, which [`tool`] starts.
 //!
 //! In a chat the settings belong to one actor, the [`keeper`]. It holds the
 //! sheet, is the only writer of the file while the chat runs, and passes
