@@ -18,6 +18,9 @@ use crate::tools::present_plan;
 /// What `/go` sends.
 pub(in crate::cli::chat_ui) const GO_AHEAD: &str = "Go ahead with the plan.";
 
+/// What Tab writes under an answer that is a plan, one after the other.
+const GO: [&str; 2] = ["/go", "/go ask"];
+
 /// Said where there is no plan to say yes to.
 pub(in crate::cli::chat_ui) const NO_PLAN: &str =
     "There is no plan to go ahead with. Shift+Tab or /plan asks for one.";
@@ -45,10 +48,31 @@ impl PlanFirst {
         }
     }
 
-    /// One quiet line under an answer that is a plan.
-    pub(super) fn row(&self, room: usize) -> Option<Line> {
-        let said = "  /go does it · /go ask asks before each change · or say what to change";
+    /// One quiet line under an answer that is a plan. `typed` is what the
+    /// box holds.
+    pub(super) fn row(&self, typed: &str, room: usize) -> Option<Line> {
+        let said = if typed == GO[0] {
+            "  enter: go ahead · tab: ask before each change"
+        } else if typed == GO[1] {
+            "  enter: go ahead, and ask before each change · tab: don't ask"
+        } else {
+            "  tab: go ahead · tab twice: ask before each change · or say what to change"
+        };
         self.in_answer.then(|| Line::dim(truncate(said, room)))
+    }
+
+    /// What Tab writes into a box that holds `typed`. Only an empty box is
+    /// written into, and what Tab wrote there itself: a key that agrees at
+    /// once could be the first of a message, and this one shows what it
+    /// says before Enter sends it.
+    pub(super) fn tab(&self, typed: &str) -> Option<&'static str> {
+        let next = match typed {
+            "" => GO[0],
+            typed if typed == GO[0] => GO[1],
+            typed if typed == GO[1] => GO[0],
+            _ => return None,
+        };
+        self.in_answer.then_some(next)
     }
 }
 
@@ -277,6 +301,47 @@ mod tests {
         assert!(status(&screen, Instant::now()).contains("asks before each change"));
         screen.key(press(KeyCode::BackTab), Instant::now());
         assert_eq!(guards_and_messages(&mut screen).0, [Guard::Nothing]);
+    }
+
+    #[test]
+    fn tab_under_a_plan_writes_what_agrees_to_it() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.key(press(KeyCode::Tab), now);
+        assert!(screen.composer.is_empty(), "there is no plan");
+
+        screen.plan_first = PlanFirst {
+            guard: Guard::PlanFirst,
+            in_answer: true,
+        };
+        let row = |screen: &Screen| shown(screen, now).join("\n");
+        assert!(row(&screen).contains("tab: go ahead"));
+        for (written, said) in [
+            ("/go", "enter: go ahead · tab"),
+            ("/go ask", "enter: go ahead, and ask"),
+            ("/go", "enter: go ahead · tab"),
+            ("/go ask", "enter: go ahead, and ask"),
+        ] {
+            screen.key(press(KeyCode::Tab), now);
+            assert_eq!(screen.composer.text(), written);
+            assert!(row(&screen).contains(said), "{}", row(&screen));
+        }
+        screen.key(press(KeyCode::Esc), now);
+        assert!(screen.composer.is_empty(), "Esc takes it back");
+        screen.key(press(KeyCode::Tab), now);
+        screen.key(press(KeyCode::Tab), now);
+        assert!(screen.take_effects().is_empty(), "nothing is sent yet");
+        screen.key(press(KeyCode::Enter), now);
+        assert_eq!(
+            guards_and_messages(&mut screen),
+            (vec![Guard::EachChange], vec![GO_AHEAD.to_string()])
+        );
+
+        // What the person writes stays theirs.
+        screen.plan_first.in_answer = true;
+        type_text(&mut screen, "use a map", now);
+        screen.key(press(KeyCode::Tab), now);
+        assert_eq!(screen.composer.text(), "use a map");
     }
 
     #[test]
