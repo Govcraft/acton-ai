@@ -511,18 +511,25 @@ async fn init_writes_a_config_the_cli_then_loads() {
 
 /// Every folder an app of ours keeps a ChatGPT sign-in in, inside `home`,
 /// with something in each to give away.
+///
+/// On Windows that is only the one the sign-in was moved to: the folder for
+/// configuration comes from the system there, whatever the environment says.
 fn sign_ins_in(home: &Path) -> Vec<PathBuf> {
-    let folders = [
-        ".config/acton-ai/chatgpt",
-        ".config/acton-ai-desktop/chatgpt",
-        "moved/sign-in",
-    ]
-    .map(|folder| home.join(folder));
+    let configuration = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else {
+        home.join(".config")
+    };
+    let mut folders = vec![home.join("moved/sign-in")];
+    if !cfg!(windows) {
+        folders.push(configuration.join("acton-ai/chatgpt"));
+        folders.push(configuration.join("acton-ai-desktop/chatgpt"));
+    }
     for folder in &folders {
         std::fs::create_dir_all(folder).expect("a sign-in folder");
         std::fs::write(folder.join("account.json"), "the-refresh-token").expect("a token");
     }
-    folders.into()
+    folders
 }
 
 /// A run in `folder` of `home`, for a person who moved the command's
