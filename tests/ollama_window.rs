@@ -649,6 +649,59 @@ async fn a_window_set_while_running_is_loaded_and_named_from_the_next_request() 
     ai.shutdown().await.unwrap();
 }
 
+/// A turn cuts its history to the window it began with. Its later requests
+/// name that size too, or a server given a smaller one would cut them again.
+#[tokio::test]
+async fn a_turn_names_the_window_it_began_with_until_it_ends() {
+    let script = vec![calls_dump("call-0", 0), says("done"), says("next")];
+    let (root, machine) = ollama(4_096, usize::MAX, script).await;
+    let ai = launch(
+        &format!(
+            "type = \"ollama\"\nbase_url = \"{root}\"\nmodel = \"{MODEL}\"\n\
+             context_window_tokens = 32000"
+        ),
+        "",
+    )
+    .await
+    .expect("launch");
+    let (listener, mut changed, _) = listen(&ai).await;
+    let changed_meanwhile = Arc::new(tokio::sync::Semaphore::new(0));
+    let running = Arc::new(tokio::sync::Semaphore::new(0));
+
+    let (go_on, runs) = (changed_meanwhile.clone(), running.clone());
+    let turn = ai
+        .prompt("look")
+        .tool(
+            "dump",
+            "Waits for the test",
+            json!({"type": "object", "properties": {"which": {"type": "integer"}}}),
+            move |_args: Value| {
+                let (go_on, runs) = (go_on.clone(), runs.clone());
+                async move {
+                    runs.add_permits(1);
+                    go_on.acquire().await.expect("it stays open").forget();
+                    Ok(json!("looked"))
+                }
+            },
+        )
+        .collect();
+    let change = async {
+        running.acquire().await.expect("it stays open").forget();
+        set_window_and_be_heard(&ai, &mut changed, 16_000).await;
+        changed_meanwhile.add_permits(1);
+    };
+    let (answer, ()) = tokio::join!(turn, change);
+    assert_eq!(answer.expect("the turn ends").text, "done");
+    ai.prompt("next").collect().await.expect("the next turn");
+
+    listener.stop().await.expect("the listener stops");
+    ai.shutdown().await.unwrap();
+    assert_eq!(
+        windows_named(&machine),
+        [json!(32_000), json!(32_000), json!(16_000)]
+    );
+}
+
 /// A model that joins while the runtime runs is loaded with a window before
 /// anyone can use it, and one that can't have the window set for it doesn't
 /// join.

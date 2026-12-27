@@ -2563,6 +2563,9 @@ fn with_tool_overhead(
 /// outside, from a model that ignores it.
 struct CompactionGate {
     window: crate::memory::ContextWindow,
+    /// The size of the provider's whole window when the turn began, which
+    /// the summary is asked for with. `window` is less what the tools take.
+    whole_window: Option<usize>,
     config: crate::memory::CompactionConfig,
     /// The turn's own provider, which also writes the summaries.
     provider: ActorHandle,
@@ -2591,8 +2594,10 @@ impl CompactionGate {
         // inert rather than an error: `without_context_window` is an explicit
         // choice to ship the whole history.
         let window = window?;
+        let whole = limits.window_for(&provider_name);
         Some(Self {
             window,
+            whole_window: whole.map(|window| window.config().max_tokens),
             config,
             provider,
             provider_name,
@@ -2652,6 +2657,7 @@ impl CompactionGate {
             tool_choice: None,
             max_tokens: None,
             own_call_ids: false,
+            context_window: self.whole_window,
         };
 
         // The summary is set aside for like any other request. Checking

@@ -27,7 +27,7 @@ use acton_llm::{ReasoningEffort, ReasoningField};
 use acton_reactive::prelude::*;
 use futures::future::BoxFuture;
 use futures::{FutureExt, TryStreamExt};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -366,11 +366,14 @@ pub struct LLMProvider {
     /// per-request model override through the whole `LLMClient` trait and
     /// both of its implementations. `None` unless `fallback_model` is set.
     fallback_client: Option<Arc<dyn LLMClient>>,
-    /// The context window named on every request to the model, for a server
+    /// The context window named on each request to the model, for a server
     /// that takes the window on each request. Settled once, by
     /// [`DescribeModel`], and the same for a turn, a summary and a delegated
     /// task alike: a server asked for another size loads the model again.
     request_window: Option<usize>,
+    /// The sizes `request_window` had before. A turn that began with one
+    /// goes on naming it.
+    earlier_windows: BTreeSet<usize>,
     /// The same for the fallback model, which is loaded on its own.
     fallback_request_window: Option<usize>,
     /// Whether the runtime fixed the window with [`HoldWindow`], after
@@ -569,6 +572,25 @@ fn answer_when_closed(
             waiter.send(QueueClosed).await;
         }
     })
+}
+
+impl LLMProvider {
+    /// Has requests name `window` from here on.
+    fn take_window(&mut self, window: Option<usize>) {
+        let before = std::mem::replace(&mut self.request_window, window);
+        self.earlier_windows.extend(before);
+    }
+
+    /// The window to name on `request`: the one its turn began with, where
+    /// that is one the server gave this provider, and the current one
+    /// otherwise. A provider that names none goes on naming none.
+    fn window_named(&self, request: &LLMRequest) -> Option<usize> {
+        let own = self.request_window?;
+        let began_with = request
+            .context_window
+            .filter(|tokens| self.earlier_windows.contains(tokens));
+        Some(began_with.unwrap_or(own))
+    }
 }
 
 /// Tells the caller of a request that it is not sent, and why.
@@ -1244,7 +1266,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
     // size is the one in use from here on.
     builder.mutate_on_sync::<HoldWindow>(|actor, envelope| {
         let tokens = envelope.message().tokens;
-        actor.model.request_window = Some(tokens);
+        actor.model.take_window(Some(tokens));
         actor.model.fallback_request_window = Some(tokens);
         actor.model.window_held = true;
     });
@@ -1276,7 +1298,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                 "the model's context window stays as it was",
             );
         } else {
-            actor.model.request_window = settled.window;
+            actor.model.take_window(settled.window);
             actor.model.fallback_request_window = settled.fallback_window;
         }
         Reply::pending(async move {
@@ -1582,7 +1604,7 @@ fn dispatch_request(
         )
     } else {
         (
-            actor.model.request_window,
+            actor.model.window_named(&request),
             actor.model.request_efforts.clone(),
         )
     };
@@ -3738,6 +3760,7 @@ mod tests {
             tool_choice: None,
             max_tokens: None,
             own_call_ids: false,
+            context_window: None,
         };
 
         let tokens = estimate_tokens(&request);
@@ -3866,6 +3889,7 @@ mod tests {
             tool_choice: None,
             max_tokens: None,
             own_call_ids: false,
+            context_window: None,
         };
         let correlation_id = request.correlation_id.clone();
 

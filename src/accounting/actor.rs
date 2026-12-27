@@ -3061,6 +3061,7 @@ mod tests {
             tool_choice: None,
             max_tokens: None,
             own_call_ids: false,
+            context_window: None,
         };
 
         let hold = crate::prompt::reserve_budget(&accountant, "claude", "sonnet", &request())
