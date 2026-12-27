@@ -3999,6 +3999,9 @@ plan = 1000
         while keeper.ask(ReadSettings).await.expect("answered").revision == 0 {}
         let settings = keeper.ask(ReadSettings).await.expect("answered");
         assert_eq!(settings.revision, 1, "the second waits");
+        // A chat asks for the list before it takes a choice.
+        let list = keeper.ask(ListSettings).await.expect("answered");
+        assert_eq!(list.revision, 1);
         assert!(futures::poll!(&mut first).is_pending());
         let flushed = runtime.broker().ask(FlushBroadcasts).await;
         flushed.expect("flushed");
