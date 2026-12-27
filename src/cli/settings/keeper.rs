@@ -157,14 +157,36 @@ pub(crate) enum Outcome {
     Changed(Changed),
     /// Not made, and why.
     Refused(String),
+    /// The chat was to move to another model and stays on the one it has,
+    /// and why. What was written for the other must not go to this one.
+    NotMoved(String),
     /// Waiting for a typed word.
     Pending(Pending),
+}
+
+impl Outcome {
+    /// Whether the chat was to move to another model and is still on the
+    /// one it had. A move that was only saved counts: the next chat makes it.
+    pub(crate) fn stayed(&self) -> bool {
+        match self {
+            Self::NotMoved(_) => true,
+            Self::Changed(changed) => changed.moves && !changed.in_effect,
+            Self::Refused(_) | Self::Pending(_) => false,
+        }
+    }
+}
+
+/// Whether a change of this setting is a move to another model.
+const fn moves(id: Id) -> bool {
+    matches!(id, Id::Provider | Id::Model)
 }
 
 /// A change that was made.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Changed {
     pub(crate) name: &'static str,
+    /// Whether it is a move to another model.
+    pub(crate) moves: bool,
     pub(crate) from: String,
     pub(crate) to: String,
     /// The file it was saved to, when it was saved.
@@ -186,6 +208,8 @@ pub(crate) struct Changed {
 pub(crate) struct Pending {
     pub(crate) ticket: ChangeId,
     pub(crate) name: &'static str,
+    /// Whether it is a move to another model.
+    pub(crate) moves: bool,
     pub(crate) from: String,
     pub(crate) to: String,
     /// What the change means, a sentence a line.
@@ -339,6 +363,22 @@ impl Step {
             ..Self::default()
         }
     }
+
+    fn not_moved(why: impl Into<String>) -> Self {
+        Self {
+            outcome: Some(Outcome::NotMoved(why.into())),
+            ..Self::default()
+        }
+    }
+
+    /// Refuses a change of the setting `id`.
+    fn refused_for(id: Option<Id>, why: impl Into<String>) -> Self {
+        if id.is_some_and(moves) {
+            Self::not_moved(why)
+        } else {
+            Self::refused(why)
+        }
+    }
 }
 
 impl Keeper {
@@ -398,8 +438,10 @@ impl Keeper {
     fn change_noting(&mut self, change: &Change, notices: Vec<String>) -> Step {
         // A new request replaces one that was waiting: the person moved on.
         self.waiting = None;
+        let sheet = self.sheet.as_ref();
+        let id = sheet.and_then(|sheet| Some(sheet.find(&change.named)?.id));
         if let Some(busy) = self.busy() {
-            return Step::refused(busy);
+            return Step::refused_for(id, busy);
         }
         let Some(sheet) = self.sheet.as_ref() else {
             return Step::refused("The settings are not available.");
@@ -420,24 +462,29 @@ impl Keeper {
             // cannot take it: saving it is for the person to ask for.
             // Nothing can be saved from here, so `--save` is no way out.
             Err(super::propose::Refusal::NeedsSaving { name }) if self.reach.config.is_none() => {
-                return Step::refused(format!(
+                let why = format!(
                     "{name} is read when a chat starts, so it cannot change in this one, \
                      and nothing can be saved from here."
-                ))
+                );
+                return Step::refused_for(id, why);
             }
             Err(super::propose::Refusal::NeedsSaving { name }) if change.keep.is_none() => {
-                return Step::refused(super::propose::Refusal::AskedToSave { name }.said())
+                let why = super::propose::Refusal::AskedToSave { name }.said();
+                return Step::refused_for(id, why);
             }
             Err(refusal @ super::propose::Refusal::NotAValue { .. })
-                if self.reach.runtime.is_some()
-                    && sheet.find(&change.named).map(|entry| entry.id) == Some(Id::Provider) =>
+                if self.reach.runtime.is_some() && id == Some(Id::Provider) =>
             {
-                return Step::refused(format!(
+                return Step::not_moved(format!(
                     "{} For another model of a provider, name both: PROVIDER/MODEL.",
                     refusal.said()
                 ))
             }
-            Err(refusal) => return Step::refused(refusal.said()),
+            // The chat is on what the person asked for.
+            Err(refusal @ super::propose::Refusal::Unchanged { .. }) => {
+                return Step::refused(refusal.said())
+            }
+            Err(refusal) => return Step::refused_for(id, refusal.said()),
         };
         // A model the file does not name goes into it with the move, unless
         // the person keeps the move to this session.
@@ -456,6 +503,7 @@ impl Keeper {
             let pending = Pending {
                 ticket: ticket.clone(),
                 name: proposal.name,
+                moves: moves(proposal.id),
                 from: proposal.from.clone(),
                 to: proposal.to.clone(),
                 means: loosening.means,
@@ -473,7 +521,8 @@ impl Keeper {
     /// Carries out the waiting change, if `ticket` names it.
     fn confirm(&mut self, ticket: &ChangeId) -> Step {
         if let Some(busy) = self.busy() {
-            return Step::refused(busy);
+            let waiting = self.waiting.as_ref();
+            return Step::refused_for(waiting.map(|(_, proposal, ..)| proposal.id), busy);
         }
         match self.waiting.take() {
             Some((waiting, proposal, keep, Some((held, word)))) if waiting == *ticket => Step {
@@ -561,7 +610,7 @@ impl Keeper {
         }
         match outcome {
             SettingsOutcome::Changed { note, .. } => self.carry_out(proposal, keep, note.clone()),
-            SettingsOutcome::Refused { why } => Step::refused(why.clone()),
+            SettingsOutcome::Refused { why } => Step::refused_for(Some(proposal.id), why.clone()),
             // Handled before this is asked: see the handler.
             SettingsOutcome::Held { .. } => {
                 Step::refused("The change is waiting for its word. Nothing was changed.")
@@ -664,6 +713,7 @@ impl Keeper {
         Step {
             outcome: Some(Outcome::Changed(Changed {
                 name: proposal.name,
+                moves: moves(proposal.id),
                 from: proposal.from.clone(),
                 to: proposal.to.clone(),
                 saved_to,
@@ -930,6 +980,7 @@ impl Keeper {
             _ => None,
         };
         let saved = changed.filter(|changed| changed.saved_to.is_some());
+        let id = self.before.as_ref().map(|before| before.row.id);
         if let Some(Before { row, provider, own }) = self.before.take() {
             self.reach.own = own;
             if row.id == Id::Provider {
@@ -944,7 +995,7 @@ impl Keeper {
             }
         }
         let Some(saved) = saved else {
-            return Step::refused(why);
+            return Step::refused_for(id, why);
         };
         Step {
             outcome: Some(Outcome::Changed(Changed {
@@ -1002,13 +1053,9 @@ fn save(
     reply: OutboundEnvelope,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
     let Some(config) = actor.model.reach.config.clone() else {
-        return Reply::pending(async move {
-            reply
-                .send(Outcome::Refused(
-                    "Settings cannot be saved from here. Nothing was changed.".to_string(),
-                ))
-                .await;
-        });
+        let why = "Settings cannot be saved from here. Nothing was changed.";
+        let step = Step::refused_for(Some(proposal.id), why);
+        return Reply::pending(finish(actor, step, reply));
     };
     // A move that stays with the session may still add the model it goes
     // to, and that alone, to the file.
@@ -1100,13 +1147,9 @@ fn confirm_held(
     word: String,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
     let Some(config) = actor.model.reach.config.clone() else {
-        return Reply::pending(async move {
-            reply
-                .send(Outcome::Refused(
-                    "Settings cannot be saved from here. Nothing was changed.".to_string(),
-                ))
-                .await;
-        });
+        let why = "Settings cannot be saved from here. Nothing was changed.";
+        let step = Step::refused_for(Some(proposal.id), why);
+        return Reply::pending(finish(actor, step, reply));
     };
     actor.model.saving = Some(Saving {
         proposal,
@@ -1291,7 +1334,7 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
                 }
                 actor.model.model_runs(&adding, name, &notices)
             }
-            ModelAdded::Refused { why } => Step::refused(why.clone()),
+            ModelAdded::Refused { why } => Step::not_moved(why.clone()),
         };
         settle(actor, step, adding.reply)
     });
@@ -1306,7 +1349,7 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
             "'{}' has not answered for the model '{}'. Try again in a moment.",
             adding.entry, adding.model
         );
-        settle(actor, Step::refused(why), adding.reply)
+        settle(actor, Step::not_moved(why), adding.reply)
     });
     keeper.mutate_on::<Confirm>(|actor, ctx| {
         let step = actor.model.confirm(&ctx.message().ticket);
@@ -1353,6 +1396,7 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
             let pending = Pending {
                 ticket: own.clone(),
                 name: proposal.name,
+                moves: moves(proposal.id),
                 from: proposal.from.clone(),
                 to: proposal.to.clone(),
                 means: means.clone().into(),
@@ -1479,6 +1523,51 @@ pub(crate) mod tests {
             .change(&change("approval", "auto", Keep::ThisChat))
             .outcome
             .expect("an outcome")
+    }
+
+    /// A move of the chat to a hosted model, which waits for its word.
+    pub(crate) fn a_pending_move() -> Outcome {
+        let mut keeper = Keeper {
+            sheet: Some(a_sheet()),
+            ..Keeper::default()
+        };
+        keeper
+            .change(&change("provider", "claude", Keep::ThisChat))
+            .outcome
+            .expect("an outcome")
+    }
+
+    /// What waits in the chat must not go to a model the person wanted to
+    /// leave, so an answer says when the chat is still on it.
+    #[test]
+    fn a_move_that_is_not_made_is_told_from_any_other_refusal() {
+        let mut keeper = Keeper {
+            sheet: Some(a_sheet()),
+            ..Keeper::default()
+        };
+        let mut said = |named: &str, value: &str| {
+            let step = keeper.change(&change(named, value, Keep::ThisChat));
+            step.outcome.expect("an outcome")
+        };
+        for named in ["provider", "model"] {
+            let mistyped = said(named, "cluade");
+            assert!(matches!(mistyped, Outcome::NotMoved(_)), "{mistyped:?}");
+            assert!(mistyped.stayed());
+        }
+        // The chat is where the person wants it.
+        let there = said("provider", "local");
+        assert!(matches!(there, Outcome::Refused(_)), "{there:?}");
+        assert!(!there.stayed());
+        let another = said("temperature", "warm");
+        assert!(matches!(another, Outcome::Refused(_)), "{another:?}");
+
+        let Outcome::Pending(moving) = a_pending_move() else {
+            panic!("a move to a hosted model waits for its word");
+        };
+        let Outcome::Pending(loosening) = a_pending_change() else {
+            panic!("a change that waits for its word");
+        };
+        assert!(moving.moves && !loosening.moves);
     }
 
     use crate::actor_host::ActorHost;
@@ -1790,7 +1879,7 @@ pub(crate) mod tests {
             assert_eq!(after.entries, before.entries, "{keep:?}");
             assert_eq!(after.context.provider, "local");
             match (keep, made) {
-                (Keep::ThisChat, Outcome::Refused(why)) => {
+                (Keep::ThisChat, Outcome::NotMoved(why)) => {
                     assert!(why.starts_with("This chat did not take it"), "{why}");
                     assert_eq!(next, None);
                 }
@@ -2933,12 +3022,12 @@ api_key = "sk-ant-not-a-real-key"
         let (keeper, ai, file) = keeper_of_a_runtime(folder.path(), &capped).await;
 
         let outcome = ask(&keeper, pick("claude/unpriced", None)).await;
-        let Outcome::Refused(why) = outcome else {
+        let Outcome::NotMoved(why) = outcome else {
             panic!("nothing says what it costs: {outcome:?}");
         };
         assert!(why.contains("price"), "{why}");
         let outcome = ask(&keeper, pick("nowhere", None)).await;
-        let Outcome::Refused(why) = outcome else {
+        let Outcome::NotMoved(why) = outcome else {
             panic!("there is no such provider: {outcome:?}");
         };
         assert!(why.contains("PROVIDER/MODEL"), "{why}");

@@ -1091,7 +1091,7 @@ pub(crate) fn offer_lines(offer: &Offer, place: &str) -> Vec<Line> {
 pub(crate) fn outcome_lines(outcome: &Outcome) -> Vec<Line> {
     match outcome {
         Outcome::Changed(changed) => changed_lines(changed),
-        Outcome::Refused(why) => refused_lines(why),
+        Outcome::Refused(why) | Outcome::NotMoved(why) => refused_lines(why),
         Outcome::Pending(pending) => pending_lines(pending),
     }
 }
@@ -1408,6 +1408,7 @@ approval = "ask"
     fn a_change_says_where_it_was_kept_and_when_it_counts() {
         let here = Changed {
             name: "reasoning effort",
+            moves: false,
             from: "the model's own".to_string(),
             to: "high".to_string(),
             saved_to: None,
@@ -1426,6 +1427,7 @@ approval = "ask"
         // A change that ends with the chat, as one to approvals does.
         let until_closed = Changed {
             name: "approval",
+            moves: false,
             from: "asks".to_string(),
             to: "denies".to_string(),
             saved_to: None,
@@ -1438,6 +1440,7 @@ approval = "ask"
 
         let later = Changed {
             name: "window",
+            moves: false,
             from: "131,072 tokens".to_string(),
             to: "65,536 tokens".to_string(),
             saved_to: Some(PathBuf::from("/etc/acton/config.toml")),

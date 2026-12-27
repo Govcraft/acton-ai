@@ -174,6 +174,14 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
         self.held || self.kept
     }
 
+    /// Whether the messages were [held](Self::hold) on purpose, because the
+    /// model they were meant for did not take over, and not only since an
+    /// answer failed.
+    #[must_use]
+    pub const fn is_kept(&self) -> bool {
+        self.kept
+    }
+
     /// Whether the messages wait for another model to take over.
     #[must_use]
     pub const fn is_paused(&self) -> bool {
@@ -400,6 +408,18 @@ mod tests {
         assert_eq!(queue.pop(), None);
         queue.answered(false);
         assert_eq!(goes(queue.pop()).as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn a_hold_on_purpose_is_told_from_one_after_a_failed_answer() {
+        let mut queue = queue(&["one", "two"]);
+        queue.answered(true);
+        assert!(queue.is_held() && !queue.is_kept());
+        queue.hold();
+        queue.answered(false);
+        assert!(queue.is_held() && queue.is_kept());
+        assert_eq!(goes(queue.send_next()).as_deref(), Some("one"));
+        assert!(!queue.is_held() && !queue.is_kept());
     }
 
     #[test]

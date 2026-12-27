@@ -160,6 +160,8 @@ pub(crate) enum Effect {
     TakeBack(RowId),
     /// They let what waits go on after a turn that failed.
     SendNext,
+    /// What waits in the chat stays until the person sends it.
+    Hold,
     /// A message to add to the history file.
     Remember(String),
     /// Stop what runs.
@@ -2280,7 +2282,20 @@ impl Screen {
         rows.push(Line::new());
 
         if !self.queued.is_empty() {
-            let what = if self.queued.is_held() && !self.busy {
+            let kept = if self.queued.is_kept() {
+                // It says where the chat is now: a later move may have
+                // worked, and what was held then still waits.
+                let on = truncate(&self.facts.provider, 30);
+                let enter = if self.busy { "" } else { " · enter sends" };
+                Some(format!(
+                    "  not sent, the chat is on {on}{enter} · ↑ takes the last one back"
+                ))
+            } else {
+                None
+            };
+            let what = if let Some(kept) = &kept {
+                kept.as_str()
+            } else if self.queued.is_held() && !self.busy {
                 "  not sent, the last turn failed · enter sends · ↑ takes the last one back"
             } else if self.turn.as_ref().is_some_and(|turn| !turn.stopping)
                 && !self.queued.is_held()
