@@ -176,6 +176,7 @@ pub(super) fn configure(
         let began = Line::Began {
             turn: turn.clone(),
             going_back: false,
+            before: None,
         };
         then(
             actor,

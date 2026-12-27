@@ -1041,6 +1041,7 @@ mod tests {
                 turn: turn.clone(),
                 going_back: *turn == turns[1],
                 files: Vec::new(),
+                with_later: Vec::new(),
                 others: 0,
             })
             .collect();

@@ -5,8 +5,8 @@ use std::fs::File;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use super::folder::{turns_of, Folder, Found, LeftBy, Line};
-use super::state::{since, ways, Way};
+use super::folder::{Folder, Found, LeftBy, Line};
+use super::state::{began, ways, Way};
 use super::{
     Digest, FileNow, KeptFilesError, KeptFilesErrorKind, Named, NotKept, PutBack, PutBackFile,
     Restored, WhyLeft,
@@ -17,21 +17,22 @@ use crate::types::TurnId;
 pub(super) fn put_back(folder: &Folder, back: &PutBack) -> Result<Restored, KeptFilesError> {
     let lines = folder.lines();
     let lines = lines.map_err(|error| KeptFilesError::folder(&folder.path, error))?;
-    if !turns_of(&lines).contains(&back.before) {
+    let Some(from) = began(&lines, &back.before) else {
         return Err(KeptFilesError::new(KeptFilesErrorKind::TurnNotKept {
             turn: back.before.clone(),
         }));
-    }
+    };
     let mut going = GoingBack {
         folder,
         this: TurnId::new(),
+        before: &back.before,
         began: false,
     };
     let mut restored = Restored::default();
     // From the first line on: what an earlier going back wrote can be what
     // somebody else had put there.
-    let whole: HashMap<PathBuf, Way> = ways(&lines).into_iter().collect();
-    for (path, way) in ways(since(&lines, &back.before)) {
+    let whole: HashMap<PathBuf, Way> = ways(&lines, 0).into_iter().collect();
+    for (path, way) in ways(&lines, from) {
         let named = back.also.iter().find(|named| named.path == path);
         match going.one(&path, &way, whole.get(&path), named) {
             Ok(None) => {}
@@ -47,6 +48,7 @@ pub(super) fn put_back(folder: &Folder, back: &PutBack) -> Result<Restored, Kept
 struct GoingBack<'a> {
     folder: &'a Folder,
     this: TurnId,
+    before: &'a TurnId,
     /// Whether it is on the list yet.
     began: bool,
 }
@@ -107,6 +109,7 @@ impl GoingBack<'_> {
             lines.push(Line::Began {
                 turn: self.this.clone(),
                 going_back: true,
+                before: Some(self.before.clone()),
             });
         }
         lines.push(Line::Changing {

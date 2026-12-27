@@ -237,6 +237,7 @@ mod tests {
             let began = Line::Began {
                 turn: turn.clone(),
                 going_back: false,
+                before: None,
             };
             folder.add(&[began]).expect("it is listed");
             let files = TurnFiles {
