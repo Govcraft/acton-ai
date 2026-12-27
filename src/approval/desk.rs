@@ -1358,7 +1358,8 @@ mod tests {
     /// the model would give it.
     async fn store_with_a_fact(runtime: &mut ActorRuntime, content: &str) -> (ActorHandle, String) {
         use crate::memory::{FactAuthor, FactStore, FactStoreConfig, NewFact, SaveFact};
-        let store = FactStore::start(runtime, &FactStoreConfig::in_memory())
+        let secrets = crate::secrets::SecretSource::default();
+        let store = FactStore::start(runtime, &FactStoreConfig::in_memory(), secrets)
             .await
             .expect("a store in memory opens");
         let saved = store
