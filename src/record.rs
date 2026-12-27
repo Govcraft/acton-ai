@@ -66,7 +66,7 @@ use crate::accounting::{CostBreakdown, PricingTable};
 use crate::approval::desk::DecidedBy;
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
-use crate::llm::SamplingParams;
+use crate::llm::{OpenAiApi, SamplingParams};
 use crate::messages::{
     LLMRequest, Message, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
@@ -132,6 +132,10 @@ impl ActonAI {
         // Kept for the request it is about, which follows it.
         recording.mutate_on_sync::<ContextNoted>(|actor, ctx| {
             actor.model.context_noted(ctx.message());
+        });
+        recording.mutate_on_sync::<SaidMeanwhile>(|actor, ctx| {
+            let SaidMeanwhile { turn_id, said } = ctx.message().clone();
+            actor.model.said.entry(turn_id).or_default().extend(said);
         });
         recording.mutate_on_sync::<Watch>(|actor, ctx| {
             actor.model.watcher = Some(ctx.message().watcher.clone());
@@ -220,6 +224,7 @@ impl RunRecorder {
                 turn_id,
                 agent: origin.agent.clone(),
                 delegated_by: origin.delegated_by().map(ToString::to_string),
+                api: attempt.api,
                 provider: attempt.provider,
                 dispatch: attempt.dispatch,
                 correlation_id: request.correlation_id.to_string(),
@@ -254,6 +259,12 @@ impl RunRecorder {
         self.actor.send(ContextNoted { turn_id, note }).await;
     }
 
+    /// Notes what the person said while the turn ran, which its next
+    /// request carries.
+    pub(crate) async fn added(&self, turn_id: String, said: Vec<String>) {
+        self.actor.send(SaidMeanwhile { turn_id, said }).await;
+    }
+
     /// Notes how a request ended.
     pub(crate) async fn round_finished(&self, finished: RoundFinished) {
         self.actor.send(finished).await;
@@ -269,6 +280,8 @@ impl RunRecorder {
 pub(crate) struct Attempt {
     /// The configured name of the provider.
     pub(crate) provider: String,
+    /// Which of OpenAI's APIs the request goes to, when it is one of them.
+    pub(crate) api: Option<OpenAiApi>,
     /// Its number within the turn, counting retries and failovers.
     pub(crate) dispatch: usize,
 }
@@ -302,6 +315,7 @@ struct RoundStarted {
     agent: Option<String>,
     delegated_by: Option<String>,
     provider: String,
+    api: Option<OpenAiApi>,
     dispatch: usize,
     correlation_id: String,
     messages: Vec<Message>,
@@ -316,6 +330,13 @@ struct RoundStarted {
 struct ContextNoted {
     turn_id: String,
     note: ContextNote,
+}
+
+/// The person said something while a turn ran, and the turn took it in.
+#[acton_message]
+struct SaidMeanwhile {
+    turn_id: String,
+    said: Vec<String>,
 }
 
 /// What the loop says of a turn's history before a request.
@@ -423,6 +444,8 @@ struct Recording {
     contexts: HashMap<String, Vec<Message>>,
     /// What was noted of each turn's history since its last request.
     noted: HashMap<String, RoundContext>,
+    /// What the person has said in each turn since its last request.
+    said: HashMap<String, Vec<String>>,
     tools: Vec<ToolDefinition>,
     sampling: Option<SamplingParams>,
     rounds: Vec<RoundRecord>,
@@ -439,6 +462,7 @@ impl Default for Recording {
             pricing: PricingTable::new(),
             contexts: HashMap::new(),
             noted: HashMap::new(),
+            said: HashMap::new(),
             tools: Vec::new(),
             sampling: None,
             rounds: Vec::new(),
@@ -500,12 +524,14 @@ impl Recording {
             delegated_by: started.delegated_by.clone(),
             correlation_id: started.correlation_id.clone(),
             provider: started.provider.clone(),
+            api: started.api,
             model: String::new(),
             dispatch: started.dispatch,
             started_at: now(),
             duration_ms: 0,
             messages_carried: carried,
             messages_added: added,
+            said_meanwhile: self.said.remove(&started.turn_id).unwrap_or_default(),
             tools: started.tools.iter().map(|tool| tool.name.clone()).collect(),
             tool_choice: started.tool_choice.clone(),
             sampling: started.sampling.clone(),
@@ -792,6 +818,11 @@ pub struct RoundRecord {
     pub correlation_id: String,
     /// The configured provider name the request went to.
     pub provider: String,
+    /// Which of OpenAI's two APIs the request went to. Absent for a provider
+    /// that has only one, and in records written before this was kept, when
+    /// it was always Chat Completions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<OpenAiApi>,
     /// The model the request went to, which a rate limit may have changed
     /// from the configured one to the provider's fallback. Empty while the
     /// request waits its turn.
@@ -807,6 +838,11 @@ pub struct RoundRecord {
     pub messages_carried: usize,
     /// The messages the request added after those.
     pub messages_added: Vec<Message>,
+    /// What the person said while the turn ran, when it went in before this
+    /// request. The messages above hold it too, unless the history was
+    /// shortened for the request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub said_meanwhile: Vec<String>,
     /// The names of the tools offered with the request.
     pub tools: Vec<String>,
     /// The tool choice sent with the request, when one was.
@@ -995,6 +1031,7 @@ mod tests {
                 turn_id: "turn".to_string(),
                 agent: None,
                 delegated_by: None,
+                api: None,
                 provider: provider.to_string(),
                 dispatch: self.rounds.len() + 1,
                 correlation_id: correlation_id.clone(),

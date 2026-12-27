@@ -12,7 +12,12 @@
 //!
 //! // A turn is over and has joined the history.
 //! let added = saved
-//!     .added(&conversation.history(), Attempt::First, &response.compactions)
+//!     .added(
+//!         &conversation.history(),
+//!         &conversation.added_while_it_worked(),
+//!         Attempt::First,
+//!         &response.compactions,
+//!     )
 //!     .cleaned(&runtime.secrets().await);
 //! if !added.is_empty() {
 //!     let after = added.once_saved();
@@ -25,8 +30,9 @@
 //! nobody anything, so they are not actors.
 
 use super::note;
+use crate::conversation::was_sent_last;
 use crate::memory::{CompactionRecord, SessionTurn};
-use crate::messages::{Message, MessageRole};
+use crate::messages::{Content, Message, MessageRole};
 use crate::secrets::Secrets;
 use crate::types::ConversationId;
 
@@ -48,6 +54,8 @@ pub struct Saved {
     messages: usize,
     /// The call the last of them answers, when it is what a tool returned.
     last_call: Option<String>,
+    /// The last of them, when it is something the person said.
+    last_said: Option<Content>,
     /// How many message rows the store holds, when that is known.
     position: Option<usize>,
 }
@@ -60,6 +68,10 @@ impl Saved {
         Self {
             messages: history.len(),
             last_call: history.last().and_then(|last| last.tool_call_id.clone()),
+            last_said: history
+                .last()
+                .filter(|last| last.role == MessageRole::User)
+                .map(|last| last.content.clone()),
             position: None,
         }
     }
@@ -82,6 +94,7 @@ impl Saved {
         Self {
             messages: 0,
             last_call: None,
+            last_said: None,
             position: self.position,
         }
     }
@@ -90,11 +103,19 @@ impl Saved {
     /// `history`, so that sending it again is [`Attempt::Again`].
     ///
     /// Tool work that a turn left after the message is no answer to it. The
-    /// conversation takes the message up where that work stopped.
+    /// conversation takes the message up where that work stopped. Nor is
+    /// what the person said `meanwhile`: see
+    /// [`Conversation::added_while_it_worked`].
+    ///
+    /// [`Conversation::added_while_it_worked`]: crate::conversation::Conversation::added_while_it_worked
     #[must_use]
-    pub fn awaits_answer(&self, history: &[Message], message: &Message) -> bool {
-        self.messages == history.len()
-            && history.iter().rfind(|held| !is_tool_work(held)) == Some(message)
+    pub fn awaits_answer(
+        &self,
+        history: &[Message],
+        meanwhile: &[Message],
+        message: &Message,
+    ) -> bool {
+        self.messages == history.len() && was_sent_last(history, message, meanwhile)
     }
 
     /// What `history` holds that is not saved, after a turn that made
@@ -105,17 +126,24 @@ impl Saved {
     /// from before says nothing any more. What the person asked last is
     /// still there, with everything the turn left after it: a summary
     /// stands before it.
+    ///
+    /// `meanwhile` is what the person said while the model worked on it,
+    /// from [`Conversation::added_while_it_worked`]. It stands in the
+    /// history like a question and is none of its own.
+    ///
+    /// [`Conversation::added_while_it_worked`]: crate::conversation::Conversation::added_while_it_worked
     #[must_use]
     pub fn added(
         &self,
         history: &[Message],
+        meanwhile: &[Message],
         attempt: Attempt,
         compactions: &[CompactionRecord],
     ) -> Added {
         let from = if compactions.is_empty() {
             self.messages
         } else {
-            self.after_a_summary(history, attempt)
+            self.after_a_summary(history, meanwhile, attempt)
         };
         let new = history.get(from..).unwrap_or_default();
         let (asked, answered) = match attempt {
@@ -139,39 +167,36 @@ impl Saved {
     }
 
     /// Where the new messages begin in a history that a summary shortened.
-    fn after_a_summary(&self, history: &[Message], attempt: Attempt) -> usize {
-        let asked = history
-            .iter()
-            .rposition(note::is_question)
-            .or_else(|| {
-                history
-                    .iter()
-                    .rposition(|message| message.role == MessageRole::User)
-            })
+    fn after_a_summary(
+        &self,
+        history: &[Message],
+        meanwhile: &[Message],
+        attempt: Attempt,
+    ) -> usize {
+        let asked_last = |is_asked: fn(&Message) -> bool| {
+            let mut meanwhile = meanwhile.iter().rev().peekable();
+            history
+                .iter()
+                .rposition(|held| is_asked(held) && meanwhile.next_if_eq(&held).is_none())
+        };
+        let asked = asked_last(note::is_question)
+            .or_else(|| asked_last(|held| held.role == MessageRole::User))
             .unwrap_or(history.len());
         if attempt == Attempt::First {
             return asked;
         }
-        // Tool work of an earlier try can still stand after the message. It
-        // was saved with that try. A result is known by its call, because
-        // its text can have been shortened since.
-        let earlier = self.last_call.as_ref().and_then(|call| {
-            history
-                .iter()
-                .rposition(|message| message.tool_call_id.as_ref() == Some(call))
+        // Tool work of an earlier try can still stand after the message, and
+        // what the person said during it. It was saved with that try. A
+        // result is known by its call, because its text can have been
+        // shortened since.
+        let earlier = history.iter().rposition(|message| {
+            let call = &message.tool_call_id;
+            (call.is_some() && *call == self.last_call)
+                || (message.role == MessageRole::User
+                    && self.last_said.as_ref() == Some(&message.content))
         });
         (earlier.unwrap_or(asked).max(asked) + 1).min(history.len())
     }
-}
-
-/// Whether `message` is part of a tool round: the calls a model asked for,
-/// or what one of them returned.
-fn is_tool_work(message: &Message) -> bool {
-    message.role == MessageRole::Tool
-        || message
-            .tool_calls
-            .as_ref()
-            .is_some_and(|calls| !calls.is_empty())
 }
 
 /// What a turn added to a conversation, for the store.
@@ -202,6 +227,17 @@ impl Added {
     #[must_use]
     pub fn rows(&self) -> usize {
         self.asked.len() + self.compactions.len() + self.answered.len()
+    }
+
+    /// How many of the messages in [`answered`](Self::answered) are the
+    /// person's: what they said while the model worked. Each reads like a
+    /// question there, and has its answer in the turn it is part of.
+    #[must_use]
+    pub fn said_meanwhile(&self) -> usize {
+        self.answered
+            .iter()
+            .filter(|message| note::is_question(message))
+            .count()
     }
 
     /// The same with every secret in `secrets` taken out of all of it: what
@@ -288,7 +324,7 @@ mod tests {
         history.extend(round("call_1", "ls"));
         history.push(Message::assistant("Second."));
 
-        let added = saved.added(&history, Attempt::First, &[]);
+        let added = saved.added(&history, &[], Attempt::First, &[]);
 
         assert_eq!(added.asked, history[2..3]);
         assert_eq!(added.answered, history[3..]);
@@ -303,7 +339,7 @@ mod tests {
         let history = [Message::user("one"), Message::assistant("First.")];
         let saved = Saved::all_of(&history).at(2);
 
-        let added = saved.added(&history, Attempt::First, &[]);
+        let added = saved.added(&history, &[], Attempt::First, &[]);
 
         assert!(added.is_empty());
         assert_eq!(added.once_saved(), saved);
@@ -314,13 +350,13 @@ mod tests {
         let mut history = vec![Message::user("one")];
         history.extend(round("call_1", "ls"));
         let saved = Saved::all_of(&history).at(3);
-        assert!(saved.awaits_answer(&history, &Message::user("one")));
-        assert!(!saved.awaits_answer(&history, &Message::user("two")));
-        assert!(!Saved::default().awaits_answer(&history, &Message::user("one")));
+        assert!(saved.awaits_answer(&history, &[], &Message::user("one")));
+        assert!(!saved.awaits_answer(&history, &[], &Message::user("two")));
+        assert!(!Saved::default().awaits_answer(&history, &[], &Message::user("one")));
 
         history.push(Message::assistant("First."));
-        assert!(!Saved::all_of(&history).awaits_answer(&history, &Message::user("one")));
-        let added = saved.added(&history, Attempt::Again, &[]);
+        assert!(!Saved::all_of(&history).awaits_answer(&history, &[], &Message::user("one")));
+        let added = saved.added(&history, &[], Attempt::Again, &[]);
 
         assert!(added.asked.is_empty());
         assert_eq!(added.answered, history[3..]);
@@ -337,7 +373,7 @@ mod tests {
         history.extend(round("call_9", "ls"));
         history.push(Message::assistant("ok"));
 
-        let added = saved.added(&history, Attempt::First, &[summary("s")]);
+        let added = saved.added(&history, &[], Attempt::First, &[summary("s")]);
 
         assert_eq!(added.asked, [Message::user("three")]);
         assert_eq!(added.answered, history[2..]);
@@ -359,14 +395,38 @@ mod tests {
         history.push(Message::tool("call_1", "[left out]"));
         history.extend(round("call_2", "pwd"));
         history.push(Message::assistant("Second."));
-        let added = saved.added(&history, Attempt::Again, &[summary("s")]);
+        let added = saved.added(&history, &[], Attempt::Again, &[summary("s")]);
         assert!(added.asked.is_empty());
         assert_eq!(added.answered, history[4..]);
 
         // The summary can have taken that work into itself as well.
         history.drain(2..4);
-        let added = saved.added(&history, Attempt::Again, &[summary("s")]);
+        let added = saved.added(&history, &[], Attempt::Again, &[summary("s")]);
         assert_eq!(added.answered, history[2..]);
+    }
+
+    #[test]
+    fn what_the_person_added_meanwhile_is_not_taken_for_the_question() {
+        let mut history = vec![Message::user("one")];
+        history.extend(round("call_1", "ls"));
+        history.push(Message::user("use tabs"));
+        let meanwhile = [Message::user("use tabs")];
+        let saved = Saved::all_of(&history);
+        assert!(saved.awaits_answer(&history, &meanwhile, &Message::user("one")));
+
+        // The next try makes a summary. What was added stays beside it.
+        let mut history = vec![summary_message("They ran ls."), Message::user("one")];
+        history.push(Message::user("use tabs"));
+        history.push(Message::user("and say why"));
+        history.push(Message::assistant("Done."));
+        let meanwhile = [Message::user("use tabs"), Message::user("and say why")];
+
+        let again = saved.added(&history, &meanwhile, Attempt::Again, &[summary("s")]);
+        assert_eq!(again.answered, history[3..]);
+        let first = saved.added(&history, &meanwhile, Attempt::First, &[summary("s")]);
+        assert_eq!(first.asked, [Message::user("one")]);
+        assert_eq!(first.answered, history[2..]);
+        assert_eq!((again.said_meanwhile(), first.said_meanwhile()), (1, 2));
     }
 
     #[test]
@@ -375,7 +435,7 @@ mod tests {
         let saved = Saved::all_of(&history).at(2).cleared();
         let history = [Message::user("two"), Message::assistant("Second.")];
 
-        let added = saved.added(&history, Attempt::First, &[]);
+        let added = saved.added(&history, &[], Attempt::First, &[]);
 
         assert_eq!(added.asked, [Message::user("two")]);
         assert_eq!(added.once_saved(), Saved::all_of(&history).at(4));
@@ -388,6 +448,7 @@ mod tests {
         history.push(Message::assistant(format!("It is {KEY}.")));
         let added = Saved::default().added(
             &history,
+            &[],
             Attempt::First,
             &[summary(&format!("They set {KEY}."))],
         );

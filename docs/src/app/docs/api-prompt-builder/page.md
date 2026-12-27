@@ -209,7 +209,7 @@ Override the provider's setting for one prompt. Use `.reasoning_effort(Reasoning
 pub fn frequency_penalty(self, value: f64) -> Self
 ```
 
-Penalizes tokens based on how often they appear in the text so far. OpenAI only.
+Penalizes tokens based on how often they appear in the text so far. OpenAI's [Chat Completions](/docs/providers-and-configuration#responses-or-chat-completions) and compatible endpoints only.
 
 #### `presence_penalty()`
 
@@ -217,7 +217,7 @@ Penalizes tokens based on how often they appear in the text so far. OpenAI only.
 pub fn presence_penalty(self, value: f64) -> Self
 ```
 
-Penalizes tokens that have appeared at all in the text so far. OpenAI only.
+Penalizes tokens that have appeared at all in the text so far. OpenAI's [Chat Completions](/docs/providers-and-configuration#responses-or-chat-completions) and compatible endpoints only.
 
 #### `seed()`
 
@@ -225,7 +225,7 @@ Penalizes tokens that have appeared at all in the text so far. OpenAI only.
 pub fn seed(self, value: u64) -> Self
 ```
 
-Sets a seed for deterministic output (best-effort). OpenAI only.
+Sets a seed for deterministic output (best-effort). OpenAI's [Chat Completions](/docs/providers-and-configuration#responses-or-chat-completions) and compatible endpoints only.
 
 #### `stop_sequences()`
 

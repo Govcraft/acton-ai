@@ -179,8 +179,9 @@ pub mod prelude {
         PricingFileConfig, RateLimitFileConfig, ToolPolicyFileConfig,
     };
     pub use crate::conversation::{
-        ChatConfig, Conversation, ConversationBuilder, RoundStarted, StreamToken, ToolEnded,
-        ToolStarted, TurnEnded, TurnOptions, TurnSettled, DEFAULT_SYSTEM_PROMPT,
+        Added, AddedMessage, Adding, Addition, AnythingToAdd, ChatConfig, Conversation,
+        ConversationBuilder, RoundStarted, StreamToken, ToolEnded, ToolStarted, TurnEnded,
+        TurnOptions, TurnSettled, DEFAULT_SYSTEM_PROMPT,
     };
     pub use crate::error::{ActonAIError, ActonAIErrorKind, ProviderAttempt};
     pub use crate::extract::STRUCTURED_OUTPUT_TOOL;
@@ -214,7 +215,7 @@ pub mod prelude {
         async_trait, AnthropicClient, CheckHealth, CircuitBreakerConfig, ClientRequest,
         DescribeModel, ExtraBody, FailoverEvent, HoldWindow, InitLLMProvider, JsonSchemaFormat,
         LLMClient, LLMClientResponse, LLMError, LLMErrorKind, LLMEventStream, LLMProvider,
-        LLMStreamEvent, ModelDescription, ModelLimits, OpenAIClient, ProviderConfig,
+        LLMStreamEvent, ModelDescription, ModelLimits, OpenAIClient, OpenAiApi, ProviderConfig,
         ProviderHealth, ProviderType, RateLimitConfig, ReasoningEffort, ReasoningField,
         ResponseFormat, RetryConfig, SamplingParams, DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
     };

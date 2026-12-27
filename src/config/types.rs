@@ -5,7 +5,7 @@
 
 use crate::error::ActonAIError;
 use crate::llm::{
-    CircuitBreakerConfig, ExtraBody, ProviderConfig, RateLimitConfig, ReasoningEffort,
+    CircuitBreakerConfig, ExtraBody, OpenAiApi, ProviderConfig, RateLimitConfig, ReasoningEffort,
     ReasoningField, SamplingParams,
 };
 use crate::tools::sandbox::{HardeningMode, ProcessSandboxConfig};
@@ -1102,6 +1102,15 @@ pub struct NamedProviderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_field: Option<ReasoningField>,
 
+    /// Which of OpenAI's two APIs requests go to: `"responses"` or
+    /// `"chat-completions"`. Only for an OpenAI or OpenAI-compatible
+    /// provider.
+    ///
+    /// Without it OpenAI's own address is sent Responses requests, and any
+    /// other server Chat Completions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<OpenAiApi>,
+
     /// Additional JSON fields sent on every request to this provider.
     /// Request fields override defaults one top-level key at a time.
     /// Typed request fields such as `messages` and `tools` are reserved.
@@ -1283,6 +1292,7 @@ impl NamedProviderConfig {
             fallback_model: None,
             prompt_caching: None,
             reasoning_field: None,
+            api: None,
         }
     }
 
@@ -1315,6 +1325,7 @@ impl NamedProviderConfig {
             fallback_model: None,
             prompt_caching: None,
             reasoning_field: None,
+            api: None,
         }
     }
 
@@ -1347,6 +1358,7 @@ impl NamedProviderConfig {
             fallback_model: None,
             prompt_caching: None,
             reasoning_field: None,
+            api: None,
         }
     }
 
@@ -1449,6 +1461,14 @@ impl NamedProviderConfig {
     #[must_use]
     pub const fn with_reasoning_field(mut self, field: ReasoningField) -> Self {
         self.reasoning_field = Some(field);
+        self
+    }
+
+    /// Chooses which of OpenAI's two APIs requests go to. See
+    /// [`api`](Self::api).
+    #[must_use]
+    pub const fn with_api(mut self, api: OpenAiApi) -> Self {
+        self.api = Some(api);
         self
     }
 
@@ -1585,6 +1605,7 @@ impl NamedProviderConfig {
             config = config.without_prompt_caching();
         }
         config.reasoning_field = self.reasoning_field;
+        config.api = self.api;
 
         let sampling = SamplingParams {
             temperature: self.temperature,

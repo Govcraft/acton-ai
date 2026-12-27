@@ -365,6 +365,7 @@ pub async fn execute<'a>(
     let provider = own_provider
         .clone()
         .unwrap_or_else(|| rt.ai.default_provider_name().to_string());
+    rt.ai.check_sampling(&provider, &sampling)?;
     let passed_over = !opened.open_elsewhere.is_empty();
     let which_chat_note = chat_session::which_chat_note(&opened, &crate::cli::program_name());
     let unprotected_note = unprotected.map(|why| {
@@ -704,7 +705,7 @@ pub async fn execute<'a>(
                     let mut turn = vec![Message::user(content)];
                     turn.push(Message::assistant(&response.text));
                     let added =
-                        Saved::default().added(&turn, Attempt::First, &response.compactions);
+                        Saved::default().added(&turn, &[], Attempt::First, &response.compactions);
                     let saved = chat_session::save_turn(
                         &store,
                         &session_name,

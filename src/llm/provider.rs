@@ -730,6 +730,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                         transient_error: None,
                         failure_reason: told,
                         sign_in_required: false,
+                        user_after_tools_refused: false,
                         reasoning_state: None,
                     })
                     .await;
@@ -1298,6 +1299,11 @@ fn dispatch_request(
             .config
             .as_ref()
             .and_then(|config| config.reasoning_field),
+        asks_for_reasoning_field: actor
+            .model
+            .config
+            .as_ref()
+            .is_none_or(|config| config.openai_api() != Some(acton_llm::OpenAiApi::Responses)),
         attempts,
         pending_event,
         deadline,
@@ -1563,6 +1569,9 @@ struct DispatchContext {
     reasoning_efforts: Option<Vec<ReasoningEffort>>,
     /// The field this provider is configured to get reasoning back in.
     reasoning_field: Option<ReasoningField>,
+    /// Whether `reasoning_field` may be the way out of a refusal. The
+    /// Responses API has no use for it.
+    asks_for_reasoning_field: bool,
     /// How many attempts this request has already used
     attempts: u32,
     /// An event to publish before the request goes out, if this dispatch is
@@ -1696,6 +1705,7 @@ fn failed_round(correlation_id: CorrelationId, model: String) -> LLMStreamEnd {
         transient_error: None,
         failure_reason: None,
         sign_in_required: false,
+        user_after_tools_refused: false,
         reasoning_state: None,
     }
 }
@@ -1739,6 +1749,30 @@ fn warn_of_refusal(
 /// Whether the failure is a sign-in that is missing or has ended.
 fn needs_sign_in(error: &LLMError) -> bool {
     matches!(error.kind, acton_llm::LLMErrorKind::SignInRequired { .. })
+}
+
+/// Whether the model's chat template refused a message from the user that
+/// follows tool results.
+///
+/// Some templates, Mistral's among them, count such a message as a second
+/// one from the user in a row. A server that runs the template passes its
+/// words on, as a 400 or as a failure of its own.
+fn wants_roles_in_turn(error: &LLMError) -> bool {
+    use acton_llm::LLMErrorKind as Kind;
+
+    match &error.kind {
+        Kind::InvalidRequest { reason: said }
+        | Kind::ApiError { message: said, .. }
+        | Kind::StreamError { message: said } => names_the_order_of_roles(said),
+        _ => false,
+    }
+}
+
+/// Whether `said` is a template's complaint about the order of the roles.
+fn names_the_order_of_roles(said: &str) -> bool {
+    let said = said.to_ascii_lowercase();
+    said.contains("roles must alternate")
+        || said.contains("unexpected role 'user' after role 'tool'")
 }
 
 /// What the caller of a turn is told about a failed request.
@@ -1858,7 +1892,9 @@ fn failure_reason(error: &LLMError, model: &str) -> Option<String> {
 impl DispatchContext {
     /// What the caller of the turn is told about this request's failure.
     fn failure_reason(&self, error: &LLMError) -> Option<String> {
-        reasoning_refused(error, self.reasoning_field)
+        self.asks_for_reasoning_field
+            .then(|| reasoning_refused(error, self.reasoning_field))
+            .flatten()
             .or_else(|| failure_reason(error, &self.model))
     }
 }
@@ -2068,6 +2104,7 @@ async fn process_streaming_request(
             // What the caller may be told about a failure, if anything.
             let mut told: Option<String> = None;
             let mut sign_in_required = false;
+            let mut user_after_tools_refused = false;
             // Whether the provider did its work although the round failed:
             // its reply was whole, and could not be used.
             let mut answered = false;
@@ -2174,6 +2211,7 @@ async fn process_streaming_request(
                                 if in_band_error_is_transient(&error_type) {
                                     transient_error = Some(format!("{error_type}: {message}"));
                                 }
+                                user_after_tools_refused = names_the_order_of_roles(&message);
                                 refused = true;
                                 stop_reason = StopReason::Error;
                                 break;
@@ -2211,6 +2249,7 @@ async fn process_streaming_request(
                         .then_some(reason);
                         told = ctx.failure_reason(&e);
                         sign_in_required = needs_sign_in(&e);
+                        user_after_tools_refused = wants_roles_in_turn(&e);
                         refused = outcome_of_failure(&e) == RoundOutcome::NotServed;
                         stop_reason = StopReason::Error;
                         break;
@@ -2269,6 +2308,7 @@ async fn process_streaming_request(
                     transient_error,
                     failure_reason: told,
                     sign_in_required,
+                    user_after_tools_refused,
                     reasoning_state: reasoning_state
                         .filter(|state| reasoning_is_wanted(state, stop_reason)),
                 })
@@ -2330,6 +2370,7 @@ async fn process_streaming_request(
                     .broadcast(LLMStreamEnd {
                         failure_reason: ctx.failure_reason(&e),
                         sign_in_required: needs_sign_in(&e),
+                        user_after_tools_refused: wants_roles_in_turn(&e),
                         ..failed_round(correlation_id.clone(), ctx.model.clone())
                     })
                     .await;
@@ -2415,6 +2456,7 @@ async fn process_non_streaming_request(
                     transient_error: told.clone(),
                     failure_reason: told,
                     sign_in_required: false,
+                    user_after_tools_refused: false,
                     reasoning_state,
                 })
                 .await;
@@ -2443,6 +2485,7 @@ async fn process_non_streaming_request(
                     .broadcast(LLMStreamEnd {
                         failure_reason: ctx.failure_reason(&e),
                         sign_in_required: needs_sign_in(&e),
+                        user_after_tools_refused: wants_roles_in_turn(&e),
                         ..failed_round(correlation_id.clone(), ctx.model.clone())
                     })
                     .await;
@@ -2471,6 +2514,21 @@ fn estimate_tokens(request: &LLMRequest) -> u32 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_template_that_wants_the_roles_in_turn_is_recognized_by_its_words() {
+        let llama = "Jinja Exception: After the optional system message, conversation roles \
+            must alternate user and assistant roles except for tool calls and results.";
+        assert!(wants_roles_in_turn(&LLMError::api_error(500, llama, None)));
+        assert!(wants_roles_in_turn(&LLMError::invalid_request(
+            "Unexpected role 'user' after role 'tool'"
+        )));
+        assert!(!wants_roles_in_turn(&LLMError::api_error(
+            400,
+            "the role is unknown",
+            None
+        )));
+    }
 
     #[test]
     fn figures_a_provider_reports_are_counted_as_they_are() {

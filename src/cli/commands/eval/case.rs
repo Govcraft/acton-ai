@@ -160,6 +160,13 @@ impl RecordedTurn {
         &self.turn
     }
 
+    /// Why the turn can be made no case of, when it cannot.
+    pub(crate) fn no_case(&self) -> Option<String> {
+        let options = CaseOptions::new();
+        let made = Case::from_record(&self.turn, options);
+        made.err().map(|problem| problem.to_string())
+    }
+
     /// Adds the turn to the dataset at `path` as a case that makes the
     /// checks in `expect`, with `secrets` and whatever is marked as a
     /// credential removed. Returns what to tell the person.

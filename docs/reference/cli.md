@@ -371,7 +371,8 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
     6 tool results                                   7.6k
     total, counted by the provider                    33k
 
-  41% of the 81k tokens there is room for · request 4 of turn …9edd1r
+  the conversation takes 41% of the 81k tokens it has room for
+  request 4 of turn …9edd1r
   only the total is counted by the provider; the parts are estimates
 ```
 
@@ -381,6 +382,7 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
 - A chat started with tool history off keeps what you wrote and what the model answered, and none of a turn's tool work for the turns after it. Then a row says so: `tool results    of 3 earlier turns: answers only, tool history is off`. It is read from the turn's record, which states the setting the turn ran under. A record written before the setting was kept does not state it, and the row is then shown when the turn's first request carried no tool result.
 - `nothing` in a row means the loop took nothing of that kind from this turn.
 - The total is what the provider counted for the request, the part it read from its cache included. The parts are estimates made without the provider's tokenizer, so they do not add up to it.
+- The percentage is of the conversation alone, by the same estimates: the summary, the messages and the tool results, against the room that the instructions, the tool definitions and the reply leave them.
 - All of it is read from the turn's [record](#what-a-turn-took), so a chat you take up again shows it for its last turn, and nothing is shown when `record_chat` is off.
 
 ### The setup a turn was made with
@@ -417,6 +419,25 @@ When another provider took over part of a turn, the line names it and its own se
 
 In a record the setup is `meta.setup`: the `id`, the `provider` it is for, and `parts`, which holds the short values as they are and a digest of each long one, so two records show which part differs. `meta.failover_setups` lists the same for every other provider that was asked. `run-job --record` writes both too.
 
+### Say something while the model works
+
+You don't have to wait for the answer, or stop it, to correct the model. Type your message and press Enter while it works:
+
+```text
+  ✓ bash  cargo test                                                    12s
+● Two tests fail. I'll start with the parser.
+› leave the parser alone, it is being rewritten
+● Understood. I'll look at the other one.
+```
+
+- **It goes in at the next step**: when the tool calls that are running have returned, and before the next request to the model. The message is printed there, and stays in the conversation at that place.
+- **Until then it waits** under the answer, and the up arrow takes it back to change or drop it. If the model finishes first, it is sent as your next message.
+- **Several messages** go in together, in the order you wrote them. A `!` or `/` command waits for the end of the turn, and so does what you wrote after it.
+- **After a failure** nothing is sent by itself. Messages that already went in stay in the conversation, and `/retry` goes on from there.
+- **`/case` and `/again`** can't use a turn that heard you while it worked: another run would hear it at another point. They say so.
+
+The line prompt, which a terminal gets when `TERM` is `dumb` or `ACTON_AI_CHAT_UI=classic` is set, takes no input while the model works.
+
 ### Run a command yourself
 
 In the interactive chat, start a line with `!` to run a shell command yourself, without going through the model:
@@ -432,7 +453,7 @@ The input box changes its mark and colour while it holds a command, and the stat
 - **The model reads it with your next message.** The command, what it printed and how it ended join the conversation as a note from you, and the chat says so under the output. No request is made for it. The model is given the start and the end of the output without colour codes: up to about 10,000 characters, and less when the model's context window is small, so that one command takes no more than a sixteenth of it. Don't run a command that prints a secret you would not send to the model, or use `/clear` before your next message. The note is saved with the session, so a resumed chat still holds it, and `/history` lists it as `command`, apart from your questions.
 - **Output shows as it arrives**, in the colours the command prints. On Linux and macOS the command writes to a terminal of its own, so `git`, `ls` and `cargo` colour their output as they do for you. Nothing else the command sends that terminal reaches yours. On Windows the output comes through a pipe, and most programs don't colour it.
 - **Esc or Ctrl+C stops it**, with everything it started. A failed command shows its exit code.
-- **While the model is working**, Enter queues the command like a message, and it runs when the turn ends. Press Esc first to run it now.
+- **While the model is working**, Enter queues the command, and it runs when the turn ends. Press Esc first to run it now.
 - **Each command starts in the workspace.** A `cd` or `export` lasts for its own line: write `!cd docs && ls`.
 - **Nothing can be typed to the command.** A program that asks for a password, or opens an editor or a pager, has no keyboard here. One that takes over the whole screen, such as `vim` or `less`, is stopped with a message. Pagers are turned off for the command (`PAGER=cat`, and the same for `git`, `man` and `systemd`), so `!git log` prints. In sh, bash, zsh and fish this is set after the shell's startup files have run, so an `export PAGER=less` in `~/.zshenv` does not bring the pager back; the shell is handed your line in the variable `ACTON_AI_COMMAND`, removes that variable, and runs the line as typed. Run interactive programs in a terminal of their own.
 - **A pasted line break doesn't run a command.** When the text and the line break arrive together, the command stays in the box until you press Enter.
@@ -506,6 +527,8 @@ A switch is between `[providers.NAME]` entries. To use another model of the same
 **Loosening safety.** Three changes let the model do more: approval to `auto`, the sandbox `off`, and a spend cap that is raised or removed. Each one says what it means and waits for you to type its word and press Enter. Pasted text does not count, and anything else leaves the setting as it was. The model cannot make any of these changes.
 
 **Five that count from the next chat.** `/settings records 256` sets the most the [turn records](#what-a-turn-took) of every chat may take together, and the records of the runs `/again` made, in MB each (`cli.record_chat_max_mb`; `0` is no limit). `/settings suggestions off` stops the chat asking the model for the check `/case` proposes (`cli.suggestions`). `/settings notify off` stops the chat [calling you back](#being-called-back) (`cli.notify`). `/settings date off` leaves today's date out of the instructions the model is sent (`defaults.date_in_prompt`; on in a chat when nothing sets it). `/settings releases off` stops offering the model `latest_release` (`web_search.latest_release`). None of them changes a chat that is already open.
+
+**A cap on one provider.** `cap` holds the whole run. `/settings provider-cap 5` sets the most a run may spend on the chat's provider, in dollars, and `none` takes it away. It is kept as `[budget.providers]` under the provider's name, both caps can hold at once, and like `cap` it needs prices and asks for its word when it goes up.
 
 **A cap in tokens.** `token-cap` is the most tokens a run may use on the chat's provider, kept as `[budget.provider_tokens]` under the provider's name. It is the cap for a provider paid for by plan, which has no prices for a spend cap to count. `/settings token-cap 2,000,000` sets it and `/settings token-cap none` takes it away. Raising it or taking it away asks for the word, like the spend cap. It cannot be taken away while the configuration has a spend cap in dollars and the provider has no prices, because the next chat would refuse to start.
 
@@ -852,7 +875,7 @@ is reported in `session_error` beside the answer. The file holds:
 | --- | --- |
 | `meta` | The job, how the run ended, the answer, the provider and model, the workspace, approval and sandbox settings, the `AGENTS.md` files used, the job's stdin and params, the whole configuration in force, and the [setup](#the-setup-a-turn-was-made-with) the run was made with as one id. |
 | `messages` | The conversation as the model last saw it, then its final reply. |
-| `rounds` | One entry per request to a provider, retries and failovers included: the messages it added, the sampling settings it was sent with, under `context` the estimated size of the turn's history, its room, and what a summary replaced or what was left out before the request, the reply, the stop reason, tokens, cost and duration. |
+| `rounds` | One entry per request to a provider, retries and failovers included: the messages it added, the sampling settings it was sent with, under `context` the estimated size of the turn's history, its room, and what a summary replaced or what was left out before the request, for an `openai` provider the `api` it went to, the reply, the stop reason, tokens, cost and duration. |
 | `tool_calls` | One entry per call the model made: the arguments, whether it was approved or refused and by what, the full result and the duration. |
 | `tools` | Every tool the model was offered, with its schema. |
 | `usage`, `cost` | Tokens and cost across the run. `cost` is `null` unless the provider has a `[providers.NAME.pricing]` table. |

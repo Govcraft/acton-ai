@@ -834,6 +834,36 @@ impl ActonAI {
         }
     }
 
+    /// Checks that `provider`, and every provider that may take over from
+    /// it, has a place for the sampling settings a request would bring.
+    ///
+    /// A setting an API has no field for is refused and never dropped, and
+    /// without this that happens when the first request is sent. Call it
+    /// before work that a refusal would waste, such as an evaluation of many
+    /// cases. The providers' own settings are checked when the runtime
+    /// launches.
+    ///
+    /// # Errors
+    ///
+    /// An error that names the setting, the provider, and what to do.
+    pub fn check_sampling(
+        &self,
+        provider: &str,
+        sampling: &crate::llm::SamplingParams,
+    ) -> Result<(), ActonAIError> {
+        let others = self.provider_failover(provider).unwrap_or_default();
+        for name in std::iter::once(provider).chain(others.iter().map(String::as_str)) {
+            let Some(facts) = self.inner.provider_facts.get(name) else {
+                continue;
+            };
+            facts.rules.check(sampling).map_err(|error| {
+                let (field, reason) = setting_refused(error);
+                ActonAIError::configuration(field, format!("provider '{name}': {reason}"))
+            })?;
+        }
+        Ok(())
+    }
+
     /// The failover chain configured for a provider, if it has one.
     ///
     /// The returned slice is the list of *fallbacks*, in order; the provider
@@ -4832,6 +4862,19 @@ impl ActonAIBuilder {
         let caps_follow_config =
             shared_spend.is_none() && self.budget.is_none() && self.usage_tracking.unwrap_or(true);
         self.config_kept.caps_live = caps_follow_config;
+        // A price in the configuration that goes down makes the same use
+        // count for less against a cap of the program's too, if not in
+        // this run then from the next start.
+        if let Some(caps) = budget.as_ref().filter(|_| !caps_follow_config) {
+            self.config_kept.capped_by_program = self
+                .providers
+                .keys()
+                .filter(|name| {
+                    caps.total_microusd().is_some() || caps.provider_limit(name).is_some()
+                })
+                .cloned()
+                .collect();
+        }
         // The prices follow it where the caps do, except the ones the
         // program gave.
         let own_prices = crate::accounting::prices::of_program(
@@ -5064,7 +5107,16 @@ impl ActonAIBuilder {
             provider_models.insert(name.clone(), config.model.clone());
             let mut facts = crate::providers::ProviderFacts::of(&config);
             // A supplied client decides for itself what it sends.
-            if !self.provider_clients.contains_key(&name) {
+            if self.provider_clients.contains_key(&name) {
+                if !config.provider_type.is_chatgpt_plan() {
+                    facts.api = None;
+                    facts.rules = acton_llm::SettingRules::default();
+                }
+            } else {
+                config.check_settings().map_err(|error| {
+                    let (field, reason) = setting_refused(error);
+                    ActonAIError::configuration(format!("providers.{name}.{field}"), reason)
+                })?;
                 let checked = CheckedEffort::of(&name, &config)?;
                 facts.leaves_effort_out = checked.left_out;
                 effort_notices.push((name.clone(), checked.notices));
@@ -6810,6 +6862,14 @@ struct WindowSeed {
     /// The reasoning effort the provider is configured with, which the
     /// server may say the model lacks.
     effort: Option<crate::llm::ReasoningEffort>,
+}
+
+/// The setting a client refused, and why.
+fn setting_refused(error: crate::llm::LLMError) -> (String, String) {
+    match error.kind {
+        crate::llm::LLMErrorKind::InvalidConfig { field, reason } => (field, reason),
+        _ => ("settings".to_string(), error.to_string()),
+    }
 }
 
 /// What becomes of the reasoning effort a provider is configured with.

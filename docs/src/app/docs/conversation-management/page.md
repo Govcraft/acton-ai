@@ -200,6 +200,36 @@ What you can rely on:
 
 Outside a conversation, `runtime.prompt("...").report_to(&session).start().await?` does the same for a single prompt.
 
+### Add to a turn while it runs
+
+A person who sees the model go the wrong way can say so without stopping it. Name the actor that has their messages with `TurnOptions::add_from`, which takes a handle or a `SupervisedChild`. Each time the turn's tool calls have returned, and before it sends the next request, it asks that actor whether there is `AnythingToAdd`:
+
+```rust
+session.mutate_on::<AnythingToAdd>(|actor, ctx| {
+    let waiting = actor.model.waiting.iter();
+    let messages = waiting.map(|one| Addition::new(one.id.clone(), one.text.clone()));
+    let answer = ctx.message().answer(messages);
+    let reply = ctx.reply_envelope();
+    Reply::pending(async move { reply.send(answer).await })
+});
+session.mutate_on_sync::<Added>(|actor, ctx| {
+    let taken = &ctx.message().messages;
+    actor.model.waiting.retain(|one| !taken.iter().any(|added| added.id == one.id));
+});
+
+conv.start("Fix the build", TurnOptions::new().report_to(&session).add_from(&session)).await?;
+```
+
+- **Nothing is lost and nothing is read twice.** Keep a message until the `Added` that names it, or the `TurnEnded::added` that does. From then on it is in the conversation's history, also when the turn fails or is stopped. One that neither named was not taken: send it as the next message.
+- **Answer also when there is nothing.** The turn waits a second for an answer and then goes on without. It drops an answer that comes later, and asks again at its next pause.
+- **It asks only when the model will hear it.** After the last round the turn may take, or with the budget spent, no request follows and nobody is asked. A model that answers without calling a tool gives no pause: the message goes as the next one.
+- **In the history** each is a user message of its own, after the results it followed. That holds without [`keep_tool_rounds`](#what-a-turn-s-tools-returned) too.
+- **The turn goes on.** Its count of repeated rounds starts again, and a call the person had declined may be asked about again. Its limit of rounds stays what it was.
+- **Models with a strict chat template**, such as some of Mistral's, take no message from the user right after tool results. When one refuses the request for it, the turn sends it again with a line from the assistant in between: "I have the results." The history does not get that line. Each turn finds it out again, which costs one refused request.
+- **Records.** `RoundRecord::said_meanwhile` has what went in before that request. No [case](#making-a-test-case-of-a-turn) can be made of such a turn.
+
+A single prompt has the same, as `runtime.prompt("...").add_from(&session)`. A turn that is delegated to another agent asks nobody.
+
 ### Let the person run a command
 
 A chat often lets the person run a command of their own from where they type, as `!git status` does in the CLI. `acton_ai::shell` runs it for any front end. Start one shell for each chat, and hand it what the person entered:
@@ -380,7 +410,12 @@ let mut saved = Saved::all_of(&conv.history());
 let response = conv.send("Tell me more about its memory model.").await?;
 
 let added = saved
-    .added(&conv.history(), Attempt::First, &response.compactions)
+    .added(
+        &conv.history(),
+        &conv.added_while_it_worked(),
+        Attempt::First,
+        &response.compactions,
+    )
     .cleaned(&runtime.secrets().await);
 if !added.is_empty() {
     let after = added.once_saved();
@@ -391,6 +426,7 @@ if !added.is_empty() {
 ```
 
 - After a turn that failed or was stopped, call `conv.sync()` first. The conversation may still be adding the tool work it did.
+- `added_while_it_worked()` is what the person [said while the model worked](#add-to-a-turn-while-it-runs). It is saved with what came back.
 - When you send a message again with `TurnOptions::again()`, ask `saved.awaits_answer(..)` first. If it says yes, pass `Attempt::Again`, and the message isn't saved a second time.
 - `Saved::at(rows)` also makes the store refuse a second copy of the same turn. Start with the session's `message_count`.
 
@@ -1037,7 +1073,7 @@ let recorded = records.ask(TurnOver::new(id, turn, ending)).await?;
 - **The limit** counts all records in the folder. The oldest go first, and never those of a conversation that this program or another one has open.
 - **`LetGo`** ends the recording of a conversation and is answered once its last record is written. Send it before you shut the runtime down.
 - **Deleting a session** with a `MemoryStore` of the same runtime removes the records of its conversation too, and those of the [runs](#running-a-turn-again) made of its turns when `RecordsConfig::with_runs` names their folder. `RecordsRemoved` is broadcast, and says which folder is left when that fails. Keep a saved conversation under the ID of its session for this to work.
-- **Sessions kept in another runtime,** such as a desktop app's that outlives each engine, need a `RecordsRemover` there. `RecordsRemover::start(&store_runtime, config)` needs no `ActonAI`: it hears each deleted session and removes and tells as `TurnRecords` does. Let go of the conversation before you delete its session.
+- **Sessions kept in another runtime,** such as a desktop app's that outlives each engine, need a `RecordsRemover` there. `RecordsRemover::start(&store_runtime, config)` needs no `ActonAI`: it hears each deleted session and removes and tells as `TurnRecords` does. Let go of the conversation before you delete its session, and send `StopRuns` for each batch of runs of it that is still out: `RunsAgain` hears of the deletion only in its own runtime, and runs that go on for ten seconds after it are left behind.
 - **`ListRecords`** and **`ReadRecord`** read the records of any conversation in the folder, open or not.
 
 ## Making a test case of a turn

@@ -646,8 +646,10 @@ impl SettingsTool {
     }
 }
 
-/// Who [`SettingsTool::asker`] asks: an [`ActorHandle`], or a
-/// [`SupervisedChild`] for an actor that may be started again.
+/// An actor the library asks something: the one [`SettingsTool::asker`]
+/// names, or [`TurnOptions::add_from`](crate::conversation::TurnOptions::add_from).
+/// An [`ActorHandle`], or a [`SupervisedChild`] for an actor that may be
+/// started again.
 #[derive(Debug, Clone)]
 pub struct Asker(Reached);
 
@@ -661,7 +663,7 @@ enum Reached {
 
 impl Asker {
     /// The asker that runs now, or `None` while a supervised one is down.
-    fn current(&self) -> Option<ActorHandle> {
+    pub(crate) fn current(&self) -> Option<ActorHandle> {
         match &self.0 {
             Reached::Plain(asker) => Some(asker.clone()),
             Reached::Child(child) => child.status().handle().cloned(),
@@ -673,6 +675,12 @@ impl Asker {
 impl From<ActorHandle> for Asker {
     fn from(asker: ActorHandle) -> Self {
         Self(Reached::Plain(asker))
+    }
+}
+
+impl From<&ActorHandle> for Asker {
+    fn from(asker: &ActorHandle) -> Self {
+        asker.clone().into()
     }
 }
 

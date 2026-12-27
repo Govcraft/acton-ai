@@ -91,6 +91,7 @@ pub use context::{
 };
 // How a request shows a tool result that was replaced or shortened, for
 // what reads a request back.
+pub(crate) use context::is_request;
 #[cfg(test)]
 pub(crate) use context::shortened_result_notice;
 pub(crate) use context::OVERSIZED_TOOL_RESULT_PLACEHOLDER;

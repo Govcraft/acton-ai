@@ -113,6 +113,19 @@ pub const ANTHROPIC_API_HOST: &str = "api.anthropic.com";
 /// The host of OpenAI's own API.
 pub const OPENAI_API_HOST: &str = "api.openai.com";
 
+/// Whether `host` is OpenAI's own API: its main host or a regional one, such
+/// as `eu.api.openai.com`.
+///
+/// <https://developers.openai.com/api/docs/guides/data-residency> lists the
+/// regions.
+#[must_use]
+pub fn is_openai_host(host: &str) -> bool {
+    host == OPENAI_API_HOST
+        || host
+            .strip_suffix(OPENAI_API_HOST)
+            .is_some_and(|region| region.ends_with('.') && region.len() > 1)
+}
+
 /// Looks a hosted model up in the built-in table.
 ///
 /// `host` is the host of the endpoint the model is reached at, and only a
@@ -124,6 +137,12 @@ pub const OPENAI_API_HOST: &str = "api.openai.com";
 #[must_use]
 pub fn catalog_limits(host: &str, model: &str) -> Option<ModelLimits> {
     let host = host.trim().to_ascii_lowercase();
+    // A region serves the same models.
+    let host = if is_openai_host(&host) {
+        OPENAI_API_HOST
+    } else {
+        &host
+    };
     let rows = || {
         CATALOG
             .lines()
@@ -381,6 +400,8 @@ mod tests {
         assert_eq!(catalog_limits("localhost", "gpt-4o"), None);
         assert_eq!(catalog_limits("openrouter.ai", "gpt-4o"), None);
         assert_eq!(catalog_limits("API.OpenAI.com", "gpt-4o"), Some(known));
+        assert_eq!(catalog_limits("eu.api.openai.com", "gpt-4o"), Some(known));
+        assert_eq!(catalog_limits("notapi.openai.com", "gpt-4o"), None);
     }
 
     #[test]
