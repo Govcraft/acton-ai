@@ -650,6 +650,7 @@ impl Recording {
             Some(PersonSaid::Yes) => (Some(DecidedBy::Person), None),
             Some(PersonSaid::No { words }) => (Some(DecidedBy::Declined), words),
             Some(PersonSaid::Nothing) => (Some(DecidedBy::Unanswered), None),
+            Some(PersonSaid::NotAsked) => (Some(DecidedBy::Tool), None),
             None => (None, None),
         };
         self.tool_calls.push(ToolCallRecord {

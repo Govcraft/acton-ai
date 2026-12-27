@@ -103,6 +103,13 @@ const NO_MORE: &str = " Say no more about it.";
 /// What stands between [`DECLINED`] and the person's own words.
 const THEY_WROTE: &str = " They wrote: ";
 
+/// Stands in a result, and is false, when the tool itself stopped the
+/// proposal.
+const ASKED: &str = "asked";
+
+/// Holds, in a result, what the person wrote with their no.
+const WORDS: &str = "words";
+
 /// What a model is told when it proposes again what was just declined.
 pub(crate) const DECLINED_ALREADY: &str = "The person said no to this change a moment ago, so \
                                            they were not asked again. Nothing changed.";
@@ -123,7 +130,15 @@ const NOES_PER_SETTING: usize = 2;
 /// What the person said no to since they last spoke, by setting and the
 /// value they were shown.
 #[derive(Debug, Clone)]
-pub(crate) struct Noes<S>(Vec<(S, String)>);
+pub(crate) struct Noes<S>(Vec<(S, String, Closes)>);
+
+/// Whether a no counts toward closing its setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Closes {
+    Yes,
+    /// They wrote something with it, which may well ask for another value.
+    No,
+}
 
 impl<S> Default for Noes<S> {
     fn default() -> Self {
@@ -136,15 +151,16 @@ impl<S: Copy + PartialEq> Noes<S> {
     /// not. One value after another is one question after another, so two
     /// noes to a setting close it until the person has spoken.
     pub(crate) fn why_not(&self, setting: S, shown: &str) -> Option<&'static str> {
-        let noes = self.0.iter().filter(|(of, _)| *of == setting);
-        if noes.clone().any(|(_, value)| value == shown) {
+        let noes = self.0.iter().filter(|(of, ..)| *of == setting);
+        if noes.clone().any(|(_, value, _)| value == shown) {
             return Some(DECLINED_ALREADY);
         }
-        (noes.count() >= NOES_PER_SETTING).then_some(DECLINED_TWICE)
+        let bare = noes.filter(|(.., closes)| *closes == Closes::Yes);
+        (bare.count() >= NOES_PER_SETTING).then_some(DECLINED_TWICE)
     }
 
-    pub(crate) fn add(&mut self, setting: S, shown: String) {
-        self.0.push((setting, shown));
+    pub(crate) fn add(&mut self, setting: S, shown: String, closes: Closes) {
+        self.0.push((setting, shown, closes));
     }
 
     /// The person spoke: what they said no to may be asked again.
@@ -386,6 +402,9 @@ pub struct ProposalAnswered {
     /// What they wrote with a no, for the model to act on. It counts with
     /// [`ProposalAnswer::Declined`] alone.
     pub words: Option<String>,
+    /// Whether the front end adds the words to the turn itself. See
+    /// [`saying_next`](Self::saying_next).
+    pub words_go_next: bool,
 }
 
 impl ProposalAnswered {
@@ -396,6 +415,7 @@ impl ProposalAnswered {
             id,
             answer,
             words: None,
+            words_go_next: false,
         }
     }
 
@@ -406,6 +426,35 @@ impl ProposalAnswered {
         self.words = Some(words.into());
         self
     }
+
+    /// The same, for a front end that adds the words to the running turn as
+    /// the person's next message. A model acts on them there, and seldom
+    /// when it reads them in a tool's result.
+    ///
+    /// The tool's result leaves the words to that message. The asker gets
+    /// them back cleaned, in a [`SaidWithNo`], and before the call has its
+    /// result. So a turn begun with
+    /// [`TurnOptions::add_from`](crate::conversation::TurnOptions::add_from)
+    /// takes them in at its next pause.
+    #[must_use]
+    pub fn saying_next(self, words: impl Into<String>) -> Self {
+        Self {
+            words_go_next: true,
+            ..self.saying(words)
+        }
+    }
+}
+
+/// Sent to the asker: what the person wrote with their no, without the keys
+/// of any provider, to be the next message of the turn. It follows
+/// [`ProposalAnswered::saying_next`].
+#[acton_message]
+#[non_exhaustive]
+pub struct SaidWithNo {
+    /// The proposal they said no to.
+    pub id: ProposalId,
+    /// Their words.
+    pub words: String,
 }
 
 /// Sent to the asker when a proposal is no longer open: the turn that
@@ -1068,7 +1117,7 @@ impl ToolExecutorTrait for Executor {
                     )
                     .await
                     .map_err(|error| failed("the proposal could not be made", &error))?;
-                return Ok(json!({ "changed": outcome.changed, "answer": outcome.answer }));
+                return Ok(outcome.into_result());
             }
             let told = proposals
                 .ask_with_timeout(Read, READ_REPLY)
@@ -1093,10 +1142,15 @@ impl ToolExecutorTrait for Executor {
     }
 
     /// The person's no, which a live model took for a failure more often as
-    /// JSON than as plain words.
+    /// JSON than as plain words. What else a result holds for the record is
+    /// not the model's to read.
     fn in_words(&self, result: &Value) -> Option<String> {
         let answer = result.get("answer")?.as_str()?;
-        answer.starts_with(DECLINED).then(|| answer.to_string())
+        if answer.starts_with(DECLINED) {
+            return Some(answer.to_string());
+        }
+        result.get(ASKED)?;
+        Some(json!({ "changed": result.get("changed"), "answer": answer }).to_string())
     }
 }
 
@@ -1115,8 +1169,11 @@ fn said_in(result: &Value) -> Option<PersonSaid> {
     if [DECLINED_ALREADY, DECLINED_TWICE].contains(&answer) {
         return Some(PersonSaid::No { words: None });
     }
-    let words = answer.strip_prefix(DECLINED)?.strip_prefix(THEY_WROTE);
-    Some(PersonSaid::No {
+    if result.get(ASKED) == Some(&Value::Bool(false)) {
+        return Some(PersonSaid::NotAsked);
+    }
+    let words = result.get(WORDS).and_then(Value::as_str);
+    answer.starts_with(DECLINED).then(|| PersonSaid::No {
         words: words.map(ToString::to_string),
     })
 }
@@ -1160,6 +1217,10 @@ impl Request for Propose {
 struct Proposed {
     changed: bool,
     answer: String,
+    /// False when the tool itself stopped the proposal.
+    asked: bool,
+    /// What the person wrote with their no.
+    words: Option<String>,
 }
 
 impl Proposed {
@@ -1167,15 +1228,48 @@ impl Proposed {
         Self {
             changed: false,
             answer: answer.into(),
+            asked: true,
+            words: None,
         }
     }
 
-    /// The person said no, and maybe wrote why.
-    fn declined(words: Option<String>) -> Self {
-        Self::unchanged(words.map_or_else(
-            || format!("{DECLINED}{NO_MORE}"),
-            |words| format!("{DECLINED}{THEY_WROTE}{words}"),
-        ))
+    /// A rule of the tool's own stopped it, and the person never saw it.
+    fn stopped(why: impl Into<String>) -> Self {
+        Self {
+            asked: false,
+            ..Self::unchanged(why)
+        }
+    }
+
+    /// The person said no.
+    fn declined() -> Self {
+        Self::unchanged(format!("{DECLINED}{NO_MORE}"))
+    }
+
+    /// The person said no and wrote `words`. With `they_follow` the model
+    /// reads those in a message of theirs.
+    fn declined_with(words: String, they_follow: bool) -> Self {
+        let declined = if they_follow {
+            Self::declined()
+        } else {
+            Self::unchanged(format!("{DECLINED}{THEY_WROTE}{words}"))
+        };
+        Self {
+            words: Some(words),
+            ..declined
+        }
+    }
+
+    /// The tool's result.
+    fn into_result(self) -> Value {
+        let mut result = json!({ "changed": self.changed, "answer": self.answer });
+        if !self.asked {
+            result[ASKED] = Value::Bool(false);
+        }
+        if let Some(words) = self.words {
+            result[WORDS] = Value::String(words);
+        }
+        result
     }
 }
 
@@ -1678,7 +1772,7 @@ fn handlers(builder: &mut ManagedActor<Idle, SettingProposals>) {
             None
         };
         let (Some(keeper), None) = (actor.model.keeper.clone(), &refusal) else {
-            let answer = Proposed::unchanged(refusal.unwrap_or_else(|| NOBODY_TO_ASK.to_string()));
+            let answer = Proposed::stopped(refusal.unwrap_or_else(|| NOBODY_TO_ASK.to_string()));
             return Reply::pending(async move {
                 taken_down.await;
                 reply.send(answer).await;
@@ -1741,19 +1835,19 @@ fn handlers(builder: &mut ManagedActor<Idle, SettingProposals>) {
             // Withdrawn, answered before, or never asked: nothing changes.
             return Reply::ready();
         };
-        let Stage::Asking(judged, _) = open.stage.clone() else {
+        let Stage::Asking(judged, asker) = open.stage.clone() else {
             return Reply::ready();
         };
         match answered.answer {
             ProposalAnswer::Declined => {
-                actor
-                    .model
-                    .declined
-                    .add(judged.setting, judged.shown.clone());
                 let words = answered.words.filter(|words| !words.trim().is_empty());
+                let closes = words.as_ref().map_or(Closes::Yes, |_| Closes::No);
+                let declined = &mut actor.model.declined;
+                declined.add(judged.setting, judged.shown.clone(), closes);
                 let Some(words) = words else {
-                    return close(actor, Proposed::declined(None));
+                    return close(actor, Proposed::declined());
                 };
+                let next = answered.words_go_next.then(|| envelope_to(actor, &asker));
                 let Some(open) = actor.model.open.take() else {
                     return Reply::ready();
                 };
@@ -1762,8 +1856,20 @@ fn handlers(builder: &mut ManagedActor<Idle, SettingProposals>) {
                 // already. The stop waits until the call is answered.
                 let secrets = actor.model.secrets.clone();
                 actor.handle().tracker().spawn(async move {
-                    let words = said(&words, &secrets.now().await);
-                    open.reply.send(Proposed::declined(words)).await;
+                    let Some(words) = said(&words, &secrets.now().await) else {
+                        open.reply.send(Proposed::declined()).await;
+                        return;
+                    };
+                    let mut they_follow = false;
+                    if let Some(next) = next {
+                        let id = open.id.clone();
+                        let words = words.clone();
+                        // Ahead of the result, so that the turn finds it. One
+                        // the asker can't take stays in the result.
+                        they_follow = next.try_send(SaidWithNo { id, words }).await.is_ok();
+                    }
+                    let declined = Proposed::declined_with(words, they_follow);
+                    open.reply.send(declined).await;
                 });
                 Reply::ready()
             }
@@ -1955,6 +2061,8 @@ fn agreed(judged: &Judged, saved: bool) -> Proposed {
     };
     Proposed {
         changed: true,
+        asked: true,
+        words: None,
         answer: format!(
             "The person agreed. The {} is now {} (it was {}), {kept}. It counts from their \
              next message.",
@@ -1973,15 +2081,15 @@ fn listed(actor: &mut Proposals, list: &SettingsList) -> Step {
         Stage::Judging => {
             let judged = match actor.model.judge(list, &open.named, &open.value) {
                 Ok(judged) => judged,
-                Err(Unjudged::Say(why)) => return close(actor, Proposed::unchanged(why)),
+                Err(Unjudged::Say(why)) => return close(actor, Proposed::stopped(why)),
                 Err(Unjudged::ThePersons(key)) => {
                     let why = actor.model.for_the_person(&open.named, &open.value, key);
-                    return close(actor, Proposed::unchanged(why));
+                    return close(actor, Proposed::stopped(why));
                 }
             };
             let reason = match reason_in_full(&open.reason) {
                 Ok(reason) => reason,
-                Err(why) => return close(actor, Proposed::unchanged(why)),
+                Err(why) => return close(actor, Proposed::stopped(why)),
             };
             let Some(asker) = actor.model.asker.as_ref().and_then(Asker::current) else {
                 return close(actor, Proposed::unchanged(NOBODY_TO_ASK));
@@ -2197,7 +2305,7 @@ mod tests {
         let long = "x".repeat(REASON_MAX_CHARS);
         assert_eq!(
             propose(&long).await.unwrap()["answer"],
-            Proposed::declined(None).answer
+            Proposed::declined().answer
         );
         assert_eq!(hears.recv().await.unwrap(), long);
 
@@ -2260,7 +2368,7 @@ mod tests {
             .await;
         assert_eq!(
             second.await.unwrap().unwrap()["answer"],
-            Proposed::declined(None).answer
+            Proposed::declined().answer
         );
 
         tool.stop().await;

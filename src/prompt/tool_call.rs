@@ -1416,7 +1416,7 @@ impl ToolStep {
             _ => None,
         };
         let decision = match said {
-            Some(PersonSaid::No { .. } | PersonSaid::Nothing) => {
+            Some(PersonSaid::No { .. } | PersonSaid::Nothing | PersonSaid::NotAsked) => {
                 crate::record::ToolDecision::Refused
             }
             Some(PersonSaid::Yes) | None => crate::record::ToolDecision::Approved,

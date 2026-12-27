@@ -208,6 +208,9 @@ pub enum PersonSaid {
     /// Nothing: the question was taken back before they answered, or there
     /// was nobody to ask.
     Nothing,
+    /// Nothing either: the tool stopped the question itself, by a rule of
+    /// its own, and they never saw it.
+    NotAsked,
 }
 
 /// What a tool call may change on the person's disk.

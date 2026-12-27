@@ -13,7 +13,7 @@ mod mock_llm;
 use acton_ai::approval::desk::DecidedBy;
 use acton_ai::config::tool::{
     ConversationOn, PersonSpoke, Proposable, ProposalAnswer, ProposalAnswered, ProposalWithdrawn,
-    ProposeSetting, SettingsTool, StartedSettingsTool,
+    ProposeSetting, SaidWithNo, SettingsTool, StartedSettingsTool,
 };
 use acton_ai::config::{Caller, ChangeSettings, KeepSetting, SettingChange, SettingsOutcome};
 use acton_ai::prelude::*;
@@ -30,6 +30,7 @@ use tokio::sync::mpsc;
 struct Card {
     asked: Option<mpsc::UnboundedSender<ProposeSetting>>,
     withdrawn: Option<mpsc::UnboundedSender<ProposalWithdrawn>>,
+    next: Option<mpsc::UnboundedSender<SaidWithNo>>,
 }
 
 struct Desk {
@@ -38,6 +39,7 @@ struct Desk {
     card: ActorHandle,
     asked: mpsc::UnboundedReceiver<ProposeSetting>,
     withdrawn: mpsc::UnboundedReceiver<ProposalWithdrawn>,
+    next: mpsc::UnboundedReceiver<SaidWithNo>,
     file: tempfile::TempDir,
 }
 
@@ -87,10 +89,12 @@ async fn desk_on(config: &str, with: impl FnOnce(SettingsTool) -> SettingsTool) 
         .expect("launch");
     let (asked, hears_asked) = mpsc::unbounded_channel();
     let (withdrawn, hears_withdrawn) = mpsc::unbounded_channel();
+    let (next, hears_next) = mpsc::unbounded_channel();
     let mut runtime = ai.runtime().clone();
     let mut card = runtime.new_actor::<Card>();
     card.model.asked = Some(asked);
     card.model.withdrawn = Some(withdrawn);
+    card.model.next = Some(next);
     card.mutate_on_sync::<ProposeSetting>(|actor, ctx| {
         if let Some(asked) = &actor.model.asked {
             let _ = asked.send(ctx.message().clone());
@@ -99,6 +103,11 @@ async fn desk_on(config: &str, with: impl FnOnce(SettingsTool) -> SettingsTool) 
     card.mutate_on_sync::<ProposalWithdrawn>(|actor, ctx| {
         if let Some(withdrawn) = &actor.model.withdrawn {
             let _ = withdrawn.send(ctx.message().clone());
+        }
+    });
+    card.mutate_on_sync::<SaidWithNo>(|actor, ctx| {
+        if let Some(next) = &actor.model.next {
+            let _ = next.send(ctx.message().clone());
         }
     });
     let card = card.start().await;
@@ -111,6 +120,7 @@ async fn desk_on(config: &str, with: impl FnOnce(SettingsTool) -> SettingsTool) 
         card,
         asked: hears_asked,
         withdrawn: hears_withdrawn,
+        next: hears_next,
         file,
     }
 }
@@ -457,6 +467,26 @@ async fn a_conversations_model_proposes_and_a_cancelled_turn_takes_its_question_
     desk.close().await;
 }
 
+/// A front end that adds the words to the turn itself gets them back before
+/// the call has its answer, without the keys in them.
+#[tokio::test]
+async fn words_for_the_next_message_come_back_cleaned() {
+    let mut desk = desk().await;
+    let call = desk.propose("temperature", "0.2");
+    let question = desk.question().await;
+    let no = ProposalAnswered::new(question.id.clone(), ProposalAnswer::Declined)
+        .saying_next("not with sk-not-to-be-told");
+    desk.tool.proposals().send(no).await;
+
+    let result = call.await.unwrap();
+    let next = desk.next.try_recv().expect("it came before the result");
+    assert_eq!(next.id, question.id);
+    assert_eq!(next.words, "not with [redacted]");
+    assert!(!said(&result).1.contains("not with"), "{result}");
+    assert_eq!(result["words"], next.words);
+    desk.close().await;
+}
+
 /// A record of the turn says what the person answered, and not that the
 /// tool was allowed to ask. A call that asked nobody stays as it was.
 #[tokio::test]
@@ -469,10 +499,18 @@ async fn the_record_of_a_turn_holds_the_persons_answer() {
         )
     };
     let server = MockServer::start(vec![
+        // Nobody knows whether this makes the model quicker, so the tool stops
+        // it.
+        Round::tool_call(
+            "stopped",
+            "acton_settings",
+            json!({"propose": {"setting": "effort", "value": "low", "reason": "quicker"}}),
+        ),
         proposal("no", 0.2),
         proposal("asked_nobody", 0.2),
         proposal("no_again", 0.3),
         proposal("no_twice", 0.5),
+        proposal("closed", 0.6),
         Round::tool_call("read", "acton_settings", json!({})),
         Round::text("As you like."),
         proposal("yes", 0.4),
@@ -494,8 +532,11 @@ async fn the_record_of_a_turn_holds_the_persons_answer() {
     let question = desk.question().await;
     let no = ProposalAnswered::new(question.id, ProposalAnswer::Declined).saying("I like it so");
     desk.tool.proposals().send(no).await;
-    let question = desk.question().await;
-    desk.answer(&question, ProposalAnswer::Declined).await;
+    // Two noes without a word close the setting. The first had words.
+    for _ in 0..2 {
+        let question = desk.question().await;
+        desk.answer(&question, ProposalAnswer::Declined).await;
+    }
     turn.await.unwrap().expect("answered");
 
     let (asking, options) = (conversation.clone(), TurnOptions::new().record(&recorder));
@@ -508,7 +549,7 @@ async fn the_record_of_a_turn_holds_the_persons_answer() {
 
     // The no reaches the model as plain words, theirs last.
     let requests = server.requests();
-    let messages = requests[1]["messages"].as_array().expect("messages");
+    let messages = requests[2]["messages"].as_array().expect("messages");
     let told = messages.last().expect("the result")["content"].as_str();
     let told = told.expect("text");
     assert!(told.starts_with("The person said no to this"), "{told}");
@@ -519,13 +560,13 @@ async fn the_record_of_a_turn_holds_the_persons_answer() {
 
     let record = recorder.snapshot().await.expect("a record");
     // The record has the tool's own result, and what the model read.
-    let declined = &record.tool_calls[0];
+    let declined = &record.tool_calls[1];
     let ToolResult::Ok(result) = &declined.result else {
         panic!("{:?}", declined.result);
     };
     assert_eq!(said(result), (false, told));
     assert_eq!(declined.in_words.as_deref(), Some(told));
-    assert_eq!(record.tool_calls[4].in_words, None);
+    assert_eq!(record.tool_calls[6].in_words, None);
     let calls = record.tool_calls.iter();
     let held: Vec<_> = calls
         .map(|call| {
@@ -538,11 +579,13 @@ async fn the_record_of_a_turn_holds_the_persons_answer() {
     assert_eq!(
         held,
         [
+            (not, Some(DecidedBy::Tool), None),
             (not, no, Some("I like it so")),
             // The same value again, which is not put to them: their no stands.
             (not, no, None),
             (not, no, None),
-            // Nor is a third value after two they said no to.
+            (not, no, None),
+            // Nor is another value after two they said no to.
             (not, no, None),
             // Only looked.
             (ran, None, None),

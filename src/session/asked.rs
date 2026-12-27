@@ -16,13 +16,14 @@
 
 use super::chat::{self, apply, Chat, ChatSession, Doing, Setup};
 use super::choices;
+use super::row::RowId;
 use super::rules::Event;
 use crate::approval::desk::{
     Answer, Answered, CallAnswered, Guard, GuardChanged, Question as CallQuestion,
 };
 use crate::config::tool::{
     AskThrough, ProposalAnswer, ProposalAnswered, ProposalStillOpen, ProposalWithdrawn,
-    ProposeSetting,
+    ProposeSetting, SaidWithNo,
 };
 use crate::config::KeepSetting;
 use crate::policy::ToolInvocation;
@@ -347,6 +348,12 @@ pub(super) fn handlers(chat: &mut ManagedActor<Idle, ChatSession>) {
         actor.model.asking_person.proposals.remove(&id);
         apply(actor, |_| Event::SettingLetGo { id }).0.all()
     });
+    // Before the call has its answer, so the turn finds it at its next pause.
+    chat.mutate_on::<SaidWithNo>(|actor, ctx| {
+        let words = Arc::from(ctx.message().words.as_str());
+        let row = RowId::new();
+        apply(actor, |_| Event::SaidWithNo { row, words }).0.all()
+    });
     chat.act_on::<ProposalStillOpen>(|_, _| Reply::ready());
     chat.mutate_on::<AnswerSetting>(|actor, ctx| {
         let AnswerSetting { id, answer, words } = ctx.message().clone();
@@ -438,7 +445,7 @@ pub(super) fn answer_setting(
     };
     let answered = ProposalAnswered::new(proposal.id.clone(), answer);
     let answered = match words {
-        Some(words) => answered.saying(words),
+        Some(words) => answered.saying_next(words),
         None => answered,
     };
     let asking = &mut actor.model.asking_person;
