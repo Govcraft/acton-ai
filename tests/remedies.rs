@@ -50,6 +50,31 @@ async fn remedies(config: fn(&str) -> ProviderConfig, status: u16, body: &str) -
     error.remedies()
 }
 
+/// A model that joined while running is reached with its provider's key, so
+/// the key to add is that provider's.
+#[tokio::test]
+async fn an_added_models_refused_key_names_its_provider() {
+    let refused =
+        r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#;
+    let address = refusing(401, refused).await;
+    let ai = ActonAI::builder()
+        .app_name("remedies-added")
+        .provider_named("main", anthropic(&address))
+        .launch()
+        .await
+        .expect("the runtime starts");
+    let added = ai.add_model("main", "model-two").await.expect("it joins");
+    assert_eq!(added.name, "main/model-two");
+    let error = ai
+        .prompt("hello")
+        .provider(&added.name)
+        .collect()
+        .await
+        .expect_err("the request is refused");
+    assert_eq!(error.remedies(), [add_key()], "{error}");
+    ai.shutdown().await.expect("the runtime stops");
+}
+
 fn openai(address: &str) -> ProviderConfig {
     ProviderConfig::openai(KEY)
         .with_api(OpenAiApi::ChatCompletions)

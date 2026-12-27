@@ -432,3 +432,73 @@ async fn a_model_with_nothing_of_its_own_can_be_saved() {
     assert_eq!(ai.provider_model("claude/opus").as_deref(), Some("opus"));
     ai.shutdown().await.expect("clean shutdown");
 }
+
+/// Passes on what the configuration keeper says about its file.
+#[acton_actor]
+struct AtTheFile {
+    heard: Option<mpsc::UnboundedSender<acton_ai::config::ConfigReloaded>>,
+}
+
+/// The file changes from outside and still says nothing of the model. It
+/// stays, is still held to its provider's cap, and takes what changed for
+/// its provider.
+#[tokio::test]
+async fn an_added_model_stays_when_the_file_is_edited_from_outside() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let file = dir.path().join("acton-ai.toml");
+    let server = MockServer::start(vec![
+        Round::text("one").with_usage(300, 100),
+        Round::text("two").with_usage(300, 100),
+    ])
+    .await;
+    let text = format!(
+        "{}temperature = 0.7\n[budget]\n[budget.provider_tokens]\nclaude = 5000\n",
+        provider_toml("claude", &server, "sonnet"),
+    );
+    std::fs::write(&file, &text).expect("written");
+    let ai = ActonAI::builder()
+        .app_name("adding-reload")
+        .from_config_file(&file)
+        .expect("the config must apply")
+        .launch()
+        .await
+        .expect("launch");
+    ai.add_model("claude", "opus").await.expect("it is added");
+
+    let (heard, mut hears) = mpsc::unbounded_channel();
+    let mut runtime = ai.runtime().clone();
+    let mut listener = runtime.new_actor::<AtTheFile>();
+    listener.model.heard = Some(heard);
+    listener.mutate_on_sync::<acton_ai::config::ConfigReloaded>(|actor, envelope| {
+        if let Some(heard) = &actor.model.heard {
+            let _ = heard.send(envelope.message().clone());
+        }
+    });
+    listener
+        .handle()
+        .subscribe::<acton_ai::config::ConfigReloaded>()
+        .await;
+    let listener = listener.start().await;
+
+    let ask = || ai.prompt("hello").provider("claude/opus").collect();
+    ask().await.expect("it answers");
+    let edited = text.replace("0.7", "0.2").replace("5000", "700");
+    std::fs::write(&file, edited).expect("written");
+    let told = hears.recv().await.expect("the file is followed");
+    assert_eq!(told.taken.len(), 2, "{told:?}");
+    flush_broadcasts(&ai).await;
+
+    assert!(ai.has_provider("claude/opus"));
+    let listed = ai.list_settings().await.expect("the list");
+    let row = ["providers", "claude", "models", "opus", "temperature"];
+    assert!(listed.entries.iter().any(|entry| entry.key == row));
+    ask().await.expect("400 of 700 are used");
+    let sent = &server.requests()[1]["temperature"];
+    assert!((sent.as_f64().expect("one") - 0.2).abs() < 1e-6, "{sent}");
+    flush_broadcasts(&ai).await;
+    let error = ask().await.expect_err("800 of 700");
+    assert!(error.is_budget_exceeded(), "{error}");
+
+    listener.stop().await.expect("the listener stops");
+    ai.shutdown().await.expect("clean shutdown");
+}

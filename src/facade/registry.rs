@@ -22,7 +22,7 @@ use crate::accounting::actor::{CountModel, ModelCounted};
 use crate::config::keeper::{ModelSettings, ModelSettingsAre, ModelTaken};
 use crate::config::redact::Unprinted;
 use crate::config::{model_name, Caller, ModelFileConfig};
-use crate::llm::{LLMProvider, ProviderConfig, ReasoningEffort};
+use crate::llm::{InitLLMProvider, LLMProvider, ProviderConfig, ReasoningEffort};
 use crate::providers::{check_effort, ProviderFacts};
 use acton_reactive::prelude::*;
 use std::collections::{BTreeMap, HashMap};
@@ -488,32 +488,25 @@ fn start(actor: &mut ManagedActor<Started, ProviderRegistry>, name: String) -> D
     let Some(mut runtime) = actor.model.runtime.clone() else {
         return Reply::ready();
     };
-    let Some(config) = actor
-        .model
-        .coming
-        .get(&name)
-        .and_then(|coming| Some(coming.made.as_ref()?.config.0.clone()))
-    else {
+    let Some((entry, config)) = actor.model.coming.get(&name).and_then(|coming| {
+        let made = coming.made.as_ref()?;
+        Some((coming.entry.clone(), made.config.0.clone()))
+    }) else {
         return Reply::ready();
     };
+    // What a person can do about a failure is said of the entry: the key
+    // and the sign-in are kept there.
+    let init = InitLLMProvider::new(name.clone(), config.clone()).with_service(entry);
     #[cfg(any(feature = "tls-ring", feature = "fips"))]
-    let client = match (&actor.model.chatgpt, config.provider_type.is_chatgpt_plan()) {
+    let init = match (&actor.model.chatgpt, config.provider_type.is_chatgpt_plan()) {
         (Some(service), true) => match service.client(&config) {
-            Ok(client) => Some(Arc::new(client)),
+            Ok(client) => init.with_client(Arc::new(client)),
             Err(error) => return refuse(actor, &name, format!("It can't be reached: {error}.")),
         },
-        _ => None,
+        _ => init,
     };
     Reply::pending(async move {
-        #[cfg(any(feature = "tls-ring", feature = "fips"))]
-        let handle = match client {
-            Some(client) => {
-                LLMProvider::spawn_with_client(&mut runtime, name.clone(), config, client).await
-            }
-            None => LLMProvider::spawn(&mut runtime, name.clone(), config).await,
-        };
-        #[cfg(not(any(feature = "tls-ring", feature = "fips")))]
-        let handle = LLMProvider::spawn(&mut runtime, name.clone(), config).await;
+        let handle = LLMProvider::spawn_as(&mut runtime, init).await;
         me.send(ActorStarted { name, handle }).await;
     })
 }

@@ -860,6 +860,37 @@ async fn a_plan_model_added_while_running_counts_under_the_sign_ins_cap() {
     rig.stop().await;
 }
 
+/// An added model of the plan needs the sign-in of its provider, by that
+/// provider's name.
+#[tokio::test]
+async fn an_added_plan_model_without_a_sign_in_names_its_provider() {
+    let mut rig = Rig::start().await;
+    let chatgpt = signed_in(&mut rig).await;
+    let ai = acton_ai::prelude::ActonAI::builder()
+        .app_name("acton-ai-tests")
+        .provider_named("plan", ProviderConfig::chatgpt_plan("gpt-stand-in"))
+        .chatgpt_service(chatgpt.clone())
+        .launch()
+        .await
+        .expect("launch");
+    ai.add_model("plan", "gpt-other").await.expect("it joins");
+    chatgpt.sign_out().await.expect("signed out");
+    let error = ai
+        .prompt("Hello")
+        .provider("plan/gpt-other")
+        .collect()
+        .await
+        .expect_err("nobody is signed in");
+    let provider = "plan".to_string();
+    assert_eq!(
+        error.remedies(),
+        [acton_ai::prelude::Remedy::SignIn { provider }],
+        "{error}"
+    );
+    ai.shutdown().await.unwrap();
+    rig.stop().await;
+}
+
 #[tokio::test]
 async fn the_file_tools_refuse_the_sign_in_inside_their_workspace() {
     let mut rig = Rig::start().await;

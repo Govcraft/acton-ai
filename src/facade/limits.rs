@@ -497,6 +497,7 @@ impl LimitsKeeper {
         self.per_provider.remove(name);
         self.current.windows.remove(name);
         self.current.sampling.remove(name);
+        self.current.pricing.remove(name);
     }
 
     fn settings(&self) -> WindowSettings<'_> {
