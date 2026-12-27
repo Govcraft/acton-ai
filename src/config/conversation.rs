@@ -133,6 +133,8 @@ pub enum NotChosen {
     NotListed,
     /// The configuration did not say in time what the setting takes.
     NoAnswer,
+    /// The chat has closed. What it keeps stays as it is.
+    Closed,
 }
 
 impl fmt::Display for NotChosen {
@@ -144,6 +146,7 @@ impl fmt::Display for NotChosen {
                 f.write_str("the provider this conversation is on is not in the configuration")
             }
             Self::NoAnswer => f.write_str("the configuration did not answer"),
+            Self::Closed => f.write_str("the chat has closed"),
         }
     }
 }

@@ -462,6 +462,22 @@ async fn a_store_that_is_gone_does_not_end_the_chat() {
 }
 
 #[tokio::test]
+async fn whoever_closes_a_chat_finds_it_closed_and_free_to_open() {
+    let place = Place::new(Vec::new()).await;
+    for _ in 0..20 {
+        let session = place.open().await;
+        let closers = [(); 3].map(|()| async {
+            close(&session).await;
+            // Its actor may still run for a moment, and nobody is given it.
+            assert!(session.handle().is_none());
+            assert!(session.running().await.is_none());
+        });
+        futures::future::join_all(closers).await;
+    }
+    close(&place.open().await).await;
+}
+
+#[tokio::test]
 async fn everybody_who_opens_a_chat_gets_the_session_that_runs() {
     let place = Place::new(vec![Round::text("First.")]).await;
     let session = place.open().await;

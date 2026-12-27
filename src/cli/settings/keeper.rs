@@ -1205,11 +1205,7 @@ fn finish(
         let me = actor.handle().clone();
         return async move {
             let Some(running) = chat.running().await else {
-                let closed = NotChosen::Fixed {
-                    setting: "chat",
-                    why: "the chat has closed".to_string(),
-                };
-                me.send(ChoiceMade::Refused(closed)).await;
+                me.send(ChoiceMade::Refused(NotChosen::Closed)).await;
                 return;
             };
             let request = me.create_envelope(Some(running.reply_address()));
