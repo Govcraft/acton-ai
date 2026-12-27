@@ -1,0 +1,530 @@
+//! The chats that are open in a runtime, each run by a
+//! [`ChatSession`] of its own.
+//!
+//! ```rust,ignore
+//! let sessions = Sessions::start(&ai).await;
+//!
+//! let opened = OpenChat::named("main").or_create().ask(&store).await?;
+//! let conversation = opened.conversation(&ai).build().await;
+//! let session = OpenSession::new(&ai, &conversation)
+//!     .saved_as(&opened, &store)
+//!     .with_rows(opened.rows(&store).await?)
+//!     .with_commands(ShellOptions::new().dir(&workspace))
+//!     .ask(&sessions)
+//!     .await?;
+//!
+//! let mut view = session.watch();
+//! if let Some(chat) = session.running().await {
+//!     chat.ask(Submit::new(Question::new("What is in here?"))).await?;
+//! }
+//! while view.changed().await.is_ok() {
+//!     draw(&view.borrow_and_update());
+//! }
+//! ```
+//!
+//! A second front end asks for the same chat with [`FindSession`] and gets
+//! the session that runs.
+
+use super::chat::{configure, Carried, ChatSession, Close, Setup};
+use super::ledger::{Ledger, Place};
+use super::open::OpenedChat;
+use super::row::{Row, RowId};
+use super::turn::Saved;
+use super::view::View;
+use crate::conversation::Conversation;
+use crate::facade::ActonAI;
+use crate::input::MessageQueue;
+use crate::prompt::BackgroundTurn;
+use crate::shell::{Shell, ShellOptions};
+use crate::types::ConversationId;
+use acton_reactive::prelude::*;
+use runtime::sync::watch;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How long a session gets to say that it has closed, over the time it may
+/// take to do so.
+const ANSWERING: Duration = Duration::from_secs(5);
+
+/// Supervises the open chats of a runtime. See the
+/// [module documentation](self).
+#[acton_actor]
+pub struct Sessions {
+    started: usize,
+    open: HashMap<ConversationId, Session>,
+    /// The sessions that are being let go of, by their number. The same chat
+    /// can be open again meanwhile, and closing again.
+    leaving: HashMap<usize, BackgroundTurn>,
+}
+
+/// A chat that is open.
+///
+/// It is the same chat for everybody who holds one. Dropping it closes
+/// nothing: [`close`](Self::close) does.
+#[derive(Clone, Debug)]
+pub struct Session {
+    /// Which of the sessions there were it is. A chat that is opened again
+    /// has another.
+    number: usize,
+    conversation: ConversationId,
+    name: Option<String>,
+    chat: SupervisedChild,
+    view: watch::Receiver<View>,
+    shell: Option<ActorHandle>,
+}
+
+impl Session {
+    /// The conversation. Of a saved chat it is the ID in the store, each
+    /// time it is opened.
+    #[must_use]
+    pub const fn conversation(&self) -> &ConversationId {
+        &self.conversation
+    }
+
+    /// The name it is saved under. `None` when it is not saved.
+    #[must_use]
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// Where to send what the person does. Ask for it each time: the actor
+    /// that runs the chat is another one after it had to start again, and
+    /// this waits while it does. `None` once the chat is closed.
+    pub async fn running(&self) -> Option<ActorHandle> {
+        self.chat.clone().wait_running().await.ok()
+    }
+
+    /// The same without waiting. `None` also for the moment in which the
+    /// chat's actor starts again.
+    #[must_use]
+    pub fn handle(&self) -> Option<ActorHandle> {
+        self.chat.current()
+    }
+
+    /// The chat at this moment.
+    #[must_use]
+    pub fn view(&self) -> View {
+        self.view.borrow().clone()
+    }
+
+    /// Closes the chat: stops what runs, saves what is not saved, and lets go
+    /// of it, within `limit`. Gives the chat as it was left, in which
+    /// [`View::unsaved`] names what the store does not have.
+    ///
+    /// Anybody who holds the session can do this, and any number of them at
+    /// the same time.
+    pub async fn close(&self, limit: Duration) -> View {
+        if let Some(chat) = self.running().await {
+            let closed = chat
+                .ask_with_timeout(Close::within(limit), limit + ANSWERING)
+                .await;
+            match closed {
+                Ok(closed) => return closed.view,
+                // Somebody else closed it a moment before.
+                Err(error) => tracing::debug!(%error, "a session had closed already"),
+            }
+        }
+        self.view()
+    }
+
+    /// The chat at this moment and each time it changes. A reader that is
+    /// slower than the chat misses steps between, and never the last.
+    #[must_use]
+    pub fn watch(&self) -> watch::Receiver<View> {
+        self.view.clone()
+    }
+}
+
+/// Opens a chat as a session.
+///
+/// The chat was found, claimed and read by
+/// [`OpenChat`](super::open::OpenChat), and its
+/// [`Conversation`] was built by whoever knows its system prompt and tools.
+/// From here on both belong to the session: nobody else sends to that
+/// conversation.
+#[derive(Clone, Debug)]
+pub struct OpenSession {
+    ai: ActonAI,
+    conversation: Conversation,
+    rows: Arc<[Row]>,
+    queue: MessageQueue<RowId>,
+    saved: Option<(OpenedChat, ActorHandle)>,
+    commands: Option<ShellOptions>,
+}
+
+impl OpenSession {
+    /// A chat that is not saved, with nothing in it to draw, whose person
+    /// can run no commands.
+    #[must_use]
+    pub fn new(ai: &ActonAI, conversation: &Conversation) -> Self {
+        Self {
+            ai: ai.clone(),
+            conversation: conversation.clone(),
+            rows: Arc::default(),
+            queue: MessageQueue::default(),
+            saved: None,
+            commands: None,
+        }
+    }
+
+    /// Saves the chat in `store`, where it was opened. The session lets go
+    /// of the store's claim when it closes.
+    #[must_use]
+    pub fn saved_as(mut self, opened: &OpenedChat, store: &ActorHandle) -> Self {
+        self.saved = Some((opened.clone(), store.clone()));
+        self
+    }
+
+    /// What was said before, to draw: everything the store holds of the
+    /// chat, as [`OpenedChat::rows`] gives it. The notes of later turns
+    /// count on from its questions, so a chat that is saved needs it.
+    #[must_use]
+    pub fn with_rows(mut self, rows: Arc<[Row]>) -> Self {
+        self.rows = rows;
+        self
+    }
+
+    /// Messages that wait from before, as when a chat goes on behind another
+    /// runtime. They go with [`Resume`](super::chat::Resume).
+    #[must_use]
+    pub fn with_queue(mut self, queue: MessageQueue<RowId>) -> Self {
+        self.queue = queue;
+        self
+    }
+
+    /// Lets the person run commands of their own, with
+    /// [`MARK`](crate::shell::MARK) before them. They run as the person,
+    /// outside the sandbox and without approval, so this is only for a front
+    /// end where a person types.
+    #[must_use]
+    pub fn with_commands(mut self, options: ShellOptions) -> Self {
+        self.commands = Some(options);
+        self
+    }
+
+    /// Opens it under `sessions`. A conversation that has a session already
+    /// keeps that one, and this gives it back.
+    ///
+    /// # Errors
+    ///
+    /// When the chat is saved under another ID than the conversation has,
+    /// when `sessions` does not answer, or when the session did not start.
+    pub async fn ask(self, sessions: &ActorHandle) -> Result<Session, SessionError> {
+        let conversation = self.conversation.id().clone();
+        if let Some((opened, _)) = &self.saved {
+            let saved = &opened.session.conversation_id;
+            if *saved != conversation {
+                return Err(SessionError::AnotherConversation {
+                    saved: Box::new(saved.clone()),
+                    given: Box::new(conversation),
+                });
+            }
+        }
+        let found = sessions
+            .ask(FindSession::of(conversation.clone()))
+            .await
+            .map_err(SessionError::no_answer)?;
+        if let Some(session) = found.session {
+            return Ok(session);
+        }
+        let mut runtime = self.ai.runtime().clone();
+        let shell = match self.commands {
+            Some(options) => Some(Shell::start(&mut runtime, options).await),
+            None => None,
+        };
+        let (saved, place) = match self.saved {
+            Some((opened, store)) => (
+                opened.saved(),
+                Some(Place {
+                    store,
+                    session: opened.session.name,
+                    conversation: opened.session.conversation_id,
+                    secrets: self.ai.secret_source(),
+                }),
+            ),
+            None => (Saved::all_of(&self.conversation.history()), None),
+        };
+        let carried = watch::Sender::new(Carried::new(Ledger::new(saved, &self.rows)));
+        let setup = Setup {
+            ai: self.ai,
+            conversation: self.conversation,
+            shell,
+            place,
+            sessions: sessions.clone(),
+            carried,
+            view: watch::Sender::new(View {
+                rows: self.rows,
+                queue: self.queue,
+                ..View::default()
+            }),
+        };
+        let started = sessions
+            .ask(StartSession(Arc::new(setup)))
+            .await
+            .map_err(SessionError::no_answer)?;
+        let mut session = started.session.map_err(SessionError::not_started)?;
+        session
+            .chat
+            .wait_running()
+            .await
+            .map_err(SessionError::not_started)?;
+        Ok(session)
+    }
+}
+
+/// Why a session was not opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SessionError {
+    /// The [`Sessions`] did not answer, as when the runtime has stopped.
+    NoAnswer {
+        /// Why.
+        why: String,
+    },
+    /// The conversation is not the one that is saved. Build it with
+    /// [`OpenedChat::conversation`].
+    AnotherConversation {
+        /// The one that is saved.
+        saved: Box<ConversationId>,
+        /// The one that was given.
+        given: Box<ConversationId>,
+    },
+    /// The session did not start.
+    NotStarted {
+        /// Why.
+        why: String,
+    },
+}
+
+impl SessionError {
+    fn no_answer(why: impl std::fmt::Display) -> Self {
+        Self::NoAnswer {
+            why: why.to_string(),
+        }
+    }
+
+    fn not_started(why: impl std::fmt::Display) -> Self {
+        Self::NotStarted {
+            why: why.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for SessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoAnswer { why } => write!(f, "the open sessions did not answer: {why}"),
+            Self::AnotherConversation { saved, given } => write!(
+                f,
+                "the chat is saved as {saved}, and the conversation given for it is {given}"
+            ),
+            Self::NotStarted { why } => write!(f, "the session did not start: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+/// To the [`Sessions`]: is this chat open in this runtime?
+#[acton_message]
+pub struct FindSession {
+    which: Which,
+}
+
+#[derive(Clone, Debug)]
+enum Which {
+    Named(String),
+    Of(ConversationId),
+}
+
+impl FindSession {
+    /// The chat that is saved under this name.
+    #[must_use]
+    pub fn named(name: impl Into<String>) -> Self {
+        Self {
+            which: Which::Named(name.into()),
+        }
+    }
+
+    /// The chat of this conversation.
+    #[must_use]
+    pub const fn of(conversation: ConversationId) -> Self {
+        Self {
+            which: Which::Of(conversation),
+        }
+    }
+}
+
+/// Reply to [`FindSession`].
+#[acton_message]
+pub struct SessionFound {
+    /// The session that runs, if one does.
+    pub session: Option<Session>,
+}
+
+impl Request for FindSession {
+    type Response = SessionFound;
+}
+
+/// Broadcast: a chat was opened.
+#[acton_message]
+pub struct SessionOpened {
+    /// The conversation.
+    pub conversation: ConversationId,
+    /// The name it is saved under.
+    pub name: Option<String>,
+}
+
+#[acton_message]
+struct StartSession(Arc<Setup>);
+
+#[acton_message]
+struct SessionStarted {
+    session: Result<Session, Arc<str>>,
+}
+
+impl Request for StartSession {
+    type Response = SessionStarted;
+}
+
+/// From a session: it has closed.
+#[acton_message]
+pub(super) struct SessionOver {
+    pub(super) conversation: ConversationId,
+    /// Which of its sessions.
+    pub(super) number: usize,
+}
+
+/// The actor of a closed session has stopped, and so has its shell.
+#[acton_message]
+struct Left {
+    number: usize,
+}
+
+impl Sessions {
+    /// Starts it, with no chat open. It stops with the runtime, and every
+    /// session with it: [close](Session::close) them first, or what is
+    /// not saved is lost.
+    pub async fn start(ai: &ActonAI) -> ActorHandle {
+        let mut runtime = ai.runtime().clone();
+        let mut sessions = runtime.new_supervisor::<Self>(SupervisionStrategy::OneForOne);
+
+        sessions.mutate_on::<FindSession>(|actor, ctx| {
+            let session = match &ctx.message().which {
+                Which::Of(conversation) => actor.model.open.get(conversation),
+                Which::Named(name) => {
+                    let mut open = actor.model.open.values();
+                    open.find(|session| session.name() == Some(name))
+                }
+            }
+            .cloned();
+            let asker = ctx.reply_envelope();
+            Reply::pending(async move { asker.send(SessionFound { session }).await })
+        });
+        sessions.mutate_on::<StartSession>(|actor, ctx| {
+            let StartSession(setup) = ctx.message().clone();
+            let conversation = setup.conversation.id().clone();
+            let asker = ctx.reply_envelope();
+            if let Some(session) = actor.model.open.get(&conversation).cloned() {
+                // Somebody else opened it a moment before.
+                let shell = setup.shell.clone();
+                return Reply::pending(async move {
+                    asker
+                        .send(SessionStarted {
+                            session: Ok(session),
+                        })
+                        .await;
+                    stop(shell).await;
+                });
+            }
+            let name = setup.place.as_ref().map(|place| place.session.clone());
+            let (view, shell) = (setup.view.subscribe(), setup.shell.clone());
+            actor.model.started += 1;
+            let number = actor.model.started;
+            let config = ActorConfig::for_supervised_child(
+                format!("chat-{number}"),
+                actor.handle().clone(),
+                Some(actor.broker().clone()),
+            );
+            let chat = config
+                .map_err(|error| error.to_string())
+                .and_then(|config| {
+                    actor
+                        .supervise_deferred::<ChatSession, _>(config, move |chat| {
+                            configure(chat, &setup, number);
+                        })
+                        .map_err(|error| error.to_string())
+                });
+            let chat = match chat {
+                Ok(chat) => chat,
+                Err(why) => {
+                    let session = Err(Arc::from(why));
+                    return Reply::pending(async move {
+                        asker.send(SessionStarted { session }).await;
+                        stop(shell).await;
+                    });
+                }
+            };
+            let session = Session {
+                number,
+                conversation: conversation.clone(),
+                name: name.clone(),
+                chat,
+                view,
+                shell,
+            };
+            actor
+                .model
+                .open
+                .insert(conversation.clone(), session.clone());
+            let broker = actor.broker().clone();
+            Reply::pending(async move {
+                asker
+                    .send(SessionStarted {
+                        session: Ok(session),
+                    })
+                    .await;
+                broker.broadcast(SessionOpened { conversation, name }).await;
+            })
+        });
+        sessions.mutate_on_sync::<SessionOver>(|actor, ctx| {
+            let SessionOver {
+                conversation,
+                number,
+            } = ctx.message();
+            let number = *number;
+            let open = actor.model.open.get(conversation);
+            if !open.is_some_and(|session| session.number == number) {
+                return;
+            }
+            let Some(session) = actor.model.open.remove(conversation) else {
+                return;
+            };
+            // Letting go of a child waits for this actor's mailbox, so it is
+            // done beside it.
+            let me = actor.handle().clone();
+            let leaving = async move {
+                if let Err(error) = me.unsupervise(session.chat.ern()).await {
+                    tracing::warn!(%error, "a session that closed was gone already");
+                }
+                stop(session.shell).await;
+                Left { number }
+            };
+            let leaving = BackgroundTurn::start(actor.handle(), leaving);
+            actor.model.leaving.insert(number, leaving);
+        });
+        sessions.mutate_on_sync::<Left>(|actor, ctx| {
+            actor.model.leaving.remove(&ctx.message().number);
+        });
+        sessions.start().await.into()
+    }
+}
+
+async fn stop(shell: Option<ActorHandle>) {
+    if let Some(shell) = shell {
+        if let Err(error) = shell.stop().await {
+            tracing::warn!(%error, "a session's shell did not stop");
+        }
+    }
+}
