@@ -59,6 +59,10 @@ pub struct RecordsConfig {
     /// conversations, when there is one that nobody else looks after. They
     /// go with their conversation.
     pub kept_files: Option<PathBuf>,
+    /// The folder that holds what was [typed](crate::input::TypedMessages)
+    /// in the conversations, when there is one that nobody else looks
+    /// after. It goes with its conversation.
+    pub typed: Option<PathBuf>,
 }
 
 impl RecordsConfig {
@@ -70,6 +74,7 @@ impl RecordsConfig {
             limit_mb: None,
             runs: None,
             kept_files: None,
+            typed: None,
         }
     }
 
@@ -99,6 +104,18 @@ impl RecordsConfig {
     #[must_use]
     pub fn with_kept_files(mut self, folder: impl Into<PathBuf>) -> Self {
         self.kept_files = Some(folder.into());
+        self
+    }
+
+    /// Names the folder of a [`TypedMessages`](crate::input::TypedMessages),
+    /// so that what was typed in a conversation goes when its session is
+    /// deleted.
+    ///
+    /// Leave it out where that actor runs in the same runtime: it removes
+    /// them itself.
+    #[must_use]
+    pub fn with_typed(mut self, folder: impl Into<PathBuf>) -> Self {
+        self.typed = Some(folder.into());
         self
     }
 }
@@ -455,9 +472,16 @@ pub struct RecordsRemoved {
     /// How many turns had [files kept](RecordsConfig::with_kept_files) that
     /// are gone.
     pub kept_files: usize,
-    /// How many records of turns there were, or why something is left, of
-    /// the turns, of the runs or of the kept files.
+    /// Whether there was a file of [typed](RecordsConfig::with_typed)
+    /// messages that is gone.
+    pub typed: bool,
+    /// How many records of turns there were, or why something is left. This
+    /// is the first of [`left`](Self::left) then.
     pub result: Result<usize, RecordsError>,
+    /// Everything that is left, each with its path and the reason: turns,
+    /// runs, kept files and typed messages. The session is gone, so nothing
+    /// comes back for it.
+    pub left: Vec<RecordsError>,
 }
 
 /// Asks for the records of a conversation, kept or not. Answered with
@@ -605,7 +629,7 @@ pub enum RecordsErrorKind {
     },
     /// The records of a deleted session could not all be removed.
     NotRemoved {
-        /// The folder that is left.
+        /// The folder that is left, or the file of typed messages.
         folder: PathBuf,
         /// Why.
         why: String,

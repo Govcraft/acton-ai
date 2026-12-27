@@ -7,7 +7,7 @@ use crate::cli::chat_records::{self, Gone};
 use crate::cli::chat_session;
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
-use crate::cli::typed::{self, Typed};
+use crate::cli::typed;
 use crate::cli::ConfigSource;
 use crate::clock::TimeSource;
 use crate::memory::persistence::{
@@ -243,11 +243,8 @@ async fn delete(
     .await;
     let stopped = runtime.shutdown_all().await;
     let conversation = deleted?;
-    // Each is tried whatever became of the other, so that as little as can
-    // be is left behind.
-    let typed = Typed::of(db_path, &conversation, name).remove().await;
     let gone = chat_records::remove(db_path, &conversation).await?;
-    let left = typed?;
+    let left = typed::left_by_an_earlier_version(name).await;
     match output.mode() {
         OutputMode::Json => output.write_json(&SessionDeletedResponse {
             deleted: name,

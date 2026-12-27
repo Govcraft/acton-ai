@@ -828,6 +828,7 @@ typed.send(KeepTyped::new(id, "Why does the build fail?")).await;
 - **Each conversation has a file** of its own, `<folder>/<conversation>.txt`, readable by its owner only. The last 1,000 messages come back.
 - **Known keys are taken out** on the way to the disk. Until the program ends, bring back what was typed from your own list.
 - **What was sent before a stop is written.** Send the last message before you stop the actor or the runtime.
+- **Deleting a session** with a `MemoryStore` of the same runtime removes the file, and `TypedRemoved` is broadcast. Nothing else does. A message that comes later is refused, so it does not bring the file back. Where the sessions are kept in another runtime, start a [`RecordsRemover`](/docs/conversation-management#recording-every-turn) there.
 - **A program that kept them elsewhere** passes that file to `starting_with`. A conversation without messages of its own begins with a copy, and the file is left as it is.
 
 `ChatFiles` names the folders beside a session database that hold what is kept of its conversations: `turns`, `runs`, `kept_files` and `typed`. The CLI has them there too, so two programs that open the same database find the same files. Close them to the model's file tools with `ActonAIBuilder::shield_from_tools`; `ChatFiles::all` lists them.

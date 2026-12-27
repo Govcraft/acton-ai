@@ -24,5 +24,5 @@ pub use queue::{Goes, MessageQueue, Waiting};
 pub use recall::{add_sent, sent_list, Recall};
 pub use typed::{
     KeepTyped, OpenTyped, TypedError, TypedErrorKind, TypedKept, TypedMessages, TypedOpened,
-    TYPED_BROUGHT_BACK,
+    TypedRemoved, TYPED_BROUGHT_BACK,
 };

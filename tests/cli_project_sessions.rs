@@ -408,3 +408,39 @@ async fn a_deleted_session_takes_what_was_typed_in_it() {
     assert!(!said.contains("earlier version"), "{said}");
     assert!(!typed("two").exists());
 }
+
+/// What could not be removed is named, all of it: the session is gone, so
+/// nothing would lead the person to it later.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn deleting_a_session_names_everything_that_is_left() {
+    let server = MockServer::start(vec![Round::text("hi")]).await;
+    let fixture = Fixture::new(&server, "");
+    let root = fixture.root.path();
+    fixture
+        .chat_in(root, &["--session", "one", "--create"])
+        .await;
+    let sessions = fixture.sessions().await;
+    let conversation = session(&sessions, "one")["conversation_id"]
+        .as_str()
+        .expect("an ID");
+    // Neither is what the command would have made.
+    let typed = root.join("typed").join(format!("{conversation}.txt"));
+    std::fs::create_dir_all(&typed).expect("a folder");
+    let runs = root.join("again").join(conversation);
+    std::fs::create_dir_all(runs.parent().expect("a folder")).expect("a folder");
+    std::fs::write(&runs, "in the way").expect("written");
+
+    let deleted = fixture
+        .invoke(root, &["session", "delete", "one", "--force"])
+        .await;
+
+    assert!(!deleted.status.success());
+    let said = String::from_utf8_lossy(&deleted.stderr);
+    assert!(said.contains("the session is deleted"), "{said}");
+    for left in [&typed, &runs] {
+        assert!(said.contains(&left.display().to_string()), "{said}");
+        assert!(left.exists());
+    }
+    assert!(!root.join("turns").join(conversation).exists());
+}
