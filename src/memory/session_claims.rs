@@ -319,15 +319,21 @@ fn session_of(name: &str) -> Option<String> {
 /// so each finds the place filled, or empty for good.
 pub(super) type Slot = Arc<OnceLock<SessionHold>>;
 
+/// Where a handler leaves a session whose name it had to find first.
+pub(super) type NamedSlot = Arc<OnceLock<(String, SessionHold)>>;
+
 /// The sessions a store has.
 #[derive(Debug, Default)]
 pub(super) struct SessionClaims {
     taken: HashMap<String, Slot>,
+    /// What the last handler of that kind left, not among `taken` yet.
+    named: Option<NamedSlot>,
 }
 
 impl SessionClaims {
     /// Whether the store has `session`.
-    pub(super) fn has(&self, session: &str) -> bool {
+    pub(super) fn has(&mut self, session: &str) -> bool {
+        self.settle();
         self.taken
             .get(session)
             .is_some_and(|slot| slot.get().is_some())
@@ -335,6 +341,7 @@ impl SessionClaims {
 
     /// A place for `session`, which the store does not have.
     pub(super) fn place_for(&mut self, session: &str) -> Slot {
+        self.settle();
         self.taken.retain(|_, slot| slot.get().is_some());
         let slot = Slot::default();
         self.taken.insert(session.to_string(), slot.clone());
@@ -344,7 +351,34 @@ impl SessionClaims {
     /// Takes `session` out of what the store has. Dropping the answer lets
     /// the session go.
     pub(super) fn take(&mut self, session: &str) -> Option<SessionHold> {
+        self.settle();
         Arc::into_inner(self.taken.remove(session)?)?.into_inner()
+    }
+
+    /// A place for a session whose name is not known yet.
+    pub(super) fn place_to_be_named(&mut self) -> NamedSlot {
+        self.settle();
+        let slot = NamedSlot::default();
+        self.named = Some(slot.clone());
+        slot
+    }
+
+    /// The names of the sessions the store has.
+    pub(super) fn names(&mut self) -> HashSet<String> {
+        self.settle();
+        self.taken
+            .iter()
+            .filter(|(_, slot)| slot.get().is_some())
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Puts what was left in a place without a name under its name.
+    fn settle(&mut self) {
+        let left = self.named.take().and_then(Arc::into_inner);
+        if let Some((name, hold)) = left.and_then(OnceLock::into_inner) {
+            self.taken.insert(name, Arc::new(OnceLock::from(hold)));
+        }
     }
 }
 
