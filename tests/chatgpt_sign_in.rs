@@ -1060,14 +1060,17 @@ async fn a_host_that_asks_is_still_told_what_no_sandbox_means_for_a_sign_in() {
     rig.stop().await;
 }
 
-/// A person can paste a token into what they write with a no. The tokens
+/// A person can paste a token into what they write with a no, and a command
+/// of theirs can print one. The tokens
 /// of someone who signs in after the start are looked for, and so are the
 /// ones that replace them.
 #[tokio::test]
-async fn a_token_in_the_words_of_a_no_is_taken_out_whenever_the_sign_in_came() {
+async fn a_token_in_a_no_or_a_command_is_taken_out_whenever_the_sign_in_came() {
     use acton_ai::approval::desk::{Answer, Answered, Approvals, Question};
     use acton_ai::config::tool::{ProposalAnswer, ProposalAnswered, ProposeSetting, SettingsTool};
     use acton_ai::policy::{ApprovalDecision, ToolInvocation};
+    use acton_ai::session::{self, chat::Submit, sessions::OpenSession, sessions::Sessions};
+    use acton_ai::shell::ShellOptions;
     use acton_ai::tools::ToolExecutorTrait;
     use acton_ai::types::{CorrelationId, ProposalId, TurnId};
     use serde_json::json;
@@ -1163,6 +1166,22 @@ async fn a_token_in_the_words_of_a_no_is_taken_out_whenever_the_sign_in_came() {
     let answer = proposal.await;
     let answer = answer.unwrap().to_string();
     assert!(answer.contains(cleaned), "{answer}");
+
+    // Nor does the model read one that the person's own command printed.
+    let conversation = ai.conversation().build().await;
+    let session = OpenSession::new(&ai, &conversation).with_commands(ShellOptions::new());
+    let sessions = Sessions::start(&ai).await;
+    let session = session.ask(&sessions).await.unwrap();
+    let run = Submit::new(session::row::Question::new(format!("!echo {renewed}")));
+    session.running().await.unwrap().send(run).await;
+    let mut view = session.watch();
+    let over = view.wait_for(|view| view.command.is_none() && !view.rows.is_empty());
+    let over = tokio::time::timeout(Duration::from_secs(30), over).await;
+    drop(over.expect("it ends").unwrap());
+    let history = conversation.history();
+    let told = history[0].text();
+    assert!(told.contains("$ echo [redacted]"), "{told}");
+    assert!(!told.contains(&renewed), "{told}");
 
     tool.stop().await;
     ai.shutdown().await.unwrap();

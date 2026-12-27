@@ -294,7 +294,7 @@ What you can rely on:
 - **Output is data.** Lines are text with colours. No other instruction the command wrote for a terminal is passed on.
 - **You set the pace.** The next batch is sent when you answer `OutputShown`. A command that prints without end is slowed to that.
 - **It never outlives its front end.** `StopCommand`, the end of the actor you named and the end of the shell each stop the command and everything it started.
-- **The model is asked nothing.** `CommandEnded::note` holds the command, the start and end of its output and how it ended, for `conv.note`. Pass the window's size with `RunCommand::window` to keep the note small for a small model.
+- **The model is asked nothing.** `CommandEnded::note` holds the command, the start and end of its output and how it ended, for `conv.note`. Pass the window's size with `RunCommand::window` to keep the note small for a small model. The note holds a key the command printed too: take the keys out with `ai.secrets().await` before you hand it on. A chat session does that itself.
 
 In a saved chat the command is a user message, like a question. `memory::note::read` tells the two apart, so a front end can draw each as what it is:
 
@@ -481,7 +481,7 @@ let left = session.close(CLOSE_LIMIT).await;
 ```
 
 - **What is sent while a turn runs** goes into that turn at its next pause, as described under [adding to a turn](#add-to-a-turn-while-it-runs), or after it. `Submit::going(Goes::AfterTheTurn)` always waits. `TakeBack` returns a message that waits.
-- **Commands** run only when you allow them with `with_commands`. Then what begins with `!` runs as the person, outside the sandbox. Use it only where a person types. `Submit::printing_to` names the actor that shows the output.
+- **Commands** run only when you allow them with `with_commands`. Then what begins with `!` runs as the person, outside the sandbox. Use it only where a person types. The model reads what a command printed without the keys and sign-in tokens your runtime knows. `Submit::printing_to` names the actor that shows the output.
 - **What your front end does itself**, such as showing a receipt or clearing the chat, can wait in the same queue. Send an `Errand::new("/receipt", &front_end)`. When its turn comes, that actor is sent `YourTurn`, and the session goes on at `ErrandOver`, or when the actor stops. `view.errand` shows it meanwhile, and `TakeBack` returns one that waits.
 - **When the person picks another model that has to start first**, send `Pause`, and `Resume` once it has taken over. If it did not, send `Hold` before `Resume`: what waits was meant for that model, so it stays until the person sends it with `SendNext`. An errand among it waits too. What the person sends after that goes at once.
 - **A save that fails** does not end the chat. `view.unsaved` names what is not saved and why, and it goes with the next save.

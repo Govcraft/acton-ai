@@ -24,13 +24,16 @@ use acton_ai::session::sessions::{FindSession, OpenSession, Session, SessionErro
 use acton_ai::session::view::{Retry, Step, Unsaved, View};
 use acton_ai::shell::{self, CommandEnded, CommandPrinted, OutputShown, ShellOptions};
 use acton_ai::tools::builtins::WriteFileTool;
-use mock_llm::{runtime_pointed_at, MockServer, Round};
+use mock_llm::{MockServer, Round};
 use serde_json::json;
 use tokio::sync::{mpsc, Notify};
 use tokio::time::timeout;
 
 /// Long enough for anything that is going to happen.
 const PATIENCE: Duration = Duration::from_secs(30);
+
+/// The key of the provider the chats ask.
+const KEY: &str = "sk-made-up-0123456789abcdef";
 
 /// A runtime with a session store and its open chats.
 struct Place {
@@ -46,7 +49,10 @@ struct Place {
 impl Place {
     async fn new(script: Vec<Round>) -> Self {
         let server = MockServer::start(script).await;
-        let ai = runtime_pointed_at(&server, "chat-session").await;
+        let mut provider = ProviderConfig::openai_compatible(server.base_url(), "mock-model");
+        provider.api_key = KEY.to_string();
+        let ai = ActonAI::builder().app_name("chat-session");
+        let ai = ai.provider(provider).launch().await.expect("it launches");
         let dir = tempfile::tempdir().expect("a folder");
         let path = dir.path().join("sessions.db");
         let store = MemoryStore::spawn(&mut ai.runtime().clone()).await;
@@ -320,6 +326,30 @@ async fn a_command_runs_and_the_model_reads_it_with_the_next_question() {
 
     close(&session).await;
     assert_eq!(read(&place.open().await.view().rows), said);
+}
+
+#[tokio::test]
+async fn a_key_in_a_command_or_its_output_is_not_sent_to_the_model() {
+    let place = Place::new(vec![Round::text("Seen."), Round::text("Lost.")]).await;
+    let session = place.open().await;
+
+    say(&session, &format!("!printf 'KEY=%s' {KEY}")).await;
+    say(&session, "what does it say?").await;
+    once(&session, |view| at_rest(view) && view.rows.len() == 3).await;
+    let request = place.last_request();
+    assert!(request.contains("KEY=[redacted]"), "{request}");
+    assert!(!request.contains(KEY), "{request}");
+
+    // So is one whose output nobody has, because the chat started again.
+    say(&session, &format!("!sleep 60; echo {KEY}")).await;
+    once(&session, |view| view.command.is_some()).await;
+    chat(&session).await.stop().await.expect("it stops");
+    once(&session, |view| at_rest(view) && view.rows.len() == 4).await;
+    say(&session, "and now?").await;
+    once(&session, |view| at_rest(view) && view.rows.len() == 6).await;
+    let request = place.last_request();
+    assert!(request.contains("sleep 60; echo [redacted]"), "{request}");
+    assert!(!request.contains(KEY), "{request}");
 }
 
 /// Stands in for a window that shows commands.
