@@ -6,6 +6,11 @@
 //! text in the place of each image. An answer to that proves what the
 //! refusal was about. The history keeps the images: another model may take
 //! them.
+//!
+//! What was refused is known for as long as the conversation is open, and is
+//! not saved with the chat on purpose. A chat that is opened again tries once
+//! more, for one refused request, and so finds out that its model takes images
+//! by now.
 
 use crate::messages::{Content, ContentPart, Image, ImageSource, Message};
 use std::collections::BTreeMap;
