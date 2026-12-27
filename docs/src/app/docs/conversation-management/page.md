@@ -545,7 +545,9 @@ let left = session.close(CLOSE_LIMIT).await;
 
 From the moment a session has a conversation, only the session sends to it.
 
-**What the chat asks.** While a front end holds the `Presence` that `session.attend()` returns, the chat's questions come to the session. `view.asked_calls` holds the tool calls that wait for a yes, and `AnswerCall` answers one. The first answer counts, whichever front end gives it. When the last `Presence` is dropped, open questions are refused. A chat nobody attends asks whoever staffs the approval desk for the whole runtime.
+**What the chat asks.** While a front end holds the `Presence` that `session.attend()` returns, the chat's questions come to the session. `view.asked_calls` holds the tool calls that wait for a yes, and `AnswerCall` answers one. Draw every question in that list. One for a call of the turn that runs can stand beside that call. One an agent asked has its name in `agent`, and `begun_by` names the chat's turn it works for, however many agents are between them. An agent can also ask when no turn runs, or for a turn that is over, so give a question that fits no turn a place of its own. The first answer counts, whichever front end gives it. When the last `Presence` is dropped, open questions are refused. A chat nobody attends asks whoever staffs the approval desk for the whole runtime.
+
+`answer.for_agents`, and `turn.for_agents` while the turn runs, keep the calls the person was asked about for an agent that worked for the turn, with who called and what was decided. They are not in `answer.tools`, which holds the chat's own calls. A question nobody answered, because the turn was stopped for example, stays `Consent::Unanswered`. The list is saved with the chat. What an agent did without asking is not in it.
 
 **Model, effort and temperature.** Send `ChooseForConversation` to change one for this chat, from the next question on. It is saved with the chat. `view.settings` has what the chat uses, with where each value came from.
 

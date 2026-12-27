@@ -1809,6 +1809,7 @@ mod tests {
             turn: TurnId::new(),
             text: Arc::from("3 m"),
             tools: Arc::default(),
+            for_agents: Arc::default(),
             added: Arc::default(),
             step: Step::Answering,
             since: ai.now(),

@@ -424,6 +424,36 @@ impl Tool {
     }
 }
 
+/// A call an agent made while it worked for a turn, and of which the person
+/// was asked.
+///
+/// An agent's other calls are its own work, and are not kept with the chat.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AgentCall {
+    /// The agent, by the name in its configuration.
+    pub agent: String,
+    /// The agent's own turn.
+    pub turn: TurnId,
+    /// The call. It was let run only when its [`consent`](Tool::consent)
+    /// says so: a question nobody answered is
+    /// [`Unanswered`](Consent::Unanswered). What the call returned went to
+    /// the agent, so [`result`](Tool::result) is always `None`.
+    pub tool: Tool,
+}
+
+impl AgentCall {
+    /// A call `agent` made in its turn `turn`.
+    #[must_use]
+    pub fn new(agent: impl Into<String>, turn: TurnId, tool: Tool) -> Self {
+        Self {
+            agent: agent.into(),
+            turn,
+            tool,
+        }
+    }
+}
+
 /// Reads why a call was refused. A reason a later version wrote, which this
 /// one does not know, reads as none, and costs the note nothing else.
 fn known<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Refused>, D::Error> {
@@ -468,6 +498,11 @@ pub struct Note {
     /// when there were any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools_dropped: Option<usize>,
+    /// The calls of agents that worked for the turn, as far as the person
+    /// was asked about them, in the order they were asked. The last are left
+    /// out when the note has no room for them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub for_agents: Vec<AgentCall>,
     /// Where in the answer's text each message was given to the model that
     /// the person added while the turn ran, in bytes and in order. The
     /// messages themselves are the questions saved right after the turn's
@@ -823,7 +858,11 @@ impl Note {
             }
         }
         self.sources = self.sources.cleaned(clean);
-        for tool in &mut self.tools {
+        for call in &mut self.for_agents {
+            clean_text(&mut call.agent, clean);
+        }
+        let for_agents = self.for_agents.iter_mut().map(|call| &mut call.tool);
+        for tool in self.tools.iter_mut().chain(for_agents) {
             clean_text(&mut tool.call, clean);
             clean_text(&mut tool.name, clean);
             clean_value(&mut tool.arguments, clean);
@@ -874,7 +913,11 @@ impl Note {
             }
         }
         self.sources = self.sources.clipped();
-        for tool in &mut self.tools {
+        for call in &mut self.for_agents {
+            shorten(&mut call.agent, LINE_MAX);
+        }
+        let for_agents = self.for_agents.iter_mut().map(|call| &mut call.tool);
+        for tool in self.tools.iter_mut().chain(for_agents) {
             shorten(&mut tool.call, LINE_MAX);
             shorten(&mut tool.name, LINE_MAX);
             if tool.arguments_clipped.is_none() {
@@ -912,6 +955,12 @@ impl Note {
             Tool::arguments_size,
             Tool::drop_arguments,
         );
+        if over > 0 {
+            for call in &mut self.for_agents {
+                call.tool.drop_arguments();
+            }
+        }
+        let over = self.size().saturating_sub(NOTE_MAX).min(over);
         // Then the calls themselves, the last first. Each takes its own
         // length and the comma before it.
         let mut over = over;
@@ -926,6 +975,7 @@ impl Note {
         while self.size() > NOTE_MAX && self.tools.pop().is_some() {
             self.count_dropped();
         }
+        while self.size() > NOTE_MAX && self.for_agents.pop().is_some() {}
     }
 
     /// One more call that the note has no room for.
@@ -1060,6 +1110,11 @@ mod tests {
                 tool("call_b", json!({ "path": "more.txt" }), None),
             ],
             tools_dropped: None,
+            for_agents: vec![AgentCall::new(
+                "scout",
+                TurnId::new(),
+                tool("call_c", json!({ "to": "blue" }), None),
+            )],
             added_at: vec![12],
             added_after: vec![1],
             sources: TurnSources::default(),
@@ -1647,12 +1702,14 @@ mod tests {
     #[test]
     fn a_kept_note_names_its_turn_and_its_question() {
         let turn = TurnId::new();
-        let stored = whole()
+        let note = whole();
+        let stored = note
+            .clone()
             .for_turn(turn.clone(), 4)
             .expect("a short note is written");
 
         assert_eq!(stored.turn_id, turn);
-        assert_eq!(read(&stored), Some(Kept::new(4, turn.clone(), whole())));
+        assert_eq!(read(&stored), Some(Kept::new(4, turn.clone(), note)));
         assert_eq!(read(&TurnNote::new(turn, "the tools ran fine")), None);
     }
 

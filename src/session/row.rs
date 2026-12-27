@@ -25,7 +25,7 @@ mod printed;
 
 pub use printed::{Printed, BYTES_MAX, LINES_MAX};
 
-use super::note::{self, AnsweredBy, Ending, Kept, Note, Receipt, Tool, TurnSources};
+use super::note::{self, AgentCall, AnsweredBy, Ending, Kept, Note, Receipt, Tool, TurnSources};
 use crate::memory::note::{self as said_note, Noted};
 use crate::memory::MemoryChanges;
 use crate::messages::{Content, Image, Message, MessageRole};
@@ -206,6 +206,10 @@ pub struct Answer {
     pub tools: Arc<[Tool]>,
     /// How many more calls there were that the note had no room for.
     pub tools_dropped: Option<usize>,
+    /// The calls the person was asked about for agents that worked for this
+    /// turn, in the order they were asked. None of them is among
+    /// [`tools`](Self::tools).
+    pub for_agents: Arc<[AgentCall]>,
     /// What the person added while the model worked on it, in order.
     pub added: Arc<[Added]>,
     /// The web pages those calls drew on.
@@ -304,6 +308,7 @@ impl Answer {
         note.receipt = self.receipt;
         note.tools = self.tools.to_vec();
         note.tools_dropped = self.tools_dropped;
+        note.for_agents = self.for_agents.to_vec();
         note.added_at = self.added.iter().map(|added| added.at).collect();
         note.added_after = self.added.iter().map(|added| added.calls).collect();
         note.sources = (*self.sources).clone();
@@ -359,6 +364,10 @@ impl Answer {
                 Added::new(added.said, at).after_calls(calls.unwrap_or_else(before))
             })
             .collect();
+        let mut for_agents = note.for_agents.clone();
+        for call in &mut for_agents {
+            call.tool.at = within(&text, call.tool.at);
+        }
         // A turn that was saved before the pages were listed has no list.
         // Its calls give one, as long as all of them are there.
         let sources = if note.sources.is_empty() && note.tools_dropped.is_none() {
@@ -379,6 +388,7 @@ impl Answer {
             why: note.why.as_deref().map(Arc::from),
             tools,
             tools_dropped: note.tools_dropped,
+            for_agents: for_agents.into(),
             added,
             sources: Arc::new(sources),
             answered_by: note.answered_by.clone().map(Arc::new),

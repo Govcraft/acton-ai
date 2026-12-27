@@ -428,6 +428,27 @@ fn what_an_older_note_does_not_count_stands_behind_the_call_before_it() {
 }
 
 #[test]
+fn what_an_agent_asked_is_kept_and_an_older_note_has_none() {
+    let turn = TurnId::new();
+    let asked = AgentCall::new("scout", turn, call("edit", 4, Consent::Unanswered, None));
+    let answered = Answer {
+        for_agents: [asked].into(),
+        ..Answer::complete("Done.")
+    };
+    let said = [Message::user("edit it"), Message::assistant("Done.")];
+    let note = answered.note(&said[1..]);
+    let rows = drawn(&said, &[kept(0, &note)]);
+    assert_eq!(answer(&rows[1]).for_agents, answered.for_agents);
+
+    let mut older = serde_json::to_value(&note).expect("it is written");
+    let fields = older.as_object_mut().expect("fields");
+    assert!(fields.remove("for_agents").is_some());
+    let older = serde_json::from_value(older).expect("it is read");
+    let rows = drawn(&said, &[kept(0, &older)]);
+    assert!(answer(&rows[1]).for_agents.is_empty());
+}
+
+#[test]
 fn a_message_keeps_its_place_among_calls_with_no_words_between_them() {
     let looks = |name| call(name, 0, Consent::NotAsked, returned(json!("seen")));
     let in_feet = |calls| Added::new(Question::new("in feet"), 0).after_calls(calls);

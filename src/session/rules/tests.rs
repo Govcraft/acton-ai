@@ -714,7 +714,69 @@ fn answers(rules: &mut Rules, ticket: u64, answer: Answers) -> Vec<Effect> {
 
 fn decided(rules: &mut Rules, turn: &TurnId, call: &str, by: DecidedBy) {
     let (turn, call) = (turn.clone(), call.to_string());
-    assert_eq!(rules.apply(Event::CallDecided { turn, call, by }), []);
+    let words = (by == DecidedBy::Declined).then(|| "not now".to_string());
+    let decided = Event::CallDecided {
+        turn,
+        call,
+        by,
+        words,
+    };
+    assert_eq!(rules.apply(decided), []);
+}
+
+#[test]
+fn an_answer_keeps_what_the_person_was_asked_for_its_agents() {
+    let mut rules = Rules::default().unstored();
+    let (turn, ..) = asked(&submit(&mut rules, "one").1);
+    let agents = TurnId::new();
+    let asks = |rules: &mut Rules, ticket: u64, call: &str, begun_by: &TurnId| {
+        let round = CorrelationId::new();
+        let call = ToolInvocation::new("bash", json!({}), call, round, agents.clone());
+        let mut asked = AskedCall::new(ticket, call);
+        asked.agent = Some("scout".to_string());
+        asked.begun_by = Some(begun_by.clone());
+        assert_eq!(rules.apply(Event::CallAsked(asked)), []);
+    };
+    for (ticket, call) in ["yes", "no", "nobody", "open"].into_iter().enumerate() {
+        asks(&mut rules, ticket as u64, call, &turn);
+    }
+    // One for a turn that is over is asked, and is no part of this one.
+    asks(&mut rules, 9, "late", &TurnId::new());
+    assert_eq!(rules.view().asked_calls.len(), 5);
+
+    answers(&mut rules, 0, Answers::Yes);
+    decided(&mut rules, &agents, "yes", DecidedBy::Person);
+    answers(&mut rules, 1, Answers::No);
+    decided(&mut rules, &agents, "no", DecidedBy::Declined);
+    decided(&mut rules, &agents, "nobody", DecidedBy::Unanswered);
+    // A call the rules let run was no question.
+    decided(&mut rules, &agents, "other", DecidedBy::ReadOnly);
+
+    let expected = [
+        ("yes", Consent::Allowed, None),
+        ("no", Consent::Declined, Some("not now".to_string())),
+        ("nobody", Consent::Unanswered, None),
+        ("open", Consent::Unanswered, None),
+    ];
+    let read = |calls: &[AgentCall]| {
+        let calls = calls.iter().map(|asked| {
+            assert_eq!((asked.agent.as_str(), &asked.turn), ("scout", &agents));
+            let words = match asked.tool.refused.clone() {
+                Some(Refused::Declined { words }) => words,
+                _ => None,
+            };
+            (asked.tool.call.clone(), asked.tool.consent, words)
+        });
+        calls.collect::<Vec<_>>()
+    };
+    let expected = expected.map(|(call, consent, words)| (call.to_string(), consent, words));
+    assert_eq!(
+        read(&rules.view().turn.expect("it runs").for_agents),
+        expected
+    );
+    end(&mut rules, &turn, Outcome::stopped());
+    assert_eq!(read(&last_answer(&rules).for_agents), expected);
+    assert!(last_answer(&rules).tools.is_empty());
 }
 
 #[test]
