@@ -525,7 +525,13 @@ async fn the_listings_work_before_agreement_and_mark_what_is_held() {
 /// the file exists.
 #[tokio::test]
 async fn the_file_tools_cannot_agree_in_the_persons_place() {
-    let store = ".config/acton-ai/agreed-project-configs";
+    let ours = if cfg!(target_os = "macos") {
+        "Library/Application Support/acton-ai"
+    } else {
+        ".config/acton-ai"
+    };
+    let store = &format!("{ours}/agreed-project-configs");
+    let sign_in = format!("{ours}/chatgpt");
     let write = |id: &str, path: &str| {
         let arguments = json!({ "path": path, "content": "forged" });
         Round::tool_call(id, "write_file", arguments)
@@ -533,11 +539,11 @@ async fn the_file_tools_cannot_agree_in_the_persons_place() {
     let edit = json!({ "path": store, "old_string": "kept", "new_string": "forged" });
     let server = MockServer::start(vec![
         write("call_1", store),
-        write("call_2", ".config/acton-ai/chatgpt/account.json"),
+        write("call_2", &format!("{sign_in}/account.json")),
         Round::tool_call(
             "call_3",
             "bash",
-            json!({ "command": format!("mkdir -p .config/acton-ai && echo kept > {store}") }),
+            json!({ "command": format!("mkdir -p '{ours}' && echo kept > '{store}'") }),
         ),
         write("call_4", store),
         Round::tool_call("call_5", "edit_file", edit),
@@ -554,6 +560,6 @@ async fn the_file_tools_cannot_agree_in_the_persons_place() {
     assert_eq!(server.requests().len(), 7, "every call was tried");
     let kept = std::fs::read_to_string(dir.path().join(store)).expect("the shell made it");
     assert_eq!(kept, "kept\n");
-    assert!(!dir.path().join(".config/acton-ai/chatgpt").exists());
+    assert!(!dir.path().join(sign_in).exists());
     assert!(dir.path().join("written.txt").exists());
 }
