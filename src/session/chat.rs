@@ -816,8 +816,8 @@ fn from_the_turn(chat: &mut ManagedActor<Idle, ChatSession>) {
             actor.model.rules.hand_in(&asked.turn_id)
         };
         let answer = asked.answer(handed.into_iter().filter_map(|waiting| {
-            let said = Question::new(waiting.text).with_images(waiting.images);
-            Some(Addition::new(waiting.id.as_message()?, said.content()))
+            let id = waiting.id.as_message()?;
+            Some(Addition::new(id, Question::from(waiting).content()))
         }));
         publish(&mut actor.model);
         let asker = ctx.reply_envelope();

@@ -29,7 +29,8 @@ impl NewPlace {
             by.map(|by| &by.place)
                 .filter(|place| **place != Sent::Unknown)
         });
-        self.known = self.last.clone().or_else(|| places.next().cloned());
+        let last = self.last.clone().filter(|last| *last != Sent::Unknown);
+        self.known = last.or_else(|| places.next().cloned());
         self
     }
 
@@ -132,6 +133,11 @@ mod tests {
         assert_eq!(new().leaves(), None);
 
         let notes = [kept(0, Sent::Here), kept(1, Sent::Unknown)];
+        // A last answer that came from nowhere known does not count.
+        let mut unsure = new();
+        unsure.last = Some(Sent::Unknown);
+        assert_eq!(unsure.knowing(&notes).leaves(), Some(&Sent::Here));
+
         let known = new().knowing(&notes);
         assert_eq!(
             (known.last.as_ref(), known.leaves()),

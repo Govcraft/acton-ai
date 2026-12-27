@@ -120,6 +120,21 @@ pub(crate) fn wrap_within(text: &str, cap: usize) -> String {
     format!("{OPENS}{id}] {NOTE_SAYS}\n{body}\n{CLOSES}{id}]")
 }
 
+/// `text` with a mark before every line that would begin a note, so that
+/// nothing in it is read as one.
+pub(crate) fn none_begun_in(text: &str) -> Cow<'_, str> {
+    if !has_notes(text) {
+        return Cow::Borrowed(text);
+    }
+    let line = |line| if opened(line).is_some() { "> " } else { "" };
+    Cow::Owned(
+        text.split('\n')
+            .map(|own| format!("{}{own}", line(own)))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
 /// One note found in a text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Block<'a> {

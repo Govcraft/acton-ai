@@ -224,6 +224,7 @@ impl Screen {
                 What::Question(asked) => {
                     self.flush_partial();
                     self.show_message(&asked.text);
+                    self.show_started(asked.skill.as_ref());
                     self.goes_with(Some(&row.id), &asked.text);
                 }
                 What::Answer(answer) => {

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::messages::Image;
+use crate::skills::StartedSkill;
 use crate::types::MessageId;
 
 /// When a message that waits may go.
@@ -29,6 +30,8 @@ pub struct Waiting<I = MessageId> {
     pub text: Arc<str>,
     /// The images that go with it.
     pub images: Arc<[Image]>,
+    /// The skill it starts.
+    pub skill: Option<Arc<StartedSkill>>,
     /// When it may go.
     pub goes: Goes,
     /// Whether the front end does it, and it is not for the model. See
@@ -45,6 +48,7 @@ impl<I> Waiting<I> {
             id,
             text: text.into(),
             images: Arc::default(),
+            skill: None,
             goes: Goes::default(),
             errand: false,
         }
@@ -54,6 +58,13 @@ impl<I> Waiting<I> {
     #[must_use]
     pub fn with_images(mut self, images: impl Into<Arc<[Image]>>) -> Self {
         self.images = images.into();
+        self
+    }
+
+    /// The same message, starting this skill.
+    #[must_use]
+    pub fn with_skill(mut self, skill: Option<Arc<StartedSkill>>) -> Self {
+        self.skill = skill;
         self
     }
 

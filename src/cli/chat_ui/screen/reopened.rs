@@ -63,6 +63,7 @@ impl Screen {
                 asked: None,
             });
         }
+        self.show_started(question.skill.as_ref());
         for image in question.images.iter() {
             let named = image.name.as_deref().unwrap_or("a picture");
             let line = Line::dim(format!("  + {}", make_safe(named)));

@@ -8,6 +8,7 @@
 //! without a terminal, a runtime or a clock.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -28,6 +29,7 @@ use crate::session::asked::AskedCall;
 use crate::session::note::{Returned, Tool};
 use crate::session::row::RowId;
 use crate::shell::{self, Ending, Shared};
+use crate::skills::StartedSkill;
 use crate::tools::builtins::{setup_hint, SetupHint, WEB_SEARCH_TOOL};
 use crate::tools::plan::{Plan, PlanStepStatus};
 use crate::types::{ProposalId, TurnId};
@@ -35,6 +37,7 @@ use crate::types::{ProposalId, TurnId};
 use super::composer::Composer;
 use super::markdown::{Markdown, Piece};
 use super::receipt::{tokens_in_short, Brief, Plans, Spends};
+use super::skills::{started_line, text_rows, Skills, SKILLS_SHOWN};
 use super::text::{count, elapsed, truncate, width, Line, Tone};
 use super::viewer::{AllOf, Did, Kept, Viewer};
 use super::{back_view, question, settings_view, slash, tool_render, tool_view};
@@ -520,6 +523,8 @@ pub(crate) struct Screen {
     sources: Vec<Line>,
     /// The list of files to point at with `@`.
     files: FileList,
+    /// What a name after a `/` can start besides the chat's own commands.
+    skills: Skills,
     /// The pictures dropped on the window.
     drops: drops::Drops,
     effects: Vec<Effect>,
@@ -579,6 +584,7 @@ impl Screen {
             notes: Vec::new(),
             sources: Vec::new(),
             files: FileList::default(),
+            skills: Skills::default(),
             drops: drops::Drops::default(),
             effects: Vec::new(),
         }
@@ -598,6 +604,24 @@ impl Screen {
     pub(crate) fn with_plain_answers(mut self, plain: bool) -> Self {
         self.markdown = Markdown::new(!plain);
         self
+    }
+
+    /// The skills the person can start by name.
+    pub(crate) fn knows_skills(&mut self, skills: Skills) {
+        self.skills = skills;
+    }
+
+    /// What there is to say under a message that started a skill: which, and
+    /// how to read all of what the model was given.
+    fn show_started(&mut self, skill: Option<&Arc<StartedSkill>>) {
+        let Some(skill) = skill else { return };
+        self.print(Block::User, started_line(skill), 2);
+        let name = make_safe(&skill.name);
+        self.keep(Kept {
+            title: Line::of(Tone::Brand, "› ").with(Tone::Strong, format!("The skill {name}")),
+            rows: text_rows(skill),
+            asked: None,
+        });
     }
 
     /// What the last change asks the actor to do, in order.
@@ -1121,6 +1145,7 @@ impl Screen {
                 News::WentIn(added) => {
                     self.flush_partial();
                     self.show_message(&added.said.text);
+                    self.show_started(added.said.skill.as_ref());
                     self.goes_with(None, &added.said.text);
                 }
             }
@@ -2083,20 +2108,24 @@ impl Screen {
     }
 
     fn complete(&mut self) {
-        let matches = slash::completions(self.composer.text());
-        let Some((first, _)) = matches.first() else {
+        let typed = self.composer.text();
+        let own = slash::completions(typed).into_iter();
+        let skills = self.skills.offered(typed).into_iter();
+        let matches: Vec<String> = own
+            .map(|(name, _)| name.to_string())
+            .chain(skills.map(|skill| skill.name))
+            .collect();
+        let Some(first) = matches.first() else {
             return;
         };
-        let shared = matches
-            .iter()
-            .fold((*first).to_string(), |shared, (name, _)| {
-                shared
-                    .chars()
-                    .zip(name.chars())
-                    .take_while(|(a, b)| a == b)
-                    .map(|(a, _)| a)
-                    .collect()
-            });
+        let shared = matches.iter().fold(first.clone(), |shared, name| {
+            shared
+                .chars()
+                .zip(name.chars())
+                .take_while(|(a, b)| a == b)
+                .map(|(a, _)| a)
+                .collect()
+        });
         if shared.len() > self.composer.text().len() {
             self.composer.set(&shared);
         }
@@ -2489,6 +2518,8 @@ impl Screen {
                     .with(Tone::Dim, truncate(what, room.saturating_sub(12))),
             );
         }
+        let spare = self.height.saturating_sub(rows.len() + 2);
+        rows.extend(self.skill_rows(typed, room, spare));
         if self.takes_text() {
             let spare = self.height.saturating_sub(rows.len() + 2);
             rows.extend(self.files.rows(room, spare));
@@ -2516,6 +2547,38 @@ impl Screen {
                 && !self.chats.holds_the_box())
             .then_some(caret),
         }
+    }
+
+    /// The skills that complete what is typed, below the chat's own commands.
+    fn skill_rows(&self, typed: &str, room: usize, spare: usize) -> Vec<Line> {
+        let offered = self.skills.offered(typed);
+        let most = spare.min(SKILLS_SHOWN);
+        let shown = if offered.len() > most {
+            most.saturating_sub(1)
+        } else {
+            offered.len()
+        };
+        let widest = offered.iter().take(shown).map(|skill| width(&skill.name));
+        let column = widest.max().unwrap_or_default().max(9) + 1;
+        let mut rows: Vec<Line> = offered
+            .iter()
+            .take(shown)
+            .map(|skill| {
+                Line::plain("  ")
+                    .with(Tone::Accent, format!("{:<column$}", skill.name))
+                    .with(
+                        Tone::Dim,
+                        truncate(&skill.what, room.saturating_sub(column + 2)),
+                    )
+            })
+            .collect();
+        if most > 0 && offered.len() > shown {
+            let more = offered.len() - shown;
+            rows.push(Line::dim(format!(
+                "  and {more} more skills: go on typing the name"
+            )));
+        }
+        rows
     }
 
     /// The input box's rows and where the cursor is among them.

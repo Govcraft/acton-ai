@@ -32,6 +32,7 @@ use crate::again::{
     AgainErrorKind, PlanTurn, RunPlan, RunsAgain, RunsConfig, RunsFinished, RunsStarted, StartRuns,
     StopRuns, MOST_RUNS,
 };
+use crate::approval::make_safe;
 use crate::attention::{
     Attention, Happened, Happening, Notice, Presence, Standing, StandingChanged, WorkEnd,
 };
@@ -81,6 +82,7 @@ use super::screen::{
     Effect, Ended, Facts, ForChats, Happened as InChat, Latest, Screen, FILES_SHOWN, TICK,
 };
 use super::settings_view::{self, Ask, Offer};
+use super::skills::Skills;
 use super::text::{Line, Tone};
 use super::{
     agents_md::{FileQuestion, Said, NOT_USED, NO_FILES},
@@ -1003,7 +1005,16 @@ pub(super) async fn run(
         ProjectFiles::start(&mut runtime, ai.project_files().showing_to(screen.handle())).await;
     screen.model.screen.points_at_files();
     screen.model.files = Some(files.clone());
-    let outbox = Outbox::start(&mut runtime, session.clone(), screen.handle(), &files).await;
+    let skills = Skills::of(ai);
+    screen.model.screen.knows_skills(skills.clone());
+    let outbox = Outbox::start(
+        &mut runtime,
+        session.clone(),
+        screen.handle(),
+        &files,
+        skills,
+    )
+    .await;
     screen.model.outbox = Some(outbox.clone());
     let others = OtherChats::start(&mut runtime, others).await;
     screen.model.others = Some(others.clone());
@@ -1783,7 +1794,7 @@ impl Chat<'_> {
         let lines = match slash::parse(text.trim()) {
             slash::SlashAction::Retry => self.retry().await,
             slash::SlashAction::Back => self.back().await,
-            slash::SlashAction::Help => help(),
+            slash::SlashAction::Help => help(&Skills::of(self.ai)),
             slash::SlashAction::Clear => vec![self.clear().await],
             slash::SlashAction::History => history_lines(&self.conv.history()),
             action @ (slash::SlashAction::Settings(_) | slash::SlashAction::Model(_)) => {
@@ -1816,6 +1827,15 @@ impl Chat<'_> {
             }
             slash::SlashAction::Agents => self.agents().await,
             slash::SlashAction::Exit => return Next::Leave,
+            slash::SlashAction::Unknown(name) if name.starts_with("/skill:") => {
+                vec![Line::plain("  ").with(Tone::Bad, "✗").with(
+                    Tone::Plain,
+                    format!(
+                        " There is no skill {}.",
+                        make_safe(&name["/skill:".len()..])
+                    ),
+                )]
+            }
             slash::SlashAction::Unknown(name) => vec![Line::plain("  ")
                 .with(Tone::Bad, "✗")
                 .with(Tone::Plain, format!(" {name} is not a command. "))
@@ -2541,7 +2561,7 @@ fn step_here(remedy: &Remedy) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn help() -> Vec<Line> {
+fn help(skills: &Skills) -> Vec<Line> {
     let mut lines = vec![Line::of(Tone::Strong, "  Commands")];
     for &(name, what) in slash::COMMANDS {
         lines.push(
@@ -2550,6 +2570,7 @@ fn help() -> Vec<Line> {
                 .with(Tone::Plain, what),
         );
     }
+    lines.extend(skills.help());
     lines.push(Line::new());
     lines.push(Line::of(Tone::Strong, "  Your own commands"));
     for (name, what) in [

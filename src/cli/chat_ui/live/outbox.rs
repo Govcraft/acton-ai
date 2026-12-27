@@ -5,9 +5,12 @@
 //! such as `/clear`. This actor takes one thing after the other. The screen
 //! goes on with the keys.
 
+use std::sync::Arc;
+
 use acton_reactive::prelude::*;
 
 use super::super::pictures;
+use super::super::skills::Skills;
 use super::super::slash::{self, SlashAction};
 use super::super::text::Line;
 use super::{refused, room_for_output, AboutPictures, Arrived, LiveScreen, Refused};
@@ -39,6 +42,7 @@ struct Way {
     screen: ActorHandle,
     /// Reads the pictures.
     files: ActorHandle,
+    skills: Skills,
 }
 
 impl Outbox {
@@ -47,12 +51,14 @@ impl Outbox {
         chat: Session,
         screen: &ActorHandle,
         files: &ActorHandle,
+        skills: Skills,
     ) -> ActorHandle {
         let mut outbox = runtime.new_actor::<Self>();
         outbox.model.to = Some(Way {
             chat,
             screen: screen.clone(),
             files: files.clone(),
+            skills,
         });
         outbox.mutate_on::<Entered>(|actor, ctx| {
             let entered = ctx.message().clone();
@@ -80,7 +86,9 @@ impl Way {
             let why = "  Type the command after the !, as in !git status.";
             return self.say_why(None, Line::dim(why)).await;
         }
-        if command.is_none() && slash::parse(text.trim()) != SlashAction::NotSlash {
+        let started = self.skills.started(text.trim());
+        let is_message = started.is_some() || slash::parse(text.trim()) == SlashAction::NotSlash;
+        if command.is_none() && !is_message {
             let errand = Errand::new(text.trim(), &self.screen);
             let row = errand.row().clone();
             let answer = match self.chat.running().await {
@@ -89,12 +97,17 @@ impl Way {
             };
             return self.heard(row, answer).await;
         }
-        let (said, about) = if command.is_some() {
+        let (mut said, mut about) = if command.is_some() {
             (Question::new(text.as_str()), Vec::new())
         } else {
             let (content, about) = pictures::prepared(Some(&self.files), text.trim()).await;
             (Question::from(&content), about)
         };
+        if started.is_some() {
+            let caution = self.skills.caution(text.trim());
+            about.extend(caution.map(|caution| Line::dim(format!("  {caution}"))));
+        }
+        said.skill = started.map(Arc::new);
         // A command is for the shell, and the model cannot take it in.
         let goes = if command.is_some() {
             Goes::AfterTheTurn

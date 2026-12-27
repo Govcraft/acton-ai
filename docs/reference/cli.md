@@ -487,6 +487,24 @@ They stay in the conversation, so a model that takes pictures sees them after yo
 
 An `@` in a `!` or `/` command, in an earlier message you brought back or in a paste opens no list until you type at it.
 
+### Start a skill by its name
+
+A skill is a folder with a `SKILL.md` that describes a way of working: how you write release notes, how you review a change. Name the folders in your config, or with `--skill-dir`:
+
+```toml
+[skills]
+paths = ["skills"]
+```
+
+Then `/release-notes v1.2` starts the skill `release-notes`. The model gets your message and the whole text of the skill in one go, so it doesn't have to find the skill first. Type `/` to see the skills after the chat's own commands, go on typing to narrow them, and press Tab to complete a name.
+
+- `$ARGUMENTS` in the skill's text stands for all that you typed after the name, `$0` and `$ARGUMENTS[0]` for the first word, `$1` for the second. If the text has no such place, what you typed goes at its end.
+- A command of the chat keeps its name. Start a skill called `clear` with `/skill:clear`. That form works for every skill.
+- Under your message the chat shows the skill's name and length. Ctrl+O opens the text the model was given. A chat you open again shows the same, also when the skill has changed since.
+- A skill written for another application can hold commands that the application runs while it reads the skill. Here they are not run: the model sees them as text, and the chat says so. The chat reads the skills when it starts.
+
+`acton-ai chat -m "/release-notes v1.2"` starts the skill too. A message that begins with `/` and names no skill is sent as it is.
+
 ### Say something while the model works
 
 You don't have to wait for the answer, or stop it, to correct the model. Type your message and press Enter while it works:
