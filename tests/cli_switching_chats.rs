@@ -4,6 +4,8 @@
 mod mock_llm;
 mod terminal;
 
+use acton_ai::clock::EventTime;
+use acton_ai::memory::persistence::{connect, create_heartbeat_entry, create_session};
 use acton_ai::memory::{
     ClaimSession, InitMemoryStore, MemoryStore, PersistenceConfig, SessionClaim,
 };
@@ -42,19 +44,24 @@ fn configure(server: &MockServer, dir: &Path, default: &str, more: &str) {
 }
 
 fn chat(dir: &Path, screen: &str, session: &str) -> tokio::process::Command {
+    let mut command = acton(dir, &["chat", "--create", "--session", session]);
+    command.env("ACTON_AI_CHAT_UI", screen);
+    command
+}
+
+fn acton(dir: &Path, args: &[&str]) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"));
     command
         .current_dir(dir)
         .arg("--config")
         .arg(dir.join("acton-ai.toml"))
-        .args(["chat", "--create", "--session", session])
+        .args(args)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", dir)
         .env("XDG_CONFIG_HOME", dir.join(".config"))
         .env("XDG_DATA_HOME", dir.join(".data"))
         .env("TERM", "xterm")
-        .env("ACTON_AI_CHAT_UI", screen)
         .kill_on_drop(true);
     command
 }
@@ -406,5 +413,91 @@ async fn a_single_message_does_not_take_a_chat_to_somebody_new() {
     let sent = send(&["--provider", "local"]).output().await;
     let sent = sent.expect("it runs");
     assert!(sent.status.success(), "{sent:?}");
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn a_job_kept_in_a_chat_does_not_open_the_way_to_somebody_new() {
+    let server =
+        MockServer::start(vec![Round::text("Near answer."), Round::text("Job done.")]).await;
+    let (_scratch, dir) = moved_away(&server).await;
+    let job = "\n[jobs.tidy]\nsystem_prompt = \"Tidy.\"\nmessage_template = \"Go.\"\ntools = []\n";
+    configure(&server, &dir, "far", &format!("{FAR}{job}"));
+    // The job's exchange does not say where it went.
+    let run = [
+        "--provider",
+        "local",
+        "run-job",
+        "tidy",
+        "--session",
+        "saved",
+    ];
+    let mut run = acton(&dir, &run);
+    let ran = run.stdin(std::process::Stdio::null()).output().await;
+    let ran = ran.expect("it runs");
+    assert!(ran.status.success(), "{ran:?}");
+
+    let mut send = chat(&dir, "pinned", "saved");
+    send.args(["-m", "and more"]);
+    let refused = send.stdin(std::process::Stdio::null()).output().await;
+    let refused = refused.expect("it runs");
+    let why = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(4), "{why}");
+    for wanted in ["this machine", "far.example.com", "Nothing was sent"] {
+        assert!(why.contains(wanted), "{wanted}: {why}");
+    }
+}
+
+#[tokio::test]
+async fn a_heartbeat_does_not_take_a_chat_to_somebody_new() {
+    let server = MockServer::start(vec![
+        Round::text("Near answer."),
+        Round::text("All is well."),
+    ])
+    .await;
+    let (_scratch, dir) = moved_away(&server).await;
+    let database = PersistenceConfig::new(dir.join("chats.db").to_string_lossy());
+    let (_db, conn) = connect(&database).await.expect("it opens");
+    let agent = acton_ai::types::AgentId::new();
+    let made = create_session(&conn, "empty", &agent, None, None).await;
+    made.expect("a session with nothing in it");
+    let due = EventTime::parse_rfc3339("2026-01-01T00:00:00Z").expect("a time");
+    for session in ["saved", "empty"] {
+        let entry = create_heartbeat_entry(&conn, session, "Look", Some("daily"), None, due);
+        entry.await.expect("an entry");
+    }
+    let beat = |args: &'static [&'static str]| {
+        let dir = dir.clone();
+        async move {
+            let ran = acton(&dir, args).output().await.expect("it runs");
+            let report: serde_json::Value = serde_json::from_slice(&ran.stdout).expect("a report");
+            let of = |session: &str| {
+                let results = report["results"].as_array().expect("a list");
+                let one = results.iter().find(|one| one["session_name"] == session);
+                one.map(|one| one["error"].as_str().unwrap_or("none").to_string())
+            };
+            (of("saved"), of("empty"))
+        }
+    };
+
+    let (saved, empty) = beat(&["heartbeat"]).await;
+    let saved = saved.expect("it was due");
+    for wanted in [
+        "this machine",
+        "far.example.com",
+        "Nothing was sent",
+        "--provider",
+    ] {
+        assert!(saved.contains(wanted), "{wanted}: {saved}");
+    }
+    // The other goes on: it has nothing to take anywhere, and only fails to
+    // reach a service that is not there.
+    let empty = empty.expect("it was due");
+    assert!(!empty.contains("Nothing was sent"), "{empty}");
+    assert_eq!(server.requests().len(), 1);
+
+    // Naming a provider is a yes.
+    let (saved, _) = beat(&["--provider", "local", "heartbeat", "--session", "saved"]).await;
+    assert_eq!(saved.as_deref(), Some("none"));
     assert_eq!(server.requests().len(), 2);
 }

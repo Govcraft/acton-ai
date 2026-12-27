@@ -6,12 +6,17 @@
 //! runtime's current time and exits, and `acton-ai serve` runs one per tick,
 //! against the tick's time.
 
+use crate::cli::chat_ui::chats_view::{place_said, who_answers};
 use crate::cli::error::CliError;
 use crate::cli::output::OutputWriter;
 use crate::cli::runtime::CliRuntime;
 use crate::cli::ConfigSource;
 use crate::clock::EventTime;
+use crate::config::conversation::ConversationSettings;
+use crate::llm::SamplingParams;
 use crate::memory::persistence;
+use crate::messages::Message;
+use crate::session::note::{self, AnsweredBy};
 use serde::Serialize;
 
 /// Options for the heartbeat command.
@@ -253,6 +258,8 @@ async fn execute_entry(
     let messages =
         persistence::load_conversation_messages(conn, &session_info.conversation_id).await?;
 
+    stays_where_it_is(rt, conn, &entry.session_name, &session_info, &messages).await?;
+
     let history_context = format_history_context(&messages);
     let system_prompt = build_system_prompt(&entry.summary, &history_context);
 
@@ -265,6 +272,51 @@ async fn execute_entry(
         .await?;
 
     Ok((response.text, response.token_count))
+}
+
+/// Makes sure that this run's provider is no news to the chat an entry reads.
+///
+/// The entry's prompt holds what was said in the chat, and nobody is there to
+/// ask whether it may go somewhere else than until now.
+///
+/// # Errors
+///
+/// When the chat is known to have been somewhere else, and nobody has named
+/// the provider for this run or moved the chat to it.
+async fn stays_where_it_is(
+    rt: &CliRuntime,
+    conn: &libsql::Connection,
+    name: &str,
+    session: &persistence::SessionInfo,
+    said: &[Message],
+) -> Result<(), CliError> {
+    let providers = rt.ai.providers();
+    let Some(provider) = providers.iter().find(|provider| provider.is_default) else {
+        return Ok(());
+    };
+    let named = rt.named_provider().map(ToString::to_string);
+    let kept = persistence::session_settings(conn, name).await?;
+    let settings =
+        ConversationSettings::read(kept.as_deref()).asked_for(named, SamplingParams::default());
+    if said.is_empty() || settings.agreed_to(provider) {
+        return Ok(());
+    }
+    let notes = persistence::load_turn_notes(conn, &session.conversation_id).await?;
+    let notes: Vec<_> = notes.iter().filter_map(note::read).collect();
+    let answering = AnsweredBy::of(provider);
+    let place = note::new_place(&answering, note::latest(said, &notes).as_ref())
+        .map(|place| place.knowing(&notes));
+    let Some(place) = place.filter(|place| place.leaves().is_some()) else {
+        return Ok(());
+    };
+    let [was, _] = place_said(name, &place);
+    let program = crate::cli::program_name();
+    Err(CliError::configuration(format!(
+        "{was} This entry would take what was said in it to {}. Nothing was sent. To agree, \
+         name the provider: `{program} --provider NAME heartbeat`, and the same with `serve`. \
+         Or open the chat with `{program} chat --session {name}`, say yes, and send a message.",
+        who_answers(&place)
+    )))
 }
 
 /// Update the heartbeat entry in the database after a successful run.

@@ -11,7 +11,7 @@ use std::io::Write as _;
 use crate::cli::chat_ui::chats_view::place_said;
 pub(super) use crate::cli::chat_ui::chats_view::who_answers;
 use crate::cli::error::CliError;
-use crate::session::note::{NewPlace, Sent};
+use crate::session::note::NewPlace;
 
 /// Asks whether the chat `name` may go to `place`. Only a yes counts.
 pub(super) async fn ask(name: &str, place: &NewPlace) -> bool {
@@ -40,7 +40,7 @@ pub(super) async fn ask(name: &str, place: &NewPlace) -> bool {
 ///
 /// When the chat is known to have been somewhere else.
 pub(super) fn refuse(name: &str, place: &NewPlace) -> Result<(), CliError> {
-    if matches!(place.last, None | Some(Sent::Unknown)) {
+    if place.leaves().is_none() {
         return Ok(());
     }
     let [was, _] = place_said(name, place);

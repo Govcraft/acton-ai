@@ -269,7 +269,14 @@ impl OpenedChat {
         // where the last question went, on a word given for one run, does
         // not move the chat there.
         let asks = matches!(opens_on, OpensOn::AskFirst { .. });
-        Ok(new.or_else(|| asks.then_some(NewPlace { answering, last })))
+        let new = new.or_else(|| {
+            asks.then(|| NewPlace {
+                answering,
+                known: last.clone(),
+                last,
+            })
+        });
+        Ok(new.map(|new| new.knowing(&notes)))
     }
 }
 
