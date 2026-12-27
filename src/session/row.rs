@@ -161,6 +161,31 @@ impl Question {
         self
     }
 
+    /// The images that its text does not name with `@`, in order: those the
+    /// person pasted or chose.
+    ///
+    /// A front end that puts a question back into the box, to be changed,
+    /// puts these beside the text and sends each as
+    /// [`Attached::Image`](crate::mention::Attached::Image). The others are
+    /// read again by their names. One that can't be told from a pasted one,
+    /// as it has no name, is here too, so that none is lost. The other way
+    /// round can't be seen: when a named file could not be read, a pasted
+    /// one that is called the same is taken for it.
+    ///
+    /// ```
+    /// use acton_ai::messages::Image;
+    /// use acton_ai::session::row::Question;
+    ///
+    /// let image = |name: &str| Image::from_bytes("image/png", b"...").with_name(name);
+    /// let asked = Question::new("Is it the one in @plan.png?")
+    ///     .with_images([image("copied picture"), image("plan.png")]);
+    /// assert_eq!(asked.attached(), [image("copied picture")]);
+    /// ```
+    #[must_use]
+    pub fn attached(&self) -> Vec<Image> {
+        crate::mention::attached_of(&self.text, &self.images)
+    }
+
     /// The same question, which started this skill.
     #[must_use]
     pub fn with_skill(mut self, skill: impl Into<Arc<StartedSkill>>) -> Self {
