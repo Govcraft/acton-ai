@@ -66,6 +66,8 @@ struct SessionDeletedResponse<'a> {
     records_deleted: usize,
     /// The records of the runs that `/again` made of its turns.
     runs_deleted: usize,
+    /// The turns whose changed files were kept.
+    kept_changes_deleted: usize,
     /// The file an earlier version kept for every session of this name. It
     /// is left, and can hold messages typed in this one.
     typed_messages_left: Option<&'a std::path::Path>,
@@ -252,6 +254,7 @@ async fn delete(
             conversation_id: &conversation,
             records_deleted: gone.turns,
             runs_deleted: gone.runs,
+            kept_changes_deleted: gone.kept_files,
             typed_messages_left: left.as_deref(),
         })?,
         OutputMode::Plain => {
@@ -276,7 +279,13 @@ async fn delete(
 }
 
 /// What to say of the records that went with a session.
-fn also_gone(Gone { turns, runs }: Gone) -> String {
+fn also_gone(
+    Gone {
+        turns,
+        runs,
+        kept_files,
+    }: Gone,
+) -> String {
     let of_turns = match turns {
         0 => String::new(),
         1 => " The record of its turn is deleted too.".to_string(),
@@ -287,7 +296,11 @@ fn also_gone(Gone { turns, runs }: Gone) -> String {
         1 => " So is the record of 1 run made with /again.".to_string(),
         n => format!(" So are the records of {n} runs made with /again."),
     };
-    format!("{of_turns}{of_runs}")
+    let of_files = match kept_files {
+        0 => "",
+        _ => " So are the copies of the files its tools changed.",
+    };
+    format!("{of_turns}{of_runs}{of_files}")
 }
 
 /// Has the store delete `name`, once it is known to exist and `force` says

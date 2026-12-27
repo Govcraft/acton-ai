@@ -37,6 +37,7 @@ use crate::case::suggest::{
     Suggestions,
 };
 use crate::case::{Expect, Observed};
+use crate::cli::chat_changes::ChatChanges;
 use crate::cli::chat_records::ChatRecords;
 use crate::cli::commands::eval::case::RecordedTurn;
 use crate::cli::error::CliError;
@@ -581,6 +582,7 @@ pub(super) async fn run(
         facts,
         settings,
         records,
+        changes,
         agents,
         cases,
         memory,
@@ -719,6 +721,7 @@ pub(super) async fn run(
         persist,
         keeper: keeper.as_ref(),
         records,
+        changes,
         memory,
     };
     let result = chat.run(&mut heard, agents).await;
@@ -1298,6 +1301,8 @@ struct Chat<'a> {
     keeper: Option<&'a ActorHandle>,
     /// What keeps a record of each turn, when turns are recorded.
     records: Option<ChatRecords>,
+    /// What keeps the files each turn changes.
+    changes: Option<ChatChanges>,
     /// Where `/case` keeps cases, and how.
     cases: super::CaseDesk,
     /// Who owns what the model was told of the project's memory, when it
@@ -1706,6 +1711,9 @@ impl Chat<'_> {
             .context_sources(files.iter().cloned());
         if let Some(Ok(recorder)) = &recorder {
             options = options.record(recorder).turn_id(turn.clone());
+        }
+        if let Some(changes) = &self.changes {
+            options = changes.keep(&turn, options).await;
         }
 
         let mut leaving = false;

@@ -1798,7 +1798,8 @@ pub(crate) fn model_may_propose(key: &[String]) -> bool {
 /// kept of it. No value of such a key loosens a rule, so a program may
 /// change it. The model may not: lower prices stretch a cap in dollars,
 /// counting turned off stops the count, and the records are what a
-/// person reads afterwards to see what it did.
+/// person reads afterwards to see what it did. The kept files are what
+/// the person undoes it with.
 fn measures_the_model(key: &[String]) -> bool {
     let parts: Vec<&str> = key.iter().map(String::as_str).collect();
     matches!(
@@ -1806,6 +1807,7 @@ fn measures_the_model(key: &[String]) -> bool {
         ["providers", _, "pricing", ..]
             | ["defaults", "usage_tracking"]
             | ["cli", "record" | "record_chat" | "record_chat_max_mb"]
+            | ["cli", "keep_changes" | "keep_changes_max_mb"]
             | ["persistence", "db_path" | "memory_path"]
     )
 }

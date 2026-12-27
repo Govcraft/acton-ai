@@ -25,6 +25,8 @@
 //!   run records, databases, the spend ledger, the control socket, skill
 //!   folders and a job's files;
 //! - open the control socket to other accounts (`socket_mode`);
+//! - keep no copy of the files a chat changes, or set how much the copies
+//!   and the records of every project's chats may take;
 //! - set a key this version does not know.
 //!
 //! [`CLASSES`] is that list, one row per key the configuration accepts. A
@@ -145,11 +147,13 @@ pub(crate) const CLASSES: &[(&str, Class, Looser)] = &[
     ("cli.approval", Judged, Approval),
     ("cli.default_session", Free, Never),
     ("cli.default_system_prompt", Free, Never),
+    ("cli.keep_changes", Judged, Never),
+    ("cli.keep_changes_max_mb", Judged, Never),
     ("cli.memory", Free, Never),
     ("cli.notify", Free, Never),
     ("cli.record", Inside("writes a record of each run"), Never),
     ("cli.record_chat", Free, Never),
-    ("cli.record_chat_max_mb", Free, Never),
+    ("cli.record_chat_max_mb", Judged, Never),
     ("cli.suggestions", Free, Never),
     ("context.auto_compact", Free, Never),
     ("context.compact_threshold", Free, Never),
@@ -500,6 +504,19 @@ fn judged_alone(path: &[String], value: &Value) -> Option<String> {
         // of each call.
         "cli.approval" => (!matches!(value.as_str(), Some("ask" | "deny")))
             .then(|| "lets every tool run without asking you".to_string()),
+        "cli.keep_changes" => (value.as_bool() != Some(true))
+            .then(|| "keeps no copy of the files a chat changes".to_string()),
+        // One limit for the chats of every project.
+        "cli.keep_changes_max_mb" => Some(format!(
+            "sets the size limit for the copies of changed files, which deletes old ones of your \
+             other projects too: {}",
+            megabytes(value)
+        )),
+        "cli.record_chat_max_mb" => Some(format!(
+            "sets the size limit for the records of chats, which deletes old ones of your other \
+             projects too: {}",
+            megabytes(value)
+        )),
         // Bits for anyone but the owner.
         "introspection.socket_mode" => (value.as_integer().is_none_or(|mode| mode & !0o700 != 0))
             .then(|| "lets other accounts on this machine use the control socket".to_string()),
@@ -508,6 +525,14 @@ fn judged_alone(path: &[String], value: &Value) -> Option<String> {
             listed(value)
         )),
         _ => None,
+    }
+}
+
+/// A size limit as a person reads it.
+fn megabytes(value: &Value) -> String {
+    match value.as_integer().and_then(|limit| limit.try_into().ok()) {
+        Some(limit) => super::list::mebibytes(limit),
+        None => listed(value),
     }
 }
 
@@ -1106,6 +1131,23 @@ mod tests {
                  [introspection]\nenabled = true\n",
             )
         );
+    }
+
+    #[test]
+    fn a_project_cannot_have_what_other_chats_keep_deleted() {
+        let text = "[cli]\nkeep_changes = false\nkeep_changes_max_mb = 1\n\
+                    record_chat_max_mb = 0\n";
+        assert_eq!(
+            does(text, &[]),
+            [
+                "[cli.keep_changes] keeps no copy of the files a chat changes",
+                "[cli.keep_changes_max_mb] sets the size limit for the copies of changed files, \
+                 which deletes old ones of your other projects too: 1 MB",
+                "[cli.record_chat_max_mb] sets the size limit for the records of chats, which \
+                 deletes old ones of your other projects too: no limit",
+            ]
+        );
+        assert!(does("[cli]\nkeep_changes = true\n", &[]).is_empty());
     }
 
     #[test]

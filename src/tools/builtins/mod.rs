@@ -251,6 +251,23 @@ pub(crate) fn named_path(
     }
 }
 
+/// The file a call of `tool` writes, where it really is, or why the call is
+/// refused. It need not be there yet.
+pub(crate) fn file_to_write(
+    tool: &str,
+    root: Option<&std::path::Path>,
+    validator: &PathValidator,
+    path: &str,
+) -> Result<std::path::PathBuf, ToolError> {
+    let path = named_path(tool, root, path)?;
+    if path.exists() {
+        validator.validate_file(&path)
+    } else {
+        validator.validate_parent(&path)
+    }
+    .map_err(|e| ToolError::validation_failed(tool, e.to_string()))
+}
+
 /// Builds a filesystem-capable builtin confined to `root`.
 ///
 /// `None` means the named tool has no filesystem boundary to confine — a
