@@ -20,6 +20,7 @@ use crate::memory::{
 use crate::secrets::Secrets;
 pub(crate) use crate::session::open::STORE_REPLY;
 use crate::session::open::{OpenChat, OpenError, OpenErrorKind, OpenedChat};
+use crate::session::row::{self, LastExchange};
 use crate::session::turn::Added;
 use crate::types::ConversationId;
 use acton_reactive::prelude::*;
@@ -337,6 +338,24 @@ fn not_opened(error: OpenError) -> CliError {
         OpenErrorKind::Store(error) => error.into(),
         kind @ OpenErrorKind::NoAnswer { .. } => {
             CliError::request(OpenError::from(kind).to_string())
+        }
+    }
+}
+
+/// Where the opened chat stopped the last time. A chat that cannot be read
+/// for this opens all the same, without it.
+pub(crate) async fn last_exchange(
+    opened: &OpenedChat,
+    store: &ActorHandle,
+) -> Option<LastExchange> {
+    if opened.created {
+        return None;
+    }
+    match opened.rows(store).await {
+        Ok(rows) => row::last_exchange(&rows),
+        Err(error) => {
+            tracing::warn!(%error, "the end of the saved chat could not be read");
+            None
         }
     }
 }

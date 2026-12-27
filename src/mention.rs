@@ -10,8 +10,10 @@
 //! - [`ProjectFiles`] is an actor for one folder. It walks the folder beside
 //!   its mailbox, keeps the list, and answers [`FindFiles`] with
 //!   [`FilesFound`].
-//! - [`PrepareMessage`] turns the text into what is sent: the pictures it
-//!   names, then the text as written.
+//! - [`PrepareMessage`] turns the text into what is sent: the pictures that
+//!   were [`Attached`], those it names, then the text as written.
+//! - [`mention_of`] writes a file of the project as a mention, for one that
+//!   was dropped or chosen another way.
 //!
 //! The list and the pictures keep to what the file tools may read, so a
 //! person isn't offered a file the model would then be refused.
@@ -29,7 +31,7 @@
 //! // `picker.matches`. On Enter, `picker.pick` says what to change.
 //!
 //! // Before sending.
-//! let ready = files.ask(PrepareMessage { text }).await?;
+//! let ready = files.ask(PrepareMessage::new(text)).await?;
 //! conversation.send(ready.content).await?;
 //! ```
 //!
@@ -54,7 +56,7 @@ pub use files::{
     StopFinding,
 };
 pub use picker::{Looking, Pick, Picker, Put};
-pub use pictures::{LeftOut, WhyLeftOut, MAX_PICTURE_BYTES};
+pub use pictures::{Attached, LeftOut, WhyLeftOut, MAX_PICTURE_BYTES};
 pub use rank::{FileMatch, MatchKind};
-pub use text::{mention_at, Mention};
+pub use text::{mention_at, mention_of, Mention};
 pub use walk::Coverage;

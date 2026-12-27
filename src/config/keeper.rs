@@ -303,7 +303,7 @@ impl SettingChange {
 
     /// What it does to the text. A table given to a section sets the keys
     /// it names, and leaves the others in the section as they are.
-    fn edits(&self) -> Vec<Edit> {
+    pub(crate) fn edits(&self) -> Vec<Edit> {
         match &self.value {
             Some(toml::Value::Table(table)) if !table.is_empty() && is_section(&self.key) => table
                 .iter()

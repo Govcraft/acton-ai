@@ -88,16 +88,13 @@ pub(crate) fn chatgpt_app() -> Result<crate::chatgpt::ChatGptApp, error::CliErro
 /// The folder the CLI keeps its ChatGPT sign-in in, whether or not anyone
 /// has signed in: `chatgpt` under the user configuration folder, or the
 /// folder `ACTON_AI_CHATGPT_DIR` names. No tool of any run may read it.
+#[cfg(any(feature = "tls-ring", feature = "fips"))]
 pub(crate) fn chatgpt_dir() -> Option<std::path::PathBuf> {
-    match std::env::var_os(CHATGPT_DIR_ENV) {
+    match std::env::var_os(crate::safe_defaults::SIGN_IN_FOLDER_ENV) {
         Some(folder) if !folder.is_empty() => Some(folder.into()),
         _ => crate::config::xdg_config_dir().map(|folder| folder.join("chatgpt")),
     }
 }
-
-/// Names another folder to keep the ChatGPT sign-in in. Windows has no
-/// other way to move it, which this project's tests need.
-pub(crate) const CHATGPT_DIR_ENV: &str = "ACTON_AI_CHATGPT_DIR";
 
 /// Points the ChatGPT sign-in at a stand-in on this machine, for tests.
 #[cfg(any(feature = "tls-ring", feature = "fips"))]

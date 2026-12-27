@@ -102,7 +102,7 @@ Facts about projects move out of the sessions database into a file of their own,
 
 **Breaking**, for code that uses facts:
 
-- `FactStore` is a new actor, and it answers the messages about facts: `SaveFact`, `UpdateFact`, `ForgetFact`, `ListFacts`, `ListFactEvents`, `ListFactProjects` and `EraseFactHistory`. A `MemoryStore` answers them with `FactError::WrongStore`. Start one with `FactStore::start(&mut runtime, &FactStoreConfig::shared(&config, None))` for the person's own work, and with `FactStoreConfig::in_memory()` or `FactStoreConfig::at(file)` for a test or a trial.
+- `FactStore` is a new actor, and it answers the messages about facts: `SaveFact`, `UpdateFact`, `ForgetFact`, `ListFacts`, `ListFactEvents`, `ListFactProjects` and `EraseFactHistory`. A `MemoryStore` answers them with `FactError::WrongStore`. Start one with `FactStore::start(&mut runtime, &FactStoreConfig::shared(&config, None), secrets)` for the person's own work, and with `FactStoreConfig::in_memory()` or `FactStoreConfig::at(file)` for a test or a trial.
 - `MemoryTools::new` takes the handle of a `ProjectMemory`, a new actor described below. The project, the application, the session and the store that counts its turns go into the `ProjectMemoryConfig` it starts from.
 - `SaveFact` has `refuse_nearly_the_same`. `true` refuses a fact that is saved in slightly other words, with `FactError::NearlySaved`, which carries the one that is there. `false` is the earlier behaviour.
 - `UpdateFact` and `ForgetFact` have `expected_revision`. Give the revision the change was decided on, and it is refused with `FactError::ChangedSince`, which carries the fact as it is, when someone else was faster. `None` is the earlier behaviour.
@@ -119,7 +119,8 @@ Also new: `Project::of_folder` finds the project of a folder a person picked, `c
 `ProjectMemory` is an actor for one chat. It remembers which facts the model was told, and in which wording:
 
 ```rust
-let facts = FactStore::start(&mut runtime, &FactStoreConfig::shared(&config, None)).await?;
+let place = FactStoreConfig::shared(&config, None);
+let facts = FactStore::start(&mut runtime, &place, ai.secret_source()).await?;
 let memory = ProjectMemory::start(
     &mut runtime,
     ProjectMemoryConfig::new(facts, project.key())

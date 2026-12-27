@@ -49,6 +49,7 @@ use crate::conversation::TurnEnded;
 use crate::facade::ActonAI;
 use crate::messages::Usage;
 use crate::record::RunRecord;
+use crate::secrets::Secrets;
 use crate::types::{ConversationId, TurnId};
 
 /// The most of one message the model is shown, in characters. A check is
@@ -264,6 +265,9 @@ pub enum SuggestionErrorKind {
     /// The answer checks only that the turn looked around with some tool,
     /// which another right run may not do.
     OnlyLooksAround,
+    /// The check or its name holds one of the runtime's keys or sign-in
+    /// tokens. The value is not repeated here.
+    HoldsASecret,
     /// The answer holds something that is no check of a case.
     NotChecks {
         /// Why, as [`Expect::from_json`] says it.
@@ -294,6 +298,9 @@ impl fmt::Display for SuggestionErrorKind {
             Self::OnlyLooksAround => f.write_str(
                 "the model's reply checked only which tools the turn looked around with",
             ),
+            Self::HoldsASecret => {
+                f.write_str("the model's reply held one of your keys or sign-in tokens")
+            }
             Self::NotChecks { why } => {
                 write!(f, "the model's reply held a check that is not known: {why}")
             }
@@ -393,14 +400,22 @@ fn handlers(actor: &mut ManagedActor<Idle, Suggesting>) {
         let Some(waiting) = actor.model.waiting.remove(&ended.turn_id) else {
             return Reply::ready();
         };
+        let turn = ended.turn_id.clone();
         let (outcome, usage) = match &ended.result {
-            Ok(response) => (
-                read(&response.text).map_or_else(
-                    |kind| SuggestionOutcome::Failed(kind.into()),
-                    SuggestionOutcome::Check,
-                ),
-                response.usage,
-            ),
+            Ok(response) => {
+                let (reply, usage) = (response.text.clone(), response.usage);
+                let secrets = actor.model.ai.as_ref().map(ActonAI::secret_source);
+                return Reply::pending(async move {
+                    // As they are now: a sign-in token can have been
+                    // renewed since the turn was recorded.
+                    let secrets = secrets.unwrap_or_default().now().await;
+                    let outcome = read(&reply, &secrets).map_or_else(
+                        |kind| SuggestionOutcome::Failed(kind.into()),
+                        SuggestionOutcome::Check,
+                    );
+                    waiting.answer(turn, outcome, usage).await;
+                });
+            }
             Err(error) if error.is_turn_cancelled() => {
                 (SuggestionOutcome::Skipped, Usage::default())
             }
@@ -410,7 +425,7 @@ fn handlers(actor: &mut ManagedActor<Idle, Suggesting>) {
                 (SuggestionOutcome::Failed(failed.into()), Usage::default())
             }
         };
-        Reply::pending(waiting.answer(ended.turn_id.clone(), outcome, usage))
+        Reply::pending(waiting.answer(turn, outcome, usage))
     });
 
     actor.act_on::<SkipSuggestion>(|actor, ctx| {
@@ -534,7 +549,7 @@ fn shortened(text: &str) -> String {
 
 /// Reads the model's reply as a check. Models wrap JSON in prose and code
 /// fences, so the object is found wherever it stands.
-fn read(reply: &str) -> Result<ProposedCheck, SuggestionErrorKind> {
+fn read(reply: &str, secrets: &Secrets) -> Result<ProposedCheck, SuggestionErrorKind> {
     let object = reply
         .find('{')
         .zip(reply.rfind('}'))
@@ -544,6 +559,10 @@ fn read(reply: &str) -> Result<ProposedCheck, SuggestionErrorKind> {
         serde_json::from_str(object).map_err(|error| SuggestionErrorKind::NotJson {
             why: error.to_string(),
         })?;
+    // Before anything is said of what the reply holds.
+    if secrets.are_in(&object) {
+        return Err(SuggestionErrorKind::HoldsASecret);
+    }
     let expect = match object.get("expect") {
         Some(expect) if expect.as_object().is_some_and(|checks| !checks.is_empty()) => expect,
         _ => return Err(SuggestionErrorKind::NoCheck),
@@ -610,12 +629,33 @@ mod tests {
         Expect::from_json(&expect).expect("checks")
     }
 
+    /// `reply`, read by a runtime that knows no secrets.
+    fn read_reply(reply: &str) -> Result<ProposedCheck, SuggestionErrorKind> {
+        read(reply, &Secrets::default())
+    }
+
+    #[test]
+    fn a_proposal_that_holds_a_key_is_refused_without_repeating_it() {
+        let key = "sk-live-0123456789";
+        let secrets = Secrets::new([key]);
+        for reply in [
+            json!({ "id": "x", "expect": { "contains": key } }),
+            json!({ "id": format!("uses {key}"), "expect": { "contains": "3" } }),
+            // No check either, and its error would name the field.
+            json!({ "id": "x", "expect": { key: "3" } }),
+        ] {
+            let refused = read(&reply.to_string(), &secrets).expect_err("it is refused");
+            assert_eq!(refused, SuggestionErrorKind::HoldsASecret);
+            assert!(!format!("{refused} {refused:?}").contains(key));
+        }
+    }
+
     #[test]
     fn a_reply_wrapped_in_prose_and_a_fence_is_read() {
         let reply = "Here is the check:\n```json\n{\"id\": \"Comment Count!\", \
                      \"expect\": {\"contains\": \"3\"}}\n```\nIt checks the number.";
 
-        let check = read(reply).expect("a check");
+        let check = read_reply(reply).expect("a check");
 
         assert_eq!(check.id.as_deref(), Some("comment-count"));
         assert_eq!(check.expect, checks(json!({ "contains": "3" })));
@@ -627,7 +667,7 @@ mod tests {
         // opens the file directly is as right.
         let reply = r#"{"id": "rust-edition", "expect": {"contains": ["2024"],
             "tools_called": ["list_directory", "read_file"]}}"#;
-        let check = read(reply).expect("a check");
+        let check = read_reply(reply).expect("a check");
         assert_eq!(
             check.expect,
             checks(json!({ "contains": ["2024"], "tools_called": ["read_file"] }))
@@ -636,18 +676,18 @@ mod tests {
         // Nothing but looking around: the demand goes, the fact stays.
         let reply = r#"{"id": "x", "expect": {"contains": "2024", "tools_called": "glob"}}"#;
         assert_eq!(
-            read(reply).expect("a check").expect,
+            read_reply(reply).expect("a check").expect,
             checks(json!({ "contains": "2024" }))
         );
 
         // A check of nothing else is no check.
         let reply = r#"{"id": "x", "expect": {"tools_called": ["list_directory", "update_plan"]}}"#;
-        assert_eq!(read(reply), Err(SuggestionErrorKind::OnlyLooksAround));
+        assert_eq!(read_reply(reply), Err(SuggestionErrorKind::OnlyLooksAround));
 
         // What a run must not call is left as the model wrote it.
         let reply = r#"{"id": "x", "expect": {"tools_not_called": ["glob"]}}"#;
         assert_eq!(
-            read(reply).expect("a check").expect,
+            read_reply(reply).expect("a check").expect,
             checks(json!({ "tools_not_called": ["glob"] }))
         );
     }
@@ -668,10 +708,13 @@ mod tests {
 
     #[test]
     fn a_reply_with_no_check_is_not_a_suggestion() {
-        assert_eq!(read("I cannot tell."), Err(SuggestionErrorKind::NoJson));
-        assert_eq!(read("} not json {"), Err(SuggestionErrorKind::NoJson));
+        assert_eq!(
+            read_reply("I cannot tell."),
+            Err(SuggestionErrorKind::NoJson)
+        );
+        assert_eq!(read_reply("} not json {"), Err(SuggestionErrorKind::NoJson));
         assert!(matches!(
-            read("{not json}"),
+            read_reply("{not json}"),
             Err(SuggestionErrorKind::NotJson { .. })
         ));
         for nothing in [
@@ -679,11 +722,11 @@ mod tests {
             r#"{"id": "x", "expect": {}}"#,
             r#"{"id": "x", "expect": {"contains": []}}"#,
         ] {
-            assert_eq!(read(nothing), Err(SuggestionErrorKind::NoCheck));
+            assert_eq!(read_reply(nothing), Err(SuggestionErrorKind::NoCheck));
         }
         // A misspelled check would never run.
         assert!(matches!(
-            read(r#"{"id": "x", "expect": {"contain": "3"}}"#),
+            read_reply(r#"{"id": "x", "expect": {"contain": "3"}}"#),
             Err(SuggestionErrorKind::NotChecks { why }) if why.contains("contain")
         ));
     }
