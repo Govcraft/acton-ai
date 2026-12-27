@@ -55,7 +55,7 @@ use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::messages::ToolDefinition;
 use crate::providers::ProviderLocation;
-use crate::secrets::Secrets;
+use crate::secrets::SecretSource;
 use crate::tools::{ToolError, ToolExecutionFuture, ToolExecutorTrait};
 use crate::types::ProposalId;
 
@@ -671,7 +671,7 @@ impl SettingsTool {
             words: self.words,
             how: self.how,
             also: self.also,
-            keys: self.runtime.secrets().await,
+            secrets: self.runtime.secret_source(),
             check_asker_every: self.check_asker_every,
             declined: Noes::default(),
             open: None,
@@ -1047,8 +1047,8 @@ struct SettingProposals {
     words: Words,
     how: Option<String>,
     also: Vec<(String, String)>,
-    /// Taken out of what the person writes with a no.
-    keys: Secrets,
+    /// Asked for what the person's words are cleaned of, each time.
+    secrets: SecretSource,
     check_asker_every: Duration,
     /// What the person said no to since they last spoke.
     declined: Noes<Proposable>,
@@ -1431,13 +1431,25 @@ fn handlers(builder: &mut ManagedActor<Idle, SettingProposals>) {
                     .model
                     .declined
                     .add(judged.setting, judged.shown.clone());
-                let words = answered.words.as_deref();
-                let words = words.and_then(|words| said(words, &actor.model.keys));
-                let answer = match words {
-                    Some(words) => format!("{DECLINED} They wrote: {words}"),
-                    None => DECLINED.to_string(),
+                let words = answered.words.filter(|words| !words.trim().is_empty());
+                let Some(words) = words else {
+                    return close(actor, Proposed::unchanged(DECLINED));
                 };
-                close(actor, Proposed::unchanged(answer))
+                let Some(open) = actor.model.open.take() else {
+                    return Reply::ready();
+                };
+                // Sign-in tokens are read from the disk, and the next
+                // proposal does not wait for that. This one is closed
+                // already. The stop waits until the call is answered.
+                let secrets = actor.model.secrets.clone();
+                actor.handle().tracker().spawn(async move {
+                    let answer = match said(&words, &secrets.now().await) {
+                        Some(words) => format!("{DECLINED} They wrote: {words}"),
+                        None => DECLINED.to_string(),
+                    };
+                    open.reply.send(Proposed::unchanged(answer)).await;
+                });
+                Reply::ready()
             }
             ProposalAnswer::Withdrawn => close(actor, Proposed::unchanged(WITHDRAWN)),
             ProposalAnswer::Done { saved } => {

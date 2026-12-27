@@ -7,6 +7,7 @@
 //! force and where each value came from.
 
 use super::chat::{apply, close, publish, Chat, ChatSession, Doing};
+use super::companions::Prepared;
 use super::note::AnsweredBy;
 use super::open::STORE_REPLY;
 use super::rules::Event;
@@ -20,6 +21,7 @@ use crate::providers::ProviderInfo;
 use crate::types::ConversationId;
 use acton_reactive::prelude::*;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// What a chat is sent with, for a front end to draw.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -37,6 +39,15 @@ pub struct ChatSettings {
     /// Why the last choice is not kept with the saved chat. It counts until
     /// the chat closes. `None` while there is nothing wrong.
     pub unsaved: Option<Arc<str>>,
+    /// Whether a choice waits to hear if this chat can have it. Until then
+    /// nothing goes to a model: what the person sends waits in the
+    /// [queue](super::view::View::queue).
+    pub choosing: bool,
+    /// Why a choice was not made that messages waited for. They were meant
+    /// for another model, so they wait on, until the person
+    /// [sends](super::chat::SendNext) them or takes them back. `None` while
+    /// nothing is held for that.
+    pub not_made: Option<Arc<NotChosen>>,
 }
 
 impl ChatSettings {
@@ -55,7 +66,12 @@ impl ChatSettings {
 /// front end that lets a person move from their own machine to a hosted
 /// service tells them so: [`ProviderInfo::location`] says where it goes.
 ///
-/// The answer is [`ChoiceMade`].
+/// What is sent after it goes to a model only once it is known whether the
+/// chat can have the value. Nothing overtakes it, so a front end need not
+/// wait for the answer, which is [`ChoiceMade`]. When a move to another
+/// provider is refused, whatever waits is held for the person: see
+/// [`ChatSettings::not_made`]. A turn that runs goes on with the provider it
+/// began with, and takes in nothing that is sent after a move.
 #[acton_message]
 pub struct ChooseForConversation {
     choice: ConversationChoice,
@@ -114,6 +130,17 @@ pub struct ConversationChoicesChanged {
     pub conversation: ConversationId,
 }
 
+/// The configuration has had [`LISTING`] to answer.
+#[acton_message]
+struct NotListed {
+    /// How many times it had been waited for when this was scheduled.
+    wait: u64,
+}
+
+/// How long a choice waits for the configuration. It is asked for what it
+/// holds in memory, so it answers at once if it answers at all.
+const LISTING: Duration = Duration::from_secs(5);
+
 /// The store answered, or did not.
 #[acton_message]
 struct ChoicesSaved {
@@ -129,6 +156,12 @@ pub(super) struct Choices {
     list: Option<SettingsList>,
     /// Choices that wait for a list to be checked against.
     asked: Vec<(ChooseForConversation, OutboundEnvelope)>,
+    /// The end of that wait, and which wait it is.
+    limit: Option<ScheduledSend>,
+    wait: u64,
+    /// A question the chat's companions are done with. It goes once it is
+    /// known where to.
+    prepared: Option<Prepared>,
     /// Those who hear when the choices are saved the next time.
     next: Vec<OutboundEnvelope>,
     saving: Option<Saving>,
@@ -141,16 +174,39 @@ struct Saving {
 }
 
 impl Choices {
-    /// As the last view had them.
-    pub(super) fn resumed(shown: ChatSettings) -> Self {
+    /// As the last view had them. Nobody waits any more for the answer to a
+    /// choice that was still open.
+    pub(super) fn resumed(mut shown: ChatSettings) -> Self {
+        if std::mem::take(&mut shown.choosing) {
+            shown.not_made = Some(Arc::new(NotChosen::NoAnswer));
+        }
         Self {
             shown,
             ..Self::default()
         }
     }
 
-    pub(super) fn view(&self) -> ChatSettings {
-        self.shown.clone()
+    /// `holds` is whether anything waits for the person to send it.
+    pub(super) fn view(&self, holds: bool) -> ChatSettings {
+        let mut shown = self.shown.clone();
+        shown.not_made = shown.not_made.filter(|_| holds);
+        shown
+    }
+
+    /// Forgets why messages are held, unless some still are.
+    pub(super) fn keep_reason_while(&mut self, holds: bool) {
+        if !holds {
+            self.shown.not_made = None;
+        }
+    }
+
+    /// Keeps a question back while a choice waits, or gives it back.
+    pub(super) fn keep_back(&mut self, prepared: Prepared) -> Option<Prepared> {
+        if self.shown.choosing {
+            self.prepared = Some(prepared);
+            return None;
+        }
+        Some(prepared)
     }
 
     /// Whether the store is being asked to keep them.
@@ -192,9 +248,19 @@ fn on(own: &ConversationSettings, ai: &ActonAI) -> String {
 pub(super) fn handlers(chat: &mut ManagedActor<Idle, ChatSession>) {
     chat.mutate_on::<ChooseForConversation>(|actor, ctx| {
         let asked = (ctx.message().clone(), ctx.reply_envelope());
-        actor.model.choices.asked.push(asked);
+        let mut doing = apply(actor, |_| Event::Choosing).0;
+        let choices = &mut actor.model.choices;
+        choices.asked.push(asked);
+        if !std::mem::replace(&mut choices.shown.choosing, true) {
+            choices.wait += 1;
+            let limit = NotListed { wait: choices.wait };
+            let limit = actor.handle().send_after(limit, LISTING);
+            actor.model.choices.limit = Some(limit);
+        }
+        publish(&mut actor.model);
         // What a setting takes may have changed since the last list.
-        Reply::pending(ask_for_the_list(actor))
+        doing.then(ask_for_the_list(actor));
+        doing.all()
     });
     chat.mutate_on::<ConfigChanged>(|actor, _| Reply::pending(ask_for_the_list(actor)));
     chat.mutate_on::<ConfigReloaded>(|actor, _| Reply::pending(ask_for_the_list(actor)));
@@ -209,12 +275,20 @@ pub(super) fn handlers(chat: &mut ManagedActor<Idle, ChatSession>) {
         let choices = &mut actor.model.choices;
         choices.list = Some(ctx.message().clone());
         choices.lists();
-        let asked = std::mem::take(&mut choices.asked);
         let mut doing = Doing::default();
-        for (choose, asker) in asked {
-            choose_one(actor, choose, asker, &mut doing);
-        }
+        choose_all(actor, take, &mut doing);
         save(actor);
+        publish(&mut actor.model);
+        doing.all()
+    });
+    chat.mutate_on::<NotListed>(|actor, ctx| {
+        let choices = &actor.model.choices;
+        if !choices.shown.choosing || choices.wait != ctx.message().wait {
+            return Reply::ready();
+        }
+        tracing::warn!("the configuration did not say whether a chat can have what was chosen");
+        let mut doing = Doing::default();
+        choose_all(actor, |_, _, _| Err(NotChosen::NoAnswer), &mut doing);
         publish(&mut actor.model);
         doing.all()
     });
@@ -273,13 +347,49 @@ fn ask_for_the_list(actor: &Chat) -> impl std::future::Future<Output = ()> + Sen
     async move { to_the_keeper.send(ListSettings).await }
 }
 
+/// Makes every choice that waits, as `take` can, and lets go what waited for
+/// them.
+fn choose_all(
+    actor: &mut Chat,
+    take: impl Fn(&mut Chat, ChooseForConversation, &mut Doing) -> Result<(), NotChosen>,
+    doing: &mut Doing,
+) {
+    let choices = &mut actor.model.choices;
+    if !std::mem::take(&mut choices.shown.choosing) {
+        return;
+    }
+    if let Some(limit) = choices.limit.take() {
+        limit.cancel();
+    }
+    // The last move to another provider is the one that counts.
+    let mut stays = None;
+    for (choose, asker) in std::mem::take(&mut choices.asked) {
+        let moves = matches!(choose.choice, ConversationChoice::Provider(_));
+        let taken = take(actor, choose, doing);
+        if moves {
+            stays = taken.as_ref().err().cloned();
+        }
+        choose_one(actor, taken, asker, doing);
+    }
+    let holds = stays.is_some();
+    if let Some(why) = stays {
+        actor.model.choices.shown.not_made = Some(Arc::new(why));
+    }
+    doing.extend(apply(actor, |at| Event::Chosen { holds, at }).0);
+    if let Some(prepared) = actor.model.choices.prepared.take() {
+        let me = actor.handle().clone();
+        doing.then(async move { me.send(prepared).await });
+    }
+}
+
+/// Tells who asked for a choice what became of it.
 fn choose_one(
     actor: &mut Chat,
-    choose: ChooseForConversation,
+    taken: Result<(), NotChosen>,
     asker: OutboundEnvelope,
     doing: &mut Doing,
 ) {
-    if let Err(why) = take(actor, choose, doing) {
+    if let Err(why) = taken {
         doing.then(async move { asker.send(ChoiceMade::Refused(why)).await });
         return;
     }

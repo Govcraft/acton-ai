@@ -488,6 +488,44 @@ fn no_other_try_goes_to_a_model_that_is_being_replaced() {
 }
 
 #[test]
+fn nothing_goes_to_a_model_while_a_choice_waits() {
+    let mut rules = Rules::default().unstored();
+    let (turn, ..) = asked(&submit(&mut rules, "one").1);
+    submit(&mut rules, "two");
+    rules.apply(Event::Choosing);
+    // Neither with the turn that runs nor after it, nor when the person asks
+    // for it.
+    assert_eq!(rules.hand_in(&turn), []);
+    assert_eq!(end(&mut rules, &turn, Outcome::answered("1")), []);
+    assert_eq!(rules.apply(Event::NextSent { at: at(4) }), []);
+    let row = RowId::new();
+    assert_eq!(rules.apply(Event::Retried { row, at: at(4) }), []);
+    assert_eq!(submit(&mut rules, "three").1, []);
+    assert_eq!(waiting(&rules), ["two", "three"]);
+
+    let chosen = |holds| Event::Chosen { holds, at: at(5) };
+    let effects = rules.apply(chosen(false));
+    let (turn, said, _) = asked(&effects);
+    assert_eq!(said, "two");
+
+    // The next choice is refused: what waits is the person's to send.
+    rules.apply(Event::Choosing);
+    assert_eq!(rules.apply(chosen(true)), []);
+    assert_eq!(rules.hand_in(&turn), []);
+    assert_eq!(end(&mut rules, &turn, Outcome::answered("2")), []);
+    assert!(rules.holds_what_waits());
+    let effects = rules.apply(Event::NextSent { at: at(6) });
+    let (turn, said, _) = asked(&effects);
+    assert_eq!(said, "three");
+    end(&mut rules, &turn, Outcome::answered("3"));
+
+    // With nothing waiting there is nothing to hold.
+    rules.apply(Event::Choosing);
+    assert_eq!(rules.apply(chosen(true)), []);
+    assert_eq!(asked(&submit(&mut rules, "four").1).1, "four");
+}
+
+#[test]
 fn a_chat_is_cleared_only_at_rest() {
     let mut rules = Rules::default();
     let (_, effects) = submit(&mut rules, "one");
