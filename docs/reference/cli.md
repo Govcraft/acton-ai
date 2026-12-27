@@ -236,6 +236,8 @@ That is the turn's tool calls and how many of them you allowed when asked, how l
 
 `in` on the tokens row is everything the model was sent. When a provider read part of it from its cache, the row says how much, as in `23,480 in (21,172 from cache) · 310 out`.
 
+The cap shown there and in the row at the bottom of the window is the one that would stop you first. When that is the one on the provider in use, it reads `$0.31 of $5 provider cap`, and the figure is what the provider has spent with all its models.
+
 ### Where an answer came from
 
 An answer says "according to the release notes" whether or not the model opened them. When a turn searched the web or fetched a page, the chat lists its sources under the answer, above the line on what the turn took, in the program's words and not the model's:
@@ -571,6 +573,7 @@ Choose one, or type `/model PROVIDER/MODEL`, for example `/model claude/claude-h
 
 - `--session` keeps the file as it is. The model then lasts until the chat closes, and a session that is opened again says that its model is not in your configuration.
 - `--save` also makes the model the default of every new chat.
+- A name you type that the provider does not list is taken too, because some services serve more than they list. Once the list has been open, the answer says so, with the section to take out of the file if the name was wrong.
 - The provider's caps count the model from its first request. While a cap in dollars covers the provider, a model with no known price is refused, and the answer says where to write the price.
 - The model that answers you can't add one.
 
@@ -580,7 +583,7 @@ Choose one, or type `/model PROVIDER/MODEL`, for example `/model claude/claude-h
 
 **Seven that count from the next chat.** `/settings records 256` sets the most the [turn records](#what-a-turn-took) of every chat may take together, and the records of the runs `/again` made, in MB each (`cli.record_chat_max_mb`; `0` is no limit). `/settings copies off` stops the chat keeping the [files it changes](#the-files-a-chat-changed) (`cli.keep_changes`). `/settings copies-limit 1000` sets the most those copies may take together, for all chats, in MB (`cli.keep_changes_max_mb`; `0` is no limit). When a turn begins, the copies of the oldest turns go until the rest fit, so a lower limit can take away what going back would undo. `/settings suggestions off` stops the chat asking the model for the check `/case` proposes (`cli.suggestions`). `/settings notify off` stops the chat [calling you back](#being-called-back) (`cli.notify`). `/settings date off` leaves today's date out of the instructions the model is sent (`defaults.date_in_prompt`; on in a chat when nothing sets it). `/settings releases off` stops offering the model `latest_release` (`web_search.latest_release`). None of them changes a chat that is already open.
 
-**A cap on one provider.** `cap` holds the whole run. `/settings provider-cap 5` sets the most a run may spend on the chat's provider, in dollars, and `none` takes it away. It is kept as `[budget.providers]` under the provider's name and covers all of the provider's models together, both caps can hold at once, and like `cap` it needs prices and asks for its word when it goes up.
+**A cap on one provider.** `cap` holds the whole run. `/settings provider-cap 5` sets the most a run may spend on the chat's provider, in dollars, and `none` takes it away. It is kept as `[budget.providers]` under the provider's name and covers all of the provider's models together, both caps can hold at once, and like `cap` it needs prices and asks for its word when it goes up. On a further model, its row and the one of `token-cap` name the cap on the provider as well, as in `none ($5.00 on all of claude)`.
 
 **A cap in tokens.** `token-cap` is the most tokens a run may use on the chat's provider, kept as `[budget.provider_tokens]` under the provider's name. It is the cap for a provider paid for by plan, which has no prices for a spend cap to count. `/settings token-cap 2,000,000` sets it and `/settings token-cap none` takes it away. Raising it or taking it away asks for the word, like the spend cap. It cannot be taken away while the configuration has a spend cap in dollars and the provider has no prices, because the next chat would refuse to start.
 

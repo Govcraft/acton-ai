@@ -27,6 +27,10 @@ pub struct TokenCap {
     /// this it is the answering provider's own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub whole_sign_in: bool,
+    /// Whether it is the cap on a provider that has further models, and the
+    /// count that of all of them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole_provider: bool,
 }
 
 impl TokenCap {
@@ -38,6 +42,7 @@ impl TokenCap {
             cap,
             estimated: false,
             whole_sign_in: false,
+            whole_provider: false,
         }
     }
 
@@ -55,6 +60,15 @@ impl TokenCap {
     pub const fn of_the_whole_sign_in(self) -> Self {
         Self {
             whole_sign_in: true,
+            ..self
+        }
+    }
+
+    /// The same figures, as those of a provider with all its models.
+    #[must_use]
+    pub const fn of_the_whole_provider(self) -> Self {
+        Self {
+            whole_provider: true,
             ..self
         }
     }

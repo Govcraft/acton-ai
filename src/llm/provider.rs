@@ -1077,7 +1077,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
     // Which models its service has. On the tracker, as the question about
     // its own model is: requests go on meanwhile.
     builder.act_on_sync::<AskService>(|actor, envelope| {
-        let entry = envelope.message().entry.clone();
+        let AskService { entry, asked } = envelope.message().clone();
         let reply_to = envelope.reply_envelope();
         let client = actor.model.client.clone();
         let model = configured_model(actor);
@@ -1095,7 +1095,12 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                     remedy: remedy(&error, &entry, &model),
                 }
             });
-            reply_to.send(ServiceAnswered { entry, outcome }).await;
+            let answered = ServiceAnswered {
+                entry,
+                asked,
+                outcome,
+            };
+            reply_to.send(answered).await;
         });
     });
 

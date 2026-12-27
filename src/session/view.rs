@@ -10,9 +10,11 @@
 //! it runs, and what it printed once it is over, in the row it leaves.
 
 use super::asked::AskedCall;
+use super::choices::ChatSettings;
 use super::note::Tool;
 use super::row::{Added, Row, RowId, What};
 use crate::clock::EventTime;
+use crate::config::tool::ProposeSetting;
 use crate::input::MessageQueue;
 use crate::session::note::Ending;
 use crate::types::TurnId;
@@ -34,6 +36,12 @@ pub struct View {
     pub queue: MessageQueue<RowId>,
     /// The tool calls that wait for the person's yes, oldest first.
     pub asked_calls: Arc<[AskedCall]>,
+    /// The changes to a setting that the model proposes and the person has
+    /// not answered. [`ProposeSetting::parts`] splits one into what they
+    /// have to read.
+    pub asked_settings: Arc<[ProposeSetting]>,
+    /// What the chat is sent with.
+    pub settings: ChatSettings,
     /// What is not in the store yet.
     pub unsaved: Unsaved,
     /// Whether the chat is closing. Nothing new is taken then.

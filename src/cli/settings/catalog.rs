@@ -870,7 +870,12 @@ impl Book<'_> {
     fn provider_cap(&self) -> Entry {
         let key = key(["budget", "providers", self.provider]);
         let base = self.base(&key, Id::ProviderCap, "provider-cap");
+        let budget = self.launch.config.budget.as_ref();
+        let shared = budget
+            .and_then(|budget| budget.providers.get(&self.place.entry))
+            .map(|cap| list::dollars(*cap));
         Entry {
+            shown: self.with_the_entrys(&base, shared),
             source: self.source(&key),
             kind: self.provider_kind(base.kind.clone()),
             ..base
@@ -882,10 +887,26 @@ impl Book<'_> {
     fn token_cap(&self) -> Entry {
         let key = key(["budget", "provider_tokens", self.provider]);
         let base = self.base(&key, Id::TokenCap, "token-cap");
+        let budget = self.launch.config.budget.as_ref();
+        let shared = budget
+            .and_then(|budget| budget.provider_tokens.get(&self.place.entry))
+            .map(|cap| list::grouped(*cap));
         Entry {
+            shown: self.with_the_entrys(&base, shared),
             source: self.source(&key),
             kind: self.provider_kind(base.kind.clone()),
             ..base
+        }
+    }
+
+    /// What a cap's row shows. A further model is also held by the cap on
+    /// its entry, `shared`, and "none" alone would say it is not.
+    fn with_the_entrys(&self, own: &Entry, shared: Option<String>) -> String {
+        match shared {
+            Some(cap) if self.place.model.is_some() => {
+                format!("{} ({cap} on all of {})", own.shown, self.place.entry)
+            }
+            _ => own.shown.clone(),
         }
     }
 
@@ -1510,6 +1531,30 @@ approval = "ask"
         );
         assert!(row(Id::Temperature).changes());
         assert!(!row(Id::Model).changes());
+    }
+
+    /// The cap on an entry holds its further models, so their own row does
+    /// not say "none" and stop there.
+    #[test]
+    fn a_further_models_caps_name_the_one_on_its_entry() {
+        let text = format!(
+            "{}[providers.local.models.other]\n[budget.providers]\nlocal = 5.0\n\
+             [budget.provider_tokens]\nlocal = 1000000\n",
+            FILE.replacen(
+                "default_provider = \"local\"",
+                "default_provider = \"local/other\"",
+                1
+            )
+        );
+        let sheet = sheet_of(&text, None);
+        let row = |id| sheet.entry(id).expect("listed").shown.clone();
+        assert_eq!(row(Id::ProviderCap), "none ($5.00 on all of local)");
+        assert_eq!(row(Id::TokenCap), "none (1,000,000 on all of local)");
+
+        let entrys = text.replacen("local/other", "local", 1);
+        let sheet = sheet_of(&entrys, None);
+        let shown = &sheet.entry(Id::ProviderCap).expect("listed").shown;
+        assert_eq!(shown, "$5.00");
     }
 
     #[test]

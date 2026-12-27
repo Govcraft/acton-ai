@@ -8,8 +8,8 @@ pub mod pricing;
 pub use acton_llm::Usage;
 pub use budget::{
     counted_tokens, crossings, decide, status, Budget, BudgetConfig, BudgetDecision, BudgetError,
-    BudgetEvent, BudgetScope, BudgetStatus, ScopeStatus, SharedTokenCap, Spend, TokenStatus,
-    DEFAULT_WARN_AT_PERCENT,
+    BudgetEvent, BudgetScope, BudgetStatus, DollarCap, ScopeStatus, SharedTokenCap, Spend,
+    TokenStatus, TokensCapped, DEFAULT_WARN_AT_PERCENT,
 };
 pub use ledger::{LedgerError, SpendHold, SpendLedger, SpendRecord};
 pub use pricing::{

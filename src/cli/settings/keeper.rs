@@ -1126,6 +1126,20 @@ fn save(
     Reply::pending(async move { request.send(change).await })
 }
 
+/// What is said of a model that its provider does not list, which may be a
+/// name that was typed wrong.
+fn not_on_its_list(adding: &Adding, name: &str) -> String {
+    let Adding { entry, model, .. } = adding;
+    let mut said = format!("'{entry}' does not list a model '{model}', so it may refuse it.");
+    if adding.change.keep != Some(Keep::ThisChat) {
+        said.push_str(&format!(
+            " If the name is wrong, go back with /model and take the section of '{name}' out of \
+             the file."
+        ));
+    }
+    said
+}
+
 /// Asks the runtime for a model it does not have yet, for the move that
 /// `change` is. The answer comes back as a message, and the move goes on
 /// from there.
@@ -1356,7 +1370,17 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
             return Reply::ready();
         };
         let step = match ctx.message() {
-            ModelAdded::Added { name, notices } => actor.model.model_runs(&adding, name, notices),
+            ModelAdded::Added {
+                name,
+                notices,
+                listed,
+            } => {
+                let mut notices = notices.clone();
+                if *listed == Some(false) {
+                    notices.insert(0, not_on_its_list(&adding, name));
+                }
+                actor.model.model_runs(&adding, name, &notices)
+            }
             ModelAdded::Refused { why } => Step::refused(why.clone()),
         };
         settle(actor, step, adding.reply)
@@ -3182,6 +3206,46 @@ api_key = "sk-ant-not-a-real-key"
             assert_eq!(changed.note, None, "nothing is added twice");
         }
         assert_eq!(written(&file), after);
+        ai.shutdown().await.expect("a clean shutdown");
+    }
+
+    /// A name the service does not list is added all the same, because some
+    /// serve more than they list. The person is told, and how to undo it.
+    /// Before there is a list, nothing is said.
+    #[tokio::test]
+    async fn a_model_its_provider_does_not_list_is_added_with_a_warning() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let server =
+            acton_ai_testkit::MockServer::start_with_models(vec![], &["qwen", "gemma"]).await;
+        let text = format!(
+            "default_provider = \"local\"\n[providers.local]\ntype = \"openai-compatible\"\n\
+             model = \"gemma\"\nbase_url = \"{}\"\ncontext_window_tokens = 8000\n",
+            server.base_url()
+        );
+        let (keeper, ai, _) = keeper_of_a_runtime(folder.path(), &text).await;
+        let note = async |value: &str, keep| match ask(&keeper, pick(value, keep)).await {
+            Outcome::Changed(changed) => changed.note.unwrap_or_default(),
+            other => panic!("nothing to confirm: {other:?}"),
+        };
+
+        let said = note("local/qwne", None).await;
+        assert!(!said.contains("does not list"), "{said}");
+        let listed = ai.list_models("local").await.expect("an answer").listed;
+        listed.expect("a list");
+        let said = note("local/qwen", None).await;
+        assert!(!said.contains("does not list"), "{said}");
+        let said = note("local/gema", None).await;
+        assert!(
+            said.contains("'local' does not list a model 'gema'"),
+            "{said}"
+        );
+        assert!(
+            said.contains("take the section of 'local/gema' out"),
+            "{said}"
+        );
+        let said = note("local/gemna", Some(Keep::ThisChat)).await;
+        assert!(said.contains("does not list a model 'gemna'"), "{said}");
+        assert!(!said.contains("out of the file"), "{said}");
         ai.shutdown().await.expect("a clean shutdown");
     }
 

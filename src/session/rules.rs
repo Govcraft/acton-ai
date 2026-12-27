@@ -11,16 +11,18 @@
 //! fails never ends the chat: what is not saved is named in the view, and
 //! goes with the next save.
 
-use super::asked::AskedCall;
+use super::asked::{AskedCall, SettingAnswer};
+use super::choices::ChatSettings;
 use super::note::{AnsweredBy, Consent, Ending, Receipt, Returned, Tool};
 use super::row::{sources, Added, Answer, Command, Question, Row, RowId, What};
 use super::view::{Retry, RunningCommand, RunningTurn, Step, Unsaved, View};
 use crate::approval::desk::{Answer as Answers, DecidedBy};
 use crate::clock::EventTime;
+use crate::config::tool::ProposeSetting;
 use crate::input::{Goes, MessageQueue, Waiting};
 use crate::policy::Refused;
 use crate::shell::command_in;
-use crate::types::TurnId;
+use crate::types::{ProposalId, TurnId};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -80,6 +82,14 @@ pub enum Event {
     /// The chat is about to go on behind another runtime. What waits stays,
     /// and nothing that was sent before this is missing from it.
     HandedOver,
+    /// Whether questions may be put to a model at all. They wait while the
+    /// person has to say which one.
+    MayAsk {
+        /// Whether they may.
+        may_ask: bool,
+        /// When.
+        at: EventTime,
+    },
     /// What waits may go again.
     Resumed {
         /// When.
@@ -133,6 +143,22 @@ pub enum Event {
         ticket: u64,
         /// What they said.
         answer: Answers,
+        /// What they wrote with it.
+        words: Option<String>,
+    },
+    /// The model proposes a change to a setting.
+    SettingAsked(ProposeSetting),
+    /// The proposal is not open any more.
+    SettingLetGo {
+        /// Which.
+        id: ProposalId,
+    },
+    /// The person answered a proposal.
+    SettingAnswered {
+        /// Which.
+        id: ProposalId,
+        /// What they said.
+        answer: SettingAnswer,
         /// What they wrote with it.
         words: Option<String>,
     },
@@ -299,11 +325,18 @@ pub enum Effect {
         /// What they wrote with it.
         words: Option<String>,
     },
-    /// The question that was answered is not open any more.
-    NotOpen {
-        /// The ticket that was named.
-        ticket: u64,
+    /// Do what the person said to a proposal, and say so to whoever waits
+    /// for it.
+    AnswerSetting {
+        /// The proposal.
+        proposal: ProposeSetting,
+        /// What they said.
+        answer: SettingAnswer,
+        /// What they wrote with it.
+        words: Option<String>,
     },
+    /// The question that was answered is not open any more.
+    NotOpen,
     /// The chat is not cleared: something runs, waits or is being saved.
     NotCleared,
     /// Nothing runs any more and the last save is answered, so the session
@@ -329,9 +362,12 @@ pub struct Rules {
     queue: MessageQueue<RowId>,
     /// Whether there is no store to save to.
     unstored: bool,
+    /// Whether no model may be asked until the person has named one.
+    asks_nobody: bool,
     /// Whether nothing the person sends is a command.
     questions_only: bool,
     asked: Vec<AskedCall>,
+    proposed: Vec<ProposeSetting>,
     unsaved: Unsaved,
     /// The first of the unsaved, while the store is asked to keep it.
     saving: Option<RowId>,
@@ -497,8 +533,8 @@ impl Rules {
     /// A chat as `view` last showed it, for whoever carries on with it.
     ///
     /// What the person was asked is not open any more: nobody waits for
-    /// the answer. What ran is shown as stopping: whoever carries on has to stop it, and
-    /// say so with [`Event::TurnEnded`] or [`Event::CommandEnded`].
+    /// the answer. What ran is shown as stopping: whoever carries on has to
+    /// stop it, and say so with [`Event::TurnEnded`] or [`Event::CommandEnded`].
     #[must_use]
     pub fn resumed(view: View) -> Self {
         let turn = view.turn.map(|turn| {
@@ -551,7 +587,8 @@ impl Rules {
         }
     }
 
-    /// What a front end draws.
+    /// What a front end draws. The rules know nothing of the chat's
+    /// [settings](View::settings) and leave them as they are by default.
     #[must_use]
     pub fn view(&self) -> View {
         let (turn, command) = match &self.running {
@@ -565,7 +602,9 @@ impl Rules {
             command,
             queue: self.queue.clone(),
             asked_calls: Arc::from(self.asked.as_slice()),
+            asked_settings: Arc::from(self.proposed.as_slice()),
             unsaved: self.unsaved.clone(),
+            settings: ChatSettings::default(),
             closing: self.closing != Closing::Open,
         }
     }
@@ -616,7 +655,7 @@ impl Rules {
                 self.queue.take_back(&row);
             }
             Event::NextSent { at } => {
-                if !self.is_busy() {
+                if !self.is_busy() && !self.asks_nobody {
                     let next = self.queue.send_next();
                     return self.send_waiting(next, at);
                 }
@@ -625,6 +664,12 @@ impl Rules {
             Event::StopRequested { row } => return self.stop(Some(&row)),
             Event::Paused => self.queue.pause(),
             Event::HandedOver => self.queue.hand_over(),
+            Event::MayAsk { may_ask, at } => {
+                let may_go = std::mem::replace(&mut self.asks_nobody, !may_ask) && may_ask;
+                if may_go {
+                    return self.go_on(at);
+                }
+            }
             Event::Resumed { at } => {
                 self.queue.resume();
                 return self.go_on(at);
@@ -669,6 +714,21 @@ impl Rules {
                 answer,
                 words,
             } => return vec![self.call_answered(ticket, answer, words)],
+            Event::SettingAsked(proposal) => {
+                self.proposed.retain(|open| open.id != proposal.id);
+                if self.step() != Some(Step::Stopping) {
+                    self.proposed.push(proposal);
+                }
+            }
+            Event::SettingLetGo { id } => self.proposed.retain(|open| open.id != id),
+            Event::SettingAnswered { id, answer, words } => {
+                let at = self.proposed.iter().position(|open| open.id == id);
+                return vec![at.map_or(Effect::NotOpen, |at| Effect::AnswerSetting {
+                    proposal: self.proposed.remove(at),
+                    answer,
+                    words,
+                })];
+            }
             Event::CallDecided { turn, call, by } => {
                 if let Some(live) = self.live(&turn) {
                     live.consented(&call, |before| consent(by, before));
@@ -766,7 +826,7 @@ impl Rules {
         } else {
             // What was sent before goes first, so nothing overtakes a
             // message that waits for its save or for another model.
-            if self.is_busy() || self.queue.is_paused() {
+            if self.is_busy() || self.queue.is_paused() || self.asks_nobody {
                 let is_command = self.command_in(&said.text).is_some() && said.images.is_empty();
                 let goes = if is_command { Goes::AfterTheTurn } else { goes };
                 let waiting = Waiting::new(row, said.text)
@@ -833,7 +893,7 @@ impl Rules {
     /// is written, whatever this one does. Only a row that says no answer is
     /// on record makes way.
     fn retried(&mut self, row: RowId, at: EventTime) -> Vec<Effect> {
-        if self.is_busy() || self.closing != Closing::Open {
+        if self.is_busy() || self.asks_nobody || self.closing != Closing::Open {
             return Vec::new();
         }
         let asked = self.rows.iter().rev().find_map(|row| match &row.what {
@@ -862,6 +922,7 @@ impl Rules {
                 live.step = Step::Stopping;
                 // Nobody waits for an answer now.
                 self.asked.clear();
+                self.proposed.clear();
                 vec![Effect::CancelTurn {
                     turn: live.turn.clone(),
                 }]
@@ -890,7 +951,7 @@ impl Rules {
 
     fn call_answered(&mut self, ticket: u64, answer: Answers, words: Option<String>) -> Effect {
         let Some(at) = self.asked.iter().position(|open| open.ticket == ticket) else {
-            return Effect::NotOpen { ticket };
+            return Effect::NotOpen;
         };
         let asked = self.asked.remove(at);
         if let Some(live) = self.live(&asked.turn) {
@@ -941,7 +1002,7 @@ impl Rules {
 
     /// Sends the next message that waits, if nothing runs and it may go.
     fn go_on(&mut self, at: EventTime) -> Vec<Effect> {
-        if self.is_busy() || self.closing != Closing::Open {
+        if self.is_busy() || self.asks_nobody || self.closing != Closing::Open {
             return Vec::new();
         }
         let next = self.queue.pop();

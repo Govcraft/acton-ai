@@ -7,6 +7,7 @@
 //! - [`sessions`] runs open chats, each in an actor of its own, and
 //!   [`chat`] is what such an actor is told and says.
 //! - [`asked`] is what a chat asks the person, and how they answer.
+//! - [`choices`] is the provider, effort and temperature of a chat.
 //! - [`view`] is an open chat at one moment, with what runs and what waits.
 //! - [`row`] is a chat as a list to draw: questions, answers and commands.
 //!
@@ -20,6 +21,7 @@
 pub mod asked;
 pub mod back;
 pub mod chat;
+pub mod choices;
 mod ledger;
 pub mod note;
 pub mod open;

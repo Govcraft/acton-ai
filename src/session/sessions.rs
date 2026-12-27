@@ -27,11 +27,14 @@
 
 use super::asked::{Attend, Presence};
 use super::chat::{configure, Carried, ChatSession, Close, Setup};
+use super::choices::ChatSettings;
 use super::ledger::{Ledger, Place};
 use super::open::OpenedChat;
 use super::row::{Row, RowId};
 use super::turn::Saved;
 use super::view::View;
+use crate::config::conversation::{ConversationSettings, OpensOn};
+use crate::config::tool::StartedSettingsTool;
 use crate::conversation::Conversation;
 use crate::facade::ActonAI;
 use crate::input::MessageQueue;
@@ -76,6 +79,7 @@ pub struct Session {
     /// Each [`Presence`] listens to it, which is how they are counted.
     people: tokio::sync::watch::Sender<()>,
     shell: Option<ActorHandle>,
+    proposals: Option<ActorHandle>,
 }
 
 impl Session {
@@ -173,6 +177,8 @@ pub struct OpenSession {
     saved: Option<(OpenedChat, ActorHandle)>,
     commands: Option<ShellOptions>,
     kept_files: Option<ActorHandle>,
+    settings_tool: Option<StartedSettingsTool>,
+    settings: Option<ConversationSettings>,
 }
 
 impl OpenSession {
@@ -188,6 +194,8 @@ impl OpenSession {
             saved: None,
             commands: None,
             kept_files: None,
+            settings_tool: None,
+            settings: None,
         }
     }
 
@@ -238,12 +246,39 @@ impl OpenSession {
         self
     }
 
+    /// Lets the model look up and propose settings with `tool`, which was
+    /// installed in the conversation. Start it with
+    /// [`Asker::of_the_chat`](crate::config::tool::Asker::of_the_chat):
+    /// proposals are then in [`View::asked_settings`], for whoever is there
+    /// to answer.
+    ///
+    /// The tool is the chat's own from here on, and stops with it.
+    #[must_use]
+    pub fn with_settings_tool(mut self, tool: &StartedSettingsTool) -> Self {
+        self.settings_tool = Some(tool.clone());
+        self
+    }
+
+    /// Sends the chat with these settings. Without this they are what is
+    /// saved with it, [`OpenedChat::settings`]. Lay what your front end was
+    /// asked for over those, with
+    /// [`asked_for`](ConversationSettings::asked_for).
+    ///
+    /// From here on they decide about the provider and the sampling. What
+    /// the builder of the conversation was given for them does not count.
+    #[must_use]
+    pub fn with_settings(mut self, settings: ConversationSettings) -> Self {
+        self.settings = Some(settings);
+        self
+    }
+
     /// Opens it under `sessions`. A conversation that has a session already
     /// keeps that one, and this gives it back.
     ///
     /// # Errors
     ///
     /// When the chat is saved under another ID than the conversation has,
+    /// when the runtime has no provider of the name that was asked for,
     /// when `sessions` does not answer, or when the session did not start.
     pub async fn ask(self, sessions: &ActorHandle) -> Result<Session, SessionError> {
         let conversation = self.conversation.id().clone();
@@ -256,11 +291,26 @@ impl OpenSession {
                 });
             }
         }
+        let kept = self
+            .saved
+            .as_ref()
+            .map(|(opened, _)| opened.settings.clone())
+            .unwrap_or_default();
+        let written = kept.written();
+        let settings = self.settings.unwrap_or(kept);
+        let provider = settings.opens_on(&self.ai.providers());
+        if let OpensOn::Chosen(name) = &provider {
+            if !self.ai.has_provider(name) {
+                let name = name.clone();
+                return Err(SessionError::NoProvider { name });
+            }
+        }
         let found = sessions
             .ask(FindSession::of(conversation.clone()))
             .await
             .map_err(SessionError::no_answer)?;
         if let Some(session) = found.session {
+            stop(self.settings_tool.map(|tool| tool.proposals().clone())).await;
             return Ok(session);
         }
         let mut runtime = self.ai.runtime().clone();
@@ -284,19 +334,21 @@ impl OpenSession {
             Some(kept) => keep_files(kept, conversation).await,
             None => None,
         };
-        let carried = watch::Sender::new(Carried::new(Ledger::new(saved, &self.rows)));
+        let carried = watch::Sender::new(Carried::new(Ledger::new(saved, &self.rows), written));
         let setup = Setup {
             ai: self.ai,
             conversation: self.conversation,
             shell,
             place,
             files,
+            proposals: self.settings_tool.map(|tool| tool.proposals().clone()),
             people: tokio::sync::watch::Sender::new(()),
             sessions: sessions.clone(),
             carried,
             view: watch::Sender::new(View {
                 rows: self.rows,
                 queue: self.queue,
+                settings: ChatSettings::of(settings, provider),
                 ..View::default()
             }),
         };
@@ -343,6 +395,11 @@ pub enum SessionError {
         /// The one that was given.
         given: Box<ConversationId>,
     },
+    /// The runtime has no provider of the name the front end asked for.
+    NoProvider {
+        /// The name.
+        name: String,
+    },
     /// The session did not start.
     NotStarted {
         /// Why.
@@ -372,6 +429,7 @@ impl std::fmt::Display for SessionError {
                 f,
                 "the chat is saved as {saved}, and the conversation given for it is {given}"
             ),
+            Self::NoProvider { name } => write!(f, "no provider is named '{name}'"),
             Self::NotStarted { why } => write!(f, "the session did not start: {why}"),
         }
     }
@@ -481,7 +539,7 @@ impl Sessions {
             let asker = ctx.reply_envelope();
             if let Some(session) = actor.model.open.get(&conversation).cloned() {
                 // Somebody else opened it a moment before.
-                let shell = setup.shell.clone();
+                let (shell, proposals) = (setup.shell.clone(), setup.proposals.clone());
                 return Reply::pending(async move {
                     asker
                         .send(SessionStarted {
@@ -489,11 +547,13 @@ impl Sessions {
                         })
                         .await;
                     stop(shell).await;
+                    stop(proposals).await;
                 });
             }
             let name = setup.place.as_ref().map(|place| place.session.clone());
             let (view, shell) = (setup.view.subscribe(), setup.shell.clone());
             let people = setup.people.clone();
+            let proposals = setup.proposals.clone();
             actor.model.started += 1;
             let number = actor.model.started;
             let config = ActorConfig::for_supervised_child(
@@ -517,6 +577,7 @@ impl Sessions {
                     return Reply::pending(async move {
                         asker.send(SessionStarted { session }).await;
                         stop(shell).await;
+                        stop(proposals).await;
                     });
                 }
             };
@@ -528,6 +589,7 @@ impl Sessions {
                 view,
                 people,
                 shell,
+                proposals,
             };
             actor
                 .model
@@ -564,6 +626,7 @@ impl Sessions {
                     tracing::warn!(%error, "a session that closed was gone already");
                 }
                 stop(session.shell).await;
+                stop(session.proposals).await;
                 Left { number }
             };
             let leaving = BackgroundTurn::start(actor.handle(), leaving);
@@ -576,10 +639,11 @@ impl Sessions {
     }
 }
 
-async fn stop(shell: Option<ActorHandle>) {
-    if let Some(shell) = shell {
-        if let Err(error) = shell.stop().await {
-            tracing::warn!(%error, "a session's shell did not stop");
+/// Stops an actor that is one session's own.
+async fn stop(its: Option<ActorHandle>) {
+    if let Some(its) = its {
+        if let Err(error) = its.stop().await {
+            tracing::warn!(%error, "an actor of a closed session did not stop");
         }
     }
 }

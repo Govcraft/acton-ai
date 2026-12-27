@@ -7,7 +7,7 @@
 mod mock_llm;
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use acton_ai::conversation::{Conversation, TurnOptions};
 use acton_ai::kept_files::{
@@ -867,6 +867,44 @@ async fn what_is_kept_goes_with_its_session() {
     }
 }
 
+/// Has what is kept of `conversation` look as if it was kept two days ago.
+fn two_days_ago(kept: &Path, conversation: &ConversationId) {
+    let then = SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
+    for name in ["changes.jsonl", "of.json"] {
+        let file = kept.join(conversation.to_string()).join(name);
+        if file.exists() {
+            let file = std::fs::File::options().write(true).open(file);
+            let set = file.expect("it opens").set_modified(then);
+            set.expect("its time can be set");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_leaves_a_chat_that_may_not_be_saved_yet() {
+    let fixture = Fixture::new(vec![]).await;
+    let saved = Saved::new(&fixture, "chats.db").await;
+    let (new, old) = (ConversationId::new(), ConversationId::new());
+    let engine = saved.program(&fixture, &[&new, &old]).await;
+    engine.stop().await.expect("it stops");
+    two_days_ago(&fixture.kept_folder(), &old);
+
+    // An app starts its next engine before it saves the chat's first turn.
+    let next = saved.program(&fixture, &[]).await;
+    let folder = |id: &ConversationId| fixture.kept_folder().join(id.to_string());
+    tokio::time::timeout(PATIENCE, async {
+        while folder(&old).exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("what is old goes");
+    // The end of the actor waits for the whole pass.
+    next.stop().await.expect("it stops");
+
+    assert!(folder(&new).join("changes.jsonl").is_file());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_removes_only_what_its_own_database_lost() {
     let fixture = Fixture::new(vec![]).await;
@@ -897,6 +935,9 @@ async fn a_start_removes_only_what_its_own_database_lost() {
     let beside = Saved::on(&elsewhere, ours.database.clone()).await;
     beside.delete("gone").await;
 
+    for conversation in [&gone, &stays, &other, &unsaved, &nameless, &still_open] {
+        two_days_ago(&fixture.kept_folder(), conversation);
+    }
     let there = |conversation: &ConversationId| {
         let folder = fixture.kept_folder().join(conversation.to_string());
         folder.is_dir()

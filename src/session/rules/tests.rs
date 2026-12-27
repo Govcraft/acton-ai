@@ -619,7 +619,7 @@ fn an_answer_says_who_let_each_of_its_calls_run() {
     let no = answers(&mut rules, 1, Answers::No);
     assert_eq!(no, [took(1, Answers::No)]);
     let late = answers(&mut rules, 1, Answers::Yes);
-    assert_eq!(late, [Effect::NotOpen { ticket: 1 }]);
+    assert_eq!(late, [Effect::NotOpen]);
     // Of "c" nothing is heard any more.
     assert_eq!(rules.apply(Event::CallLetGo { ticket: 2 }), []);
     assert!(rules.view().asked_calls.is_empty());
@@ -641,7 +641,7 @@ fn an_answer_says_who_let_each_of_its_calls_run() {
 }
 
 #[test]
-fn who_let_a_call_run_may_be_heard_before_that_it_started() {
+fn who_let_a_call_run_may_be_heard_before_it_starts_or_after_it_ends() {
     let mut rules = Rules::default();
     let (_, effects) = submit(&mut rules, "one");
     let (turn, ..) = asked(&effects);
@@ -651,9 +651,18 @@ fn who_let_a_call_run_may_be_heard_before_that_it_started() {
     for call in ["a", "b", "c"] {
         started(&mut rules, &turn, call);
     }
+    // Or after it is over. The engine gives every call a name of its own.
+    started(&mut rules, &turn, "d");
+    returned(&mut rules, &turn, "d");
+    decided(&mut rules, &turn, "d", DecidedBy::Person);
     let live = rules.view().turn.expect("it runs");
     let consents: Vec<_> = live.tools.iter().map(|tool| tool.consent).collect();
-    let expected = [Consent::AlwaysAllowed, Consent::Declined, Consent::NotAsked];
+    let expected = [
+        Consent::AlwaysAllowed,
+        Consent::Declined,
+        Consent::NotAsked,
+        Consent::Allowed,
+    ];
     assert_eq!(consents, expected);
 }
 
@@ -669,5 +678,5 @@ fn a_turn_that_is_being_stopped_asks_nothing() {
     call_asked(&mut rules, &turn, 2, "b");
     assert!(rules.view().asked_calls.is_empty());
     let late = answers(&mut rules, 2, Answers::Yes);
-    assert_eq!(late, [Effect::NotOpen { ticket: 2 }]);
+    assert_eq!(late, [Effect::NotOpen]);
 }

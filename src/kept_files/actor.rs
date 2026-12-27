@@ -93,8 +93,9 @@ impl KeptFilesConfig {
     ///
     /// Each conversation's folder then says which database it belongs to.
     /// At the start, what is kept for conversations without a session goes,
-    /// if it names this database. Only name a store that every conversation
-    /// is saved in.
+    /// if it names this database and nothing was kept there for a day. Until
+    /// then the session may still be on its way. Only name a store that every
+    /// conversation is saved in.
     #[must_use]
     pub fn with_sessions_in(mut self, store: &ActorHandle, database: impl Into<PathBuf>) -> Self {
         self.sessions = Some(SessionsIn {

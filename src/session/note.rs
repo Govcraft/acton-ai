@@ -61,6 +61,7 @@ pub use sources::TurnSources;
 use crate::memory::{note as said_note, TurnNote, COMPACTION_NOTICE, MAX_TURN_NOTE_BYTES};
 use crate::messages::{Message, MessageRole};
 use crate::policy::Refused;
+use crate::providers::{ProviderInfo, ProviderLocation};
 use crate::secrets::clean_value;
 use crate::types::TurnId;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -262,6 +263,20 @@ impl AnsweredBy {
             model: model.into(),
             place,
         }
+    }
+
+    /// An answer of `provider`, as the runtime describes it.
+    #[must_use]
+    pub fn of(provider: &ProviderInfo) -> Self {
+        let place = match &provider.location {
+            _ if provider.uses_chatgpt_plan => Sent::ChatGptPlan,
+            ProviderLocation::ThisMachine => Sent::Here,
+            ProviderLocation::PrivateNetwork { host } | ProviderLocation::Hosted { host } => {
+                Sent::Host(host.clone())
+            }
+            ProviderLocation::Unknown => Sent::Unknown,
+        };
+        Self::new(provider.name.as_str(), provider.model.as_str(), place)
     }
 }
 

@@ -27,6 +27,7 @@
 use super::types::{finite_sample, ActonAIConfig, NamedProviderConfig, PricingFileConfig};
 use crate::error::ActonAIError;
 use crate::llm::{ExtraBody, ReasoningEffort, SamplingParams};
+use crate::providers::{sort_for_a_picker, ProviderFacts, ProviderInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -292,6 +293,41 @@ impl ActonAIConfig {
         self
     }
 
+    /// The providers a runtime launched with this configuration has, as
+    /// [`ActonAI::providers`](crate::facade::ActonAI::providers) lists them,
+    /// for a picker that is shown before a launch.
+    ///
+    /// Nothing is started and nobody is asked. So no context window is
+    /// known, and a model on an Ollama server is listed with every reasoning
+    /// effort. A provider the program adds itself is not here.
+    #[must_use]
+    pub fn provider_infos(&self) -> Vec<ProviderInfo> {
+        let default = self.effective_default().map(str::to_string);
+        let services = self.services();
+        let mut providers: Vec<ProviderInfo> = self
+            .clone()
+            .expanded()
+            .providers
+            .into_iter()
+            .map(|(name, held)| {
+                let config = held.to_provider_config();
+                let facts = ProviderFacts::of(&config);
+                ProviderInfo {
+                    service: services.get(&name).unwrap_or(&name).clone(),
+                    is_default: default.as_ref() == Some(&name),
+                    model: config.model,
+                    location: facts.location,
+                    context_window: None,
+                    reasoning_efforts: facts.reasoning_efforts,
+                    uses_chatgpt_plan: facts.chatgpt_plan,
+                    name,
+                }
+            })
+            .collect();
+        sort_for_a_picker(&mut providers);
+        providers
+    }
+
     /// The entry each further model belongs to, by the model's name as a
     /// provider.
     pub(crate) fn services(&self) -> BTreeMap<String, String> {
@@ -479,6 +515,31 @@ model = "gemma"
         assert_eq!(opus.pricing.as_ref().map(|p| p.input_per_mtok), Some(4.0));
         assert_eq!(opus.extra_body.as_object()["a"], 1);
         assert_eq!(opus.extra_body.as_object()["b"], 3);
+    }
+
+    /// A picker shown before a launch lists what a runtime will.
+    #[test]
+    fn the_providers_are_known_before_a_launch() {
+        let config = read(&format!("default_provider = \"local\"\n{FILE}"));
+        let infos = config.provider_infos();
+        let shown: Vec<_> = infos
+            .iter()
+            .map(|one| (one.name.as_str(), one.service.as_str(), one.is_default))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("local", "local", true),
+                ("claude", "claude", false),
+                ("claude/claude-haiku-4-5", "claude", false),
+                ("claude/claude-opus-5-6", "claude", false),
+            ]
+        );
+        assert_eq!(infos[3].model, "claude-opus-5-6");
+        assert!(infos[3].reasoning_efforts.contains(&ReasoningEffort::High));
+        assert_eq!(infos[3].context_window, None);
+        assert!(infos[0].location.hosted_host().is_none());
+        assert!(infos[1].location.hosted_host().is_some());
     }
 
     /// The price and the window of one model are not those of another.

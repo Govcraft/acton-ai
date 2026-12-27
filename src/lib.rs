@@ -158,9 +158,9 @@ pub mod prelude {
     // High-level API (recommended for most use cases)
     pub use crate::accounting::{
         dollars_to_microusd, Budget, BudgetConfig, BudgetDecision, BudgetEvent, BudgetScope,
-        BudgetStatus, CheckBudget, CostBreakdown, GetUsage, ModelPricing, ModelUsage, PricingTable,
-        ProviderUsage, ReleaseBudget, ReserveBudget, ScopeStatus, SpendCarried, SpendSoFar,
-        TokenStatus, UsageSnapshot, DEFAULT_WARN_AT_PERCENT,
+        BudgetStatus, CheckBudget, CostBreakdown, DollarCap, GetUsage, ModelPricing, ModelUsage,
+        PricingTable, ProviderUsage, ReleaseBudget, ReserveBudget, ScopeStatus, SpendCarried,
+        SpendSoFar, TokenStatus, TokensCapped, UsageSnapshot, DEFAULT_WARN_AT_PERCENT,
     };
     pub use crate::actor_host::ActorHost;
     pub use crate::audit::{

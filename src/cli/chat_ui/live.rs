@@ -70,7 +70,7 @@ use super::ansi::line_of;
 use super::calling::{Calling, KEEP_TITLE, RESTORE_TITLE};
 use super::composer::load_history;
 use super::painter::Painter;
-use super::receipt::{Brief, Plans, Receipt, Spend};
+use super::receipt::{Brief, Plans, Receipt, Spends};
 use super::screen::{Effect, Ended, Facts, Screen, FILES_SHOWN, TICK};
 use super::settings_view::{self, Ask, Offer};
 use super::text::{Line, Tone};
@@ -474,7 +474,7 @@ struct TurnOver {
     /// recorded.
     brief: Option<Brief>,
     /// What has been spent, now that the turn has been paid for.
-    spend: Option<Spend>,
+    spend: Spends,
     /// What each ChatGPT plan has used, now that the turn is counted.
     plans: Plans,
     /// The setup the turn was made with, in its short form, when the turn
@@ -495,7 +495,7 @@ struct Settled;
 /// What has been spent so far.
 #[acton_message]
 struct Spent {
-    spend: Option<Spend>,
+    spend: Spends,
     /// What each provider that is a ChatGPT plan has used.
     plans: Plans,
 }
@@ -1117,6 +1117,11 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             actor.model.settle();
             return;
         }
+        if changed.in_effect && changed.key.starts_with("budget.providers.") {
+            actor.model.screen.provider_caps_changed();
+            actor.model.settle();
+            return;
+        }
         if !(changed.in_effect && changed.key == "cli.approval") {
             return;
         }
@@ -1696,7 +1701,7 @@ impl Chat<'_> {
                         }
                     }
                     let lines = match &carried.receipt {
-                        Some(receipt) => receipt.lines(self.spend().await, &self.plans().await),
+                        Some(receipt) => receipt.lines(&self.spend().await, &self.plans().await),
                         None if self.records.is_some() => {
                             vec![Line::dim("  No turn of this conversation is on record yet.")]
                         }
@@ -2661,10 +2666,14 @@ impl Chat<'_> {
     /// What has been spent, for the status row.
     ///
     /// Against a cap, it is what the cap counts. Without one, it is what
-    /// this chat's requests cost, once there are any. `None` when that is
+    /// this chat's requests cost, once there are any. Nothing when that is
     /// not known: a provider that answered has no price.
-    async fn spend(&self) -> Option<Spend> {
-        self.ai.usage().await.ok()?.spend()
+    async fn spend(&self) -> Spends {
+        let usage = self.ai.usage().await;
+        usage.map_or_else(
+            |_| Spends::default(),
+            |usage| Spends::of(&usage, self.ai.provider_names()),
+        )
     }
 
     /// What each provider that is a ChatGPT plan has used, for the status
@@ -2948,7 +2957,7 @@ mod tests {
             went_in: Vec::new(),
             failure: Vec::new(),
             brief: None,
-            spend: None,
+            spend: Spends::default(),
             plans: Plans::new(),
             setup: None,
             notes: Vec::new(),
