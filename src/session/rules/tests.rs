@@ -249,7 +249,10 @@ fn a_stop_reaches_only_the_turn_it_names() {
     let other = RowId::new();
     assert_eq!(rules.apply(Event::StopRequested { row: other }), []);
     let stop = Event::StopRequested { row };
-    let cancel = Effect::CancelTurn { turn: turn.clone() };
+    let cancel = Effect::CancelTurn {
+        turn: turn.clone(),
+        by_the_person: true,
+    };
     assert_eq!(rules.apply(stop.clone()), [cancel]);
     assert_eq!(rules.apply(stop), []);
 
@@ -548,7 +551,10 @@ fn closing_stops_the_turn_saves_it_and_waits_for_its_tools() {
     let (turn, ..) = asked(&effects);
     submit(&mut rules, "two");
 
-    let cancel = Effect::CancelTurn { turn: turn.clone() };
+    let cancel = Effect::CancelTurn {
+        turn: turn.clone(),
+        by_the_person: false,
+    };
     assert_eq!(rules.apply(Event::CloseRequested), [cancel]);
     let (row, effects) = submit(&mut rules, "three");
     let because = Refusal::Closing;
@@ -656,6 +662,8 @@ fn a_running_turn_takes_in_what_may_go_and_the_rest_goes_after_it() {
     let (_, effects) = submit(&mut rules, "one");
     let (turn, ..) = asked(&effects);
     wrote(&mut rules, &turn, "Looking.");
+    started(&mut rules, &turn, "one");
+    returned(&mut rules, &turn, "one");
     let (tabs, _) = submit(&mut rules, "use tabs");
     submit(&mut rules, "!ls");
     submit(&mut rules, "and spaces?");
@@ -667,9 +675,14 @@ fn a_running_turn_takes_in_what_may_go_and_the_rest_goes_after_it() {
     assert_eq!(rules.hand_in(&TurnId::new()), []);
     rules.apply(Event::WentIn {
         turn: turn.clone(),
-        rows: vec![tabs],
+        rows: vec![tabs.clone()],
     });
-    let added = [Added::new(Question::new("use tabs"), "Looking.".len())];
+    // The first call came before it. The second did not, although the model
+    // wrote nothing in between.
+    let added = Added::new(Question::new("use tabs"), "Looking.".len());
+    let added = [added.after_calls(1).named(tabs)];
+    started(&mut rules, &turn, "two");
+    returned(&mut rules, &turn, "two");
     assert_eq!(*rules.view().turn.expect("it runs").added, added);
 
     wrote(&mut rules, &turn, " Tabs it is.");

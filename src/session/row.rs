@@ -232,13 +232,40 @@ pub struct Added {
     /// How much of the answer's text the model had written when it was
     /// given the message, in bytes. Always between two characters.
     pub at: usize,
+    /// How many of the answer's calls came before it. The rest, from
+    /// `tools[calls]` on, came after it, also where the model wrote nothing
+    /// in between.
+    pub calls: usize,
+    /// The name it had while it waited. `None` in a chat that was opened
+    /// again.
+    pub row: Option<RowId>,
 }
 
 impl Added {
-    /// `said`, given to the model `at` this many bytes into its answer.
+    /// `said`, given to the model `at` this many bytes into its answer,
+    /// before any call.
     #[must_use]
     pub const fn new(said: Question, at: usize) -> Self {
-        Self { said, at }
+        Self {
+            said,
+            at,
+            calls: 0,
+            row: None,
+        }
+    }
+
+    /// The same, behind this many of the answer's calls.
+    #[must_use]
+    pub const fn after_calls(mut self, calls: usize) -> Self {
+        self.calls = calls;
+        self
+    }
+
+    /// The same, which waited under this name.
+    #[must_use]
+    pub fn named(mut self, row: RowId) -> Self {
+        self.row = Some(row);
+        self
     }
 }
 
@@ -278,6 +305,7 @@ impl Answer {
         note.tools = self.tools.to_vec();
         note.tools_dropped = self.tools_dropped;
         note.added_at = self.added.iter().map(|added| added.at).collect();
+        note.added_after = self.added.iter().map(|added| added.calls).collect();
         note.sources = (*self.sources).clone();
         note
     }
@@ -324,7 +352,11 @@ impl Answer {
             .map(|(number, added)| {
                 let at = note.added_at.get(number).copied();
                 let at = at.unwrap_or_else(|| behind_a_call(&tools, added.at));
-                Added::new(added.said, within(&text, at))
+                let at = within(&text, at);
+                // A turn that was saved before the calls were counted.
+                let before = || tools.iter().filter(|tool| tool.at <= at).count();
+                let calls = note.added_after.get(number).copied();
+                Added::new(added.said, at).after_calls(calls.unwrap_or_else(before))
             })
             .collect();
         // A turn that was saved before the pages were listed has no list.

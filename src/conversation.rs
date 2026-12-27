@@ -49,7 +49,7 @@ use tokio::sync::{mpsc, watch};
 mod actor;
 mod adding;
 pub(crate) use actor::was_sent_last;
-use actor::{Asker, Dialogue, Operation, SendTurn, Settle, Settled};
+use actor::{Asker, Dialogue, Operation, PersonStops, SendTurn, Settle, Settled};
 
 pub use adding::{Added, AddedMessage, Adding, Addition, AnythingToAdd};
 
@@ -1186,6 +1186,22 @@ impl Conversation {
             .await
             .map(|Settled| ())
             .map_err(|e| ActonAIError::prompt_failed(format!("conversation sync failed: {e}")))
+    }
+
+    /// Stops the turn `turn_id` of this conversation because the person
+    /// asked for it.
+    ///
+    /// It ends as with [`ActonAI::cancel_turn`]. The history then also says
+    /// of a tool call that was cut short that the person stopped it, so that
+    /// the model does not look for another reason. Use `cancel_turn` for a
+    /// stop that has one, such as a time limit.
+    pub async fn stop_for_the_person(&self, turn_id: &crate::types::TurnId) {
+        // Heard before the turn can end.
+        let turn = PersonStops {
+            turn_id: turn_id.clone(),
+        };
+        self.handle.send(turn).await;
+        self.runtime.cancel_turn(turn_id).await;
     }
 
     /// Returns `true` if the exit tool has been called.

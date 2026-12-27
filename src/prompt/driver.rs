@@ -328,6 +328,10 @@ impl TurnDriver {
             } => {
                 let mut step = self.tool_step(correlation_id, call);
                 step.sent_before = sent_before;
+                step.pass = self
+                    .kept
+                    .clone()
+                    .map(|keeper| super::kept::Pass { keeper, position });
                 return Done::Call(position, Box::new(step));
             }
             Command::AskForMessages => match self.add_from.clone() {
@@ -616,6 +620,7 @@ impl TurnDriver {
             origin: self.origin.clone(),
             sent_before: None,
             refused_before: None,
+            pass: None,
         }
     }
 }
