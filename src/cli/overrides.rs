@@ -389,6 +389,25 @@ impl Origins {
         table.get(*field)
     }
 
+    /// The file as this run finds it, whatever its flags were.
+    pub(super) fn without_overrides(&self) -> Self {
+        Self {
+            overridden: Vec::new(),
+            ..self.clone()
+        }
+    }
+
+    /// This run wrote `edits` to the file.
+    pub(super) fn wrote(&mut self, edits: &[crate::config::config_file::Edit]) {
+        let after = toml::to_string(&self.in_file)
+            .ok()
+            .and_then(|text| crate::config::config_file::edited(&text, edits).ok())
+            .and_then(|text| text.parse().ok());
+        if let Some(after) = after {
+            self.in_file = after;
+        }
+    }
+
     /// Whether `--set` or `--unset` named `key`, or a table it is in.
     pub(super) fn overrode(&self, key: &[String]) -> bool {
         self.overridden

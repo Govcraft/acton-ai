@@ -14,8 +14,11 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::text::{truncate, width, Line, Tone};
-use crate::cli::settings::keeper::{Change, ChangeId, Changed, Outcome, Pending};
+use crate::cli::settings::keeper::{
+    Change, ChangeId, Changed, FileNews, FromTheFile, Outcome, Pending,
+};
 use crate::cli::settings::{tilde, Entry, Group, Id, Keep, Kind, Sheet, When};
+use crate::config::ConfigFileInvalid;
 
 /// Something for the settings keeper.
 #[derive(Debug, Clone, PartialEq)]
@@ -576,6 +579,74 @@ pub(crate) fn changed_lines(changed: &Changed) -> Vec<Line> {
     lines
 }
 
+/// What an edit to the configuration file did to the chat.
+pub(crate) fn file_lines(news: &FileNews) -> Vec<Line> {
+    let mut lines = vec![Line::dim(format!("  {} was edited.", tilde(&news.file)))];
+    let head = |tone: Tone, mark: &str, name: &str| {
+        Line::plain("  ")
+            .with(tone, format!("{mark} "))
+            .with(Tone::Strong, name)
+    };
+    for setting in &news.settings {
+        match setting {
+            FromTheFile::Taken { name, values } => lines.push(head(Tone::Good, "✓", name).with(
+                Tone::Plain,
+                values.as_ref().map_or_else(
+                    || "  is as the file says now".to_string(),
+                    |(from, to)| format!("  {from} → {to}"),
+                ),
+            )),
+            FromTheFile::NextChat { name, value } => lines.push(head(Tone::Dim, "–", name).with(
+                Tone::Plain,
+                value.as_ref().map_or_else(
+                    || "  changes with your next chat".to_string(),
+                    |value| format!("  {value} from your next chat"),
+                ),
+            )),
+            FromTheFile::Held {
+                name,
+                values,
+                means,
+                command,
+            } => {
+                lines.push(head(Tone::Busy, "!", name).with(
+                    Tone::Plain,
+                    values.as_ref().map_or_else(
+                        || "  is as it was in this chat".to_string(),
+                        |(here, later)| {
+                            format!("  stays {here} in this chat, {later} from your next chat")
+                        },
+                    ),
+                ));
+                lines.extend(
+                    means
+                        .iter()
+                        .map(|sentence| Line::plain("    ").with(Tone::Plain, sentence.as_str())),
+                );
+                if let Some(command) = command {
+                    lines.push(
+                        Line::dim("    To have it here too, type ")
+                            .with(Tone::Accent, command.as_str()),
+                    );
+                }
+            }
+        }
+    }
+    lines
+}
+
+/// Why the edited configuration file changes nothing.
+pub(crate) fn unusable_lines(invalid: &ConfigFileInvalid) -> Vec<Line> {
+    vec![
+        Line::plain("  ")
+            .with(Tone::Busy, "! ")
+            .with(Tone::Strong, tilde(&invalid.file))
+            .with(Tone::Plain, " was edited and cannot be used."),
+        Line::plain("    ").with(Tone::Plain, invalid.why.as_str()),
+        Line::dim("    This chat keeps its settings."),
+    ]
+}
+
 /// Why a change was not made.
 pub(crate) fn refused_lines(why: &str) -> Vec<Line> {
     let mut lines = Vec::new();
@@ -708,6 +779,46 @@ approval = "ask"
 
     fn text(rows: &[Line]) -> Vec<String> {
         rows.iter().map(Line::text).collect()
+    }
+
+    #[test]
+    fn an_edit_to_the_file_says_what_counts_now_and_what_waits() {
+        let values = |here: &str, file: &str| Some((here.to_string(), file.to_string()));
+        let news = FileNews {
+            file: PathBuf::from("/etc/acton/config.toml"),
+            settings: vec![
+                FromTheFile::Taken {
+                    name: "spend cap".to_string(),
+                    values: values("$5.00", "$2.00"),
+                },
+                FromTheFile::NextChat {
+                    name: "model".to_string(),
+                    value: Some("qwen".to_string()),
+                },
+                FromTheFile::NextChat {
+                    name: "tool_policy.deny".to_string(),
+                    value: None,
+                },
+                FromTheFile::Held {
+                    name: "token cap".to_string(),
+                    values: values("1,000 tokens", "9,000 tokens"),
+                    means: vec!["The token cap goes up.".to_string()],
+                    command: Some("/settings token-cap 9000".to_string()),
+                },
+            ],
+        };
+        assert_eq!(
+            text(&file_lines(&news)),
+            [
+                "  /etc/acton/config.toml was edited.",
+                "  ✓ spend cap  $5.00 → $2.00",
+                "  – model  qwen from your next chat",
+                "  – tool_policy.deny  changes with your next chat",
+                "  ! token cap  stays 1,000 tokens in this chat, 9,000 tokens from your next chat",
+                "    The token cap goes up.",
+                "    To have it here too, type /settings token-cap 9000",
+            ]
+        );
     }
 
     #[test]

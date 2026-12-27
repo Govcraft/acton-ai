@@ -119,6 +119,40 @@ impl Relist {
         running
     }
 
+    /// The run's configuration changed to `run`. What the runtime follows
+    /// while it runs is taken from it. How the model is sampled is not:
+    /// a provider keeps what the chat was started with.
+    pub(crate) fn follow(&mut self, run: &ActonAIConfig) {
+        self.config.budget.clone_from(&run.budget);
+        self.config.context.clone_from(&run.context);
+        for (name, provider) in &mut self.config.providers {
+            if let Some(now) = run.providers.get(name) {
+                provider.pricing.clone_from(&now.pricing);
+                provider.context_window_tokens = now.context_window_tokens;
+            }
+        }
+    }
+
+    /// The list as `config` alone has it for `provider`: without this
+    /// chat's flags, its session, or what its runtime found out.
+    pub(crate) fn by_config(
+        &self,
+        config: &ActonAIConfig,
+        provider: &str,
+    ) -> Result<Sheet, crate::cli::error::CliError> {
+        sheet(
+            Launch {
+                config,
+                origins: &self.origins.without_overrides(),
+                provider_flag: Some(provider),
+                approval_flag: None,
+                flags: Flags::default(),
+                provider_from: self.provider_from,
+            },
+            None,
+        )
+    }
+
     /// The list as it is with the chat on `provider`.
     pub(crate) fn sheet(&self, provider: &str) -> Result<Sheet, crate::cli::error::CliError> {
         sheet(

@@ -353,8 +353,26 @@ impl Sheet {
         }
 
         let (value, to) = self.outcome(entry, &wanted);
+        // The provider was started with a value of its own, and sends it
+        // with every request that does not name another. Taking the
+        // setting back to its default therefore changes the file, and the
+        // next chat, but not this one.
+        let held = value
+            .is_none()
+            .then(|| {
+                let started = &self.context.started_with;
+                started.iter().find(|(id, _)| *id == entry.id)
+            })
+            .flatten()
+            .filter(|_| self.in_chat);
+        // What the file has for the next chat. The chat itself may be able
+        // to take it now, when it was held back from an edit to the file.
+        let waits = entry
+            .next
+            .as_deref()
+            .filter(|_| !self.in_chat || entry.when == When::NextChat || held.is_some());
         // Saved for the next chat already, and asked for again.
-        let pending_same = entry.next.as_deref() == Some(to.as_str());
+        let pending_same = waits == Some(to.as_str());
         let same_now = value == entry.value && entry.next.is_none();
         // Saving a value that only this run has, from a flag or an earlier
         // change, is a change: the file does not hold it yet.
@@ -373,18 +391,6 @@ impl Sheet {
             });
         }
         self.would_break(entry, value.as_deref())?;
-        // The provider was started with a value of its own, and sends it
-        // with every request that does not name another. Taking the
-        // setting back to its default therefore changes the file, and the
-        // next chat, but not this one.
-        let held = value
-            .is_none()
-            .then(|| {
-                let started = &self.context.started_with;
-                started.iter().find(|(id, _)| *id == entry.id)
-            })
-            .flatten()
-            .filter(|_| self.in_chat);
         if let (Some((_, held)), Keep::ThisChat) = (held, keep) {
             // The value is the session's own, laid over the one the chat
             // started with. Dropping it uncovers that one, and says so.
@@ -442,7 +448,7 @@ impl Sheet {
         Ok(Proposal {
             id: entry.id,
             name: entry.name,
-            from: entry.next.clone().unwrap_or_else(|| entry.shown.clone()),
+            from: waits.unwrap_or(&entry.shown).to_string(),
             live: live(entry.id, value.as_deref())
                 .filter(|_| self.in_chat && held.is_none())
                 // A cap changes under a chat whose runtime follows the
