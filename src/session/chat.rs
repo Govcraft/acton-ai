@@ -366,6 +366,25 @@ pub(super) struct Setup {
     /// takes it up.
     pub(super) view: watch::Sender<View>,
     pub(super) carried: watch::Sender<Carried>,
+    /// Says to whoever holds the session that the chat is over.
+    pub(super) stage: watch::Sender<Stage>,
+}
+
+/// How far a session is with letting go of its chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stage {
+    /// Its actor answers.
+    Open,
+    /// Its actor is about to stop. What is sent to it now may be lost.
+    Leaving,
+    /// Whoever opens the chat next finds it whole.
+    Left,
+}
+
+impl Stage {
+    pub(super) const fn is_open(self) -> bool {
+        matches!(self, Self::Open)
+    }
 }
 
 impl fmt::Debug for Setup {
@@ -1619,6 +1638,10 @@ pub(super) fn close(actor: &mut Chat, doing: &mut Doing) {
         return;
     }
     actor.model.closes_once_saved = false;
+    // Before it can stop, so that nobody is given an actor that answers no
+    // more.
+    setup.stage.send_replace(Stage::Leaving);
+    choices::over(actor, doing);
     // Of a turn that never settled, when closing took too long.
     records_over(actor, |_| true, doing);
     if let Some(overdue) = actor.model.overdue.take() {
@@ -1661,6 +1684,7 @@ pub(super) fn close(actor: &mut Chat, doing: &mut Doing) {
             conversation,
             goes_on: goes_on.cloned(),
         };
+        setup.stage.send_replace(Stage::Left);
         broker.broadcast(closed).await;
         if let Some((asker, went)) = went_back {
             asker.send(went).await;
@@ -1673,11 +1697,63 @@ pub(super) fn close(actor: &mut Chat, doing: &mut Doing) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::choices::{ChoiceMade, ChooseForConversation};
     use super::super::row::Row;
     use super::super::view::{RunningTurn, Step};
     use super::*;
+    use crate::config::conversation::{ConversationChoice, NotChosen};
     use crate::llm::ProviderConfig;
     use crate::messages::StopReason;
+
+    /// The supervisor here lets go of nothing, so the chat's actor runs on
+    /// after the chat has closed for as long as the test does.
+    #[tokio::test]
+    async fn nobody_waits_for_a_choice_in_a_chat_that_has_closed() {
+        let nowhere = ProviderConfig::openai_compatible("http://127.0.0.1:9/v1", "small");
+        let ai = ActonAI::builder().app_name("chat-actor").provider(nowhere);
+        let ai = ai.launch().await.expect("it launches");
+        let mut runtime = ai.runtime().clone();
+        let setup = Arc::new(Setup {
+            conversation: ai.conversation().build().await,
+            ai: ai.clone(),
+            shell: None,
+            place: None,
+            companions: Companions::default(),
+            every_image: false,
+            proposals: None,
+            people: tokio::sync::watch::Sender::new(()),
+            sessions: runtime.new_actor::<ChatSession>().start().await,
+            view: watch::Sender::new(View::default()),
+            carried: watch::Sender::new(Carried::new(Ledger::default(), None)),
+            stage: watch::Sender::new(Stage::Open),
+        });
+        let mut stage = setup.stage.subscribe();
+        let mut chat = runtime.new_actor::<ChatSession>();
+        configure(&mut chat, &setup, 1);
+        let chat = chat.start().await;
+        // It says nothing about what a setting takes, so a choice waits.
+        let keeper = ai.config_keeper();
+        keeper.stop().await.expect("the keeper stops");
+        let choose = || {
+            let choice = ConversationChoice::Effort(None);
+            chat.ask_with_timeout(ChooseForConversation::new(choice), CLOSE_LIMIT / 10)
+        };
+        let closed = Ok(ChoiceMade::Refused(NotChosen::Closed));
+
+        let close = async {
+            let mut view = setup.view.subscribe();
+            let waits = view.wait_for(|view| view.settings.choosing).await;
+            drop(waits.expect("it runs"));
+            chat.ask(Close::new()).await.expect("it closes");
+        };
+        let (before, ()) = tokio::join!(choose(), close);
+        assert_eq!(before.map_err(|error| error.to_string()), closed);
+
+        let left = stage.wait_for(|stage| *stage == Stage::Left).await;
+        drop(left.expect("the chat is there"));
+        let after = choose().await;
+        assert_eq!(after.map_err(|error| error.to_string()), closed);
+    }
 
     #[tokio::test]
     async fn an_answer_that_had_arrived_is_complete_after_a_restart() {
@@ -1724,6 +1800,7 @@ mod tests {
                 ..View::default()
             }),
             carried: watch::Sender::new(carried),
+            stage: watch::Sender::new(Stage::Open),
         });
         let mut view = setup.view.subscribe();
         let mut chat = runtime.new_actor::<ChatSession>();
