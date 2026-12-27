@@ -32,14 +32,16 @@ use super::{
     describe_model, resolve_compaction, resolve_context_window, CompactionPolicy, WindowSeed,
     WindowSettings,
 };
-use crate::accounting::{prices, PricingTable};
+use crate::accounting::{prices, ModelPricing, PricingTable};
 use crate::config::keeper::ConfigHeld;
 use crate::config::{ActonAIConfig, ContextFileConfig};
 use crate::launch::Announcer;
-use crate::llm::{HoldWindow, ModelDescription, SamplingParams, TakeSampling};
+use crate::llm::{HoldWindow, ModelDescription, ReasoningEffort, SamplingParams, TakeSampling};
 use crate::memory::{CompactionConfig, ContextWindow, ContextWindowSource};
 use acton_reactive::prelude::*;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -176,6 +178,52 @@ struct Described {
     answer: Option<ModelDescription>,
 }
 
+/// Asks the keeper to size the window of a provider that is new to the
+/// runtime, and to count it among those whose limits it keeps.
+#[acton_message]
+pub(crate) struct SizeProvider {
+    pub(crate) name: String,
+    /// The provider it is a further model of.
+    pub(crate) entry: String,
+    pub(crate) handle: ActorHandle,
+    pub(crate) seed: WindowSeed,
+    /// What it sends with a request that names nothing else.
+    pub(crate) sampling: SamplingParams,
+    pub(crate) price: Option<ModelPricing>,
+    /// The size of window the configuration gives this model.
+    pub(crate) tokens: Option<usize>,
+    /// Whether its reasoning effort was written for this model. One that
+    /// was, and that its server says it lacks, refuses it.
+    pub(crate) effort_is_own: bool,
+}
+
+/// Answers a [`SizeProvider`]: a turn can run on the provider, or why the
+/// runtime can't have it.
+#[acton_message]
+pub(crate) struct ProviderSized {
+    pub(crate) name: String,
+    pub(crate) outcome: Result<Sized, String>,
+}
+
+/// What the keeper found out about a provider it sized.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Sized {
+    /// What there is to say about it, each a sentence.
+    pub(crate) notices: Vec<String>,
+    /// The reasoning efforts its server says the model takes.
+    pub(crate) efforts: Option<Vec<ReasoningEffort>>,
+}
+
+/// What a handler leaves to be awaited.
+type Doing = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+/// Someone waiting for a provider's window.
+#[derive(Debug)]
+struct Sizing {
+    asker: OutboundEnvelope,
+    effort_is_own: bool,
+}
+
 /// Owns the limits of one runtime.
 #[acton_actor(no_default)]
 pub(crate) struct LimitsKeeper {
@@ -191,6 +239,8 @@ pub(crate) struct LimitsKeeper {
     /// a provider at most: an answer moves the provider itself, so two of
     /// them could settle in either order and leave it on the older size.
     open: HashSet<String>,
+    /// The new providers whose server is being asked, by name.
+    sizing: HashMap<String, Sizing>,
     context: Option<ContextFileConfig>,
     per_provider: HashMap<String, usize>,
     wait: Duration,
@@ -216,6 +266,7 @@ impl Default for LimitsKeeper {
             asked: HashMap::new(),
             providers: HashMap::new(),
             open: HashSet::new(),
+            sizing: HashMap::new(),
             context: None,
             per_provider: HashMap::new(),
             wait: acton_llm::limits::MODEL_LIMITS_TIMEOUT,
@@ -314,6 +365,7 @@ impl LimitsKeeper {
             asked: founding.asked,
             providers: founding.providers,
             open: HashSet::new(),
+            sizing: HashMap::new(),
             context: founding.context,
             per_provider: founding.per_provider,
             wait: founding.wait,
@@ -340,10 +392,43 @@ impl LimitsKeeper {
             })
         });
 
+        builder.mutate_on::<SizeProvider>(|actor, envelope| {
+            let asked = envelope.message().clone();
+            let asker = envelope.reply_envelope();
+            let (name, effort_is_own) = (asked.name.clone(), asked.effort_is_own);
+            if let Some(question) = actor.model.take(asked) {
+                let waiting = Sizing {
+                    asker,
+                    effort_is_own,
+                };
+                actor.model.sizing.insert(name, waiting);
+                ask(actor.handle(), question, actor.model.wait);
+                return Reply::ready();
+            }
+            let mut moved = Moved::default();
+            actor.model.resize(&name, &mut moved);
+            let notices = moved.notices.drain(..).map(|(_, notice)| notice).collect();
+            // Nobody is told that a limit changed: nothing ran on it.
+            actor.model.publish_all();
+            Reply::pending(async move {
+                let outcome = Ok(Sized {
+                    notices,
+                    efforts: None,
+                });
+                asker.send(ProviderSized { name, outcome }).await;
+            })
+        });
+
         builder.mutate_on::<Described>(|actor, envelope| {
             let described = envelope.message().clone();
             let broker = actor.broker().clone();
+            let (name, answer) = (described.provider.clone(), described.answer.clone());
             let outcome = actor.model.answered(described);
+            if !matches!(outcome, Answered::Stale | Answered::AskAgain(_)) {
+                if let Some(waiting) = actor.model.sizing.remove(&name) {
+                    return sized(actor, name, answer, outcome, waiting);
+                }
+            }
             let announce = match outcome {
                 Answered::Stale => None,
                 Answered::AskAgain(question) => {
@@ -375,6 +460,43 @@ impl LimitsKeeper {
 
         builder.handle().subscribe::<ConfigHeld>().await;
         (builder.start().await, limits)
+    }
+
+    /// Counts a new provider among those whose limits are kept. Returns
+    /// what its server has to be asked before its window can be sized.
+    fn take(&mut self, new: SizeProvider) -> Option<Question> {
+        let name = new.name;
+        self.providers.insert(name.clone(), new.handle);
+        if !new.sampling.is_empty() {
+            self.current.sampling.insert(name.clone(), new.sampling);
+        }
+        if let Some(price) = new.price {
+            self.current.pricing.insert(name.clone(), price);
+        }
+        if let Some(tokens) = new.tokens {
+            self.per_provider.insert(name.clone(), tokens);
+        }
+        if !self.follows.windows {
+            // The program gave every provider one window, or none.
+            if let Some(window) = self.current.windows.get(&new.entry).cloned() {
+                self.current.windows.insert(name, window);
+            }
+            return None;
+        }
+        self.seeds.insert(name.clone(), new.seed);
+        let question = self.question_for(&name, false)?;
+        self.open.insert(name);
+        Some(question)
+    }
+
+    /// Forgets a provider that the runtime doesn't have after all.
+    fn forget(&mut self, name: &str) {
+        self.providers.remove(name);
+        self.seeds.remove(name);
+        self.asked.remove(name);
+        self.per_provider.remove(name);
+        self.current.windows.remove(name);
+        self.current.sampling.remove(name);
     }
 
     fn settings(&self) -> WindowSettings<'_> {
@@ -649,13 +771,18 @@ impl LimitsKeeper {
             .collect()
     }
 
+    /// Publishes the limits as they stand.
+    fn publish_all(&mut self) {
+        self.current.revision += 1;
+        self.publish.send_replace(Arc::new(self.current.clone()));
+    }
+
     /// Publishes the limits as they stand, when `moved` says they moved.
     fn publish(&mut self, moved: Moved) -> Option<LimitsChanged> {
         if !moved.anything() {
             return None;
         }
-        self.current.revision += 1;
-        self.publish.send_replace(Arc::new(self.current.clone()));
+        self.publish_all();
         Some(LimitsChanged {
             revision: self.current.revision,
             windows: moved.windows,
@@ -666,6 +793,73 @@ impl LimitsKeeper {
             notices: moved.notices,
         })
     }
+}
+
+/// Answers whoever waits for the window of a new provider, now that its
+/// server said what it takes, or did not say in time.
+fn sized(
+    actor: &mut ManagedActor<Started, LimitsKeeper>,
+    name: String,
+    answer: Option<ModelDescription>,
+    outcome: Answered,
+    waiting: Sizing,
+) -> Doing {
+    let mut drop_effort = None;
+    let mut hold = None;
+    let outcome = match outcome {
+        Answered::Settled {
+            mut moved,
+            hold: told,
+        } => {
+            hold = told;
+            let mut notices: Vec<String> =
+                moved.notices.drain(..).map(|(_, notice)| notice).collect();
+            let checked = (answer.as_ref())
+                .zip(actor.model.seeds.get(&name))
+                .map(|(answer, seed)| seed.check_effort(&name, answer));
+            match checked {
+                Some(Err(error)) if waiting.effort_is_own => {
+                    actor.model.forget(&name);
+                    Err(format!("{error}"))
+                }
+                Some(Err(_)) => {
+                    // The provider's, which this model turns out not to
+                    // take: it goes without.
+                    if let Some(sampling) = actor.model.current.sampling.get_mut(&name) {
+                        let effort = sampling.reasoning_effort.take();
+                        notices.extend(effort.map(super::registry::effort_left_out));
+                    }
+                    drop_effort = actor.model.sampling_for(std::slice::from_ref(&name)).pop();
+                    actor.model.publish_all();
+                    Ok(notices)
+                }
+                other => {
+                    notices.extend(other.into_iter().flatten().flat_map(|of| of.notices));
+                    actor.model.publish_all();
+                    Ok(notices)
+                }
+            }
+        }
+        Answered::Refused(kept) => {
+            actor.model.forget(&name);
+            Err(kept.reason)
+        }
+        // Neither ends the wait.
+        Answered::Stale | Answered::AskAgain(_) => Ok(Vec::new()),
+    };
+    let outcome = outcome.map(|notices| Sized {
+        notices,
+        efforts: answer.and_then(|answer| answer.reasoning_efforts),
+    });
+    Reply::pending(async move {
+        if let Some((provider, tokens)) = hold {
+            provider.send(HoldWindow { tokens }).await;
+        }
+        if let Some((provider, sampling)) = drop_effort {
+            provider.send(sampling).await;
+        }
+        waiting.asker.send(ProviderSized { name, outcome }).await;
+    })
 }
 
 /// What became of a server's answer.

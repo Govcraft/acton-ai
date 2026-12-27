@@ -118,7 +118,7 @@ impl ProviderMeta {
         let configured = config.providers.get(name);
         Self {
             kind: configured.map(|provider| provider.provider_type.clone()),
-            model: ai.provider_model(name).map(str::to_string),
+            model: ai.provider_model(name),
             base_url: configured.and_then(|provider| provider.base_url.clone()),
             name: name.to_string(),
         }

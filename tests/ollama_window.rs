@@ -33,6 +33,9 @@ use tokio::net::TcpListener;
 
 const MODEL: &str = "qwen3:4b";
 
+/// Another model the server has, which no configuration names.
+const SECOND_MODEL: &str = "qwen3:8b";
+
 /// What the pretend server knows and remembers.
 struct Machine {
     /// The window a load that names none gets.
@@ -69,7 +72,9 @@ fn calls_dump(id: &str, which: u64) -> Value {
 }
 
 async fn show(Json(body): Json<Value>) -> Response {
-    assert_eq!(body["model"], MODEL);
+    assert!([MODEL, SECOND_MODEL]
+        .map(Value::from)
+        .contains(&body["model"]));
     Json(json!({
         "parameters": "stop \"<|im_end|>\"",
         "model_info": {"qwen3.context_length": 262_144},
@@ -641,6 +646,58 @@ async fn a_window_set_while_running_is_loaded_and_named_from_the_next_request() 
     assert_eq!(windows_named(&machine), [json!(16_384), json!(32_768)]);
 
     listener.stop().await.unwrap();
+    ai.shutdown().await.unwrap();
+}
+
+/// A model that joins while the runtime runs is loaded with a window before
+/// anyone can use it, and one that can't have the window set for it doesn't
+/// join.
+#[tokio::test]
+async fn a_model_added_while_running_has_its_window_first_or_is_refused() {
+    let (root, machine) = ollama(4_096, 16_384, vec![says("from the second")]).await;
+    let ai = launch(
+        &format!("type = \"ollama\"\nbase_url = \"{root}\"\nmodel = \"{MODEL}\""),
+        "",
+    )
+    .await
+    .expect("launch");
+    let before = loads(&machine).len();
+
+    let too_large = [
+        "providers",
+        "local",
+        "models",
+        SECOND_MODEL,
+        "context_window_tokens",
+    ];
+    set(&ai, [SettingChange::set(too_large, 65_536)]).await;
+    let error = ai
+        .add_model("local", SECOND_MODEL)
+        .await
+        .expect_err("it does not fit")
+        .to_string();
+    assert!(error.contains("insufficient memory"), "{error}");
+    let name = format!("local/{SECOND_MODEL}");
+    assert!(!ai.has_provider(&name));
+    assert!(ai.context_window_for(&name).is_none());
+
+    set(&ai, [SettingChange::set(too_large, 8_192)]).await;
+    let added = ai
+        .add_model("local", SECOND_MODEL)
+        .await
+        .expect("it fits now");
+    assert_eq!(added.name, name);
+    let window = ai.context_window_for(&name).expect("a window");
+    assert_eq!(window.config().max_tokens, 8_192);
+    assert_eq!(loads(&machine)[before..], [Some(65_536), Some(8_192)]);
+
+    let answer = ai.prompt("hello").provider(&name).collect().await;
+    assert_eq!(answer.expect("it answers").text, "from the second");
+    assert_eq!(windows_named(&machine), [json!(8_192)]);
+    assert_eq!(
+        machine.lock().unwrap().chats[0]["model"],
+        json!(SECOND_MODEL)
+    );
     ai.shutdown().await.unwrap();
 }
 

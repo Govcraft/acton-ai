@@ -354,7 +354,7 @@ pub async fn execute<'a>(
             format!(
                 "This session is on '{own}' ({}), where /model put it. Your configuration's \
                  default is '{}'.",
-                rt.ai.provider_model(own).unwrap_or(own),
+                rt.ai.provider_model(own).unwrap_or_else(|| own.to_string()),
                 rt.ai.default_provider_name()
             )
         })
@@ -482,20 +482,20 @@ pub async fn execute<'a>(
                 .ai
                 .provider_names()
                 .map(|name| Ready {
-                    name: name.to_string(),
                     window: rt
                         .ai
-                        .context_window_for(name)
+                        .context_window_for(&name)
                         .map(|window| window.config().max_tokens)
-                        .zip(rt.ai.context_window_source(name)),
-                    summaries: rt.ai.compaction_for(name).is_some(),
+                        .zip(rt.ai.context_window_source(&name)),
+                    summaries: rt.ai.compaction_for(&name).is_some(),
+                    name,
                 })
                 .collect();
             // A chat with a provider on a ChatGPT plan lists the sign-in.
             let on_a_plan = rt
                 .ai
                 .provider_names()
-                .any(|name| rt.ai.uses_chatgpt_plan(name));
+                .any(|name| rt.ai.uses_chatgpt_plan(&name));
             #[cfg(any(feature = "tls-ring", feature = "fips"))]
             let signed_in = if on_a_plan {
                 Some(
@@ -875,8 +875,8 @@ pub async fn execute<'a>(
                         rt.ai
                             .provider_names()
                             .map(|name| {
-                                let model = rt.ai.provider_model(name).unwrap_or(name);
-                                (name.to_string(), model.to_string())
+                                let model = rt.ai.provider_model(&name);
+                                (name.clone(), model.unwrap_or(name))
                             })
                             .collect(),
                     )
@@ -887,8 +887,7 @@ pub async fn execute<'a>(
                     model: rt
                         .ai
                         .provider_model(&provider_name)
-                        .unwrap_or(&provider_name)
-                        .to_string(),
+                        .unwrap_or_else(|| provider_name.clone()),
                     safety: crate::cli::chat_ui::safety_summary(
                         rt.ai.sandbox_config().is_some(),
                         trust.approval,
