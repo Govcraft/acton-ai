@@ -12,7 +12,6 @@ mod chat_session;
 pub mod chat_ui;
 pub mod commands;
 pub mod error;
-mod files_copy;
 mod first_run;
 pub mod output;
 mod overrides;

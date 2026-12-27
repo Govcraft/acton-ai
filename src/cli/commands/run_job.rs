@@ -300,8 +300,6 @@ pub(crate) struct JobPlan {
     pub(crate) config_file: Option<PathBuf>,
     /// The system prompt as the job wrote it.
     pub(crate) system_prompt: String,
-    /// Whether that prompt is a recorded one, which is sent as it is.
-    recorded_prompt: bool,
     template: Option<String>,
     sampling: crate::llm::SamplingParams,
     tools: Option<Vec<String>>,
@@ -313,34 +311,6 @@ pub(crate) struct JobPlan {
     /// day](crate::tools::builtins::CHANGES_BY_THE_DAY) the job named, and
     /// so has.
     names_live: Vec<&'static str>,
-}
-
-/// What a run made beside a chat takes from it.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Beside<'a> {
-    /// The chat's runtime, whose books the run's spend goes on.
-    pub(crate) chat: &'a crate::facade::ActonAI,
-    /// The tools the run may call with nobody asked. Every other call
-    /// that could change something is refused, unless the config's own
-    /// allowlist names it.
-    pub(crate) unasked: &'a [&'a str],
-    /// What the turn it repeats was sent with.
-    pub(crate) sent: &'a AsRecorded,
-}
-
-/// What a turn was sent with besides its conversation, read from its record,
-/// so that the turn can be sent again the same way. `None` is what the
-/// record does not hold.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct AsRecorded {
-    /// The whole system prompt: the operator's text with everything the
-    /// chat added to it, the date included. Empty when none was sent.
-    pub(crate) system: Option<String>,
-    /// Every sampling setting of the turn's first request. A setting that
-    /// is unset here was not sent.
-    pub(crate) sampling: Option<crate::llm::SamplingParams>,
-    /// The most tool rounds the turn could take.
-    pub(crate) max_rounds: Option<usize>,
 }
 
 impl JobPlan {
@@ -358,49 +328,7 @@ impl JobPlan {
         provider_override: Option<&str>,
         trust: &crate::cli::trust::TrustArgs,
     ) -> Result<Self, CliError> {
-        let loaded = CliRuntime::load_config(source)?;
-        Self::prepare_loaded(
-            setup,
-            loaded,
-            source.explicit,
-            provider_override,
-            trust,
-            None,
-        )
-        .await
-    }
-
-    /// As [`prepare`](Self::prepare), from a config that is already read.
-    ///
-    /// `beside` is set for a run made beside a chat, on a copy of its
-    /// files: the run's spend goes on that runtime's books, no MCP server
-    /// and no skill is started, and the sandbox is given no folder to
-    /// write in beyond the run's own workspace. What the record of the turn
-    /// it repeats holds goes before what the config says.
-    pub(crate) async fn prepare_loaded(
-        setup: &JobSetup<'_>,
-        loaded: (crate::config::ActonAIConfig, PathBuf, Option<PathBuf>),
-        explicit: Option<&PathBuf>,
-        provider_override: Option<&str>,
-        trust: &crate::cli::trust::TrustArgs,
-        beside: Option<Beside<'_>>,
-    ) -> Result<Self, CliError> {
-        let (mut loaded_config, config_dir, config_file) = loaded;
-        if beside.is_some() {
-            loaded_config.mcp_servers.clear();
-            loaded_config.skills = None;
-            // A run beside a chat is never taken up again.
-            loaded_config.checkpoint = None;
-            // A folder the person lets the chat's commands write in is one
-            // of their own. Several unattended runs are not let into it.
-            if let Some(paths) = loaded_config
-                .sandbox
-                .as_mut()
-                .and_then(|sandbox| sandbox.paths.as_mut())
-            {
-                paths.read_write.clear();
-            }
-        }
+        let (mut loaded_config, config_dir, config_file) = CliRuntime::load_config(source)?;
 
         let available = available_job_names(&loaded_config.jobs);
         let job = match loaded_config
@@ -414,23 +342,14 @@ impl JobPlan {
             None if setup.name == CHAT_JOB => chat_job(&loaded_config),
             None => return Err(CliError::job_not_found(setup.name, available)),
         };
-        let recorded = beside.map(|beside| beside.sent);
-        let recorded_sampling = recorded.and_then(|sent| sent.sampling.clone());
-        let sampling = match &recorded_sampling {
-            Some(sampling) => sampling.clone(),
-            None => job
-                .sampling()
-                .merge_with(&setup.sampling.params(setup.extra_body)),
-        };
+        let sampling = job
+            .sampling()
+            .merge_with(&setup.sampling.params(setup.extra_body));
 
         let answer = answer_spec(setup, &job, &config_dir).await?;
         // Config parsing guarantees exactly one prompt source. Read a file only
         // once so the model and a new session receive identical text.
-        let recorded_prompt = recorded.and_then(|sent| sent.system.clone());
-        let is_recorded = recorded_prompt.is_some();
-        let system_prompt = if let Some(recorded) = recorded_prompt {
-            recorded
-        } else if let Some(file) = &job.system_prompt_file {
+        let system_prompt = if let Some(file) = &job.system_prompt_file {
             let path = config_dir.join(file);
             tokio::fs::read_to_string(&path).await.map_err(|error| {
                 CliError::configuration(format!(
@@ -452,14 +371,6 @@ impl JobPlan {
             provider.as_deref(),
             setup.sampling.max_tokens.or(job.max_tokens),
         );
-        if recorded_sampling.is_some() {
-            // The record's settings are all the turn was sent with. A
-            // default the provider has got since, or that the chat had
-            // taken out, would be laid under them.
-            for provider in loaded_config.providers.values_mut() {
-                provider.clear_sampling();
-            }
-        }
 
         let tools = if answer.as_ref().is_some_and(AnswerSpec::is_proposal) {
             // A proposal is data. Avoid launching external programs or loading
@@ -473,16 +384,9 @@ impl JobPlan {
         // A job runs with nobody to ask. The tools its definition names are the
         // operator's approval in writing; anything else that can change
         // something is refused unless the run or the config says otherwise.
-        let mut trust =
-            crate::cli::trust::Trust::resolve(trust, loaded_config.cli.as_ref(), false)?;
-        // A recorded prompt holds the instruction files as they were read.
-        trust.agents_md &= !is_recorded;
+        let trust = crate::cli::trust::Trust::resolve(trust, loaded_config.cli.as_ref(), false)?;
         let trust = match &tools {
             Some(names) => trust.with_only(names.iter().copied()),
-            None => trust,
-        };
-        let trust = match &beside {
-            Some(beside) => trust.with_preapproved(beside.unasked.iter().copied()),
             None => trust,
         };
         // A job does not search the web unless its `tools` name the search
@@ -536,21 +440,15 @@ impl JobPlan {
             .date_in_prompt = Some(setup.date);
         let rt = CliRuntime::from_config_with(
             loaded_config,
-            explicit,
+            source.explicit,
             provider.as_deref(),
             &[],
             tools.as_deref(),
             &trust,
-            |builder| match &beside {
-                Some(beside) => builder.spend_on(beside.chat),
-                None => builder,
-            },
+            |builder| builder,
         )
         .await?;
-        // A chat has said so already, and has the screen.
-        if beside.is_none() {
-            rt.warn_of_instructions_left_out();
-        }
+        rt.warn_of_instructions_left_out();
 
         // A job is told what earlier chats saved only when the run asks for
         // it, and is told once: every trial of an eval gets the same facts.
@@ -590,15 +488,11 @@ impl JobPlan {
             config_dir,
             config_file,
             system_prompt,
-            recorded_prompt: is_recorded,
             template: job.message_template.clone(),
             sampling,
             tools: tools.map(|names| names.into_iter().map(str::to_string).collect()),
             answer,
-            max_rounds: setup
-                .max_rounds
-                .or(recorded.and_then(|sent| sent.max_rounds))
-                .or(job.max_tool_rounds),
+            max_rounds: setup.max_rounds.or(job.max_tool_rounds),
             memory,
             names_live,
         })
@@ -641,16 +535,8 @@ impl JobPlan {
             .rt
             .ai
             .prompt(message)
-            .context_sources(self.rt.context_sources());
-        if self.recorded_prompt {
-            // It has the date it was sent with. The agents the run hands
-            // work to are still told today's.
-            prompt = prompt.date_in_prompt(false);
-        }
-        let system = self.system_prompt_sent();
-        if !(self.recorded_prompt && system.is_empty()) {
-            prompt = prompt.system(system);
-        }
+            .context_sources(self.rt.context_sources())
+            .system(self.system_prompt_sent());
         if !self.sampling.is_empty() {
             prompt = prompt.sampling(self.sampling.clone());
         }
