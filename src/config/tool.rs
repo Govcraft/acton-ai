@@ -934,6 +934,12 @@ impl StartedSettingsTool {
     }
 }
 
+/// Whether `tool` is the settings tool, offered so that a model can propose
+/// a change with it.
+pub(crate) fn may_propose_with(tool: &ToolDefinition) -> bool {
+    tool.name == SETTINGS_TOOL && tool.input_schema["properties"].get("propose").is_some()
+}
+
 /// The tool as the model is told about it. The settings it may propose
 /// are named one by one: a model asked to change one that is not named
 /// does not call the tool.
@@ -942,12 +948,6 @@ impl StartedSettingsTool {
 /// with a promise and no call until the text began with when to propose and
 /// the schema said what each setting does and takes. This wording was
 /// chosen by trying four with a live model: a change to it needs a new try.
-/// Whether `tool` is the settings tool, offered so that a model can propose
-/// a change with it.
-pub(crate) fn may_propose_with(tool: &ToolDefinition) -> bool {
-    tool.name == SETTINGS_TOOL && tool.input_schema["properties"].get("propose").is_some()
-}
-
 fn definition(may: &[Proposable], app: Option<&str>) -> ToolDefinition {
     let whose = app.map_or_else(
         || "this application's own settings".to_string(),
