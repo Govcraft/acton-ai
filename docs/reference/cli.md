@@ -490,6 +490,23 @@ They stay in the conversation, so a model that takes pictures sees them after yo
 
 An `@` in a `!` or `/` command, in an earlier message you brought back or in a paste opens no list until you type at it.
 
+### Paste a copied picture
+
+Copy a picture or a part of the screen, then press Ctrl+V. It stands above the box and goes with your next message:
+
+```text
+  + copied picture · 1280×800 · 340.0 kB   ctrl+z takes it out
+```
+
+- **Several pictures** can go with one message, and one can go without a word.
+- **Ctrl+Z** takes the last one out, `/paste none` all of them, and Ctrl+C empties the box with them.
+- **It stays with its message.** Take a waiting message back with the up arrow, or go back to an earlier one with `/back`, and its pictures are above the box again. Pictures that you have not sent don't come along to another chat.
+- **`/paste`** does the same as Ctrl+V. Use it where the terminal keeps Ctrl+V for itself, as Windows Terminal does, and at the line prompt.
+
+Text is pasted by the terminal, often with Ctrl+Shift+V, or Cmd+V on a Mac. The chat reads the clipboard only when you press the key or enter the command, and only for a picture. The model can't ask for it.
+
+A picture may have up to 20 MB as it is sent. Over SSH the chat runs on the other machine and can't see your clipboard, unless you forward X11 (`ssh -X`). Copy the file to that machine and name it with `@`. A build without the feature `pictures` can't read the clipboard either.
+
 ### Start a skill by its name
 
 A skill is a folder with a `SKILL.md` that describes a way of working: how you write release notes, how you review a change. Put yours in `~/.agents/skills`, as in `~/.agents/skills/release-notes/SKILL.md`. Then `/release-notes v1.2` starts the skill `release-notes`. The model gets your message and the whole text of the skill in one go, so it doesn't have to find the skill first. Type `/` to see the skills after the chat's own commands, go on typing to narrow them, and press Tab to complete a name.

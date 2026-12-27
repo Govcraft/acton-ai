@@ -3,6 +3,7 @@
 
 use super::{hang_of, Block, Effect, Kept, Line, Screen, Tone};
 use crate::approval::{headline, make_safe};
+use crate::cli::chat_ui::clipboard::name_of;
 use crate::cli::chat_ui::text::count;
 use crate::policy::Refused;
 use crate::session::note::{Consent, Ending, Tool};
@@ -40,6 +41,11 @@ impl Screen {
     }
 
     fn asked_before(&mut self, question: &Question) {
+        // Pictures without a word are shown as when they were sent.
+        if question.text.trim().is_empty() {
+            self.show_question(question);
+            return;
+        }
         let drawn_so_far = self.effects.len();
         self.show_message(&question.text);
         let (gap, rows) = self.take_drawn(drawn_so_far);
@@ -66,8 +72,7 @@ impl Screen {
         }
         self.show_started(question.skill.as_ref());
         for image in question.images.iter() {
-            let named = image.name.as_deref().unwrap_or("a picture");
-            let line = Line::dim(format!("  + {}", make_safe(named)));
+            let line = Line::dim(format!("  + {}", name_of(image)));
             self.print(Block::User, line, 4);
         }
     }

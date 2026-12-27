@@ -14,6 +14,7 @@ pub mod banner;
 mod calling;
 pub(crate) mod chats;
 pub(crate) mod chats_view;
+mod clipboard;
 pub(crate) mod composer;
 mod context;
 mod editor;
@@ -58,7 +59,7 @@ use crate::config::conversation::ConversationSettings;
 use crate::conversation::Conversation;
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
-use crate::messages::Message;
+use crate::messages::{Image, Message};
 use crate::providers::ProviderInfo;
 use crate::session::back::WentBack;
 use crate::session::broke_off::Unfinished;
@@ -70,6 +71,7 @@ use crate::session::sessions::{OpenSession, Sessions};
 use crate::session::view::View;
 
 use self::chats::{Another, TakeAnother};
+use self::clipboard::{Clipboard, CopiedRead, NoPicture, ReadCopied, ANSWERS};
 use self::line::{Ask, LineChats, Next, Turns};
 pub use self::screen::Facts;
 use self::screen::{GO_AHEAD, NO_PLAN};
@@ -378,6 +380,10 @@ pub(crate) async fn run(
     }
     let mut others = LineChats::start(&mut runtime, others).await;
 
+    let clipboard = Clipboard::start(&mut runtime).await;
+    // The copied pictures that go with the next message.
+    let mut copied: Vec<Image> = Vec::new();
+
     // Asked before anything is written, so that the first message goes out
     // with what the person decided.
     turns.settle_files().await;
@@ -454,10 +460,11 @@ pub(crate) async fn run(
             }
             continue;
         }
-        if trimmed.is_empty() {
+        // Copied pictures can go without a word.
+        if trimmed.is_empty() && copied.is_empty() {
             continue;
         }
-        if let Some(typed) = &typed {
+        if let Some(typed) = typed.as_ref().filter(|_| !trimmed.is_empty()) {
             typed.keep(trimmed).await;
         }
 
@@ -515,7 +522,8 @@ pub(crate) async fn run(
                 );
             }
             slash::SlashAction::NotSlash => {
-                if turns.take(Ask::New(Question::new(trimmed))).await == Next::Exit {
+                let asked = Question::new(trimmed).with_images(std::mem::take(&mut copied));
+                if turns.take(Ask::New(asked)).await == Next::Exit {
                     break Ok(());
                 }
             }
@@ -570,7 +578,8 @@ pub(crate) async fn run(
                     continue;
                 }
                 if !message.is_empty() {
-                    if turns.take(Ask::New(Question::new(message))).await == Next::Exit {
+                    let asked = Question::new(message).with_images(std::mem::take(&mut copied));
+                    if turns.take(Ask::New(asked)).await == Next::Exit {
                         break Ok(());
                     }
                 } else if on {
@@ -590,12 +599,32 @@ pub(crate) async fn run(
                 };
                 if session.view().guard != Guard::PlanFirst {
                     println!("({NO_PLAN})");
-                } else if turns.guard(guard).await
-                    && turns.take(Ask::New(Question::new(GO_AHEAD))).await == Next::Exit
-                {
-                    break Ok(());
+                } else if turns.guard(guard).await {
+                    let asked = Question::new(GO_AHEAD).with_images(std::mem::take(&mut copied));
+                    if turns.take(Ask::New(asked)).await == Next::Exit {
+                        break Ok(());
+                    }
                 }
             }
+            slash::SlashAction::Paste("") => {
+                let read = clipboard.ask_with_timeout(ReadCopied, ANSWERS).await;
+                match read.map_or(Err(NoPicture::TookTooLong), |CopiedRead(found)| found) {
+                    Ok(picture) => {
+                        let said = picture.line().text();
+                        println!(
+                            "{}{said} · goes with your next message{}",
+                            theme.dim_open, theme.dim_close
+                        );
+                        copied.push(picture.image);
+                    }
+                    Err(why) => println!("({})", why.said().trim_end_matches('.')),
+                }
+            }
+            slash::SlashAction::Paste("none") => {
+                copied.clear();
+                println!("(no picture goes with your next message)");
+            }
+            slash::SlashAction::Paste(_) => println!("{}", slash::PASTE_USAGE),
             slash::SlashAction::Sessions("") => others.list().await,
             action @ (slash::SlashAction::Sessions(_) | slash::SlashAction::New) => {
                 let which = match action {
@@ -649,7 +678,7 @@ pub(crate) async fn run(
                 if let Some(caution) = skills.caution(trimmed) {
                     println!("{}{caution}{}", theme.dim_open, theme.dim_close);
                 }
-                let mut asked = Question::new(trimmed);
+                let mut asked = Question::new(trimmed).with_images(std::mem::take(&mut copied));
                 asked.skill = started.map(Arc::new);
                 if turns.take(Ask::New(asked)).await == Next::Exit {
                     break Ok(());
@@ -666,6 +695,7 @@ pub(crate) async fn run(
     };
 
     turns.stop().await;
+    let _ = clipboard.stop().await;
     if let Some(typed) = typed {
         typed.stop().await;
     }

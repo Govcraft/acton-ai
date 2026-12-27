@@ -89,7 +89,8 @@ impl Screen {
     /// row opens the panel.
     pub(super) fn escape(&mut self, at: Instant) {
         let idle = self.turn.is_none() && self.command.is_none() && self.working.is_none();
-        if !idle || self.busy || !self.composer.is_empty() || !self.queued.is_empty() {
+        let empty = self.composer.is_empty() && self.beside.is_empty();
+        if !idle || self.busy || !empty || !self.queued.is_empty() {
             self.back.armed = None;
             self.interrupt();
             return;
@@ -159,7 +160,7 @@ impl Screen {
 
     /// The chat was opened again after it went back. The person has their
     /// message to change and send again.
-    pub(crate) fn came_back(&mut self, went: &WentBack) {
+    pub(crate) fn came_back(&mut self, went: &WentBack, now: Instant) {
         self.say_of_going_back(went);
         let message = went.result.as_ref().ok().and_then(|gone| {
             let is_back = matches!(gone.conversation, Some(ConversationBack::GoesOn { .. }));
@@ -167,6 +168,7 @@ impl Screen {
         });
         if let Some(message) = message.filter(|_| self.composer.is_empty()) {
             self.composer.set(&message.text);
+            self.beside.put_back(message.attached(), now);
         }
     }
 
@@ -181,6 +183,7 @@ impl Screen {
 mod tests {
     use super::super::tests::{press, printed, screen, shown, type_text};
     use super::*;
+    use crate::cli::chat_ui::clipboard::tests::copied;
     use crate::session::back::GoneBack;
     use crate::session::row::Question;
     use crate::types::ConversationId;
@@ -192,7 +195,9 @@ mod tests {
         };
         WentBack {
             result: Ok(GoneBack {
-                message: Some(Question::new("make one")),
+                message: Some(
+                    Question::new("make one").with_images([copied("copied picture").image]),
+                ),
                 conversation: Some(conversation),
                 ..GoneBack::default()
             }),
@@ -243,9 +248,11 @@ mod tests {
         }
 
         let mut again = screen();
-        again.came_back(&gone_back());
+        again.came_back(&gone_back(), now);
         let said = printed(&again.take_effects()).join("\n");
         assert!(said.contains("main-before-1432"), "{said}");
         assert_eq!(again.composer.text(), "make one");
+        let rows = shown(&again, now).join("\n");
+        assert!(rows.contains("  + copied picture · 300 B"), "{rows}");
     }
 }
