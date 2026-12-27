@@ -39,6 +39,7 @@ impl Request for ListSettings {
 
 /// Every setting that has a control, as it stands.
 #[acton_message]
+#[derive(PartialEq)]
 #[non_exhaustive]
 pub struct SettingsList {
     /// How many changes the keeper has made. The same number as

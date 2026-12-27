@@ -148,12 +148,13 @@ impl fmt::Display for NotChosen {
 impl std::error::Error for NotChosen {}
 
 /// Which provider answers in a conversation that is opened again.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OpensOn {
     /// This one, which the conversation chose or the front end asked for.
     Chosen(String),
     /// The configuration's default. The conversation chose none.
+    #[default]
     Default,
     /// The configuration's default, because the provider the conversation
     /// was on is gone. The person should be told.

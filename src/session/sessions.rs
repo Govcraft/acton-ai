@@ -27,11 +27,13 @@
 
 use super::asked::{Attend, Presence};
 use super::chat::{configure, Carried, ChatSession, Close, Setup};
+use super::choices::ChatSettings;
 use super::ledger::{Ledger, Place};
 use super::open::OpenedChat;
 use super::row::{Row, RowId};
 use super::turn::Saved;
 use super::view::View;
+use crate::config::conversation::{ConversationSettings, OpensOn};
 use crate::conversation::Conversation;
 use crate::facade::ActonAI;
 use crate::input::MessageQueue;
@@ -173,6 +175,7 @@ pub struct OpenSession {
     saved: Option<(OpenedChat, ActorHandle)>,
     commands: Option<ShellOptions>,
     kept_files: Option<ActorHandle>,
+    settings: Option<ConversationSettings>,
 }
 
 impl OpenSession {
@@ -188,6 +191,7 @@ impl OpenSession {
             saved: None,
             commands: None,
             kept_files: None,
+            settings: None,
         }
     }
 
@@ -238,12 +242,26 @@ impl OpenSession {
         self
     }
 
+    /// Sends the chat with these settings. Without this they are what is
+    /// saved with it, [`OpenedChat::settings`]. Lay what your front end was
+    /// asked for over those, with
+    /// [`asked_for`](ConversationSettings::asked_for).
+    ///
+    /// From here on they decide about the provider and the sampling. What
+    /// the builder of the conversation was given for them does not count.
+    #[must_use]
+    pub fn with_settings(mut self, settings: ConversationSettings) -> Self {
+        self.settings = Some(settings);
+        self
+    }
+
     /// Opens it under `sessions`. A conversation that has a session already
     /// keeps that one, and this gives it back.
     ///
     /// # Errors
     ///
     /// When the chat is saved under another ID than the conversation has,
+    /// when the runtime has no provider of the name that was asked for,
     /// when `sessions` does not answer, or when the session did not start.
     pub async fn ask(self, sessions: &ActorHandle) -> Result<Session, SessionError> {
         let conversation = self.conversation.id().clone();
@@ -254,6 +272,20 @@ impl OpenSession {
                     saved: Box::new(saved.clone()),
                     given: Box::new(conversation),
                 });
+            }
+        }
+        let kept = self
+            .saved
+            .as_ref()
+            .map(|(opened, _)| opened.settings.clone())
+            .unwrap_or_default();
+        let written = kept.written();
+        let settings = self.settings.unwrap_or(kept);
+        let provider = settings.opens_on(&self.ai.providers());
+        if let OpensOn::Chosen(name) = &provider {
+            if !self.ai.has_provider(name) {
+                let name = name.clone();
+                return Err(SessionError::NoProvider { name });
             }
         }
         let found = sessions
@@ -284,7 +316,7 @@ impl OpenSession {
             Some(kept) => keep_files(kept, conversation).await,
             None => None,
         };
-        let carried = watch::Sender::new(Carried::new(Ledger::new(saved, &self.rows)));
+        let carried = watch::Sender::new(Carried::new(Ledger::new(saved, &self.rows), written));
         let setup = Setup {
             ai: self.ai,
             conversation: self.conversation,
@@ -297,6 +329,7 @@ impl OpenSession {
             view: watch::Sender::new(View {
                 rows: self.rows,
                 queue: self.queue,
+                settings: ChatSettings::of(settings, provider),
                 ..View::default()
             }),
         };
@@ -343,6 +376,11 @@ pub enum SessionError {
         /// The one that was given.
         given: Box<ConversationId>,
     },
+    /// The runtime has no provider of the name the front end asked for.
+    NoProvider {
+        /// The name.
+        name: String,
+    },
     /// The session did not start.
     NotStarted {
         /// Why.
@@ -372,6 +410,7 @@ impl std::fmt::Display for SessionError {
                 f,
                 "the chat is saved as {saved}, and the conversation given for it is {given}"
             ),
+            Self::NoProvider { name } => write!(f, "no provider is named '{name}'"),
             Self::NotStarted { why } => write!(f, "the session did not start: {why}"),
         }
     }

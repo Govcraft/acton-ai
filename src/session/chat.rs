@@ -15,18 +15,20 @@
 //! not saved is saved.
 
 use super::asked;
+use super::choices::{self, Choices};
 use super::ledger::{Entry, Ledger, NotKept, Place};
-use super::note::Returned;
+use super::note::{AnsweredBy, Returned};
 use super::row::{Command, Printed, Question, RowId, What};
 use super::rules::{Effect, Event, Outcome, Refusal, Rules};
 use super::sessions::SessionOver;
 use super::view::{Step, View};
 use crate::approval::desk::{Answered, CallAnswered};
+use crate::config::{ConfigChanged, ConfigReloaded};
 use crate::conversation::{
     Added, Addition, AnythingToAdd, Conversation, RoundStarted, StreamToken, ToolEnded,
     ToolStarted, TurnEnded, TurnOptions, TurnSettled,
 };
-use crate::facade::ActonAI;
+use crate::facade::{ActonAI, ProvidersChanged};
 use crate::input::Goes;
 use crate::kept_files::{KeepTurnFiles, LetGoOfFiles, TurnFiles};
 use crate::memory::{CompactionRecord, ReleaseSession};
@@ -347,7 +349,7 @@ struct Asking {
 }
 
 /// A turn that is over.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Ended {
     turn: TurnId,
     outcome: Outcome,
@@ -364,13 +366,20 @@ pub(super) struct Carried {
     pub(super) ledger: Ledger,
     /// The command that runs, as the shell knows it.
     command: Option<CommandId>,
+    /// The end of the turn, until everything decided in it is heard.
+    ended: Option<Ended>,
+    /// What answers the turn that runs.
+    asked_of: Option<AnsweredBy>,
+    /// The chat's own settings, as the store has them.
+    pub(super) choices: Option<String>,
 }
 
 impl Carried {
-    pub(super) fn new(ledger: Ledger) -> Self {
+    pub(super) fn new(ledger: Ledger, choices: Option<String>) -> Self {
         Self {
             ledger,
-            command: None,
+            choices,
+            ..Self::default()
         }
     }
 }
@@ -381,7 +390,7 @@ pub struct ChatSession {
     setup: Option<Arc<Setup>>,
     number: usize,
     rules: Rules,
-    carried: Carried,
+    pub(super) carried: Carried,
     /// Whether this run of the actor has [taken the chat up](take_up).
     taken_up: bool,
     /// Where the output goes of commands that were sent and not started.
@@ -392,8 +401,9 @@ pub struct ChatSession {
     working: Option<BackgroundTurn>,
     /// The question that goes once the turn's files are kept.
     asking: Option<Asking>,
-    /// The end of the turn, until everything decided in it is heard.
-    ended: Option<Ended>,
+    pub(super) choices: Choices,
+    /// Nothing but the save of the choices keeps the chat from closing.
+    pub(super) closes_once_saved: bool,
     pub(super) asking_person: asked::Asking,
     closing: Vec<OutboundEnvelope>,
     overdue: Option<ScheduledSend>,
@@ -420,6 +430,10 @@ pub(super) struct Doing(Vec<Told>);
 impl Doing {
     pub(super) fn then(&mut self, next: impl std::future::Future<Output = ()> + Send + 'static) {
         self.0.push(Box::pin(next));
+    }
+
+    pub(super) fn extend(&mut self, more: Self) {
+        self.0.extend(more.0);
     }
 
     pub(super) fn all(self) -> Told {
@@ -458,6 +472,7 @@ pub(super) fn configure(
         rules = rules.questions_only();
     }
     chat.model.rules = rules;
+    chat.model.choices = Choices::resumed(setup.view.borrow().settings.clone());
     chat.model.carried = setup.carried.borrow().clone();
     chat.model.setup = Some(Arc::clone(setup));
 
@@ -465,11 +480,15 @@ pub(super) fn configure(
     from_the_turn(chat);
     from_the_rest(chat);
     asked::handlers(chat);
+    choices::handlers(chat);
 
     chat.after_start(|actor| {
         let me = actor.handle().clone();
         Reply::pending(async move {
             me.subscribe::<CallAnswered>().await;
+            me.subscribe::<ConfigChanged>().await;
+            me.subscribe::<ConfigReloaded>().await;
+            me.subscribe::<ProvidersChanged>().await;
             me.send(Begin).await;
         })
     });
@@ -481,7 +500,7 @@ pub(super) fn configure(
             .as_ref()
             .filter(|_| actor.model.writing.behind)
         {
-            setup.view.send_replace(actor.model.rules.view());
+            setup.view.send_replace(actor.model.view());
         }
         Reply::ready()
     });
@@ -545,7 +564,14 @@ fn from_a_front_end(chat: &mut ManagedActor<Idle, ChatSession>) {
         }
         apply(actor, |_| Event::CloseRequested).0.all()
     });
-    chat.mutate_on::<CloseOverdue>(|actor, _| apply(actor, |_| Event::CloseOverdue).0.all());
+    chat.mutate_on::<CloseOverdue>(|actor, _| {
+        actor.model.choices.give_up_saving();
+        let mut doing = apply(actor, |_| Event::CloseOverdue).0;
+        if actor.model.closes_once_saved {
+            close(actor, &mut doing);
+        }
+        doing.all()
+    });
 }
 
 fn from_the_turn(chat: &mut ManagedActor<Idle, ChatSession>) {
@@ -642,7 +668,7 @@ fn from_the_turn(chat: &mut ManagedActor<Idle, ChatSession>) {
         // The desk says who decided a call to everybody at once, on another
         // way than the turn's own messages. The broker answers once all of
         // that is in this mailbox.
-        actor.model.ended = Some(ended);
+        actor.model.carried.ended = Some(ended);
         let broker = actor.broker().clone();
         let heard = async move {
             let flushed = broker.ask_with_timeout(FlushBroadcasts, HEARING).await;
@@ -652,15 +678,17 @@ fn from_the_turn(chat: &mut ManagedActor<Idle, ChatSession>) {
             AnswersHeard
         };
         actor.model.working = Some(BackgroundTurn::start(actor.handle(), heard));
+        // A new run of the actor would have to know how it ended.
+        publish(&mut actor.model);
         Reply::ready()
     });
-    chat.mutate_on::<AnswersHeard>(|actor, _| match actor.model.ended.take() {
+    chat.mutate_on::<AnswersHeard>(|actor, _| match actor.model.carried.ended.take() {
         Some(ended) => turn_ended(actor, ended).all(),
         None => Reply::ready(),
     });
     chat.mutate_on::<TurnSettled>(|actor, ctx| {
         let turn = ctx.message().turn_id.clone();
-        if let Some(ended) = &mut actor.model.ended {
+        if let Some(ended) = &mut actor.model.carried.ended {
             if ended.turn == turn {
                 ended.settled = true;
                 return Reply::ready();
@@ -741,6 +769,14 @@ impl ChatSession {
         self.setup.clone().expect("configure gives it its setup")
     }
 
+    /// The chat as a front end draws it.
+    fn view(&self) -> View {
+        View {
+            settings: self.choices.view(),
+            ..self.rules.view()
+        }
+    }
+
     /// Whether the turn that runs is shown doing something else than
     /// writing, and the model writes.
     fn begins_to_write(&self) -> bool {
@@ -754,10 +790,10 @@ impl ChatSession {
 
 /// Shows the chat as it is now, and keeps what a new run of the actor would
 /// need.
-fn publish(model: &mut ChatSession) {
+pub(super) fn publish(model: &mut ChatSession) {
     model.writing.behind = false;
     if let Some(setup) = &model.setup {
-        setup.view.send_replace(model.rules.view());
+        setup.view.send_replace(model.view());
         setup.carried.send_replace(model.carried.clone());
     }
 }
@@ -781,7 +817,9 @@ fn take_up(actor: &mut Chat) -> Doing {
     if std::mem::replace(&mut actor.model.taken_up, true) {
         return Doing::default();
     }
-    let mut doing = interrupt(actor);
+    let mut doing = Doing::default();
+    choices::take_up(actor, &mut doing);
+    doing.extend(interrupt(actor));
     asked::staff(actor, &mut doing);
     doing.0.extend(apply(actor, |_| Event::Started).0 .0);
     doing
@@ -880,6 +918,7 @@ fn ask(actor: &mut Chat, turn: TurnId, said: &Question, again: bool, doing: &mut
     if ledger.asks(&history, &meanwhile, &question, again) {
         options = options.again();
     }
+    actor.model.carried.asked_of = actor.model.choices.answers(&setup.ai);
     let asking = Asking {
         turn: turn.clone(),
         content,
@@ -945,6 +984,10 @@ fn turn_over(
         .map(|running| running.row)
     else {
         return;
+    };
+    let outcome = Outcome {
+        answered_by: actor.model.carried.asked_of.take().map(Arc::new),
+        ..outcome
     };
     let history = setup.conversation.history();
     let meanwhile = setup.conversation.added_while_it_worked();
@@ -1037,6 +1080,11 @@ fn note_command(actor: &mut Chat, ran: Command, note: Option<String>) {
 /// went to that run.
 fn interrupt(actor: &mut Chat) -> Doing {
     let mut doing = Doing::default();
+    if let Some(ended) = actor.model.carried.ended.take() {
+        // It had ended by itself. Nobody says any more when it settles.
+        let settled = true;
+        return turn_ended(actor, Ended { settled, ..ended });
+    }
     let setup = actor.model.setup();
     let view = actor.model.rules.view();
     if let Some(running) = view.turn {
@@ -1104,7 +1152,14 @@ fn save_over(actor: &mut Chat, row: RowId, result: Result<(), NotKept>) -> Doing
 
 /// Lets go of the chat: of the store's claim last, so that whoever opens it
 /// next finds it whole.
-fn close(actor: &mut Chat, doing: &mut Doing) {
+pub(super) fn close(actor: &mut Chat, doing: &mut Doing) {
+    if actor.model.choices.are_being_saved() {
+        // It is heard of as a message, and in time even when the store is
+        // silent.
+        actor.model.closes_once_saved = true;
+        return;
+    }
+    actor.model.closes_once_saved = false;
     let setup = actor.model.setup();
     if let Some(overdue) = actor.model.overdue.take() {
         overdue.cancel();
@@ -1112,7 +1167,7 @@ fn close(actor: &mut Chat, doing: &mut Doing) {
     actor.model.saving = None;
     actor.model.working = None;
     actor.model.asking_person = asked::Asking::default();
-    let view = actor.model.rules.view();
+    let view = actor.model.view();
     let askers = std::mem::take(&mut actor.model.closing);
     let conversation = setup.conversation.id().clone();
     let broker = actor.broker().clone();
@@ -1138,4 +1193,67 @@ fn close(actor: &mut Chat, doing: &mut Doing) {
             asker.send(Closed { view: view.clone() }).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::row::Row;
+    use super::super::view::RunningTurn;
+    use super::*;
+    use crate::llm::ProviderConfig;
+
+    #[tokio::test]
+    async fn an_answer_that_had_arrived_is_complete_after_a_restart() {
+        let nowhere = ProviderConfig::openai_compatible("http://127.0.0.1:9/v1", "small");
+        let ai = ActonAI::builder().app_name("chat-actor").provider(nowhere);
+        let ai = ai.launch().await.expect("it launches");
+        let mut runtime = ai.runtime().clone();
+
+        // An earlier run waited for the desk's last word when it stopped.
+        let asked = Row::new(What::Question(Question::new("how tall?")));
+        let running = RunningTurn {
+            row: RowId::new(),
+            turn: TurnId::new(),
+            text: Arc::from("3 m"),
+            tools: Arc::default(),
+            added: Arc::default(),
+            step: Step::Answering,
+            since: ai.now(),
+        };
+        let mut carried = Carried::new(Ledger::default(), None);
+        carried.ended = Some(Ended {
+            turn: running.turn.clone(),
+            outcome: Outcome::answered("3 m"),
+            added: Vec::new(),
+            compactions: Vec::new(),
+            settled: false,
+        });
+        let setup = Arc::new(Setup {
+            conversation: ai.conversation().build().await,
+            ai,
+            shell: None,
+            place: None,
+            files: None,
+            people: tokio::sync::watch::Sender::new(()),
+            sessions: runtime.new_actor::<ChatSession>().start().await,
+            view: watch::Sender::new(View {
+                rows: Arc::from([asked]),
+                turn: Some(running),
+                ..View::default()
+            }),
+            carried: watch::Sender::new(carried),
+        });
+        let mut view = setup.view.subscribe();
+        let mut chat = runtime.new_actor::<ChatSession>();
+        configure(&mut chat, &setup, 1);
+        chat.start().await;
+
+        let over = view.wait_for(|view| view.turn.is_none());
+        let rows = over.await.expect("it runs").rows.clone();
+        let What::Answer(answer) = &rows[1].what else {
+            panic!("an answer: {rows:?}");
+        };
+        assert_eq!(answer.ending, super::super::note::Ending::Complete);
+        assert_eq!(&*answer.text, "3 m");
+    }
 }

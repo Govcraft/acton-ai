@@ -12,6 +12,7 @@
 //! goes with the next save.
 
 use super::asked::AskedCall;
+use super::choices::ChatSettings;
 use super::note::{AnsweredBy, Consent, Ending, Receipt, Returned, Tool};
 use super::row::{sources, Added, Answer, Command, Question, Row, RowId, What};
 use super::view::{Retry, RunningCommand, RunningTurn, Step, Unsaved, View};
@@ -80,6 +81,14 @@ pub enum Event {
     /// The chat is about to go on behind another runtime. What waits stays,
     /// and nothing that was sent before this is missing from it.
     HandedOver,
+    /// Whether questions may be put to a model at all. They wait while the
+    /// person has to say which one.
+    MayAsk {
+        /// Whether they may.
+        may_ask: bool,
+        /// When.
+        at: EventTime,
+    },
     /// What waits may go again.
     Resumed {
         /// When.
@@ -329,6 +338,8 @@ pub struct Rules {
     queue: MessageQueue<RowId>,
     /// Whether there is no store to save to.
     unstored: bool,
+    /// Whether no model may be asked until the person has named one.
+    asks_nobody: bool,
     /// Whether nothing the person sends is a command.
     questions_only: bool,
     asked: Vec<AskedCall>,
@@ -497,8 +508,8 @@ impl Rules {
     /// A chat as `view` last showed it, for whoever carries on with it.
     ///
     /// What the person was asked is not open any more: nobody waits for
-    /// the answer. What ran is shown as stopping: whoever carries on has to stop it, and
-    /// say so with [`Event::TurnEnded`] or [`Event::CommandEnded`].
+    /// the answer. What ran is shown as stopping: whoever carries on has to
+    /// stop it, and say so with [`Event::TurnEnded`] or [`Event::CommandEnded`].
     #[must_use]
     pub fn resumed(view: View) -> Self {
         let turn = view.turn.map(|turn| {
@@ -551,7 +562,8 @@ impl Rules {
         }
     }
 
-    /// What a front end draws.
+    /// What a front end draws. The rules know nothing of the chat's
+    /// [settings](View::settings) and leave them as they are by default.
     #[must_use]
     pub fn view(&self) -> View {
         let (turn, command) = match &self.running {
@@ -566,6 +578,7 @@ impl Rules {
             queue: self.queue.clone(),
             asked_calls: Arc::from(self.asked.as_slice()),
             unsaved: self.unsaved.clone(),
+            settings: ChatSettings::default(),
             closing: self.closing != Closing::Open,
         }
     }
@@ -616,7 +629,7 @@ impl Rules {
                 self.queue.take_back(&row);
             }
             Event::NextSent { at } => {
-                if !self.is_busy() {
+                if !self.is_busy() && !self.asks_nobody {
                     let next = self.queue.send_next();
                     return self.send_waiting(next, at);
                 }
@@ -625,6 +638,12 @@ impl Rules {
             Event::StopRequested { row } => return self.stop(Some(&row)),
             Event::Paused => self.queue.pause(),
             Event::HandedOver => self.queue.hand_over(),
+            Event::MayAsk { may_ask, at } => {
+                let may_go = std::mem::replace(&mut self.asks_nobody, !may_ask) && may_ask;
+                if may_go {
+                    return self.go_on(at);
+                }
+            }
             Event::Resumed { at } => {
                 self.queue.resume();
                 return self.go_on(at);
@@ -766,7 +785,7 @@ impl Rules {
         } else {
             // What was sent before goes first, so nothing overtakes a
             // message that waits for its save or for another model.
-            if self.is_busy() || self.queue.is_paused() {
+            if self.is_busy() || self.queue.is_paused() || self.asks_nobody {
                 let is_command = self.command_in(&said.text).is_some() && said.images.is_empty();
                 let goes = if is_command { Goes::AfterTheTurn } else { goes };
                 let waiting = Waiting::new(row, said.text)
@@ -833,7 +852,7 @@ impl Rules {
     /// is written, whatever this one does. Only a row that says no answer is
     /// on record makes way.
     fn retried(&mut self, row: RowId, at: EventTime) -> Vec<Effect> {
-        if self.is_busy() || self.closing != Closing::Open {
+        if self.is_busy() || self.asks_nobody || self.closing != Closing::Open {
             return Vec::new();
         }
         let asked = self.rows.iter().rev().find_map(|row| match &row.what {
@@ -941,7 +960,7 @@ impl Rules {
 
     /// Sends the next message that waits, if nothing runs and it may go.
     fn go_on(&mut self, at: EventTime) -> Vec<Effect> {
-        if self.is_busy() || self.closing != Closing::Open {
+        if self.is_busy() || self.asks_nobody || self.closing != Closing::Open {
             return Vec::new();
         }
         let next = self.queue.pop();

@@ -1,0 +1,403 @@
+//! The provider, reasoning effort and temperature of an open chat.
+//!
+//! A person picks a model in one chat and means that chat. The session
+//! holds what they chose, sends it with each question, and keeps it with the
+//! saved chat. [`ChooseForConversation`] makes a choice, from any front end,
+//! and [`View::settings`](super::view::View::settings) shows what is in
+//! force and where each value came from.
+
+use super::chat::{apply, close, publish, Chat, ChatSession, Doing};
+use super::note::AnsweredBy;
+use super::open::STORE_REPLY;
+use super::rules::Event;
+use crate::config::conversation::{ConversationChoice, ConversationSettings, NotChosen, OpensOn};
+use crate::config::{ConfigChanged, ConfigReloaded, ListSettings, SettingsList};
+use crate::facade::{ActonAI, ProvidersChanged};
+use crate::memory::SaveSessionSettings;
+use crate::prompt::BackgroundTurn;
+use crate::providers::ProviderInfo;
+use crate::types::ConversationId;
+use acton_reactive::prelude::*;
+use std::sync::Arc;
+
+/// What a chat is sent with, for a front end to draw.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct ChatSettings {
+    /// What was chosen in this chat, or asked for when it was opened.
+    pub own: Arc<ConversationSettings>,
+    /// The provider that answers. While it is
+    /// [`AskFirst`](OpensOn::AskFirst), nothing is sent: what the person
+    /// says waits until they have chosen a provider.
+    pub provider: OpensOn,
+    /// Every setting as it stands for this chat, with where its value came
+    /// from. `None` for the moment until the configuration has answered.
+    pub list: Option<Arc<SettingsList>>,
+    /// Why the last choice is not kept with the saved chat. It counts until
+    /// the chat closes. `None` while there is nothing wrong.
+    pub unsaved: Option<Arc<str>>,
+}
+
+impl ChatSettings {
+    pub(super) fn of(own: ConversationSettings, provider: OpensOn) -> Self {
+        Self {
+            own: Arc::new(own),
+            provider,
+            ..Self::default()
+        }
+    }
+}
+
+/// To the session: use this value in this chat, from the next question on.
+///
+/// The whole chat goes to a provider that is chosen, with that question. A
+/// front end that lets a person move from their own machine to a hosted
+/// service tells them so: [`ProviderInfo::location`] says where it goes.
+///
+/// The answer is [`ChoiceMade`].
+#[acton_message]
+pub struct ChooseForConversation {
+    choice: ConversationChoice,
+    follows: bool,
+}
+
+impl ChooseForConversation {
+    /// Chooses it for this chat alone. It is kept with the saved chat.
+    #[must_use]
+    pub const fn new(choice: ConversationChoice) -> Self {
+        Self {
+            choice,
+            follows: false,
+        }
+    }
+
+    /// Uses a value that was just saved as the configuration's. The chat
+    /// keeps nothing of its own for it, and follows the configuration when
+    /// it is next opened.
+    #[must_use]
+    pub const fn as_configured(choice: ConversationChoice) -> Self {
+        Self {
+            choice,
+            follows: true,
+        }
+    }
+}
+
+/// Reply to [`ChooseForConversation`].
+#[acton_message]
+#[derive(PartialEq)]
+#[non_exhaustive]
+pub enum ChoiceMade {
+    /// It counts from the next question on, and when the chat is opened
+    /// again.
+    Kept,
+    /// It counts from the next question on, until the chat closes.
+    UntilClosed {
+        /// Why the store did not keep it. `None` for a chat that is not
+        /// saved at all.
+        why: Option<String>,
+    },
+    /// Nothing changed.
+    Refused(NotChosen),
+}
+
+impl Request for ChooseForConversation {
+    type Response = ChoiceMade;
+}
+
+/// Broadcast: an open chat is sent with other values from its next question
+/// on. Its [`View`](super::view::View) has them.
+#[acton_message]
+pub struct ConversationChoicesChanged {
+    /// The conversation.
+    pub conversation: ConversationId,
+}
+
+/// The store answered, or did not.
+#[acton_message]
+struct ChoicesSaved {
+    text: Option<String>,
+    result: Result<(), Arc<str>>,
+}
+
+/// What a run of the actor holds of the chat's choices.
+#[derive(Debug, Default)]
+pub(super) struct Choices {
+    shown: ChatSettings,
+    /// The configuration's own list.
+    list: Option<SettingsList>,
+    /// Choices that wait for a list to be checked against.
+    asked: Vec<(ChooseForConversation, OutboundEnvelope)>,
+    /// Those who hear when the choices are saved the next time.
+    next: Vec<OutboundEnvelope>,
+    saving: Option<Saving>,
+}
+
+#[derive(Debug)]
+struct Saving {
+    askers: Vec<OutboundEnvelope>,
+    _asking: BackgroundTurn,
+}
+
+impl Choices {
+    /// As the last view had them.
+    pub(super) fn resumed(shown: ChatSettings) -> Self {
+        Self {
+            shown,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn view(&self) -> ChatSettings {
+        self.shown.clone()
+    }
+
+    /// Whether the store is being asked to keep them.
+    pub(super) const fn are_being_saved(&self) -> bool {
+        self.saving.is_some()
+    }
+
+    /// Leaves off waiting for the store.
+    pub(super) fn give_up_saving(&mut self) {
+        self.saving = None;
+    }
+
+    /// What answers the next question.
+    pub(super) fn answers(&self, ai: &ActonAI) -> Option<AnsweredBy> {
+        let on = on(&self.shown.own, ai);
+        ai.provider_info(&on).as_ref().map(AnsweredBy::of)
+    }
+
+    fn holds(&mut self, own: ConversationSettings, providers: &[ProviderInfo]) {
+        self.shown.provider = own.opens_on(providers);
+        self.shown.own = Arc::new(own);
+        self.lists();
+    }
+
+    fn lists(&mut self) {
+        let own = &self.shown.own;
+        self.shown.list = self.list.as_ref().map(|list| Arc::new(own.over(list)));
+    }
+}
+
+/// The provider a chat with these choices is on.
+fn on(own: &ConversationSettings, ai: &ActonAI) -> String {
+    match own.opens_on(&ai.providers()) {
+        OpensOn::Chosen(name) => name,
+        _ => ai.default_provider_name().to_string(),
+    }
+}
+
+pub(super) fn handlers(chat: &mut ManagedActor<Idle, ChatSession>) {
+    chat.mutate_on::<ChooseForConversation>(|actor, ctx| {
+        let asked = (ctx.message().clone(), ctx.reply_envelope());
+        actor.model.choices.asked.push(asked);
+        // What a setting takes may have changed since the last list.
+        Reply::pending(ask_for_the_list(actor))
+    });
+    chat.mutate_on::<ConfigChanged>(|actor, _| Reply::pending(ask_for_the_list(actor)));
+    chat.mutate_on::<ConfigReloaded>(|actor, _| Reply::pending(ask_for_the_list(actor)));
+    chat.mutate_on::<ProvidersChanged>(|actor, _| {
+        let mut doing = Doing::default();
+        go_where_it_belongs(actor, &mut doing);
+        let list = ask_for_the_list(actor);
+        doing.then(list);
+        doing.all()
+    });
+    chat.mutate_on::<SettingsList>(|actor, ctx| {
+        let choices = &mut actor.model.choices;
+        choices.list = Some(ctx.message().clone());
+        choices.lists();
+        let asked = std::mem::take(&mut choices.asked);
+        let mut doing = Doing::default();
+        for (choose, asker) in asked {
+            choose_one(actor, choose, asker, &mut doing);
+        }
+        save(actor);
+        publish(&mut actor.model);
+        doing.all()
+    });
+    chat.mutate_on::<ChoicesSaved>(|actor, ctx| {
+        let ChoicesSaved { text, result } = ctx.message().clone();
+        let mut doing = Doing::default();
+        let saving = actor.model.choices.saving.take();
+        let why = result.err();
+        if why.is_none() {
+            actor.model.carried.choices = text;
+        }
+        actor.model.choices.shown.unsaved.clone_from(&why);
+        let made = match &why {
+            None => ChoiceMade::Kept,
+            Some(why) => ChoiceMade::UntilClosed {
+                why: Some(why.to_string()),
+            },
+        };
+        for asker in saving.into_iter().flat_map(|saving| saving.askers) {
+            let made = made.clone();
+            doing.then(async move { asker.send(made).await });
+        }
+        // One that failed is tried again with the next choice.
+        if why.is_none() || !actor.model.choices.next.is_empty() {
+            save(actor);
+        }
+        publish(&mut actor.model);
+        if actor.model.closes_once_saved && !actor.model.choices.are_being_saved() {
+            close(actor, &mut doing);
+        }
+        doing.all()
+    });
+}
+
+/// Has the conversation sent with the chat's choices, and looks up what the
+/// configuration has. Once for each run of the actor.
+pub(super) fn take_up(actor: &mut Chat, doing: &mut Doing) {
+    go_where_it_belongs(actor, doing);
+    let list = ask_for_the_list(actor);
+    doing.then(list);
+    save(actor);
+}
+
+/// Finds the chat's provider among those the runtime has now.
+fn go_where_it_belongs(actor: &mut Chat, doing: &mut Doing) {
+    let providers = actor.model.setup().ai.providers();
+    let own = ConversationSettings::clone(&actor.model.choices.shown.own);
+    actor.model.choices.holds(own, &providers);
+    in_force(actor, doing);
+}
+
+/// Asks for the configuration's settings. They come back as a message.
+fn ask_for_the_list(actor: &Chat) -> impl std::future::Future<Output = ()> + Send + 'static {
+    let keeper = actor.model.setup().ai.config_keeper().reply_address();
+    let to_the_keeper = actor.handle().create_envelope(Some(keeper));
+    async move { to_the_keeper.send(ListSettings).await }
+}
+
+fn choose_one(
+    actor: &mut Chat,
+    choose: ChooseForConversation,
+    asker: OutboundEnvelope,
+    doing: &mut Doing,
+) {
+    if let Err(why) = take(actor, choose, doing) {
+        doing.then(async move { asker.send(ChoiceMade::Refused(why)).await });
+        return;
+    }
+    let setup = actor.model.setup();
+    let choices = &mut actor.model.choices;
+    if setup.place.is_none() {
+        let made = ChoiceMade::UntilClosed { why: None };
+        doing.then(async move { asker.send(made).await });
+    } else if choices.shown.own.written() == actor.model.carried.choices
+        && !choices.are_being_saved()
+    {
+        doing.then(async move { asker.send(ChoiceMade::Kept).await });
+    } else {
+        choices.next.push(asker);
+    }
+}
+
+/// Makes a choice, if it can be made. It is not saved yet.
+fn take(
+    actor: &mut Chat,
+    choose: ChooseForConversation,
+    doing: &mut Doing,
+) -> Result<(), NotChosen> {
+    let setup = actor.model.setup();
+    let providers = setup.ai.providers();
+    let choices = &mut actor.model.choices;
+    let list = choices.list.as_ref().ok_or(NotChosen::NotListed)?;
+    let own = chosen(&choices.shown.own, choose, list, &providers)?;
+    let is_new = *choices.shown.own != own;
+    choices.holds(own, &providers);
+    if is_new {
+        in_force(actor, doing);
+        let conversation = setup.conversation.id().clone();
+        let broker = actor.broker().clone();
+        let changed = ConversationChoicesChanged { conversation };
+        doing.then(async move { broker.broadcast(changed).await });
+    }
+    Ok(())
+}
+
+/// The chat's choices with this one made, if it can be.
+fn chosen(
+    own: &ConversationSettings,
+    choose: ChooseForConversation,
+    list: &SettingsList,
+    providers: &[ProviderInfo],
+) -> Result<ConversationSettings, NotChosen> {
+    let mut own = own.clone();
+    if choose.follows {
+        own.follow(choose.choice);
+    } else {
+        own.choose(choose.choice, list)?;
+    }
+    let on = match own.provider() {
+        Some(name) => providers.iter().find(|provider| provider.name == name),
+        None => providers.iter().find(|provider| provider.is_default),
+    };
+    let on = on.ok_or(NotChosen::NotListed)?;
+    // The effort may have been chosen for another model.
+    if let Some(effort) = own.sampling().reasoning_effort {
+        on.check_effort(effort).map_err(|why| NotChosen::Fixed {
+            setting: "reasoning effort",
+            why,
+        })?;
+    }
+    Ok(own)
+}
+
+/// Sends the conversation with the chat's choices from now on, or not at all
+/// while the person has to say where it may go.
+fn in_force(actor: &mut Chat, doing: &mut Doing) {
+    let setup = actor.model.setup();
+    let shown = &actor.model.choices.shown;
+    let on = on(&shown.own, &setup.ai);
+    let sampling = shown.own.sampling();
+    let may_ask = !matches!(shown.provider, OpensOn::AskFirst { .. });
+    let conversation = setup.conversation.clone();
+    // Before the question that may go now.
+    doing.then(async move {
+        if let Err(error) = conversation.set_provider(on).await {
+            tracing::warn!(%error, "a chat stays with the provider it was on");
+        }
+        conversation.set_sampling(sampling).await;
+    });
+    let (asks, _) = apply(actor, |at| Event::MayAsk { may_ask, at });
+    doing.extend(asks);
+}
+
+/// Has the store keep the chat's choices, if it does not have them and is
+/// not being asked.
+fn save(actor: &mut Chat) {
+    let setup = actor.model.setup();
+    let choices = &mut actor.model.choices;
+    let text = choices.shown.own.written();
+    let Some(place) = setup.place.clone() else {
+        return;
+    };
+    if choices.are_being_saved() {
+        return;
+    }
+    if text == actor.model.carried.choices && choices.next.is_empty() {
+        return;
+    }
+    let askers = std::mem::take(&mut choices.next);
+    let request = SaveSessionSettings {
+        name: place.session,
+        settings: text.clone(),
+    };
+    let saving = async move {
+        let answer = place.store.ask_with_timeout(request, STORE_REPLY).await;
+        let result = match answer {
+            Ok(done) => done.result.map_err(|error| Arc::from(error.to_string())),
+            Err(error) => Err(Arc::from(error.to_string())),
+        };
+        ChoicesSaved { text, result }
+    };
+    let me = actor.handle().clone();
+    actor.model.choices.saving = Some(Saving {
+        askers,
+        _asking: BackgroundTurn::start(&me, saving),
+    });
+}

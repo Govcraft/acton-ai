@@ -10,6 +10,7 @@
 //! it runs, and what it printed once it is over, in the row it leaves.
 
 use super::asked::AskedCall;
+use super::choices::ChatSettings;
 use super::note::Tool;
 use super::row::{Added, Row, RowId, What};
 use crate::clock::EventTime;
@@ -34,6 +35,8 @@ pub struct View {
     pub queue: MessageQueue<RowId>,
     /// The tool calls that wait for the person's yes, oldest first.
     pub asked_calls: Arc<[AskedCall]>,
+    /// What the chat is sent with.
+    pub settings: ChatSettings,
     /// What is not in the store yet.
     pub unsaved: Unsaved,
     /// Whether the chat is closing. Nothing new is taken then.
