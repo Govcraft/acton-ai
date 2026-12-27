@@ -18,22 +18,11 @@ use base64::Engine as _;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use mti::prelude::*;
 
-use super::clipboard::NoPicture;
+use super::clipboard::{best_kind, NoPicture};
 use crate::mention::MAX_PICTURE_BYTES;
 
 /// What starts every packet.
 const START: &str = "\x1b]5522;";
-
-/// The kinds of pictures there is a use for, the best first.
-const KINDS: [&str; 7] = [
-    "image/png",
-    "image/jpeg",
-    "image/gif",
-    "image/webp",
-    "image/bmp",
-    "image/tiff",
-    "image/x-ms-bmp",
-];
 
 /// The most one packet may have. A terminal sends 4 KB in each, which are
 /// about 5.5 KB as they travel.
@@ -427,11 +416,12 @@ impl Asked {
             });
         }
         let there = String::from_utf8_lossy(&data);
-        let there: Vec<&str> = there.split_ascii_whitespace().collect();
-        self.kind = KINDS.into_iter().find(|kind| there.contains(kind));
-        match self.kind {
-            Some(kind) => Step::Ask(self.wanting(kind)),
-            None => Step::Over(Err(NoPicture::NoneThere)),
+        match best_kind(there.split_ascii_whitespace()) {
+            Ok(kind) => {
+                self.kind = Some(kind);
+                Step::Ask(self.wanting(kind))
+            }
+            Err(why) => Step::Over(Err(why)),
         }
     }
 }
