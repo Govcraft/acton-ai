@@ -14,6 +14,7 @@ use super::choices::ChatSettings;
 use super::note::{AgentCall, Consent, Tool};
 use super::row::{Added, Row, RowId, What};
 use crate::agreements::FileShown;
+use crate::approval::desk::Guard;
 use crate::clock::EventTime;
 use crate::config::tool::ProposeSetting;
 use crate::error::ActonAIError;
@@ -21,6 +22,7 @@ use crate::input::{MessageQueue, Waiting};
 use crate::record::Recorded;
 use crate::session::note::Ending;
 use crate::stream::CollectedResponse;
+use crate::tools::present_plan::PLAN_NOTE;
 use crate::types::TurnId;
 use std::sync::Arc;
 
@@ -53,6 +55,17 @@ pub struct View {
     /// [`InstructionFiles`](crate::instructions::InstructionFiles), and the
     /// question then goes by itself.
     pub asked_files: Arc<[FileShown]>,
+    /// What the chat's tool calls are held to beside the approval mode.
+    /// [`GuardChat`](super::asked::GuardChat) changes it, and the person's yes
+    /// to a plan ends [`Guard::PlanFirst`].
+    ///
+    /// Under that one, a call of
+    /// [`present_plan`](crate::tools::present_plan) among
+    /// [`asked_calls`](Self::asked_calls) is the plan. A model can also
+    /// write it as its answer: then the guard is still there when the turn is
+    /// over. Offer to go ahead, which is [`Guard::Nothing`] and a message
+    /// that says so.
+    pub guard: Guard,
     /// What the chat is sent with.
     pub settings: ChatSettings,
     /// What the last question went without, although the chat was opened with
@@ -87,6 +100,29 @@ impl View {
             return None;
         }
         Retry::of(&self.rows)
+    }
+
+    /// Whether the last answer is where the plan is: it was asked for under
+    /// [`Guard::PlanFirst`], and the model wrote what it had to say instead
+    /// of calling [`present_plan`](crate::tools::present_plan). It can also
+    /// be a plain answer to a question that needs no plan. `false` while
+    /// something runs.
+    #[must_use]
+    pub fn plan_in_answer(&self) -> bool {
+        if self.guard != Guard::PlanFirst || self.turn.is_some() || self.command.is_some() {
+            return false;
+        }
+        let mut rows = self.rows.iter().rev().map(|row| &row.what);
+        let answered = matches!(
+            rows.next(),
+            Some(What::Answer(answer)) if answer.ending == Ending::Complete
+        );
+        answered
+            && rows
+                .skip_while(|what| !matches!(what, What::Question(_)))
+                .skip(1)
+                .take_while(|what| matches!(what, What::Noted(_) | What::MemoryChanged(_)))
+                .any(|what| matches!(what, What::Noted(note) if &**note == PLAN_NOTE))
     }
 
     /// What closing the chat now would cut short or leave undone, so that

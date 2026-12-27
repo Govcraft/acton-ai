@@ -787,6 +787,11 @@ async fn branch(
             .unwrap_or_else(|| words.to_string()),
     );
     branch.title.clone_from(&aside.title);
+    // Before it is known whether it goes back: the store may not say, and
+    // the chat that is opened then must not be held to less than this one.
+    if let Some(desk) = setup.ai.approvals() {
+        desk.goes_on_from(&place.conversation, &goes_on).await;
+    }
     let branched = match ask_to_branch(place, branch).await {
         Ok(branched) => branched,
         Err(went) => return went,
@@ -805,9 +810,6 @@ async fn branch(
     let undo = now.or_else(|| Some(undoable(&looked.changes)?.turn.clone()));
     turns.extend(undo.filter(|undo| !turns.contains(undo)));
     take_files_along(setup, &goes_on, turns).await;
-    if let Some(desk) = setup.ai.approvals() {
-        desk.also_always(&place.conversation, &goes_on).await;
-    }
     let set_aside = branched.set_aside.name;
     let name = set_aside.clone();
     place.store.send(ReleaseSession { name }).await;

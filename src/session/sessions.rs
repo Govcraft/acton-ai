@@ -34,6 +34,7 @@ use super::open::OpenedChat;
 use super::row::{Row, RowId};
 use super::turn::Saved;
 use super::view::View;
+use crate::approval::desk::Guard;
 use crate::audit::ContextSource;
 use crate::config::conversation::{ConversationSettings, OpensOn};
 use crate::config::tool::{Asker, StartedSettingsTool};
@@ -434,6 +435,11 @@ impl OpenSession {
             companions.files = keep_files(kept, conversation).await;
         }
         companions.prompt = self.conversation.system_prompt().unwrap_or_default();
+        // A chat that went back is held to what it was held to before.
+        let guard = match self.ai.approvals() {
+            Some(desk) => desk.held_to(self.conversation.id()).await,
+            None => Guard::Nothing,
+        };
         let carried = watch::Sender::new(Carried::new(Ledger::new(saved, &self.rows), written));
         let setup = Setup {
             ai: self.ai,
@@ -451,6 +457,7 @@ impl OpenSession {
                 rows: self.rows,
                 queue: self.queue,
                 settings: ChatSettings::of(settings, provider),
+                guard,
                 ..View::default()
             }),
         };
