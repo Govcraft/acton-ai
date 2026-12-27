@@ -37,7 +37,11 @@ use tokio::sync::{mpsc, oneshot, watch};
 pub(super) enum Operation {
     Send(SendTurn),
     /// Something the user says that asks for no answer.
-    Note(String),
+    Note {
+        text: String,
+        /// What its opening line says.
+        says: &'static str,
+    },
     /// What an answer that broke off had written.
     Wrote(String),
     /// A question that was stopped before it went to the model. It stands
@@ -300,12 +304,12 @@ impl Dialogue {
         while self.running.is_none() {
             match self.waiting.pop_front() {
                 Some(Operation::Send(send)) => self.start_turn(send, actor),
-                Some(Operation::Note(text)) => {
+                Some(Operation::Note { text, says }) => {
                     // Nothing cuts a user message later, so the note is
                     // sized here to the window it will be sent in.
                     let room = self.window().as_ref().map(ContextWindow::available_tokens);
                     let cap = crate::memory::note::cap_for(room);
-                    let note = crate::memory::note::wrap_within(&text, cap);
+                    let note = crate::memory::note::wrap_saying(says, &text, cap);
                     self.change_history(|history| history.push(Message::user(note)));
                 }
                 Some(Operation::Wrote(text)) => {

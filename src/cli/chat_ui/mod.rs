@@ -77,7 +77,7 @@ use self::chats::{Another, TakeAnother};
 use self::clipboard::{Clipboard, CopiedRead, NoPicture, ReadCopied, ANSWERS};
 use self::line::{Ask, LineChats, Next, Turns};
 pub use self::screen::Facts;
-use self::screen::{GO_AHEAD, NO_PLAN};
+use self::screen::{GO_AHEAD, NO_PLAN, NO_PLAN_YET};
 use self::skills::Skills;
 use self::style::Theme;
 
@@ -606,7 +606,7 @@ pub(crate) async fn run(
                 } else if on {
                     println!("(no plan first any more)");
                 } else {
-                    println!("(a plan first: nothing is changed before your yes)");
+                    println!("(a plan first: nothing changes until /go, or your yes to the plan)");
                 }
             }
             slash::SlashAction::Go(how) => {
@@ -618,8 +618,11 @@ pub(crate) async fn run(
                         continue;
                     }
                 };
-                if session.view().guard != Guard::PlanFirst {
+                let view = session.view();
+                if view.guard != Guard::PlanFirst {
                     println!("({NO_PLAN})");
+                } else if !view.plan_in_answer() {
+                    println!("({NO_PLAN_YET})");
                 } else if turns.guard(guard).await {
                     let asked = Question::new(GO_AHEAD).with_images(std::mem::take(&mut copied));
                     if turns.take(Ask::New(asked)).await == Next::Exit {

@@ -1380,7 +1380,7 @@ fn ask(actor: &mut Chat, turn: TurnId, said: &Question, again: bool, doing: &mut
             note: Arc::from(PLAN_NOTE),
         });
         let conversation = setup.conversation.clone();
-        doing.then(async move { conversation.note(PLAN_NOTE).await });
+        doing.then(async move { conversation.note_for_the_next(PLAN_NOTE).await });
     }
     actor.model.carried.asked_of = actor.model.choices.answers(&setup.ai);
     // Another try starts from the question.
@@ -1635,6 +1635,7 @@ fn turn_over(actor: &mut Chat, ended: Ended, doing: &mut Doing) {
         result: ended.result,
         record: ended.record,
         said_goodbye,
+        guard: actor.model.asking_person.guard,
     }));
     if setup.place.is_some() {
         let view = actor.model.rules.view();

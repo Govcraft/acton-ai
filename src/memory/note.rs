@@ -16,6 +16,9 @@
 //! [end of note note_01h455vb4pex5vsknk084sn02q]
 //! ```
 //!
+//! The one note that does ask for something, that the user wants a plan
+//! first, opens with other words: they are for the next message.
+//!
 //! The identifier is new and random, so nothing the note holds can contain
 //! its closing line, and a block is a note only when both lines are there.
 //! An opening line with no closing line of the same identifier is ordinary
@@ -50,6 +53,10 @@ use crate::skills::{skills_noted, SkillsTold};
 /// note stays a note when this is reworded.
 pub const NOTE_SAYS: &str =
     "This tells you what happened outside the conversation. It asks nothing of you.";
+
+/// What the opening line of a note says that is about how to go about the next
+/// message. [`NOTE_SAYS`] would contradict it.
+pub(crate) const FOR_THE_NEXT: &str = "This is how the user wants the next message handled.";
 
 /// The most a note holds, in bytes, however large the window. Nothing cuts
 /// a user message later, so a note is cut when it is made.
@@ -111,6 +118,11 @@ pub(crate) fn wrap(text: &str) -> String {
 /// `text` as a note, cut to `cap` bytes: see [`cap_for`]. The closing line
 /// is written after the cut.
 pub(crate) fn wrap_within(text: &str, cap: usize) -> String {
+    wrap_saying(NOTE_SAYS, text, cap)
+}
+
+/// The same, with `says` in its opening line.
+pub(crate) fn wrap_saying(says: &str, text: &str, cap: usize) -> String {
     let id = NoteId::new();
     let text = text.trim();
     let body = if text.len() <= cap {
@@ -122,7 +134,7 @@ pub(crate) fn wrap_within(text: &str, cap: usize) -> String {
         }
         Cow::Owned(format!("{}\n{NOTE_CUT}", &text[..end]))
     };
-    format!("{OPENS}{id}] {NOTE_SAYS}\n{body}\n{CLOSES}{id}]")
+    format!("{OPENS}{id}] {says}\n{body}\n{CLOSES}{id}]")
 }
 
 /// `text` with a mark before every line that would begin a note, so that

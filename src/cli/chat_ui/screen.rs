@@ -58,7 +58,7 @@ mod settings;
 pub(crate) use chats::ForChats;
 pub(crate) use files::FILES_SHOWN;
 use files::{is_typing, FileList};
-pub(super) use plan::{GO_AHEAD, NOT_HELD, NO_PLAN};
+pub(super) use plan::{GO_AHEAD, NOT_HELD, NO_PLAN, NO_PLAN_YET};
 pub(crate) use seen::{went_without, Happened, Latest, Over};
 
 /// How long what the person entered may take to reach the chat before it is
@@ -471,6 +471,8 @@ pub(crate) struct Screen {
     summary: Summary,
     /// The plan last shown.
     plan: Option<Plan>,
+    /// Steps the model listed while the person waits for the plan itself.
+    steps: Option<Plan>,
     /// What the model said as it asked to end the conversation, until it
     /// says something itself.
     farewell: Option<String>,
@@ -577,6 +579,7 @@ impl Screen {
             running: Vec::new(),
             summary: Summary::No,
             plan: None,
+            steps: None,
             farewell: None,
             asking: VecDeque::new(),
             proposals: Vec::new(),
@@ -881,6 +884,7 @@ impl Screen {
         }
         self.flush_partial();
         self.print_asides();
+        self.steps_after_all();
         // Calls start in the order they were made, each once the one
         // before it is past its question. So the first call still waiting
         // for an answer never ran, and neither did any after it; the ones
@@ -1163,6 +1167,7 @@ impl Screen {
         for piece in news {
             match piece {
                 News::Wrote(text) => {
+                    self.steps_after_all();
                     if std::mem::take(&mut self.starts_anew) {
                         self.writes_anew();
                     }
@@ -1342,6 +1347,23 @@ impl Screen {
         if self.muted || self.plan.as_ref() == Some(plan) {
             return;
         }
+        // The person asked to read the plan itself. The steps are shown when
+        // that does not come.
+        if self.plan_comes_first() {
+            self.steps = Some(plan.clone());
+            return;
+        }
+        self.show_steps(plan);
+    }
+
+    /// Shows the steps that waited for the plan, since something else came.
+    fn steps_after_all(&mut self) {
+        if let Some(steps) = self.steps.take() {
+            self.show_steps(&steps);
+        }
+    }
+
+    fn show_steps(&mut self, plan: &Plan) {
         self.plan = Some(plan.clone());
         let mut head = Line::plain("  ").with(
             Tone::Strong,
@@ -1383,6 +1405,7 @@ impl Screen {
         let mut opens = None;
         let mut whole_edit = None;
         if let Some(plan) = plan {
+            self.steps = None;
             // All of it: it is what they asked to read.
             head.push(Tone::Strong, "The plan");
             head.push(Tone::Dim, "  nothing is changed before your yes");
@@ -2159,7 +2182,7 @@ impl Screen {
             self.composer.insert('\n');
             return;
         }
-        if self.waits_for_picture(at) {
+        if self.waits_for_picture(at) || self.waits_for_go(at) {
             return;
         }
         let Some(text) = self.composer.take() else {

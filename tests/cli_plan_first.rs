@@ -7,6 +7,7 @@ mod terminal;
 use mock_llm::{MockServer, Round};
 use serde_json::json;
 use std::path::Path;
+use std::time::Duration;
 use tempfile::TempDir;
 use terminal::{at_a_prompt, on_a_terminal, words, Then};
 
@@ -86,7 +87,7 @@ async fn nothing_is_changed_before_the_yes_to_the_plan() {
 #[tokio::test]
 async fn a_plan_that_is_the_answer_is_agreed_to_with_go() {
     for (screen, awaited) in [
-        ("pinned", "tab: go ahead"),
+        ("pinned", "nothing changes until /go"),
         ("classic", "I would write it."),
     ] {
         let server = MockServer::start(vec![
@@ -99,14 +100,19 @@ async fn a_plan_that_is_the_answer_is_agreed_to_with_go() {
         let steps: &'static [(&'static [&'static str], Then)] = if screen == "pinned" {
             &[
                 (&["Message the model"], Then::Enter("/plan add a cache")),
-                (&["tab: go ahead"], Then::Press(b"\t")),
+                (&["nothing changes until /go"], Then::Press(b"\t")),
                 (&["enter: go ahead"], Then::Enter("")),
                 (&["It is written.", "recorded"], CTRL_D),
             ]
         } else {
             &[
-                (&["You"], Then::Enter("/plan add a cache")),
-                (&["I would write it.", "You"], Then::Enter("/go")),
+                (&["You"], Then::Enter("/plan")),
+                (&["until /go", "You"], Then::Enter("/go")),
+                (&["no plan yet", "You"], Then::Enter("add a cache")),
+                (
+                    &["I would write it.", "until /go", "You"],
+                    Then::Enter("/go"),
+                ),
                 (&["It is written.", "You"], Then::Enter("/go")),
                 (&["no plan to go ahead"], CTRL_D),
             ]
@@ -119,6 +125,12 @@ async fn a_plan_that_is_the_answer_is_agreed_to_with_go() {
         let shown = words(&drawn);
         assert!(shown.contains(awaited), "{shown}");
         assert_eq!(server.requests().len(), 3, "{shown}");
+        let first = server.requests()[0]["messages"].to_string();
+        assert!(
+            first.contains("This is how the user wants the next message handled."),
+            "{first}"
+        );
+        assert!(!first.contains("It asks nothing of you"), "{first}");
         let second = server.requests()[1]["messages"].to_string();
         assert!(second.contains("Go ahead with the plan."), "{second}");
         assert!(dir.path().join("cache.txt").exists(), "{shown}");
@@ -139,7 +151,7 @@ async fn a_plan_still_comes_first_after_going_back() {
         chat(dir.path(), "pinned"),
         &[
             (&["Message the model"], Then::Enter("/plan add a cache")),
-            (&["tab: go ahead"], Then::Enter("/back")),
+            (&["nothing changes until /go"], Then::Enter("/back")),
             (&["Go back to before", "add a cache"], Then::Enter("")),
             (&["comes back into the box"], Then::Enter("")),
             // The message is in the box again.
@@ -154,5 +166,32 @@ async fn a_plan_still_comes_first_after_going_back() {
         .expect("it says so");
     assert!(after.contains("plan first"), "{after}");
     assert!(after.contains("waits for the plan"), "{after}");
+    assert!(!dir.path().join("cache.txt").exists(), "{shown}");
+}
+
+/// The model was not told of it with the message. Its call is refused, and
+/// what it writes then is the plan.
+#[tokio::test]
+async fn a_plan_asked_for_while_the_model_works_is_agreed_to_with_go_too() {
+    let arguments = json!({ "path": "cache.txt", "content": "warm" });
+    let server = MockServer::start(vec![
+        Round::text_by_word("Starting now with the cache, one moment, here it comes.")
+            .paced(Duration::from_millis(300))
+            .with_tool_call("early", "write_file", arguments),
+        Round::text("I would write it."),
+    ])
+    .await;
+    let dir = project(&server);
+    let drawn = on_a_terminal(
+        chat(dir.path(), "pinned"),
+        &[
+            (&["Message the model"], Then::Enter("add a cache")),
+            (&["Starting"], SHIFT_TAB),
+            (&["nothing changes until /go"], CTRL_D),
+        ],
+    )
+    .await;
+    let shown = words(&drawn);
+    assert!(shown.contains("waits for the plan"), "{shown}");
     assert!(!dir.path().join("cache.txt").exists(), "{shown}");
 }
