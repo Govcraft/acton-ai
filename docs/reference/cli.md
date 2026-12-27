@@ -509,7 +509,9 @@ Copy a picture or a part of the screen, then press Ctrl+V. It stands above the b
 
 Text is pasted by the terminal, often with Ctrl+Shift+V, or Cmd+V on a Mac. The chat reads the clipboard only when you press the key or enter the command, and only for a picture. The model can't ask for it.
 
-A picture may have up to 20 MB as it is sent. Over SSH the chat runs on the other machine and can't see your clipboard, unless you forward X11 (`ssh -X`). Copy the file to that machine and name it with `@`. A build without the feature `pictures` can't read the clipboard either.
+**Over SSH** the chat runs on the other machine and can't see your clipboard, so it asks your terminal for the picture. kitty can hand one over, and Ghostty since 1.4. The terminal may ask you first whether it should. Esc stops the wait, and what you type meanwhile goes into the box. Other terminals don't know the question, and tmux in between may not pass it on. The chat says so after two seconds: copy the file to that machine and name it with `@`, or forward X11 (`ssh -X`). The line prompt doesn't ask the terminal. If you leave the chat while a picture is still on its way, the rest of it lands as letters at your shell's prompt. Nothing runs: clear the line with Ctrl+C.
+
+A picture may have up to 20 MB as it is sent. A build without the feature `pictures` can't read the clipboard either.
 
 ### Start a skill by its name
 

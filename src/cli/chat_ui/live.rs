@@ -24,8 +24,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use acton_reactive::prelude::*;
-use crossterm::event::{Event, EventStream};
-use futures::StreamExt as _;
+use crossterm::event::{Event, KeyModifiers};
 use tokio::sync::{mpsc, watch};
 
 use crate::again::{
@@ -83,7 +82,8 @@ use super::chats::{
     Agree, Agreed, AgreedTo, AnotherReady, ChatsFound, LetGoOfAnother, ListThem, OpenAnother,
     OtherChats, OthersTyped, ReadOthers,
 };
-use super::clipboard::{Clipboard, CopiedRead, ReadCopied};
+use super::clipboard::{Clipboard, CopiedRead, NoPicture, ReadCopied};
+use super::keyboard::{read_terminal, Wanted};
 use super::painter::Painter;
 use super::receipt::{Plans, Spends};
 use super::screen::{
@@ -197,6 +197,17 @@ struct LiveScreen {
     to_read: Vec<ReadPaste>,
     /// Who reads the clipboard, and whether it is to be read now.
     clipboard: Option<ActorHandle>,
+    /// Has the task that reads the terminal ask it for the picture.
+    terminal: Option<mpsc::UnboundedSender<Wanted>>,
+    /// Whether it was asked in this chat. An answer may then come at any
+    /// time, and only the task that reads the terminal can throw away what
+    /// was typed without cutting it.
+    asked_terminal: bool,
+    /// How often that task was told to throw away what was typed.
+    fresh_count: u64,
+    /// The last time it was, until it says that it did. Keys that come
+    /// before that answer nothing.
+    not_fresh: Option<u64>,
     to_paste: bool,
     /// Where somebody waits to hear about each instruction file on screen.
     about_files: HashMap<u64, mpsc::Sender<Said>>,
@@ -323,6 +334,20 @@ impl LiveScreen {
         }
     }
 
+    /// Throws away what is still unread in the terminal: it was typed before
+    /// the question that is up now, and may not answer it.
+    fn throw_away_typed(&mut self) {
+        match &self.terminal {
+            Some(reader) if self.asked_terminal => {
+                self.fresh_count += 1;
+                self.not_fresh = Some(self.fresh_count);
+                // It is gone only when the chat is over.
+                let _ = reader.send(Wanted::Fresh(self.fresh_count));
+            }
+            _ => question::discard_terminal_input(),
+        }
+    }
+
     /// Tells those who are not looking at the screen what happened.
     fn did(&mut self, did: InChat) {
         let happened = match did {
@@ -335,7 +360,7 @@ impl LiveScreen {
             InChat::Asked(ticket) => {
                 // Only a key pressed after the question is up can answer
                 // it: what is still unread in the terminal was typed before.
-                question::discard_terminal_input();
+                self.throw_away_typed();
                 Happened::Asked(ticket)
             }
             InChat::ErrandBegan { row, text } => {
@@ -385,6 +410,10 @@ impl Default for LiveScreen {
             to_find: None,
             to_read: Vec::new(),
             clipboard: None,
+            terminal: None,
+            asked_terminal: false,
+            fresh_count: 0,
+            not_fresh: None,
             to_paste: false,
             about_files: HashMap::new(),
             files_asked: 0,
@@ -565,6 +594,15 @@ impl LiveScreen {
                     self.entered.push(Self::entered(text, copied));
                 }
                 Effect::ReadCopied => self.to_paste = true,
+                Effect::AskTerminal => {
+                    let asked = self.terminal.as_ref();
+                    let asked = asked.map(|asks| asks.send(Wanted::Picture));
+                    self.asked_terminal = matches!(asked, Some(Ok(())));
+                    if !self.asked_terminal {
+                        let now = self.clock.now();
+                        self.screen.copied_read(&Err(NoPicture::NoClipboard), now);
+                    }
+                }
                 Effect::TakeBack(row) => self.for_chat.push(ForChat::TakeBack(row)),
                 Effect::SendNext => self.for_chat.push(ForChat::SendNext),
                 // Ahead of the `Resume` that ends the wait for the panel.
@@ -820,6 +858,20 @@ pub(super) struct Input {
     /// text in a window of another size is its own choice.
     pub(super) cursor_row: Option<u16>,
 }
+
+/// What was typed before this was asked for is thrown away.
+#[acton_message]
+pub(super) struct TypedIsFresh(pub(super) u64);
+
+/// Whether this could answer a question. Ctrl with a key can't, and Ctrl+C
+/// has to work at any time.
+fn may_answer(event: &Event) -> bool {
+    matches!(event, Event::Key(key) if !key.modifiers.contains(KeyModifiers::CONTROL))
+}
+
+/// The terminal is to be sent this code, which draws nothing.
+#[acton_message]
+pub(super) struct ToTerminal(pub(super) String);
 
 /// The terminal can no longer be read.
 #[acton_message]
@@ -1093,6 +1145,11 @@ pub(super) async fn run(
     screen.model.files = Some(files.clone());
     let clipboard = Clipboard::start(&mut runtime).await;
     screen.model.clipboard = Some(clipboard.clone());
+    let (ask_terminal, asks) = mpsc::unbounded_channel();
+    if cfg!(all(unix, feature = "pictures")) {
+        screen.model.terminal = Some(ask_terminal);
+        screen.model.screen.may_ask_the_terminal();
+    }
     let skills = Skills::of(ai);
     screen.model.screen.knows_skills(skills.clone());
     let outbox = Outbox::start(
@@ -1157,7 +1214,7 @@ pub(super) async fn run(
         let chat = session.clone();
         keeper.send(AttachChat { chat }).await;
     }
-    read_terminal(&screen, closed);
+    read_terminal(&screen, closed, asks);
     let ticking =
         Interval::new(TICK).map(|every| screen.send_every(Tick, every, Cadence::FixedDelay));
 
@@ -1287,7 +1344,13 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
     screen.mutate_on::<Input>(|actor, ctx| {
         let own = actor.handle().clone();
         let model = &mut actor.model;
-        model.screen.input(&ctx.message().events);
+        if model.not_fresh.is_some() && model.screen.is_asking() {
+            let events = ctx.message().events.iter();
+            let events = events.filter(|(event, _)| !may_answer(event));
+            model.screen.input(&events.cloned().collect::<Vec<_>>());
+        } else {
+            model.screen.input(&ctx.message().events);
+        }
         let events = ctx.message().events.iter();
         model
             .happened
@@ -1306,7 +1369,7 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             // The end of a burst can stay unread in the terminal until the
             // next key arrives, and would then come in with the person's
             // answer. While a question is up nothing typed is kept anyway.
-            question::discard_terminal_input();
+            model.throw_away_typed();
         }
         Reply::pending(model.mail(&own).send())
     });
@@ -1328,6 +1391,14 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         let now = actor.model.clock.now();
         actor.model.screen.copied_read(&ctx.message().0, now);
         actor.model.settle();
+    });
+    screen.mutate_on_sync::<TypedIsFresh>(|actor, ctx| {
+        if actor.model.not_fresh == Some(ctx.message().0) {
+            actor.model.not_fresh = None;
+        }
+    });
+    screen.mutate_on_sync::<ToTerminal>(|actor, ctx| {
+        actor.model.painter.send_code(&ctx.message().0);
     });
     screen.mutate_on_sync::<TerminalLost>(|actor, _ctx| {
         // Nobody is left to answer, and the loop is not to wait for it.
@@ -1615,7 +1686,7 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             over,
             leash,
         } = ctx.message().clone();
-        question::discard_terminal_input();
+        actor.model.throw_away_typed();
         actor.model.files_asked += 1;
         // Clear of the approval desk's tickets, which count up from the
         // bottom, and the model's proposals, which count down from the top.
@@ -1698,61 +1769,6 @@ fn watch_leash(
             None => abandoned.await,
         }
         handle.send(Withdrawn { ticket }).await;
-    });
-}
-
-/// The most events sent to the screen as one change.
-const INPUT_BATCH: usize = 4096;
-
-/// Turns what the terminal reports into messages for the screen, until the
-/// chat is over or the terminal is gone.
-pub(super) fn read_terminal(screen: &ActorHandle, mut closed: watch::Receiver<()>) {
-    let handle = screen.clone();
-    screen.tracker().spawn(async move {
-        let mut terminal = EventStream::new();
-        loop {
-            let first = tokio::select! {
-                _ = closed.changed() => break,
-                event = terminal.next() => event,
-            };
-            let Some(Ok(first)) = first else {
-                handle.send(TerminalLost).await;
-                break;
-            };
-            // Everything already waiting goes with it, each stamped as it
-            // is read: when a key arrived is what decides whether it
-            // answers a question. The rest is taken with the calls that
-            // do not wait. Polling the stream for it instead would leave
-            // the stream holding a waker that wakes nobody.
-            let mut events = vec![(first, Instant::now())];
-            let mut lost = false;
-            while events.len() < INPUT_BATCH
-                && matches!(crossterm::event::poll(Duration::ZERO), Ok(true))
-            {
-                match crossterm::event::read() {
-                    Ok(event) => events.push((event, Instant::now())),
-                    Err(_) => {
-                        lost = true;
-                        break;
-                    }
-                }
-            }
-            // Nothing is waiting on the terminal's reader here, so the
-            // terminal can be asked a question and its answer read.
-            let resized = events
-                .iter()
-                .any(|(event, _)| matches!(event, Event::Resize(..)));
-            let cursor_row = if resized && !lost {
-                crossterm::cursor::position().ok().map(|(_, row)| row)
-            } else {
-                None
-            };
-            handle.send(Input { events, cursor_row }).await;
-            if lost {
-                handle.send(TerminalLost).await;
-                break;
-            }
-        }
     });
 }
 
@@ -3174,6 +3190,47 @@ mod tests {
         assert_eq!(said.recv().await, Some(Said::Use));
         // The call is over, which ends the task watching for it to be
         // abandoned.
+        drop(hold);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// The terminal may be sending a picture then, so the screen does not
+    /// empty the input itself, and waits until that is done.
+    #[tokio::test]
+    async fn once_the_terminal_was_asked_keys_count_when_the_old_ones_are_gone() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let clock = ManualClock::new();
+        let (reader, mut wanted) = mpsc::unbounded_channel();
+        let mut screen = runtime.new_actor::<LiveScreen>();
+        screen.model.clock = Arc::new(clock.clone());
+        screen.model.terminal = Some(reader);
+        screen.model.asked_terminal = true;
+        handle_messages(&mut screen);
+        screen.mutate_on::<Passed>(|_actor, ctx| {
+            let reply = ctx.reply_envelope();
+            Reply::pending(async move { reply.send(PassedOn).await })
+        });
+        let screen = screen.start().await;
+
+        let (mut said, hold) = question(&screen).await;
+        assert!(matches!(wanted.try_recv(), Ok(Wanted::Fresh(1))));
+        clock.advance(Duration::from_secs(2));
+        screen.send(key(KeyCode::Char('y'), clock.now())).await;
+        pass_time(&screen).await;
+        clock.advance(Duration::from_secs(5));
+        // A burst can have more behind it, so it was asked for once more,
+        // and only the last time counts.
+        assert!(matches!(wanted.recv().await, Some(Wanted::Fresh(2))));
+        screen.send(TypedIsFresh(1)).await;
+        screen.send(key(KeyCode::Char('y'), clock.now())).await;
+        pass_time(&screen).await;
+        clock.advance(Duration::from_secs(5));
+        assert!(matches!(wanted.recv().await, Some(Wanted::Fresh(3))));
+        screen.send(TypedIsFresh(3)).await;
+        screen.send(key(KeyCode::Char('n'), clock.now())).await;
+        pass_time(&screen).await;
+
+        assert_eq!(said.recv().await, Some(Said::LeaveOut), "no earlier `y`");
         drop(hold);
         runtime.shutdown_all().await.expect("a clean shutdown");
     }

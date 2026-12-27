@@ -171,6 +171,8 @@ pub(crate) enum Effect {
     Attach(Vec<Image>),
     /// They want the picture on the clipboard.
     ReadCopied,
+    /// The terminal is to be asked for it.
+    AskTerminal,
     /// They want this message back, which waits.
     TakeBack(RowId),
     /// They let what waits go on after a turn that failed.
