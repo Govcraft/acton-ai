@@ -2,7 +2,7 @@
 //!
 //! Provider settings and policies for applications that manage dispatch.
 
-use crate::{ExtraBody, LLMError};
+use crate::{ExtraBody, LLMError, OpenAiApi};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -563,6 +563,11 @@ pub struct ProviderConfig {
     /// that asks for it, since others refuse a request that has the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_field: Option<ReasoningField>,
+    /// Which of OpenAI's two APIs an OpenAI or OpenAI-compatible provider is
+    /// sent requests on. `None` by default, which goes by the address: see
+    /// [`openai_api`](Self::openai_api).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<OpenAiApi>,
 }
 
 /// Serde default for [`ProviderConfig::prompt_caching`].
@@ -698,6 +703,7 @@ impl ProviderConfig {
             fallback_model: None,
             prompt_caching: true,
             reasoning_field: None,
+            api: None,
         }
     }
 
@@ -739,6 +745,7 @@ impl ProviderConfig {
             fallback_model: None,
             prompt_caching: true,
             reasoning_field: None,
+            api: None,
         }
     }
 
@@ -793,6 +800,7 @@ impl ProviderConfig {
             fallback_model: None,
             prompt_caching: true,
             reasoning_field: None,
+            api: None,
         }
     }
 
@@ -831,6 +839,7 @@ impl ProviderConfig {
             fallback_model: None,
             prompt_caching: true,
             reasoning_field: None,
+            api: None,
         }
     }
 
@@ -899,6 +908,7 @@ impl ProviderConfig {
             fallback_model: None,
             prompt_caching: true,
             reasoning_field: None,
+            api: None,
         }
     }
 
@@ -949,6 +959,14 @@ impl ProviderConfig {
         self
     }
 
+    /// Chooses which of OpenAI's two APIs requests are sent on, whatever the
+    /// address. See [`openai_api`](Self::openai_api).
+    #[must_use]
+    pub const fn with_api(mut self, api: OpenAiApi) -> Self {
+        self.api = Some(api);
+        self
+    }
+
     /// Has the model's reasoning sent back to the provider in `field`. See
     /// [`reasoning_field`](Self::reasoning_field).
     #[must_use]
@@ -964,10 +982,17 @@ impl ProviderConfig {
     ///
     /// For an OpenAI-compatible provider that is its address, without
     /// credentials, and the model: reasoning goes back to the model that
-    /// wrote it.
+    /// wrote it. The two APIs carry it in different shapes, so each has
+    /// its own name.
     #[must_use]
     pub fn reasoning_origin(&self) -> Option<String> {
         match &self.provider_type {
+            ProviderType::OpenAI { base_url }
+                if self.openai_api() == Some(OpenAiApi::Responses) =>
+            {
+                let endpoint = format!("{}/responses", base_url.trim_end_matches('/'));
+                Some(reasoning_origin(&endpoint, &self.model))
+            }
             ProviderType::OpenAI { base_url } => self
                 .reasoning_field
                 .map(|_| reasoning_origin(base_url, &self.model)),

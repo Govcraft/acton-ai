@@ -35,6 +35,22 @@ Leave reasoning effort unset to accept the server default or pass
 request with a level it is known to lack is an `InvalidConfig` error, before
 anything is sent. For Claude the level goes in `output_config.effort`.
 
+## Responses or Chat Completions
+
+`build_client` gives an OpenAI provider at OpenAI's own address, regional
+addresses included, a client for the Responses API. OpenAI's newest models
+take tool calls only there, or only without reasoning on Chat Completions. A
+provider with another base URL gets a client for Chat Completions.
+`ProviderConfig::with_api` chooses, and `ProviderConfig::openai_api` says
+which one it is.
+
+The Responses API has no seed, stop sequences or penalties. A request that
+sets one is an `InvalidConfig` error that names it, before anything is sent.
+`ProviderConfig::check_settings` and `SettingRules::check` find it earlier.
+Replies are not stored by OpenAI, and a reasoning model's work comes back as
+`LLMClientResponse::reasoning_state`: put it on the message that holds the
+calls to hand it back.
+
 ## Model-specific request fields
 
 Use `extra_body` for request keys supported by your server. Both response
@@ -129,7 +145,7 @@ It is a preview and names ChatGPT Plus and Pro as the plans that qualify.
 one that runs on a server for its users, is not covered by it and needs its
 own agreement with OpenAI. That holds for a product built on this crate too.
 
-`ResponsesClient` sends the requests. Signing in, storing the tokens and
+`ResponsesClient::new` makes the client for a plan. Signing in, storing the tokens and
 renewing them is your application's work: the client asks an `AccessTokens`
 source for the token before each request, and for a replacement when the API
 refuses one.

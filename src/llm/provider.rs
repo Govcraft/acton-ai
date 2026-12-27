@@ -1299,6 +1299,11 @@ fn dispatch_request(
             .config
             .as_ref()
             .and_then(|config| config.reasoning_field),
+        asks_for_reasoning_field: actor
+            .model
+            .config
+            .as_ref()
+            .is_none_or(|config| config.openai_api() != Some(acton_llm::OpenAiApi::Responses)),
         attempts,
         pending_event,
         deadline,
@@ -1564,6 +1569,9 @@ struct DispatchContext {
     reasoning_efforts: Option<Vec<ReasoningEffort>>,
     /// The field this provider is configured to get reasoning back in.
     reasoning_field: Option<ReasoningField>,
+    /// Whether `reasoning_field` may be the way out of a refusal. The
+    /// Responses API has no use for it.
+    asks_for_reasoning_field: bool,
     /// How many attempts this request has already used
     attempts: u32,
     /// An event to publish before the request goes out, if this dispatch is
@@ -1884,7 +1892,9 @@ fn failure_reason(error: &LLMError, model: &str) -> Option<String> {
 impl DispatchContext {
     /// What the caller of the turn is told about this request's failure.
     fn failure_reason(&self, error: &LLMError) -> Option<String> {
-        reasoning_refused(error, self.reasoning_field)
+        self.asks_for_reasoning_field
+            .then(|| reasoning_refused(error, self.reasoning_field))
+            .flatten()
             .or_else(|| failure_reason(error, &self.model))
     }
 }

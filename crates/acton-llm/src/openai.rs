@@ -11,6 +11,7 @@ use crate::limits::{self, ModelLimits};
 use crate::messages::{
     Message, MessageRole, ReasoningState, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
+use crate::responses::AccessToken;
 use crate::ExtraBody;
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -27,7 +28,7 @@ pub struct OpenAIClient {
     /// Base URL for the API
     base_url: String,
     /// API key (optional for local providers like Ollama)
-    api_key: Option<String>,
+    api_key: Option<AccessToken>,
     /// Model name
     model: String,
     /// Maximum tokens to generate
@@ -645,7 +646,7 @@ impl OpenAIClient {
         let api_key = if config.api_key.is_empty() {
             None
         } else {
-            Some(config.api_key.clone())
+            Some(AccessToken::new(&config.api_key))
         };
 
         Ok(Self {
@@ -709,7 +710,9 @@ impl OpenAIClient {
         timeout: Duration,
     ) -> Result<Option<serde_json::Value>, Unreachable> {
         let request = match &self.api_key {
-            Some(api_key) => request.header("Authorization", format!("Bearer {api_key}")),
+            Some(api_key) => {
+                request.header("Authorization", format!("Bearer {}", api_key.expose()))
+            }
             None => request,
         };
         let response = request
@@ -733,7 +736,7 @@ impl OpenAIClient {
     async fn fetch_model_limits(&self) -> Option<ModelLimits> {
         // OpenAI's own model list states no sizes and it runs none of the
         // local servers, so there is nothing there to ask.
-        if limits::host_of(&self.base_url).as_deref() == Some(limits::OPENAI_API_HOST) {
+        if limits::host_of(&self.base_url).is_some_and(|host| limits::is_openai_host(&host)) {
             return None;
         }
         let probe = limits::PROBE_TIMEOUT;
@@ -1014,7 +1017,7 @@ impl OpenAIClient {
             .json(request_body);
 
         if let Some(ref api_key) = self.api_key {
-            request = request.header("Authorization", format!("Bearer {}", api_key));
+            request = request.header("Authorization", format!("Bearer {}", api_key.expose()));
         }
 
         Ok(request)
@@ -1035,12 +1038,15 @@ impl OpenAIClient {
                 .unwrap_or(60);
 
             let body = response.text().await.unwrap_or_default();
-            let body = without_key(&body, self.api_key.as_deref());
+            let body = without_key(&body, self.api_key.as_ref().map(AccessToken::expose));
             return too_many_requests(&body, Duration::from_secs(retry_after));
         }
 
         let error_body = response.text().await.unwrap_or_default();
-        classify_error(status, &without_key(&error_body, self.api_key.as_deref()))
+        classify_error(
+            status,
+            &without_key(&error_body, self.api_key.as_ref().map(AccessToken::expose)),
+        )
     }
 
     /// Parses SSE events from a text chunk.
@@ -1753,7 +1759,8 @@ mod tests {
         let config = ProviderConfig::openai("test-key");
         let client = OpenAIClient::for_openai(&config).unwrap();
         assert_eq!(client.base_url, "https://api.openai.com/v1");
-        assert_eq!(client.api_key, Some("test-key".to_string()));
+        assert_eq!(client.api_key, Some(AccessToken::new("test-key")));
+        assert!(!format!("{client:?}").contains("test-key"));
         assert_eq!(client.model, "gpt-4o");
     }
 

@@ -173,6 +173,10 @@ pub(crate) struct ProviderFacts {
     /// Whether the configured reasoning effort is left out, because the
     /// model takes none.
     pub(crate) leaves_effort_out: bool,
+    /// Which of OpenAI's APIs it is asked on, when it is one of them.
+    pub(crate) api: Option<acton_llm::OpenAiApi>,
+    /// The settings its API has no field for.
+    pub(crate) rules: acton_llm::SettingRules,
     /// Which reasoning goes back to this provider.
     reasoning: ReasoningTaken,
 }
@@ -232,6 +236,8 @@ impl ProviderFacts {
             reasoning_efforts: config.reasoning_efforts(),
             chatgpt_plan: config.provider_type.is_chatgpt_plan(),
             leaves_effort_out: false,
+            api: config.openai_api(),
+            rules: config.setting_rules(),
             reasoning: match config.provider_type {
                 crate::llm::ProviderType::Custom => ReasoningTaken::ByItsClient,
                 _ => ReasoningTaken::From(origins),

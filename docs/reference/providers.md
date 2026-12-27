@@ -121,6 +121,49 @@ reasoning_effort = "high"
 
 Both `chat` and `run-job` use the selected provider's settings.
 
+### Responses or Chat Completions
+
+OpenAI answers prompts on two APIs. Its newest models take tool calls only on
+the Responses API, or on Chat Completions only with reasoning turned off. So a
+`type = "openai"` provider at OpenAI's own address, regional addresses such as
+`eu.api.openai.com` included, is sent Responses requests. At any other
+`base_url` it is sent Chat Completions requests. `api` chooses. An
+`openai-compatible` server that has a Responses API can be given it too.
+
+```toml
+[providers.openai]
+type = "openai"
+model = "gpt-4o"
+api_key_env = "OPENAI_API_KEY"
+api = "chat-completions"    # or "responses"
+```
+
+What to know about Responses:
+
+- **`seed`, `stop_sequences`, `frequency_penalty` and `presence_penalty` have
+  no field there.** Setting one is an error that names it and the line above,
+  given before any request: when the program starts, when `run-job`, `eval`
+  or `/again` begins, or when a prompt sets it. An evaluation that needs a
+  seed needs `api = "chat-completions"`.
+- **OpenAI is asked not to keep the conversation** (`store: false`). The
+  history travels with each request, so a saved chat can go on over the other
+  API after a change.
+- **A model that reasons gets its reasoning back** with the results of its
+  tool calls, for the rest of the turn, in a form only OpenAI reads. It is
+  written nowhere.
+- **`extra_body` holds the fields of a Responses request.** `reasoning` and
+  `text` are merged with what Acton AI puts there. `input`, `instructions`,
+  `max_output_tokens`, `store`, `previous_response_id`, `conversation` and
+  `background` are refused. When OpenAI refuses a key that you set there, the
+  error reminds you of `api`, since the key may belong to Chat Completions.
+- **`max_tokens` is sent as `max_output_tokens`**, which covers the reasoning
+  as well as the answer.
+
+A [run record](cli.md) names the API of each request, as `api` on the round
+and on each of its attempts. In Rust, use
+`ProviderConfig::with_api(OpenAiApi::ChatCompletions)`, and
+`ActonAI::check_sampling` to check settings before you start a run.
+
 ### Reasoning effort
 
 `reasoning_effort` is one of `"none"`, `"minimal"`, `"low"`, `"medium"`,
@@ -265,7 +308,8 @@ that holds the calls, sends it to that provider and no other, and writes it
 nowhere: not to a run record, a session or the progress a turn resumes from.
 A turn resumed after a crash, and the next turn of a conversation, go on
 without it. A client of your own can do the same by returning
-`LLMClientResponse::with_reasoning_state`.
+`LLMClientResponse::with_reasoning_state`. An `openai` provider on the
+[Responses API](#responses-or-chat-completions) works the same way.
 
 Ollama and OpenAI-compatible providers have no default client-side request
 cap. Anthropic and OpenAI default to 50 requests per minute. An explicit

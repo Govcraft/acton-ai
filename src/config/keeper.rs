@@ -425,6 +425,9 @@ pub(crate) struct Kept {
     /// Whether the runtime's caps follow the configuration while it
     /// runs, which makes a change to one count at once.
     pub(crate) caps_live: bool,
+    /// The providers that a cap in dollars counts which the program set
+    /// and the configuration does not name.
+    pub(crate) capped_by_program: BTreeSet<String>,
     /// The runtime's providers, and whether the program gave each one a
     /// price of its own. The program may have added some that the
     /// configuration does not name.
@@ -448,6 +451,7 @@ impl Kept {
             save_to: None,
             turns: None,
             caps_live: false,
+            capped_by_program: BTreeSet::new(),
             providers: BTreeMap::new(),
             limits_live: crate::config::list::LimitsLive::default(),
             refuses_by_default: false,
@@ -489,6 +493,8 @@ pub(crate) struct ConfigKeeper {
     by_program: BTreeSet<Vec<String>>,
     /// Whether a change to a cap counts at once.
     caps_live: bool,
+    /// The providers that a cap of the program's counts in dollars.
+    capped_by_program: BTreeSet<String>,
     /// The runtime's providers, and whether the program priced each.
     providers: BTreeMap<String, bool>,
     /// Which limits follow a change at once.
@@ -653,6 +659,7 @@ impl ConfigKeeper {
         keeper.model.file = kept.file;
         keeper.model.turns = kept.turns;
         keeper.model.caps_live = kept.caps_live;
+        keeper.model.capped_by_program = kept.capped_by_program;
         keeper.model.providers = kept.providers;
         keeper.model.limits_live = kept.limits_live;
         keeper.model.refuses_by_default = kept.refuses_by_default;
@@ -960,7 +967,7 @@ impl ConfigKeeper {
             let edits: Vec<Edit> = moves.iter().flat_map(SettingChange::edits).collect();
             let after = config_file::edited(&self.text, &edits)?;
             let keys: Vec<Vec<String>> = moves.iter().map(|one| one.key.clone()).collect();
-            if let Some(found) = loosening::of(&self.text, &after, &keys) {
+            if let Some(found) = loosening::of(&self.text, &after, &keys, &self.capped_by_program) {
                 loosens.push(HeldInFile {
                     value: wants.cloned(),
                     key,
@@ -1112,7 +1119,8 @@ impl ConfigKeeper {
                 .iter()
                 .flat_map(|one| touched(one, &held))
                 .collect();
-            if let Some(loosens) = loosening::of(&self.text, &after, &keys) {
+            if let Some(loosens) = loosening::of(&self.text, &after, &keys, &self.capped_by_program)
+            {
                 return Err(format!(
                     "This is for a person to change, not a program. {}",
                     loosens.means.join(" ")
@@ -1255,6 +1263,7 @@ impl ConfigKeeper {
             this_run: self.this_run.clone(),
             by_program: self.by_program.clone(),
             caps_live: self.caps_live,
+            capped_by_program: self.capped_by_program.clone(),
             priced_by_program: self
                 .providers
                 .iter()
@@ -1426,6 +1435,8 @@ struct View {
     this_run: BTreeSet<Vec<String>>,
     by_program: BTreeSet<Vec<String>>,
     caps_live: bool,
+    /// The providers that a cap of the program's counts in dollars.
+    capped_by_program: BTreeSet<String>,
     /// The providers whose price the program set on the builder.
     priced_by_program: BTreeSet<String>,
     limits_live: crate::config::list::LimitsLive,
@@ -1507,6 +1518,7 @@ impl View {
                 this_run: &self.this_run,
                 by_program: &self.by_program,
                 caps_live: self.caps_live,
+                capped_by_program: &self.capped_by_program,
                 priced_by_program: &self.priced_by_program,
                 limits_live: self.limits_live,
                 refuses_by_default: self.refuses_by_default,
@@ -1736,7 +1748,14 @@ fn take_next(actor: &mut ManagedActor<Started, ConfigKeeper>) -> Doing {
                 .flat_map(|one| touched(one, &held))
                 .collect();
             (change.by == Caller::Person)
-                .then(|| loosening::of(&actor.model.text, after, &keys))
+                .then(|| {
+                    loosening::of(
+                        &actor.model.text,
+                        after,
+                        &keys,
+                        &actor.model.capped_by_program,
+                    )
+                })
                 .flatten()
         };
         match actor.model.check(&change) {
@@ -1773,6 +1792,7 @@ fn take_next(actor: &mut ManagedActor<Started, ConfigKeeper>) -> Doing {
                 let in_force = judge(&after);
                 let person = change.by == Caller::Person;
                 let changes = change.changes.clone();
+                let capped = actor.model.capped_by_program.clone();
                 let revision = actor.model.revision;
                 actor.model.writing = Some(Writing {
                     change,
@@ -1796,7 +1816,7 @@ fn take_next(actor: &mut ManagedActor<Started, ConfigKeeper>) -> Doing {
                             let held: toml::Table = text.parse().ok()?;
                             let keys: Vec<Vec<String>> =
                                 changes.iter().flat_map(|one| touched(one, &held)).collect();
-                            loosening::of(text, &after, &keys)
+                            loosening::of(text, &after, &keys, &capped)
                         });
                         let judged = Judged {
                             revision,
