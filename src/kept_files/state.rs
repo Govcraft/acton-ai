@@ -114,10 +114,12 @@ fn turns(folder: &Folder, lines: &[Line]) -> Vec<TurnChanges> {
         .into_iter()
         .map(|turn| {
             let mut others = 0;
+            let mut going_back = false;
             let mut here = HashSet::new();
             for line in lines.iter().filter(|line| *line.turn() == turn) {
                 match line {
                     Line::Ran { .. } => others += 1,
+                    Line::Began { going_back: is, .. } => going_back = *is,
                     Line::Changing { path, .. } => {
                         here.insert(path);
                     }
@@ -144,6 +146,7 @@ fn turns(folder: &Folder, lines: &[Line]) -> Vec<TurnChanges> {
             }
             TurnChanges {
                 turn,
+                going_back,
                 files,
                 others,
             }
@@ -167,7 +170,7 @@ fn change(path: PathBuf, way: &Way, now: FileNow, there: &Found) -> FileChange {
 /// The lines from the beginning of `turn` on. The list is in the order in
 /// which things happened.
 pub(super) fn since<'a>(lines: &'a [Line], turn: &TurnId) -> &'a [Line] {
-    let began = |line: &Line| matches!(line, Line::Began { turn: this } if this == turn);
+    let began = |line: &Line| matches!(line, Line::Began { turn: this, .. } if this == turn);
     let at = lines.iter().position(began).unwrap_or(lines.len());
     &lines[at..]
 }
