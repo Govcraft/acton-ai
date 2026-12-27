@@ -14,6 +14,7 @@ use crate::cli::chat_ui::receipt::{Brief, Plans, Spends};
 use crate::cli::chat_ui::turn_news::Drawn;
 use crate::cli::project_memory;
 use crate::config::tool::ProposeSetting;
+use crate::messages::Image;
 use crate::session::note::Ending as AnswerEnding;
 use crate::session::row::{Answer, Row, RowId, What};
 use crate::session::view::{RunningTurn, Step, View, Without};
@@ -43,8 +44,9 @@ pub(super) struct Chat {
     pictures: Vec<(Sent, Vec<Line>)>,
     /// Why something is not saved, as long as it is not.
     unsaved: Option<Arc<str>>,
-    /// The message the person took back last. It may have gone all the same.
-    taken_back: Option<Sent>,
+    /// The message the person took back last, and the pictures that came
+    /// with it. It may have gone all the same.
+    taken_back: Option<(Sent, Vec<Image>)>,
 }
 
 /// A message on its way. A turn that takes it in shows only its words.
@@ -62,8 +64,8 @@ impl Sent {
 }
 
 impl Chat {
-    pub(super) fn taken_back(&mut self, row: RowId, text: Arc<str>) {
-        self.taken_back = Some(Sent { row, text });
+    pub(super) fn taken_back(&mut self, row: RowId, text: Arc<str>, pictures: Vec<Image>) {
+        self.taken_back = Some((Sent { row, text }, pictures));
     }
 
     pub(super) fn unsaved(&self) -> Option<&str> {
@@ -176,8 +178,15 @@ impl Screen {
     }
 
     /// The chat did not take what was entered, for the reason that `lines`
-    /// give.
-    pub(crate) fn not_taken(&mut self, row: Option<&RowId>, lines: Vec<Line>) {
+    /// give. The pictures that went with it are beside the box again.
+    pub(crate) fn not_taken(
+        &mut self,
+        row: Option<&RowId>,
+        lines: Vec<Line>,
+        copied: Vec<Image>,
+        now: Instant,
+    ) {
+        self.beside.put_back(copied, now);
         let pictures = &mut self.chat.pictures;
         pictures.retain(|(sent, _)| Some(&sent.row) != row);
         self.say(lines);
@@ -224,8 +233,7 @@ impl Screen {
             match &row.what {
                 What::Question(asked) => {
                     self.flush_partial();
-                    self.show_message(&asked.text);
-                    self.show_started(asked.skill.as_ref());
+                    self.show_question(asked);
                     self.goes_with(Some(&row.id), &asked.text);
                 }
                 What::Answer(answer) => {
@@ -464,9 +472,12 @@ impl Screen {
     /// left in the box as well, unless they have changed it since.
     fn sent_after_all(&mut self, row: Option<&RowId>, text: &str) {
         let taken = &mut self.chat.taken_back;
-        let taken = taken.take_if(|taken| taken.is(row, text));
-        if taken.is_some_and(|taken| self.composer.text() == &*taken.text) {
-            self.composer.clear();
+        let taken = taken.take_if(|(taken, _)| taken.is(row, text));
+        if let Some((taken, pictures)) = taken {
+            if self.composer.text() == &*taken.text {
+                self.composer.clear();
+                self.beside.take_out(&pictures);
+            }
         }
     }
 }

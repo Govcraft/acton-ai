@@ -4,6 +4,7 @@
 use super::super::tests::{press, printed, screen, shown, status, type_text};
 use super::super::Effect;
 use super::*;
+use crate::cli::chat_ui::clipboard::tests::copied;
 use crate::cli::settings::keeper::Outcome as Refusal;
 use crate::clock::EventTime;
 use crate::input::Goes;
@@ -78,8 +79,13 @@ impl Sitting {
     /// Carries what the screen asks for to the chat, and shows it the chat.
     fn goes_on(&mut self) -> Vec<String> {
         let mut effects = self.screen.take_effects();
+        let mut copied = Vec::new();
         for effect in &effects {
             let event = match effect {
+                Effect::Attach(pictures) => {
+                    copied.clone_from(pictures);
+                    continue;
+                }
                 Effect::Submit(text) if text.starts_with('/') => Event::ErrandSent {
                     row: RowId::new(),
                     text: text.as_str().into(),
@@ -87,7 +93,7 @@ impl Sitting {
                 },
                 Effect::Submit(text) => Event::Submitted {
                     row: RowId::new(),
-                    said: Question::new(text.as_str()),
+                    said: Question::new(text.as_str()).with_images(std::mem::take(&mut copied)),
                     goes: Goes::AtTheNextPause,
                     at: at(),
                 },
@@ -329,8 +335,47 @@ fn what_is_said_of_a_messages_pictures_goes_under_it() {
     let row = RowId::new();
     chat.screen.about_pictures(row.clone(), text.into(), about);
     let why = vec![Line::plain("  Not sent.")];
-    chat.screen.not_taken(Some(&row), why);
+    let copied = vec![copied("copied picture").image];
+    chat.screen.not_taken(Some(&row), why, copied, chat.now);
     assert!(chat.screen.chat.pictures.is_empty());
+    assert!(
+        chat.shows("  + copied picture"),
+        "the picture is not lost with it"
+    );
+}
+
+#[test]
+fn a_copied_picture_waits_with_its_message_and_comes_back_with_it() {
+    let row = "  + copied picture · 300 B   ctrl+z takes it out";
+    let sitting = || {
+        let mut chat = Sitting::new();
+        chat.enter("first");
+        chat.screen
+            .copied_read(&Ok(copied("copied picture")), chat.now);
+        chat.enter("second");
+        assert!(chat.shows("│ second + a picture"));
+        assert!(!chat.shows("ctrl+z"));
+        chat
+    };
+    let mut chat = sitting();
+    chat.press(KeyCode::Up);
+    assert!(chat.shows("› second") && chat.shows(row) && !chat.shows("queued"));
+    chat.press(KeyCode::Enter);
+    assert!(chat.shows("│ second + a picture"));
+    let lines = chat.hands_in();
+    assert_eq!(
+        lines[lines.len() - 2..],
+        ["› second", "  + copied picture"],
+        "{lines:?}"
+    );
+
+    // It went just as the person asked for it back.
+    let mut chat = sitting();
+    chat.screen.key(press(KeyCode::Up), chat.now);
+    assert!(chat.shows(row));
+    chat.screen.take_effects();
+    chat.hands_in();
+    assert!(!chat.shows("ctrl+z"), "it is not sent twice");
 }
 
 #[test]

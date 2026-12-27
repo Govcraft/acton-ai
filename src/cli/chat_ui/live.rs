@@ -57,7 +57,7 @@ use crate::mention::{
     FilesFound, FindFiles, Looking, PasteRead, ProjectFiles, ReadPaste, StopFinding,
 };
 use crate::messages::{
-    LLMStreamEnd, LLMStreamStart, LLMStreamToolResult, Message, PlanUpdated, TurnLifecycle,
+    Image, LLMStreamEnd, LLMStreamStart, LLMStreamToolResult, Message, PlanUpdated, TurnLifecycle,
 };
 use crate::record::{StoredRecord, WhichTurn};
 use crate::remedy::Remedy;
@@ -82,6 +82,7 @@ use super::chats::{
     Agree, Agreed, AgreedTo, AnotherReady, ChatsFound, LetGoOfAnother, ListThem, OpenAnother,
     OtherChats, OthersTyped, ReadOthers,
 };
+use super::clipboard::{Clipboard, CopiedRead, ReadCopied};
 use super::painter::Painter;
 use super::receipt::{Plans, Spends};
 use super::screen::{
@@ -191,6 +192,9 @@ struct LiveScreen {
     to_find: Option<Looking>,
     /// Pastes to ask it about.
     to_read: Vec<ReadPaste>,
+    /// Who reads the clipboard, and whether it is to be read now.
+    clipboard: Option<ActorHandle>,
+    to_paste: bool,
     /// Where somebody waits to hear about each instruction file on screen.
     about_files: HashMap<u64, mpsc::Sender<Said>>,
     /// How many instruction files were asked about.
@@ -376,6 +380,8 @@ impl Default for LiveScreen {
             files: None,
             to_find: None,
             to_read: Vec::new(),
+            clipboard: None,
+            to_paste: false,
             about_files: HashMap::new(),
             files_asked: 0,
             calling: None,
@@ -422,6 +428,8 @@ struct Mail {
     find: Option<(ActorHandle, Looking)>,
     /// Pastes to ask it about, and the envelope its answers come back in.
     pastes: Option<(OutboundEnvelope, Vec<ReadPaste>)>,
+    /// Whom to ask for the picture on the clipboard, in the same way.
+    clipboard: Option<OutboundEnvelope>,
     /// What the person sent, for the actor that keeps it.
     typed: Option<(ChatTyped, Vec<String>)>,
     /// What happened, for the actor that decides when to call the person
@@ -517,6 +525,9 @@ impl Mail {
                 files.send(paste).await;
             }
         }
+        if let Some(clipboard) = self.clipboard {
+            clipboard.send(ReadCopied).await;
+        }
         for (keeper, ask) in self.asks {
             match ask {
                 Ask::Look { .. } => keeper.send(Look).await,
@@ -539,10 +550,17 @@ impl LiveScreen {
     ///
     /// [`mail`]: Self::mail
     fn settle(&mut self) {
+        // The pictures of what is submitted after them.
+        let mut copied = Vec::new();
         for effect in self.screen.take_effects() {
             match effect {
                 Effect::Print { line, hang } => self.painter.print(&line, hang),
-                Effect::Submit(text) => self.entered.push(Self::entered(text)),
+                Effect::Attach(pictures) => copied = pictures,
+                Effect::Submit(text) => {
+                    let copied = std::mem::take(&mut copied);
+                    self.entered.push(Self::entered(text, copied));
+                }
+                Effect::ReadCopied => self.to_paste = true,
                 Effect::TakeBack(row) => self.for_chat.push(ForChat::TakeBack(row)),
                 Effect::SendNext => self.for_chat.push(ForChat::SendNext),
                 // Ahead of the `Resume` that ends the wait for the panel.
@@ -679,6 +697,10 @@ impl LiveScreen {
             let files = own.create_envelope(Some(files.reply_address()));
             (files, pastes)
         });
+        let pasting = std::mem::take(&mut self.to_paste);
+        let clipboard = self.clipboard.as_ref().filter(|_| pasting);
+        let clipboard =
+            clipboard.map(|clipboard| own.create_envelope(Some(clipboard.reply_address())));
         let for_others = std::mem::take(&mut self.for_others);
         let others = self.others.as_ref().filter(|_| !for_others.is_empty());
         let others = others.map(|others| {
@@ -709,6 +731,7 @@ impl LiveScreen {
             lists,
             find,
             pastes,
+            clipboard,
             typed: self.writer.clone().zip(Some(typed)),
             happened,
         }
@@ -776,6 +799,8 @@ struct Refused {
     row: Option<RowId>,
     /// Why, for the person.
     lines: Vec<Line>,
+    /// The copied pictures that were to go with it.
+    copied: Vec<Image>,
 }
 
 /// What the terminal reported since the screen was last told: keys, pastes
@@ -1061,6 +1086,8 @@ pub(super) async fn run(
         ProjectFiles::start(&mut runtime, ai.project_files().showing_to(screen.handle())).await;
     screen.model.screen.points_at_files();
     screen.model.files = Some(files.clone());
+    let clipboard = Clipboard::start(&mut runtime).await;
+    screen.model.clipboard = Some(clipboard.clone());
     let skills = Skills::of(ai);
     screen.model.screen.knows_skills(skills.clone());
     let outbox = Outbox::start(
@@ -1204,6 +1231,7 @@ pub(super) async fn run(
         let _ = helper.stop().await;
     }
     let _ = files.stop().await;
+    let _ = clipboard.stop().await;
     // The reply means the rows are off the terminal. A screen that has
     // stopped has nothing on it to take off.
     let _ = screen.ask(Close).await;
@@ -1280,6 +1308,11 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         actor.model.screen.paste_read(ctx.message(), now);
         Reply::pending(actor.model.mail(&own).send())
     });
+    screen.mutate_on_sync::<CopiedRead>(|actor, ctx| {
+        let now = actor.model.clock.now();
+        actor.model.screen.copied_read(&ctx.message().0, now);
+        actor.model.settle();
+    });
     screen.mutate_on_sync::<TerminalLost>(|actor, _ctx| {
         // Nobody is left to answer, and the loop is not to wait for it.
         actor.model.about_files.clear();
@@ -1322,8 +1355,10 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         actor.model.screen.about_pictures(row, text, lines);
     });
     screen.mutate_on_sync::<Refused>(|actor, ctx| {
-        let Refused { row, lines } = ctx.message().clone();
-        actor.model.screen.not_taken(row.as_ref(), lines);
+        let Refused { row, lines, copied } = ctx.message().clone();
+        let now = actor.model.clock.now();
+        let screen = &mut actor.model.screen;
+        screen.not_taken(row.as_ref(), lines, copied, now);
         actor.model.settle();
     });
     screen.mutate_on_sync::<Spent>(|actor, ctx| {
@@ -1400,7 +1435,8 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         Reply::pending(actor.model.mail(&own).send())
     });
     screen.mutate_on_sync::<CameBack>(|actor, ctx| {
-        actor.model.screen.came_back(&ctx.message().went);
+        let now = actor.model.clock.now();
+        actor.model.screen.came_back(&ctx.message().went, now);
         actor.model.settle();
     });
     // `/settings`: the screen asks the keeper and goes on. The sheet, or
@@ -1927,6 +1963,7 @@ impl Chat<'_> {
             | slash::SlashAction::Sessions(_)
             | slash::SlashAction::Plan(_)
             | slash::SlashAction::Go(_)
+            | slash::SlashAction::Paste(_)
             | slash::SlashAction::New => Vec::new(),
         };
         if !lines.is_empty() {

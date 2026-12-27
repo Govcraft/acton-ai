@@ -24,11 +24,11 @@ use crate::conversation::EXIT_CONVERSATION_TOOL;
 use crate::input::{Goes, MessageQueue};
 use crate::mention::{Looking, ReadPaste};
 use crate::messages::TurnLifecycle;
-use crate::messages::{LLMStreamToolResult, ToolCall};
+use crate::messages::{Image, LLMStreamToolResult, ToolCall};
 use crate::policy::Refused;
 use crate::session::asked::AskedCall;
 use crate::session::note::{Returned, Tool};
-use crate::session::row::RowId;
+use crate::session::row::{Question, RowId};
 use crate::shell::{self, Ending, Shared};
 use crate::skills::StartedSkill;
 use crate::tools::builtins::{setup_hint, SetupHint, WEB_SEARCH_TOOL};
@@ -45,6 +45,7 @@ use super::viewer::{AllOf, Did, Kept, Viewer};
 use super::{back_view, question, settings_view, slash, tool_render, tool_view};
 
 mod back;
+mod beside;
 mod chats;
 mod drops;
 mod files;
@@ -166,6 +167,10 @@ pub(crate) enum Effect {
     /// What the person entered, for the chat: a message for the model, a
     /// command of their own, or one of the chat's.
     Submit(String),
+    /// Pictures that go with what is submitted next.
+    Attach(Vec<Image>),
+    /// They want the picture on the clipboard.
+    ReadCopied,
     /// They want this message back, which waits.
     TakeBack(RowId),
     /// They let what waits go on after a turn that failed.
@@ -547,6 +552,8 @@ pub(crate) struct Screen {
     lists_skills: bool,
     /// The pictures dropped on the window.
     drops: drops::Drops,
+    /// The copied pictures that go with the next message.
+    beside: beside::Beside,
     effects: Vec<Effect>,
 }
 
@@ -609,6 +616,7 @@ impl Screen {
             skills: Skills::default(),
             lists_skills: false,
             drops: drops::Drops::default(),
+            beside: beside::Beside::default(),
             effects: Vec::new(),
         }
     }
@@ -1175,8 +1183,7 @@ impl Screen {
                 }
                 News::WentIn(added) => {
                     self.flush_partial();
-                    self.show_message(&added.said.text);
-                    self.show_started(added.said.skill.as_ref());
+                    self.show_question(&added.said);
                     self.goes_with(None, &added.said.text);
                 }
             }
@@ -1886,9 +1893,10 @@ impl Screen {
             KeyCode::Enter => self.enter(at),
             KeyCode::Tab => self.complete(),
             KeyCode::BackTab => self.turn_plan_over(),
-            KeyCode::Char('z') if control => self.undo_drop(),
-            KeyCode::Up => self.up(),
-            KeyCode::Char('p') if control => self.up(),
+            KeyCode::Char('z') if control => self.undo_picture(),
+            KeyCode::Char('v') if control => self.paste_picture(at),
+            KeyCode::Up => self.up(at),
+            KeyCode::Char('p') if control => self.up(at),
             _ => self.edit(key),
         }
     }
@@ -2090,7 +2098,7 @@ impl Screen {
             self.answer(choice, None, now);
         }
         // One that takes its time is shown after a moment.
-        let on_its_way = !self.entered.is_empty();
+        let on_its_way = !self.entered.is_empty() || self.beside.is_reading();
         let_go
             || expired
             || on_its_way
@@ -2102,8 +2110,9 @@ impl Screen {
     fn control_c(&mut self, at: Instant) {
         if self.turn.is_some() || self.command.is_some() || self.working.is_some() {
             self.interrupt();
-        } else if !self.composer.is_empty() {
+        } else if !(self.composer.is_empty() && self.beside.is_empty()) {
             self.composer.clear();
+            self.beside.clear();
             self.quit_armed = None;
         } else if self
             .quit_armed
@@ -2150,7 +2159,14 @@ impl Screen {
             self.composer.insert('\n');
             return;
         }
+        if self.waits_for_picture(at) {
+            return;
+        }
         let Some(text) = self.composer.take() else {
+            if !self.beside.is_empty() {
+                self.submit(String::new(), at);
+                return;
+            }
             // Enter on an empty box lets a held queue go.
             if self.queued.is_held() && !self.busy && !self.queued.is_empty() {
                 self.effects.push(Effect::SendNext);
@@ -2159,7 +2175,7 @@ impl Screen {
         };
         // Not remembered: a person who comes back gets with the first ↑ what
         // they had left waiting here.
-        if self.asks_for_another_chat(&text) {
+        if self.asks_for_another_chat(&text) || self.does_paste(&text, at) {
             return;
         }
         let text = match self.does_plan(&text, at) {
@@ -2168,8 +2184,7 @@ impl Screen {
             None => text,
         };
         self.effects.push(Effect::Remember(text.clone()));
-        self.entered.push_back((text.clone(), at));
-        self.effects.push(Effect::Submit(text));
+        self.submit(text, at);
     }
 
     /// Prints what the person sent, above.
@@ -2195,13 +2210,16 @@ impl Screen {
         }
     }
 
-    fn up(&mut self) {
+    fn up(&mut self, at: Instant) {
         // The last queued message comes back to be changed or dropped.
         if self.composer.is_empty() {
             if let Some(last) = self.queued.take_back_last() {
                 self.composer.set(&last.text);
                 self.effects.push(Effect::TakeBack(last.id.clone()));
-                self.chat.taken_back(last.id, last.text);
+                let asked = Question::new(Arc::clone(&last.text)).with_images(last.images);
+                let pictures = asked.attached();
+                self.beside.put_back(pictures.iter().cloned(), at);
+                self.chat.taken_back(last.id, last.text, pictures);
                 return;
             }
         }
@@ -2461,9 +2479,11 @@ impl Screen {
             };
             rows.push(Line::dim(truncate(what, room)));
             for message in self.queued.waiting() {
-                let first = message.text.lines().next().unwrap_or_default();
+                let asked = Question::new(Arc::clone(&message.text))
+                    .with_images(Arc::clone(&message.images));
+                let first = beside::first_row(&message.text, asked.attached().len());
                 rows.push(
-                    Line::dim("  │ ").with(Tone::Plain, truncate(first, room.saturating_sub(4))),
+                    Line::dim("  │ ").with(Tone::Plain, truncate(&first, room.saturating_sub(4))),
                 );
             }
             rows.push(Line::new());
@@ -2587,6 +2607,8 @@ impl Screen {
                 format!("  {}", truncate(notice, room - 2)),
             ));
         }
+
+        rows.extend(self.beside.rows(spin, now));
 
         // The settings panel takes what the terminal has left above the
         // box, the rule and the status row.
