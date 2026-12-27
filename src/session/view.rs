@@ -1,0 +1,139 @@
+//! An open chat at one moment, for a front end to draw.
+//!
+//! A [`View`] is a whole snapshot, not a change to the one before. It is
+//! data: it has no sentence for a screen, and nothing in it assumes one
+//! window or one chat at a time. A front end that attaches late, or a second
+//! one, draws the newest and has missed nothing.
+
+use super::note::Tool;
+use super::row::{Added, Row, RowId, What};
+use crate::clock::EventTime;
+use crate::input::MessageQueue;
+use crate::session::note::Ending;
+use crate::types::TurnId;
+use std::sync::Arc;
+
+/// Everything there is to know about an open chat. Cheap to clone.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct View {
+    /// What is over, oldest first.
+    pub rows: Arc<[Row]>,
+    /// The turn that runs. Never at the same time as a command.
+    pub turn: Option<RunningTurn>,
+    /// The person's own command that runs.
+    pub command: Option<RunningCommand>,
+    /// What the person sent meanwhile. Each keeps its name when it goes and
+    /// becomes a row. One that goes into the running turn becomes part of
+    /// its answer: see [`RunningTurn::added`].
+    pub queue: MessageQueue<RowId>,
+    /// What is not in the store yet.
+    pub unsaved: Unsaved,
+    /// Whether the chat is closing. Nothing new is taken then.
+    pub closing: bool,
+}
+
+impl View {
+    /// How the last question can be put to the model again. `None` while
+    /// something runs, while the chat closes, and when nothing was asked.
+    #[must_use]
+    pub fn retry(&self) -> Option<Retry> {
+        if self.turn.is_some() || self.command.is_some() || self.closing {
+            return None;
+        }
+        Retry::of(&self.rows)
+    }
+}
+
+/// The turn that runs.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct RunningTurn {
+    /// The row its answer will be.
+    pub row: RowId,
+    /// The turn.
+    pub turn: TurnId,
+    /// What the model has written so far. It only grows.
+    pub text: Arc<str>,
+    /// The tools called so far, in order. One without a result still runs.
+    pub tools: Arc<[Arc<Tool>]>,
+    /// What the person added while it ran, and the model has read.
+    pub added: Arc<[Added]>,
+    /// What the turn is doing.
+    pub step: Step,
+    /// When the question was sent, on the runtime's clock.
+    pub since: EventTime,
+}
+
+/// What a turn is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Step {
+    /// The question is on its way.
+    Sending,
+    /// The model has the question, or what its tools returned, and has not
+    /// written since.
+    Thinking,
+    /// The model writes.
+    Answering,
+    /// At least one tool runs.
+    Working,
+    /// The person asked to stop it, and it has not ended yet.
+    Stopping,
+}
+
+/// The person's own command that runs.
+///
+/// Its output goes straight to the front end that started it, which sets
+/// the pace. The row it leaves holds what the model was given of it.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct RunningCommand {
+    /// The row it will be.
+    pub row: RowId,
+    /// The command, without the mark it was sent with.
+    pub command: Arc<str>,
+    /// Whether the person asked to stop it.
+    pub stopping: bool,
+    /// When it was started, on the runtime's clock.
+    pub since: EventTime,
+}
+
+/// What is not in the store.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Unsaved {
+    /// The answers and commands that are not, oldest first. One that is
+    /// being saved is among them until the store has said that it is there.
+    pub rows: Arc<[RowId]>,
+    /// Why the last try to save failed. The next one is made when there is
+    /// more to save. `None` while there is nothing wrong.
+    pub why: Option<Arc<str>>,
+}
+
+/// How the last question of a chat can be put to the model again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Retry {
+    /// It got no answer: its turn was stopped or failed, or none is on
+    /// record. It is tried again where it stands, and the model takes up
+    /// from the tool work that is there.
+    TryAgain,
+    /// It was answered, or something was said to the model after it. It is
+    /// asked once more, as a question of its own.
+    AskAgain,
+}
+
+impl Retry {
+    /// What another try at the last question among `rows` would be. `None`
+    /// when nothing was asked.
+    #[must_use]
+    pub fn of(rows: &[Row]) -> Option<Self> {
+        rows.iter()
+            .any(|row| matches!(row.what, What::Question(_)))
+            .then(|| match rows.last().map(|row| &row.what) {
+                Some(What::Answer(answer)) if answer.ending != Ending::Complete => Self::TryAgain,
+                _ => Self::AskAgain,
+            })
+    }
+}
