@@ -342,3 +342,69 @@ async fn a_turn_ended_by_a_shutdown_settles_once() {
 
     elsewhere.shutdown().await.expect("shutdown");
 }
+
+/// Long enough for a turn to give up on a tool that cannot be stopped, and
+/// for the framework to give up on it after that.
+const GIVING_UP: Duration = Duration::from_secs(20);
+
+/// A tool that blocks its thread does not notice that it should stop, so its
+/// turn cannot wait for it: whoever waits for the turn, or for all of them,
+/// would wait for as long as the tool likes.
+async fn blocked_turn_ends(time_limit: Option<Duration>) {
+    let rounds = vec![
+        Round::tool_call("call_1", "block", json!({})),
+        Round::text("Gave up."),
+    ];
+    let server = MockServer::start(rounds).await;
+    let entered = Arc::new(Notify::new());
+    // Dropping `free` lets the tool's thread go.
+    let (free, blocked) = std::sync::mpsc::channel::<()>();
+    let blocked = Arc::new(std::sync::Mutex::new(blocked));
+    let tool_entered = entered.clone();
+    let mut builder = ActonAI::builder()
+        .app_name("turn-blocked")
+        .provider(ProviderConfig::openai_compatible(
+            server.base_url(),
+            "mock-model",
+        ))
+        .with_tool(definition("block"), move |_args| {
+            let (entered, blocked) = (tool_entered.clone(), blocked.clone());
+            async move {
+                entered.notify_one();
+                let _ = blocked.lock().expect("one call only").recv();
+                Ok(json!("let go"))
+            }
+        });
+    if let Some(limit) = time_limit {
+        builder = builder.tool_timeout(limit);
+    }
+    let ai = builder.launch().await.expect("launched");
+    let (log, mut seen) = mpsc::unbounded_channel();
+    let session = session(&ai, log).await;
+
+    let prompt = ai.prompt("Block.").report_to(&session).start();
+    let turn = prompt.await.expect("started");
+    entered.notified().await;
+    if time_limit.is_none() {
+        ai.cancel_turn(&turn).await;
+    }
+    let settled = Seen::Settled(turn.clone());
+    let waited = timeout(GIVING_UP, async {
+        while seen.recv().await.expect("the log is open") != settled {}
+    })
+    .await;
+    // Before anything can fail: a runtime waits for its threads when dropped.
+    drop(free);
+    waited.expect("the turn stops waiting for its tool");
+    ai.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_turn_does_not_wait_for_good_on_a_tool_that_blocks() {
+    blocked_turn_ends(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answered_turn_does_not_wait_for_good_on_a_tool_that_blocks() {
+    blocked_turn_ends(Some(Duration::from_millis(100))).await;
+}
