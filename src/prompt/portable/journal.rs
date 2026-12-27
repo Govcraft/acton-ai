@@ -48,7 +48,7 @@ impl Journal {
             version: VERSION,
             key: key.to_string(),
             provider: provider.to_owned(),
-            model: ai.provider_model(provider).map(str::to_owned),
+            model: ai.provider_model(provider),
             bindings,
             messages,
             receipts: Vec::new(),

@@ -161,6 +161,11 @@ impl OpenJournal {
     }
 }
 
+/// Tells the journal which provider entry a further model belongs to: the
+/// model's provider name, and the entry's.
+#[acton_message]
+pub(crate) struct RememberService(pub(crate) String, pub(crate) String);
+
 /// State owned by the journal actor.
 #[acton_actor]
 pub(crate) struct SpendJournal {
@@ -308,6 +313,28 @@ impl SpendJournal {
                         failed,
                     })
                     .await;
+            })
+        });
+
+        // In order with the batches: it is in the file before the first
+        // record of the model it names.
+        builder.mutate_on::<RememberService>(|actor, envelope| {
+            let RememberService(name, service) = envelope.message().clone();
+            let connection = actor.model.connection.clone();
+            let path = actor.model.path.clone();
+            Reply::pending(async move {
+                let Some(connection) = connection else {
+                    return;
+                };
+                let services = BTreeMap::from([(name, service)]);
+                if let Err(error) = store_services(&connection, &services).await {
+                    tracing::error!(
+                        ledger = %path.display(),
+                        %error,
+                        "the file does not know whose a model is, so a cap on its provider will \
+                         not count it once it is out of the configuration"
+                    );
+                }
             })
         });
 

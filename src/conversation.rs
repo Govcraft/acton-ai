@@ -1140,8 +1140,7 @@ impl Conversation {
     pub async fn set_provider(&self, name: impl Into<String>) -> Result<(), ActonAIError> {
         let name = name.into();
         if !self.runtime.has_provider(&name) {
-            let mut known: Vec<&str> = self.runtime.provider_names().collect();
-            known.sort_unstable();
+            let known: Vec<String> = self.runtime.provider_names().collect();
             return Err(ActonAIError::configuration(
                 crate::remedy::NO_PROVIDER,
                 format!(

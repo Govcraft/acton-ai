@@ -124,7 +124,7 @@ use acton_reactive::prelude::*;
 
 use super::list::{self, CompareWithFile, Facts, FileDifferences, ListSettings, SettingsList};
 use super::loosening::{self, Loosens};
-use super::models::{price_table, provider_of};
+use super::models::{model_name, price_table, provider_of, ModelFileConfig};
 use super::project_config::is_section;
 use super::reload::{self, ConfigFileInvalid, ConfigReloaded, Following, Glance, HeldInFile};
 use super::{ActonAIConfig, ApprovalMode};
@@ -740,6 +740,14 @@ impl ConfigKeeper {
                 reply.send(differences).await;
             })
         });
+        keeper.act_on::<ModelSettings>(|actor, ctx| {
+            let asker = ctx.reply_envelope();
+            let ModelSettings { entry, model } = ctx.message().clone();
+            let own = actor.model.of_model(&entry, &model).unwrap_or_default();
+            let name = model_name(&entry, &model);
+            Reply::pending(async move { asker.send(ModelSettingsAre { name, own }).await })
+        });
+        keeper.mutate_on_sync::<ModelTaken>(|actor, ctx| actor.model.take_model(ctx.message()));
         keeper.mutate_on::<ChangeSettings>(|actor, ctx| {
             actor.model.waiting.push_back(Waiting {
                 change: ctx.message().clone(),
@@ -1055,6 +1063,52 @@ impl ConfigKeeper {
                 written: Arc::new(file),
             },
         }))
+    }
+
+    /// What is held of a further model in its own table, when it has one.
+    fn of_model(&self, entry: &str, model: &str) -> Option<ModelFileConfig> {
+        let mut held = crate::config::from_str(&self.text).ok()?;
+        held.providers.remove(entry)?.models.remove(model)
+    }
+
+    /// Counts a model that was added while running among the runtime's
+    /// providers, with a table of its own, so that its settings are listed
+    /// and can be changed.
+    ///
+    /// An entry that only the program knows has no table to put it in, and
+    /// its settings are not listed either.
+    fn take_model(&mut self, taken: &ModelTaken) {
+        let name = model_name(&taken.entry, &taken.model);
+        self.providers.insert(name.clone(), false);
+        if self.capped_by_program.contains(&taken.entry) {
+            self.capped_by_program.insert(name.clone());
+        }
+        if taken.on_sign_in {
+            self.on_sign_in.insert(name);
+        }
+        let own = self.of_model(&taken.entry, &taken.model);
+        let key = ["providers", &taken.entry, "models", &taken.model];
+        // It runs from here on, so it is part of what the runtime runs on
+        // as much as of what is held.
+        let table = own
+            .as_ref()
+            .and_then(|own| toml::Value::try_from(own).ok())
+            .unwrap_or_else(|| toml::Value::Table(toml::Table::new()));
+        let with = |text: &str, table: toml::Value| {
+            let known = crate::config::from_str(text)
+                .is_ok_and(|config| config.providers.contains_key(&taken.entry));
+            known
+                .then(|| config_file::edited(text, &[Edit::set(key, table)]))?
+                .ok()
+        };
+        if own.is_none() {
+            if let Some(text) = with(&self.text, table.clone()) {
+                self.text = text;
+            }
+        }
+        if let Some(text) = with(&self.launched, table) {
+            self.launched = text;
+        }
     }
 
     /// The configuration this runtime runs on: what it started with, and
@@ -1583,6 +1637,32 @@ impl Request for ReadConfig {
 pub(crate) struct ConfigNow {
     pub(crate) config: Arc<ActonAIConfig>,
     pub(crate) file: Option<PathBuf>,
+}
+
+/// Asks what the configuration holds of one further model of a provider.
+#[acton_message]
+pub(crate) struct ModelSettings {
+    pub(crate) entry: String,
+    pub(crate) model: String,
+}
+
+/// Answers a [`ModelSettings`]: the model's own table, empty when it has
+/// none.
+#[acton_message]
+pub(crate) struct ModelSettingsAre {
+    /// The model's name as a provider.
+    pub(crate) name: String,
+    pub(crate) own: ModelFileConfig,
+}
+
+/// Tells the keeper that a further model runs that was not there at the
+/// start.
+#[acton_message]
+pub(crate) struct ModelTaken {
+    pub(crate) entry: String,
+    pub(crate) model: String,
+    /// Whether it uses the ChatGPT sign-in.
+    pub(crate) on_sign_in: bool,
 }
 
 /// The keeper's state as one answer about the settings needs it.

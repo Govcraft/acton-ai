@@ -1,0 +1,610 @@
+//! The registry of a runtime's providers.
+//!
+//! One actor owns which providers there are. A launch hands it the ones it
+//! started; it publishes them as a [`Roster`] and takes further models of
+//! them while the runtime runs, when a person or the program sends
+//! [`AddModel`].
+//!
+//! A model that is added has to be known before a conversation can be moved
+//! to it: to the accountant, so that its first request counts under the cap
+//! of its provider, to the limits keeper, so that a turn has a window, and
+//! to the configuration keeper, so that its settings can be changed. The
+//! registry tells them one after another, by message, and publishes the
+//! model when each has answered. Until then nothing outside can name it, and
+//! when one refuses, it was never there.
+//!
+//! Nothing is written to a file here. Whether to save the model is a second
+//! step, and the front end's to take: a change of settings like any other.
+
+use super::roster::{Roster, Running};
+use super::{limits, setting_refused, CheckedEffort, WindowSeed};
+use crate::accounting::actor::{CountModel, ModelCounted};
+use crate::config::keeper::{ModelSettings, ModelSettingsAre, ModelTaken};
+use crate::config::redact::Unprinted;
+use crate::config::{model_name, Caller, ModelFileConfig};
+use crate::llm::{InitLLMProvider, LLMProvider, ProviderConfig, ReasoningEffort};
+use crate::providers::{check_effort, ProviderFacts};
+use acton_reactive::prelude::*;
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
+
+/// Adds a further model of a provider to a runtime while it runs.
+///
+/// It is reached at the provider's address with the provider's key or
+/// sign-in, and is called `PROVIDER/MODEL` from then on, as if it had been in
+/// the configuration at the start. What the configuration says of it is taken
+/// from there, and the rest from the provider, but for its price and its
+/// window.
+///
+/// Nothing is saved: the next start doesn't know the model. A front end that
+/// keeps it sends the configuration keeper a change that sets its table,
+/// `providers.PROVIDER.models.MODEL`, as well.
+///
+/// Answered with a [`ModelAdded`]. A model that runs already is answered at
+/// once. [`ActonAI::add_model`](super::ActonAI::add_model) sends this.
+#[acton_message]
+#[non_exhaustive]
+pub struct AddModel {
+    /// The provider's name in the configuration.
+    pub provider: String,
+    /// The model, as the provider's service calls it.
+    pub model: String,
+    /// Who asks. The model behind a conversation may not.
+    pub by: Caller,
+}
+
+impl AddModel {
+    /// Asks for `model` of `provider`, on behalf of `by`.
+    #[must_use]
+    pub fn new(provider: impl Into<String>, model: impl Into<String>, by: Caller) -> Self {
+        Self {
+            provider: provider.into(),
+            model: model.into(),
+            by,
+        }
+    }
+}
+
+impl Request for AddModel {
+    type Response = ModelAdded;
+}
+
+/// What became of an [`AddModel`].
+#[acton_message]
+#[derive(PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ModelAdded {
+    /// The model runs, and a conversation can be moved to it.
+    Added {
+        /// What it is called wherever a provider's name is taken.
+        name: String,
+        /// What there is to say about it, each a sentence: that its context
+        /// window is small to work in, or that it doesn't take the
+        /// provider's reasoning effort.
+        notices: Vec<String>,
+    },
+    /// It was not added, and nothing changed.
+    Refused {
+        /// Why, in sentences to show a person as they are.
+        why: String,
+    },
+}
+
+/// A runtime has more providers than before.
+///
+/// Broadcast when a model was [added](AddModel), so that a list of models on
+/// a screen can be drawn again.
+#[acton_message]
+#[derive(PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ProvidersChanged {
+    /// The names of the new ones.
+    pub added: Vec<String>,
+}
+
+/// What a launch hands to the registry.
+pub(crate) struct Founding {
+    pub(crate) publish: watch::Sender<Arc<Roster>>,
+    /// What each provider was started with, but for those whose client the
+    /// application supplied: such a client serves the one model it was made
+    /// for.
+    pub(crate) entries: HashMap<String, ProviderConfig>,
+    #[cfg(any(feature = "tls-ring", feature = "fips"))]
+    pub(crate) chatgpt: Option<crate::chatgpt::ChatGpt>,
+    pub(crate) limits_keeper: ActorHandle,
+    pub(crate) limits: watch::Receiver<Arc<limits::Limits>>,
+    pub(crate) config_keeper: ActorHandle,
+    pub(crate) accountant: Option<ActorHandle>,
+}
+
+/// A model on its way in.
+#[derive(Debug)]
+struct Coming {
+    entry: String,
+    model: String,
+    askers: Vec<OutboundEnvelope>,
+    /// Settled once the configuration keeper has said what it holds.
+    made: Option<Made>,
+    /// Its actor, once it was started.
+    handle: Option<ActorHandle>,
+}
+
+/// What a model on its way in will run as.
+#[derive(Debug)]
+struct Made {
+    config: Unprinted<ProviderConfig>,
+    facts: ProviderFacts,
+    own: ModelFileConfig,
+    notices: Vec<String>,
+}
+
+/// The actors that have to know a model before it runs.
+#[derive(Debug, Clone)]
+struct Peers {
+    limits_keeper: ActorHandle,
+    config_keeper: ActorHandle,
+    accountant: Option<ActorHandle>,
+}
+
+/// Owns which providers a runtime has.
+#[acton_actor(no_default)]
+#[derive(Default)]
+pub(crate) struct ProviderRegistry {
+    publish: Option<watch::Sender<Arc<Roster>>>,
+    entries: Unprinted<HashMap<String, ProviderConfig>>,
+    #[cfg(any(feature = "tls-ring", feature = "fips"))]
+    chatgpt: Option<crate::chatgpt::ChatGpt>,
+    peers: Option<Peers>,
+    limits: Option<watch::Receiver<Arc<limits::Limits>>>,
+    /// Starts the actor of a new provider.
+    runtime: Option<ActorRuntime>,
+    /// By the name each will have.
+    coming: BTreeMap<String, Coming>,
+}
+
+/// The actor of a model on its way in runs.
+#[acton_message]
+struct ActorStarted {
+    name: String,
+    handle: ActorHandle,
+}
+
+/// What a handler leaves to be awaited.
+type Doing = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+/// The first step for a model that was asked for.
+enum Step {
+    /// There is something to answer at once.
+    Answer(ModelAdded),
+    /// It is on its way in, and this asker hears of it.
+    Wait,
+    /// The configuration keeper is asked what it holds of it.
+    LookUp(ModelSettings),
+}
+
+impl ProviderRegistry {
+    pub(crate) async fn spawn(runtime: &mut ActorRuntime, founding: Founding) -> ActorHandle {
+        let mut builder = runtime.new_actor_with_name::<Self>("provider_registry".to_string());
+        builder.model = Self {
+            publish: Some(founding.publish),
+            entries: founding.entries.into(),
+            #[cfg(any(feature = "tls-ring", feature = "fips"))]
+            chatgpt: founding.chatgpt,
+            peers: Some(Peers {
+                limits_keeper: founding.limits_keeper,
+                config_keeper: founding.config_keeper,
+                accountant: founding.accountant,
+            }),
+            limits: Some(founding.limits),
+            runtime: Some(runtime.clone()),
+            coming: BTreeMap::new(),
+        };
+
+        builder.mutate_on::<AddModel>(|actor, ctx| {
+            let asker = ctx.reply_envelope();
+            match actor.model.asked(ctx.message(), &asker) {
+                Step::Answer(answer) => Reply::pending(async move { asker.send(answer).await }),
+                Step::Wait => Reply::ready(),
+                Step::LookUp(ask) => {
+                    let peers = actor.model.peers();
+                    let to = ctx.new_envelope(&peers.config_keeper.reply_address());
+                    Reply::pending(async move { to.send(ask).await })
+                }
+            }
+        });
+
+        builder.mutate_on::<ModelSettingsAre>(|actor, ctx| {
+            let said = ctx.message().clone();
+            let name = said.name.clone();
+            let peers = actor.model.peers();
+            match actor.model.make(said) {
+                Ok(count) => match &peers.accountant {
+                    Some(accountant) => {
+                        let to = ctx.new_envelope(&accountant.reply_address());
+                        Reply::pending(async move { to.send(count).await })
+                    }
+                    // Nothing is counted, so there is no cap to be under.
+                    None => start(actor, name),
+                },
+                Err(why) => refuse(actor, &name, why),
+            }
+        });
+
+        builder.mutate_on::<ModelCounted>(|actor, ctx| {
+            let ModelCounted { name, refused } = ctx.message().clone();
+            match refused {
+                Some(why) => refuse(actor, &name, why),
+                None => start(actor, name),
+            }
+        });
+
+        builder.mutate_on::<ActorStarted>(|actor, ctx| {
+            let ActorStarted { name, handle } = ctx.message().clone();
+            let peers = actor.model.peers();
+            let Some(take) = actor.model.started(&name, handle) else {
+                return Reply::ready();
+            };
+            let to = ctx.new_envelope(&peers.limits_keeper.reply_address());
+            Reply::pending(async move { to.send(take).await })
+        });
+
+        builder.mutate_on::<limits::ProviderSized>(|actor, ctx| {
+            let sized = ctx.message().clone();
+            let peers = actor.model.peers();
+            let outcome = match sized.outcome {
+                Ok(settled) => actor.model.settle(&sized.name, settled),
+                Err(why) => return refuse(actor, &sized.name, why),
+            };
+            let Some((taken, answer, askers)) = outcome else {
+                return Reply::ready();
+            };
+            let broker = actor.broker().clone();
+            Reply::pending(async move {
+                // Before the askers: a change they send next finds it there.
+                peers.config_keeper.send(taken).await;
+                broker
+                    .broadcast(ProvidersChanged {
+                        added: vec![sized.name],
+                    })
+                    .await;
+                for asker in askers {
+                    asker.send(answer.clone()).await;
+                }
+            })
+        });
+
+        builder.start().await
+    }
+
+    fn peers(&self) -> Peers {
+        self.peers.clone().expect("the launch names them")
+    }
+
+    fn roster(&self) -> Arc<Roster> {
+        self.publish
+            .as_ref()
+            .map(|publish| publish.borrow().clone())
+            .unwrap_or_default()
+    }
+
+    /// Takes a request for a model.
+    fn asked(&mut self, ask: &AddModel, asker: &OutboundEnvelope) -> Step {
+        let refused = |why: String| Step::Answer(ModelAdded::Refused { why });
+        if !matches!(ask.by, Caller::Person | Caller::Program) {
+            return refused("Only a person or the program adds a model.".to_string());
+        }
+        let (entry, model) = (ask.provider.as_str(), ask.model.trim());
+        let roster = self.roster();
+        let Some(provider) = roster.get(entry) else {
+            return refused(format!(
+                "There is no provider '{entry}'. There are: {}.",
+                roster
+                    .iter()
+                    .filter(|(name, one)| **name == one.service)
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        };
+        if provider.service != entry {
+            return refused(format!(
+                "'{entry}' is a model of '{}'. Name the provider.",
+                provider.service
+            ));
+        }
+        if model.is_empty() || model.chars().any(char::is_control) {
+            return refused("That is no name of a model.".to_string());
+        }
+        let added = |name: &str| {
+            Step::Answer(ModelAdded::Added {
+                name: name.to_string(),
+                notices: Vec::new(),
+            })
+        };
+        if provider.model == model {
+            return added(entry);
+        }
+        let name = model_name(entry, model);
+        if let Some(running) = roster.get(&name) {
+            return if running.service == entry {
+                added(&name)
+            } else {
+                refused(format!("Another provider is called '{name}'."))
+            };
+        }
+        if !self.entries.contains_key(entry) {
+            return refused(format!(
+                "'{entry}' is reached with a client of the application's own, which serves one \
+                 model."
+            ));
+        }
+        if let Some(coming) = self.coming.get_mut(&name) {
+            coming.askers.push(asker.clone());
+            return Step::Wait;
+        }
+        self.coming.insert(
+            name,
+            Coming {
+                entry: entry.to_string(),
+                model: model.to_string(),
+                askers: vec![asker.clone()],
+                made: None,
+                handle: None,
+            },
+        );
+        Step::LookUp(ModelSettings {
+            entry: entry.to_string(),
+            model: model.to_string(),
+        })
+    }
+
+    /// Settles what a model on its way in runs as, and says what the
+    /// accountant has to know of it.
+    fn make(&mut self, said: ModelSettingsAre) -> Result<CountModel, String> {
+        let gone = || "It is no longer asked for.".to_string();
+        let (entry, model) = self
+            .coming
+            .get(&said.name)
+            .map(|coming| (coming.entry.clone(), coming.model.clone()))
+            .ok_or_else(gone)?;
+        let mut base = self.entries.get(&entry).cloned().ok_or_else(gone)?;
+        // The provider's effort and temperature as they are now, which a
+        // person may have changed since the launch.
+        let now = self
+            .limits
+            .as_ref()
+            .and_then(|limits| limits.borrow().sampling.get(&entry).cloned())
+            .unwrap_or_default();
+        base.sampling.temperature = now.temperature;
+        base.sampling.reasoning_effort = now.reasoning_effort;
+        let (config, lacks) = further(base, &said.name, &model, &said.own);
+        config.check_settings().map_err(|error| {
+            let (field, reason) = setting_refused(error);
+            format!("Its {field} can't be sent: {reason}.")
+        })?;
+        let checked = CheckedEffort::of(&said.name, &config).map_err(|error| error.to_string())?;
+        let mut facts = ProviderFacts::of(&config);
+        facts.leaves_effort_out = checked.left_out;
+        let price =
+            (said.own.pricing.as_ref()).map(crate::config::PricingFileConfig::to_model_pricing);
+        let count = CountModel {
+            name: said.name.clone(),
+            entry,
+            price,
+            on_sign_in: facts.chatgpt_plan,
+            output_limit: u64::from(config.max_tokens),
+        };
+        let mut notices: Vec<String> = lacks.map(effort_left_out).into_iter().collect();
+        notices.extend(checked.notices);
+        let coming = self.coming.get_mut(&said.name).ok_or_else(gone)?;
+        coming.made = Some(Made {
+            config: config.into(),
+            facts,
+            own: said.own,
+            notices,
+        });
+        Ok(count)
+    }
+
+    /// Notes the actor of a model on its way in, and says what the limits
+    /// keeper has to know of it.
+    fn started(&mut self, name: &str, handle: ActorHandle) -> Option<limits::SizeProvider> {
+        let coming = self.coming.get_mut(name)?;
+        let made = coming.made.as_ref()?;
+        coming.handle = Some(handle.clone());
+        Some(limits::SizeProvider {
+            name: name.to_string(),
+            entry: coming.entry.clone(),
+            handle,
+            seed: WindowSeed::of(&made.config),
+            sampling: made.config.sampling.clone(),
+            price: (made.own.pricing.as_ref())
+                .map(crate::config::PricingFileConfig::to_model_pricing),
+            tokens: made.own.context_window_tokens,
+            effort_is_own: made.own.reasoning_effort.is_some(),
+        })
+    }
+
+    /// Publishes a model that everyone knows.
+    fn settle(
+        &mut self,
+        name: &str,
+        settled: limits::Sized,
+    ) -> Option<(ModelTaken, ModelAdded, Vec<OutboundEnvelope>)> {
+        let coming = self.coming.remove(name)?;
+        let (made, handle) = (coming.made?, coming.handle?);
+        let mut facts = made.facts;
+        if let Some(levels) = settled.efforts {
+            facts.leaves_effort_out = crate::providers::takes_no_effort(&levels);
+            facts.reasoning_efforts = levels;
+        }
+        let on_sign_in = facts.chatgpt_plan;
+        let roster = self.roster().with(
+            name.to_string(),
+            Running {
+                handle,
+                model: coming.model.clone(),
+                service: coming.entry.clone(),
+                facts,
+                failover: made.config.failover.clone(),
+            },
+        );
+        if let Some(publish) = &self.publish {
+            publish.send_replace(Arc::new(roster));
+        }
+        tracing::info!(provider = %name, "a model was added while running");
+        let mut notices = made.notices;
+        notices.extend(settled.notices);
+        Some((
+            ModelTaken {
+                entry: coming.entry,
+                model: coming.model,
+                on_sign_in,
+            },
+            ModelAdded::Added {
+                name: name.to_string(),
+                notices,
+            },
+            coming.askers,
+        ))
+    }
+}
+
+/// Says that a provider's effort is not sent to a model that lacks it.
+pub(super) fn effort_left_out(effort: ReasoningEffort) -> String {
+    format!(
+        "This model does not take the reasoning effort `{effort}` of its provider, so requests \
+         to it carry none."
+    )
+}
+
+/// Starts the actor of a model that may run.
+fn start(actor: &mut ManagedActor<Started, ProviderRegistry>, name: String) -> Doing {
+    let me = actor.handle().clone();
+    let Some(mut runtime) = actor.model.runtime.clone() else {
+        return Reply::ready();
+    };
+    let Some((entry, config)) = actor.model.coming.get(&name).and_then(|coming| {
+        let made = coming.made.as_ref()?;
+        Some((coming.entry.clone(), made.config.0.clone()))
+    }) else {
+        return Reply::ready();
+    };
+    // What a person can do about a failure is said of the entry: the key
+    // and the sign-in are kept there.
+    let init = InitLLMProvider::new(name.clone(), config.clone()).with_service(entry);
+    #[cfg(any(feature = "tls-ring", feature = "fips"))]
+    let init = match (&actor.model.chatgpt, config.provider_type.is_chatgpt_plan()) {
+        (Some(service), true) => match service.client(&config) {
+            Ok(client) => init.with_client(Arc::new(client)),
+            Err(error) => return refuse(actor, &name, format!("It can't be reached: {error}.")),
+        },
+        _ => init,
+    };
+    Reply::pending(async move {
+        let handle = LLMProvider::spawn_as(&mut runtime, init).await;
+        me.send(ActorStarted { name, handle }).await;
+    })
+}
+
+/// Tells everyone who asked for a model why it doesn't run, and stops what
+/// was started for it.
+fn refuse(actor: &mut ManagedActor<Started, ProviderRegistry>, name: &str, why: String) -> Doing {
+    let Some(coming) = actor.model.coming.remove(name) else {
+        return Reply::ready();
+    };
+    Reply::pending(async move {
+        if let Some(handle) = coming.handle {
+            if let Err(error) = handle.stop().await {
+                tracing::warn!(%error, "a provider that isn't used did not stop");
+            }
+        }
+        for asker in coming.askers {
+            asker.send(ModelAdded::Refused { why: why.clone() }).await;
+        }
+    })
+}
+
+/// The provider of `model`, reached as `entry` is, with `own` laid over what
+/// the entry was started with. The effort the entry has and the model
+/// doesn't is left out, and returned.
+///
+/// What a launch makes of a model's table in the file
+/// ([`ActonAIConfig::expanded`](crate::config::ActonAIConfig)), for an entry
+/// that may be the program's and in no file.
+fn further(
+    entry: ProviderConfig,
+    name: &str,
+    model: &str,
+    own: &ModelFileConfig,
+) -> (ProviderConfig, Option<ReasoningEffort>) {
+    let inherited = entry.sampling.reasoning_effort;
+    let mut one = entry.with_model(model);
+    one.failover.retain(|other| other != name);
+    one.fallback_model.take_if(|fallback| fallback == model);
+    if let Some(tokens) = own.max_tokens {
+        one.max_tokens = tokens;
+    }
+    if let Some(secs) = own.timeout_secs {
+        one.timeout = Duration::from_secs(secs);
+    }
+    one.extra_body = one.extra_body.merge_with(&own.extra_body);
+    one.sampling.reasoning_effort = None;
+    one.sampling = one.sampling.merge_with(&own.sampling());
+    let mut lacks = None;
+    if let (None, Some(effort)) = (own.reasoning_effort, inherited) {
+        if check_effort(model, &one.reasoning_efforts(), effort).is_ok() {
+            one.sampling.reasoning_effort = Some(effort);
+        } else {
+            lacks = Some(effort);
+        }
+    }
+    (one, lacks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::from_str;
+
+    /// A model that is added runs as one that was in the file at the start.
+    #[test]
+    fn an_added_model_is_what_the_file_would_have_made_of_it() {
+        let config = from_str(
+            r#"
+            [providers.claude]
+            type = "anthropic"
+            model = "claude-sonnet-5-6"
+            max_tokens = 9000
+            timeout_secs = 77
+            temperature = 0.3
+            top_k = 5
+            reasoning_effort = "high"
+            extra_body = { a = 1, b = 2 }
+            failover = ["claude/claude-haiku-4-5", "claude/claude-opus-5-6"]
+            fallback_model = "claude-haiku-4-5"
+
+            [providers.claude.models."claude-opus-5-6"]
+            max_tokens = 100
+            top_p = 0.5
+            reasoning_effort = "low"
+            extra_body = { b = 3 }
+
+            [providers.claude.models."claude-haiku-4-5"]
+            "#,
+        )
+        .expect("a configuration");
+        let entry = config.providers["claude"].clone();
+        let expanded = config.expanded().providers;
+        for (model, own) in &entry.models {
+            let name = model_name("claude", model);
+            let (added, lacks) = further(entry.to_provider_config(), &name, model, own);
+            assert_eq!(added, expanded[&name].to_provider_config(), "{model}");
+            assert_eq!(lacks.is_some(), model == "claude-haiku-4-5");
+        }
+    }
+}

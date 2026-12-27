@@ -131,6 +131,8 @@ runtime
 
 A cap on `claude` covers all of its models together. The [reference](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/providers.md#several-models-under-one-provider) lists what a model's table may set and what it takes from the provider.
 
+A model that is not in the file can join while the runtime runs, with [`add_model()`](/docs/api-acton-ai#add-model).
+
 ## Selecting a provider per-prompt
 
 Use `.provider("name")` on a `PromptBuilder` to route a specific prompt to a named provider:
