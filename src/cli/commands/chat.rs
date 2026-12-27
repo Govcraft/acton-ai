@@ -13,6 +13,7 @@ pub(crate) use self::making::Going;
 use self::making::{Before, Making, Open, Word};
 use super::sampling::SamplingArgs;
 use crate::cli::chat_session::{self, SessionChoice};
+use crate::cli::chat_ui::skills::Skills;
 use crate::cli::chat_ui::{outcome_lines, Left};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputWriter, ResponseMetadata};
@@ -32,6 +33,7 @@ use acton_reactive::prelude::ActorHandleInterface as _;
 use serde::Serialize;
 use std::io::{self, Read as _};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Options for the chat command.
 #[derive(Debug, clap::Args)]
@@ -428,7 +430,11 @@ pub async fn execute<'a>(
                 changes: open.changes,
                 records: open.records,
             };
-            chat.answer(Question::from(&content), output).await?;
+            let mut asked = Question::from(&content);
+            // `-m "/name"` starts a skill, as it does at the input box. Any
+            // other text is sent as it is.
+            asked.skill = Skills::of(&rt.ai).started(&asked.text).map(Arc::new);
+            chat.answer(asked, output).await?;
         }
         None => {
             // Interactive mode — only valid when stdin is a TTY

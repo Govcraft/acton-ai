@@ -181,7 +181,10 @@ impl Screen {
         let cursor = self.composer.cursor();
         let picker = &mut self.files.picker;
         // A command names its files in the shell's way or its own.
-        let looking = if text.starts_with('/') || shell::command_in(text).is_some() {
+        // What follows a skill's name is for the model, like any message.
+        let is_command = text.starts_with('/')
+            && !(text.contains(char::is_whitespace) && self.skills.started(text).is_some());
+        let looking = if is_command || shell::command_in(text).is_some() {
             picker.moved("", 0)
         } else if typed {
             picker.typed(text, cursor)

@@ -54,6 +54,15 @@ impl LoadedSkill {
         &self.content
     }
 
+    /// Whether the instructions hold a command that other applications run
+    /// while they read the skill, written as `` !`command` ``. This one
+    /// never does: the model reads the command and may ask to run it. Say so
+    /// to the person, who may expect its output there.
+    #[must_use]
+    pub fn has_commands(&self) -> bool {
+        super::started::has_commands(&self.content)
+    }
+
     /// Returns true if this skill has trigger patterns.
     #[must_use]
     pub fn has_triggers(&self) -> bool {
