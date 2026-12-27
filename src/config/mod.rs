@@ -89,7 +89,7 @@ mod file;
 pub(crate) mod keeper;
 pub(crate) mod list;
 mod loosening;
-mod loosening_words;
+pub(crate) mod loosening_words;
 pub(crate) mod project_config;
 /// Where the `acton-ai` command keeps its chats: `[persistence] db_path`
 /// where it is set, otherwise beside a configuration file chosen by name,

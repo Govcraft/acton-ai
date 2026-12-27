@@ -332,6 +332,10 @@ impl Sheet {
             Id::Price => {
                 let provider = self.context.provider.clone();
                 self.context.priced = proposal.value.is_some();
+                self.context.saved_price = proposal
+                    .value
+                    .as_deref()
+                    .and_then(crate::config::list::price_from);
                 self.context.unpriced.retain(|name| *name != provider);
                 if !self.context.priced && self.context.saved_token_cap.is_none() {
                     self.context.unpriced.push(provider);

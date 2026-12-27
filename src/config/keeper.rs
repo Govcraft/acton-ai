@@ -51,7 +51,8 @@
 //! the project-file rule judges by its value or does not know (a
 //! provider's address and key source, MCP servers, telemetry and search
 //! addresses); and a path that leaves the project's folder. What is left
-//! is theirs: a temperature, a context size, a price.
+//! is theirs: a temperature, a context size. A program may also set a
+//! price, but not a lower one while a cap in dollars counts with it.
 //!
 //! A change that carries a table is checked key by key, as if each had
 //! come alone. No caller sends a credential: a change that sets a key
@@ -809,6 +810,18 @@ impl ConfigKeeper {
             .map_err(|why| format!("The change does not fit the configuration: {why}."))?;
         if change.by != Caller::Person {
             self.stays_inside(&after, change.by)?;
+            // What is left to a program can still loosen by its value.
+            let keys: Vec<Vec<String>> = change
+                .changes
+                .iter()
+                .flat_map(|one| touched(one, &held))
+                .collect();
+            if let Some(loosens) = loosening::of(&self.text, &after, &keys) {
+                return Err(format!(
+                    "This is for a person to change, not a program. {}",
+                    loosens.means.join(" ")
+                ));
+            }
         }
         // What is held, listed and announced holds no credential, also
         // when the new value does.
@@ -1324,8 +1337,9 @@ fn measures_the_model(key: &[String]) -> bool {
 fn is_the_persons(key: &[String]) -> bool {
     use crate::config::project_config::{class_of, looser_of, Class, Looser};
 
-    // Whatever a person has to give a word for, nobody else changes.
-    if !is_section(key) && looser_of(key) != Looser::Never {
+    // Whatever a person has to give a word for, nobody else changes. A
+    // price is judged by its value: see `ConfigKeeper::check`.
+    if !is_section(key) && !matches!(looser_of(key), Looser::Never | Looser::Cheaper) {
         return true;
     }
 
@@ -2522,6 +2536,69 @@ base_url = "http://127.0.0.1:1/v1"
             entry(&listed(&keeper).await, "providers.local.pricing").shown,
             "none"
         );
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// Under a cap in dollars a lower price waits for the person's word,
+    /// and no program lowers it. A higher one is anyone's.
+    #[tokio::test]
+    async fn a_lower_price_under_a_cap_waits_for_the_persons_word() {
+        use list::SettingKind;
+
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let text = format!("{PRICED}\n[budget]\ntotal_usd = 5.0\nallow_unpriced = true\n");
+        let (keeper, file) = keeper_on(&mut runtime, folder.path(), &text).await;
+        let to = |input: f64, output: f64| {
+            SettingChange::set(
+                ["providers", "local", "pricing"],
+                SettingKind::price(input, output),
+            )
+        };
+        let by_program = |change: SettingChange| {
+            keeper.ask(ChangeSettings::for_this_run([change], Caller::Program))
+        };
+        let list = listed(&keeper).await;
+        assert!(entry(&list, "providers.local.pricing").loosens);
+        assert!(!entry(&list, "providers.plan.pricing").loosens);
+
+        let gone = SettingChange::unset(["providers", "local", "pricing"]);
+        for lower in [to(0.0, 0.0), gone] {
+            let outcome = by_program(lower).await.expect("answered");
+            let SettingsOutcome::Refused { why } = outcome else {
+                panic!("a program lowered the price: {outcome:?}");
+            };
+            assert!(why.contains("for a person to change"), "{why}");
+        }
+        let higher = by_program(to(2.0, 2.0)).await.expect("answered");
+        assert!(
+            matches!(higher, SettingsOutcome::Changed { .. }),
+            "{higher:?}"
+        );
+
+        let held = save(&keeper, [to(0.5, 2.0)]).await;
+        let SettingsOutcome::Held {
+            ticket,
+            word,
+            means,
+        } = held
+        else {
+            panic!("a lower price is held: {held:?}");
+        };
+        assert_eq!(word, "0.5/2");
+        assert!(means[0].contains("counts for less"), "{means:?}");
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), text);
+        let confirmed = keeper
+            .ask(ConfirmChange { ticket, word })
+            .await
+            .expect("answered");
+        assert!(
+            matches!(confirmed, SettingsOutcome::Changed { .. }),
+            "{confirmed:?}"
+        );
+        assert!(std::fs::read_to_string(&file)
+            .expect("read")
+            .contains("input_per_mtok = 0.5"));
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 

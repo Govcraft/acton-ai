@@ -22,6 +22,7 @@ use std::path::PathBuf;
 
 use acton_reactive::prelude::*;
 
+use super::loosening;
 use super::project_config::{is_section, looser_of, Looser};
 use super::{ActonAIConfig, NamedProviderConfig};
 use crate::safe_defaults::SANDBOX_BY_DEFAULT;
@@ -433,6 +434,17 @@ pub(crate) fn exact_dollars(amount: f64) -> String {
 pub(crate) fn price_in(value: &toml::Value) -> Option<(f64, f64)> {
     let of = |name| value.get(name).and_then(amount);
     Some((of(INPUT_PRICE)?, of(OUTPUT_PRICE)?))
+}
+
+/// A price as a person types it: input, then output.
+pub(crate) fn price_typed(input: f64, output: f64) -> String {
+    format!("{input}/{output}")
+}
+
+/// What [`price_typed`] wrote.
+pub(crate) fn price_from(typed: &str) -> Option<(f64, f64)> {
+    let (input, output) = typed.split_once('/')?;
+    Some((input.parse().ok()?, output.parse().ok()?))
 }
 
 /// A price as a list shows it.
@@ -948,6 +960,10 @@ impl Facts<'_> {
             entry.shown = "set by the program".to_string();
             entry.source = SettingSource::Host;
             entry.next = None;
+        } else {
+            // Only one that goes down under a cap in dollars.
+            entry.loosens =
+                entry.value.is_some() && loosening::capped_in_dollars(self.held, &mark.name);
         }
         entry
     }

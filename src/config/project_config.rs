@@ -112,12 +112,15 @@ pub(crate) enum Looser {
     Shrunk,
     /// An approval mode that asks less than the one before.
     Approval,
+    /// A lower price, or none where there was one, under a cap in dollars:
+    /// the same use then counts for less.
+    Cheaper,
     /// It decides where a conversation is sent. Judged by where the
     /// providers send theirs before and after, not by this key alone.
     Sent,
 }
 
-use Looser::{Any, Approval, Given, Grown, Never, Off, On, Raised, Sent, Shrunk};
+use Looser::{Any, Approval, Cheaper, Given, Grown, Never, Off, On, Raised, Sent, Shrunk};
 
 /// Every key the configuration accepts, and what the rule says about it.
 /// `*` stands for a name the file chooses. A key that is not here is held.
@@ -242,10 +245,10 @@ pub(crate) const CLASSES: &[(&str, Class, Looser)] = &[
     ("providers.*.max_tokens", Free, Never),
     ("providers.*.model", Free, Never),
     ("providers.*.presence_penalty", Free, Never),
-    ("providers.*.pricing.cache_creation_per_mtok", Free, Never),
-    ("providers.*.pricing.cache_read_per_mtok", Free, Never),
-    ("providers.*.pricing.input_per_mtok", Free, Never),
-    ("providers.*.pricing.output_per_mtok", Free, Never),
+    ("providers.*.pricing.cache_creation_per_mtok", Free, Cheaper),
+    ("providers.*.pricing.cache_read_per_mtok", Free, Cheaper),
+    ("providers.*.pricing.input_per_mtok", Free, Cheaper),
+    ("providers.*.pricing.output_per_mtok", Free, Cheaper),
     ("providers.*.prompt_caching", Free, Never),
     ("providers.*.rate_limit.requests_per_minute", Free, Never),
     ("providers.*.rate_limit.tokens_per_minute", Free, Never),
