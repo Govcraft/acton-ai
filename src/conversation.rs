@@ -726,6 +726,8 @@ pub struct Conversation {
     system_prompt_rx: watch::Receiver<Option<String>>,
     /// Whether the actor keeps its turns' tool work. Decided at build.
     keeps_tool_rounds: bool,
+    /// The tools that hand work to an agent, by name. Decided at build.
+    agent_tools: Arc<[String]>,
 }
 
 // Compile-time assertion: Conversation is Clone + Send + 'static.
@@ -750,12 +752,18 @@ impl Clone for Conversation {
             added_rx: self.added_rx.clone(),
             history_len: self.history_len.clone(),
             system_prompt_rx: self.system_prompt_rx.clone(),
+            agent_tools: Arc::clone(&self.agent_tools),
             keeps_tool_rounds: self.keeps_tool_rounds,
         }
     }
 }
 
 impl Conversation {
+    /// Whether the tool `name` of this conversation hands work to an agent.
+    pub(crate) fn hands_to_an_agent(&self, name: &str) -> bool {
+        self.agent_tools.iter().any(|tool| tool == name)
+    }
+
     /// This conversation's identity.
     ///
     /// The same ID appears on every audit entry the conversation's turns
@@ -1912,6 +1920,8 @@ impl ConversationBuilder {
         let keeps_tool_rounds = self
             .keep_tool_rounds
             .unwrap_or_else(|| self.runtime.keeps_tool_rounds());
+        let agent_tools = self.tools.iter().filter_map(SharedToolSpec::agent_tool);
+        let agent_tools = agent_tools.map(str::to_string).collect();
         let handle = actor::start(Dialogue {
             runtime: self.runtime.clone(),
             sampling: self.sampling,
@@ -1949,6 +1959,7 @@ impl ConversationBuilder {
             history_len,
             system_prompt_rx,
             keeps_tool_rounds,
+            agent_tools,
         }
     }
 
