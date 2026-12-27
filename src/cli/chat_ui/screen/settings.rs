@@ -32,6 +32,12 @@ impl Settings {
         self.panel.is_some()
     }
 
+    pub(super) fn pasted(&mut self, text: &str) {
+        if let Some(panel) = &mut self.panel {
+            panel.pasted(text);
+        }
+    }
+
     /// Whether the input box is spoken for, so that a queued message must
     /// wait.
     pub(super) fn holds_the_box(&self) -> bool {
@@ -182,6 +188,11 @@ impl Screen {
     /// whether it did.
     pub(super) fn settings_key(&mut self, key: KeyEvent) -> bool {
         if let Some(panel) = self.settings.panel.as_mut() {
+            // An Enter that came in one read with other keys is the end of
+            // a paste, and a paste chooses nothing.
+            if self.burst && key.code == KeyCode::Enter {
+                return true;
+            }
             match panel.key(key) {
                 Did::Stay => self.ask_for_models(),
                 Did::Close => {
@@ -500,6 +511,24 @@ mod tests {
             asks(&screen.take_effects())[..],
             [Ask::Withdraw(_)]
         ));
+    }
+
+    /// The setting the mark is on stays closed, whichever way the terminal
+    /// hands a paste over.
+    #[test]
+    fn pasted_text_chooses_nothing_in_the_panel() {
+        use crossterm::event::Event;
+
+        let mut screen = screen();
+        let now = Instant::now();
+        open(&mut screen);
+        screen.take_effects();
+        let before = screen.settings.panel.clone();
+        let burst = [KeyCode::Char('x'), KeyCode::Enter];
+        screen.input(&burst.map(|code| (Event::Key(press(code)), now)));
+        screen.pasted("x\n", now);
+        assert_eq!(screen.settings.panel, before);
+        assert!(asks(&screen.take_effects()).is_empty());
     }
 
     #[test]

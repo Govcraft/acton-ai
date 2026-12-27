@@ -15,6 +15,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::setup::size;
 use super::text::{truncate, width, Line, Tone};
+use crate::approval::cannot_be_seen;
 use crate::cli::settings::keeper::{
     Change, ChangeId, Changed, FileNews, FromTheFile, Outcome, Pending,
 };
@@ -457,6 +458,26 @@ impl Panel {
         })
     }
 
+    /// Text was pasted while the panel is open. In a list that is searched
+    /// by typing its first line is searched for, and elsewhere it does
+    /// nothing: a paste chooses no value.
+    pub(crate) fn pasted(&mut self, text: &str) {
+        let Some(choosing) = self.choosing.as_mut() else {
+            return;
+        };
+        let Some(find) = choosing.find.as_mut() else {
+            return;
+        };
+        let line = text.lines().map(str::trim).find(|line| !line.is_empty());
+        let seen = line.unwrap_or_default().chars();
+        // No name is as long as what can be on a clipboard.
+        find.extend(
+            seen.filter(|c| !(c.is_control() || cannot_be_seen(*c)))
+                .take(LONGEST_PASTE),
+        );
+        choosing.go(|at, _| at);
+    }
+
     /// A key was pressed while the panel is open.
     pub(crate) fn key(&mut self, key: KeyEvent) -> Did {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -765,6 +786,9 @@ impl Panel {
         rows
     }
 }
+
+/// How much of a paste is searched for.
+const LONGEST_PASTE: usize = 200;
 
 /// How far a page key moves the mark.
 const PAGE: usize = 10;
@@ -1584,6 +1608,23 @@ approval = "ask"
             panic!("the only one left is chosen");
         };
         assert_eq!(change.value, "claude/haiku");
+    }
+
+    /// A name that was copied is searched for. The line break behind it does
+    /// not choose what it found.
+    #[test]
+    fn a_pasted_name_is_searched_for() {
+        let mut panel = providers_open();
+        panel.offered(&offer("local", &["phi", "qwen"], ""));
+        panel.pasted("\n  local/\u{200b}qwen\nand more\n");
+        let text = text_of(&panel, 40);
+        assert!(text.contains("› local/qwen"), "{text}");
+        assert!(text.contains("Find  local/qwen   1 of "), "{text}");
+
+        let mut list = Panel::new(a_sheet(), None);
+        let before = list.clone();
+        list.pasted("effort");
+        assert_eq!(list, before, "nothing is searched there");
     }
 
     /// With more models than rows, the list moves and what the choice
