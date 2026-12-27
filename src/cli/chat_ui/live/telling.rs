@@ -24,7 +24,7 @@ use crate::cli::chat_records::ChatRecords;
 use crate::cli::setup;
 use crate::facade::ActonAI;
 use crate::memory::{claims_a_change_it_did_not_make, MEMORY_UNCHANGED_NOTE};
-use crate::record::TurnReceipt;
+use crate::record::{Recorded, TurnReceipt};
 use crate::session::row::RowId;
 use crate::session::sessions::Session;
 use crate::session::view::{EndedTurn, Step, View, Without};
@@ -159,7 +159,7 @@ impl Sources {
     /// What goes under a turn that ended.
     async fn over(&self, last: &EndedTurn) -> Over {
         let recorded = last.record.as_ref().and_then(|record| record.as_ref().ok());
-        let receipt = recorded.map(|recorded| receipt_of(&recorded.receipt, &recorded.file));
+        let receipt = recorded.map(receipt_of);
         let answered = last.result.as_ref().ok();
         // What the turn was made with, held against the turn before it.
         let (earlier, setups) = recorded.map_or((None, &[][..]), |recorded| {
@@ -324,7 +324,7 @@ impl Sources {
                 return Some(Receipt::unrecorded(&last.turn, why));
             }
         };
-        let receipt = receipt_of(&recorded.receipt, &recorded.file);
+        let receipt = receipt_of(recorded);
         Some(match records.kept(&last.turn).await {
             Ok(_) => receipt,
             Err(why) => receipt.not_kept(why),
@@ -332,6 +332,8 @@ impl Sources {
     }
 }
 
-fn receipt_of(receipt: &TurnReceipt, file: &std::path::Path) -> Receipt {
-    Receipt::of(receipt.clone(), Ok(file.to_path_buf()))
+fn receipt_of(recorded: &Recorded) -> Receipt {
+    let file = recorded.file.clone();
+    let file = file.ok_or_else(|| "this chat writes no records".to_string());
+    Receipt::of(recorded.receipt.clone(), file)
 }
