@@ -17,12 +17,14 @@ use crate::cli::output::{OutputMode, OutputWriter};
 use crate::cli::project::Project;
 use crate::cli::trust::{Trust, TrustArgs};
 use crate::cli::ConfigSource;
+use crate::config::redact::REDACTED;
 use crate::memory::{
     EraseFactHistory, Fact, FactAction, FactAuthor, FactChange, FactError, FactEvent, FactOrigin,
-    FactStore, ForgetFact, ListFactEvents, ListFactProjects, ListFacts, NewFact, SaveFact,
-    UpdateFact,
+    FactStore, FactStoreConfig, ForgetFact, ListFactEvents, ListFactProjects, ListFacts, NewFact,
+    SaveFact, UpdateFact,
 };
 use crate::prelude::ActorHost;
+use crate::secrets::SecretSource;
 use acton_reactive::prelude::*;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -117,7 +119,8 @@ pub async fn execute<'a>(
     config_path: impl Into<ConfigSource<'a>>,
     trust: &TrustArgs,
 ) -> Result<(), CliError> {
-    let place = config_path.into().fact_store()?;
+    let config = config_path.into();
+    let place = config.fact_store()?;
     // The project is found from the workspace, as `chat` finds it, so the
     // facts listed here are the ones a chat started here is told.
     let workspace = Trust::resolve(trust, None, false)?.workspace;
@@ -125,15 +128,74 @@ pub async fn execute<'a>(
 
     // Kept until the actors have shut down: dropping it stops them.
     let (_host, mut runtime) = ActorHost::launch().await?;
-    let done = match FactStore::start(&mut runtime, &place).await {
-        Ok(store) => run(&Desk { store, project }, &args.command, output).await,
-        Err(error) => Err(refused(&error)),
-    };
+    let done = open_and_run(&mut runtime, config, &place, project, &args.command, output).await;
     // The store is stopped whether or not the command worked, and what the
     // command said is what is reported.
     let stopped = runtime.shutdown_all().await;
     done?;
     stopped.map_err(|error| CliError::request(format!("the fact store did not stop: {error}")))
+}
+
+/// Starts the store, and does what was asked with it.
+async fn open_and_run(
+    runtime: &mut ActorRuntime,
+    config: ConfigSource<'_>,
+    place: &FactStoreConfig,
+    project: String,
+    command: &MemoryCommand,
+    output: &OutputWriter,
+) -> Result<(), CliError> {
+    let secrets = match command {
+        MemoryCommand::Add { .. } | MemoryCommand::Edit { .. } => secrets(config, runtime).await?,
+        _ => SecretSource::default(),
+    };
+    let store = FactStore::start(runtime, place, secrets)
+        .await
+        .map_err(|error| refused(&error))?;
+    run(&Desk { store, project }, command, output).await
+}
+
+/// The keys and tokens to take out of a fact before it is saved.
+///
+/// Without them a key would be saved as it was typed and told to every
+/// later chat, so settings that cannot be read stop the command.
+async fn secrets(
+    config: ConfigSource<'_>,
+    runtime: &mut ActorRuntime,
+) -> Result<SecretSource, CliError> {
+    let unread = |error: &dyn std::fmt::Display| {
+        CliError::configuration(format!(
+            "nothing was saved: your keys are taken out of a fact first, and what names them \
+             cannot be read: {error}"
+        ))
+    };
+    let (secrets, signs_in) = config.secrets().map_err(|error| unread(&error))?;
+    #[cfg(any(feature = "tls-ring", feature = "fips"))]
+    if signs_in {
+        let app = crate::cli::chatgpt_app()?;
+        let sign_in = crate::chatgpt::ChatGpt::start(runtime, app)
+            .await
+            .map_err(|error| unread(&error))?;
+        return Ok(secrets.with_sign_in(sign_in));
+    }
+    #[cfg(not(any(feature = "tls-ring", feature = "fips")))]
+    let _ = (signs_in, runtime);
+    Ok(secrets)
+}
+
+/// Tells the person that what they typed held a key, if it did.
+fn say_what_was_taken_out(
+    typed: &str,
+    saved: &Fact,
+    output: &OutputWriter,
+) -> Result<(), CliError> {
+    let marks = |text: &str| text.matches(REDACTED).count();
+    if marks(&saved.content) > marks(typed) {
+        output.status(&format!(
+            "It held a key or token of yours, which is saved as {REDACTED}."
+        ))?;
+    }
+    Ok(())
 }
 
 /// The person, at this command.
@@ -296,6 +358,7 @@ async fn add(
         OutputMode::Json => output.write_json(&saved.fact)?,
         OutputMode::Plain if saved.created => {
             output.status(&format!("Saved [{}].", saved.fact.handle()))?;
+            say_what_was_taken_out(text, &saved.fact, output)?;
         }
         OutputMode::Plain => {
             output.status(&format!(

@@ -473,7 +473,8 @@ mod tests {
     /// actors live as long as it does.
     async fn started() -> (ActorHost, ActorRuntime, ActorHandle) {
         let (host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let store = FactStore::start(&mut runtime, &FactStoreConfig::in_memory())
+        let secrets = crate::secrets::SecretSource::default();
+        let store = FactStore::start(&mut runtime, &FactStoreConfig::in_memory(), secrets)
             .await
             .expect("a store in memory opens");
         (host, runtime, store)

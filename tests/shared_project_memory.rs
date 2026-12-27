@@ -6,6 +6,7 @@ use acton_ai::memory::{
     ListFactEvents, ListFacts, NewFact, PersistenceConfig, SaveFact, UpdateFact,
 };
 use acton_ai::prelude::*;
+use acton_ai::secrets::{SecretSource, Secrets};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -69,7 +70,7 @@ async fn writer() {
     // part of it: each finds facts that nobody has moved yet.
     std::fs::write(shared.join(format!("ready-{writer}")), "").expect("a file");
     wait_for(&shared.join("go"));
-    let store = FactStore::start(&mut runtime, &place(&shared))
+    let store = FactStore::start(&mut runtime, &place(&shared), SecretSource::default())
         .await
         .expect("the store opens");
     let author = FactAuthor::person().in_app(format!("app-{writer}"));
@@ -147,7 +148,7 @@ async fn programs_that_start_and_write_at_once_lose_nothing_of_each_others() {
     }
 
     let mut runtime = ActonApp::launch_async().await;
-    let store = FactStore::start(&mut runtime, &place(dir.path()))
+    let store = FactStore::start(&mut runtime, &place(dir.path()), SecretSource::default())
         .await
         .expect("the store opens");
     let project = PROJECT.to_string();
@@ -163,5 +164,47 @@ async fn programs_that_start_and_write_at_once_lose_nothing_of_each_others() {
     let events = store.ask(ListFactEvents { project });
     let events = events.await.expect("an answer").result.expect("the lines");
     assert_eq!(events.len(), 1 + 2 * total as usize);
+    runtime.shutdown_all().await.expect("it stops");
+}
+
+#[tokio::test]
+async fn what_the_store_was_told_is_secret_is_in_no_text_and_no_tag() {
+    const KEY: &str = "made-up-key-0123456789";
+    let mut runtime = ActonApp::launch_async().await;
+    let secrets = SecretSource::from(Secrets::new([KEY]));
+    let store = FactStore::start(&mut runtime, &FactStoreConfig::in_memory(), secrets)
+        .await
+        .expect("the store opens");
+    let saved = store.ask(SaveFact {
+        fact: NewFact {
+            project: PROJECT.to_string(),
+            content: format!("Deploy with {KEY}"),
+            tags: vec!["ci".to_string(), KEY.to_string()],
+            author: FactAuthor::person(),
+        },
+        refuse_nearly_the_same: false,
+    });
+    let saved = saved.await.expect("an answer").result.expect("it is saved");
+    assert_eq!(saved.fact.content, "Deploy with [redacted]");
+    assert_eq!(saved.fact.tags, ["ci", "redacted"]);
+
+    let changed = store.ask(UpdateFact {
+        project: PROJECT.to_string(),
+        reference: saved.fact.id.to_string(),
+        change: FactChange {
+            content: Some(format!("{KEY} is for CI")),
+            tags: Some(vec![KEY.to_string()]),
+        },
+        expected_revision: None,
+        author: FactAuthor::person(),
+    });
+    changed.await.expect("an answer").result.expect("a change");
+    let events = store.ask(ListFactEvents {
+        project: PROJECT.to_string(),
+    });
+    let events = events.await.expect("an answer").result.expect("the lines");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].content.as_deref(), Some("[redacted] is for CI"));
+    assert!(!format!("{events:?}").contains(KEY));
     runtime.shutdown_all().await.expect("it stops");
 }

@@ -24,6 +24,7 @@ use crate::memory::facts::{
     self, Fact, FactAuthor, FactChange, FactError, FactEvent, NewFact, SavedFact,
 };
 use crate::memory::store::{reply_now, MemoryStore, ReplyFuture};
+use crate::secrets::{SecretSource, Secrets};
 use acton_reactive::prelude::*;
 use libsql::Connection;
 use std::future::Future;
@@ -39,6 +40,8 @@ use std::pin::Pin;
 pub struct FactStore {
     /// Set before the actor starts.
     connection: Option<Connection>,
+    /// Asked before each fact is written.
+    secrets: SecretSource,
     time: TimeSource,
 }
 
@@ -49,10 +52,14 @@ impl FactStore {
     /// ```rust,ignore
     /// // The memory this person's applications share.
     /// let place = FactStoreConfig::shared(&config, None);
-    /// let facts = FactStore::start(&mut runtime, &place).await?;
+    /// let facts = FactStore::start(&mut runtime, &place, ai.secret_source()).await?;
     /// let project = Project::of_folder(&folder)?.key();
     /// let known = facts.ask(ListFacts { project }).await?.result?;
     /// ```
+    ///
+    /// The keys and tokens `secrets` knows are taken out of every fact
+    /// before it is written, whoever saves it: facts are told to later
+    /// chats, which can use another model, and to other applications.
     ///
     /// # Errors
     ///
@@ -62,8 +69,9 @@ impl FactStore {
     pub async fn start(
         runtime: &mut ActorRuntime,
         config: &FactStoreConfig,
+        secrets: SecretSource,
     ) -> Result<ActorHandle, FactError> {
-        Self::start_with_time_source(runtime, config, TimeSource::system()).await
+        Self::start_with_time_source(runtime, config, secrets, TimeSource::system()).await
     }
 
     /// Starts the store, dating what it writes from `time`, such as a
@@ -75,11 +83,13 @@ impl FactStore {
     pub async fn start_with_time_source(
         runtime: &mut ActorRuntime,
         config: &FactStoreConfig,
+        secrets: SecretSource,
         time: TimeSource,
     ) -> Result<ActorHandle, FactError> {
         let connection = fact_file::open(config).await?;
         let mut builder = runtime.new_actor_with_name::<Self>("fact_store".to_string());
         builder.model.connection = Some(connection);
+        builder.model.secrets = secrets;
         builder.model.time = time;
         configure_fact_handlers(&mut builder);
         Ok(builder.start().await)
@@ -331,10 +341,20 @@ where
     })
 }
 
+/// Takes the secrets out of what is about to be written.
+fn clean<'a>(texts: impl IntoIterator<Item = &'a mut String>, secrets: &Secrets) {
+    for text in texts {
+        if let Some(cleaned) = secrets.taken_out_of(text) {
+            *text = cleaned;
+        }
+    }
+}
+
 /// Configures the handlers for a project's facts.
 fn configure_fact_handlers(builder: &mut ManagedActor<Idle, FactStore>) {
     builder.mutate_on::<SaveFact>(|actor, envelope| {
-        let request = envelope.message().clone();
+        let mut request = envelope.message().clone();
+        let secrets = actor.model.secrets.clone();
         let now = actor.model.time.now();
         fact_operation(
             &actor.model,
@@ -343,6 +363,8 @@ fn configure_fact_handlers(builder: &mut ManagedActor<Idle, FactStore>) {
             |result| FactSaved { result },
             move |conn| {
                 Box::pin(async move {
+                    let NewFact { content, tags, .. } = &mut request.fact;
+                    clean(tags.iter_mut().chain([content]), &secrets.now().await);
                     facts::save_fact(&conn, &request.fact, request.refuse_nearly_the_same, now)
                         .await
                 })
@@ -351,7 +373,8 @@ fn configure_fact_handlers(builder: &mut ManagedActor<Idle, FactStore>) {
     });
 
     builder.mutate_on::<UpdateFact>(|actor, envelope| {
-        let request = envelope.message().clone();
+        let mut request = envelope.message().clone();
+        let secrets = actor.model.secrets.clone();
         let now = actor.model.time.now();
         fact_operation(
             &actor.model,
@@ -360,6 +383,11 @@ fn configure_fact_handlers(builder: &mut ManagedActor<Idle, FactStore>) {
             |result| FactUpdated { result },
             move |conn| {
                 Box::pin(async move {
+                    let FactChange { content, tags } = &mut request.change;
+                    clean(
+                        tags.iter_mut().flatten().chain(content),
+                        &secrets.now().await,
+                    );
                     facts::update_fact(
                         &conn,
                         &request.project,

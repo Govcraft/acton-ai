@@ -25,15 +25,17 @@
 //!
 //! It is a value and holds no state that changes, so it is not an actor.
 //! Sign-in tokens are replaced about once an hour: ask for the secrets each
-//! time something is saved, and do not keep them.
+//! time something is saved, and do not keep them. What is kept is a
+//! [`SecretSource`], which is asked.
 //!
 //! [`ActonAI::secrets`]: crate::facade::ActonAI::secrets
 
 use crate::config::redact::REDACTED;
-use crate::config::WebSearchFileConfig;
+use crate::config::{ActonAIConfig, NamedProviderConfig, WebSearchFileConfig};
 use crate::llm::ProviderConfig;
 use crate::messages::{Content, ContentPart, Message};
 use crate::providers::ProviderLocation;
+use crate::record::writer::LiveSecrets;
 use crate::tools::builtins::SearchProvider;
 use serde_json::Value;
 use std::sync::Arc;
@@ -192,6 +194,64 @@ impl Secrets {
             cleaned.reasoning_state = None;
         }
         cleaned
+    }
+}
+
+/// Where the secrets are asked for, each time something is written down.
+///
+/// Whoever writes for longer than a moment holds this and not [`Secrets`]:
+/// the keys of a runtime stay the same, but sign-in tokens are replaced
+/// about once an hour. [`ActonAI::secret_source`] gives that of a runtime.
+/// A program that writes without one makes it from the person's
+/// configuration with [`from_config`](Self::from_config).
+///
+/// The default knows none. It is for a test, or for a program that has no
+/// keys.
+///
+/// [`ActonAI::secret_source`]: crate::facade::ActonAI::secret_source
+#[derive(Debug, Clone, Default)]
+pub struct SecretSource {
+    keys: Secrets,
+    sign_in: LiveSecrets,
+}
+
+impl SecretSource {
+    pub(crate) fn new(keys: Secrets, sign_in: LiveSecrets) -> Self {
+        Self { keys, sign_in }
+    }
+
+    /// The keys `config` names, read as a launch reads them: from the
+    /// environment, from a key file, or as written.
+    #[must_use]
+    pub fn from_config(config: &ActonAIConfig) -> Self {
+        let providers: Vec<ProviderConfig> = config
+            .providers
+            .values()
+            .map(NamedProviderConfig::to_provider_config)
+            .collect();
+        Secrets::at_launch(&providers, config.web_search.as_ref()).into()
+    }
+
+    /// The tokens of this ChatGPT sign-in too.
+    #[cfg(any(feature = "tls-ring", feature = "fips"))]
+    #[must_use]
+    pub fn with_sign_in(mut self, chatgpt: crate::chatgpt::ChatGpt) -> Self {
+        self.sign_in = LiveSecrets::from(chatgpt);
+        self
+    }
+
+    /// The secrets as they are at this moment. Sign-in tokens are read from
+    /// the disk.
+    #[must_use = "the secrets are taken out of nothing by themselves"]
+    pub async fn now(&self) -> Secrets {
+        self.keys.and(self.sign_in.now().await)
+    }
+}
+
+impl From<Secrets> for SecretSource {
+    /// These, and no others later.
+    fn from(keys: Secrets) -> Self {
+        Self::new(keys, LiveSecrets::default())
     }
 }
 
