@@ -541,7 +541,7 @@ let left = session.close(CLOSE_LIMIT).await;
 - **A tool that lets go slowly** keeps a turn from ending, for ten seconds at most. The turn stays in `view.turn`, and the tool without a result is the one it waits for.
 - **Images a provider refuses** are left out, and the turn goes on without them. `images_left_out` of the `Answer` names them. Show it. It is not saved with the chat.
 - **A stopped question** stays in the chat, also when it was stopped before it was sent. `TryAgain` puts it to the model where it stands. A question with an image that no model takes is refused as `Refusal::Image`, so that the person can change it.
-- `SessionOpened`, `TurnSaved` and `SessionClosed` are broadcast for other actors.
+- `SessionOpened`, `TurnSaved` and `SessionClosed` are broadcast for other actors, and `NoteSaved` for a saved command.
 
 From the moment a session has a conversation, only the session sends to it.
 
@@ -1340,6 +1340,7 @@ let recorded = records.ask(TurnOver::new(id, turn, ending)).await?;
 - **The provider** in `meta.provider` is the one the conversation was on. `RoundRecord::provider` is the one that served the request, and `instead_of` names the conversation's when another stood in for it.
 - **`TurnRecorded`** has the record and its `TurnReceipt`. `TurnReceipt::decisions` groups the turn's tools by whether they ran and on whose word, as a `Verdict` to put into your own words. `TurnRecorded` does not wait for the disk. **`RecordKept`** follows when the file is written, and says how many older records were removed to stay within the limit. Both also go to the actor named in `report_to`.
 - **Files** are `<folder>/<conversation>/<turn>.json`, readable by their owner only. The keys of your providers and of the search service are replaced with `[redacted]`. Any other secret that a tool returned is stored as it came.
+- **Records in memory:** `KeepConversation::in_memory()` writes nothing to disk, for a person who wants no records. `TurnRecorded` still has the record of each turn, and in a chat session `view.last_turn` has the last one, so a front end can show what the model was sent. `Recorded::file` is `None` then. `ContextAt::of(&turn, &record)` says what it sent. `ReadRecord` and `ReadContext` answer with `None` for such a turn, and it can be neither made a case nor run again: both answer `NotOnRecord`, or `StillRuns` while the turn runs.
 - **A turn that is killed** leaves its record as far as it got, with the status `running`.
 - **The limit** counts all records in the folder. The oldest go first, and never those of a conversation that this program or another one has open.
 - **`LetGo`** ends the recording of a conversation and is answered once its last record is written. Send it before you shut the runtime down.

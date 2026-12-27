@@ -146,6 +146,9 @@ pub struct KeepConversation {
     /// The approval mode of a runtime without an approval desk. With a
     /// desk, the desk is asked as each turn ends.
     pub approval: ApprovalMode,
+    /// Whether its records are written to files. See
+    /// [`in_memory`](Self::in_memory).
+    pub on_disk: bool,
 }
 
 impl KeepConversation {
@@ -160,7 +163,28 @@ impl KeepConversation {
             memory: None,
             tool_history: None,
             approval: ApprovalMode::Ask,
+            on_disk: true,
         }
+    }
+
+    /// Writes nothing to disk. Each turn's record is in its
+    /// [`TurnRecorded`], for whoever keeps that, and nowhere else. So
+    /// whatever reads a record finds none: [`ListRecords`] lists nothing,
+    /// [`ReadRecord`] and [`ReadContext`](super::ReadContext) answer with
+    /// `None`, and a turn can be neither made a [case](crate::case) nor
+    /// [run again](crate::again), which both say that it is not on record.
+    /// While its turn runs, those two say that it still runs, and
+    /// [`ReadRecord`] answers [`RecordsErrorKind::JustBegan`].
+    /// What a turn sent is shown with
+    /// [`ContextAt::of`](super::ContextAt::of), from the record you keep.
+    ///
+    /// For a conversation the person wants no records of, whose front end
+    /// still shows what a turn sent. This counts from the first request
+    /// for a conversation until it is [let go](LetGo) of.
+    #[must_use]
+    pub const fn in_memory(mut self) -> Self {
+        self.on_disk = false;
+        self
     }
 
     /// The name the conversation is saved under.
@@ -211,8 +235,9 @@ impl Request for KeepConversation {
 pub struct ConversationKept {
     /// The conversation.
     pub conversation: ConversationId,
-    /// The folder its records are in.
-    pub folder: PathBuf,
+    /// The folder its records are in. `None` when they are
+    /// [in memory](KeepConversation::in_memory).
+    pub folder: Option<PathBuf>,
     /// The setup of its last recorded turn, which the next turn's is held
     /// against. `None` when it has no record, or none that asked a model.
     pub last_setup: Option<Setup>,
@@ -400,8 +425,9 @@ pub struct Recorded {
     /// The setup of the conversation's turn before this one, when that is
     /// known. Compare it with [`TurnReceipt::setups`].
     pub earlier_setup: Option<Setup>,
-    /// The file the record is written to.
-    pub file: PathBuf,
+    /// The file the record is written to. `None` when the conversation's
+    /// records are [in memory](KeepConversation::in_memory).
+    pub file: Option<PathBuf>,
 }
 
 /// Asks to hear when the record of a turn has been written. Answered with
@@ -438,8 +464,9 @@ pub struct RecordKept {
     pub conversation: ConversationId,
     /// The turn.
     pub turn: TurnId,
-    /// The file, or why the record was not kept.
-    pub result: Result<PathBuf, RecordsError>,
+    /// The file, or why the record was not kept. Without a file its
+    /// records are [in memory](KeepConversation::in_memory).
+    pub result: Result<Option<PathBuf>, RecordsError>,
     /// How many older records were removed to stay within the limit.
     pub removed: usize,
     /// How many bytes those took.
@@ -1174,14 +1201,18 @@ impl Keeping {
                 leaving: Vec::new(),
                 deleted: false,
             });
-        kept.about = opened.about.clone();
+        let on_disk = kept.about.on_disk;
+        kept.about = KeepConversation {
+            on_disk,
+            ..opened.about.clone()
+        };
         // Marked by an earlier request already, unless that failed.
         if kept.mark.is_none() {
             kept.mark.clone_from(&opened.mark);
         }
         let answer = ConversationKept {
             conversation,
-            folder: kept.folder.clone(),
+            folder: kept.about.on_disk.then(|| kept.folder.clone()),
             last_setup: kept.last_setup.clone(),
         };
         (answer, std::mem::take(&mut kept.leaving))
@@ -1398,12 +1429,12 @@ type Actor = ManagedActor<Started, Keeping>;
 /// Marks the conversation as open and reads the setup of its last turn.
 fn open(actor: &mut Actor, about: KeepConversation, asked: OutboundEnvelope) {
     let folder = actor.model.folder_of(&about.conversation);
-    let known = actor.model.kept.contains_key(&about.conversation);
+    let looks = about.on_disk && !actor.model.kept.contains_key(&about.conversation);
     let me = actor.handle().clone();
     actor.handle().tracker().spawn(async move {
         let at = folder.clone();
         let (mark, last_setup) = off_thread(move || {
-            if known {
+            if !looks {
                 return (None, None);
             }
             (OpenMark::take(&at).map(Arc::new), last_setup(&at))
@@ -1437,7 +1468,7 @@ fn prepare(
         let secrets = runtime.ai.secrets().await.to_vec();
         let live = LiveSecrets::of(&runtime.ai);
         let files = Files {
-            record: Some(file_of(&folder, &began.turn)),
+            record: about.on_disk.then(|| file_of(&folder, &began.turn)),
             trajectory: None,
             secrets,
             live,
@@ -1464,7 +1495,9 @@ fn finish(actor: &mut Actor, over: TurnOver, ending: Ending, asked: OutboundEnve
     let Some(runtime) = actor.model.runtime.clone() else {
         return;
     };
-    let file = file_of(&actor.model.folder_of(&over.conversation), &over.turn);
+    let folder = actor.model.folder_of(&over.conversation);
+    let on_disk = ending.about.on_disk;
+    let file = on_disk.then(|| file_of(&folder, &over.turn));
     // Every conversation kept here is spared, one whose mark could not be
     // taken too.
     let spare: Vec<PathBuf> = actor
@@ -1505,7 +1538,7 @@ fn finish(actor: &mut Actor, over: TurnOver, ending: Ending, asked: OutboundEnve
             Err(error) => Err(error),
         };
         let tidied = match (&shelf, &result) {
-            (Some(shelf), Ok(_)) => shelf::tidy(shelf, spare).await,
+            (Some(shelf), Ok(Some(_))) => shelf::tidy(shelf, spare).await,
             _ => Tidied::default(),
         };
         let kept = RecordKept {
@@ -1527,7 +1560,7 @@ async fn what_it_holds(
     records: &ActorHandle,
     over: &TurnOver,
     taken: &Taken,
-    file: PathBuf,
+    file: Option<PathBuf>,
 ) -> Recorded {
     let receipt = TurnReceipt::of(&over.turn, &taken.record);
     let made = MadeWith {
