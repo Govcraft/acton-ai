@@ -53,8 +53,8 @@ mod hook;
 mod rules;
 
 pub use hook::{ApprovalDecision, ApprovalFuture, ApprovalHookFn, ToolInvocation};
-pub(crate) use rules::TurnRefusals;
 pub use rules::{name_matches, Decider, DenialReason, Refused, TurnCounts};
+pub(crate) use rules::{TurnRefusals, HOOK_REFUSED};
 
 pub(crate) use rules::evaluate_rules;
 

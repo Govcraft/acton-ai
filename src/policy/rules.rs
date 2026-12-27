@@ -107,7 +107,7 @@ impl fmt::Display for DenialReason {
                 "the person already declined this same '{tool_name}' call, and was not asked again"
             ),
             Self::Callback { reason } => {
-                write!(f, "the approval hook refused this call: {reason}")
+                write!(f, "{HOOK_REFUSED}{reason}")
             }
             Self::AuditDegraded {
                 failures,
@@ -158,6 +158,10 @@ pub enum Refused {
     /// nobody to ask.
     Other,
 }
+
+/// What stands before the reason an approval hook gives, for the model. A
+/// person who reads why a call was refused is shown the reason alone.
+pub(crate) const HOOK_REFUSED: &str = "the approval hook refused this call: ";
 
 impl From<&DenialReason> for Refused {
     fn from(reason: &DenialReason) -> Self {
