@@ -63,6 +63,11 @@ impl ChatChanges {
         }
     }
 
+    /// Stops keeping them. What is kept stays.
+    pub(super) async fn stop(self) {
+        let _ = self.kept.stop().await;
+    }
+
     /// The actor that keeps them.
     pub(super) const fn handle(&self) -> &ActorHandle {
         &self.kept

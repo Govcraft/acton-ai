@@ -14,16 +14,20 @@ use crate::cli::chat_session::{self, SessionChoice};
 use crate::cli::error::CliError;
 use crate::cli::project::Project;
 use crate::cli::runtime::CliRuntime;
-use crate::cli::settings::keeper::{self, Reach};
+use crate::cli::settings::keeper::{self, OnTo, Reach};
 use crate::cli::settings::{self, Flags, Launch, Ready, Relist, Running, Sheet, Source};
 use crate::cli::trust::Trust;
 use crate::cli::typed::ChatTyped;
 use crate::config::conversation::{ConversationSettings, OpensOn};
+use crate::config::keeper::EndForThisRun;
 use crate::config::tool::StartedSettingsTool;
-use crate::config::CliFileConfig;
+use crate::config::{ApprovalMode, CliFileConfig};
 use crate::conversation::{Conversation, DEFAULT_SYSTEM_PROMPT};
+use crate::facade::ActonAI;
+use crate::llm::SamplingParams;
 use crate::memory::facts::window_holds_memory;
-use crate::memory::{MemoryTold, MemoryTools, ProjectMemoryConfig};
+use crate::memory::{MemoryTold, MemoryTools, ProjectMemoryConfig, ReleaseSession};
+use crate::providers::ProviderInfo;
 use crate::record::MemoryUse;
 use crate::session::open::OpenedChat;
 use crate::session::row::Row;
@@ -40,6 +44,8 @@ pub(super) struct Making<'a> {
     pub(super) defaults: &'a CliFileConfig,
     /// `--provider`.
     pub(super) provider_override: Option<&'a str>,
+    /// How a chat is sent.
+    pub(super) going: Going,
     /// What else the command line asked for.
     pub(super) flags: AskedFor,
     /// What `/settings` lists. `None` with nobody at the terminal.
@@ -83,12 +89,167 @@ pub(super) struct Open {
     pub(super) memory_note: Option<String>,
 }
 
+impl Open {
+    /// Stops what was made for this chat alone. The session it was open as
+    /// is closed already, and with it went its claim and its settings tool.
+    pub(super) async fn let_go(self) {
+        if let Some((memory, _)) = self.memory {
+            let _ = memory.stop().await;
+        }
+        if let Some(changes) = self.changes {
+            changes.stop().await;
+        }
+    }
+}
+
 /// The project's facts for one conversation: the actor that answers for
 /// them, and what the model is told of them.
 pub(super) type Memory = (ActorHandle, MemoryTold);
 
+/// How the chats of this command are sent, whichever is open.
+#[derive(Debug, Clone)]
+pub(crate) struct Going {
+    pub(crate) ai: ActonAI,
+    /// `--provider`.
+    pub(crate) provider_override: Option<String>,
+    /// How the command line says the model is sampled.
+    pub(crate) sampling: SamplingParams,
+}
+
+/// What the configuration offers a chat that is opened now.
+pub(crate) struct Standing {
+    /// The provider that answers in a chat with none of its own. A default
+    /// that was saved while the program ran counts from the next chat.
+    pub(crate) default: String,
+    /// The runtime's providers, with that one marked.
+    pub(crate) providers: Vec<ProviderInfo>,
+}
+
+/// What a chat takes over from the one before it in this command.
+#[derive(Clone)]
+pub(super) struct Before {
+    /// Who keeps the settings.
+    pub(super) keeper: Option<ActorHandle>,
+    /// Who keeps the records.
+    pub(super) recorded_by: Option<ActorHandle>,
+}
+
+impl Going {
+    /// What a chat that is opened now finds.
+    pub(crate) async fn standing(&self) -> Standing {
+        let mut providers = self.ai.providers();
+        let mut default = self.ai.default_provider_name().to_string();
+        if self.provider_override.is_none() {
+            let settings = self.ai.settings().await.ok();
+            let saved = settings
+                .as_ref()
+                .and_then(|held| held.get("default_provider"));
+            let saved = saved.map(|name| name.trim_matches('"'));
+            if let Some(saved) = saved.filter(|name| providers.iter().any(|one| one.name == *name))
+            {
+                default = saved.to_string();
+            }
+        }
+        for provider in &mut providers {
+            provider.is_default = provider.name == default;
+        }
+        Standing { default, providers }
+    }
+
+    /// The settings of `opened`, under this command's flags.
+    pub(crate) fn own(&self, opened: &OpenedChat) -> ConversationSettings {
+        let remembered = opened.settings.clone();
+        remembered.asked_for(self.provider_override.clone(), self.sampling.clone())
+    }
+
+    /// Settles which provider the chat goes on with, and with what.
+    ///
+    /// `agreed` says that the person knows where the chat goes from here.
+    ///
+    /// # Errors
+    ///
+    /// When the chat would leave the person's machines and nobody agreed to
+    /// it, and when its provider does not take what the chat is sent with.
+    pub(crate) fn settle(
+        &self,
+        opened: &OpenedChat,
+        standing: &Standing,
+        agreed: bool,
+    ) -> Result<Settled, CliError> {
+        // What the session remembers of the settings changed in it comes under
+        // this command's flags and over the configuration.
+        let remembered = opened.settings.clone();
+        let mut own = self.own(opened);
+        let sampling = own.sampling();
+        // A session that was moved to another provider reopens on it, unless
+        // this command names one. A provider the configuration no longer has
+        // cannot answer, and the chat says so.
+        let opens_on = own.opens_on(&standing.providers);
+        let default = standing.default.as_str();
+        let moved_note = match &opens_on {
+            // The conversation stayed on this machine or the person's own
+            // network, and the provider that would answer now is elsewhere.
+            // Nothing is sent there on the strength of a default.
+            OpensOn::AskFirst { gone, .. } if agreed => {
+                // They agreed to the provider that would answer now.
+                own = remembered
+                    .clone()
+                    .asked_for(Some(default.to_string()), self.sampling.clone());
+                let gone = gone_provider(gone, &standing.providers);
+                Some(format!(
+                    "This session was on {gone}. It is on '{default}' now."
+                ))
+            }
+            OpensOn::AskFirst { gone, host } => {
+                let program = crate::cli::program_name();
+                let gone = gone_provider(gone, &standing.providers);
+                return Err(CliError::configuration(format!(
+                    "session '{}' was on {gone}. The default provider, '{default}', would send this conversation to \
+                     {host}, and until now it stayed on this machine or your own network. Nothing \
+                     was sent. Name the provider to use: `{program} chat --session {} --provider \
+                     NAME`. `/model NAME` in the chat then keeps the session there.",
+                    opened.session.name, opened.session.name
+                )));
+            }
+            OpensOn::DefaultInstead { gone } => Some(format!(
+                "This session was on {}. It is on '{default}' now.",
+                gone_provider(gone, &standing.providers)
+            )),
+            _ => None,
+        };
+        let own_provider = match opens_on {
+            OpensOn::Chosen(name) if self.provider_override.is_none() => Some(name),
+            _ => None,
+        };
+        // A chat that reopens on a provider other than the configuration's
+        // says which, so that nobody takes one model's answers for another's.
+        let moved_note = moved_note.or_else(|| {
+            let own = own_provider.as_deref().filter(|own| *own != default)?;
+            let model = self.ai.provider_model(own);
+            let model = model.unwrap_or_else(|| own.to_string());
+            Some(format!(
+                "This session is on '{own}' ({model}), where /model put it. Your configuration's \
+                 default is '{default}'."
+            ))
+        });
+        let provider = own_provider.unwrap_or_else(|| default.to_string());
+        // The runtime goes on sending to the default it started with, so a
+        // chat on a newer one has to say so.
+        if own.provider().is_none() && default != self.ai.default_provider_name() {
+            own = own.asked_for(Some(default.to_string()), self.sampling.clone());
+        }
+        self.ai.check_sampling(&provider, &sampling)?;
+        Ok(Settled {
+            remembered,
+            own,
+            provider,
+            moved_note,
+        })
+    }
+}
+
 /// What a chat is sent with, settled before anything is made for it.
-struct Settled {
+pub(crate) struct Settled {
     /// What the session remembers.
     remembered: ConversationSettings,
     /// The same, under this command's flags.
@@ -101,12 +262,26 @@ impl Making<'_> {
     /// Makes what `opened` needs to go on. `source` is where the session's
     /// name came from, for `/settings`.
     ///
+    /// `before` is what goes on from the chat before this one, when the
+    /// person changed to it from there. They have agreed to where it goes
+    /// then.
+    ///
     /// # Errors
     ///
     /// When nobody can say that the chat may be sent to the provider it
     /// would go on with, and when a part of it cannot be made.
-    pub(super) async fn open(&self, opened: OpenedChat, source: Source) -> Result<Open, CliError> {
-        let settled = self.settle(&opened)?;
+    pub(super) async fn open(
+        &self,
+        opened: OpenedChat,
+        source: Source,
+        before: Option<Before>,
+    ) -> Result<Open, CliError> {
+        let standing = self.going.standing().await;
+        let settled = self.going.settle(&opened, &standing, before.is_some())?;
+        let (keeper, recorded_by) = match before {
+            Some(before) => (before.keeper, before.recorded_by),
+            None => (None, None),
+        };
         let session = opened.session.name.as_str();
         tracing::info!(
             session,
@@ -117,30 +292,47 @@ impl Making<'_> {
             "chat session resolved",
         );
         let system = self.system(&opened);
+        // Read first: with nothing made yet, there is nothing to undo when
+        // it fails.
+        let rows = if self.listed.is_some() {
+            chat_session::rows(&opened, self.store).await?
+        } else {
+            Default::default()
+        };
         // What earlier chats saved about this project. Like the AGENTS.md
         // files, the facts are read fresh each time and never stored with
         // the session, so one that is corrected or forgotten is gone from
         // the next start.
         let memory = self.memory(session, &settled.provider).await?;
         let memory_note = self.memory_note(memory.as_ref(), &settled.provider);
-        let (keeper, sheet) = self.keeper(session, source, &settled).await?;
-        let (conv, settings_tool) = self
-            .conversation(
-                &opened,
-                &system,
-                &settled.own,
-                memory.as_ref(),
-                sheet.as_ref(),
-            )
-            .await?;
+        let made = async {
+            let (keeper, sheet) = match keeper {
+                Some(keeper) => self.on_to(keeper, session, source, &settled).await?,
+                None => self.keeper(session, source, &settled).await?,
+            };
+            let (memory, sheet_now) = (memory.as_ref(), sheet.as_ref());
+            let (conv, settings_tool) = self
+                .conversation(&opened, &system, &settled.own, memory, sheet_now)
+                .await?;
+            Ok::<_, CliError>((keeper, sheet, conv, settings_tool))
+        };
+        let (keeper, sheet, conv, settings_tool) = match made.await {
+            Ok(made) => made,
+            Err(error) => {
+                if let Some((memory, _)) = memory {
+                    let _ = memory.stop().await;
+                }
+                return Err(error);
+            }
+        };
         let changes = ChatChanges::start(self.rt, self.defaults, self.store, conv.id()).await;
-        let records = self.recorded(session, &conv, memory.as_ref(), None).await;
-        let (rows, typed) = if self.listed.is_some() {
-            let rows = chat_session::rows(&opened, self.store).await?;
-            let typed = ChatTyped::open(self.rt, conv.id(), session, None).await;
-            (rows, typed)
+        let records = self
+            .recorded(session, &conv, memory.as_ref(), recorded_by)
+            .await;
+        let typed = if self.listed.is_some() {
+            ChatTyped::open(self.rt, conv.id(), session, None).await
         } else {
-            Default::default()
+            None
         };
         Ok(Open {
             opened,
@@ -159,6 +351,39 @@ impl Making<'_> {
             moved_note: settled.moved_note,
             memory_note,
         })
+    }
+
+    /// Makes what `chat` needs, which the person changed to from the chat
+    /// `left`. That one is closed. When it cannot be done they are put back
+    /// into it, with the reason.
+    ///
+    /// Returns the chat they are in, how it came to be, and that reason.
+    ///
+    /// # Errors
+    ///
+    /// When neither can be opened.
+    pub(super) async fn change_to(
+        &self,
+        chat: OpenedChat,
+        left: &str,
+        before: Before,
+    ) -> Result<(Open, &'static str, Option<String>), CliError> {
+        let source = || Source::Because("you changed to it".to_string());
+        let origin = if chat.created { "created" } else { "resumed" };
+        let name = chat.session.name.clone();
+        let error = match self.open(chat, source(), Some(before.clone())).await {
+            Ok(open) => return Ok((open, origin, None)),
+            Err(error) => error,
+        };
+        let why = format!("You are still in '{left}'. '{name}' was not opened: {error}");
+        let _ = self.store.ask(ReleaseSession { name }).await;
+        let choice = SessionChoice::Named {
+            name: left.to_string(),
+            create_if_missing: false,
+        };
+        let back = chat_session::open(self.store, &choice, self.project, "").await?;
+        let open = self.open(back, source(), Some(before)).await?;
+        Ok((open, "resumed", Some(why)))
     }
 
     /// Opens the session again after it went back, with what the chat had
@@ -215,69 +440,6 @@ impl Making<'_> {
         };
         open.typed = ChatTyped::open(self.rt, id, &session, Some(&went_on_from)).await;
         Ok(())
-    }
-
-    /// Settles which provider the chat goes on with, and with what.
-    fn settle(&self, opened: &OpenedChat) -> Result<Settled, CliError> {
-        // What the session remembers of the settings changed in it comes under
-        // this command's flags and over the configuration.
-        let remembered = opened.settings.clone();
-        let own = remembered.clone().asked_for(
-            self.provider_override.map(str::to_string),
-            self.args.sampling.params(self.args.extra_body.as_ref()),
-        );
-        let sampling = own.sampling();
-        // A session that was moved to another provider reopens on it, unless
-        // this command names one. A provider the configuration no longer has
-        // cannot answer, and the chat says so.
-        let opens_on = own.opens_on(&self.rt.ai.providers());
-        let default = self.rt.ai.default_provider_name();
-        let moved_note = match &opens_on {
-            // The conversation stayed on this machine or the person's own
-            // network, and the provider that would answer now is elsewhere.
-            // Nothing is sent there on the strength of a default.
-            OpensOn::AskFirst { gone, host } => {
-                let program = crate::cli::program_name();
-                let gone = gone_provider(gone, &self.rt.ai.providers());
-                return Err(CliError::configuration(format!(
-                    "session '{}' was on {gone}. The default provider, '{default}', would send this conversation to \
-                     {host}, and until now it stayed on this machine or your own network. Nothing \
-                     was sent. Name the provider to use: `{program} chat --session {} --provider \
-                     NAME`. `/model NAME` in the chat then keeps the session there.",
-                    opened.session.name, opened.session.name
-                )));
-            }
-            OpensOn::DefaultInstead { gone } => Some(format!(
-                "This session was on {}. It is on '{default}' now.",
-                gone_provider(gone, &self.rt.ai.providers())
-            )),
-            _ => None,
-        };
-        let own_provider = match opens_on {
-            OpensOn::Chosen(name) if self.provider_override.is_none() => Some(name),
-            _ => None,
-        };
-        // A chat that reopens on a provider other than the configuration's
-        // says which, so that nobody takes one model's answers for another's.
-        let moved_note = moved_note.or_else(|| {
-            let own = own_provider.as_deref().filter(|own| *own != default)?;
-            let model = self.rt.ai.provider_model(own);
-            let model = model.unwrap_or_else(|| own.to_string());
-            Some(format!(
-                "This session is on '{own}' ({model}), where /model put it. Your configuration's \
-                 default is '{default}'."
-            ))
-        });
-        let provider = own_provider
-            .clone()
-            .unwrap_or_else(|| self.rt.ai.default_provider_name().to_string());
-        self.rt.ai.check_sampling(&provider, &sampling)?;
-        Ok(Settled {
-            remembered,
-            own,
-            provider,
-            moved_note,
-        })
     }
 
     /// What the model is told in this chat, without what the session adds.
@@ -416,6 +578,48 @@ impl Making<'_> {
         Ok((Some(keeper), Some(sheet)))
     }
 
+    /// The settings go on to another chat. A way of approving calls that was
+    /// kept to the chat before it ends here.
+    async fn on_to(
+        &self,
+        keeper: ActorHandle,
+        session: &str,
+        source: Source,
+        settled: &Settled,
+    ) -> Result<(Option<ActorHandle>, Option<Sheet>), CliError> {
+        let approval = self.approval_again().await?;
+        let on_to = OnTo {
+            session: session.to_string(),
+            source,
+            remembered: settled.remembered.clone(),
+            own: settled.own.clone(),
+            provider: settled.provider.clone(),
+            by_flag: self.provider_override.is_some(),
+            approval,
+        };
+        let sheet = keeper.ask(on_to).await.map_err(|error| {
+            CliError::configuration(format!("the settings could not be listed: {error}"))
+        })?;
+        Ok((Some(keeper), Some(sheet)))
+    }
+
+    /// Ends a mode of approving calls that was set for one chat, and says
+    /// which holds now.
+    async fn approval_again(&self) -> Result<ApprovalMode, CliError> {
+        let key = vec!["cli".to_string(), "approval".to_string()];
+        let config = self.rt.ai.config_keeper();
+        // A chat must not go on with what was loosened for another one.
+        config.ask(EndForThisRun { key }).await.map_err(|error| {
+            CliError::configuration(format!(
+                "how calls are approved could not be set back: {error}"
+            ))
+        })?;
+        Ok(match self.rt.approvals() {
+            Some(desk) => desk.mode().await.unwrap_or(self.trust.approval),
+            None => self.trust.approval,
+        })
+    }
+
     /// What there is to say of the project's memory in a chat with
     /// `provider`.
     fn memory_note(&self, memory: Option<&Memory>, provider: &str) -> Option<String> {
@@ -501,7 +705,12 @@ impl Making<'_> {
         };
         let conv = conv.build().await;
         if let Some(own) = self.own_provider(settings) {
-            conv.set_provider(own).await?;
+            if let Err(error) = conv.set_provider(own).await {
+                if let Some(tool) = settings_tool {
+                    tool.stop().await;
+                }
+                return Err(error.into());
+            }
         }
         Ok((conv, settings_tool))
     }

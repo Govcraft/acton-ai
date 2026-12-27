@@ -40,12 +40,14 @@ use super::viewer::{AllOf, Did, Kept, Viewer};
 use super::{back_view, question, settings_view, slash, tool_render, tool_view};
 
 mod back;
+mod chats;
 mod drops;
 mod files;
 mod reopened;
 mod seen;
 mod settings;
 
+pub(crate) use chats::ForChats;
 pub(crate) use files::FILES_SHOWN;
 use files::{is_typing, FileList};
 pub(crate) use seen::{went_without, Happened, Latest, Over};
@@ -190,6 +192,8 @@ pub(crate) enum Effect {
     GoBack(back_view::Wanted),
     /// They want the last going back on files undone, which is this.
     UndoGoingBack(TurnId),
+    /// They want another chat.
+    Chats(ForChats),
     /// Something for whoever lists the project's files.
     Files(Looking),
     /// A paste for them to read: it may be a picture that was dropped.
@@ -491,6 +495,8 @@ pub(crate) struct Screen {
     settings: settings::Settings,
     /// `/back`: the panel, and whether the chat goes back.
     back: back::Back,
+    /// `/sessions` and `/new`: the change to another chat.
+    chats: chats::Chats,
     /// How many calls of this turn the person said yes to when asked.
     approved: usize,
     /// What the turn's record adds to the line under it.
@@ -561,6 +567,7 @@ impl Screen {
             own_turn: None,
             settings: settings::Settings::default(),
             back: back::Back::default(),
+            chats: chats::Chats::default(),
             approved: 0,
             brief: None,
             failure: Vec::new(),
@@ -1602,6 +1609,7 @@ impl Screen {
             self.ask_about_paste(&before, at);
         } else if self.asking.is_empty() && self.viewer.is_none() {
             self.settings.pasted(text);
+            self.chats.pasted(text);
         }
     }
 
@@ -1611,6 +1619,7 @@ impl Screen {
             && self.viewer.is_none()
             && !self.settings.panel_is_open()
             && !self.back.holds_the_box()
+            && !self.chats.holds_the_box()
     }
 
     /// A key was pressed. `at` is when it was read from the terminal.
@@ -1723,7 +1732,7 @@ impl Screen {
             return;
         }
 
-        if self.settings_key(key) || self.back_key(key, at) {
+        if self.settings_key(key) || self.back_key(key, at) || self.chats_key(key) {
             return;
         }
         if key.code != KeyCode::Esc {
@@ -2027,6 +2036,11 @@ impl Screen {
             }
             return;
         };
+        // Not remembered: a person who comes back gets with the first ↑ what
+        // they had left waiting here.
+        if self.asks_for_another_chat(&text) {
+            return;
+        }
         self.effects.push(Effect::Remember(text.clone()));
         self.entered.push_back((text.clone(), at));
         self.effects.push(Effect::Submit(text));
@@ -2449,6 +2463,8 @@ impl Screen {
         let spare = self.height.saturating_sub(rows.len() + 5);
         rows.extend(self.settings.panel_rows(room, spare));
         rows.extend(self.back.panel_rows(room, spare));
+        let open = &self.facts.session;
+        rows.extend(self.chats.panel_rows(open, room, spare));
 
         // The box takes the colour of the mark while it holds a command.
         let rule = if self.writing_command() {
@@ -2496,7 +2512,8 @@ impl Screen {
             rows,
             caret: ((self.asking.is_empty() || self.is_saying())
                 && !self.settings.panel_is_open()
-                && !self.back.holds_the_box())
+                && !self.back.holds_the_box()
+                && !self.chats.holds_the_box())
             .then_some(caret),
         }
     }
@@ -2508,6 +2525,11 @@ impl Screen {
             return (vec![row], (0, 2));
         }
         if let Some(row) = self.back.box_row(inner) {
+            return (vec![row], (0, 2));
+        }
+        // A question about a call takes the keys, whatever is open under it.
+        let row = self.chats.box_row(inner);
+        if let Some(row) = row.filter(|_| self.asking.is_empty()) {
             return (vec![row], (0, 2));
         }
         if self.composer.is_empty() {
@@ -2605,6 +2627,9 @@ impl Screen {
     }
 
     fn status_row(&self, room: usize, now: Instant) -> Line {
+        if let Some(row) = self.chats.status_row(self.spin) {
+            return row;
+        }
         if let Some(command) = &self.command {
             return self.command_status(command, room, now);
         }

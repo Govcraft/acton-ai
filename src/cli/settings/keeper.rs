@@ -339,6 +339,28 @@ pub(crate) struct AttachChat {
     pub(crate) chat: OpenChat,
 }
 
+/// The person changed to another chat, which is about to be opened. The list
+/// is that chat's from here on, and what was kept to the one before it is
+/// over. Answered with the list.
+#[acton_message]
+pub(crate) struct OnTo {
+    /// The session's name, and where that came from.
+    pub(crate) session: String,
+    pub(crate) source: Source,
+    /// What the session remembers, and that under this command's flags.
+    pub(crate) remembered: ConversationSettings,
+    pub(crate) own: ConversationSettings,
+    /// The provider the chat is on, and whether this command named it.
+    pub(crate) provider: String,
+    pub(crate) by_flag: bool,
+    /// How calls are approved from here on.
+    pub(crate) approval: ApprovalMode,
+}
+
+impl Request for OnTo {
+    type Response = Sheet;
+}
+
 /// What a step decided to do outside the keeper's own state.
 #[derive(Debug, Default)]
 struct Step {
@@ -946,6 +968,74 @@ impl Keeper {
         sheet.context.started_with = fresh.context.started_with;
     }
 
+    /// The list is another chat's. What was saved while the one before it
+    /// was open, and what still waits for the next start, stays on it.
+    fn on_to(&mut self, to: &OnTo) {
+        // Nobody is left to answer these, and they were for the other chat.
+        self.waiting = None;
+        self.remembering = None;
+        self.before = None;
+        self.adding = None;
+        self.reach.chat = None;
+        self.reach.own.clone_from(&to.own);
+        let (Some(sheet), Some(relist)) = (self.sheet.as_mut(), self.reach.relist.as_mut()) else {
+            return;
+        };
+        relist.running.session.clone_from(&to.session);
+        relist.running.session_source.clone_from(&to.source);
+        relist.running.remembered.clone_from(&to.remembered);
+        relist.running.approval = to.approval;
+        let fresh = match relist.sheet(&to.provider) {
+            Ok(fresh) => fresh,
+            Err(error) => {
+                tracing::warn!(
+                    "the settings could not be listed for {}: {error}",
+                    to.session
+                );
+                return;
+            }
+        };
+        let moved = sheet.context.provider != to.provider;
+        for mut new in fresh.entries {
+            let Some(old) = sheet.entries.iter_mut().find(|old| old.id == new.id) else {
+                continue;
+            };
+            let kept = matches!(
+                old.source,
+                Source::ThisSession | Source::ThisChat | Source::Flag(_)
+            );
+            let takes = match new.id {
+                Id::Provider => {
+                    new.value = Some(to.provider.clone());
+                    new.shown.clone_from(&to.provider);
+                    new.source = if to.by_flag {
+                        Source::Flag("--provider")
+                    } else if to.remembered.kept_provider() == Some(to.provider.as_str()) {
+                        Source::ThisSession
+                    } else {
+                        Source::File
+                    };
+                    true
+                }
+                Id::Session => true,
+                Id::Model | Id::AnswerLimit | Id::ApiKey | Id::Window | Id::Summaries => moved,
+                Id::Price | Id::ProviderCap | Id::TokenCap => moved,
+                // The file's own may have been saved since the start, which
+                // the row knows and the fresh one does not.
+                Id::Effort | Id::Temperature => moved || kept || new.source == Source::ThisSession,
+                Id::Approval => old.source == Source::ThisChat,
+                _ => false,
+            };
+            if takes {
+                new.next = old.next.take();
+                *old = new;
+            }
+        }
+        sheet.learn(&fresh.context);
+        sheet.context.provider = fresh.context.provider;
+        sheet.context.started_with = fresh.context.started_with;
+    }
+
     /// The open chat took a choice. The change was made either way: one
     /// that could not be kept says so.
     ///
@@ -1249,6 +1339,16 @@ pub(crate) async fn start(runtime: &mut ActorRuntime, sheet: Sheet, reach: Reach
     // Looked at through a mutating handler, so the answer includes every
     // change sent before it.
     keeper.mutate_on::<Look>(|actor, ctx| {
+        let sheet = actor.model.sheet.clone();
+        let reply = ctx.reply_envelope();
+        Reply::pending(async move {
+            if let Some(sheet) = sheet {
+                reply.send(sheet).await;
+            }
+        })
+    });
+    keeper.mutate_on::<OnTo>(|actor, ctx| {
+        actor.model.on_to(ctx.message());
         let sheet = actor.model.sheet.clone();
         let reply = ctx.reply_envelope();
         Reply::pending(async move {

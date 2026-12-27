@@ -160,7 +160,7 @@ impl Screen {
     /// Whether the input box is `/settings`' own, so that what waits must
     /// not go.
     pub(crate) fn holds_the_box(&self) -> bool {
-        self.settings.holds_the_box() || self.back.holds_the_box()
+        self.settings.holds_the_box() || self.back.holds_the_box() || self.chats.holds_the_box()
     }
 
     /// The chat has what the person entered first of what it did not have.
@@ -211,6 +211,7 @@ impl Screen {
         did: &mut Vec<Happened>,
     ) -> bool {
         let Latest { view, said, over } = latest;
+        self.chats.seen(view);
         self.seen_errand_over(view, did);
         if !self.seen_command_over(view, now) {
             return false;

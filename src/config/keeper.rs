@@ -502,6 +502,8 @@ pub(crate) struct ConfigKeeper {
     writing: Option<Writing>,
     /// The keys changed for this run and not saved.
     this_run: BTreeSet<Vec<String>>,
+    /// What each of them was before the first such change.
+    before_this_run: BTreeMap<Vec<String>, Option<toml::Value>>,
     /// The keys the program started the runtime with at another value
     /// than the file's: a flag, an override, a section it took out.
     by_program: BTreeSet<Vec<String>>,
@@ -638,6 +640,27 @@ struct Waiting {
     confirmed: Option<Judged>,
     /// The value the setting must still have when its turn comes.
     still: Option<Option<toml::Value>>,
+    /// Whether it ends an earlier change for this run. What the setting
+    /// goes back to is looked up when its turn comes.
+    ends: bool,
+}
+
+/// Ends the change that was made to a setting for this run, for a front
+/// end that kept it to one chat and goes on with another. The setting is
+/// again what it was before, or what the file was edited to since when
+/// that does not loosen it further.
+///
+/// It takes no value, so nothing new can come in this way, and it asks for
+/// no word: what it goes back to was in force in this run already.
+/// Answered with [`SettingsOutcome::Changed`], also where there was no such
+/// change.
+#[acton_message]
+pub(crate) struct EndForThisRun {
+    pub(crate) key: Vec<String>,
+}
+
+impl Request for EndForThisRun {
+    type Response = SettingsOutcome;
 }
 
 /// Changes one setting, but only from the value a person was shown.
@@ -805,6 +828,7 @@ impl ConfigKeeper {
                 asker: ctx.reply_envelope(),
                 confirmed: None,
                 still: None,
+                ends: false,
             });
             take_next(actor)
         });
@@ -819,6 +843,19 @@ impl ConfigKeeper {
                 asker: ctx.reply_envelope(),
                 confirmed: None,
                 still: Some(asked.was),
+                ends: false,
+            });
+            take_next(actor)
+        });
+        keeper.mutate_on::<EndForThisRun>(|actor, ctx| {
+            let key = ctx.message().key.clone();
+            let change = SettingChange { key, value: None };
+            actor.model.waiting.push_back(Waiting {
+                change: ChangeSettings::for_this_run([change], Caller::Program),
+                asker: ctx.reply_envelope(),
+                confirmed: None,
+                still: None,
+                ends: true,
             });
             take_next(actor)
         });
@@ -839,6 +876,7 @@ impl ConfigKeeper {
                         asker: reply,
                         confirmed: Some(held.judged),
                         still: None,
+                        ends: false,
                     });
                     take_next(actor)
                 }
@@ -1038,6 +1076,7 @@ impl ConfigKeeper {
             if is_so {
                 // Saved elsewhere at the value this run has already.
                 self.this_run.retain(|one| !one.starts_with(&key));
+                self.before_this_run.retain(|one, _| !one.starts_with(&key));
                 continue;
             }
             if own(&self.this_run) || !self.follows(&key) {
@@ -1493,12 +1532,18 @@ impl ConfigKeeper {
         // is the run's own until it is saved or the run ends.
         for key in &touched {
             match change.keep {
-                KeepSetting::ThisRun => self.this_run.insert(key.clone()),
+                KeepSetting::ThisRun => {
+                    if self.this_run.insert(key.clone()) {
+                        let was = list::lookup(&before, key).cloned();
+                        self.before_this_run.insert(key.clone(), was);
+                    }
+                }
                 KeepSetting::Saved => {
                     self.by_program.remove(key);
-                    self.this_run.remove(key)
+                    self.this_run.remove(key);
+                    self.before_this_run.remove(key);
                 }
-            };
+            }
         }
         let mut keys: Vec<String> = touched.iter().map(|key| key.join(".")).collect();
         keys.sort_unstable();
@@ -1528,6 +1573,41 @@ impl ConfigKeeper {
             // An edit says itself what waits after it.
             settled: (change.by != Caller::File).then(|| self.settle()).flatten(),
         }
+    }
+
+    /// Makes the setting that `change` names what it was before it was
+    /// changed for this run. `None` when it was not.
+    fn end_for_this_run(&mut self, mut change: ChangeSettings) -> Option<Announced> {
+        let one = change.changes.first_mut()?;
+        let key = one.key.clone();
+        one.value = self.before_this_run.get(&key)?.clone();
+        let with = |text: &str, one: &SettingChange| {
+            let after = config_file::edited(text, &one.edits()).ok()?;
+            scrubbed(&after).ok()
+        };
+        let mut after = with(&self.text, one)?;
+        // An edit to the file waited for as long as the change stood.
+        let by_program = self.by_program.iter().any(|own| own.starts_with(&key));
+        if let Some(following) = self.following.as_ref().filter(|_| !by_program) {
+            let file: toml::Table = following.known.parse().unwrap_or_default();
+            let value = list::lookup(&file, &key).cloned();
+            let filed = SettingChange {
+                key: key.clone(),
+                value,
+            };
+            let loosens = |then: &str| {
+                let keys = [key.clone()];
+                loosening::of(&after, then, &keys, &self.capped_by_program).is_some()
+            };
+            if let Some(then) = with(&after, &filed).filter(|then| !loosens(then)) {
+                *one = filed;
+                after = then;
+            }
+        }
+        let announced = self.apply(&change, after);
+        self.this_run.remove(&key);
+        self.before_this_run.remove(&key);
+        Some(announced)
     }
 
     /// Lets go of what waited from an edit to the file and is in force by
@@ -2031,10 +2111,23 @@ fn take_next(actor: &mut ManagedActor<Started, ConfigKeeper>) -> Doing {
             asker,
             confirmed,
             still,
+            ends,
         }) = actor.model.waiting.pop_front()
         else {
             break;
         };
+        if ends {
+            let announced = actor.model.end_for_this_run(change);
+            done.push(match announced {
+                Some(announced) => made(actor, asker, None, announced),
+                None => {
+                    let revision = actor.model.revision;
+                    let note = None;
+                    answer(asker, SettingsOutcome::Changed { revision, note })
+                }
+            });
+            continue;
+        }
         if still.is_some_and(|was| !actor.model.is_still(&change, was.as_ref())) {
             let why = OUT_OF_DATE.to_string();
             done.push(answer(asker, SettingsOutcome::Refused { why }));
@@ -4124,6 +4217,45 @@ plan = 1000
         let settings = keeper.ask(ReadSettings).await.expect("answered");
         assert_eq!(settings.get("providers.local.top_p"), None);
         assert_eq!(settings.revision, 2);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// A mode for one chat ends with it, whichever way it went, and nobody
+    /// is asked for a word: it was in force before.
+    #[tokio::test]
+    async fn a_change_for_this_run_ends_at_what_was_before_it() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let key = || vec!["cli".to_string(), "approval".to_string()];
+        let auto = format!("{COMMENTED}\n[cli]\napproval = \"auto\"\n");
+        let (keeper, _file) = keeper_on(&mut runtime, folder.path(), &auto).await;
+        let end = || EndForThisRun { key: key() };
+        let mode = async || {
+            let settings = keeper.ask(ReadSettings).await.expect("answered");
+            settings.get("cli.approval").map(str::to_string)
+        };
+
+        // There is nothing to end yet.
+        let outcome = keeper.ask(end()).await.expect("answered");
+        assert!(matches!(
+            outcome,
+            SettingsOutcome::Changed { revision: 0, .. }
+        ));
+        for stricter in ["ask", "deny"] {
+            let change = [SettingChange::set(key(), stricter)];
+            let change = ChangeSettings::for_this_run(change, Caller::Person);
+            keeper.ask(change).await.expect("answered");
+            assert_eq!(mode().await.as_deref(), Some(&*format!("\"{stricter}\"")));
+        }
+        let outcome = keeper.ask(end()).await.expect("answered");
+        assert!(matches!(outcome, SettingsOutcome::Changed { .. }));
+        assert_eq!(mode().await.as_deref(), Some("\"auto\""));
+
+        // One that was saved is the file's, and does not end.
+        let change = ChangeSettings::saved([SettingChange::set(key(), "deny")], Caller::Person);
+        keeper.ask(change).await.expect("answered");
+        keeper.ask(end()).await.expect("answered");
+        assert_eq!(mode().await.as_deref(), Some("\"deny\""));
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
