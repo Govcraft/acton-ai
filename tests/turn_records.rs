@@ -25,8 +25,8 @@ use acton_ai::messages::LLMStreamToolResult;
 use acton_ai::policy::{Refused, ToolPolicy};
 use acton_ai::prelude::*;
 use acton_ai::record::{
-    ContextFigures, ContextSent, HistoryWindow, KeepConversation, LetGo, ListRecords, ReadContext,
-    ReadRecord, RecordKept, Recorded, RecordsConfig, RecordsErrorKind, RecordsRemoved,
+    ContextAt, ContextFigures, ContextSent, HistoryWindow, KeepConversation, LetGo, ListRecords,
+    ReadContext, ReadRecord, RecordKept, Recorded, RecordsConfig, RecordsErrorKind, RecordsRemoved,
     RecordsRemover, RunRecord, SetupPart, TurnBegan, TurnEnding, TurnOver, TurnRecorded,
     TurnRecords, WhenKept,
 };
@@ -1079,6 +1079,32 @@ async fn a_record_names_the_conversations_provider_and_each_requests_own() {
     assert_eq!(last.provider, "far");
     assert_eq!(last.instead_of, None);
     ai.shutdown().await.expect("a clean shutdown");
+}
+
+/// The record of a turn says by itself whether its conversation keeps tool
+/// work. The turn before used no tool, so the request can't show it.
+#[tokio::test]
+async fn a_record_in_memory_knows_whether_tool_work_is_kept() {
+    for (keeps, without) in [(true, 0), (false, 1)] {
+        let server = MockServer::start(vec![Round::text("a"), Round::text("b")]).await;
+        let far = MockServer::start(vec![]).await;
+        let (gate, _begins) = Gate::new();
+        let ai = two_providers("records-in-memory", &server, &far, &gate).await;
+        let chat = ai.conversation().keep_tool_rounds(keeps).build().await;
+        chat.send("one").await.expect("an answer");
+
+        let turn = TurnId::new();
+        let recorder = ai.record_run().await;
+        let options = TurnOptions::new().turn_id(turn.clone()).record(&recorder);
+        chat.send_with("two", options).await.expect("an answer");
+        let record = recorder.finish().await.expect("a record");
+
+        let ContextSent::Request(figures) = ContextAt::of(&turn, &record).sent else {
+            panic!("it asked a model");
+        };
+        assert_eq!(figures.lost.turns_without_tool_work, without);
+        ai.shutdown().await.expect("a clean shutdown");
+    }
 }
 
 /// A window given to one conversation decides what of its history is sent,
