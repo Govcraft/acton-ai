@@ -748,7 +748,8 @@ impl SettingsTool {
 }
 
 /// An actor the library asks something: the one [`SettingsTool::asker`]
-/// names, or [`TurnOptions::add_from`](crate::conversation::TurnOptions::add_from).
+/// names, [`TurnOptions::add_from`](crate::conversation::TurnOptions::add_from),
+/// or [`OpenSession::with_instructions`](crate::session::sessions::OpenSession::with_instructions).
 /// An [`ActorHandle`], or a [`SupervisedChild`] for an actor that may be
 /// started again.
 #[derive(Debug, Clone)]
@@ -782,6 +783,61 @@ impl Asker {
             Reached::Child(child) => child.status().handle().cloned(),
             Reached::Supervisor(child) => child.status().handle().cloned(),
             Reached::Chat => None,
+        }
+    }
+
+    /// Asks whoever runs now, and waits no longer than `limit`. A
+    /// supervised one that ends before it answers is asked again once its
+    /// supervisor has started it again, so ask only what may be asked
+    /// twice.
+    pub(crate) async fn ask<Q>(&self, question: Q, limit: Duration) -> Result<Q::Response, AskError>
+    where
+        Q: Request + Clone,
+    {
+        let asked = async {
+            match &self.0 {
+                Reached::Plain(asker) => asker.ask_with_timeout(question, limit).await,
+                Reached::Child(child) => ask_child(child.clone(), &question, limit).await,
+                Reached::Supervisor(child) => ask_child(child.clone(), &question, limit).await,
+                Reached::Chat => Err(AskError::Undeliverable),
+            }
+        };
+        tokio::time::timeout(limit, asked)
+            .await
+            .unwrap_or(Err(AskError::TimedOut { after: limit }))
+    }
+}
+
+/// Asks one incarnation after another until one answers, or its supervisor
+/// has given up.
+async fn ask_child<Q, R>(
+    mut child: SupervisedChild<R>,
+    question: &Q,
+    limit: Duration,
+) -> Result<Q::Response, AskError>
+where
+    Q: Request + Clone,
+    R: ActorRole,
+{
+    let mut from = RestartGeneration::FIRST;
+    loop {
+        let there = child
+            .wait_for(|status| {
+                (status.generation() >= from && status.handle().is_some())
+                    || status.state().is_terminal()
+            })
+            .await;
+        let Ok(there) = there else {
+            return Err(AskError::Undeliverable);
+        };
+        let Some(asker) = there.handle().filter(|_| !there.state().is_terminal()) else {
+            return Err(AskError::Undeliverable);
+        };
+        match asker.ask_with_timeout(question.clone(), limit).await {
+            Ok(answer) => return Ok(answer),
+            Err(late @ AskError::TimedOut { .. }) => return Err(late),
+            // It ended. The next one is asked, never the same one again.
+            Err(_) => from = there.generation().next(),
         }
     }
 }

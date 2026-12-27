@@ -2956,7 +2956,9 @@ impl ActonAIBuilder {
     /// turns a panic in the client into a failed request. The
     /// configuration's `max_tokens`, `api_key`, `base_url` and provider-level
     /// `extra_body` are settings of the built-in HTTP clients and are not
-    /// passed to yours.
+    /// passed to yours. A `base_url` still says where your client sends a
+    /// conversation, for [`ProviderInfo::location`](crate::providers::ProviderInfo::location):
+    /// `http://localhost` for a model that runs in this process.
     ///
     /// # Errors at launch
     ///

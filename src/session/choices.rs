@@ -67,10 +67,12 @@ impl ChatSettings {
 /// service tells them so: [`ProviderInfo::location`] says where it goes.
 ///
 /// What is sent after it goes to a model only once it is known whether the
-/// chat can have the value. Nothing overtakes it, so a front end need not
-/// wait for the answer, which is [`ChoiceMade`]. When a move to another
-/// provider is refused, whatever waits is held for the person: see
-/// [`ChatSettings::not_made`]. A turn that runs goes on with the provider it
+/// chat can have the value. Nothing overtakes it. When a move to another
+/// provider is refused, whatever waits by then is held for the person: see
+/// [`ChatSettings::not_made`]. A message that comes after the refusal goes to
+/// the provider the chat is still on. So a front end that sends one by
+/// itself right after a move waits for the answer first, which is
+/// [`ChoiceMade`]. A turn that runs goes on with the provider it
 /// began with, and takes in nothing that is sent after a move.
 #[acton_message]
 pub struct ChooseForConversation {
@@ -489,7 +491,18 @@ fn chosen(
     if choose.follows {
         own.follow(choose.choice);
     } else {
-        own.choose(choose.choice, list)?;
+        match &choose.choice {
+            // The list has the file's providers, and the runtime can have
+            // one that the application added in code.
+            ConversationChoice::Provider(Some(to))
+                if providers.iter().any(|provider| provider.name == to.name) =>
+            {
+                own.keep(choose.choice);
+            }
+            _ => {
+                own.choose(choose.choice, list)?;
+            }
+        }
     }
     let on = match own.provider() {
         Some(name) => providers.iter().find(|provider| provider.name == name),

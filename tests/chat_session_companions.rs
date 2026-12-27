@@ -7,6 +7,7 @@ mod mock_llm;
 use std::time::Duration;
 
 use acton_ai::agreements::{Agreements, Answer as Agreed};
+use acton_ai::config::tool::Asker;
 use acton_ai::instructions::{
     AnswerAbout, DecideLater, InForceNow, InstructionFiles, InstructionFilesConfig, LookNow,
 };
@@ -28,6 +29,10 @@ use tokio::time::timeout;
 const PATIENCE: Duration = Duration::from_secs(30);
 
 const PROJECT: &str = "/work/api";
+
+/// What an application has its actors under.
+#[acton_actor]
+struct Desk;
 
 /// A runtime with a store for its chats and one for facts.
 struct App {
@@ -85,6 +90,10 @@ impl App {
 
     /// Opens the chat `main` with the project's memory, and with `files`.
     async fn open(&self, files: Option<&ActorHandle>) -> Session {
+        self.open_with(files.map(Asker::from)).await
+    }
+
+    async fn open_with(&self, files: Option<Asker>) -> Session {
         let opened = OpenChat::named("main").or_create().ask(&self.store).await;
         let opened = opened.expect("it opens");
         let config = ProjectMemoryConfig::new(self.facts.clone(), PROJECT).for_session("main");
@@ -106,13 +115,36 @@ impl App {
 
     /// The instruction files of a project that says this.
     async fn instructions(&self, text: &str) -> ActorHandle {
+        let config = self.project_that_says(text).await;
+        InstructionFiles::start(&mut self.ai.runtime().clone(), config).await
+    }
+
+    /// The same, with a supervisor that starts them again.
+    async fn supervised_instructions(&self, text: &str) -> SupervisedChild {
+        let config = self.project_that_says(text).await;
+        let mut runtime = self.ai.runtime().clone();
+        let desk = runtime.new_supervisor::<Desk>(SupervisionStrategy::OneForOne);
+        let desk = desk.start().await;
+        let broker = Some(runtime.broker());
+        let child = ActorConfig::for_supervised_child("files", desk.clone(), broker);
+        desk.supervise_with::<InstructionFiles, _>(
+            &runtime,
+            child.expect("a child"),
+            move |files: &mut ManagedActor<Idle, InstructionFiles>| {
+                InstructionFiles::configure(files, &config);
+            },
+        )
+        .await
+        .expect("it is supervised")
+    }
+
+    async fn project_that_says(&self, text: &str) -> InstructionFilesConfig {
         let project = self.folder.path().join("project");
         std::fs::create_dir(&project).expect("a folder");
         std::fs::write(project.join("AGENTS.md"), text).expect("a file");
         let mut runtime = self.ai.runtime().clone();
         let agreements = Agreements::spawn(&mut runtime, self.folder.path().join("agreed")).await;
-        let config = InstructionFilesConfig::new(agreements).for_folder(&project);
-        InstructionFiles::start(&mut runtime, config).await
+        InstructionFilesConfig::new(agreements).for_folder(&project)
     }
 
     fn requests(&self) -> Vec<String> {
@@ -288,6 +320,43 @@ async fn a_question_waits_for_the_answer_about_an_instruction_file() {
     assert!(view.asked_files.is_empty());
     let third = &app.requests()[2];
     assert!(!third.contains("Use tabs.") && !third.contains("Use spaces."));
+}
+
+#[tokio::test]
+async fn a_restart_of_the_instruction_files_costs_the_chat_nothing() {
+    let app = App::new(["One.", "Two."].map(Round::text).into()).await;
+    let mut files = app.supervised_instructions("Use tabs.").await;
+    let session = app.open_with(Some(files.clone().into())).await;
+    let _there = session.attend().await;
+
+    // It ends while a question waits for the person, who then answers the
+    // one that took its place.
+    say(&session, "one").await;
+    let asked = once(&session, |view| !view.asked_files.is_empty()).await;
+    let shown = asked.asked_files[0].clone();
+    let second = restarted(&mut files).await;
+    let answer = Agreed::Use;
+    let taken = second.ask(AnswerAbout { shown, answer }).await;
+    taken.expect("it answers").result.expect("it is kept");
+    let view = at_rest(&session, 2).await;
+    assert!(view.went_without.is_empty(), "{:?}", view.went_without);
+    assert!(app.requests()[0].contains("Use tabs."));
+
+    // It ends between two questions.
+    restarted(&mut files).await;
+    say(&session, "two").await;
+    let view = at_rest(&session, 4).await;
+    assert!(view.went_without.is_empty(), "{:?}", view.went_without);
+    assert!(app.requests()[1].contains("Use tabs."));
+}
+
+/// Ends the one that runs, and gives the one its supervisor starts next.
+async fn restarted(files: &mut SupervisedChild) -> ActorHandle {
+    let before = files.status().generation();
+    let running = files.current().expect("it runs");
+    running.stop().await.expect("it stops");
+    let next = timeout(PATIENCE, files.wait_generation(before.next())).await;
+    next.expect("it is started again").expect("it runs")
 }
 
 #[tokio::test]

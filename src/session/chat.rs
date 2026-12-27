@@ -19,7 +19,7 @@ use super::back::{self, Going};
 use super::choices::{self, Choices};
 use super::companions::{About, Companions, FilesAsked, Prepared};
 use super::errand::{Errand, ErrandOver, YourTurn};
-use super::ledger::{is_missing, Entry, Ledger, NotKept, Place};
+use super::ledger::{is_missing, Entry, Held, Ledger, NotKept, Place};
 use super::note::{AnsweredBy, Receipt, Returned};
 use super::row::{Command, Printed, Question, RowId, What};
 use super::rules::{Effect, Event, Outcome, Refusal, Rules};
@@ -268,6 +268,16 @@ pub struct TurnSaved {
     pub conversation: ConversationId,
     /// The turn.
     pub turn: TurnId,
+}
+
+/// Broadcast: the store has something of an open chat that is no turn: a
+/// command the person ran, or that files were put back as they were.
+#[acton_message]
+pub struct NoteSaved {
+    /// The conversation.
+    pub conversation: ConversationId,
+    /// The row that shows it.
+    pub row: RowId,
 }
 
 /// Broadcast: a chat is not open any more.
@@ -1605,15 +1615,26 @@ fn save_over(actor: &mut Chat, row: RowId, result: Result<(), NotKept>) -> Doing
     let ledger = &mut actor.model.carried.ledger;
     let why = match result {
         Ok(()) => {
-            let turn = ledger.is_saved(&row);
-            let (mut doing, _) = apply(actor, |at| Event::Saved { row, at });
-            if let Some(turn) = turn {
-                let conversation = actor.model.setup().conversation.id().clone();
-                let broker = actor.broker().clone();
-                let saved = TurnSaved { conversation, turn };
-                doing
-                    .0
-                    .insert(0, Box::pin(async move { broker.broadcast(saved).await }));
+            let held = ledger.is_saved(&row);
+            let (mut doing, _) = apply(actor, |at| {
+                let row = row.clone();
+                Event::Saved { row, at }
+            });
+            let conversation = actor.model.setup().conversation.id().clone();
+            let broker = actor.broker().clone();
+            let told: Option<Told> = match held {
+                Some(Held::Turn(turn)) => {
+                    let saved = TurnSaved { conversation, turn };
+                    Some(Box::pin(async move { broker.broadcast(saved).await }))
+                }
+                Some(Held::Note) => {
+                    let saved = NoteSaved { conversation, row };
+                    Some(Box::pin(async move { broker.broadcast(saved).await }))
+                }
+                None => None,
+            };
+            if let Some(told) = told {
+                doing.0.insert(0, told);
             }
             return doing;
         }

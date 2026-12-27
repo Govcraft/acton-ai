@@ -61,6 +61,14 @@ impl Left {
     }
 }
 
+/// What the store has of a row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Held {
+    Turn(TurnId),
+    /// Only something the conversation was told, as of a command.
+    Note,
+}
+
 impl Ledger {
     /// A chat of which everything is saved, and which reads like these rows.
     pub(super) fn new(saved: Saved, rows: &[Row]) -> Self {
@@ -181,12 +189,15 @@ impl Ledger {
         Some(as_it_was)
     }
 
-    /// The store has it. Returns the turn it is about, unless it is a
-    /// command.
-    pub(super) fn is_saved(&mut self, row: &RowId) -> Option<TurnId> {
+    /// The store has it. Returns what that is, unless there was nothing to
+    /// keep.
+    pub(super) fn is_saved(&mut self, row: &RowId) -> Option<Held> {
         let place = self.entries.iter().position(|entry| entry.row == *row)?;
-        let (turn, ..) = self.entries.remove(place)?.note?;
-        Some(turn)
+        let entry = self.entries.remove(place)?;
+        match entry.note {
+            Some((turn, ..)) => Some(Held::Turn(turn)),
+            None => (!entry.added.is_empty()).then_some(Held::Note),
+        }
     }
 
     /// The store said no.
@@ -396,7 +407,12 @@ mod tests {
     fn a_command_is_no_question() {
         let mut history = vec![Message::user(crate::memory::note::wrap("$ ls"))];
         let mut ledger = Ledger::new(Saved::default().at(0), &[]);
-        ledger.keep_note(RowId::new(), &history);
+        let row = RowId::new();
+        ledger.keep_note(row.clone(), &history);
+        assert_eq!(ledger.is_saved(&row), Some(Held::Note));
+        // One the conversation was told nothing of leaves nothing to keep.
+        ledger.keep_note(row.clone(), &history);
+        assert_eq!(ledger.is_saved(&row), None);
         ledger.asks(&history, &[], &Message::user("one"), false);
         asked_and_answered(&mut history, "one", "First.");
         assert_eq!(turn_over(&mut ledger, &history).1, Some(0));
