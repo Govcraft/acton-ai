@@ -259,8 +259,9 @@ impl Answer {
     }
 
     /// The answer with what its turn's note holds. `self` is what the
-    /// messages give, and `said` what the person added while it ran.
-    fn noted(self, kept: &Kept, said: impl IntoIterator<Item = Question>) -> Self {
+    /// messages give, and `said` what the person added while it ran, at the
+    /// places the messages give.
+    fn noted(self, kept: &Kept, said: impl IntoIterator<Item = Added>) -> Self {
         let note = &kept.note;
         let (text, clipped) = match (&note.shown, note.shown_clipped) {
             // Only its start was kept. What the messages hold is whole, so
@@ -280,8 +281,12 @@ impl Answer {
             .collect();
         let added = said
             .into_iter()
-            .zip(&note.added_at)
-            .map(|(said, at)| Added::new(said, within(&text, *at)))
+            .enumerate()
+            .map(|(number, added)| {
+                let at = note.added_at.get(number).copied();
+                let at = at.unwrap_or_else(|| behind_a_call(&tools, added.at));
+                Added::new(added.said, within(&text, at))
+            })
             .collect();
         // A turn that was saved before the pages were listed has no list.
         // Its calls give one, as long as all of them are there.
@@ -404,14 +409,15 @@ fn executed(tool: &Tool) -> Option<ExecutedToolCall> {
 /// earlier one showed is in its note.
 ///
 /// What a person added while a turn ran is part of that turn's answer, as
-/// its note says. Without the note it reads as a question of its own.
+/// [`note::began_a_turn`] finds out. Without a note it reads as a question of
+/// its own.
 ///
 /// What the engine writes for the model gets no row: the system message,
 /// what tools returned, and a summary of older messages.
 #[must_use]
 pub fn rows(said: &[Message], notes: &[Kept]) -> Arc<[Row]> {
     let placed = note::by_question(notes.iter().cloned(), note::questions(said));
-    let own = asked_on_their_own(&placed);
+    let own = note::began_a_turn(said, notes);
     let mut asked = 0;
     let mut rows = Vec::new();
     for message in said {
@@ -437,43 +443,37 @@ pub fn rows(said: &[Message], notes: &[Kept]) -> Arc<[Row]> {
         .collect()
 }
 
-/// For each question, whether it began a turn. One that did not was added
-/// while the turn before it ran, and counts among that turn's tries.
-fn asked_on_their_own(placed: &[Vec<Kept>]) -> Vec<bool> {
-    let mut part_of_a_turn = 0;
-    placed
-        .iter()
-        .map(|tries| {
-            if part_of_a_turn > 0 {
-                part_of_a_turn -= 1;
-                return false;
-            }
-            part_of_a_turn = tries.iter().map(|kept| kept.note.added_at.len()).sum();
-            true
-        })
-        .collect()
-}
-
 /// An answer row for each try, where `answer` is what the messages of all
 /// of them give and `tries` are their notes.
 fn tried(answer: &Arc<Answer>, tries: &[Kept]) -> Vec<What> {
     let Some(last) = tries.len().checked_sub(1) else {
         return vec![What::Answer(Arc::clone(answer))];
     };
-    let mut said = answer.added.iter().cloned().map(|added| added.said);
+    let mut said = answer.added.iter().cloned();
     tries
         .iter()
         .enumerate()
         .map(|(place, kept)| {
-            let base = if place == last {
-                Answer::clone(answer)
+            // What no note counts goes to the last try, which is the one
+            // the messages tell of.
+            let (base, taken) = if place == last {
+                (Answer::clone(answer), usize::MAX)
             } else {
-                Answer::default()
+                (Answer::default(), kept.note.added_at.len())
             };
-            base.noted(kept, said.by_ref().take(kept.note.added_at.len()))
+            base.noted(kept, said.by_ref().take(taken))
         })
         .map(|answer| What::Answer(Arc::new(answer)))
         .collect()
+}
+
+/// Where in an answer something was added that the messages have at `at`,
+/// when its note does not say. That was behind one of its calls. The pieces
+/// the messages hold can be put together with other spaces than the text the
+/// note keeps, so the call that is nearest gives the place.
+fn behind_a_call(tools: &[Tool], at: usize) -> usize {
+    let places = tools.iter().map(|tool| tool.at);
+    places.min_by_key(|place| place.abs_diff(at)).unwrap_or(at)
 }
 
 /// Adds what one more message holds to the rows so far. `question` says of

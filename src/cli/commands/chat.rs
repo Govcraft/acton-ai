@@ -393,7 +393,7 @@ pub async fn execute<'a>(
         opened.session.conversation_id,
         opened.session.system_prompt,
     );
-    let history = opened.history;
+    let (history, added) = (opened.history, opened.added);
 
     // The CLI flag wins, followed by any prompt persisted
     // on the session, then the configured or library default.
@@ -599,6 +599,7 @@ pub async fn execute<'a>(
             Some(told) => told.resume(history),
             None => history,
         })
+        .restore_added(added)
         .with_exit_tool();
     if args.no_tool_history {
         conv = conv.keep_tool_rounds(false);

@@ -392,3 +392,39 @@ fn what_was_added_while_a_turn_ran_is_part_of_its_answer() {
         ]
     );
 }
+
+#[test]
+fn what_an_older_note_does_not_count_stands_behind_the_call_before_it() {
+    let calls = vec![crate::messages::ToolCall {
+        id: "call_measure".to_string(),
+        name: "measure".to_string(),
+        arguments: json!({}),
+    }];
+    let said = [
+        Message::user("how tall is it?"),
+        Message::assistant_with_tools("Let me measure.", calls),
+        Message::tool("call_measure", "3 m"),
+        Message::user("in feet"),
+        Message::assistant("10 ft."),
+    ];
+    let measured = Answer {
+        tools: [call(
+            "measure",
+            15,
+            Consent::NotAsked,
+            returned(json!("3 m")),
+        )]
+        .into(),
+        ..Answer::complete("Let me measure.10 ft.")
+    };
+    let mut note = measured.note(&said[1..]);
+    note.added_at.clear();
+
+    let rows = drawn(&said, &[kept(0, &note)]);
+
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        *answer(&rows[1]).added,
+        [Added::new(Question::new("in feet"), 15)]
+    );
+}

@@ -378,6 +378,14 @@ let conv = runtime.conversation()
     .await;
 ```
 
+#### `restore_added()`
+
+```rust
+pub fn restore_added(self, messages: impl IntoIterator<Item = Message>) -> Self
+```
+
+Says which messages of the restored history were added to its last question while the model worked on it, when that question got no answer. The conversation then knows the question when it is sent again. A chat opened with `OpenChat` has them in `added`.
+
 #### `with_exit_tool()`
 
 ```rust

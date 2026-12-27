@@ -59,7 +59,7 @@ pub use bill::{Bill, Cost, Dollars, TokenCap};
 pub use sources::TurnSources;
 
 use crate::memory::{note as said_note, TurnNote, COMPACTION_NOTICE, MAX_TURN_NOTE_BYTES};
-use crate::messages::Message;
+use crate::messages::{Message, MessageRole};
 use crate::policy::Refused;
 use crate::secrets::clean_value;
 use crate::types::TurnId;
@@ -564,11 +564,54 @@ pub fn last_sent(notes: &[Vec<Kept>]) -> Option<&Sent> {
 /// Where a saved chat's latest question was sent, from everything the
 /// store holds of the chat and the notes it holds.
 ///
-/// This is [`last_sent`] over the notes as [`by_question`] places them.
+/// This is [`last_sent`] over the notes as [`by_question`] places them, up
+/// to the last question that [`began_a_turn`]. What the person added to that
+/// turn went where the question went, and has no note to say so.
 #[must_use]
 pub fn latest(said: &[Message], notes: &[Kept]) -> Option<Sent> {
-    let placed = by_question(notes.iter().cloned(), questions(said));
+    let last = began_a_turn(said, notes).iter().rposition(|began| *began)?;
+    let mut placed = by_question(notes.iter().cloned(), questions(said));
+    placed.truncate(last + 1);
     last_sent(&placed).cloned()
+}
+
+/// For each question of a saved chat, whether it began a turn. One that did
+/// not was added while the turn before it ran, and is part of that one.
+///
+/// `said` is everything the store holds of the chat, and `notes` are the
+/// notes it holds. A turn's note says how many messages were added to it,
+/// in [`Note::added_at`]. A note from before that was kept does not, so
+/// after a turn with such a note a question counts as added when it has no
+/// note of its own and stands behind what a tool returned, or behind another
+/// that was added there. Nothing is known about a turn without a note.
+#[must_use]
+pub fn began_a_turn(said: &[Message], notes: &[Kept]) -> Vec<bool> {
+    let placed = by_question(notes.iter().cloned(), questions(said));
+    let mut tries = placed.iter();
+    // What is known of the turn that the last question began.
+    let (mut to_come, mut may_have_more) = (0, false);
+    let mut after_a_tool = false;
+    let mut began = Vec::with_capacity(placed.len());
+    for message in said {
+        match message.role {
+            MessageRole::Tool => after_a_tool = true,
+            MessageRole::Assistant => after_a_tool = false,
+            _ if !is_question(message) => {}
+            _ => {
+                let own = tries.next().map_or(&[][..], Vec::as_slice);
+                let added = to_come > 0 || (may_have_more && after_a_tool && own.is_empty());
+                began.push(!added);
+                if added {
+                    to_come = usize::saturating_sub(to_come, 1);
+                } else {
+                    to_come = own.iter().map(|kept| kept.note.added_at.len()).sum();
+                    may_have_more = to_come == 0 && !own.is_empty();
+                    after_a_tool = false;
+                }
+            }
+        }
+    }
+    began
 }
 
 /// Whether a message of a saved chat is a question the person asked.
@@ -1274,6 +1317,59 @@ mod tests {
         let unknown = by_question([kept_note(0, Sent::Unknown)], 1);
         assert_eq!(last_sent(&unknown), None);
         assert_eq!(last_sent(&[]), None);
+    }
+
+    /// A chat in which a turn called a tool and took `added` in after it.
+    fn with_added(added: &[&str]) -> Vec<Message> {
+        let mut said = vec![
+            Message::user("how tall is it?"),
+            Message::assistant("Let me measure."),
+            Message::tool("call_1", "3 m"),
+        ];
+        said.extend(added.iter().map(|text| Message::user(*text)));
+        said
+    }
+
+    #[test]
+    fn what_was_added_to_a_turn_was_sent_where_its_question_was() {
+        let away = Sent::Host("api.example.com".to_owned());
+        let mut said = with_added(&["in feet", "and metres"]);
+        let mut counted = kept_note(0, away.clone());
+        counted.note.added_at = vec![15, 15];
+        // One that says how many were added, and one from before.
+        for notes in [[counted.clone()], [kept_note(0, away.clone())]] {
+            assert_eq!(began_a_turn(&said, &notes), [true, false, false]);
+            assert_eq!(latest(&said, &notes), Some(away.clone()));
+        }
+
+        // Without any note nothing is known.
+        assert_eq!(began_a_turn(&said, &[]), [true, true, true]);
+        assert_eq!(latest(&said, &[]), None);
+
+        // The next question has its own.
+        said.push(Message::assistant("10 ft."));
+        said.push(Message::user("how wide?"));
+        let notes = [counted, kept_note(3, Sent::Here)];
+        assert_eq!(began_a_turn(&said, &notes), [true, false, false, true]);
+        assert_eq!(latest(&said, &notes), Some(Sent::Here));
+    }
+
+    #[test]
+    fn a_question_with_a_note_began_a_turn_wherever_it_stands() {
+        // The first turn was stopped while its tool worked.
+        let said = with_added(&["never mind, how wide?"]);
+        let notes = [kept_note(0, Sent::Here), kept_note(1, Sent::Here)];
+        assert_eq!(began_a_turn(&said, &notes), [true, true]);
+
+        // And one that follows an answer did, with a note or without.
+        let said = [
+            Message::user("one"),
+            Message::assistant("First."),
+            Message::user("two"),
+        ];
+        let notes = [kept_note(0, Sent::Here)];
+        assert_eq!(began_a_turn(&said, &notes), [true, true]);
+        assert_eq!(latest(&said, &notes), None);
     }
 
     #[test]

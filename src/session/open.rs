@@ -13,7 +13,12 @@
 //!     .ask(&store)
 //!     .await?;
 //! let mut saved = chat.saved();
-//! let conversation = runtime.conversation().restore(chat.history).build().await;
+//! let conversation = runtime
+//!     .conversation()
+//!     .restore(chat.history)
+//!     .restore_added(chat.added)
+//!     .build()
+//!     .await;
 //! ```
 //!
 //! The chat stays claimed until the store stops or is sent a
@@ -22,7 +27,7 @@
 //! [`OpenChat::ask`] waits for several answers of the store, one after the
 //! other. Call it before there is an actor for the chat, not from a handler.
 
-use super::note;
+use super::note::{self, Kept};
 use super::row::{self, Row};
 use super::turn::Saved;
 use crate::config::conversation::ConversationSettings;
@@ -32,8 +37,8 @@ use crate::memory::{
     LoadSessionSettings, LoadTurnNotes, NewProjectSession, OpenProjectSession, PersistenceError,
     ReleaseSession, ResolveSession, SessionClaim, SessionInfo,
 };
-use crate::messages::Message;
-use crate::types::AgentId;
+use crate::messages::{Message, MessageRole};
+use crate::types::{AgentId, ConversationId};
 use acton_reactive::prelude::*;
 use std::fmt;
 use std::sync::Arc;
@@ -152,6 +157,16 @@ pub struct OpenedChat {
     /// The conversation as it was left, to go on with: each summary stands
     /// for the messages it covers.
     pub history: Vec<Message>,
+    /// What the person added to the chat's last question while the model
+    /// worked on it, when that question got no answer. Each is in
+    /// [`history`](Self::history) too. Give them to the conversation with
+    /// [`ConversationBuilder::restore_added`], so that it knows the question
+    /// when it is sent [`again`](crate::conversation::TurnOptions::again).
+    ///
+    /// Known from the notes saved with the chat's turns. Empty without them.
+    ///
+    /// [`ConversationBuilder::restore_added`]: crate::conversation::ConversationBuilder::restore_added
+    pub added: Vec<Message>,
     /// The settings that were chosen for this chat.
     pub settings: ConversationSettings,
 }
@@ -175,16 +190,25 @@ impl OpenedChat {
     /// When the store does not answer or cannot read the chat. The chat
     /// stays open.
     pub async fn rows(&self, store: &ActorHandle) -> Result<Arc<[Row]>, OpenError> {
-        let conversation_id = self.session.conversation_id.clone();
-        let said = LoadConversation {
-            conversation_id: conversation_id.clone(),
-        };
-        let said = ask(store, "read the chat", said).await?.result?;
-        let notes = LoadTurnNotes { conversation_id };
-        let notes = ask(store, "read the chat's notes", notes).await?.result?;
-        let notes: Vec<_> = notes.iter().filter_map(note::read).collect();
+        let (said, notes) = everything(store, &self.session.conversation_id).await?;
         Ok(row::rows(&said, &notes))
     }
+}
+
+/// All that `store` holds of a chat: its messages and its notes.
+async fn everything(
+    store: &ActorHandle,
+    conversation_id: &ConversationId,
+) -> Result<(Vec<Message>, Vec<Kept>), OpenError> {
+    let said = LoadConversation {
+        conversation_id: conversation_id.clone(),
+    };
+    let said = ask(store, "read the chat", said).await?.result?;
+    let notes = LoadTurnNotes {
+        conversation_id: conversation_id.clone(),
+    };
+    let notes = ask(store, "read the chat's notes", notes).await?.result?;
+    Ok((said, notes.iter().filter_map(note::read).collect()))
 }
 
 /// Why a chat was not opened.
@@ -491,6 +515,14 @@ async fn read(store: &ActorHandle, found: Found) -> Result<OpenedChat, OpenError
         conversation_id: found.session.conversation_id.clone(),
     };
     let history = ask(store, "load the session", request).await?.result?;
+    let added = match asked_since_an_answer(&history).len() {
+        // One question, which nothing was added to.
+        0 | 1 => Vec::new(),
+        _ => {
+            let (said, notes) = everything(store, &found.session.conversation_id).await?;
+            added_last(&history, &note::began_a_turn(&said, &notes))
+        }
+    };
     Ok(OpenedChat {
         session: found.session,
         created: found.created,
@@ -498,8 +530,35 @@ async fn read(store: &ActorHandle, found: Found) -> Result<OpenedChat, OpenError
         passed_over: found.passed_over,
         others: found.others,
         history,
+        added,
         settings: ConversationSettings::read(settings.as_deref()),
     })
+}
+
+/// The questions at the end of `history` that no answer follows. Tool work
+/// is none.
+fn asked_since_an_answer(history: &[Message]) -> Vec<&Message> {
+    let is_answer = |message: &&Message| {
+        let calls = message.tool_calls.as_ref();
+        message.role == MessageRole::Assistant && calls.is_none_or(Vec::is_empty)
+    };
+    let mut asked: Vec<_> = history
+        .iter()
+        .rev()
+        .take_while(|message| !is_answer(message))
+        .filter(|message| note::is_question(message))
+        .collect();
+    asked.reverse();
+    asked
+}
+
+/// What was added to the last question that `began` a turn and got no
+/// answer.
+fn added_last(history: &[Message], began: &[bool]) -> Vec<Message> {
+    let asked = asked_since_an_answer(history);
+    let added = began.iter().rev().take_while(|began| !**began).count();
+    let before = asked.len().saturating_sub(added);
+    asked.into_iter().skip(before).cloned().collect()
 }
 
 #[cfg(test)]
@@ -510,9 +569,12 @@ mod tests {
         InitMemoryStore, MemoryStore, PersistenceConfig, ProjectSession, ProjectSessionOpened,
         SaveSessionTurn, SessionClaimed, SessionReleased, SessionResolved,
     };
+    use crate::messages::ToolCall;
+    use crate::session::note::{Ending, Note};
     use crate::session::turn::Attempt;
-    use crate::types::ConversationId;
+    use crate::types::TurnId;
     use std::path::Path;
+    use std::slice;
 
     const PROJECT: &str = "/work/api";
 
@@ -579,6 +641,50 @@ mod tests {
         );
         assert_eq!(again.saved(), Saved::all_of(&again.history).at(2));
         say(&store, &again, "two", "Second.").await;
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn what_was_added_to_a_question_with_no_answer_is_known_again() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let store = a_store(&mut runtime, folder.path()).await;
+        let chat = of_project().ask(&store).await.expect("a new chat");
+        assert_eq!(chat.added, []);
+        say(&store, &chat, "one", "First.").await;
+
+        let call = ToolCall {
+            id: "call_1".to_string(),
+            name: "look".to_string(),
+            arguments: serde_json::json!({}),
+        };
+        let added = Message::user("in feet");
+        let history = [
+            Message::user("one"),
+            Message::assistant("First."),
+            Message::user("how tall is it?"),
+            Message::assistant_with_tools("", vec![call]),
+            Message::tool("call_1", "3 m"),
+            added.clone(),
+        ];
+        let saved = Saved::all_of(&history[..2]).at(2);
+        let stopped = saved.added(&history, slice::from_ref(&added), Attempt::First, &[]);
+        let mut note = Note::ended(Ending::Stopped);
+        note.added_at = vec![0];
+        let note = note.for_turn(TurnId::new(), 1).expect("it is written");
+        let turn = stopped
+            .into_session_turn(&chat.session.name, chat.session.conversation_id.clone())
+            .with_note(note);
+        let result = store.ask(SaveSessionTurn { turn }).await;
+        result.expect("it answers").result.expect("it is saved");
+        let_go(&store, &chat.session.name).await;
+
+        let again = of_project().ask(&store).await.expect("it is there");
+        assert_eq!(again.history, history);
+        assert_eq!(again.added, slice::from_ref(&added));
+        assert!(again
+            .saved()
+            .awaits_answer(&again.history, &again.added, &history[2]));
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
