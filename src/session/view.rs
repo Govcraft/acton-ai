@@ -13,6 +13,7 @@ use super::asked::AskedCall;
 use super::choices::ChatSettings;
 use super::note::Tool;
 use super::row::{Added, Row, RowId, What};
+use crate::agreements::FileShown;
 use crate::clock::EventTime;
 use crate::config::tool::ProposeSetting;
 use crate::error::ActonAIError;
@@ -43,6 +44,12 @@ pub struct View {
     /// not answered. [`ProposeSetting::parts`] splits one into what they
     /// have to read.
     pub asked_settings: Arc<[ProposeSetting]>,
+    /// The instruction files the question waits for, while somebody
+    /// [attends](super::sessions::Session::attend): the person has not
+    /// answered about them. Their answer goes to the chat's
+    /// [`InstructionFiles`](crate::instructions::InstructionFiles), and the
+    /// question then goes by itself.
+    pub asked_files: Arc<[FileShown]>,
     /// What the chat is sent with.
     pub settings: ChatSettings,
     /// What the last question went without, although the chat was opened with

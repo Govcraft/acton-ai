@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use acton_ai::agreements::{Agreements, Answer as Agreed};
 use acton_ai::instructions::{
-    AnswerAbout, InForceNow, InstructionFiles, InstructionFilesConfig, LookNow,
+    AnswerAbout, DecideLater, InForceNow, InstructionFiles, InstructionFilesConfig, LookNow,
 };
 use acton_ai::memory::{
     FactAuthor, FactStore, FactStoreConfig, InitMemoryStore, MemoryStore, NewFact,
@@ -254,6 +254,70 @@ async fn a_projects_instructions_count_from_the_question_after_the_yes() {
     assert!(matches!(&*view.went_without, [Without::Instructions(_)]));
     let third = &app.requests()[2];
     assert!(third.contains("Be brief.") && !third.contains("Use tabs."));
+}
+
+#[tokio::test]
+async fn a_question_waits_for_the_answer_about_an_instruction_file() {
+    let app = App::new(["One.", "Two.", "Three."].map(Round::text).into()).await;
+    let files = app.instructions("Use tabs.").await;
+    let session = app.open(Some(&files)).await;
+    let there = session.attend().await;
+
+    // It waits, and so does what is sent after it.
+    say(&session, "one").await;
+    let asked = once(&session, |view| !view.asked_files.is_empty()).await;
+    say(&session, "two").await;
+    assert!(app.requests().is_empty());
+
+    let shown = asked.asked_files[0].clone();
+    let answer = Agreed::Use;
+    let taken = files.ask(AnswerAbout { shown, answer }).await;
+    taken.expect("it answers").result.expect("it is kept");
+    let view = at_rest(&session, 4).await;
+    assert!(view.asked_files.is_empty());
+    assert!(app.requests().iter().all(|sent| sent.contains("Use tabs.")));
+
+    // A file that changed is asked about again. When whoever could answer
+    // leaves, the question goes without it.
+    std::fs::write(app.folder.path().join("project/AGENTS.md"), "Use spaces.").expect("a file");
+    say(&session, "three").await;
+    once(&session, |view| !view.asked_files.is_empty()).await;
+    assert_eq!(app.requests().len(), 2);
+    drop(there);
+    let view = at_rest(&session, 6).await;
+    assert!(view.asked_files.is_empty());
+    let third = &app.requests()[2];
+    assert!(!third.contains("Use tabs.") && !third.contains("Use spaces."));
+}
+
+#[tokio::test]
+async fn a_file_that_is_put_off_or_a_stop_ends_the_wait() {
+    let app = App::new(vec![Round::text("Two.")]).await;
+    let files = app.instructions("Use tabs.").await;
+    let session = app.open(Some(&files)).await;
+    let _there = session.attend().await;
+
+    say(&session, "one").await;
+    let asked = once(&session, |view| !view.asked_files.is_empty()).await;
+    let row = asked.turn.expect("it runs").row;
+    chat(&session).await.send(Stop { row }).await;
+    let view = at_rest(&session, 2).await;
+    assert!(view.asked_files.is_empty() && app.requests().is_empty());
+
+    say(&session, "two").await;
+    let asked = once(&session, |view| !view.asked_files.is_empty()).await;
+    let shown = asked.asked_files[0].clone();
+    files.send(DecideLater { shown }).await;
+    assert_eq!(read(&at_rest(&session, 4).await.rows)[3], "Two.");
+    assert!(!app.requests()[0].contains("Use tabs."));
+
+    // One that nobody can answer about any more is no reason to wait.
+    std::fs::write(app.folder.path().join("project/AGENTS.md"), "Use spaces.").expect("a file");
+    say(&session, "three").await;
+    once(&session, |view| !view.asked_files.is_empty()).await;
+    files.stop().await.expect("it stops");
+    let view = at_rest(&session, 6).await;
+    assert!(matches!(&*view.went_without, [Without::Instructions(_)]));
 }
 
 /// Says nothing to whoever asks.

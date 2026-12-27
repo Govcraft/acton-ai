@@ -7,8 +7,9 @@
 //! [did without](super::view::View::went_without).
 
 use super::view::Without;
+use crate::agreements::FileShown;
 use crate::audit::ContextSource;
-use crate::instructions::{InForce, InForceNow};
+use crate::instructions::{InForce, InForceNow, OnceOthersWait};
 use crate::kept_files::{KeepTurnFiles, TurnFiles};
 use crate::memory::{MemoryNews, MemoryTold, NewsForTurn, MEMORY_REPLY};
 use crate::record::{RunRecorder, TurnBegan};
@@ -16,6 +17,7 @@ use crate::types::{ConversationId, TurnId};
 use acton_reactive::prelude::*;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::watch;
 
 /// How long the keeper of files gets. It makes a folder.
 const FILES_REPLY: Duration = Duration::from_secs(5);
@@ -26,6 +28,10 @@ const LOOK_REPLY: Duration = Duration::from_secs(2);
 /// How long the one who records turns gets to begin with one. It asks the
 /// configuration, and makes a file.
 const RECORD_REPLY: Duration = Duration::from_secs(5);
+
+/// How long one wait for the person's answer about a file lasts. Then the
+/// session looks at the files again, and waits on.
+const PERSON_REPLY: Duration = Duration::from_secs(60 * 60);
 
 /// The actors beside one chat.
 #[derive(Clone, Debug, Default)]
@@ -57,6 +63,18 @@ pub(super) struct About {
     pub(super) provider: Option<String>,
     /// Whether it stands at the end of the history already.
     pub(super) again: bool,
+    /// The session, which shows what the question waits for.
+    pub(super) session: ActorHandle,
+    /// Who is there to answer.
+    pub(super) people: watch::Sender<()>,
+}
+
+/// To the session: the question waits until the person has answered about
+/// these instruction files. With none it does not wait any more.
+#[acton_message]
+pub(super) struct FilesAsked {
+    pub(super) turn: TurnId,
+    pub(super) files: Vec<FileShown>,
 }
 
 /// To the session: what its companions had for a turn.
@@ -95,7 +113,7 @@ impl Companions {
             files_of(self.files.as_ref(), &about),
             // A record names the instruction files the turn was given.
             async {
-                let given = in_force(self.instructions.as_ref()).await;
+                let given = agreed(self.instructions.as_ref(), &about).await;
                 let mut sources = self.sources.clone();
                 if let Ok(Some(given)) = &given {
                     sources.extend(given.sources.iter().cloned());
@@ -180,6 +198,43 @@ async fn in_force(instructions: Option<&ActorHandle>) -> Result<Option<InForce>,
     let said = instructions.ask_with_timeout(InForceNow, LOOK_REPLY).await;
     said.map(|said| Some(said.in_force))
         .map_err(|error| error.to_string())
+}
+
+/// What is in force once the person has answered about every file they are
+/// asked about, or nobody is there to answer.
+async fn agreed(
+    instructions: Option<&ActorHandle>,
+    about: &About,
+) -> Result<Option<InForce>, String> {
+    let mut given = in_force(instructions).await?;
+    let mut shown = false;
+    while let (Some(files), Some(now)) = (instructions, &given) {
+        if now.waiting.is_empty() || about.people.receiver_count() == 0 {
+            break;
+        }
+        ask_about(about, now.waiting.clone()).await;
+        shown = true;
+        let than = now.waiting.clone();
+        let others = files.ask_with_timeout(OnceOthersWait { than }, PERSON_REPLY);
+        let goes_without = tokio::select! {
+            others = others => !matches!(others, Ok(_) | Err(AskError::TimedOut { .. })),
+            () = about.people.closed() => false,
+        };
+        // What they agreed to may have changed on disk meanwhile.
+        given = in_force(instructions).await?;
+        if goes_without {
+            break;
+        }
+    }
+    if shown {
+        ask_about(about, Vec::new()).await;
+    }
+    Ok(given)
+}
+
+async fn ask_about(about: &About, files: Vec<FileShown>) {
+    let turn = about.turn.clone();
+    about.session.send(FilesAsked { turn, files }).await;
 }
 
 async fn news_of(memory: Option<&ActorHandle>) -> Result<Option<MemoryNews>, String> {

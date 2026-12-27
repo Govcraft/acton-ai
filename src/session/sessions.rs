@@ -254,7 +254,9 @@ impl OpenSession {
     /// Gives the model what `files`, an
     /// [`InstructionFiles`](crate::instructions::InstructionFiles), has in
     /// force, looked at again for each question. The front end shows the
-    /// files and answers about them, as that actor describes.
+    /// files and answers about them, as that actor describes. While somebody
+    /// [attends](Session::attend), a question waits for those answers: see
+    /// [`View::asked_files`].
     ///
     /// The session writes the system prompt from here on: the one the
     /// conversation was built with, then the instructions. Build it with

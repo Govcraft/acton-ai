@@ -17,7 +17,7 @@
 use super::asked;
 use super::back::{self, Going};
 use super::choices::{self, Choices};
-use super::companions::{About, Companions, Prepared};
+use super::companions::{About, Companions, FilesAsked, Prepared};
 use super::ledger::{is_missing, Entry, Ledger, NotKept, Place};
 use super::note::{AnsweredBy, Receipt, Returned};
 use super::row::{Command, Printed, Question, RowId, What};
@@ -866,6 +866,12 @@ fn from_the_rest(chat: &mut ManagedActor<Idle, ChatSession>) {
         doing.extend(settled(actor, turn));
         doing.all()
     });
+    chat.mutate_on::<FilesAsked>(|actor, ctx| {
+        let FilesAsked { turn, files } = ctx.message().clone();
+        apply(actor, |at| Event::FilesAsked { turn, files, at })
+            .0
+            .all()
+    });
     chat.mutate_on::<Prepared>(|actor, ctx| {
         let prepared = ctx.message().clone();
         let turn = prepared.turn.clone();
@@ -1172,6 +1178,8 @@ fn ask(actor: &mut Chat, turn: TurnId, said: &Question, again: bool, doing: &mut
         message: Arc::clone(&said.text),
         provider: asked_of.map(|by| by.provider.clone()),
         again,
+        session: actor.handle().clone(),
+        people: setup.people.clone(),
     };
     let prepared = setup.companions.clone().prepare(about);
     actor.model.working = Some(BackgroundTurn::start(actor.handle(), prepared));

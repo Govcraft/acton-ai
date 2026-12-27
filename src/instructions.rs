@@ -21,6 +21,7 @@ mod state;
 pub use files::{
     AnswerAbout, AnswerError, AnswerTaken, AskAgain, DecideLater, InForceNow, InForceSaid,
     InstructionFiles, InstructionFilesConfig, InstructionsChanged, LeftOutTold, LookNow, LookedNow,
+    OnceOthersWait,
 };
 pub use state::{InForce, InstructionFile, InstructionsView, LeftOutNews, Standing};
 
