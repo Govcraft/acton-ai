@@ -4369,6 +4369,7 @@ mod tests {
                 PlanUse {
                     used_tokens,
                     cap_tokens: Some(2_000_000),
+                    shared: false,
                 },
             )])
         };

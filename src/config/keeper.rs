@@ -432,6 +432,8 @@ pub(crate) struct Kept {
     /// price of its own. The program may have added some that the
     /// configuration does not name.
     pub(crate) providers: BTreeMap<String, bool>,
+    /// Those of them that use the ChatGPT sign-in.
+    pub(crate) on_sign_in: BTreeSet<String>,
     /// Which of the runtime's limits follow the configuration while it
     /// runs: windows, summaries, round limits.
     pub(crate) limits_live: crate::config::list::LimitsLive,
@@ -453,6 +455,7 @@ impl Kept {
             caps_live: false,
             capped_by_program: BTreeSet::new(),
             providers: BTreeMap::new(),
+            on_sign_in: BTreeSet::new(),
             limits_live: crate::config::list::LimitsLive::default(),
             refuses_by_default: false,
             look_every: None,
@@ -495,6 +498,8 @@ pub(crate) struct ConfigKeeper {
     caps_live: bool,
     /// The providers that a cap of the program's counts in dollars.
     capped_by_program: BTreeSet<String>,
+    /// The runtime's providers that use the ChatGPT sign-in.
+    on_sign_in: BTreeSet<String>,
     /// The runtime's providers, and whether the program priced each.
     providers: BTreeMap<String, bool>,
     /// Which limits follow a change at once.
@@ -660,6 +665,7 @@ impl ConfigKeeper {
         keeper.model.turns = kept.turns;
         keeper.model.caps_live = kept.caps_live;
         keeper.model.capped_by_program = kept.capped_by_program;
+        keeper.model.on_sign_in = kept.on_sign_in;
         keeper.model.providers = kept.providers;
         keeper.model.limits_live = kept.limits_live;
         keeper.model.refuses_by_default = kept.refuses_by_default;
@@ -931,7 +937,7 @@ impl ConfigKeeper {
             return Ok(None);
         };
         // A budget no runtime starts with is no version to follow.
-        budget_holds(&self.providers, &known, now)?;
+        self.budget_holds(&known, now)?;
         let table = |text: &str| text.parse::<toml::Table>().unwrap_or_default();
         let (file, held) = (table(now), table(&self.text));
         let settings: BTreeSet<Vec<String>> = list::differences(&table(&known), &file)
@@ -992,7 +998,7 @@ impl ConfigKeeper {
             self.fits_the_list(&change, &after, true)?;
             // The file holds together, but without what was held back or
             // waits for the next start it may not.
-            if budget_holds(&self.providers, &self.text, &after).is_ok() {
+            if self.budget_holds(&self.text, &after).is_ok() {
                 announced = Some(self.apply(&change, after));
             } else {
                 next_start.append(&mut taken);
@@ -1025,7 +1031,7 @@ impl ConfigKeeper {
         let parts: Vec<&str> = key.iter().map(String::as_str).collect();
         match parts.as_slice() {
             ["cli", "approval"] => true,
-            ["budget", "total_usd" | "warn_at_percent" | "allow_unpriced"]
+            ["budget", "total_usd" | "chatgpt_tokens" | "warn_at_percent" | "allow_unpriced"]
             | ["budget", "providers" | "provider_tokens", _] => self.caps_live,
             // Only a price the program did not give, of a provider that
             // was there at the start.
@@ -1131,7 +1137,7 @@ impl ConfigKeeper {
         // when the new value does.
         let after = scrubbed(&after)?;
         self.fits_the_list(change, &after, true)?;
-        budget_holds(&self.providers, &self.text, &after)?;
+        self.budget_holds(&self.text, &after)?;
         match change.keep {
             KeepSetting::ThisRun => Ok(Checked::Apply { after }),
             KeepSetting::Saved => match &self.save_to {
@@ -1253,6 +1259,11 @@ impl ConfigKeeper {
         ))
     }
 
+    /// Refuses a change to the budget that no runtime would start with.
+    fn budget_holds(&self, before: &str, after: &str) -> Result<(), String> {
+        budget_holds(&self.providers, &self.on_sign_in, before, after)
+    }
+
     /// What the list of settings is made from, for a task that reads the
     /// file off the keeper's state.
     fn view(&self) -> View {
@@ -1332,10 +1343,17 @@ impl ConfigKeeper {
 /// Refuses a change that leaves a `[budget]` section no runtime would
 /// start with: one that sets no cap or a cap that is no amount, or a cap
 /// in dollars over a provider it cannot see, which has no prices and no
-/// cap in tokens of its own. The program's part counts: `running` names
-/// the providers it has, with whether it gave each a price. A budget that was already so is not held
-/// against a change to something else.
-fn budget_holds(running: &BTreeMap<String, bool>, before: &str, after: &str) -> Result<(), String> {
+/// cap in tokens that counts it, or a cap on a ChatGPT sign-in that no
+/// provider uses. The program's part counts: `running` names the providers
+/// it has, with whether it gave each a price, and `on_sign_in` those that
+/// use the sign-in. A budget that was already so is not held against a
+/// change to something else.
+fn budget_holds(
+    running: &BTreeMap<String, bool>,
+    on_sign_in: &BTreeSet<String>,
+    before: &str,
+    after: &str,
+) -> Result<(), String> {
     let read = |text: &str| crate::config::from_str(text).unwrap_or_default();
     let (before, after) = (read(before), read(after));
     if let Some(Err(error)) = after
@@ -1345,6 +1363,27 @@ fn budget_holds(running: &BTreeMap<String, bool>, before: &str, after: &str) -> 
         .map(crate::config::BudgetFileConfig::to_budget)
     {
         return Err(format!("The budget would not be one: {error}."));
+    }
+    let signed_in = |config: &ActonAIConfig, name: &str| {
+        on_sign_in.contains(name)
+            || config
+                .providers
+                .get(name)
+                .is_some_and(|provider| provider.uses_chatgpt_plan())
+    };
+    let for_nobody = |config: &ActonAIConfig| {
+        config
+            .budget
+            .as_ref()
+            .is_some_and(|budget| budget.chatgpt_tokens.is_some())
+            && on_sign_in.is_empty()
+            && !config.providers.keys().any(|name| signed_in(config, name))
+    };
+    if for_nobody(&after) && !for_nobody(&before) {
+        return Err(format!(
+            "The budget would not be one: {}.",
+            crate::facade::NOBODY_ON_THE_SIGN_IN
+        ));
     }
     let unseen = |config: &ActonAIConfig| -> Vec<String> {
         let Some(budget) = config.budget.as_ref() else {
@@ -1364,7 +1403,9 @@ fn budget_holds(running: &BTreeMap<String, bool>, before: &str, after: &str) -> 
                         .providers
                         .get(*name)
                         .is_some_and(|provider| provider.pricing.is_some());
-                !priced && !budget.provider_tokens.contains_key(name.as_str())
+                !priced
+                    && !budget.provider_tokens.contains_key(name.as_str())
+                    && !(budget.chatgpt_tokens.is_some() && signed_in(config, name))
             })
             .cloned()
             .collect();
@@ -1384,8 +1425,8 @@ fn budget_holds(running: &BTreeMap<String, bool>, before: &str, after: &str) -> 
     Err(format!(
         "A cap in dollars is counted with prices, and {} would have none and no cap in \
          tokens, so what is used there would not be counted. Give {them} prices under \
-         [providers.NAME.pricing], cap {them} in tokens under [budget.provider_tokens], or \
-         set allow_unpriced under [budget].",
+         [providers.NAME.pricing], cap {them} in tokens under [budget.provider_tokens], or with \
+         chatgpt_tokens for a ChatGPT plan, or set allow_unpriced under [budget].",
         new.join(" and "),
     ))
 }

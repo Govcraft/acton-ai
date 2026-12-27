@@ -2678,7 +2678,9 @@ fn outcome_for(error: &ActonAIError) -> &'static str {
         Kind::BudgetExceeded { .. }
         | Kind::BudgetWouldBeExceeded { .. }
         | Kind::TokenCapReached { .. }
-        | Kind::TokenCapWouldBeExceeded { .. } => "budget_exceeded",
+        | Kind::TokenCapWouldBeExceeded { .. }
+        | Kind::SignInTokenCapReached { .. }
+        | Kind::SignInTokenCapWouldBeExceeded { .. } => "budget_exceeded",
         Kind::ToolRoundsExceeded { .. } => "tool_rounds_exceeded",
         // A team watching a fleet wants these apart from the round limit:
         // one says the work was long, these say the model was lost.
@@ -2891,6 +2893,29 @@ fn refusal(decision: BudgetDecision) -> Result<(), ActonAIError> {
         } => Err(ActonAIError::new(
             crate::error::ActonAIErrorKind::TokenCapWouldBeExceeded {
                 provider,
+                limit_tokens,
+                committed_tokens,
+                request_tokens,
+            },
+        )),
+        // The one cap that providers share is the ChatGPT sign-in's.
+        BudgetDecision::SharedTokensSpent {
+            limit_tokens,
+            spent_tokens,
+            ..
+        } => Err(ActonAIError::new(
+            crate::error::ActonAIErrorKind::SignInTokenCapReached {
+                limit_tokens,
+                spent_tokens,
+            },
+        )),
+        BudgetDecision::SharedTokensWouldExceed {
+            limit_tokens,
+            committed_tokens,
+            request_tokens,
+            ..
+        } => Err(ActonAIError::new(
+            crate::error::ActonAIErrorKind::SignInTokenCapWouldBeExceeded {
                 limit_tokens,
                 committed_tokens,
                 request_tokens,

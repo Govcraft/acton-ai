@@ -1138,6 +1138,25 @@ impl Facts<'_> {
         )
     }
 
+    /// The cap in tokens on all the providers of a ChatGPT sign-in.
+    fn sign_in_cap(&self) -> SettingEntry {
+        self.entry(
+            key(["budget", "chatgpt_tokens"]),
+            Described {
+                what: What::TokenCap,
+                name: "sign-in cap",
+                group: SettingGroup::Safety,
+                about: "The most tokens a run may use on all the providers of your ChatGPT \
+                        sign-in together. What they used before the cap was set counts too. \
+                        Use of your plan outside the run is not seen.",
+                kind: SettingKind::Tokens,
+                when: self.caps_when(),
+                resets: true,
+            },
+            None,
+        )
+    }
+
     fn window(&self, held: Option<&NamedProviderConfig>, mark: &SettingProvider) -> SettingEntry {
         let mut entry = self.entry(
             key(["providers", &mark.name, "context_window_tokens"]),
@@ -1209,6 +1228,14 @@ pub(crate) fn listed(facts: &Facts<'_>) -> Vec<SettingEntry> {
     ));
     entries.extend(marked.iter().map(|(mark, _)| facts.provider_cap(mark)));
     entries.extend(marked.iter().map(|(mark, _)| facts.token_cap(mark)));
+    // Only where it would hold something, or is set and holds nothing.
+    let capped = config
+        .budget
+        .as_ref()
+        .is_some_and(|budget| budget.chatgpt_tokens.is_some());
+    if capped || marked.iter().any(|(_, held)| held.uses_chatgpt_plan()) {
+        entries.push(facts.sign_in_cap());
+    }
     entries.extend(
         marked
             .iter()
