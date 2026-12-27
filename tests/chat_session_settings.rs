@@ -15,6 +15,7 @@ use acton_ai::llm::{ReasoningEffort, SamplingParams};
 use acton_ai::memory::{InitMemoryStore, MemoryStore, PersistenceConfig};
 use acton_ai::prelude::*;
 use acton_ai::session::asked::{AnswerSetting, SettingAnswer};
+use acton_ai::session::back::GoBack;
 use acton_ai::session::chat::{Submit, CLOSE_LIMIT};
 use acton_ai::session::choices::{ChoiceMade, ChooseForConversation};
 use acton_ai::session::note::Sent;
@@ -476,4 +477,30 @@ async fn a_proposal_is_put_to_nobody_when_nobody_is_there() {
     let id = proposed(&session).await.id;
     assert!(answer(&session, AnswerSetting::new(id, SettingAnswer::ForChat)).await);
     assert_eq!(answered(&session, 8).await.text.as_ref(), "Thank you.");
+}
+
+#[tokio::test]
+async fn a_chat_that_goes_back_keeps_what_was_chosen_for_it() {
+    let one = MockServer::start(vec![Round::text("First.")]).await;
+    let other = MockServer::start(Vec::new()).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let app = App::new(&two(&one, &other), &folder).await;
+    let session = app.open().await;
+    say(&session, "one").await;
+    answered(&session, 2).await;
+    let at = session.view().rows[0].id.clone();
+    let chat = session.running().await.expect("it runs");
+
+    // The choice may still be on its way to the store.
+    let choose = ChooseForConversation::new(provider(&app.ai, "other"));
+    let back = GoBack::conversation(at, "main-before");
+    let (made, went) = tokio::join!(
+        chat.ask_with_timeout(choose, PATIENCE),
+        chat.ask_with_timeout(back, PATIENCE),
+    );
+
+    assert_eq!(made.expect("it answers"), ChoiceMade::Kept);
+    assert!(went.expect("it answers").goes_on().is_some());
+    let settings = app.open().await.view().settings;
+    assert_eq!(settings.provider, OpensOn::Chosen("other".to_string()));
 }

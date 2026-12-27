@@ -44,16 +44,19 @@ pub struct View {
     pub settings: ChatSettings,
     /// What is not in the store yet.
     pub unsaved: Unsaved,
+    /// Whether the chat is [going back](super::back::GoBack) to an earlier
+    /// message. Nothing new is taken then, and nothing waits meanwhile.
+    pub going_back: bool,
     /// Whether the chat is closing. Nothing new is taken then.
     pub closing: bool,
 }
 
 impl View {
     /// How the last question can be put to the model again. `None` while
-    /// something runs, while the chat closes, and when nothing was asked.
+    /// something runs, while the chat goes back or closes, and when nothing was asked.
     #[must_use]
     pub fn retry(&self) -> Option<Retry> {
-        if self.turn.is_some() || self.command.is_some() || self.closing {
+        if self.turn.is_some() || self.command.is_some() || self.going_back || self.closing {
             return None;
         }
         Retry::of(&self.rows)

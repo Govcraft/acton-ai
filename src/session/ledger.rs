@@ -136,9 +136,9 @@ impl Ledger {
         });
     }
 
-    /// Has the message about a command saved as `row`: whatever `history`
-    /// holds that is new.
-    pub(super) fn keep_command(&mut self, row: RowId, history: &[Message]) {
+    /// Has a note saved as `row`, as the one about a command: whatever
+    /// `history` holds that is new.
+    pub(super) fn keep_note(&mut self, row: RowId, history: &[Message]) {
         let added = self.takes(history, &[], Attempt::First, &[]);
         self.entries.push_back(Entry {
             row,
@@ -357,7 +357,7 @@ mod tests {
     fn a_command_is_no_question() {
         let mut history = vec![Message::user(crate::memory::note::wrap("$ ls"))];
         let mut ledger = Ledger::new(Saved::default().at(0), &[]);
-        ledger.keep_command(RowId::new(), &history);
+        ledger.keep_note(RowId::new(), &history);
         ledger.asks(&history, &[], &Message::user("one"), false);
         asked_and_answered(&mut history, "one", "First.");
         assert_eq!(turn_over(&mut ledger, &history).1, Some(0));

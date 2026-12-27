@@ -548,6 +548,10 @@ impl Approvals {
                 );
             }
         });
+        desk.mutate_on_sync::<AlsoAlways>(|actor, ctx| {
+            let AlsoAlways { from, to } = ctx.message();
+            actor.model.also_always(from, to);
+        });
         desk.mutate_on_sync::<AskEachTime>(|actor, ctx| {
             actor.model.ask_each_time(&ctx.message().tool);
         });
@@ -658,6 +662,19 @@ impl Approvals {
         }
     }
 
+    /// What a person answered "always" to in `from` needs no question in
+    /// `to` either, which goes on from it. What they answer there later
+    /// counts for one of the two.
+    pub(crate) async fn also_always(&self, from: &ConversationId, to: &ConversationId) {
+        if let Some(desk) = self.desk.get() {
+            desk.send(AlsoAlways {
+                from: from.clone(),
+                to: to.clone(),
+            })
+            .await;
+        }
+    }
+
     /// The mode the desk rules by now. Under
     /// [`never_unasked`](Self::never_unasked) that is `ask` where the
     /// configuration says `auto`. `None` where no desk is open or it does
@@ -732,6 +749,13 @@ struct Unstaffed {
 #[acton_message]
 struct SetMode {
     mode: ApprovalMode,
+}
+
+/// What was always allowed in one conversation is allowed in the other too.
+#[acton_message]
+struct AlsoAlways {
+    from: ConversationId,
+    to: ConversationId,
 }
 
 /// Every call of this tool is asked about from now on.
@@ -906,6 +930,16 @@ impl Desk {
             tools.remove(tool);
         }
         self.each_time.insert(tool.to_owned());
+    }
+
+    /// Has `to` start with the "always" answers `from` has.
+    fn also_always(&mut self, from: &ConversationId, to: &ConversationId) {
+        if let Some(tools) = self.remembered.get(&Some(from.clone())).cloned() {
+            self.remembered
+                .entry(Some(to.clone()))
+                .or_default()
+                .extend(tools);
+        }
     }
 
     /// The mode in force: the one that was named, or stricter.
@@ -1680,6 +1714,31 @@ mod tests {
             .decide(call("write_file", json!({"path": "a"})))
             .await;
         assert_eq!(asked(&person).await, 2);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_chat_that_goes_on_from_another_has_its_always() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let approvals = open(&mut runtime, ApprovalMode::Ask, &[]).await;
+        let person = person(&mut runtime, Answer::Always).await;
+        approvals.staff(&person).await;
+        let [old, new] = [ConversationId::new(), ConversationId::new()];
+        let calls = |tool: &str, conversation: &ConversationId| ToolInvocation {
+            conversation: Some(conversation.clone()),
+            ..call(tool, json!({"command": "ls"}))
+        };
+        approvals.decide(calls("bash", &old)).await;
+        assert_eq!(asked(&person).await, 1);
+
+        approvals.also_always(&old, &new).await;
+        approvals.decide(calls("bash", &new)).await;
+        assert_eq!(asked(&person).await, 1);
+
+        // From there on each has its own.
+        approvals.decide(calls("write_file", &new)).await;
+        approvals.decide(calls("write_file", &old)).await;
+        assert_eq!(asked(&person).await, 3);
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 

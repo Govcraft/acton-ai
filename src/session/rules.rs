@@ -12,6 +12,7 @@
 //! goes with the next save.
 
 use super::asked::{AskedCall, SettingAnswer};
+use super::back::NotBack;
 use super::choices::ChatSettings;
 use super::note::{AnsweredBy, Consent, Ending, Receipt, Returned, Tool};
 use super::row::{sources, Added, Answer, Command, Question, Row, RowId, What};
@@ -212,6 +213,18 @@ pub enum Event {
     },
     /// The person wants to begin again under the same name.
     ClearRequested,
+    /// The person wants to go back to an earlier message.
+    GoBackRequested,
+    /// What [`Effect::GoBack`] asked for is over.
+    WentBack {
+        /// What the model was told of it, and the row that is.
+        noted: Option<(RowId, Arc<str>)>,
+        /// Whether the chat goes on as another conversation, so that this
+        /// session is over.
+        goes_on_elsewhere: bool,
+        /// When.
+        at: EventTime,
+    },
     /// The chat is to be closed.
     CloseRequested,
     /// Closing has taken as long as it may. The chat closes with whatever
@@ -339,6 +352,12 @@ pub enum Effect {
     NotOpen,
     /// The chat is not cleared: something runs, waits or is being saved.
     NotCleared,
+    /// Go back now: nothing runs and everything is saved. The end follows
+    /// as [`Event::WentBack`]. Given out again to whoever carries on with a
+    /// chat that was in the middle of it.
+    GoBack,
+    /// The chat does not go back, and nothing was changed.
+    NotBack(NotBack),
     /// Nothing runs any more and the last save is answered, so the session
     /// can let go of the chat. Said once.
     Close,
@@ -352,6 +371,9 @@ pub enum Refusal {
     Empty,
     /// The chat is closing.
     Closing,
+    /// The chat is going back to an earlier message. What is said next
+    /// depends on what comes of that.
+    GoingBack,
 }
 
 /// An open chat, by its rules. See the [module documentation](self).
@@ -373,6 +395,7 @@ pub struct Rules {
     saving: Option<RowId>,
     /// The turns that are over and may have a tool that still lets go.
     settling: Vec<TurnId>,
+    going_back: GoingBack,
     closing: Closing,
 }
 
@@ -381,6 +404,17 @@ pub struct Rules {
 enum Running {
     Turn(LiveTurn),
     Command(RunningCommand),
+}
+
+/// How far a chat is with going back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum GoingBack {
+    #[default]
+    No,
+    /// Asked for. Something is still being saved, or a tool lets go.
+    Asked,
+    /// [`Effect::GoBack`] was given out.
+    Begun,
 }
 
 /// How far a chat is with closing.
@@ -560,6 +594,11 @@ impl Rules {
             running: turn.or(command),
             queue: view.queue,
             unsaved: view.unsaved,
+            going_back: if view.going_back {
+                GoingBack::Asked
+            } else {
+                GoingBack::No
+            },
             closing: if view.closing {
                 Closing::Asked
             } else {
@@ -605,6 +644,7 @@ impl Rules {
             asked_settings: Arc::from(self.proposed.as_slice()),
             unsaved: self.unsaved.clone(),
             settings: ChatSettings::default(),
+            going_back: self.going_back != GoingBack::No,
             closing: self.closing != Closing::Open,
         }
     }
@@ -628,6 +668,7 @@ impl Rules {
     /// hand changes nothing.
     pub fn apply(&mut self, event: Event) -> Vec<Effect> {
         let mut effects = self.changed_by(event);
+        effects.extend(self.goes_back());
         effects.extend(self.closed());
         effects
     }
@@ -759,16 +800,30 @@ impl Rules {
             }
             Event::NotSaved { row, why, at } => {
                 if self.saving.take_if(|saving| *saving == row).is_some() {
-                    self.unsaved.why = Some(why);
+                    self.unsaved.why = Some(Arc::clone(&why));
+                    if self.going_back == GoingBack::Asked {
+                        self.going_back = GoingBack::No;
+                        return vec![Effect::NotBack(NotBack::NotSaved { why })];
+                    }
                     return self.go_on(at);
                 }
             }
             Event::ClearRequested => return self.cleared(),
+            Event::GoBackRequested => return self.asked_to_go_back(),
+            Event::WentBack {
+                noted,
+                goes_on_elsewhere,
+                at,
+            } => return self.went_back(noted, goes_on_elsewhere, at),
             Event::CloseRequested => {
                 if self.closing == Closing::Open {
                     self.closing = Closing::Asked;
                     let mut effects = self.stop(None);
-                    if self.running.is_none() && self.saving.is_none() {
+                    if self.going_back == GoingBack::Asked {
+                        self.going_back = GoingBack::No;
+                        effects.push(Effect::NotBack(NotBack::Closing));
+                    }
+                    if self.may_save() {
                         // What an earlier save could not keep gets a last
                         // try.
                         effects.extend(self.save_next());
@@ -783,7 +838,7 @@ impl Rules {
                 }
             }
             Event::Started => {
-                if !self.is_busy() {
+                if self.may_save() {
                     return self.save_next();
                 }
             }
@@ -806,8 +861,13 @@ impl Rules {
     }
 
     /// Whether something has to end before the next thing starts.
-    const fn is_busy(&self) -> bool {
-        self.running.is_some() || self.saving.is_some()
+    fn is_busy(&self) -> bool {
+        self.running.is_some() || self.saving.is_some() || self.going_back != GoingBack::No
+    }
+
+    /// Whether the store can be asked to keep something now.
+    fn may_save(&self) -> bool {
+        self.running.is_none() && self.saving.is_none() && self.going_back != GoingBack::Begun
     }
 
     fn submitted(
@@ -821,6 +881,8 @@ impl Rules {
         let nothing = said.text.is_empty() || self.command_in(&said.text) == Some("");
         let because = if self.closing != Closing::Open {
             Refusal::Closing
+        } else if self.going_back != GoingBack::No {
+            Refusal::GoingBack
         } else if nothing && said.images.is_empty() {
             Refusal::Empty
         } else {
@@ -1025,6 +1087,64 @@ impl Rules {
         // before.
         self.rows = Arc::default();
         vec![Effect::Clear]
+    }
+
+    /// What was just answered may still be on its way to the store, and a
+    /// tool of it may still let go. Both end by themselves, so going back
+    /// waits for them. It waits for nothing the person would have to end.
+    fn asked_to_go_back(&mut self) -> Vec<Effect> {
+        let not = if self.closing != Closing::Open {
+            NotBack::Closing
+        } else if self.going_back != GoingBack::No {
+            NotBack::GoingBack
+        } else if self.running.is_some() {
+            NotBack::Busy
+        } else if !self.queue.is_empty() {
+            NotBack::Waiting
+        } else {
+            self.going_back = GoingBack::Asked;
+            return if self.may_save() {
+                self.save_next()
+            } else {
+                Vec::new()
+            };
+        };
+        vec![Effect::NotBack(not)]
+    }
+
+    /// Says once that the chat can go back now.
+    fn goes_back(&mut self) -> Option<Effect> {
+        let at_rest = self.running.is_none()
+            && self.saving.is_none()
+            && self.unsaved.rows.is_empty()
+            && self.settling.is_empty();
+        if self.going_back != GoingBack::Asked || !at_rest {
+            return None;
+        }
+        self.going_back = GoingBack::Begun;
+        Some(Effect::GoBack)
+    }
+
+    fn went_back(
+        &mut self,
+        noted: Option<(RowId, Arc<str>)>,
+        goes_on_elsewhere: bool,
+        at: EventTime,
+    ) -> Vec<Effect> {
+        if self.going_back != GoingBack::Begun {
+            return Vec::new();
+        }
+        self.going_back = GoingBack::No;
+        if goes_on_elsewhere && self.closing == Closing::Open {
+            self.closing = Closing::Asked;
+        }
+        match noted {
+            Some((row, note)) => {
+                self.push(Row::named(row.clone(), What::Noted(note)));
+                self.keep(row, at)
+            }
+            None => self.go_on(at),
+        }
     }
 
     /// Says once that a chat which is closing is at rest.
