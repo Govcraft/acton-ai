@@ -5876,8 +5876,14 @@ impl ActonAIBuilder {
         // Open before anything can call a tool, and listening before
         // anything can change a setting.
         if let Some(approvals) = &approvals {
+            let secrets = crate::secrets::SecretSource::from(keys.clone());
+            #[cfg(any(feature = "tls-ring", feature = "fips"))]
+            let secrets = match &chatgpt {
+                Some(chatgpt) => secrets.with_sign_in(chatgpt.clone()),
+                None => secrets,
+            };
             approvals
-                .open(&mut runtime, approval_mode, listed_tools, keys.clone())
+                .open(&mut runtime, approval_mode, listed_tools, secrets)
                 .await;
             if shell_needs_asking {
                 approvals.ask_each_time("bash").await;

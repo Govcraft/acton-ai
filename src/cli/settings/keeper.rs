@@ -1537,7 +1537,7 @@ pub(crate) mod tests {
                 runtime,
                 approvals.named_under(&crate::config::ActonAIConfig::default()),
                 None,
-                crate::secrets::Secrets::default(),
+                crate::secrets::SecretSource::default(),
             )
             .await;
         let reach = Reach {
@@ -1596,7 +1596,7 @@ pub(crate) mod tests {
             preapproved: Vec::new(),
         });
         let named = approvals.named_under(&crate::config::ActonAIConfig::default());
-        let secrets = crate::secrets::Secrets::default();
+        let secrets = crate::secrets::SecretSource::default();
         approvals.open(&mut runtime, named, None, secrets).await;
         let reach = Reach {
             approvals: Some(approvals),
