@@ -28,8 +28,9 @@ pub(super) struct Whom {
     pub(super) asks: ProviderInfo,
     /// What answered the turn first.
     pub(super) turn: TurnAsked,
-    /// Whether the runs send the turn to a service that it was not sent to.
-    elsewhere: bool,
+    /// Where the turn was sent: the provider's name and its place, as far
+    /// as the record says, of each request.
+    went: Vec<(String, Option<ProviderLocation>)>,
 }
 
 impl Whom {
@@ -63,29 +64,40 @@ impl Whom {
             .or_else(|| providers.iter().find(|info| info.is_default))?
             .clone();
         // A turn that went on with a stand-in was sent there too.
-        let was_there = rounds().any(|round| match written.location_of(round) {
+        let went = rounds()
+            .map(|round| (round.provider.clone(), written.location_of(round)))
+            .collect();
+        Some(Self { asks, turn, went })
+    }
+
+    /// Whether `asks` is a service that the turn was not sent to.
+    fn is_elsewhere(&self, asks: &ProviderInfo) -> bool {
+        let was_there = self.went.iter().any(|(provider, there)| match there {
             // Two that nobody knows the place of are one when it is the same
             // provider.
             Some(ProviderLocation::Unknown) => {
-                asks.location == ProviderLocation::Unknown && round.provider == asks.name
+                asks.location == ProviderLocation::Unknown && *provider == asks.name
             }
-            Some(there) => there == asks.location,
+            Some(there) => *there == asks.location,
             None => false,
         });
-        Some(Self {
-            elsewhere: asks.location != ProviderLocation::ThisMachine && !was_there,
-            asks,
-            turn,
-        })
+        asks.location != ProviderLocation::ThisMachine && !was_there
     }
 
-    /// Why the person has to agree to it.
-    pub(super) fn needs_yes(&self) -> impl Iterator<Item = NeedsYes> {
+    /// Whether the runs ask another model than the turn did.
+    pub(super) fn is_another_model(&self) -> bool {
         let model = self.turn.model.as_ref();
-        let another = model.is_some_and(|model| *model != self.asks.model);
+        model.is_some_and(|model| *model != self.asks.model)
+    }
+
+    /// Why the person has to agree to it, when a second set of runs asks
+    /// `now`.
+    pub(super) fn needs_yes(&self, now: Option<&ProviderInfo>) -> impl Iterator<Item = NeedsYes> {
+        let elsewhere = self.is_elsewhere(&self.asks);
+        let elsewhere = elsewhere || now.is_some_and(|now| self.is_elsewhere(now));
         [
-            (self.elsewhere, NeedsYes::GoesElsewhere),
-            (another, NeedsYes::AnotherModel),
+            (elsewhere, NeedsYes::GoesElsewhere),
+            (self.is_another_model(), NeedsYes::AnotherModel),
         ]
         .into_iter()
         .filter_map(|(holds, reason)| holds.then_some(reason))

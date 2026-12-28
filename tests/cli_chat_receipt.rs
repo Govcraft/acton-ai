@@ -1357,6 +1357,76 @@ async fn runs_whose_check_changed_since_they_were_described_are_described_again(
     assert_eq!(server.requests().len(), 2, "the turn and one run");
 }
 
+/// A turn is run as it was and as the chat is set now. What starts is what
+/// the person was shown, also of the chat's own settings.
+#[tokio::test]
+async fn a_turn_is_compared_with_the_same_turn_as_the_chat_is_set_now() {
+    let server = MockServer::start(vec![
+        Round::text("It has 15 lines.").with_usage(100_000, 12),
+        Round::text("It has 15 lines.").with_usage(100_000, 12),
+        Round::text("It has 15 lines.").with_usage(100_000, 12),
+    ])
+    .await;
+    let dir = project(&server, "");
+    let shown = on_a_terminal(dir.path(), |terminal| {
+        typing(
+            terminal,
+            &[
+                ("Message the model", b"how many lines?\r"),
+                ("recorded ", b"/case {\"contains\": \"15\"}\r"),
+                ("added case", b"/again 1 now\r"),
+                ("nothing to compare", b"/settings temperature 0.3\r"),
+                ("From your next message", b"/again 1 now\r"),
+                ("Start with", b"/settings temperature 0.7\r"),
+                ("From your next message", b"/again go\r"),
+                // Nothing has been asked of the model by then.
+                ("settings changed since", b"/again go\r"),
+                ("records in", b"\x04"),
+            ],
+        )
+    })
+    .await
+    .left;
+    for said in [
+        "runs 2 more times: 1 as recorded, 1 as this chat is set now",
+        "not set → 0.7",
+        "the turn cost $0.30, so 2 like it is about $0.60",
+        "recorded  ✓ passed",
+        "set now   ✓ passed",
+        "as recorded   1 of 1 passed",
+        "as set now    1 of 1 passed",
+        "no difference is shown",
+    ] {
+        assert!(shown.contains(said), "{said}: {shown}");
+    }
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3, "the turn and two runs");
+    let (turn, runs) = requests.split_first().expect("three requests");
+    assert_eq!(turn.get("temperature"), None);
+    // Both are out at once, so either can be first.
+    for temperature in [None, Some(&json!(0.7))] {
+        let run = runs
+            .iter()
+            .find(|run| run.get("temperature") == temperature);
+        let run = run.expect("a run was sent with it");
+        assert_eq!(run["messages"], turn["messages"]);
+    }
+    // A comparison is no baseline: it is made in the chat and stays there.
+    let mut folders = vec![dir.path().join(".data")];
+    let mut records = 0;
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).expect("a folder") {
+            let path = entry.expect("an entry").path();
+            assert!(!path.ends_with("results.json"), "{path:?}");
+            records += usize::from(path.ends_with("now/records"));
+            if path.is_dir() {
+                folders.push(path);
+            }
+        }
+    }
+    assert_eq!(records, 1);
+}
+
 /// The turn after a tool call is sent the call and its result, and so is a
 /// run of that turn. A dataset is not written with them unasked, neither by
 /// the chat nor by `acton-ai case`.

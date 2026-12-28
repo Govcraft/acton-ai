@@ -12,8 +12,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use acton_ai::again::{
-    AgainErrorKind, Doubt, NeedsYes, NotOnRecord, PlanRuns, PlanTurn, Run, RunEnding, RunFinished,
-    RunPlan, RunsAgain, RunsConfig, RunsFinished, StartRuns, StopRuns, ToolsRun, MOST_RUNS,
+    AgainErrorKind, Difference, Doubt, NeedsYes, NotOnRecord, PlanRuns, PlanTurn, PromptFrom, Run,
+    RunEnding, RunFinished, RunPlan, RunSet, RunsAgain, RunsConfig, RunsFinished, SentWith,
+    StartRuns, StopRuns, ToolsRun, MOST_RUNS,
 };
 use acton_ai::case::{Cases, CasesConfig, Expect, KeepWritten};
 use acton_ai::config::{ActonAIConfig, SandboxFileConfig};
@@ -946,4 +947,234 @@ async fn no_backup_stands_in_for_the_provider_of_the_plan() {
     let ending = &over.runs[0].ending;
     assert!(matches!(ending, RunEnding::Broke { .. }), "{ending:?}");
     assert_eq!(count(&backup), 1, "the backup was asked");
+}
+
+/// A model that answers with its own name, and tells what it was sent.
+#[derive(Debug)]
+struct Named {
+    name: &'static str,
+    asked: mpsc::UnboundedSender<(&'static str, String, Option<SamplingParams>)>,
+}
+
+#[async_trait]
+impl LLMClient for Named {
+    async fn send_request(
+        &self,
+        request: ClientRequest<'_>,
+    ) -> Result<LLMClientResponse, LLMError> {
+        let system = request.messages[0].content.to_string();
+        let _ = self
+            .asked
+            .send((self.name, system, request.sampling.cloned()));
+        let usage = Usage {
+            input_tokens: 1_000,
+            output_tokens: 10,
+            ..Usage::default()
+        };
+        let answer = LLMClientResponse::new(format!("I am {}.", self.name), StopReason::EndTurn);
+        Ok(answer.with_usage(usage))
+    }
+
+    fn provider_name(&self) -> &'static str {
+        self.name
+    }
+}
+
+/// The record of a turn that the model `small` on this machine was asked
+/// with the system message `system`, a temperature and a limit on rounds.
+fn sent_with(system: &str, more: Value) -> (TurnId, Arc<RunRecord>) {
+    let mut round = json!({
+        "provider": "small", "model": "small", "location": "this_machine",
+        "sampling": { "temperature": 0.5 },
+        "messages_added": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": "What is ten" },
+        ],
+    });
+    for (key, value) in more.as_object().expect("an object") {
+        round[key] = value.clone();
+    }
+    let (id, record) = asked_by(round, json!({}));
+    let mut record = serde_json::to_value(&*record).expect("it is a record");
+    record["meta"]["settings"] = json!({ "max_tool_rounds": 10 });
+    record["usage"]["input_tokens"] = json!(2_000);
+    let record = serde_json::from_value(record).expect("it is a record");
+    (id, Arc::new(record))
+}
+
+/// A temperature of a half, as [`sent_with`] has it.
+fn half() -> SamplingParams {
+    SamplingParams::new().with_temperature(0.5)
+}
+
+/// One yes covers both sets, each is sent its own, in turns, and their
+/// rates are told apart. The chat's settings changing in between starts
+/// nothing.
+#[tokio::test]
+async fn a_turn_runs_as_recorded_and_as_the_chat_is_set_now() {
+    let (asks, mut asked) = mpsc::unbounded_channel();
+    let adds = move |mut builder: ActonAIBuilder| {
+        for (name, url) in [("small", HERE), ("large", HOSTED)] {
+            let asked = asks.clone();
+            let config = ProviderConfig::custom(name).with_base_url(url);
+            builder = builder.provider_client(name, config, Arc::new(Named { name, asked }));
+        }
+        builder.default_provider("small")
+    };
+    let ai = adds(ActonAI::builder().app_name("runs-again-now"))
+        .pricing("large", ModelPricing::from_dollars_per_mtok(3.0, 15.0))
+        .launch()
+        .await
+        .expect("it launches");
+    let dir = tempfile::tempdir().expect("a folder");
+    let how = RunsConfig::new(dir.path().join("again"), unsandboxed()).building(adds);
+    let runs = RunsAgain::start(&ai, how).await;
+    let chat = ConversationId::new();
+    let was = "Be brief.\n\nToday's date is Friday, 2026-12-25. It is late.";
+    let set = |system: &str| SentWith::new("large", half(), 5).with_system(system);
+    let now = set("Be kind.\n\nToday's date is Friday, 2026-12-25. It is late.");
+    let plan = || async {
+        let (id, record) = sent_with(was, json!({}));
+        let ask = PlanRuns::new(chat.clone(), id, record, dir.path(), 2)
+            .checking(contains("large"))
+            .compared_with(now.clone());
+        let planned = runs.ask(ask).await.expect("it is answered").result;
+        planned.expect("the runs can be made")
+    };
+    let shown = plan().await;
+    assert_eq!(
+        (shown.times, shown.runs(), &*shown.provider),
+        (2, 4, "small")
+    );
+    assert_eq!(shown.needs_yes, [NeedsYes::GoesElsewhere, NeedsYes::Cost]);
+    // A model of this machine answers one at a time.
+    assert_eq!(shown.at_once, 1);
+    let compared = shown.compared.as_ref().expect("it compares");
+    assert_eq!((&*compared.model, compared.priced), ("large", true));
+    assert_eq!(compared.location.host(), Some("api.example.com"));
+    // 2,000 tokens at 3 dollars a million.
+    assert_eq!(compared.cost_microusd, Some(6_000));
+    let [Difference::Provider { .. }, Difference::Model { from, to }, Difference::Prompt(prompt), Difference::ToolRounds { from: 10, to: 5 }] =
+        &compared.differs[..]
+    else {
+        panic!("{:?}", compared.differs);
+    };
+    assert_eq!((&**from, &**to), ("small", "large"));
+    assert_eq!(prompt.part, PromptFrom::Prompt);
+    assert_eq!((&*prompt.from, &*prompt.to), ("Be brief.", "Be kind."));
+
+    let (screen, mut heard) = front_end(&ai).await;
+    let both = [NeedsYes::GoesElsewhere, NeedsYes::Cost];
+    let start = |plan: &RunPlan| StartRuns::new(plan.batch.clone(), &screen).agreeing_to(both);
+    for start in [start(&shown), start(&plan().await).set_as(set("Be quick."))] {
+        let batch = start.batch.clone();
+        // The first was replaced by the plan after it.
+        let expected = if batch == shown.batch {
+            AgainErrorKind::NoPlan
+        } else {
+            AgainErrorKind::SetupChanged
+        };
+        let refused = runs.ask(start).await.expect("answered").result;
+        assert_eq!(refused.expect_err("nothing starts").kind, expected);
+    }
+    // Not to say how the chat is set is no yes, and drops the plan.
+    let unsaid = plan().await;
+    for why in [AgainErrorKind::SetupChanged, AgainErrorKind::NoPlan] {
+        let refused = runs.ask(start(&unsaid)).await.expect("answered").result;
+        assert_eq!(refused.expect_err("nothing starts").kind, why);
+    }
+    assert!(asked.try_recv().is_err(), "a model was asked");
+
+    let good = plan().await;
+    let start = start(&good).set_as(now.clone());
+    assert_eq!(runs.ask(start).await.expect("answered").result, Ok(()));
+    let (ran, over) = all_of(&mut heard).await;
+    let each = |run: &Run| (run.set, run.number);
+    use RunSet::{Now, Recorded};
+    assert_eq!(
+        ran.iter().map(|ran| each(&ran.run)).collect::<Vec<_>>(),
+        [(Recorded, 1), (Now, 1), (Recorded, 2), (Now, 2)]
+    );
+    assert_eq!(
+        over.runs.iter().map(each).collect::<Vec<_>>(),
+        [(Recorded, 1), (Recorded, 2), (Now, 1), (Now, 2)]
+    );
+    for _ in 0..2 {
+        for (name, system) in [
+            ("small", was),
+            ("large", now.system.as_deref().expect("one")),
+        ] {
+            let sent = asked.recv().await.expect("a run asked");
+            assert_eq!(sent, (name, system.to_string(), Some(half())));
+        }
+    }
+    let rate = |rate: Option<acton_ai::again::PassRate>| rate.map(|rate| (rate.passed, rate.of));
+    assert_eq!(
+        (rate(over.rate), rate(over.rate_now)),
+        (Some((0, 2)), Some((2, 2)))
+    );
+    let change = over.change.expect("both have a rate");
+    assert!((change.change - 1.0).abs() < 1e-12, "{change:?}");
+    assert_eq!(over.tally().answered, 4);
+    assert_eq!(over.tally_in(Now).cost_microusd, Some(2 * 3_150));
+    for (run, folder) in over
+        .runs
+        .iter()
+        .zip(["records", "records", "now/records", "now/records"])
+    {
+        let record = run.record.as_ref().expect("it is recorded");
+        assert_eq!(record.parent(), Some(&*good.folder.join(folder)));
+    }
+}
+
+/// Where a comparison would say nothing, no plan is made and the answer says
+/// why.
+#[tokio::test]
+async fn nothing_is_compared_with_a_turn_that_cannot_run_as_it_was() {
+    let client = Arc::new(Plain {
+        answers: true,
+        asked: Arc::default(),
+    });
+    let config = ProviderConfig::custom("small").with_base_url(HERE);
+    let ai = ActonAI::builder()
+        .app_name("runs-again-not")
+        .provider_client("small", config, client)
+        .default_provider("small");
+    let ai = ai.launch().await.expect("it launches");
+    let dir = tempfile::tempdir().expect("a folder");
+    let how = RunsConfig::new(dir.path().join("again"), unsandboxed());
+    let runs = RunsAgain::start(&ai, how).await;
+    let same = || SentWith::new("small", half(), 10).with_system("Be brief.");
+    let other = || same().with_system("Be kind.");
+    let model = "older".to_string();
+    let prompt = vec![NotOnRecord::SystemPrompt];
+    for (more, now, times, why) in [
+        (json!({}), same(), 1, AgainErrorKind::NothingDiffers),
+        (
+            json!({ "model": "older" }),
+            other(),
+            1,
+            AgainErrorKind::ModelGone { model },
+        ),
+        (
+            json!({ "messages_carried": 1 }),
+            other(),
+            1,
+            AgainErrorKind::NotComparable { missing: prompt },
+        ),
+        (
+            json!({}),
+            other(),
+            11,
+            AgainErrorKind::HowMany {
+                asked: 11,
+                most: 10,
+            },
+        ),
+    ] {
+        let (id, record) = sent_with("Be brief.", more);
+        let ask = PlanRuns::new(ConversationId::new(), id, record, dir.path(), times);
+        let planned = runs.ask(ask.compared_with(now)).await.expect("answered");
+        assert_eq!(planned.result.expect_err("no plan").kind, why);
+    }
 }

@@ -11,7 +11,8 @@ use acton_reactive::prelude::*;
 use tokio::sync::mpsc;
 
 use crate::again::{
-    NeedsYes, NotOnRecord, Run, RunEnding, RunFinished, RunPlan, RunsFinished, Tally, ToolsRun,
+    Compared, Difference, NeedsYes, NotOnRecord, PassRate, PromptChange, PromptFrom, RateChange,
+    Run, RunEnding, RunFinished, RunPlan, RunSet, RunsFinished, Tally, ToolsRun,
 };
 use crate::case::CheckFailure;
 use crate::cli::commands::eval::doubted;
@@ -21,6 +22,9 @@ use crate::providers::ProviderLocation;
 
 use super::receipt::{tokens_in_short, usd};
 use super::text::{elapsed, truncate, width, Line, Tone};
+
+/// How much of a setting's value is shown.
+const VALUE: usize = 40;
 
 /// How wide a run's row is, so that its figures end in one column.
 const ROW: usize = 78;
@@ -78,17 +82,118 @@ fn named(missing: &[NotOnRecord]) -> String {
     names.join(", ")
 }
 
-/// Whom the runs ask, and whom the turn asked when that is not the same.
-/// Where the conversation goes to a service that it did not go to, that
-/// stands out.
-fn asks(plan: &RunPlan) -> Vec<Line> {
-    let place = |location: &ProviderLocation| match location {
+/// Where a provider is.
+fn place(location: &ProviderLocation) -> String {
+    match location {
         ProviderLocation::ThisMachine => "on this machine".to_string(),
         other => match other.host() {
             Some(host) => format!("at {host}"),
             None => "at an address its client doesn't tell".to_string(),
         },
+    }
+}
+
+/// That the turn goes to `location`, which it was not sent to.
+fn goes_to(location: &ProviderLocation) -> Line {
+    Line::plain(format!(
+        "    the turn and the conversation before it go {}, where this turn was not sent",
+        match location.host() {
+            Some(host) => format!("to {host}"),
+            None => "to that address".to_string(),
+        }
+    ))
+}
+
+/// What the runs as set now are sent otherwise than those as recorded, a
+/// line to each thing.
+fn differences(plan: &RunPlan, now: &Compared) -> Vec<Line> {
+    let mut said: Vec<(String, String)> = Vec::new();
+    let mut prompt = Vec::new();
+    let or_unset = |value: &Option<String>| match value {
+        Some(value) => truncate(value, VALUE),
+        None => "not set".to_string(),
     };
+    let asks = |model: &str, location| format!("{model} {}", place(location));
+    let (was, is) = (
+        asks(&plan.model, &plan.location),
+        asks(&now.model, &now.location),
+    );
+    if was != is {
+        said.push(("model".to_string(), format!("{was} → {is}")));
+    }
+    for difference in &now.differs {
+        match difference {
+            Difference::Provider { from, to } if was == is => {
+                said.push(("provider".to_string(), format!("{from} → {to}")));
+            }
+            Difference::Setting { name, from, to } => said.push((
+                match name.as_str() {
+                    "reasoning_effort" => "effort".to_string(),
+                    name => name.replace('_', " "),
+                },
+                format!("{} → {}", or_unset(from), or_unset(to)),
+            )),
+            Difference::ToolRounds { from, to } => {
+                said.push(("tool rounds".to_string(), format!("{from} → {to}")));
+            }
+            Difference::Prompt(change) => prompt.push(prompt_change(change)),
+            // The line on the model says it.
+            _ => {}
+        }
+    }
+    said.append(&mut prompt);
+    let column = said.iter().map(|(what, _)| width(what)).max().unwrap_or(0);
+    said.into_iter()
+        .map(|(what, how)| {
+            let gap = " ".repeat(column - width(&what) + 2);
+            Line::dim(format!("    {what}{gap}")).with(Tone::Plain, how)
+        })
+        .collect()
+}
+
+/// What changed in a part of the prompt: how many lines, or the day.
+fn prompt_change(change: &PromptChange) -> (String, String) {
+    let what = match change.part {
+        PromptFrom::Instructions => "AGENTS.md",
+        PromptFrom::Memory => "saved facts",
+        PromptFrom::Date => "date",
+        _ => "system prompt",
+    };
+    let how = match (&*change.from, &*change.to) {
+        ("", to) => match to.lines().count() {
+            _ if change.part == PromptFrom::Date => format!("not told → {}", day(to)),
+            1 => "added, 1 line".to_string(),
+            lines => format!("added, {lines} lines"),
+        },
+        (from, "") if change.part == PromptFrom::Date => format!("{} → not told", day(from)),
+        (_, "") => "taken out".to_string(),
+        (from, to) if change.part == PromptFrom::Date => format!("{} → {}", day(from), day(to)),
+        (from, to) => {
+            let changes = similar::TextDiff::from_lines(from, to);
+            let count = |tag| {
+                changes
+                    .iter_all_changes()
+                    .filter(|c| c.tag() == tag)
+                    .count()
+            };
+            let added = count(similar::ChangeTag::Insert);
+            let removed = count(similar::ChangeTag::Delete);
+            format!("changed: +{added} −{removed} lines")
+        }
+    };
+    (what.to_string(), how)
+}
+
+/// The day that the line with the date names.
+fn day(line: &str) -> &str {
+    let line = line.strip_prefix("Today's date is ").unwrap_or(line);
+    line.split_once('.').map_or(line, |(day, _)| day)
+}
+
+/// Whom the runs ask, and whom the turn asked when that is not the same.
+/// Where the conversation goes to a service that it did not go to, that
+/// stands out.
+fn asks(plan: &RunPlan) -> Vec<Line> {
     let dim = |text: String| Line::dim(format!("    {text}"));
     let turn = &plan.turn_asked;
     let whom = format!(
@@ -114,14 +219,8 @@ fn asks(plan: &RunPlan) -> Vec<Line> {
         (Some(provider), None) => format!("the turn asked {provider}, and got no answer"),
         _ => "the turn reached no model".to_string(),
     }));
-    if plan.needs_yes.contains(&NeedsYes::GoesElsewhere) {
-        lines.push(Line::plain(format!(
-            "    the turn and the conversation before it go {}, where this turn was not sent",
-            match plan.location.host() {
-                Some(host) => format!("to {host}"),
-                None => "to that address".to_string(),
-            }
-        )));
+    if plan.compared.is_none() && plan.needs_yes.contains(&NeedsYes::GoesElsewhere) {
+        lines.push(goes_to(&plan.location));
     }
     if plan.needs_yes.contains(&NeedsYes::AnotherModel) {
         lines.push(dim(
@@ -142,16 +241,55 @@ pub(crate) fn brief(plan: &RunPlan, check: Option<&str>) -> Vec<Line> {
         format!("{} more times", plan.times)
     };
     let folder = tilde(&plan.workspace);
-    let mut lines = vec![Line::plain(format!(
-        "  Turn …{} runs {times}, {}",
-        turn,
-        if plan.copies {
-            "each run on its own copy of the files"
-        } else {
-            "in place"
+    let files = if plan.copies {
+        "each run on its own copy of the files"
+    } else {
+        "in place"
+    };
+    let mut lines = Vec::new();
+    if let Some(now) = &plan.compared {
+        lines.push(Line::plain(format!(
+            "  Turn …{turn} runs {} more times: {} as recorded, {} as this chat is set now",
+            plan.runs(),
+            plan.times,
+            plan.times
+        )));
+        lines.extend(differences(plan, now));
+        // The one yes is for either. The turn went to one of the two at most.
+        if plan.needs_yes.contains(&NeedsYes::GoesElsewhere) {
+            let turn = &plan.turn_asked;
+            // Two places that nobody knows are one when it is the same
+            // provider.
+            let was_there = |provider: &String, place: &ProviderLocation| {
+                turn.location.as_ref() == Some(place)
+                    && (*place != ProviderLocation::Unknown
+                        || turn.provider.as_ref() == Some(provider))
+            };
+            let asked = [
+                (&plan.provider, &plan.location),
+                (&now.provider, &now.location),
+            ];
+            let mut places: Vec<_> = asked
+                .into_iter()
+                .filter(|(provider, place)| {
+                    **place != ProviderLocation::ThisMachine && !was_there(provider, place)
+                })
+                .map(|(_, place)| place)
+                .collect();
+            places.dedup();
+            lines.extend(places.into_iter().map(goes_to));
         }
-    ))];
-    lines.extend(asks(plan));
+        lines.extend(now.waiting.iter().map(|file| {
+            Line::plain(format!(
+                "    not sent, because you have yet to answer about it: {} · /agents asks",
+                tilde(&file.path)
+            ))
+        }));
+        lines.push(Line::dim(format!("    {files}")));
+    } else {
+        lines.push(Line::plain(format!("  Turn …{turn} runs {times}, {files}")));
+        lines.extend(asks(plan));
+    }
     let mut note = |text: String| lines.push(Line::dim(format!("    {text}")));
     if plan.copies {
         note(format!(
@@ -190,7 +328,9 @@ pub(crate) fn brief(plan: &RunPlan, check: Option<&str>) -> Vec<Line> {
         ));
         note("a tool call that could change something is refused".to_string());
     }
-    if plan.not_on_record.is_empty() {
+    if plan.compared.is_some() {
+        note("both are sent the same question, and what was said and read before it".to_string());
+    } else if plan.not_on_record.is_empty() {
         note("sent as the turn was: its system prompt and its model settings".to_string());
     } else {
         note(format!(
@@ -209,6 +349,12 @@ pub(crate) fn brief(plan: &RunPlan, check: Option<&str>) -> Vec<Line> {
         note(format!(
             "the turn called {}, which the runs do not have",
             plan.left_out.join(", ")
+        ));
+    }
+    if !plan.skills.is_empty() {
+        note(format!(
+            "the turn read the skill {}, which no run can",
+            plan.skills.join(", ")
         ));
     }
     if plan.images > 0 {
@@ -234,17 +380,43 @@ pub(crate) fn brief(plan: &RunPlan, check: Option<&str>) -> Vec<Line> {
             "no check: each answer's first line is shown to compare. /case proposes one".to_string()
         }
     });
-    if plan.priced {
+    let now_priced = plan.compared.as_ref().filter(|now| now.priced);
+    if plan.priced || now_priced.is_some() {
         let same_model = plan.turn_asked.model.as_ref() == Some(&plan.model);
-        let about = match plan.turn_cost_microusd.filter(|_| same_model) {
+        // Two sets that ask the same provider cost alike, as far as anybody
+        // can tell.
+        let (now_priced, times) = match now_priced {
+            Some(now) if now.provider == plan.provider => (None, plan.runs()),
+            now => (now, plan.times),
+        };
+        let recorded = match plan.turn_cost_microusd.filter(|_| same_model) {
             Some(cost) => format!(
                 "the turn cost {}, so {} like it is about {}",
                 usd(cost),
-                plan.times,
-                usd(cost.saturating_mul(plan.times as u64))
+                times,
+                usd(cost.saturating_mul(times as u64))
             ),
             None if same_model => "what the turn cost is not known".to_string(),
             None => "what the turn costs with this model is not known".to_string(),
+        };
+        let now = now_priced.map(|now| match now.cost_microusd {
+            Some(cost) => format!(
+                "a turn like it costs about {} with {}, so {times} {} about {}",
+                usd(cost),
+                now.model,
+                if times == 1 { "is" } else { "are" },
+                usd(cost.saturating_mul(times as u64))
+            ),
+            None => format!("what a turn like it costs with {} is not known", now.model),
+        });
+        let about = match now {
+            Some(now) => {
+                if plan.priced {
+                    note(recorded);
+                }
+                now
+            }
+            None => recorded,
         };
         note(match plan.left_of_cap_microusd {
             Some(left) => format!("{about} · at most {}, what is left of your cap", usd(left)),
@@ -257,7 +429,7 @@ pub(crate) fn brief(plan: &RunPlan, check: Option<&str>) -> Vec<Line> {
                 .with(Tone::Accent, "/again go")
                 .with(Tone::Dim, " · Ctrl+C stops the runs"),
         );
-    } else if plan.at_once == 1 && plan.times > 1 {
+    } else if plan.at_once == 1 && plan.runs() > 1 {
         note("one run at a time · Ctrl+C stops the runs".to_string());
     } else {
         note("Ctrl+C stops the runs".to_string());
@@ -267,8 +439,9 @@ pub(crate) fn brief(plan: &RunPlan, check: Option<&str>) -> Vec<Line> {
 
 /// One run's row: its number, how it ended, and what it took. Why a run
 /// failed is never cut short: a reason too long for the row is given whole
-/// on the lines under it.
-pub(crate) fn row(run: &Run) -> Vec<Line> {
+/// on the lines under it. `compared` says that there are two sets, so that
+/// each row names its own.
+pub(crate) fn row(run: &Run, compared: bool) -> Vec<Line> {
     let mut took = vec![match run.tool_calls.len() {
         1 => "1 tool call".to_string(),
         calls => format!("{calls} tool calls"),
@@ -296,7 +469,11 @@ pub(crate) fn row(run: &Run) -> Vec<Line> {
         RunEnding::Broke { why } => ("✗", Tone::Bad, format!("did not finish: {why}")),
         _ => ("·", Tone::Dim, "stopped".to_string()),
     };
-    let head = format!("    {:>2}  ", run.number);
+    let head = match run.set {
+        RunSet::Now if compared => format!("    {:>2}  set now   ", run.number),
+        _ if compared => format!("    {:>2}  recorded  ", run.number),
+        _ => format!("    {:>2}  ", run.number),
+    };
     // What it took keeps its place at the right; what it said gives way.
     let room = ROW.saturating_sub(width(&head) + 2 + 2 + width(&took));
     let mut under = Vec::new();
@@ -354,17 +531,87 @@ fn wrapped(text: &str, room: usize) -> Vec<String> {
     lines
 }
 
-/// What the runs add up to.
-pub(crate) fn summary(over: &RunsFinished, checked: bool, home: Option<&Path>) -> Vec<Line> {
+/// How often the runs of a set passed, and how far to trust that. `None`
+/// where `tally` holds no answer.
+fn passed(rate: Option<PassRate>, tally: &Tally) -> Option<String> {
+    let mut said = match rate {
+        _ if tally.answered == 0 => return None,
+        Some(rate) if rate.of > 1 => format!(
+            "{} of {} passed, pass rate {:.1}% ({})",
+            rate.passed,
+            rate.of,
+            rate.rate * 100.0,
+            doubted(rate.doubt, (rate.of, "runs"))
+        ),
+        Some(rate) => format!("{} of {} passed", rate.passed, rate.of),
+        // Without a check, how alike the answers began is what can be said.
+        None => format!(
+            "{} of {} answers began the same way",
+            tally.began_alike, tally.answered
+        ),
+    };
+    if tally.broke > 0 {
+        said.push_str(&format!(" · {} did not finish", tally.broke));
+    }
+    if tally.stopped > 0 {
+        said.push_str(&format!(" · {} stopped", tally.stopped));
+    }
+    Some(said)
+}
+
+/// From the rate as recorded to the one as set now. A difference that so few
+/// runs can show by chance is not called one.
+fn change(change: &RateChange) -> Line {
+    // A minus of its own for a figure that rounds to nothing says nothing.
+    let points = |part: f64| {
+        let points = (part * 100.0).round();
+        format!("{:+.0}", if points == 0.0 { 0.0 } else { points })
+    };
+    let (tone, shown) = match change.is_shown() {
+        true if change.change > 0.0 => (Tone::Good, "better"),
+        true => (Tone::Bad, "worse"),
+        false => (Tone::Plain, "no difference is shown"),
+    };
+    Line::plain(format!(
+        "  change {} points (95% interval {} to {}): ",
+        points(change.change),
+        points(change.low),
+        points(change.high)
+    ))
+    .with(tone, shown)
+}
+
+/// What two sets of runs add up to, side by side.
+fn both(over: &RunsFinished, checked: bool) -> Vec<Line> {
+    let mut lines = Vec::new();
+    for (set, name, rate) in [
+        (RunSet::Recorded, "as recorded", over.rate),
+        (RunSet::Now, "as set now ", over.rate_now),
+    ] {
+        let said = passed(rate.filter(|_| checked), &over.tally_in(set));
+        let said = said.unwrap_or_else(|| "no run finished".to_string());
+        lines.push(Line::plain(format!("  {name}   {said}")));
+    }
+    lines.extend(over.change.as_ref().map(change));
+    lines
+}
+
+/// What the runs add up to. `compared` says that there are two sets.
+pub(crate) fn summary(
+    over: &RunsFinished,
+    checked: bool,
+    compared: bool,
+    home: Option<&Path>,
+) -> Vec<Line> {
+    let tally = over.tally();
     let Tally {
         answered,
         broke: errored,
         stopped,
-        began_alike,
         usage,
         cost_microusd,
         ..
-    } = over.tally();
+    } = tally;
     let mut lines = Vec::new();
     if answered == 0 {
         lines.push(Line::dim(match (errored, stopped) {
@@ -376,25 +623,12 @@ pub(crate) fn summary(over: &RunsFinished, checked: bool, home: Option<&Path>) -
         }));
         return lines;
     }
-    let mut said = match &over.rate {
-        Some(rate) if checked && rate.of > 1 => format!(
-            "  {} of {} passed, pass rate {:.1}% ({})",
-            rate.passed,
-            rate.of,
-            rate.rate * 100.0,
-            doubted(rate.doubt, (rate.of, "runs"))
-        ),
-        Some(rate) if checked => format!("  {} of {} passed", rate.passed, rate.of),
-        // Without a check, how alike the answers began is what can be said.
-        _ => format!("  {began_alike} of {answered} answers began the same way"),
-    };
-    if errored > 0 {
-        said.push_str(&format!(" · {errored} did not finish"));
+    if compared {
+        lines.append(&mut both(over, checked));
+    } else {
+        let said = passed(over.rate.filter(|_| checked), &tally);
+        lines.extend(said.map(|said| Line::plain(format!("  {said}"))));
     }
-    if stopped > 0 {
-        said.push_str(&format!(" · {stopped} stopped"));
-    }
-    lines.push(Line::plain(said));
 
     let spent = match cost_microusd {
         Some(cost) => format!("{} · counted in what you have spent", usd(cost)),
@@ -413,12 +647,18 @@ pub(crate) fn summary(over: &RunsFinished, checked: bool, home: Option<&Path>) -
         "  records in {}",
         super::receipt::from_home(&over.folder, home)
     )));
+    if compared && checked {
+        lines.push(Line::dim(
+            "  one turn is one case: /case keep keeps it, and `acton-ai eval chat --baseline` \
+             compares over many",
+        ));
+    }
     lines
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::again::{PassRate, TurnAsked};
+    use crate::again::TurnAsked;
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -459,6 +699,8 @@ mod tests {
             batch: BatchId::new(),
             runs: runs.to_vec(),
             rate: PassRate::of(passed, passed + failed),
+            rate_now: None,
+            change: None,
             folder: folder.to_path_buf(),
             removed: 0,
             removed_bytes: 0,
@@ -536,6 +778,7 @@ mod tests {
             turn_asked: asked("local", "qwen3:8b", Some(ProviderLocation::ThisMachine)),
             live_tools: Vec::new(),
             left_out: Vec::new(),
+            skills: Vec::new(),
             images: 0,
             not_on_record: Vec::new(),
             credential_replaced: false,
@@ -543,6 +786,7 @@ mod tests {
             turn_cost_microusd: None,
             left_of_cap_microusd: None,
             folder: PathBuf::from("/data/again"),
+            compared: None,
         }
     }
 
@@ -647,12 +891,12 @@ mod tests {
 
     #[test]
     fn a_row_keeps_what_the_run_took_at_the_right() {
-        let passed = row(&run(1, RunEnding::Passed, "It has 16 lines."))[0].text();
+        let passed = row(&run(1, RunEnding::Passed, "It has 16 lines."), false)[0].text();
         assert!(passed.contains("✓ passed"), "{passed}");
         assert!(passed.ends_with("2 tool calls · 48s · $0.09"), "{passed}");
 
         // A reason that fits stays in the row.
-        let short = row(&run(3, missing_text("16"), "x"));
+        let short = row(&run(3, missing_text("16"), "x"), false);
         assert_eq!(short.len(), 1);
         assert!(short[0]
             .text()
@@ -661,7 +905,7 @@ mod tests {
         // One that does not is given whole under it, never cut.
         let long_text = "the config file has sixteen lines in all";
         let long = format!("the answer does not contain \"{long_text}\"");
-        let failed = text(&row(&run(12, missing_text(long_text), "x")));
+        let failed = text(&row(&run(12, missing_text(long_text), "x"), false));
         assert!(failed[0].contains("12  ✗ failed"), "{failed:#?}");
         assert!(failed[0].ends_with("$0.09"), "{failed:#?}");
         assert!(failed.iter().all(|line| width(line) <= ROW), "{failed:#?}");
@@ -669,7 +913,7 @@ mod tests {
         assert_eq!(under.join(" "), long);
 
         // Without a check the answer's first line stands where the verdict would.
-        let shown = row(&run(2, RunEnding::Answered, "It has 16 lines."))[0].text();
+        let shown = row(&run(2, RunEnding::Answered, "It has 16 lines."), false)[0].text();
         assert!(shown.contains("· It has 16 lines."), "{shown}");
     }
 
@@ -684,7 +928,7 @@ mod tests {
         let home = Some(Path::new("/data"));
         // Joined, so the folder is written the way this system writes one.
         let records = Path::new("/data").join("again").join("t");
-        let checked = text(&summary(&over(&runs, &records), true, home));
+        let checked = text(&summary(&over(&runs, &records), true, false, home));
         assert!(
             checked[0].contains("2 of 3 passed, pass rate 66.7% (standard error 27.2 points)"),
             "{checked:#?}"
@@ -703,7 +947,7 @@ mod tests {
 
         // Five of five is not certainty.
         let all: Vec<Run> = (1..=5).map(|n| run(n, RunEnding::Passed, "16")).collect();
-        let said = text(&summary(&over(&all, Path::new("/x")), true, None));
+        let said = text(&summary(&over(&all, Path::new("/x")), true, false, None));
         assert!(
             said[0].contains(
                 "5 of 5 passed, pass rate 100.0% (5 runs: the true rate may be as low as 57%)"
@@ -714,23 +958,173 @@ mod tests {
         let unchecked = text(&summary(
             &over(&runs, Path::new("/data/again/t")),
             false,
+            false,
             None,
         ));
         assert!(unchecked[0].contains("2 of 3 answers began the same way"));
 
-        let none = text(&summary(&over(&runs[3..], Path::new("/x")), true, None));
+        let none = text(&summary(
+            &over(&runs[3..], Path::new("/x")),
+            true,
+            false,
+            None,
+        ));
         assert_eq!(none, vec!["  Stopped before a run finished.".to_string()]);
 
         let broken = vec![
             run(1, broke("no answer"), ""),
             run(2, RunEnding::Passed, "16"),
         ];
-        let said = text(&summary(&over(&broken, Path::new("/x")), true, None));
+        let said = text(&summary(&over(&broken, Path::new("/x")), true, false, None));
         assert!(
             said[0].contains("1 of 1 passed · 1 did not finish"),
             "{said:#?}"
         );
-        let said = text(&summary(&over(&broken[..1], Path::new("/x")), true, None));
+        let said = text(&summary(
+            &over(&broken[..1], Path::new("/x")),
+            true,
+            false,
+            None,
+        ));
         assert_eq!(said, vec!["  None of the 1 runs finished.".to_string()]);
+    }
+
+    /// The runs of a turn that a small model here answered, and as many with
+    /// a hosted one, a changed prompt and a changed setting.
+    #[test]
+    fn a_comparison_is_described_by_what_differs_and_where_it_goes() {
+        let host = "api.example.com".to_string();
+        let mut compared = plan();
+        compared.needs_yes = vec![NeedsYes::GoesElsewhere, NeedsYes::Cost];
+        compared.skills = vec!["notes".to_string()];
+        let prompt = |part, from: &str, to: &str| {
+            Difference::Prompt(PromptChange {
+                part,
+                from: from.to_string(),
+                to: to.to_string(),
+            })
+        };
+        let late = " Your training data ends before.";
+        compared.compared = Some(Compared {
+            differs: vec![
+                Difference::Provider {
+                    from: "local".to_string(),
+                    to: "big".to_string(),
+                },
+                Difference::Model {
+                    from: "qwen3:8b".to_string(),
+                    to: "large".to_string(),
+                },
+                prompt(PromptFrom::Instructions, "a\nb\nc", "a\nd\ne\nc"),
+                prompt(PromptFrom::Memory, "", "- a fact"),
+                prompt(
+                    PromptFrom::Date,
+                    &format!("Today's date is Saturday, 2026-12-26.{late}"),
+                    &format!("Today's date is Sunday, 2026-12-27.{late}"),
+                ),
+                Difference::Setting {
+                    name: "reasoning_effort".to_string(),
+                    from: None,
+                    to: Some("high".to_string()),
+                },
+            ],
+            provider: "big".to_string(),
+            model: "large".to_string(),
+            location: ProviderLocation::Hosted { host },
+            priced: true,
+            cost_microusd: Some(50_000),
+            waiting: Vec::new(),
+        });
+        let shown = text(&brief(&compared, Some("{}")));
+        assert!(
+            shown[0].ends_with("runs 6 more times: 3 as recorded, 3 as this chat is set now"),
+            "{shown:#?}"
+        );
+        assert_eq!(
+            shown[1..8],
+            [
+                "    model        qwen3:8b on this machine → large at api.example.com",
+                "    effort       not set → high",
+                "    AGENTS.md    changed: +2 −1 lines",
+                "    saved facts  added, 1 line",
+                "    date         Saturday, 2026-12-26 → Sunday, 2026-12-27",
+                "    the turn and the conversation before it go to api.example.com, where this turn \
+                 was not sent",
+                "    in place",
+            ]
+        );
+        let all = shown.join("\n");
+        for said in [
+            "the turn read the skill notes, which no run can",
+            "a turn like it costs about $0.05 with large, so 3 are about $0.15 · no cap is set",
+            "Start with /again go",
+        ] {
+            assert!(all.contains(said), "{said}: {all}");
+        }
+        // The recorded runs cost nothing here, so nothing is said of them.
+        assert!(!all.contains("what the turn cost"), "{all}");
+
+        // Nobody knows where either provider is, so the other one may be
+        // elsewhere, and the yes for it has its line.
+        compared.location = ProviderLocation::Unknown;
+        compared.turn_asked.location = Some(ProviderLocation::Unknown);
+        let now = compared.compared.as_mut().expect("it compares");
+        now.location = ProviderLocation::Unknown;
+        let shown = text(&brief(&compared, None));
+        let goes = |shown: &[String]| shown.iter().filter(|l| l.contains("was not sent")).count();
+        assert_eq!(goes(&shown), 1, "{shown:#?}");
+        let now = compared.compared.as_mut().expect("it compares");
+        now.provider = compared.provider.clone();
+        assert_eq!(goes(&text(&brief(&compared, None))), 0);
+    }
+
+    #[test]
+    fn two_sets_are_told_apart_and_a_change_that_chance_can_make_is_not_called_one() {
+        let set_of = |set, passed: usize, of: usize| {
+            (1..=of).map(move |number| {
+                let ending = if number <= passed {
+                    RunEnding::Passed
+                } else {
+                    missing_text("16")
+                };
+                let mut run = run(number, ending, "16 lines");
+                run.set = set;
+                run
+            })
+        };
+        let compared = |was: usize, is: usize| {
+            let rate = |passed| PassRate::of(passed, 5);
+            let runs = set_of(RunSet::Recorded, was, 5).chain(set_of(RunSet::Now, is, 5));
+            let mut over = over(&runs.collect::<Vec<_>>(), Path::new("/x"));
+            (over.rate, over.rate_now) = (rate(was), rate(is));
+            over.change = rate(was)
+                .zip(rate(is))
+                .map(|(was, is)| RateChange::between(was, is));
+            over
+        };
+        let said = text(&summary(&compared(3, 5), true, true, None));
+        assert_eq!(
+            said[..3],
+            [
+                "  as recorded   3 of 5 passed, pass rate 60.0% (standard error 21.9 points)",
+                "  as set now    5 of 5 passed, pass rate 100.0% (5 runs: the true rate may be as \
+                 low as 57%)",
+                "  change +40 points (95% interval -12 to +77): no difference is shown",
+            ]
+        );
+        assert!(said.last().expect("a line").contains("--baseline"));
+        let better = text(&summary(&compared(1, 5), true, true, None));
+        assert!(better[2].ends_with(": better"), "{better:#?}");
+        let worse = text(&summary(&compared(5, 1), true, true, None));
+        assert!(worse[2].ends_with(": worse"), "{worse:#?}");
+        let same = text(&summary(&compared(5, 5), true, true, None));
+        assert!(same[2].starts_with("  change +0 points"), "{same:#?}");
+
+        // A row says which set it is of, and is as wide as any other.
+        let mut now = run(2, RunEnding::Passed, "16 lines");
+        now.set = RunSet::Now;
+        let shown = row(&now, true)[0].text();
+        assert!(shown.starts_with("     2  set now   ✓ passed"), "{shown}");
+        assert_eq!(width(&shown), ROW);
     }
 }

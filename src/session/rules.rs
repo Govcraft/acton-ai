@@ -1197,7 +1197,7 @@ impl Rules {
 
     /// Whether nothing runs but an errand, which may do more than the person
     /// can at any time.
-    const fn is_on_an_errand(&self) -> bool {
+    pub(super) const fn is_on_an_errand(&self) -> bool {
         matches!(self.running, Some(Running::Errand(_))) && self.saving.is_none()
     }
 

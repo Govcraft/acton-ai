@@ -3,7 +3,9 @@
 use std::fmt;
 
 use crate::agreements::FileShown;
+use crate::instructions::FILE_HEADING;
 use crate::llm::SamplingParams;
+use crate::memory::facts::PROMPT_FACTS_HEADER;
 use crate::prompt::today::without_date;
 
 /// What a question is sent with, besides the conversation before it.
@@ -86,10 +88,21 @@ impl SentWith {
         }
     }
 
-    /// The same with the whole system message `system`, date and all.
+    /// The same with the whole system message `system`, date and all. What
+    /// this library wrote in it of instruction files and memory is told
+    /// apart by its headings.
     #[must_use]
     pub fn with_system(self, system: impl Into<String>) -> Self {
-        self.with_system_of(system.into(), "", "")
+        let system = system.into();
+        let (given, facts) = by_heading(&system);
+        let (given, facts) = (given.to_string(), facts.to_string());
+        self.with_system_of(system, &given, &facts)
+    }
+
+    /// The text of the part that is `from`, or nothing.
+    pub(super) fn part(&self, from: PromptFrom) -> &str {
+        let part = self.parts.iter().find(|part| part.from == from);
+        part.map_or("", |part| &part.text)
     }
 
     /// The same with `system`, which ends with these instructions and then
@@ -115,6 +128,28 @@ impl SentWith {
         self.system = Some(system);
         self
     }
+}
+
+/// The instructions and the facts in a system message, found by the
+/// headings they are written under.
+pub(super) fn by_heading(system: &str) -> (&str, &str) {
+    let undated = without_date(system);
+    let (rest, facts) = match paragraph(undated, PROMPT_FACTS_HEADER, |text, of| text.rfind(of)) {
+        Some(at) => undated.split_at(at),
+        None => (undated, ""),
+    };
+    let rest = rest.trim_end();
+    let given =
+        paragraph(rest, FILE_HEADING, |text, of| text.find(of)).map_or("", |at| &rest[at..]);
+    (given, facts)
+}
+
+/// Where a paragraph of `text` begins with `heading`, as `find` looks for it.
+fn paragraph(text: &str, heading: &str, find: fn(&str, &str) -> Option<usize>) -> Option<usize> {
+    if let Some(at) = find(text, &format!("\n\n{heading}")) {
+        return Some(at + 2);
+    }
+    text.starts_with(heading).then_some(0)
 }
 
 /// `text` without `end`, and that end. The whole text when it has another.

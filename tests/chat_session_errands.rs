@@ -8,6 +8,7 @@ use acton_ai::input::{MessageQueue, Waiting};
 use acton_ai::prelude::*;
 use acton_ai::session::chat::{Clear, Resume, Submit, TakeBack, TryAgain, CLOSE_LIMIT};
 use acton_ai::session::errand::{Errand, ErrandOver, YourTurn};
+use acton_ai::session::next::NextIsSentWith;
 use acton_ai::session::row::{Question, RowId, What};
 use acton_ai::session::sessions::{OpenSession, Session, Sessions};
 use acton_ai::session::view::View;
@@ -123,6 +124,9 @@ async fn an_errand_waits_for_its_turn_and_what_follows_waits_for_it() {
     let view = app.once(|view| view.errand.is_some()).await;
     assert_eq!(view.errand.expect("it is done now").row, receipt);
     assert_eq!((view.rows.len(), view.queue.waiting().len()), (2, 1));
+    // The front end can read there how the chat is set, to do it.
+    let said = app.chat().await.ask(NextIsSentWith).await;
+    assert!(said.expect("it answers").result.is_ok());
     // Another name ends nothing.
     app.over(RowId::new()).await;
     assert!(app.session.view().errand.is_some());

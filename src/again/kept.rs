@@ -1,8 +1,9 @@
 //! The records of runs on disk: `<root>/<conversation>/<turn>/<batch>/`,
-//! with `records` and `audit` in each batch. What was kept before 0.44 lies
-//! in `<root>/<turn>/<batch>/`.
+//! with `records` and `audit` in each batch. Runs that a batch compares
+//! with those have the same two in its folder `now`. What was kept before
+//! 0.44 lies in `<root>/<turn>/<batch>/`.
 //!
-//! Only what a run writes is ever removed: files in those two folders of a
+//! Only what a run writes is ever removed: files in those folders of a
 //! folder named like a batch. A link is not followed, and anything else
 //! stays, with the folder that holds it.
 
@@ -13,8 +14,11 @@ use std::path::{Path, PathBuf};
 use crate::record::shelf::OpenMark;
 use crate::record::shelf::{self, Tidied};
 
-/// The folders of a batch that hold files.
+/// The folders that hold the files of a batch, or of its second set.
 const HOLD_FILES: [&str; 2] = ["records", "audit"];
+
+/// The folder of a batch's second set.
+pub(super) const NOW: &str = "now";
 
 /// One batch on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,12 +135,22 @@ fn batches_in(folder: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(batches)
 }
 
+/// Whether `folder` is there and no link.
+fn is_real(folder: &Path) -> bool {
+    folder.symlink_metadata().is_ok_and(|about| about.is_dir())
+}
+
+/// The folders of a batch that can hold files.
+fn hold_files(batch: &Path) -> impl Iterator<Item = PathBuf> {
+    let now = Some(batch.join(NOW)).filter(|now| is_real(now));
+    let sets = std::iter::once(batch.to_path_buf()).chain(now);
+    sets.flat_map(|set| HOLD_FILES.map(|name| set.join(name)))
+}
+
 /// The files a batch's runs wrote.
 fn files_of(batch: &Path) -> Vec<PathBuf> {
-    HOLD_FILES
-        .iter()
-        .map(|name| batch.join(name))
-        .filter(|folder| folder.symlink_metadata().is_ok_and(|about| about.is_dir()))
+    hold_files(batch)
+        .filter(|folder| is_real(folder))
         .filter_map(|folder| std::fs::read_dir(folder).ok())
         .flat_map(|entries| entries.flatten())
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
@@ -163,8 +177,9 @@ fn remove_batch(batch: &Path) -> io::Result<usize> {
                 .is_some_and(|folder| folder.ends_with("records"));
         removed += usize::from(is_a_record);
     }
-    for name in HOLD_FILES {
-        let _ = std::fs::remove_dir(batch.join(name));
+    // Only a folder that is empty goes.
+    for folder in hold_files(batch).chain([batch.join(NOW)]) {
+        let _ = std::fs::remove_dir(folder);
     }
     Ok(removed)
 }
@@ -248,5 +263,32 @@ mod tests {
             "mine"
         );
         assert!(!batch.join("records").exists());
+    }
+
+    #[test]
+    fn a_second_set_of_runs_counts_and_goes_with_its_batch() {
+        let root = tempfile::tempdir().expect("a folder");
+        let root = root.path();
+        let batch = a_batch(root, "conv_a/turn_1/again_1", 40);
+        a_batch(root, "conv_a/turn_1/again_1/now", 60);
+        assert_eq!(size_of(&batch), 100);
+        let tidied = sweep(root, &[], 10);
+        assert_eq!((tidied.removed, tidied.bytes), (2, 100));
+        assert!(!root.join("conv_a").exists());
+
+        // What nobody ran stays, and so does what a link leads to.
+        let batch = a_batch(root, "conv_a/turn_1/again_2/now", 60);
+        std::fs::write(batch.join("notes.txt"), "mine").expect("written");
+        assert!(remove(&root.join("conv_a")).is_err());
+        assert!(batch.join("notes.txt").exists() && !batch.join("records").exists());
+        #[cfg(unix)]
+        {
+            let elsewhere = a_batch(root, "elsewhere", 60);
+            let batch = a_batch(root, "conv_b/turn_1/again_3", 40);
+            std::os::unix::fs::symlink(&elsewhere, batch.join(NOW)).expect("a link");
+            assert_eq!(size_of(&batch), 40);
+            let _ = remove(&root.join("conv_b"));
+            assert!(elsewhere.join("records/0001-turn-t1.json").exists());
+        }
     }
 }

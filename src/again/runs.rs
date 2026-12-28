@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use super::bench::{self, Trial, Trials};
 use super::launch::Launched;
 use super::plan::Ready;
-use super::{PassRate, Run, RunEnding, RunFinished, RunsFinished, ToolsRun};
+use super::{PassRate, RateChange, Run, RunEnding, RunFinished, RunSet, RunsFinished, ToolsRun};
 use crate::case::{Observed, Said};
 use crate::config::ApprovalMode;
 use crate::error::ActonAIError;
@@ -23,6 +23,9 @@ use crate::prompt::PromptBuilder;
 use crate::record::meta::{ConfigMeta, EvalRef, Input, Platform, ProviderMeta, RunMeta, Settings};
 use crate::record::writer::{Files, LiveSecrets, Recording};
 use crate::types::TurnId;
+
+/// The sets, as the bench counts its cases.
+const SETS: [RunSet; 2] = [RunSet::Recorded, RunSet::Now];
 
 /// Makes every run of `ready`, reporting each to `report_to` as it ends.
 /// Cancelling `stop` ends them early.
@@ -41,7 +44,9 @@ pub(super) async fn all(
     let running = bench::run(
         ready.launch.ai.runtime(),
         runs,
-        bench::schedule(1, plan.times),
+        // The two sets alternate, so that a busy server or an edit to the
+        // files meets both alike.
+        bench::schedule(plan.sets(), plan.times),
         plan.at_once,
     );
     let report = |run| {
@@ -65,10 +70,15 @@ pub(super) async fn all(
         tracing::debug!(%error, "the runs did not finish");
         Vec::new()
     });
-    runs.sort_by_key(|run| run.number);
+    runs.sort_by_key(|run| (run.set, run.number));
+    let (rate, rate_now) = (rate(&runs, RunSet::Recorded), rate(&runs, RunSet::Now));
     RunsFinished {
         batch: plan.batch.clone(),
-        rate: rate(&runs),
+        rate,
+        rate_now,
+        change: rate
+            .zip(rate_now)
+            .map(|(before, after)| RateChange::between(before, after)),
         runs,
         folder: plan.folder.clone(),
         removed: 0,
@@ -76,10 +86,11 @@ pub(super) async fn all(
     }
 }
 
-/// How many of the runs that answered passed. A run that did not finish
+/// How many of the runs of `set` that answered passed. A run that did not finish
 /// says nothing about the answer, so it is not counted.
-fn rate(runs: &[Run]) -> Option<PassRate> {
-    let count = |holds: fn(&RunEnding) -> bool| runs.iter().filter(|r| holds(&r.ending)).count();
+fn rate(runs: &[Run], set: RunSet) -> Option<PassRate> {
+    let of_set = || runs.iter().filter(|run| run.set == set);
+    let count = |holds: fn(&RunEnding) -> bool| of_set().filter(|r| holds(&r.ending)).count();
     let passed = count(|ending| matches!(ending, RunEnding::Passed));
     let failed = count(|ending| matches!(ending, RunEnding::Failed(_)));
     PassRate::of(passed, passed + failed)
@@ -99,20 +110,29 @@ impl Trials for Runs {
     fn run(self: Arc<Self>, trial: Trial) -> BoxFuture<'static, Run> {
         Box::pin(async move {
             let started = Instant::now();
-            let mut run = self.one(trial.number).await;
+            let set = set_of(trial);
+            let mut run = self.one(set, trial.number).await;
+            run.set = set;
             run.took = started.elapsed();
             run
         })
     }
 
     fn lost(&self, trial: Trial) -> Run {
-        broke(trial.number, "the run stopped unexpectedly; see the log")
+        let mut run = broke(trial.number, "the run stopped unexpectedly; see the log");
+        run.set = set_of(trial);
+        run
     }
 
     fn came_in(&self, run: &Run, _done: usize, _of: usize) {
         // Nobody listening means the actor has gone, and so will the runs.
         let _ = self.came_in.send(run.clone());
     }
+}
+
+/// The set that `trial` is a run of.
+fn set_of(trial: Trial) -> RunSet {
+    SETS.get(trial.case).copied().unwrap_or_default()
 }
 
 /// A run that did not finish.
@@ -122,7 +142,7 @@ fn broke(number: usize, why: impl Into<String>) -> Run {
 
 impl Runs {
     /// One run, from its copy of the files to what came of it.
-    async fn one(&self, number: usize) -> Run {
+    async fn one(&self, set: RunSet, number: usize) -> Run {
         let launch = &self.ready.launch;
         if self.stop.is_cancelled() {
             return Run::new(number, RunEnding::Stopped);
@@ -134,12 +154,12 @@ impl Runs {
             return broke(number, ActonAIError::turns_not_admitted(admits).to_string());
         }
         let launched = tokio::select! {
-            launched = launch.launch(Some(number)) => launched,
+            launched = launch.launch(set, Some(number)) => launched,
             () = self.stop.cancelled() => return Run::new(number, RunEnding::Stopped),
         };
         match launched {
             Ok(launched) => {
-                let run = self.on(number, &launched).await;
+                let run = self.on(set, number, &launched).await;
                 // A run that was stopped ends here: its request is cut off
                 // with its runtime.
                 launched.end().await;
@@ -150,9 +170,9 @@ impl Runs {
     }
 
     /// One run on its own runtime.
-    async fn on(&self, number: usize, launched: &Launched) -> Run {
+    async fn on(&self, set: RunSet, number: usize, launched: &Launched) -> Run {
         let id = TurnId::new();
-        let file = self.record_file(number);
+        let file = self.record_file(set, number);
         let files = Files {
             record: Some(file.clone()),
             trajectory: None,
@@ -161,7 +181,7 @@ impl Runs {
         };
         let once = Once {
             ai: &launched.ai,
-            prompt: self.prompt(launched),
+            prompt: self.prompt(set, launched),
             answer: None,
             recording: Some(Recording::start(&launched.ai, id, files).await),
             stop: self.stop.clone(),
@@ -222,11 +242,12 @@ impl Runs {
     }
 
     /// The turn, as the runs send it.
-    fn prompt(&self, launched: &Launched) -> PromptBuilder {
+    fn prompt(&self, set: RunSet, launched: &Launched) -> PromptBuilder {
         let Ready { case, launch, .. } = &*self.ready;
+        let sent = &launch.side(set).sent;
         let input = case.input.clone().unwrap_or_default();
         let mut prompt = launched.ai.prompt(input.clone());
-        match (&launch.sent.system, &launch.system) {
+        match (&sent.system, &launch.system) {
             (Some(system), _) => {
                 // It has the date it was sent with. The agents the run hands
                 // work to are still told today's.
@@ -238,10 +259,10 @@ impl Runs {
             (None, Some(system)) => prompt = prompt.system(system),
             (None, None) => {}
         }
-        if let Some(sampling) = launch.sent.sampling.clone().filter(|sent| !sent.is_empty()) {
+        if let Some(sampling) = sent.sampling.clone().filter(|sent| !sent.is_empty()) {
             prompt = prompt.sampling(sampling);
         }
-        if let Some(most) = launch.sent.max_rounds {
+        if let Some(most) = sent.max_rounds {
             prompt = prompt.max_tool_rounds(most);
         }
         if !case.history.is_empty() {
@@ -252,9 +273,10 @@ impl Runs {
     }
 
     /// Where a run's record goes, by the name `eval` would give it.
-    fn record_file(&self, number: usize) -> PathBuf {
+    fn record_file(&self, set: RunSet, number: usize) -> PathBuf {
         self.ready
-            .plan
+            .launch
+            .side(set)
             .folder
             .join("records")
             .join(format!("0001-{}-t{number}.json", self.ready.case.id))

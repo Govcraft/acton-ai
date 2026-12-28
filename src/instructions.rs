@@ -33,6 +33,9 @@ use std::path::{Path, PathBuf};
 
 const INSTRUCTIONS_FILE: &str = "AGENTS.md";
 
+/// How the text of each file begins in a prompt. The file's path follows.
+pub(crate) const FILE_HEADING: &str = "## AGENTS.md instructions from ";
+
 /// The largest instruction file that is read, in bytes: 64 KiB, which is
 /// about 16,000 tokens of English. A larger one is left out whole, because
 /// half of a set of instructions can say the opposite of all of it.
@@ -372,7 +375,7 @@ impl AgentInstructions {
             .iter()
             .map(|layer| {
                 format!(
-                    "## AGENTS.md instructions from {}\n\n{}",
+                    "{FILE_HEADING}{}\n\n{}",
                     layer.path.display(),
                     layer.content.trim()
                 )

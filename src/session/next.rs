@@ -39,7 +39,8 @@ impl Request for NextIsSentWith {
 #[non_exhaustive]
 pub enum NotSaid {
     /// Something runs or waits in the chat, or it closes. That may change
-    /// what comes after it.
+    /// what comes after it. An [errand](super::errand) at hand is no such
+    /// thing: its front end can ask while it does it.
     Busy,
     /// The person has yet to choose who answers.
     NobodyToAsk,
@@ -79,7 +80,11 @@ pub(super) fn handlers(chat: &mut ManagedActor<Idle, ChatSession>) {
 fn refused(actor: &Chat) -> Option<NotSaid> {
     let setup = actor.model.setup();
     let View { settings, .. } = &*setup.view.borrow();
-    if !setup.stage.borrow().is_open() || !actor.model.rules.is_at_rest() || settings.choosing {
+    // A front end asks in the middle of its own errand, and nothing else
+    // begins before that is over.
+    let rules = &actor.model.rules;
+    let may_say = rules.is_at_rest() || rules.is_on_an_errand();
+    if !setup.stage.borrow().is_open() || !may_say || settings.choosing {
         return Some(NotSaid::Busy);
     }
     matches!(settings.provider, OpensOn::AskFirst { .. }).then_some(NotSaid::NobodyToAsk)
