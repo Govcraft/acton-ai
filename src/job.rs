@@ -136,7 +136,8 @@ use crate::record::MemoryUse;
 use crate::safe_defaults::Safeguards;
 
 use ready::Ready;
-use runs::{EndRuns, JobRuns, Out, RanToEnd, RunToEnd};
+pub(crate) use runs::Out;
+use runs::{EndRuns, JobRuns, RanToEnd, RunToEnd};
 
 pub use ended::{JobAnswer, JobEnding, JobFiles, JobFinished};
 pub use error::{AnswerFileHolds, JobError, JobErrorKind};
@@ -341,8 +342,8 @@ impl Job {
         self.stop(limit).await
     }
 
-    /// What [`shutdown`](Self::shutdown) does, for a command that lends the
-    /// job to several tasks and so cannot give it up.
+    /// What [`shutdown`](Self::shutdown) does, for an evaluation, which lends
+    /// the job to several tasks and so cannot give it up.
     pub(crate) async fn stop(&self, limit: Duration) -> FinalUsage {
         let until = Instant::now() + limit;
         if let Some(runs) = self.handle() {

@@ -1,0 +1,130 @@
+---
+title: Running Evaluations from Rust
+---
+
+A program can run a job over a dataset and hold the answers to a bar, as `acton-ai eval` does. `acton_ai::eval` runs the trials, grades them, compares them with an earlier run and writes the same `results.json`. It needs Acton AI 0.45.0 or later.
+
+See [Running Jobs from Rust](/docs/running-jobs-from-rust) for how a program sets up a job, and the [CLI guide](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#evaluate-a-job) for what a dataset holds.
+
+## Run a dataset
+
+```rust
+use std::path::Path;
+use std::time::Duration;
+
+use acton_ai::eval::{DatasetFile, EvalSetup, Evaluation};
+use acton_ai::job::JobSetup;
+
+async fn evaluate() -> Result<bool, Box<dyn std::error::Error>> {
+    let file = Path::new("/work/acton-ai.toml");
+    let config = acton_ai::config::from_path(file)?;
+    let job = JobSetup::new(config, "support", "/work/project").settings_file(file);
+
+    let dataset = DatasetFile::read(Path::new("cases.jsonl"))?;
+    let setup = EvalSetup::new(dataset)
+        .trials(3)
+        .at_once(4)
+        .out("eval/main");
+
+    let evaluation = Evaluation::prepare(job, setup).await?;
+    let over = evaluation.run().await?;
+    evaluation.shutdown(Duration::from_secs(10)).await.stopped?;
+
+    for reason in &over.results.verdict.reasons {
+        println!("{reason}");
+    }
+    Ok(over.results.verdict.passed)
+}
+```
+
+The program has to call `run_if_sandbox_child()` first in `main`, as for any job.
+
+`prepare` starts the job and looks for what would be wrong with every trial. It asks no model anything. You get an error for a case that checks nothing when there is no grader, a case without an input, a baseline that shares no case, and a job that can't run as it was written.
+
+`run` returns when every trial is over. A missed bar is no error: it is in `results.verdict`. One `Evaluation` runs once.
+
+## Say what counts as good enough
+
+| Setting | What it does |
+| --- | --- |
+| `trials(3)` | Runs each case three times |
+| `at_once(4)` | Lets four trials go at once. They share a folder |
+| `grader(…)` | Judges each answer after its case's own checks |
+| `baseline(…)` | Compares with an earlier run, case by case |
+| `bar(…)` | The lowest pass rate, and how far it may fall from the baseline |
+| `out("eval/main")` | Writes `results.json` and one record per trial into this folder |
+
+Without a bar every trial has to pass. With a baseline and no bar, the pass rate may not fall.
+
+A grader is a shell command or a function of yours:
+
+```rust
+use acton_ai::eval::{Bar, Baseline, Grader, Judgement};
+
+let polite = Grader::function("polite", |graded| async move {
+    if graded.answer.contains("sorry") {
+        Judgement::Passed
+    } else {
+        Judgement::failed("it does not apologise")
+    }
+});
+let setup = EvalSetup::new(dataset)
+    .grader(polite)
+    .baseline(Baseline::read(Path::new("eval/main/results.json"))?)
+    .bar(Bar::default().max_drop(0.05));
+```
+
+A function that asks a model should return `Judgement::could_not_judge(why)` when that model is down. The trial then isn't taken for a wrong answer.
+
+## Show an evaluation as it goes
+
+An actor sends `StartEvaluation` to `evaluation.handle()` and is told at once whether it began. It then hears each trial, and one `EvaluationOver` at the end.
+
+```rust
+use acton_ai::eval::{
+    EvaluationOver, EvaluationStarted, StartEvaluation, StopEvaluation, TrialFinished,
+};
+use acton_ai::prelude::*;
+
+#[acton_actor]
+struct Screen;
+
+let mut screen = app.new_actor::<Screen>();
+screen.act_on_sync::<TrialFinished>(|_, ctx| {
+    let trial = ctx.message();
+    println!("[{}/{}] {}: {}", trial.done, trial.of, trial.case, trial.result.passed);
+});
+screen.act_on_sync::<EvaluationOver>(|_, ctx| println!("{:?}", ctx.message().ending));
+let screen = screen.start().await;
+
+let start = StartEvaluation::new(&screen);
+let EvaluationStarted { result, .. } = evaluation.handle().ask(start).await?;
+result?;
+
+// Later, if the person has seen enough:
+evaluation.handle().send(StopEvaluation).await;
+```
+
+`TrialStarted` names the file a trial's record is written to while it runs, so a screen can open it. A window that opens late asks `ReadEvaluation` for what there is so far. If the actor stops, so do the trials. Dropping the future of `evaluation.run()` stops them as well.
+
+## How it can end
+
+| `ending` | The results | `results.json` |
+| --- | --- | --- |
+| `Finished` | Every trial, held to the bar | Written |
+| `Stopped` | The trials that had finished, undecided | Written and marked `interrupted`, if any trial had finished |
+| `Capped` | The trials that had finished when a spending cap was reached | Not written |
+
+After a cap the verdict is undecided. It is a missed bar only when the bar would be missed even with every other trial counted as passed.
+
+If the file can't be written, `not_written` says why and the results still arrive.
+
+The API keys of the job's configuration are taken out of answers, failures and errors before anything leaves the evaluation. A grader gets the answer as the model wrote it.
+
+## Before the trials are paid for
+
+`evaluation.facts()` says what was settled for the job: its model, tools and approval mode. `evaluation.notices()` lists what makes a case run differently from how it was recorded, such as a web search the job doesn't have. `evaluation.trials()` is how many runs there will be.
+
+## Beside an engine you have already
+
+`Evaluation::prepare_beside(job, setup, &ai)` counts the trials on the books of your `ActonAI` and under its spending cap. Shut the evaluation down before the engine.

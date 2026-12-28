@@ -1,0 +1,603 @@
+//! The actor that runs one evaluation.
+//!
+//! It holds which trials wait, which are out and what came of the others.
+//! Each trial is a task of the actor's, off its mailbox, and comes home as a
+//! message, so a stop reaches the actor whatever the trials do. It is never
+//! started a second time and starts no trial again by itself: the job's
+//! tools may have changed something already.
+
+use std::collections::BTreeMap;
+use std::panic::AssertUnwindSafe;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use acton_reactive::prelude::*;
+use futures::future::BoxFuture;
+use futures::FutureExt as _;
+use runtime::sync::CancellationToken;
+
+use super::results::{by_case, CaseResult, EvalResults, RanAs, Scored, TrialResult};
+use super::setup::{EvaluationError, EvaluationErrorKind};
+use super::trial::{lost, Home, Plan};
+use crate::again::bench::{schedule, Queue, Trial};
+use crate::error::ActonAIError;
+use crate::record::writer::write_whole;
+use crate::types::{EvalId, TurnId};
+
+/// The file in the results' folder that holds them.
+const RESULTS_FILE: &str = "results.json";
+
+/// To an evaluation: run every trial, and tell this actor how it goes.
+///
+/// The answer is [`EvaluationStarted`], at once. When it was taken, the
+/// actor named here hears [`TrialStarted`] and [`TrialFinished`] for each
+/// trial, and after the last of them one [`EvaluationOver`], however the
+/// evaluation ended.
+///
+/// The evaluation is for that actor. If it stops, so do the trials.
+#[acton_message]
+pub struct StartEvaluation {
+    report_to: ActorHandle,
+}
+
+impl StartEvaluation {
+    /// Runs the trials and reports to `report_to`.
+    #[must_use]
+    pub fn new(report_to: &ActorHandle) -> Self {
+        Self {
+            report_to: report_to.clone(),
+        }
+    }
+}
+
+/// Reply to [`StartEvaluation`].
+#[acton_message]
+#[non_exhaustive]
+pub struct EvaluationStarted {
+    /// The evaluation.
+    pub id: EvalId,
+    /// How many trials there are to run.
+    pub trials: usize,
+    /// Why they don't run, when they don't. No [`EvaluationOver`] follows
+    /// then.
+    pub result: Result<(), EvaluationError>,
+}
+
+impl Request for StartEvaluation {
+    type Response = EvaluationStarted;
+}
+
+/// To an evaluation: start no more trials and stop those that run. It still
+/// ends with its [`EvaluationOver`], once their tools have let go. Nothing
+/// happens when it isn't running.
+#[acton_message]
+pub struct StopEvaluation;
+
+/// To an evaluation: how far are you? For a window that is opened late.
+#[acton_message]
+pub struct ReadEvaluation;
+
+/// Reply to [`ReadEvaluation`].
+#[acton_message]
+#[non_exhaustive]
+pub struct EvaluationSoFar {
+    /// The evaluation.
+    pub id: EvalId,
+    /// How many trials have finished.
+    pub done: usize,
+    /// How many there are to run.
+    pub of: usize,
+    /// The trials that run now.
+    pub running: Vec<TrialStarted>,
+    /// The cases that have finished trials, with those, in the dataset's
+    /// order.
+    pub cases: Vec<CaseResult>,
+    /// Whether the evaluation is over.
+    pub over: bool,
+}
+
+impl Request for ReadEvaluation {
+    type Response = EvaluationSoFar;
+}
+
+/// A trial of an evaluation has begun.
+#[acton_message]
+#[non_exhaustive]
+pub struct TrialStarted {
+    /// The evaluation.
+    pub id: EvalId,
+    /// The ID of the trial's case in the dataset.
+    pub case: String,
+    /// Which run of the case this is, counted from 1.
+    pub trial: usize,
+    /// The run of the job, which is also its turn's ID.
+    pub run: TurnId,
+    /// The file its record is written to while it runs, when records are
+    /// kept.
+    pub record: Option<PathBuf>,
+}
+
+/// A trial of an evaluation is over. One that the end of the evaluation
+/// stopped is not reported.
+#[acton_message]
+#[non_exhaustive]
+pub struct TrialFinished {
+    /// The evaluation.
+    pub id: EvalId,
+    /// The ID of the trial's case in the dataset.
+    pub case: String,
+    /// What came of it. Keys are taken out of its texts.
+    pub result: TrialResult,
+    /// How many trials have finished with this one.
+    pub done: usize,
+    /// How many there are to run.
+    pub of: usize,
+}
+
+/// An evaluation is over: what [`Evaluation::run`](super::Evaluation::run)
+/// returns, and the one message that ends a [`StartEvaluation`].
+#[acton_message]
+#[non_exhaustive]
+pub struct EvaluationOver {
+    /// The evaluation.
+    pub id: EvalId,
+    /// How it ended.
+    pub ending: EvaluationEnding,
+    /// What it found. With fewer trials than were planned they are marked
+    /// [interrupted](EvalResults::interrupted).
+    pub results: EvalResults,
+    /// The `results.json` that was written.
+    pub file: Option<PathBuf>,
+    /// Why that file could not be written, when it could not. The results
+    /// stand: the trials were paid for.
+    pub not_written: Option<String>,
+}
+
+/// How an evaluation ended.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum EvaluationEnding {
+    /// Every trial finished.
+    Finished,
+    /// It was stopped first. What had finished is written to
+    /// `results.json`, marked as interrupted. When nothing had, no file is
+    /// written, and an earlier one is left as it is.
+    Stopped,
+    /// A spending cap was reached first, and this is the failure that named
+    /// it. No `results.json` is written; the records of the trials are kept.
+    Capped(ActonAIError),
+}
+
+/// Runs the trials for a caller that waits for the end.
+#[acton_message]
+pub(super) struct RunToEnd {
+    /// Cancelled when the caller has gone.
+    pub(super) stop: CancellationToken,
+}
+
+/// How a [`RunToEnd`] ended, or why it did not begin.
+#[acton_message]
+pub(super) struct RanToEnd {
+    pub(super) result: Result<Box<EvaluationOver>, EvaluationError>,
+}
+
+impl Request for RunToEnd {
+    type Response = RanToEnd;
+}
+
+/// Let nothing new in, stop what runs, and answer when it is over.
+#[acton_message]
+pub(super) struct EndEvaluation;
+
+/// Nothing runs any more, and whoever listened has been told.
+#[acton_message]
+pub(super) struct EvaluationEnded;
+
+impl Request for EndEvaluation {
+    type Response = EvaluationEnded;
+}
+
+/// To itself: a trial is over.
+#[acton_message]
+struct CameHome {
+    trial: Trial,
+    home: Home,
+}
+
+/// Who hears how the evaluation goes.
+#[derive(Debug, Clone)]
+enum Listener {
+    /// An actor that hears it as it goes.
+    FrontEnd(ActorHandle),
+    /// Whoever waits for its end.
+    Caller(OutboundEnvelope),
+}
+
+impl Listener {
+    /// Tells a front end how it goes.
+    async fn hears(&self, message: impl ActonMessage) {
+        if let Self::FrontEnd(front_end) = self {
+            front_end.send(message).await;
+        }
+    }
+
+    async fn hears_the_end(self, over: EvaluationOver) {
+        match self {
+            Self::FrontEnd(front_end) => front_end.send(over).await,
+            Self::Caller(asker) => {
+                let result = Ok(Box::new(over));
+                asker.send(RanToEnd { result }).await;
+            }
+        }
+    }
+}
+
+/// An evaluation that has begun.
+#[derive(Debug, Clone)]
+struct Began {
+    /// When, RFC 3339 in UTC.
+    at: String,
+    clock: Instant,
+    listener: Listener,
+    /// Cancelled to stop the trials, and when there is none left to stop.
+    stop: CancellationToken,
+}
+
+/// The state of one evaluation. See the [module](self).
+#[acton_actor]
+pub(super) struct Running {
+    plan: Option<Arc<Plan>>,
+    queue: Queue<Scored>,
+    out: BTreeMap<(usize, usize), TrialStarted>,
+    began: Option<Began>,
+    /// The cap that was reached.
+    capped: Option<ActonAIError>,
+    over: bool,
+    /// Set once it takes no start any more.
+    closed: bool,
+    /// Who waits for it to be over.
+    waiting: Vec<OutboundEnvelope>,
+}
+
+type Actor = ManagedActor<Started, Running>;
+
+pub(super) fn configure(actor: &mut ManagedActor<Idle, Running>, plan: &Arc<Plan>) {
+    actor.model.queue = Queue::new(plan.at_once);
+    actor.model.plan = Some(Arc::clone(plan));
+
+    actor.mutate_on::<StartEvaluation>(|actor, ctx| {
+        let asker = ctx.reply_envelope();
+        let Some(plan) = actor.model.plan.clone() else {
+            return Reply::ready();
+        };
+        let answer = |result| EvaluationStarted {
+            id: plan.id.clone(),
+            trials: plan.planned(),
+            result,
+        };
+        let listener = Listener::FrontEnd(ctx.message().report_to.clone());
+        match begin(actor, listener, CancellationToken::new()) {
+            Ok(goes) => {
+                let answer = answer(Ok(()));
+                Reply::pending(async move {
+                    asker.send(answer).await;
+                    goes.await;
+                })
+            }
+            Err(error) => {
+                let answer = answer(Err(error));
+                Reply::pending(async move { asker.send(answer).await })
+            }
+        }
+    });
+    actor.mutate_on::<RunToEnd>(|actor, ctx| {
+        let asker = ctx.reply_envelope();
+        let listener = Listener::Caller(asker.clone());
+        match begin(actor, listener, ctx.message().stop.clone()) {
+            Ok(goes) => goes,
+            Err(error) => {
+                let result = Err(error);
+                Reply::pending(async move { asker.send(RanToEnd { result }).await })
+            }
+        }
+    });
+    actor.mutate_on::<CameHome>(|actor, ctx| {
+        let CameHome { trial, home } = ctx.message().clone();
+        came_home(actor, trial, home)
+    });
+    actor.mutate_on_sync::<StopEvaluation>(|actor, _| actor.model.stop());
+    actor.mutate_on::<EndEvaluation>(|actor, ctx| {
+        actor.model.closed = true;
+        actor.model.stop();
+        let asker = ctx.reply_envelope();
+        if actor.model.runs() {
+            actor.model.waiting.push(asker);
+            return Reply::ready();
+        }
+        Reply::pending(async move { asker.send(EvaluationEnded).await })
+    });
+    actor.act_on::<ReadEvaluation>(|actor, ctx| {
+        let asker = ctx.reply_envelope();
+        let so_far = actor.model.so_far();
+        Reply::pending(async move {
+            if let Some(so_far) = so_far {
+                asker.send(so_far).await;
+            }
+        })
+    });
+    // Only when the actor goes down with trials out, as it does with its
+    // runtime: an evaluation that is shut down is over by now. Its trials are
+    // waited for after this, and what they come to is not heard any more.
+    actor.before_stop(|actor| {
+        let model = &actor.model;
+        model.cancel();
+        let running = model.plan.clone().zip(model.began.clone());
+        let ending = running.filter(|_| model.runs()).map(|(plan, began)| {
+            let scored = model.queue.scores().to_vec();
+            close(plan, began, scored, model.capped.clone())
+        });
+        let waiting = model.waiting.clone();
+        Reply::pending(async move {
+            if let Some(ending) = ending {
+                ending.await;
+            }
+            tell_ended(waiting).await;
+        })
+    });
+}
+
+impl Running {
+    /// Whether it has begun and isn't over.
+    const fn runs(&self) -> bool {
+        self.began.is_some() && !self.over
+    }
+
+    /// Lets no other trial out and stops those that are.
+    fn stop(&mut self) {
+        self.queue.let_none_wait();
+        self.cancel();
+    }
+
+    fn cancel(&self) {
+        if let Some(began) = &self.began {
+            began.stop.cancel();
+        }
+    }
+
+    fn so_far(&self) -> Option<EvaluationSoFar> {
+        let plan = self.plan.as_ref()?;
+        let mut cases = by_case(&plan.ids(), self.queue.scores().to_vec());
+        cases.retain(|case| !case.trials.is_empty());
+        Some(EvaluationSoFar {
+            id: plan.id.clone(),
+            done: self.queue.scores().len(),
+            of: plan.planned(),
+            running: self.out.values().cloned().collect(),
+            cases,
+            over: self.over,
+        })
+    }
+}
+
+/// Lets the first trials out. What comes back says so to `listener`.
+fn begin(
+    actor: &mut Actor,
+    listener: Listener,
+    stop: CancellationToken,
+) -> Result<BoxFuture<'static, ()>, EvaluationError> {
+    let model = &mut actor.model;
+    let plan = match &model.plan {
+        Some(plan) if !model.closed => Arc::clone(plan),
+        _ => return Err(EvaluationErrorKind::Stopped.into()),
+    };
+    if model.began.is_some() {
+        return Err(EvaluationErrorKind::StartedAlready.into());
+    }
+    let now = plan.job.engine().time_source().now().as_utc();
+    model.began = Some(Began {
+        at: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        clock: Instant::now(),
+        listener: listener.clone(),
+        stop: stop.clone(),
+    });
+    if let Listener::FrontEnd(front_end) = &listener {
+        let (tracker, stop) = (front_end.tracker(), stop.clone());
+        actor.handle().tracker().spawn(async move {
+            tokio::select! {
+                // It has stopped, and nobody hears of the trials any more.
+                () = tracker.wait() => stop.cancel(),
+                () = stop.cancelled() => {}
+            }
+        });
+    }
+    let first = actor
+        .model
+        .queue
+        .add(schedule(plan.cases.len(), plan.trials));
+    let out = let_out(actor, &plan, &stop, first);
+    let over = finish(actor);
+    Ok(Reply::pending(async move {
+        for started in out {
+            listener.hears(started).await;
+        }
+        over.await;
+    }))
+}
+
+/// Notes what came of `trial` and lets the next one out in its place.
+fn came_home(actor: &mut Actor, trial: Trial, home: Home) -> BoxFuture<'static, ()> {
+    let model = &mut actor.model;
+    let (Some(plan), Some(began)) = (model.plan.clone(), model.began.clone()) else {
+        return Reply::ready();
+    };
+    let Began { listener, stop, .. } = began;
+    model.out.remove(&(trial.case, trial.number));
+    let mut finished = None;
+    if stop.is_cancelled() {
+        model.queue.let_none_wait();
+    }
+    let next = match home {
+        Home::Scored(scored) => {
+            let next = model.queue.came_in((*scored).clone());
+            finished = Some(TrialFinished {
+                id: plan.id.clone(),
+                case: plan.cases[trial.case].id.clone(),
+                result: scored.result,
+                done: model.queue.scores().len(),
+                of: plan.planned(),
+            });
+            next
+        }
+        Home::Stopped => model.queue.went_away(),
+        Home::Capped(cap) => {
+            // After a stop it says nothing new: the evaluation was at its
+            // end already.
+            if !stop.is_cancelled() {
+                model.capped.get_or_insert(cap);
+            }
+            model.queue.let_none_wait();
+            model.queue.went_away()
+        }
+    };
+    let out = let_out(actor, &plan, &stop, next);
+    let over = finish(actor);
+    Reply::pending(async move {
+        if let Some(finished) = finished {
+            listener.hears(finished).await;
+        }
+        for started in out {
+            listener.hears(started).await;
+        }
+        over.await;
+    })
+}
+
+/// Starts each of `trials` as a task of the actor's.
+fn let_out(
+    actor: &mut Actor,
+    plan: &Arc<Plan>,
+    stop: &CancellationToken,
+    trials: Vec<Trial>,
+) -> Vec<TrialStarted> {
+    let mut out = Vec::with_capacity(trials.len());
+    for trial in trials {
+        let run = TurnId::new();
+        let started = TrialStarted {
+            id: plan.id.clone(),
+            case: plan.cases[trial.case].id.clone(),
+            trial: trial.number,
+            run: run.clone(),
+            record: plan.record_file(trial),
+        };
+        let key = (trial.case, trial.number);
+        actor.model.out.insert(key, started.clone());
+        out.push(started);
+
+        let (me, plan, stop) = (actor.handle().clone(), Arc::clone(plan), stop.clone());
+        actor.handle().tracker().spawn(async move {
+            // A trial that panics still has to come home, or the evaluation
+            // would wait for it for good.
+            let home = AssertUnwindSafe(plan.run(trial, run, &stop))
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| lost(trial));
+            me.send(CameHome { trial, home }).await;
+        });
+    }
+    out
+}
+
+/// Ends the evaluation once nothing waits and nothing is out.
+fn finish(actor: &mut Actor) -> BoxFuture<'static, ()> {
+    let model = &mut actor.model;
+    let (Some(plan), Some(began)) = (&model.plan, &model.began) else {
+        return Reply::ready();
+    };
+    if model.over || !model.queue.is_done() {
+        return Reply::ready();
+    }
+    model.over = true;
+    began.stop.cancel();
+    let ending = close(
+        Arc::clone(plan),
+        began.clone(),
+        model.queue.scores().to_vec(),
+        model.capped.clone(),
+    );
+    let waiting = std::mem::take(&mut model.waiting);
+    Reply::pending(async move {
+        ending.await;
+        tell_ended(waiting).await;
+    })
+}
+
+async fn tell_ended(waiting: Vec<OutboundEnvelope>) {
+    for asker in waiting {
+        asker.send(EvaluationEnded).await;
+    }
+}
+
+/// Adds up `scored`, writes the file and tells whoever listens.
+async fn close(plan: Arc<Plan>, began: Began, scored: Vec<Scored>, capped: Option<ActonAIError>) {
+    let duration_ms = u64::try_from(began.clock.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let done = scored.len();
+    let ending = match capped {
+        _ if done >= plan.planned() => EvaluationEnding::Finished,
+        Some(cap) => EvaluationEnding::Capped(cap),
+        None => EvaluationEnding::Stopped,
+    };
+    let keys = plan.keys().await;
+    let grader = plan.grader.as_ref().map(|grader| {
+        let name = grader.name();
+        keys.taken_out_of(name).unwrap_or_else(|| name.to_string())
+    });
+    let ran = RanAs {
+        id: plan.id.clone(),
+        job: plan.job.facts().job,
+        started_at: began.at,
+        duration_ms,
+        dataset: plan.dataset.clone(),
+        trials_per_case: plan.trials,
+        concurrency: plan.at_once,
+        provider: serde_json::to_value(plan.job.provider_meta()).unwrap_or_default(),
+        sampling: plan.sampling_asked_for(),
+        grader,
+        capped: match &ending {
+            EvaluationEnding::Capped(cap) => Some(cap.to_string()),
+            _ => None,
+        },
+    };
+    let cases = by_case(&plan.ids(), scored);
+    let results = EvalResults::of(ran, cases, plan.bar, plan.baseline.as_ref());
+
+    let kept = match ending {
+        EvaluationEnding::Finished => true,
+        // Results of an earlier run in the same place are left as they are.
+        EvaluationEnding::Stopped => done > 0,
+        EvaluationEnding::Capped(_) => false,
+    };
+    let file = plan.out.as_ref().filter(|_| kept);
+    let (file, not_written) = match file.map(|out| out.join(RESULTS_FILE)) {
+        None => (None, None),
+        Some(file) => {
+            let (path, whole) = (file.clone(), results.clone());
+            let written = runtime::task::spawn_blocking(move || {
+                write_whole(&path, "results", &whole, &keys.to_vec())
+            });
+            match written.await {
+                Ok(Ok(())) => (Some(file), None),
+                Ok(Err(error)) => (None, Some(error.to_string())),
+                Err(error) => (None, Some(format!("the results were not written: {error}"))),
+            }
+        }
+    };
+    let over = EvaluationOver {
+        id: plan.id.clone(),
+        ending,
+        results,
+        file,
+        not_written,
+    };
+    began.listener.hears_the_end(over).await;
+}

@@ -54,6 +54,11 @@ pub enum EvalErrorKind {
     /// The earlier run was stopped before it was done, so it is no measure
     /// for another.
     Interrupted,
+    /// The earlier run reached a spending cap, and the trials after it are
+    /// counted as failures though they never ran. Version 0.44 and earlier
+    /// wrote such files. Its pass rate is too low to be a measure for
+    /// another.
+    ReachedACap,
     /// It has another layout than [`RESULTS_LAYOUT`]. A higher number was
     /// written by a later version of acton-ai.
     OtherLayout {
@@ -93,6 +98,11 @@ impl fmt::Display for EvalError {
             }
             EvalErrorKind::Interrupted => f.write_str(
                 "that evaluation was stopped before it was done, so it is no measure for this one",
+            ),
+            EvalErrorKind::ReachedACap => f.write_str(
+                "that evaluation reached a spending cap, and trials that never ran are counted \
+                 as failures in it, so it is no measure for this one. Run it again under a \
+                 higher cap",
             ),
             EvalErrorKind::OtherLayout { found } => {
                 if *found > RESULTS_LAYOUT {

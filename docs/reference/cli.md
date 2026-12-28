@@ -1242,7 +1242,7 @@ small cost is never shown as `$0.0000`.
 
 `--out DIR` writes `results.json` and one [run record](#record-a-run) per
 trial under `DIR/records/`. With `--json` the same results object is printed
-on stdout.
+on stdout. Its `id` names the evaluation.
 
 ```bash
 jq '.summary, .verdict' eval/results.json
@@ -1259,10 +1259,25 @@ report says that it was stopped early, `results.json` says
 refuses such a file. Trials that were cut short are not counted. If no trial
 had finished, an earlier `results.json` in the same directory stays as it is.
 
+**A spending cap** from `[budget]` ends the evaluation when it is reached. No
+other trial starts, those that are out may finish, and the ones that never ran
+are not counted as failures. The command exits with code 5, because there is no
+saying how the rest would have gone. It exits with code 8 when the bar would be
+missed even with every other trial counted as passed. `results.json` is not
+written, and an earlier one stays as it is. The records of the trials that ran
+are kept. With `--json` the results so far are still printed, with
+`"interrupted": true`.
+
+An API key of your configuration that turns up in an answer reads `[redacted]`
+in the report, in `--json` and in `results.json`. The grader still gets the
+answer as the model wrote it.
+
 ### Hold a run to an earlier one
 
 `--baseline FILE` compares this run with an earlier `results.json`, case by
-case over the cases both ran.
+case over the cases both ran. It refuses the results of a run that was stopped
+early. It also refuses those that version 0.44 or earlier wrote after reaching a
+spending cap, because trials that never ran are counted as failures in them.
 
 ```bash
 acton-ai eval support --dataset cases.jsonl --trials 3 --out eval/main/

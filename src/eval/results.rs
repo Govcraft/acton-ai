@@ -12,6 +12,8 @@ use super::failure::{without_a_broken_grader, TrialFailure};
 use super::stats::{mean, standard_error};
 use super::verdict::{Bar, Judged, Verdict};
 use crate::again::PassRate;
+use crate::error::FailureClass;
+use crate::types::EvalId;
 
 /// The layout of `results.json` that this version writes and reads.
 pub const RESULTS_LAYOUT: u32 = 1;
@@ -78,7 +80,49 @@ pub struct TrialError {
     pub message: String,
 }
 
+impl TrialError {
+    /// A failure of this class, as `run-job --json` names it.
+    pub(super) fn of(class: FailureClass, message: String) -> Self {
+        Self {
+            kind: class.name().to_string(),
+            message,
+        }
+    }
+
+    /// Whether the trial was refused a request at a spending cap.
+    ///
+    /// Up to version 0.44 an evaluation went on after a cap, and every trial
+    /// from there on failed this way without having been tried. The kind does
+    /// not tell: one is `limit_reached` for a run's tool rounds too, and
+    /// `runtime` for a cap in dollars. What every refusal at a cap says does.
+    pub(super) fn is_of_a_cap(&self) -> bool {
+        self.message
+            .contains("the request was refused before it was sent")
+    }
+}
+
 impl TrialResult {
+    /// Trial `number` of its case, with nothing known of it yet.
+    pub(super) const fn began(number: usize) -> Self {
+        Self {
+            trial: number,
+            passed: false,
+            failures: Vec::new(),
+            error: None,
+            answer: None,
+            record: None,
+            duration_ms: 0,
+            input_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            output_tokens: 0,
+            cost_microusd: None,
+            tool_calls: Vec::new(),
+            history_shortened: false,
+            cut_off: false,
+        }
+    }
+
     /// Where the trial's [record](crate::record::RunRecord) lies, when
     /// `results_file` is where the results were read from.
     ///
@@ -294,6 +338,9 @@ pub struct EvalResults {
     /// The layout of the file, [`RESULTS_LAYOUT`] when this version wrote it.
     #[serde(rename = "schemaVersion")]
     pub schema_version: u32,
+    /// The evaluation. Files written before version 0.45 have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<EvalId>,
     /// The version of acton-ai that ran it.
     pub acton_ai_version: String,
     /// The job that was evaluated.
@@ -302,7 +349,8 @@ pub struct EvalResults {
     pub started_at: String,
     /// How long the whole evaluation took.
     pub duration_ms: u64,
-    /// Set when a person ended the evaluation before every trial was done.
+    /// Set when the evaluation ended before every trial was done: a person
+    /// stopped it, or a spending cap was reached.
     /// Only the trials that finished are here, and the cases they belong to.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
@@ -333,6 +381,7 @@ pub struct EvalResults {
 
 /// How an evaluation was run, for its results to say.
 pub(crate) struct RanAs {
+    pub(crate) id: EvalId,
     pub(crate) job: String,
     pub(crate) started_at: String,
     pub(crate) duration_ms: u64,
@@ -342,6 +391,8 @@ pub(crate) struct RanAs {
     pub(crate) provider: serde_json::Value,
     pub(crate) sampling: serde_json::Value,
     pub(crate) grader: Option<String>,
+    /// The failure that named the spending cap, when one ended it.
+    pub(crate) capped: Option<String>,
 }
 
 impl EvalResults {
@@ -358,6 +409,12 @@ impl EvalResults {
         let done: usize = cases.iter().map(|case| case.trials.len()).sum();
         let planned = ran.dataset.cases.saturating_mul(ran.trials_per_case);
         let interrupted = done < planned;
+        // Held against the bar with every case there was to be: the ones
+        // that never ran might have passed.
+        let capped = ran.capped.filter(|_| interrupted).map(|cap| {
+            let baseline = baseline.map(|baseline| (baseline, &ran.dataset));
+            Judged::capped(&cases, ran.trials_per_case, bar, baseline, cap)
+        });
         if interrupted {
             cases.retain(|case| !case.trials.is_empty());
         }
@@ -365,13 +422,14 @@ impl EvalResults {
             summary,
             comparison,
             verdict,
-        } = if interrupted {
-            Judged::interrupted(&cases, planned)
-        } else {
-            Judged::of(&ran.dataset, &cases, bar, baseline)
+        } = match capped {
+            Some(judged) => judged,
+            None if interrupted => Judged::interrupted(&cases, planned),
+            None => Judged::of(&ran.dataset, &cases, bar, baseline),
         };
         Self {
             schema_version: RESULTS_LAYOUT,
+            id: Some(ran.id),
             acton_ai_version: env!("CARGO_PKG_VERSION").to_string(),
             job: ran.job,
             started_at: ran.started_at,
