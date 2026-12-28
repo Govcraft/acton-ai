@@ -26,6 +26,7 @@ use crate::mention::{Looking, ReadPaste};
 use crate::messages::TurnLifecycle;
 use crate::messages::{Image, LLMStreamToolResult, ToolCall};
 use crate::policy::Refused;
+use crate::record::HistoryRoom;
 use crate::session::asked::AskedCall;
 use crate::session::note::{Returned, Tool};
 use crate::session::row::{Question, RowId};
@@ -513,9 +514,11 @@ pub(crate) struct Screen {
     /// Tokens the last request to the model took: how full its context is
     /// when nothing better is known.
     context_used: u64,
-    /// The size of the conversation and the room the model has for it, in
-    /// tokens, when the model's window is known.
-    context: Option<(u64, u64)>,
+    /// The size of the conversation and the room the model has for it, when
+    /// the model's window is known: as the chat measured it last.
+    measured: Option<HistoryRoom>,
+    /// The same with what the model has answered since.
+    context: Option<HistoryRoom>,
     /// Whether this turn has already said that old messages were left out.
     said_trimmed: bool,
     /// Whether something else came after what the model wrote last.
@@ -602,6 +605,7 @@ impl Screen {
             burst: false,
             spin: 0,
             context_used: 0,
+            measured: None,
             context: None,
             said_trimmed: false,
             starts_anew: false,
@@ -748,8 +752,7 @@ impl Screen {
         }
         let (TurnLifecycle::ContextCompacting { turn_id }
         | TurnLifecycle::ContextCompacted { turn_id, .. }
-        | TurnLifecycle::ContextTrimmed { turn_id, .. }
-        | TurnLifecycle::ContextMeasured { turn_id, .. }) = event
+        | TurnLifecycle::ContextTrimmed { turn_id, .. }) = event
         else {
             return false;
         };
@@ -765,11 +768,6 @@ impl Screen {
                 ..
             } => self.summarized(*messages_elided, *tokens_before, *tokens_after, now),
             TurnLifecycle::ContextTrimmed { .. } => self.trimmed(),
-            TurnLifecycle::ContextMeasured {
-                history_tokens,
-                history_room,
-                ..
-            } => self.context(*history_tokens, *history_room),
             _ => {}
         }
         true
@@ -788,9 +786,17 @@ impl Screen {
     }
 
     /// How large the conversation is and how much room the model has for
-    /// it, after its instructions, its tools and its reply are taken out.
-    pub(crate) fn context(&mut self, used: u64, room: u64) {
-        self.context = Some((used, room));
+    /// it, as the chat measured it last. Nothing is known once another model
+    /// is to answer, or the chat was cleared or taken back.
+    pub(crate) fn context(&mut self, measured: Option<HistoryRoom>) {
+        if self.measured == measured {
+            return;
+        }
+        if measured.is_none() {
+            self.context_used = 0;
+        }
+        self.measured = measured;
+        self.context = measured;
     }
 
     /// What the session has spent so far, or `None` when that is not
@@ -1121,8 +1127,8 @@ impl Screen {
         }
         // The history was measured as the request went out. What came back
         // is part of it from here on.
-        if let Some((used, _)) = self.context.as_mut() {
-            *used += tokens_out;
+        if let Some(room) = self.context.as_mut() {
+            room.used += tokens_out;
         }
         if let Some(turn) = self.turn.as_mut() {
             turn.tokens_in += tokens_in;
@@ -2992,15 +2998,13 @@ impl Screen {
             parts.push((tone, spend.said()));
         }
         match (self.context, self.context_used) {
-            (Some((0, _)), _) | (None, 0) => {}
+            (Some(HistoryRoom { used: 0, .. }), _) | (None, 0) => {}
             // More conversation than the model has room for: the next
             // request leaves the oldest of it out.
-            (Some((used, room)), _) if used >= room => {
-                parts.push((Tone::Busy, "context full".to_string()));
-            }
-            (Some((used, room)), _) => {
-                parts.push((Tone::Dim, format!("{}% context", used * 100 / room)));
-            }
+            (Some(room), _) => parts.push(match room.percent() {
+                Some(percent) => (Tone::Dim, format!("{percent}% context")),
+                None => (Tone::Busy, "context full".to_string()),
+            }),
             (None, used) => parts.push((Tone::Dim, format!("{} tokens", count(used)))),
         }
         if with_help {
@@ -3826,15 +3830,14 @@ mod tests {
         assert!(lines.len() > 1, "{lines:?}");
     }
 
+    fn room(used: u64, available: u64) -> HistoryRoom {
+        HistoryRoom { used, available }
+    }
+
     #[test]
-    fn only_the_chats_own_turn_moves_its_context_figure() {
+    fn only_the_chats_own_turn_says_that_its_context_is_full() {
         let now = Instant::now();
         let (own, other) = (TurnId::new(), TurnId::new());
-        let measured = |turn_id: &TurnId, history_tokens| TurnLifecycle::ContextMeasured {
-            turn_id: turn_id.clone(),
-            history_tokens,
-            history_room: 1_000,
-        };
         let mut screen = screen();
         screen.turn_began(Some(own.clone()), now);
         // The chat's turn starts first; a turn it delegates starts inside.
@@ -3846,8 +3849,6 @@ mod tests {
                 now,
             );
         }
-        assert!(screen.lifecycle(&measured(&own, 250), now));
-        assert!(!screen.lifecycle(&measured(&other, 990), now));
         assert!(!screen.lifecycle(
             &TurnLifecycle::ContextTrimmed {
                 turn_id: other,
@@ -3864,7 +3865,21 @@ mod tests {
             !lines.iter().any(|line| line.contains("context is full")),
             "{lines:?}"
         );
-        assert!(status(&screen, now).ends_with("25% context · /help"));
+    }
+
+    #[test]
+    fn what_another_model_had_room_for_is_not_shown_for_the_next_one() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.context(Some(room(250, 1_000)));
+        screen.round_ended(300, 50);
+        // The same measure once more says nothing new.
+        screen.context(Some(room(250, 1_000)));
+        assert!(status(&screen, now).ends_with("30% context · /help"));
+        screen.context(None);
+        let status = status(&screen, now);
+        assert!(!status.contains("context"), "{status}");
+        assert!(!status.contains("tokens"), "{status}");
     }
 
     #[test]
@@ -4272,12 +4287,12 @@ mod tests {
             ["", "  1 tool call · 12s · 2.1k tokens in, 310 out"]
         );
         assert!(status(&screen, now).ends_with("2.4k tokens · /help"));
-        screen.context(1_200, 4_000);
+        screen.context(Some(room(1_200, 4_000)));
         assert!(status(&screen, now).ends_with("30% context · /help"));
         // What the model answers counts from the moment it has answered.
         screen.round_ended(0, 400);
         assert!(status(&screen, now).ends_with("40% context · /help"));
-        screen.context(4_100, 4_000);
+        screen.context(Some(room(4_100, 4_000)));
         assert!(status(&screen, now).ends_with("context full · /help"));
     }
 
@@ -4657,7 +4672,7 @@ mod tests {
         // any figure.
         let row_at = |columns: usize| {
             let mut screen = wide(columns);
-            screen.context(4_100, 10_000);
+            screen.context(Some(room(4_100, 10_000)));
             screen.spent(Some(Spend {
                 spent_microusd: 310_000,
                 cap_microusd: Some(5_000_000),
@@ -4716,7 +4731,7 @@ mod tests {
     fn the_status_row_shows_what_was_spent_against_the_cap() {
         let now = Instant::now();
         let mut screen = wide(100);
-        screen.context(4_100, 10_000);
+        screen.context(Some(room(4_100, 10_000)));
         assert!(status(&screen, now).ends_with("41% context · /help"));
 
         screen.spent(Some(Spend {
@@ -4781,7 +4796,7 @@ mod tests {
             )])
         };
         let mut screen = wide(120);
-        screen.context(4_100, 10_000);
+        screen.context(Some(room(4_100, 10_000)));
         screen.plans(plans(412_000));
 
         // Another provider is answering: the plan is not this chat's.
@@ -4820,7 +4835,7 @@ mod tests {
         });
         let row_at = |width: usize| {
             let mut screen = wide(width);
-            screen.context(4_100, 10_000);
+            screen.context(Some(room(4_100, 10_000)));
             screen.spent(spend);
             status(&screen, now)
         };

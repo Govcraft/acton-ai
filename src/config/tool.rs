@@ -836,7 +836,7 @@ impl SettingsTool {
 
 /// An actor the library asks something: the one [`SettingsTool::asker`]
 /// names, [`TurnOptions::add_from`](crate::conversation::TurnOptions::add_from),
-/// [`PicturesConfig::in_folder`](crate::pictures::PicturesConfig::in_folder)
+/// `PicturesConfig::in_folder`
 /// or [`OpenSession::with_instructions`](crate::session::sessions::OpenSession::with_instructions).
 /// An [`ActorHandle`], or a [`SupervisedChild`] for an actor that may be
 /// started again.

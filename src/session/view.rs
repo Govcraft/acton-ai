@@ -19,7 +19,7 @@ use crate::clock::EventTime;
 use crate::config::tool::ProposeSetting;
 use crate::error::ActonAIError;
 use crate::input::{MessageQueue, Waiting};
-use crate::record::Recorded;
+use crate::record::{HistoryRoom, Recorded};
 use crate::session::note::Ending;
 use crate::stream::CollectedResponse;
 use crate::tools::present_plan::is_plan_note;
@@ -77,6 +77,12 @@ pub struct View {
     /// All that is known of the last turn that ended since the chat was
     /// opened. It is there from the moment its answer is a row.
     pub last_turn: Option<Arc<EndedTurn>>,
+    /// How full the chat was when the model was last asked, in tokens as the
+    /// engine estimates them. `None` before that: when the chat was just
+    /// opened, [cleared](super::chat::Clear) or taken back, when another
+    /// model is to answer from here on, and for a model whose window is not
+    /// known.
+    pub room: Option<HistoryRoom>,
     /// What is not in the store yet.
     pub unsaved: Unsaved,
     /// Whether the chat is [going back](super::back::GoBack) to an earlier

@@ -107,6 +107,7 @@ pub mod messages;
 mod owner_only;
 #[cfg(feature = "pictures")]
 pub mod pictures;
+pub mod plain_math;
 pub mod policy;
 pub mod project;
 pub mod prompt;

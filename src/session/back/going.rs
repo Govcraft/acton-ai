@@ -552,6 +552,9 @@ fn over(actor: &mut Chat, result: Result<GoneBack, NotBack>, told: Option<Arc<st
     }
     let goes_on_elsewhere = result.as_ref().is_ok_and(GoneBack::ends_the_session);
     let went = WentBack { result };
+    if went.result.is_ok() {
+        actor.model.carried.gauge.starts_over();
+    }
     let mut asker = None;
     if goes_on_elsewhere {
         // Whoever asked opens the chat again as soon as they hear of it, so

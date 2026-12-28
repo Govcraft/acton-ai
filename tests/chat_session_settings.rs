@@ -14,12 +14,17 @@ use acton_ai::config::{
     from_str, Caller, ChangeSettings, SettingChange, SettingSource, SettingsOutcome,
 };
 use acton_ai::llm::{ReasoningEffort, SamplingParams};
-use acton_ai::memory::{InitMemoryStore, MemoryStore, PersistenceConfig, ReleaseSession};
+use acton_ai::memory::persistence::connect;
+use acton_ai::memory::{
+    ContextWindow, ContextWindowConfig, InitMemoryStore, MemoryStore, PersistenceConfig,
+    ReleaseSession,
+};
 use acton_ai::prelude::*;
 use acton_ai::session::asked::{AnswerSetting, SettingAnswer};
 use acton_ai::session::back::GoBack;
 use acton_ai::session::chat::{Clear, SendNext, Submit, CLOSE_LIMIT};
 use acton_ai::session::choices::{ChoiceMade, ChooseForConversation};
+use acton_ai::session::next::{NextIsSentWith, NotSaid};
 use acton_ai::session::note::Sent;
 use acton_ai::session::open::OpenChat;
 use acton_ai::session::row::{Answer, Question, What};
@@ -696,6 +701,42 @@ async fn a_choice_the_store_does_not_keep_counts_until_the_chat_closes() {
     session.close(CLOSE_LIMIT).await;
 }
 
+/// A person sees the chat at rest then, and what is saved is not part of
+/// what the next question is sent with.
+#[tokio::test]
+async fn a_chat_that_is_only_being_saved_says_what_comes_next() {
+    let slow = Round::text_by_word("This answer takes its time").paced(Duration::from_millis(100));
+    let one = MockServer::start(vec![slow]).await;
+    let other = MockServer::start(Vec::new()).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let app = App::new(&two(&one, &other), &folder).await;
+    let session = app.open().await;
+    let chat = session.running().await.expect("it runs");
+    let said = async || chat.ask(NextIsSentWith).await.expect("it answers").result;
+    say(&session, "who are you?").await;
+    once(&session, |view| view.turn.is_some()).await;
+    assert_eq!(said().await, Err(NotSaid::Busy));
+
+    // Another program writes to the file, and the store waits for it.
+    let file = folder.path().join("sessions.db");
+    let file = PersistenceConfig::new(file.to_string_lossy());
+    let (_db, writes) = connect(&file).await.expect("it opens");
+    writes
+        .execute("BEGIN IMMEDIATE", ())
+        .await
+        .expect("it is free");
+    let saving = |view: &View| view.turn.is_none() && !view.unsaved.rows.is_empty();
+    once(&session, saving).await;
+    let next = said().await.expect("nothing is in the way");
+    assert_eq!(next.provider, "one");
+    assert!(saving(&session.view()), "the store is held up");
+    writes.execute("ROLLBACK", ()).await.expect("it ends");
+    answered(&session, 2).await;
+
+    // It is what it says once everything is saved.
+    assert_eq!(said().await, Ok(next));
+}
+
 #[tokio::test]
 async fn a_value_saved_as_the_default_is_followed_and_not_kept() {
     let server = MockServer::start(Vec::new()).await;
@@ -1069,4 +1110,40 @@ async fn a_choice_is_made_while_a_changed_setting_is_being_taken() {
     );
     say(&session, "who are you?").await;
     assert_eq!(answered(&session, 2).await.text.as_ref(), "I am large.");
+}
+
+/// How full the chat is, is said of the model that was asked, of nothing
+/// before it is asked, and of no other one.
+#[tokio::test]
+async fn a_chat_says_how_full_it_is_for_the_model_that_answers() {
+    let one = MockServer::start(vec![Round::text("I am small.")]).await;
+    let other = MockServer::start(vec![Round::text("I am large.")]).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let window = ContextWindow::new(ContextWindowConfig {
+        max_tokens: 40_000,
+        ..ContextWindowConfig::default()
+    });
+    let app = App::with(&two(&one, &other), &folder, |ai| ai.context_window(window)).await;
+    let session = app.open().await;
+    assert_eq!(session.view().room, None);
+
+    say(&session, "who are you?").await;
+    answered(&session, 2).await;
+    let first = once(&session, |view| view.room.is_some()).await.room;
+    let first = first.expect("it was measured");
+    assert!(first.used > 0 && first.available > first.used, "{first:?}");
+    assert_eq!(first.percent(), Some(0));
+
+    let made = choose(&session, provider(&app.ai, "other")).await;
+    assert_eq!(made, ChoiceMade::Kept);
+    assert_eq!(session.view().room, None);
+    say(&session, "and now?").await;
+    answered(&session, 4).await;
+    let then = once(&session, |view| view.room.is_some()).await.room;
+    let then = then.expect("it was measured");
+    assert!(then.used > first.used, "{then:?} after {first:?}");
+
+    let chat = session.running().await.expect("it runs");
+    chat.ask(Clear).await.expect("it answers");
+    once(&session, |view| view.rows.is_empty() && view.room.is_none()).await;
 }

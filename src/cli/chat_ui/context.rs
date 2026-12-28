@@ -6,7 +6,7 @@
 //! total is counted by the provider. The parts are estimates, and the
 //! screen says so.
 
-use crate::record::{ContextAt, ContextFigures, ContextLost, ContextSent, HistoryRoom};
+use crate::record::{ContextAt, ContextFigures, ContextLost, ContextSent};
 
 use super::text::{count, Line, Tone};
 
@@ -167,23 +167,16 @@ pub(crate) fn lines(at: &ContextAt) -> Vec<Line> {
 
     let which = format!("  request {} of turn …{}", context.request, short(at));
     lines.push(Line::dim(match context.room {
-        Some(HistoryRoom {
-            used,
-            available: room,
-            ..
-        }) if used >= room => format!(
-            "  the conversation fills the {} tokens it has room for",
-            count(room)
-        ),
-        Some(HistoryRoom {
-            used,
-            available: room,
-            ..
-        }) => format!(
-            "  the conversation takes {}% of the {} tokens it has room for",
-            used.saturating_mul(100) / room,
-            count(room)
-        ),
+        Some(room) => match room.percent() {
+            Some(percent) => format!(
+                "  the conversation takes {percent}% of the {} tokens it has room for",
+                count(room.available)
+            ),
+            None => format!(
+                "  the conversation fills the {} tokens it has room for",
+                count(room.available)
+            ),
+        },
         None => "  the model's window is not known".to_string(),
     }));
     lines.push(Line::dim(which));
