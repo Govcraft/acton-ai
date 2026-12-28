@@ -16,8 +16,9 @@ use super::setup::{folder_names, LineupNotice, LineupSetup};
 use super::{LineupError, LineupErrorKind, LineupResults};
 use crate::accounting::BudgetStatus;
 use crate::eval::copies::{self, Copies, NotCopied};
-use crate::eval::evaluation::Evaluation;
+use crate::eval::evaluation::{bytes, make_room, Evaluation};
 use crate::eval::place::Place;
+use crate::eval::room::Working;
 use crate::eval::setup::{EvalSetup, EvaluationError, EvaluationErrorKind};
 use crate::facade::{ActonAI, FinalUsage};
 use crate::job::{JobFacts, JobSetup, Out};
@@ -77,6 +78,13 @@ pub struct Lineup {
     evaluations: Vec<Evaluation>,
     copies: Option<Copies>,
     notices: Vec<LineupNotice>,
+    /// Keeps its folder from being tidied away while it works there.
+    working: Option<Working>,
+    /// The folder the person named.
+    out: Option<PathBuf>,
+    /// How many bytes the evaluations beside it may take with it, when there
+    /// is a limit.
+    limit: Option<u64>,
 }
 
 impl fmt::Debug for Lineup {
@@ -118,6 +126,11 @@ pub struct LineupUsage {
     pub usage: FinalUsage,
     /// The folder with copies of the files, when it could not be removed.
     pub copies_left: Option<PathBuf>,
+    /// The folders of the older evaluations and line-ups that made room for
+    /// this one, when its evaluations were given a
+    /// [limit](EvalSetup::with_limit_mb). A folder is still there when
+    /// something else was in it.
+    pub removed: Vec<PathBuf>,
 }
 
 /// What is started so far, to be taken down again when a start fails.
@@ -180,6 +193,9 @@ impl Lineup {
         engine: Option<&ActonAI>,
     ) -> Result<Self, LineupError> {
         let mut begun = Begun::default();
+        let limit = bytes(setup.eval.limit_mb);
+        let out = setup.eval.out.clone();
+        let working = Working::at(out.clone()).await;
         // On the heap: starting a job is a large future, and a caller's
         // stack may be small.
         let starting = Box::pin(Self::starting(&mut begun, job, setup, engine));
@@ -190,6 +206,9 @@ impl Lineup {
                 evaluations: begun.evaluations,
                 copies: begun.copies,
                 notices,
+                working,
+                out,
+                limit,
             }),
             Err(kind) => Err(LineupError {
                 kind,
@@ -251,7 +270,8 @@ impl Lineup {
         let mut seats: Vec<Seat> = Vec::with_capacity(candidates.len());
         let mut asks: Vec<Asked> = Vec::with_capacity(candidates.len());
         for (candidate, folder) in candidates.into_iter().zip(folders) {
-            let mut eval = eval.clone();
+            // The room is made once, for the line-up as a whole.
+            let mut eval = eval.clone().with_limit_mb(0);
             if let Some(place) = &place {
                 eval = eval.out(place.of_model(&folder));
             }
@@ -386,10 +406,11 @@ impl Lineup {
     }
 
     /// Stops the trials that run, waits for whoever listens to be told,
-    /// stops the jobs and removes the copies of the files.
+    /// stops the jobs, removes the copies of the files and makes room for the
+    /// next one, when there is a [limit](EvalSetup::with_limit_mb).
     ///
     /// It takes about `limit` at the most, and then the time it takes to
-    /// remove the copies. `usage.settled` says whether everything was over
+    /// remove files. `usage.settled` says whether everything was over
     /// by then.
     pub async fn shutdown(self, limit: Duration) -> LineupUsage {
         let until = Instant::now() + limit;
@@ -420,9 +441,13 @@ impl Lineup {
             },
         };
         usage.settled &= settled;
+        let copies_left = removed(self.copies).await;
+        // Nothing writes there any more.
+        drop(self.working);
         LineupUsage {
             usage,
-            copies_left: removed(self.copies).await,
+            copies_left,
+            removed: make_room(self.out, self.limit).await,
         }
     }
 }

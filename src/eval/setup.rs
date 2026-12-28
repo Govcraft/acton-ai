@@ -46,6 +46,7 @@ pub struct EvalSetup {
     /// Has a model on this machine or this network do one trial at a time,
     /// whatever `at_once` says.
     pub(super) alone_on_a_machine: bool,
+    pub(super) limit_mb: u64,
 }
 
 impl EvalSetup {
@@ -62,6 +63,7 @@ impl EvalSetup {
             out: None,
             in_a_copy: false,
             alone_on_a_machine: false,
+            limit_mb: 0,
         }
     }
 
@@ -107,6 +109,30 @@ impl EvalSetup {
     /// one's files are in the folder `unfinished` beside them.
     pub fn out(mut self, folder: impl Into<PathBuf>) -> Self {
         self.out = Some(folder.into());
+        self
+    }
+
+    /// Removes the oldest of the evaluations and line-ups beside this one
+    /// once all of them together take more than `limit_mb` MB. 0, as at the
+    /// start, removes nothing.
+    ///
+    /// It is for a program that gives each evaluation a new folder in one
+    /// folder for all of them: that one is the folder which holds
+    /// [`out`](Self::out). Without `out` there is nothing to keep small.
+    /// The removing is done by [`shutdown`](super::Evaluation::shutdown),
+    /// which says [what went](super::EvaluationUsage::removed).
+    ///
+    /// Evaluations with a part of their trials only go first, and those that
+    /// a later one is compared with last: the newest complete one of every
+    /// job, and the one that it was compared with itself. This evaluation
+    /// stays, and so does one that still runs, here or in another program.
+    /// Only files that an evaluation or a line-up wrote are removed, and a
+    /// line-up goes as a whole. When the folder around `out` is itself that
+    /// of a line-up or an evaluation, nothing goes. A line-up that was killed
+    /// before its first `lineup.json` can't be told from other folders, and
+    /// stays.
+    pub const fn with_limit_mb(mut self, limit_mb: u64) -> Self {
+        self.limit_mb = limit_mb;
         self
     }
 

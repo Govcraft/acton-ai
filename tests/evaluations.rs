@@ -387,6 +387,48 @@ async fn a_caller_that_gives_up_stops_the_trials_and_an_earlier_file_stays() {
     assert_eq!(read(&place.results_file()), "earlier");
 }
 
+/// A folder with one evaluation in it that takes more than one MB.
+async fn a_large_one(place: &Place, folder: &Path) {
+    let setup = EvalSetup::new(place.dataset(&[case("a")])).out(folder);
+    let evaluation = place.prepare(setup).await;
+    evaluation.run().await.expect("it runs");
+    end(evaluation).await;
+    let mut record = read(&folder.join("records/0001-a-t1.json"));
+    record.push_str(&" ".repeat(1024 * 1024));
+    std::fs::write(folder.join("records/0001-a-t1.json"), record).expect("written");
+}
+
+#[tokio::test]
+async fn an_older_evaluation_makes_room_for_the_next_when_there_is_a_limit() {
+    let server = MockServer::start_looping(vec![Round::text("yes")]).await;
+    let place = Place::new(&server, "");
+    let kept = place.home.path().join("kept");
+    a_large_one(&place, &kept.join("old")).await;
+    let dataset = place.dataset(&[case("a")]);
+
+    let setup = EvalSetup::new(dataset.clone()).out(kept.join("unlimited"));
+    let evaluation = place.prepare(setup).await;
+    evaluation.run().await.expect("it runs");
+    let used = evaluation.shutdown(Duration::from_secs(10)).await;
+    assert_eq!(used.removed, Vec::<PathBuf>::new());
+
+    let setup = EvalSetup::new(dataset)
+        .out(kept.join("new"))
+        .with_limit_mb(1);
+    let evaluation = place.prepare(setup).await;
+    let working = kept.join("new/open.lock");
+    assert!(working.exists(), "other programs see that it is in use");
+    evaluation.run().await.expect("it runs");
+    assert!(kept.join("old").exists(), "nothing goes before the end");
+    let used = evaluation.shutdown(Duration::from_secs(10)).await;
+
+    let old = kept.canonicalize().expect("a path").join("old");
+    assert_eq!(used.removed, vec![old]);
+    assert!(!kept.join("old").exists() && !working.exists());
+    assert!(kept.join("unlimited/results.json").exists());
+    assert!(kept.join("new/records/0001-a-t1.json").exists());
+}
+
 /// Everything below `folder`, by its path from there.
 fn files_in(folder: &Path) -> std::collections::BTreeMap<PathBuf, String> {
     let mut found = std::collections::BTreeMap::new();
