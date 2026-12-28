@@ -17,9 +17,10 @@
 //!
 //! [`ActonAI::providers`]: crate::facade::ActonAI::providers
 
-use crate::llm::{ProviderConfig, ProviderType, ReasoningEffort};
+use crate::llm::{ProviderConfig, ProviderType, ReasoningEffort, ThinkingDefault};
 use crate::memory::ContextWindowSource;
 use crate::messages::Message;
+use serde::{Deserialize, Serialize};
 
 /// A configured provider, as someone choosing between providers sees it.
 ///
@@ -56,6 +57,11 @@ pub struct ProviderInfo {
     /// Ollama. For any other model it is every level there is, and the
     /// server decides.
     pub reasoning_efforts: Vec<ReasoningEffort>,
+    /// What the model does when no reasoning effort is set, when its server
+    /// says. Ollama, LM Studio and OpenRouter do. A server is asked for it
+    /// along with the size of the context window, so a provider whose size
+    /// is configured may have none.
+    pub thinking: Option<ThinkingDefault>,
     /// Whether it is a person's ChatGPT plan, reached with a sign-in. Its
     /// requests count against the plan's limits and have no price, so a
     /// front end shows tokens for it, not dollars.
@@ -130,7 +136,8 @@ pub(crate) fn effort_reason(error: &crate::llm::LLMError) -> String {
 }
 
 /// Where a conversation sent to a provider goes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ProviderLocation {
     /// This machine: a loopback or unspecified address, `localhost`, or a
@@ -152,8 +159,9 @@ pub enum ProviderLocation {
         /// The host, without scheme, port, path or anything before an `@`.
         host: String,
     },
-    /// A client the application supplied itself. Only the application
-    /// knows where it sends a conversation.
+    /// A client the application supplied itself, without saying where it
+    /// sends a conversation. To say it, give its configuration the address,
+    /// with [`ProviderConfig::with_base_url`].
     Unknown,
 }
 
@@ -161,7 +169,7 @@ impl ProviderLocation {
     /// Where the provider configured as `config` sends a conversation.
     #[must_use]
     pub fn of(config: &ProviderConfig) -> Self {
-        if matches!(config.provider_type, ProviderType::Custom) {
+        if matches!(config.provider_type, ProviderType::Custom) && config.base_url.is_empty() {
             return Self::Unknown;
         }
         Self::at(&config.base_url)
@@ -257,6 +265,7 @@ pub(crate) fn sort_for_a_picker(providers: &mut [ProviderInfo]) {
 pub(crate) struct ProviderFacts {
     pub(crate) location: ProviderLocation,
     pub(crate) reasoning_efforts: Vec<ReasoningEffort>,
+    pub(crate) thinking: Option<ThinkingDefault>,
     pub(crate) chatgpt_plan: bool,
     /// Whether the configured reasoning effort is left out, because the
     /// model takes none.
@@ -306,6 +315,20 @@ impl ProviderFacts {
         messages
     }
 
+    /// Takes over what the server says of its model's thinking, which it
+    /// knows better than any list.
+    pub(crate) fn learn(
+        &mut self,
+        levels: Option<Vec<ReasoningEffort>>,
+        thinking: Option<ThinkingDefault>,
+    ) {
+        if let Some(levels) = levels {
+            self.leaves_effort_out = takes_no_effort(&levels);
+            self.reasoning_efforts = levels;
+        }
+        self.thinking = thinking;
+    }
+
     pub(crate) fn of(config: &ProviderConfig) -> Self {
         let configured = std::iter::once(config.clone());
         let fallback = config
@@ -322,6 +345,7 @@ impl ProviderFacts {
         Self {
             location: ProviderLocation::of(config),
             reasoning_efforts: config.reasoning_efforts(),
+            thinking: None,
             chatgpt_plan: config.provider_type.is_chatgpt_plan(),
             leaves_effort_out: false,
             api: config.openai_api(),
@@ -402,6 +426,19 @@ mod tests {
     }
 
     #[test]
+    fn a_supplied_client_can_say_where_it_sends_to() {
+        let at = |address| {
+            let config = ProviderConfig::custom("anything").with_base_url(address);
+            ProviderLocation::of(&config)
+        };
+        assert_eq!(at("http://localhost:9000"), ProviderLocation::ThisMachine);
+        assert_eq!(
+            at("https://models.example.com/v1").hosted_host(),
+            Some("models.example.com")
+        );
+    }
+
+    #[test]
     fn a_provider_says_whether_an_effort_fits_its_model() {
         use ReasoningEffort::{High, Low, Medium, None as Off};
         let taking = |efforts: &[ReasoningEffort]| ProviderInfo {
@@ -412,6 +449,7 @@ mod tests {
             location: ProviderLocation::Unknown,
             context_window: None,
             reasoning_efforts: efforts.to_vec(),
+            thinking: None,
             uses_chatgpt_plan: false,
         };
         let some = taking(&[Low, Medium]);

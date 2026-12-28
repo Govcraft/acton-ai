@@ -24,7 +24,7 @@ A request is never told about a tool it is not offered. When a system prompt hol
 pub fn default_system_prompt(tools: DefaultPromptTools) -> String
 ```
 
-The default prompt for a given set of offered tools. `DefaultPromptTools::all()` gives `DEFAULT_SYSTEM_PROMPT`; `DefaultPromptTools::offered(names)` reads the three flags off a list of tool names.
+The default prompt for a given set of offered tools. `DefaultPromptTools::all()` gives `DEFAULT_SYSTEM_PROMPT`; `DefaultPromptTools::offered(names)` reads the three flags off a list of tool names. `propose_settings` is a flag of its own: it adds the rule that a wish to work differently from now on goes through the settings tool. A request that offers that tool with proposals is sent the rule; the constant is without it.
 
 ---
 
@@ -435,7 +435,7 @@ If you later call `run_chat()` or `run_chat_with()`, the exit tool is automatica
 pub fn keep_tool_rounds(self, keep: bool) -> Self
 ```
 
-Whether the conversation keeps each turn's tool work in its history: the model's requests for tool calls and what each call returned, between the message and its answer. On unless the runtime says otherwise, with `ActonAIBuilder::keep_tool_rounds(false)` or `keep_tool_rounds = false` under `[context]`. Off, a turn leaves its message and its final answer, as before 0.43.
+Whether the conversation keeps each turn's tool work in its history: the model's requests for tool calls and what each call returned, between the message and its answer. On unless the runtime says otherwise, with `ActonAIBuilder::keep_tool_rounds(false)` or `keep_tool_rounds = false` under `[context]`. Off, a turn leaves its message and its final answer, as before 0.44.
 
 ```rust
 let conv = runtime.conversation()
@@ -447,7 +447,7 @@ let conv = runtime.conversation()
 With it on:
 
 - A later turn is sent what an earlier one read or ran, so the model can use it without doing the work again. Every later request carries those results, so requests grow by what the tools returned.
-- A turn that fails or is cancelled leaves the tool work it had done after its message. A call that had started when the turn was stopped is kept with the result `stopped before it finished; it may have partly run`. A call that had not started is left out.
+- A turn that fails or is cancelled leaves the tool work it had done after its message. A call that was running when the turn was stopped is kept with the result `stopped before it finished; it may have partly run`. One that waited for an approval says `stopped before it began; it did not run`. A call whose turn had not come yet is left out.
 - Each kept call is named with a `ToolCallId` (`call_` and 26 characters) in place of the provider's own id, from the moment the call arrives. Tool events and results of that turn carry the same id. The history can then be sent to another provider as it stands.
 - An application that stores `history()` stores what the tools returned, including the contents of files that were read. `acton-ai chat` replaces the keys and sign-in tokens it knows with `[redacted]` in what it stores.
 - A turn that summarizes older messages to fit its window leaves the rounds from before the summary to the summary.

@@ -55,10 +55,12 @@
 //! ```
 
 mod branch;
+mod chats;
 mod claims;
 pub mod compaction;
 mod context;
 mod embeddings;
+mod entries;
 mod error;
 mod fact_file;
 mod fact_store;
@@ -116,7 +118,9 @@ pub use persistence::{
     backup_database, list_session_summaries, load_turn_notes, schema_state, SchemaState,
     SessionSummary, TurnNote, MAX_SESSION_TITLE_BYTES, MAX_TURN_NOTE_BYTES, SESSION_OPENING_CHARS,
 };
-pub use store::{ListSessionSummaries, LoadTurnNotes, SessionSummaryList, TurnNotesLoaded};
+pub use store::{
+    ChatList, ListChats, ListSessionSummaries, LoadTurnNotes, SessionSummaryList, TurnNotesLoaded,
+};
 
 // Re-export session and heartbeat types
 pub use persistence::{
@@ -129,7 +133,9 @@ pub use persistence::{
 };
 
 pub use branch::{Branched, SessionBranch, SetAside};
-pub use session_claims::SessionClaim;
+pub use chats::{FindByName, ListedChat};
+pub use entries::{session_entries, SessionEntry};
+pub use session_claims::{OpenIn, SessionClaim};
 // Re-export session store messages
 pub use store::{
     AlsoIn, AlsoInFound, BranchSession, ClaimSession, ConversationHistoryLoaded, CreateSession,
@@ -160,8 +166,8 @@ pub use facts::{
 };
 pub(crate) use project_memory::MEMORY_REPLY;
 pub use project_memory::{
-    CallLookedUp, ConversationCleared, FactInQuestion, LookUpCall, MemoryNews, MemoryTold,
-    NewsForTurn, NewsFound, NewsTold, ProjectMemory, ProjectMemoryConfig, WhatWasTold,
+    CallLookedUp, ConversationCleared, FactInQuestion, LookUpCall, MemoryChanges, MemoryNews,
+    MemoryTold, NewsForTurn, NewsFound, NewsTold, ProjectMemory, ProjectMemoryConfig, WhatWasTold,
 };
 
 // Re-export memory graph types

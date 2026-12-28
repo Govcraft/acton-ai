@@ -19,7 +19,8 @@ use crate::kept_files::{
 };
 use crate::memory::note::wrap_within;
 use crate::memory::{
-    BranchSession, Branched, ReleaseSession, SaveSessionTurn, SessionBranch, SessionTurn,
+    BranchSession, Branched, ListSessions, ReleaseSession, SaveSessionTurn, SessionBranch,
+    SessionInfo, SessionTurn,
 };
 use crate::messages::Message;
 use crate::prompt::BackgroundTurn;
@@ -268,6 +269,9 @@ pub struct GoneBack {
     pub files: Option<FilesBack>,
     /// The conversation. `None` when it was not asked for.
     pub conversation: Option<ConversationBack>,
+    /// After an undoing, which brings only files back: the session that has
+    /// the conversation as it was before it went back, when it did.
+    pub earlier: Option<String>,
 }
 
 impl GoneBack {
@@ -670,8 +674,24 @@ async fn put_back(setup: &Setup, rows: &[Row], wanted: &Wanted) -> Result<Looked
         let note = done.note(said.map_or("", |said| &*said.text));
         looked.told = tell(&setup.conversation, note).await;
     }
+    if matches!(wanted, Wanted::Undo(_)) {
+        looked.gone.earlier = earlier(setup).await;
+    }
     looked.gone.files = Some(FilesBack::Done(done));
     Ok(looked)
+}
+
+/// The session this chat goes on from, with what was said since. `None` when
+/// this chat never went back, and when the store doesn't say.
+async fn earlier(setup: &Setup) -> Option<String> {
+    let place = setup.place.as_ref()?;
+    let listed = place.store.ask_with_timeout(ListSessions, STORE_REPLY);
+    let sessions = listed.await.ok()?.result.ok()?;
+    let is_it = |session: &SessionInfo| {
+        let mark = session.set_aside.as_ref();
+        mark.is_some_and(|mark| mark.by == place.conversation)
+    };
+    Some(sessions.into_iter().find(is_it)?.name)
 }
 
 /// Says what is left to say when nobody knows which files went back. The
@@ -767,6 +787,11 @@ async fn branch(
             .unwrap_or_else(|| words.to_string()),
     );
     branch.title.clone_from(&aside.title);
+    // Before it is known whether it goes back: the store may not say, and
+    // the chat that is opened then must not be held to less than this one.
+    if let Some(desk) = setup.ai.approvals() {
+        desk.goes_on_from(&place.conversation, &goes_on).await;
+    }
     let branched = match ask_to_branch(place, branch).await {
         Ok(branched) => branched,
         Err(went) => return went,
@@ -778,10 +803,13 @@ async fn branch(
     if let Some(note) = note {
         leave_a_note(place, &goes_on, spot.keep, &note, &secrets).await;
     }
-    take_files_along(setup, &goes_on, turns_before(&looked.changes, rows, row)).await;
-    if let Some(desk) = setup.ai.approvals() {
-        desk.also_always(&place.conversation, &goes_on).await;
-    }
+    let mut turns = turns_before(&looked.changes, rows, row);
+    // The files are one and the same for both chats, so the last going back
+    // on them can be undone from the one that goes on.
+    let now = looked.gone.files_done().and_then(|done| done.undo.clone());
+    let undo = now.or_else(|| Some(undoable(&looked.changes)?.turn.clone()));
+    turns.extend(undo.filter(|undo| !turns.contains(undo)));
+    take_files_along(setup, &goes_on, turns).await;
     let set_aside = branched.set_aside.name;
     let name = set_aside.clone();
     place.store.send(ReleaseSession { name }).await;
@@ -1035,6 +1063,7 @@ mod tests {
                 turn: turn.clone(),
                 going_back: *turn == turns[1],
                 files: Vec::new(),
+                with_later: Vec::new(),
                 others: 0,
             })
             .collect();

@@ -46,7 +46,7 @@ jobs:
   quick:
     name: Quick check (lint + test on ubuntu-latest)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -103,8 +103,10 @@ jobs:
         with:
           tool: cargo-nextest
 
+      # With empty folders in the place of the person's data and
+      # configuration folders, and fails when a test leaves a file there.
       - name: Run tests (nextest)
-        run: cargo nextest run --workspace
+        run: scripts/tests-leave-nothing.sh --workspace
 
       - name: Run doctests
         run: cargo test --workspace --doc

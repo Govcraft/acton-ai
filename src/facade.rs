@@ -177,7 +177,10 @@ pub(crate) struct ActonAIInner {
     /// When present, [`ActonAI::prompt`] and [`ActonAI::continue_with`]
     /// auto-register `list_skills` and `activate_skill` tools backed by this
     /// registry so skills are available without per-call wiring.
-    pub(crate) skills: Option<Arc<crate::skills::SkillRegistry>>,
+    pub(crate) skills: Option<crate::skills::Skills>,
+    /// Whether the application was given skill paths. The model is then
+    /// offered the skill tools whatever was in them.
+    pub(crate) skill_paths_given: bool,
     /// Shared sandbox factory used to wrap sandboxed builtin tool calls.
     ///
     /// `None` when no sandbox is configured; in that case sandboxed tools
@@ -700,7 +703,10 @@ impl ActonAI {
     ///
     /// The change is checked, written to the configuration file when it
     /// is to be saved, applied, and announced to the runtime as
-    /// [`ConfigChanged`](crate::config::ConfigChanged). A refusal is an
+    /// [`ConfigChanged`](crate::config::ConfigChanged). The answer comes
+    /// once the runtime uses the new value, so the next question goes by
+    /// it. Only a context window that a provider's server has to be asked
+    /// about is known later: see [`LimitsChanged`]. A refusal is an
     /// `Ok` answer that says why, and leaves everything as it was. See
     /// [`ChangeSettings`](crate::config::ChangeSettings) for who may
     /// change what.
@@ -714,6 +720,31 @@ impl ActonAI {
         change: crate::config::ChangeSettings,
     ) -> Result<crate::config::SettingsOutcome, ActonAIError> {
         self.inner.config_keeper.ask(change).await.map_err(|error| {
+            ActonAIError::configuration(
+                "settings",
+                format!("the configuration keeper did not answer: {error}"),
+            )
+        })
+    }
+
+    /// Ends what was changed about the setting `key` for this run, so that
+    /// it is again what it was before.
+    ///
+    /// `key` is a setting's as the list of settings gives it. See
+    /// [`EndForThisRun`](crate::config::EndForThisRun) for what a setting
+    /// goes back to, and for when this needs a person's word.
+    ///
+    /// # Errors
+    ///
+    /// When the keeper does not answer, which means the runtime is shutting
+    /// down.
+    pub async fn end_for_this_run<K: Into<String>>(
+        &self,
+        key: impl IntoIterator<Item = K>,
+        by: crate::config::Caller,
+    ) -> Result<crate::config::SettingsOutcome, ActonAIError> {
+        let end = crate::config::EndForThisRun::new(key, by);
+        self.inner.config_keeper.ask(end).await.map_err(|error| {
             ActonAIError::configuration(
                 "settings",
                 format!("the configuration keeper did not answer: {error}"),
@@ -898,6 +929,7 @@ impl ActonAI {
                 .get(name)
                 .map(|(window, source)| (window.config().max_tokens, *source)),
             reasoning_efforts: facts.reasoning_efforts.clone(),
+            thinking: facts.thinking.clone(),
             uses_chatgpt_plan: facts.chatgpt_plan,
         }
     }
@@ -1624,15 +1656,81 @@ impl ActonAI {
         self.inner.builtins.as_ref()
     }
 
-    /// Returns a reference to the loaded skill registry, if configured.
+    /// Returns the loaded skills as they are now, if any are configured.
     ///
     /// Populated when the builder was given
     /// [`with_skill_paths`](ActonAIBuilder::with_skill_paths) (or picked up
-    /// `[skills] paths = [...]` from a TOML config). Returns `None`
+    /// `[skills] paths = [...]` from a TOML config), or
+    /// [`skill_folders`](ActonAIBuilder::skill_folders). Returns `None`
     /// otherwise.
     #[must_use]
-    pub fn skills(&self) -> Option<&Arc<crate::skills::SkillRegistry>> {
-        self.inner.skills.as_ref()
+    pub fn skills(&self) -> Option<Arc<crate::skills::SkillRegistry>> {
+        self.inner.skills.as_ref().map(crate::skills::Skills::now)
+    }
+
+    /// The skills as they are now and as they change, with the person's
+    /// answers about those of a project. `None` as for
+    /// [`skills`](Self::skills).
+    #[must_use]
+    pub fn watch_skills(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<Arc<crate::skills::SkillRegistry>>> {
+        self.inner.skills.as_ref().map(crate::skills::Skills::watch)
+    }
+
+    /// The skills, when they are read from folders and so may change.
+    pub(crate) fn skills_from_folders(&self) -> Option<crate::skills::Skills> {
+        let skills = self.inner.skills.as_ref();
+        skills.filter(|skills| skills.may_change()).cloned()
+    }
+
+    /// Looks at the [folders](ActonAIBuilder::skill_folders) that skills are
+    /// read from, and returns the skills as they are then. `None` as for
+    /// [`skills`](Self::skills).
+    ///
+    /// Ask before you show the person which skills there are. Nobody looks
+    /// by themselves. A file is read again only when it is not the one that
+    /// was read before. When something is different, a
+    /// [`SkillsChanged`](crate::skills::SkillsChanged) is broadcast too. The
+    /// skills of [`with_skill_paths`](ActonAIBuilder::with_skill_paths)
+    /// stay as they were at the start.
+    ///
+    /// The next turn has the skills that were found. When the first skill
+    /// of a runtime appears, the model gets its two tools for them, and the
+    /// provider reads the history once without its cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SkillsError`](crate::skills::SkillsError) when the look
+    /// took too long. The skills are as they were.
+    pub async fn look_at_skills(
+        &self,
+    ) -> Result<Option<Arc<crate::skills::SkillRegistry>>, crate::skills::SkillsError> {
+        match &self.inner.skills {
+            Some(skills) => skills.look().await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Passes on what the person said about a skill of the project, which
+    /// they were shown with its text. The answer is kept, and holds until
+    /// the skill's file changes. The model is offered the skill from the
+    /// next turn on, or no longer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AnswerError`](crate::instructions::AnswerError) when no
+    /// skill of the project is what was shown, or when the answer could not
+    /// be written down. Nothing changes then.
+    pub async fn answer_about_skill(
+        &self,
+        shown: crate::agreements::FileShown,
+        answer: crate::agreements::Answer,
+    ) -> Result<(), crate::instructions::AnswerError> {
+        match &self.inner.skills {
+            Some(skills) => skills.answer(shown, answer).await,
+            None => Err(crate::instructions::AnswerError::NotAsShown),
+        }
     }
 
     /// Returns the default context window applied to every
@@ -2142,7 +2240,11 @@ impl ActonAI {
     /// turn — has the skill tools available without per-call wiring.
     #[inline]
     fn inject_skill_tools(&self, builder: PromptBuilder) -> PromptBuilder {
-        if let Some(registry) = &self.inner.skills {
+        // A registry with nothing in it is not worth two tools, unless the
+        // application asked for paths and finds out that way.
+        let registry = self.skills();
+        let registry = registry.filter(|now| now.is_offered() || self.inner.skill_paths_given);
+        if let Some(registry) = &registry {
             use crate::tools::builtins::{ActivateSkillTool, ListSkillsTool};
             use crate::tools::ToolExecutorTrait;
             let list_tool = ListSkillsTool::new(Arc::clone(registry));
@@ -2191,7 +2293,9 @@ impl ActonAI {
         if self.inner.auto_builtins {
             names.extend(self.builtin_names());
         }
-        if self.inner.skills.is_some() {
+        let offered =
+            |skills: &crate::skills::Skills| self.inner.skill_paths_given || skills.may_have_any();
+        if self.inner.skills.as_ref().is_some_and(offered) {
             use crate::tools::builtins::{ActivateSkillTool, ListSkillsTool};
             names.push(ListSkillsTool::config().definition.name);
             names.push(ActivateSkillTool::config().definition.name);
@@ -2673,6 +2777,10 @@ pub struct ActonAIBuilder {
     /// [`with_skill_path`]. Loaded once in [`launch`](Self::launch) into a
     /// shared [`SkillRegistry`](crate::skills::SkillRegistry).
     skill_paths: Vec<PathBuf>,
+    /// The folders skills are read from by custom.
+    skill_folders: Option<crate::skills::SkillFolders>,
+    /// Whether the configuration says to read none of them.
+    no_skill_folders: bool,
     /// Framework-wide default for the agentic tool-call loop cap.
     ///
     /// `None` means "use whatever [`apply_config`](Self::apply_config) finds
@@ -2688,6 +2796,8 @@ pub struct ActonAIBuilder {
     /// Whether the program lays its own effort and temperature over what
     /// each provider was started with, so that a provider keeps that.
     sampling_stays: bool,
+    /// See [`no_stand_ins`](Self::no_stand_ins).
+    no_stand_ins: bool,
     /// Set by [`follow_config_file`](Self::follow_config_file).
     follow_config_file: Option<bool>,
     /// Whether prompts are told today's date. Builder beats TOML.
@@ -2961,7 +3071,9 @@ impl ActonAIBuilder {
     /// turns a panic in the client into a failed request. The
     /// configuration's `max_tokens`, `api_key`, `base_url` and provider-level
     /// `extra_body` are settings of the built-in HTTP clients and are not
-    /// passed to yours.
+    /// passed to yours. A `base_url` still says where your client sends a
+    /// conversation, for [`ProviderInfo::location`](crate::providers::ProviderInfo::location):
+    /// `http://localhost` for a model that runs in this process.
     ///
     /// # Errors at launch
     ///
@@ -4169,6 +4281,15 @@ impl ActonAIBuilder {
         self
     }
 
+    /// Has no other provider and no other model stand in for the one that is
+    /// asked, whatever a configuration or an application says. For a program
+    /// that told its person whom it asks.
+    #[must_use]
+    pub(crate) fn no_stand_ins(mut self) -> Self {
+        self.no_stand_ins = true;
+        self
+    }
+
     /// Names the file the applied configuration was read from.
     ///
     /// For a program that loads the file itself and hands the result to
@@ -4178,6 +4299,22 @@ impl ActonAIBuilder {
     #[must_use]
     pub fn config_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.config_kept.file = Some(path.into());
+        self
+    }
+
+    /// Says that the file named with [`config_file`](Self::config_file) or
+    /// [`from_config_file`](Self::from_config_file) belongs to somebody
+    /// else, and is only read.
+    ///
+    /// For a program that starts on another program's configuration. The
+    /// runtime lists its values as the file's, knows what the next start
+    /// has, and [follows](Self::follow_config_file) its edits, but never
+    /// writes to it: a setting can be changed for this run only, unless
+    /// [`save_settings_to`](Self::save_settings_to) names another file.
+    /// That other file is then the one the next start is taken to read.
+    #[must_use]
+    pub fn config_file_is_only_read(mut self) -> Self {
+        self.config_kept.file_is_only_read = true;
         self
     }
 
@@ -4192,6 +4329,35 @@ impl ActonAIBuilder {
     pub fn save_settings_to(mut self, path: impl Into<PathBuf>) -> Self {
         self.config_kept.save_to = Some(path.into());
         self
+    }
+
+    /// Keeps the locks and the agreements about configuration files in
+    /// `folder`, made when it is first needed, instead of in the person's
+    /// own data and configuration folders.
+    ///
+    /// A saved change to a setting takes a lock there, one small file for
+    /// each configuration file ever changed, and notes that the person
+    /// stands behind a file they changed themselves. The locks are not
+    /// removed: another process may be waiting on one.
+    ///
+    /// Two programs that change the same configuration file must use the
+    /// same folder. With two folders each holds a lock that the other never
+    /// looks at, and one save can undo the other. So name one only when
+    /// this program alone changes its file: in a test, or for an
+    /// application with a configuration of its own.
+    ///
+    /// The model's file tools are kept out of `folder`, as
+    /// [`shield_from_tools`](Self::shield_from_tools) does. The answers a
+    /// person gave about instruction files are not kept here: whoever
+    /// starts [`Agreements`](crate::agreements::Agreements) says where
+    /// those go.
+    #[must_use]
+    pub fn config_records_in(mut self, folder: impl Into<PathBuf>) -> Self {
+        let folder = folder.into();
+        // The process can change its folder.
+        let folder = std::path::absolute(&folder).unwrap_or(folder);
+        self.config_kept.records = Some(crate::config::records::ConfigRecords::kept_in(&folder));
+        self.shield_from_tools(folder)
     }
 
     /// Whether the runtime follows edits made to its configuration file
@@ -4259,7 +4425,8 @@ impl ActonAIBuilder {
         let kept = std::mem::take(&mut self.config_kept);
         self.config_kept = crate::config::keeper::Kept {
             save_to: kept.save_to,
-            turns: kept.turns,
+            file_is_only_read: kept.file_is_only_read,
+            records: kept.records,
             ..crate::config::keeper::Kept::of(&config, kept.file)
         };
         // A further model of a provider is a provider of its own from here
@@ -4328,6 +4495,7 @@ impl ActonAIBuilder {
         // above). Builder-stage paths come first; config-stage paths append.
         if let Some(skills_cfg) = config.skills {
             self.skill_paths.extend(skills_cfg.paths);
+            self.no_skill_folders |= skills_cfg.folders == Some(false);
         }
 
         // Stash `[budget]` rather than converting it here: a `.budget(..)`
@@ -4849,6 +5017,24 @@ impl ActonAIBuilder {
         self
     }
 
+    /// Reads skills from the folders where a person and a project keep them
+    /// by custom, besides the staged paths. Off unless called: what a run
+    /// does should not depend on whose machine it is on. A person's
+    /// `[skills] folders = false` wins over this.
+    ///
+    /// A project's skills wait for the person's word. See
+    /// [`SkillFolders`](crate::skills::SkillFolders).
+    ///
+    /// The built-in file tools may read the person's own skills and not
+    /// change them, because every later chat reads them: see
+    /// [`keep_tools_from_changing`](Self::keep_tools_from_changing). In a
+    /// workspace inside the folder of one skill they may change that one.
+    #[must_use]
+    pub fn skill_folders(mut self, folders: crate::skills::SkillFolders) -> Self {
+        self.skill_folders = Some(folders);
+        self
+    }
+
     /// Appends a single skill path to the set staged by
     /// [`with_skill_paths`](Self::with_skill_paths).
     #[must_use]
@@ -4971,7 +5157,13 @@ impl ActonAIBuilder {
     ///     .launch()
     ///     .await?;
     /// ```
-    pub async fn launch(self) -> Result<ActonAI, ActonAIError> {
+    pub async fn launch(mut self) -> Result<ActonAI, ActonAIError> {
+        if self.no_stand_ins {
+            for provider in self.providers.values_mut() {
+                provider.failover.clear();
+                provider.fallback_model = None;
+            }
+        }
         let mut starting = None;
         let result = self.launch_inner(&mut starting).await;
         // A later failure (for example a tool name collision) must also
@@ -5412,7 +5604,9 @@ impl ActonAIBuilder {
         let (own_files, left_open) = start.own_files_for(workspace.as_deref());
         let mut shielded = std::mem::take(&mut self.shielded);
         shielded.extend(own_files);
-        let unwritable = std::mem::take(&mut self.unwritable);
+        let mut unwritable = std::mem::take(&mut self.unwritable);
+        let skills_read = self.skill_folders.as_ref().and_then(|read| read.own());
+        unwritable.extend(start.skills_for(workspace.as_deref(), skills_read));
         // Under a safe start the rules say whether a shell command can run
         // with nobody asked, and they are settled only here.
         let shell_asked = self.shell_asked_each_time
@@ -5683,7 +5877,16 @@ impl ActonAIBuilder {
                     })?
             };
             tracing::info!(count = registry.len(), "skill registry loaded");
-            Some(Arc::new(registry))
+            Some(registry)
+        };
+        let skill_paths_given = skills.is_some();
+        let folders = self.skill_folders.take();
+        let skills = match folders.filter(|_| !self.no_skill_folders) {
+            Some(folders) => {
+                let given = skills.unwrap_or_default();
+                Some(crate::skills::Skills::start(folders, given, &mut runtime).await)
+            }
+            None => skills.map(crate::skills::Skills::fixed),
         };
 
         let budget_launch_notices: Vec<String> = budget
@@ -5896,8 +6099,14 @@ impl ActonAIBuilder {
         // Open before anything can call a tool, and listening before
         // anything can change a setting.
         if let Some(approvals) = &approvals {
+            let secrets = crate::secrets::SecretSource::from(keys.clone());
+            #[cfg(any(feature = "tls-ring", feature = "fips"))]
+            let secrets = match &chatgpt {
+                Some(chatgpt) => secrets.with_sign_in(chatgpt.clone()),
+                None => secrets,
+            };
             approvals
-                .open(&mut runtime, approval_mode, listed_tools, keys.clone())
+                .open(&mut runtime, approval_mode, listed_tools, secrets)
                 .await;
             if shell_needs_asking {
                 approvals.ask_each_time("bash").await;
@@ -5981,13 +6190,8 @@ impl ActonAIBuilder {
         } = context_windows;
         // A server that names its model's levels knows better than any list.
         for (name, asked) in &windows_asked {
-            let levels = asked
-                .answer
-                .as_ref()
-                .and_then(|answer| answer.reasoning_efforts.clone());
-            if let (Some(facts), Some(levels)) = (provider_facts.get_mut(name), levels) {
-                facts.leaves_effort_out = acton_llm::takes_no_effort(&levels);
-                facts.reasoning_efforts = levels;
+            if let (Some(facts), Some(answer)) = (provider_facts.get_mut(name), &asked.answer) {
+                facts.learn(answer.reasoning_efforts.clone(), answer.thinking.clone());
             }
         }
         publish_roster.send_replace(Arc::new(roster_of(&provider_facts)));
@@ -6067,6 +6271,7 @@ impl ActonAIBuilder {
                 builtins,
                 auto_builtins: self.auto_builtins,
                 skills,
+                skill_paths_given,
                 sandbox_factory,
                 sandbox_config,
                 workspace,
@@ -9253,7 +9458,8 @@ mod tests {
             .collect();
         let names: Vec<_> = failed.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names, ["malformed", "missing"]);
-        let skipped = ai.skills().expect("a path was given").skipped();
+        let skills = ai.skills().expect("a path was given");
+        let skipped = skills.skipped();
         assert_eq!(skipped.len(), 1);
         assert_eq!(skipped[0].path, gone);
 
@@ -9308,6 +9514,7 @@ mod tests {
         let config = crate::config::ActonAIConfig {
             skills: Some(crate::config::SkillsFileConfig {
                 paths: vec![toml_path.clone()],
+                folders: None,
             }),
             ..config
         };

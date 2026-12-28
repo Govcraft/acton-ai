@@ -36,7 +36,9 @@ use crate::accounting::{prices, ModelPricing, PricingTable};
 use crate::config::keeper::ConfigHeld;
 use crate::config::{ActonAIConfig, ContextFileConfig};
 use crate::launch::Announcer;
-use crate::llm::{HoldWindow, ModelDescription, ReasoningEffort, SamplingParams, TakeSampling};
+use crate::llm::{
+    HoldWindow, ModelDescription, ReasoningEffort, SamplingParams, TakeSampling, ThinkingDefault,
+};
 use crate::memory::{CompactionConfig, ContextWindow, ContextWindowSource};
 use acton_reactive::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -212,6 +214,8 @@ pub(crate) struct Sized {
     pub(crate) notices: Vec<String>,
     /// The reasoning efforts its server says the model takes.
     pub(crate) efforts: Option<Vec<ReasoningEffort>>,
+    /// What its server says the model does when no effort is named.
+    pub(crate) thinking: Option<ThinkingDefault>,
 }
 
 /// What a handler leaves to be awaited.
@@ -380,6 +384,7 @@ impl LimitsKeeper {
             let tell = actor.model.sampling_for(&moved.sampling);
             let announce = actor.model.publish(moved);
             let broker = actor.broker().clone();
+            let not_taken = held.not_taken.clone();
             Reply::pending(async move {
                 // The provider first: whoever hears of the change can count
                 // on its next request.
@@ -389,6 +394,7 @@ impl LimitsKeeper {
                 if let Some(changed) = announce {
                     broker.broadcast(changed).await;
                 }
+                drop(not_taken);
             })
         });
 
@@ -414,6 +420,7 @@ impl LimitsKeeper {
                 let outcome = Ok(Sized {
                     notices,
                     efforts: None,
+                    thinking: None,
                 });
                 asker.send(ProviderSized { name, outcome }).await;
             })
@@ -850,6 +857,7 @@ fn sized(
     };
     let outcome = outcome.map(|notices| Sized {
         notices,
+        thinking: answer.as_ref().and_then(|answer| answer.thinking.clone()),
         efforts: answer.and_then(|answer| answer.reasoning_efforts),
     });
     Reply::pending(async move {

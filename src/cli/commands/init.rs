@@ -7,6 +7,7 @@
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
 use crate::config;
+use crate::config::records::ConfigRecords;
 use crate::first_model::{
     key_is_set, CreateError, Notes, Provider, Server, ServerAddress, Starter,
 };
@@ -94,7 +95,7 @@ pub fn execute(
     let (provider, model) = choose(provider, args, key_is_set)?;
     let starter = starter(provider, &model)?;
     let path = target_path(args.global)?;
-    write(&path, &starter, args.force)?;
+    write(&ConfigRecords::own(), &path, &starter, args.force)?;
 
     match output.mode() {
         OutputMode::Json => output.write_json(&InitReport {
@@ -172,7 +173,12 @@ pub(crate) fn target_path(global: bool) -> Result<PathBuf, CliError> {
         })
 }
 
-fn write(path: &Path, starter: &Starter, force: bool) -> Result<(), CliError> {
+fn write(
+    records: &ConfigRecords,
+    path: &Path,
+    starter: &Starter,
+    force: bool,
+) -> Result<(), CliError> {
     let text = if force {
         // The library only creates a file. Replacing one is what the
         // person asked for by name here.
@@ -190,15 +196,15 @@ fn write(path: &Path, starter: &Starter, force: bool) -> Result<(), CliError> {
     } else {
         starter.create(path, &notes()).map_err(not_written)?
     };
-    agree(path, &text);
+    agree(records, path, &text);
     Ok(())
 }
 
 /// Remembers a file as agreed to. It was written because the person asked
 /// for it, so it is theirs. A folder's file that was not agreed to would
 /// otherwise hold back the provider it was just given.
-pub(crate) fn agree(path: &Path, text: &str) {
-    let _ = crate::config::project_config::remember(path, text);
+pub(crate) fn agree(records: &ConfigRecords, path: &Path, text: &str) {
+    let _ = crate::config::project_config::remember(records, path, text);
 }
 
 /// Why a file was not written, with what to do about it.
@@ -245,6 +251,11 @@ const BELOW: &str = r#"# The CLI confines its file and shell tools to the direct
 #                      # without one DuckDuckGo is tried, which often refuses.
 # latest_release = false   # do not offer the tool that asks GitHub's public
 #                          # API for a project's latest release
+#
+# [skills]
+# paths = ["skills"]   # more folders with skills
+# folders = false      # chats do not read ~/.agents/skills and the project's
+#                      # .agents/skills
 #
 # [sandbox]
 # enabled = false      # run shell commands without the sandbox
@@ -335,11 +346,12 @@ mod tests {
         std::fs::write(&path, "mine").expect("seed");
 
         let new = starter(InitProvider::Openai, "a-model").expect("a starter");
-        let error = write(&path, &new, false).expect_err("must not overwrite");
+        let records = ConfigRecords::kept_in(&dir.path().join("records"));
+        let error = write(&records, &path, &new, false).expect_err("must not overwrite");
         assert!(error.to_string().contains("--force"), "{error}");
         assert_eq!(std::fs::read_to_string(&path).expect("read"), "mine");
 
-        write(&path, &new, true).expect("forced");
+        write(&records, &path, &new, true).expect("forced");
         assert_eq!(
             std::fs::read_to_string(&path).expect("read"),
             new.file_text(&notes()).expect("a file")

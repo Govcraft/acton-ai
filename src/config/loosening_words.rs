@@ -224,6 +224,10 @@ const WORDS: &[(&str, Says)] = &[
         Entries("Commands in the sandbox may also read and change what is in:"),
     ),
     (
+        "skills.folders",
+        This("The chat also reads the skill folders ~/.agents/skills and .agents/skills."),
+    ),
+    (
         "telemetry.headers.*",
         This("What is sent as {0} with the record of each run changes."),
     ),

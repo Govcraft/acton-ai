@@ -14,13 +14,16 @@
 //! [desk](crate::approval::desk) for the whole runtime, and is refused when
 //! nobody does.
 
-use super::chat::{apply, Chat, ChatSession, Doing, Setup};
+use super::chat::{self, apply, Chat, ChatSession, Doing, Setup};
 use super::choices;
+use super::row::RowId;
 use super::rules::Event;
-use crate::approval::desk::{Answer, Answered, CallAnswered, Question as CallQuestion};
+use crate::approval::desk::{
+    Answer, Answered, CallAnswered, Guard, GuardChanged, Question as CallQuestion,
+};
 use crate::config::tool::{
     AskThrough, ProposalAnswer, ProposalAnswered, ProposalStillOpen, ProposalWithdrawn,
-    ProposeSetting,
+    ProposeSetting, SaidWithNo,
 };
 use crate::config::KeepSetting;
 use crate::policy::ToolInvocation;
@@ -56,10 +59,18 @@ pub struct AskedCall {
     pub agent: Option<String>,
     /// The turn that gave the agent its part.
     pub delegated_by: Option<TurnId>,
+    /// The turn of this chat that the agent works for. The same as
+    /// [`delegated_by`](Self::delegated_by), unless an agent gave a part of
+    /// its own to another. The question can be open when that turn is over,
+    /// and then it stands alone.
+    pub begun_by: Option<TurnId>,
 }
 
 impl AskedCall {
-    pub(super) fn new(ticket: u64, call: ToolInvocation) -> Self {
+    /// The question `ticket` about `call`, as the approval desk asks it. The
+    /// session makes these; a front end can for its own tests.
+    #[must_use]
+    pub fn new(ticket: u64, call: ToolInvocation) -> Self {
         Self {
             ticket,
             turn: call.turn_id,
@@ -68,6 +79,7 @@ impl AskedCall {
             arguments: Arc::new(call.arguments),
             agent: call.agent,
             delegated_by: call.delegated_by,
+            begun_by: call.begun_by,
         }
     }
 }
@@ -169,6 +181,33 @@ impl Request for AnswerSetting {
     type Response = AnswerTaken;
 }
 
+/// To the session: hold the chat's tool calls to this from now on, also in
+/// the turn that runs. [`View::guard`](super::view::View::guard) says it once
+/// it is so. The answer to it is [`ChatGuarded`].
+///
+/// Under [`Guard::PlanFirst`] the session tells the model, with each message,
+/// that the person wants a plan first. Give the conversation the tool to
+/// show it with:
+/// [`PresentPlan::install`](crate::tools::present_plan::PresentPlan::install).
+#[acton_message]
+pub struct GuardChat(pub Guard);
+
+/// Reply to [`GuardChat`].
+#[acton_message]
+pub struct ChatGuarded {
+    /// Whether it is so. `false` in a runtime with no approval desk, where
+    /// nothing would hold a call back, and in a chat that closes.
+    pub held: bool,
+}
+
+impl Request for GuardChat {
+    type Response = ChatGuarded;
+}
+
+/// The desk did not take what the session had said already.
+#[acton_message]
+struct NotGuarded;
+
 /// Reply to [`AnswerCall`] and [`AnswerSetting`].
 #[acton_message]
 pub struct AnswerTaken {
@@ -215,6 +254,8 @@ pub(super) struct Asking {
     calls: HashMap<u64, OpenCall>,
     /// Who waits for the answers to the model's proposals.
     proposals: HashMap<ProposalId, OutboundEnvelope>,
+    /// What the desk holds the chat's calls to, as it said last.
+    pub(super) guard: Guard,
 }
 
 #[derive(Debug)]
@@ -307,6 +348,12 @@ pub(super) fn handlers(chat: &mut ManagedActor<Idle, ChatSession>) {
         actor.model.asking_person.proposals.remove(&id);
         apply(actor, |_| Event::SettingLetGo { id }).0.all()
     });
+    // Before the call has its answer, so the turn finds it at its next pause.
+    chat.mutate_on::<SaidWithNo>(|actor, ctx| {
+        let words = Arc::from(ctx.message().words.as_str());
+        let row = RowId::new();
+        apply(actor, |_| Event::SaidWithNo { row, words }).0.all()
+    });
     chat.act_on::<ProposalStillOpen>(|_, _| Reply::ready());
     chat.mutate_on::<AnswerSetting>(|actor, ctx| {
         let AnswerSetting { id, answer, words } = ctx.message().clone();
@@ -317,7 +364,46 @@ pub(super) fn handlers(chat: &mut ManagedActor<Idle, ChatSession>) {
         doing.then(async move { asker.send(AnswerTaken { taken }).await });
         doing.all()
     });
-    // Everybody hears of every chat's answers.
+    chat.mutate_on::<GuardChat>(|actor, ctx| {
+        let GuardChat(guard) = *ctx.message();
+        let me = actor.handle().clone();
+        let setup = actor.model.setup();
+        let asker = ctx.reply_envelope();
+        let there = setup.ai.approvals().is_some() && !setup.view.borrow().closing;
+        if there {
+            // A message that comes right behind this one is held to it.
+            actor.model.asking_person.guard = guard;
+            chat::publish(&mut actor.model);
+        }
+        Reply::pending(async move {
+            let held = match setup.ai.approvals().filter(|_| there) {
+                Some(desk) => desk.guard(setup.conversation.id(), guard).await,
+                None => false,
+            };
+            if there && !held {
+                me.send(NotGuarded).await;
+            }
+            asker.send(ChatGuarded { held }).await;
+        })
+    });
+    chat.mutate_on_sync::<NotGuarded>(|actor, _| {
+        actor.model.asking_person.guard = Guard::Nothing;
+        chat::publish(&mut actor.model);
+    });
+    // Everybody hears of every chat's guard, and of its answers.
+    chat.mutate_on::<GuardChanged>(|actor, ctx| {
+        let GuardChanged {
+            conversation,
+            guard,
+            ..
+        } = ctx.message();
+        if conversation != actor.model.setup().conversation.id() {
+            return Reply::ready();
+        }
+        actor.model.asking_person.guard = *guard;
+        chat::publish(&mut actor.model);
+        Reply::ready()
+    });
     chat.mutate_on::<CallAnswered>(|actor, ctx| {
         let decided = ctx.message();
         if decided.conversation.as_ref() != Some(actor.model.setup().conversation.id()) {
@@ -328,6 +414,7 @@ pub(super) fn handlers(chat: &mut ManagedActor<Idle, ChatSession>) {
             turn: decided.turn,
             call: decided.call,
             by: decided.by,
+            words: decided.words,
         };
         apply(actor, decided).0.all()
     });
@@ -358,7 +445,7 @@ pub(super) fn answer_setting(
     };
     let answered = ProposalAnswered::new(proposal.id.clone(), answer);
     let answered = match words {
-        Some(words) => answered.saying(words),
+        Some(words) => answered.saying_next(words),
         None => answered,
     };
     let asking = &mut actor.model.asking_person;

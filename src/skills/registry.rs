@@ -2,21 +2,32 @@
 //!
 //! Wraps the `agent-skills` crate to provide skill loading and querying.
 
+use super::folders::{ProjectSkill, SkillSource};
 use super::types::{LoadedSkill, SkillInfo, SkillsError, SkippedSkill};
 use agent_skills::Skill;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+use crate::agreements::{Answer, FileShown};
+use crate::instructions::Standing;
 
 /// Registry of loaded skills.
 ///
 /// Provides methods to load skills from paths, list available skills,
 /// and retrieve skills by name or trigger patterns.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct SkillRegistry {
     /// Skills indexed by name
     skills: BTreeMap<String, LoadedSkill>,
+    /// Which of them are the person's own.
+    personal: BTreeSet<String>,
+    /// The project's, whatever the person said about them. Those they
+    /// agreed to are among the skills too.
+    project: BTreeMap<String, ProjectSkill>,
     /// What was not loaded, and why.
     skipped: Vec<SkippedSkill>,
+    /// Whether there was a skill in a list before this one.
+    had_any: bool,
 }
 
 impl SkillRegistry {
@@ -108,14 +119,7 @@ impl SkillRegistry {
                     reason: e.to_string(),
                 })?;
 
-        // Parse using agent-skills crate
-        let skill = Skill::parse(&content).map_err(|e| SkillsError::InvalidFormat {
-            path: path.to_path_buf(),
-            reason: e.to_string(),
-        })?;
-
-        // Convert to our LoadedSkill type
-        let loaded = convert_skill(skill, path);
+        let loaded = parsed(&content, path)?;
         tracing::debug!(
             name = %loaded.info.name,
             description = %loaded.info.description,
@@ -236,15 +240,127 @@ impl SkillRegistry {
         self.skills.values()
     }
 
-    /// Adds a skill to the registry.
+    /// Adds a skill to the registry, in place of one with the same name.
     pub fn add(&mut self, skill: LoadedSkill) {
+        self.remove(skill.name());
         self.skills.insert(skill.info.name.clone(), skill);
     }
 
     /// Removes a skill from the registry by name.
     pub fn remove(&mut self, name: &str) -> Option<LoadedSkill> {
+        self.personal.remove(name);
+        self.project.remove(name);
         self.skills.remove(name)
     }
+
+    /// Where the skill of this name comes from, also when it still waits
+    /// for the person's word.
+    #[must_use]
+    pub fn source(&self, name: &str) -> Option<SkillSource> {
+        if self.project.contains_key(name) {
+            Some(SkillSource::Project)
+        } else if self.personal.contains(name) {
+            Some(SkillSource::Personal)
+        } else {
+            self.skills
+                .contains_key(name)
+                .then_some(SkillSource::Configured)
+        }
+    }
+
+    /// The project's skills that the person has not agreed to, by name. No
+    /// other method knows them, and the model does not either.
+    pub fn waiting(&self) -> impl Iterator<Item = &ProjectSkill> {
+        self.of_project()
+            .filter(|theirs| !theirs.standing.in_force())
+    }
+
+    /// All of the project's skills, by name, for a person who wants to look
+    /// at their answers again.
+    pub fn of_project(&self) -> impl Iterator<Item = &ProjectSkill> {
+        self.project.values()
+    }
+
+    /// Takes in a skill of the person's, unless its name is taken.
+    pub(super) fn take(&mut self, skill: LoadedSkill, source: SkillSource) {
+        if self.is_free_for(&skill) {
+            if source == SkillSource::Personal {
+                self.personal.insert(skill.info.name.clone());
+            }
+            self.skills.insert(skill.info.name.clone(), skill);
+        }
+    }
+
+    /// Takes in a skill of the project's, unless its name is taken.
+    pub(super) fn take_from_project(&mut self, theirs: ProjectSkill) {
+        if self.is_free_for(&theirs.skill) {
+            let name = theirs.skill.info.name.clone();
+            if theirs.standing.in_force() {
+                self.skills.insert(name.clone(), theirs.skill.clone());
+            }
+            self.project.insert(name, theirs);
+        }
+    }
+
+    /// Whether nobody has the skill's name. When somebody has, the skill is
+    /// passed over.
+    fn is_free_for(&mut self, skill: &LoadedSkill) -> bool {
+        let name = skill.name();
+        let theirs = self.project.get(name).map(|theirs| &theirs.skill);
+        let Some(holder) = self.skills.get(name).or(theirs) else {
+            return true;
+        };
+        let error = SkillsError::NameTaken {
+            name: name.to_string(),
+            by: holder.info.path.clone(),
+        };
+        let path = skill.info.path.clone();
+        self.skipped.push(SkippedSkill::new(path, error));
+        false
+    }
+
+    /// Whether the model is offered its tools for skills. Once it was, it
+    /// still is when the last skill has gone: another set of tools would
+    /// have the provider read the whole history anew.
+    pub(crate) fn is_offered(&self) -> bool {
+        self.had_any || !self.is_empty()
+    }
+
+    /// Takes the place of the list `before`.
+    pub(super) fn follows(&mut self, before: &Self) {
+        self.had_any |= before.is_offered();
+    }
+
+    /// Adds to what was not loaded.
+    pub(super) fn pass_over(&mut self, skipped: Vec<SkippedSkill>) {
+        self.skipped.extend(skipped);
+    }
+
+    /// Lets an answer about a skill of the project count. `false` when none
+    /// of them is what was shown.
+    pub(super) fn answered(&mut self, shown: &FileShown, answer: Answer) -> bool {
+        let mut project = self.project.values_mut();
+        let Some(theirs) = project.find(|theirs| theirs.shown == *shown) else {
+            return false;
+        };
+        theirs.standing = Standing::Answered(answer);
+        let name = theirs.skill.info.name.clone();
+        if theirs.standing.in_force() {
+            self.skills.insert(name, theirs.skill.clone());
+        } else {
+            self.skills.remove(&name);
+        }
+        true
+    }
+}
+
+/// The skill that `content` holds, which was read from `path`.
+pub(super) fn parsed(content: &str, path: &Path) -> Result<LoadedSkill, SkillsError> {
+    let skill = Skill::parse(content).map_err(|e| SkillsError::InvalidFormat {
+        path: path.to_path_buf(),
+        reason: e.to_string(),
+    })?;
+    Ok(convert_skill(skill, path))
 }
 
 /// Converts an agent_skills::Skill to our LoadedSkill type.

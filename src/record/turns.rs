@@ -21,7 +21,7 @@ use crate::record::meta::{
     ConfigMeta, Input, MemoryUse, Platform, ProviderMeta, RunMeta, RunStatus, Settings,
 };
 use crate::record::shelf::{self, OpenMark, Tidied};
-use crate::record::writer::{Files, LiveSecrets, Recording, Taken};
+use crate::record::writer::{write_whole, Files, LiveSecrets, Recording, Taken};
 use crate::record::{receipt, remover, setup, RunRecord, RunRecorder, Setup, TurnReceipt};
 use crate::types::{ConversationId, TurnId};
 
@@ -146,6 +146,9 @@ pub struct KeepConversation {
     /// The approval mode of a runtime without an approval desk. With a
     /// desk, the desk is asked as each turn ends.
     pub approval: ApprovalMode,
+    /// Whether its records are written to files. See
+    /// [`in_memory`](Self::in_memory).
+    pub on_disk: bool,
 }
 
 impl KeepConversation {
@@ -160,7 +163,28 @@ impl KeepConversation {
             memory: None,
             tool_history: None,
             approval: ApprovalMode::Ask,
+            on_disk: true,
         }
+    }
+
+    /// Writes nothing to disk. Each turn's record is in its
+    /// [`TurnRecorded`], for whoever keeps that, and nowhere else. So
+    /// whatever reads a record finds none: [`ListRecords`] lists nothing,
+    /// [`ReadRecord`] and [`ReadContext`](super::ReadContext) answer with
+    /// `None`, and a turn can be neither made a [case](crate::case) nor
+    /// [run again](crate::again), which both say that it is not on record.
+    /// While its turn runs, those two say that it still runs, and
+    /// [`ReadRecord`] answers [`RecordsErrorKind::JustBegan`].
+    /// What a turn sent is shown with
+    /// [`ContextAt::of`](super::ContextAt::of), from the record you keep.
+    ///
+    /// For a conversation the person wants no records of, whose front end
+    /// still shows what a turn sent. This counts from the first request
+    /// for a conversation until it is [let go](LetGo) of.
+    #[must_use]
+    pub const fn in_memory(mut self) -> Self {
+        self.on_disk = false;
+        self
     }
 
     /// The name the conversation is saved under.
@@ -211,8 +235,9 @@ impl Request for KeepConversation {
 pub struct ConversationKept {
     /// The conversation.
     pub conversation: ConversationId,
-    /// The folder its records are in.
-    pub folder: PathBuf,
+    /// The folder its records are in. `None` when they are
+    /// [in memory](KeepConversation::in_memory).
+    pub folder: Option<PathBuf>,
     /// The setup of its last recorded turn, which the next turn's is held
     /// against. `None` when it has no record, or none that asked a model.
     pub last_setup: Option<Setup>,
@@ -400,8 +425,9 @@ pub struct Recorded {
     /// The setup of the conversation's turn before this one, when that is
     /// known. Compare it with [`TurnReceipt::setups`].
     pub earlier_setup: Option<Setup>,
-    /// The file the record is written to.
-    pub file: PathBuf,
+    /// The file the record is written to. `None` when the conversation's
+    /// records are [in memory](KeepConversation::in_memory).
+    pub file: Option<PathBuf>,
 }
 
 /// Asks to hear when the record of a turn has been written. Answered with
@@ -438,8 +464,9 @@ pub struct RecordKept {
     pub conversation: ConversationId,
     /// The turn.
     pub turn: TurnId,
-    /// The file, or why the record was not kept.
-    pub result: Result<PathBuf, RecordsError>,
+    /// The file, or why the record was not kept. Without a file its
+    /// records are [in memory](KeepConversation::in_memory).
+    pub result: Result<Option<PathBuf>, RecordsError>,
     /// How many older records were removed to stay within the limit.
     pub removed: usize,
     /// How many bytes those took.
@@ -524,21 +551,22 @@ pub struct RecordFile {
     /// Where its record is.
     pub file: PathBuf,
     /// Whether the turn still runs, so that the file holds what it did so
-    /// far. `false` for a turn that was cut off when its program ended,
-    /// though its record says `running` too.
+    /// far. `false` for a turn that was cut off when its program ended, also
+    /// while its record still says `running`.
     pub running: bool,
 }
 
 /// Asks for one record of a conversation, kept or not. Answered with
 /// [`RecordRead`]. A turn that just ended is waited for until its record is
 /// written, and one that still runs is given as far as it is, and
-/// [says so](StoredRecord::running).
+/// [says so](StoredRecord::running). One that has just begun has nothing on
+/// disk yet, which is [`RecordsErrorKind::JustBegan`].
 #[acton_message]
 #[non_exhaustive]
 pub struct ReadRecord {
     /// The conversation.
     pub conversation: ConversationId,
-    /// The turn, or `None` for the last one on record.
+    /// The turn, or `None` for the last one, also when it still runs.
     pub turn: Option<TurnId>,
 }
 
@@ -552,7 +580,7 @@ impl ReadRecord {
         }
     }
 
-    /// The record of the conversation's last recorded turn.
+    /// The record of the conversation's last turn.
     #[must_use]
     pub const fn last(conversation: ConversationId) -> Self {
         Self {
@@ -587,8 +615,8 @@ pub struct StoredRecord {
     /// Where the record is.
     pub file: PathBuf,
     /// Whether the turn still runs, so that this is what it did so far.
-    /// `false` for a turn that was cut off when its program ended, though
-    /// its record says `running` too.
+    /// `false` for a turn that was cut off when its program ended, also while
+    /// its record still says `running`.
     pub running: bool,
 }
 
@@ -617,6 +645,8 @@ pub enum RecordsErrorKind {
     AlreadyBegun,
     /// The turn has no recorder: it did not begin, or it is over.
     NotBegun,
+    /// The turn still runs, and nothing of it is on disk yet.
+    JustBegan,
     /// The record could not be taken from the turn.
     NotTaken {
         /// Why.
@@ -649,6 +679,12 @@ impl RecordsError {
     }
 }
 
+impl From<RecordsErrorKind> for RecordsError {
+    fn from(kind: RecordsErrorKind) -> Self {
+        Self::new(kind)
+    }
+}
+
 impl std::fmt::Display for RecordsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.kind {
@@ -657,6 +693,9 @@ impl std::fmt::Display for RecordsError {
             }
             RecordsErrorKind::AlreadyBegun => f.write_str("the turn is already being recorded"),
             RecordsErrorKind::NotBegun => f.write_str("the turn is not being recorded"),
+            RecordsErrorKind::JustBegan => {
+                f.write_str("the turn still runs, and nothing of it is recorded yet")
+            }
             RecordsErrorKind::NotTaken { why } | RecordsErrorKind::NotWritten { why } => {
                 f.write_str(why)
             }
@@ -715,9 +754,9 @@ impl std::error::Error for RecordsError {}
 ///
 /// A record is `<folder>/<conversation>/<turn>.json`, readable by its owner
 /// only. It is written while the turn runs, so a program that is killed
-/// leaves the record as it stood, with the status `running`. The keys the
-/// runtime calls its services with are taken out of it on the way to the
-/// disk.
+/// leaves the record as it stood, with the status `running`. That becomes
+/// `cut_off` when the conversation is kept again. The keys the runtime calls
+/// its services with are taken out of a record on the way to the disk.
 ///
 /// Once the records take more than the limit, the oldest go, whichever
 /// conversation they belong to. A conversation that is kept by this actor or
@@ -855,9 +894,9 @@ impl Request for Unfinished {
 /// The turns of a conversation whose record is not finished.
 #[acton_message]
 #[derive(Default)]
-pub(super) struct Going {
+struct Going {
     /// Those that run.
-    pub(super) running: Vec<TurnId>,
+    running: Vec<TurnId>,
     /// Those that are over and are being written.
     ending: Vec<TurnId>,
 }
@@ -1035,15 +1074,7 @@ impl TurnRecords {
             let asked = ctx.reply_envelope();
             let me = actor.handle().clone();
             actor.handle().tracker().spawn(async move {
-                let mut records = off_thread(move || records_in(&folder))
-                    .await
-                    .unwrap_or_default();
-                // Asked after the files were listed: a turn that ended in
-                // the meantime is no longer running.
-                let going = still_going(&me, &conversation).await;
-                for record in &mut records {
-                    record.running = going.running.contains(&record.turn);
-                }
+                let records = on_record(&me, &conversation, &folder).await.files;
                 let listed = RecordsListed {
                     conversation,
                     records,
@@ -1170,14 +1201,18 @@ impl Keeping {
                 leaving: Vec::new(),
                 deleted: false,
             });
-        kept.about = opened.about.clone();
+        let on_disk = kept.about.on_disk;
+        kept.about = KeepConversation {
+            on_disk,
+            ..opened.about.clone()
+        };
         // Marked by an earlier request already, unless that failed.
         if kept.mark.is_none() {
             kept.mark.clone_from(&opened.mark);
         }
         let answer = ConversationKept {
             conversation,
-            folder: kept.folder.clone(),
+            folder: kept.about.on_disk.then(|| kept.folder.clone()),
             last_setup: kept.last_setup.clone(),
         };
         (answer, std::mem::take(&mut kept.leaving))
@@ -1394,15 +1429,19 @@ type Actor = ManagedActor<Started, Keeping>;
 /// Marks the conversation as open and reads the setup of its last turn.
 fn open(actor: &mut Actor, about: KeepConversation, asked: OutboundEnvelope) {
     let folder = actor.model.folder_of(&about.conversation);
-    let known = actor.model.kept.contains_key(&about.conversation);
+    let looks = about.on_disk && !actor.model.kept.contains_key(&about.conversation);
     let me = actor.handle().clone();
     actor.handle().tracker().spawn(async move {
         let at = folder.clone();
         let (mark, last_setup) = off_thread(move || {
-            if known {
+            if !looks {
                 return (None, None);
             }
-            (OpenMark::take(&at).map(Arc::new), last_setup(&at))
+            let mark = OpenMark::take(&at).map(Arc::new);
+            if mark.is_some() {
+                end_what_was_cut_off(&at);
+            }
+            (mark, last_setup(&at))
         })
         .await
         .unwrap_or((None, None));
@@ -1433,7 +1472,7 @@ fn prepare(
         let secrets = runtime.ai.secrets().await.to_vec();
         let live = LiveSecrets::of(&runtime.ai);
         let files = Files {
-            record: Some(file_of(&folder, &began.turn)),
+            record: about.on_disk.then(|| file_of(&folder, &began.turn)),
             trajectory: None,
             secrets,
             live,
@@ -1460,7 +1499,9 @@ fn finish(actor: &mut Actor, over: TurnOver, ending: Ending, asked: OutboundEnve
     let Some(runtime) = actor.model.runtime.clone() else {
         return;
     };
-    let file = file_of(&actor.model.folder_of(&over.conversation), &over.turn);
+    let folder = actor.model.folder_of(&over.conversation);
+    let on_disk = ending.about.on_disk;
+    let file = on_disk.then(|| file_of(&folder, &over.turn));
     // Every conversation kept here is spared, one whose mark could not be
     // taken too.
     let spare: Vec<PathBuf> = actor
@@ -1501,7 +1542,7 @@ fn finish(actor: &mut Actor, over: TurnOver, ending: Ending, asked: OutboundEnve
             Err(error) => Err(error),
         };
         let tidied = match (&shelf, &result) {
-            (Some(shelf), Ok(_)) => shelf::tidy(shelf, spare).await,
+            (Some(shelf), Ok(Some(_))) => shelf::tidy(shelf, spare).await,
             _ => Tidied::default(),
         };
         let kept = RecordKept {
@@ -1523,7 +1564,7 @@ async fn what_it_holds(
     records: &ActorHandle,
     over: &TurnOver,
     taken: &Taken,
-    file: PathBuf,
+    file: Option<PathBuf>,
 ) -> Recorded {
     let receipt = TurnReceipt::of(&over.turn, &taken.record);
     let made = MadeWith {
@@ -1668,7 +1709,10 @@ fn say_who_decided(
     answered: &HashMap<String, Ruled>,
     desk: Option<&Approvals>,
 ) {
-    for call in &mut record.tool_calls {
+    // What the person answered to a question of the tool's own comes before
+    // who let the tool ask it.
+    let calls = record.tool_calls.iter_mut();
+    for call in calls.filter(|call| call.answered.is_none()) {
         let ruled = answered.get(&call.id);
         call.words = ruled.and_then(|ruled| ruled.words.clone());
         call.answered = ruled.map(|ruled| ruled.by).or_else(|| {
@@ -1688,7 +1732,7 @@ fn file_of(folder: &Path, turn: &TurnId) -> PathBuf {
 }
 
 /// The records in a conversation's folder, oldest first.
-pub(super) fn records_in(folder: &Path) -> Vec<RecordFile> {
+fn records_in(folder: &Path) -> Vec<RecordFile> {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
@@ -1709,19 +1753,11 @@ pub(super) fn records_in(folder: &Path) -> Vec<RecordFile> {
     records
 }
 
-fn read_record(folder: &Path, turn: Option<TurnId>) -> Result<Option<StoredRecord>, RecordsError> {
-    let wanted = match turn {
-        Some(turn) => Some(RecordFile {
-            file: file_of(folder, &turn),
-            turn,
-            running: false,
-        })
-        .filter(|record| record.file.exists()),
-        None => records_in(folder).pop(),
-    };
-    let Some(RecordFile { turn, file, .. }) = wanted else {
+fn read_record(folder: &Path, turn: TurnId) -> Result<Option<StoredRecord>, RecordsError> {
+    let file = file_of(folder, &turn);
+    if !file.exists() {
         return Ok(None);
-    };
+    }
     let unread = |why: String| {
         RecordsError::new(RecordsErrorKind::NotRead {
             file: file.clone(),
@@ -1738,51 +1774,139 @@ fn read_record(folder: &Path, turn: Option<TurnId>) -> Result<Option<StoredRecor
     }))
 }
 
-pub(super) async fn still_going(records: &ActorHandle, conversation: &ConversationId) -> Going {
+async fn still_going(records: &ActorHandle, conversation: &ConversationId) -> Going {
     let conversation = conversation.clone();
     // An actor that is stopping answers nothing, and its turns are over.
     let going = records.ask(Unfinished { conversation }).await;
     going.unwrap_or_default()
 }
 
-/// Reads a record, and says whether its turn still runs.
+/// What a conversation has on record.
+pub(super) struct OnRecord {
+    /// Its records, oldest first, each with whether its turn still runs.
+    pub(super) files: Vec<RecordFile>,
+    /// The turns that still run. One that just began has no file yet.
+    pub(super) running: Vec<TurnId>,
+}
+
+/// Lists a conversation's records. A turn that is over is among them, also
+/// one that ended a moment ago: the first write of a quick turn can still be
+/// on its way to the disk when everyone was told that the turn is over.
+pub(super) async fn on_record(
+    records: &ActorHandle,
+    conversation: &ConversationId,
+    folder: &Path,
+) -> OnRecord {
+    let list = || {
+        let folder = folder.to_path_buf();
+        async move {
+            off_thread(move || records_in(&folder))
+                .await
+                .unwrap_or_default()
+        }
+    };
+    // Asked before the files are listed: what is written by now is listed.
+    let ending = still_going(records, conversation).await.ending;
+    let mut files = list().await;
+    let is_listed = |turn: &TurnId| files.iter().any(|file| file.turn == *turn);
+    let unwritten: Vec<TurnId> = ending.into_iter().filter(|turn| !is_listed(turn)).collect();
+    if !unwritten.is_empty() {
+        for turn in unwritten {
+            written(records, conversation, turn).await;
+        }
+        files = list().await;
+    }
+    // Asked after they were listed: a turn that ended in the meantime is no
+    // longer running.
+    let running = still_going(records, conversation).await.running;
+    for file in &mut files {
+        file.running = running.contains(&file.turn);
+    }
+    OnRecord { files, running }
+}
+
+/// Waits for the last write of a turn that is over. However it went, what is
+/// on disk then is all there is.
+async fn written(records: &ActorHandle, conversation: &ConversationId, turn: TurnId) {
+    let _ = records.ask(WhenKept::new(conversation.clone(), turn)).await;
+}
+
+/// Reads a record, the last one unless `turn` is named, and says whether its
+/// turn still runs.
 ///
 /// A file that says `running` can be of a turn that runs, of one that ended
 /// a moment ago, and of one whose program ended in the middle of it. Only
 /// the actor can tell the first from the others. The second is read again
-/// once it is written.
+/// once it is written, and so is one that has no file yet.
 pub(super) async fn read_whole(
     records: &ActorHandle,
     conversation: &ConversationId,
     folder: PathBuf,
     turn: Option<TurnId>,
 ) -> Result<Option<StoredRecord>, RecordsError> {
-    let read = |turn: Option<TurnId>| {
-        let folder = folder.clone();
+    let turn = match turn {
+        Some(turn) => turn,
+        None => {
+            let OnRecord { mut files, running } = on_record(records, conversation, &folder).await;
+            let is_listed = |turn: &TurnId| files.iter().any(|file| file.turn == *turn);
+            if !running.iter().all(is_listed) {
+                return Err(RecordsErrorKind::JustBegan.into());
+            }
+            match files.pop() {
+                Some(last) => last.turn,
+                None => return Ok(None),
+            }
+        }
+    };
+    let read = || {
+        let (folder, turn) = (folder.clone(), turn.clone());
         async move {
             off_thread(move || read_record(&folder, turn))
                 .await
                 .unwrap_or_else(|why| Err(RecordsError::new(RecordsErrorKind::NotTaken { why })))
         }
     };
-    let Some(mut stored) = read(turn).await? else {
-        return Ok(None);
-    };
-    if !stored.is_unfinished() {
-        return Ok(Some(stored));
+    let found = read().await?;
+    if found.as_ref().is_some_and(|stored| !stored.is_unfinished()) {
+        return Ok(found);
     }
-    let turn = stored.turn.clone();
     let going = still_going(records, conversation).await;
     if going.running.contains(&turn) {
+        let mut stored = found.ok_or(RecordsErrorKind::JustBegan)?;
         stored.running = true;
         return Ok(Some(stored));
     }
     if going.ending.contains(&turn) {
-        let written = WhenKept::new(conversation.clone(), turn.clone());
-        // However the write went, what is on disk is all there is.
-        let _ = records.ask(written).await;
+        written(records, conversation, turn.clone()).await;
     }
-    read(Some(turn)).await
+    read().await
+}
+
+/// Ends the records in `folder` that say `running`. Call it with the
+/// folder's [mark](OpenMark): then nobody runs those turns, so their program
+/// ended first. Each keeps the time it was last written with as its end.
+///
+/// It goes back from the newest and no further than to one that is over,
+/// because every record before that had a program after it.
+fn end_what_was_cut_off(folder: &Path) {
+    for RecordFile { file, .. } in records_in(folder).iter().rev() {
+        let stored = std::fs::read(file).ok();
+        // Read as what it is and not as a `RunRecord`, so that nothing is
+        // lost of one that a later version wrote.
+        let record = stored.and_then(|stored| serde_json::from_slice(&stored).ok());
+        let Some(mut record) = record.filter(says_it_runs) else {
+            return;
+        };
+        record["meta"]["status"] = serde_json::json!(RunStatus::CutOff);
+        // Its secrets were taken out when it was written.
+        if let Err(error) = write_whole(file, "run record", &record, &[]) {
+            tracing::warn!(%error, "the record of a turn that was cut off still says it runs");
+        }
+    }
+}
+
+fn says_it_runs(record: &serde_json::Value) -> bool {
+    record["meta"]["status"] == serde_json::json!(RunStatus::Running)
 }
 
 /// The setup the conversation's last recorded turn was made with.
@@ -1802,4 +1926,154 @@ pub(super) async fn off_thread<T: Send + 'static>(
     runtime::task::spawn_blocking(work)
         .await
         .map_err(|error| format!("the work was cut short: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prelude::ActorHost;
+    use crate::record::{ContextSent, WhichTurn};
+
+    /// Stands in for the actor at the moment a turn is over and its record
+    /// is not on disk yet. The record is written when someone waits for it.
+    #[acton_actor]
+    struct StillWriting {
+        folder: PathBuf,
+        ending: Vec<TurnId>,
+        running: Vec<TurnId>,
+    }
+
+    fn put(folder: &Path, turn: &TurnId, said: &str) {
+        let record = serde_json::json!({
+            "schemaVersion": crate::record::RUN_RECORD_SCHEMA_VERSION,
+            "started_at": "2026-01-02T03:04:05.000Z",
+            "finished_at": "2026-01-02T03:04:06.000Z",
+            "duration_ms": 1,
+            "meta": { "status": "completed", "input": { "stdin": said } },
+            "usage": crate::messages::Usage::default(),
+            "cost": null,
+            "tools": [],
+            "sampling": null,
+            "messages": [],
+            "rounds": [],
+            "tool_calls": [],
+        });
+        std::fs::write(file_of(folder, turn), record.to_string()).expect("written");
+    }
+
+    async fn still_writing(
+        app: &mut ActorRuntime,
+        folder: &Path,
+        ending: &TurnId,
+        running: &TurnId,
+    ) -> ActorHandle {
+        let mut actor = app.new_actor::<StillWriting>();
+        actor.model.folder = folder.to_path_buf();
+        actor.model.ending = vec![ending.clone()];
+        actor.model.running = vec![running.clone()];
+        actor.act_on::<Unfinished>(|actor, ctx| {
+            let going = Going {
+                running: actor.model.running.clone(),
+                ending: actor.model.ending.clone(),
+            };
+            let asked = ctx.reply_envelope();
+            Reply::pending(async move { asked.send(going).await })
+        });
+        actor.mutate_on::<WhenKept>(|actor, ctx| {
+            let WhenKept { conversation, turn } = ctx.message().clone();
+            put(&actor.model.folder, &turn, "the last one");
+            actor.model.ending.clear();
+            let kept = RecordKept::not(conversation, turn, RecordsErrorKind::NotBegun);
+            let asked = ctx.reply_envelope();
+            Reply::pending(async move { asked.send(kept).await })
+        });
+        actor.start().await
+    }
+
+    /// What a person asks for right after a turn is that turn, however slow
+    /// the disk is, and not the one before.
+    #[tokio::test]
+    async fn a_turn_that_just_ended_is_the_last_one_before_its_file_is_there() {
+        let (_host, mut app) = ActorHost::launch().await.expect("up");
+        let chat = ConversationId::new();
+        let mut turns: Vec<TurnId> = (0..3).map(|_| TurnId::new()).collect();
+        turns.sort_by_key(ToString::to_string);
+        let [one, two, three] = &turns[..] else {
+            panic!("three turns");
+        };
+        let folder = || {
+            let folder = tempfile::tempdir().expect("a folder");
+            put(folder.path(), one, "the first one");
+            folder
+        };
+
+        let at = folder();
+        let records = still_writing(&mut app, at.path(), two, three).await;
+        let asked = ReadContext::last(chat.clone());
+        let last = look::look(&records, at.path().to_path_buf(), asked).await;
+        let last = last.at.expect("a turn");
+        assert_eq!((&last.turn, last.earlier.as_ref()), (two, Some(one)));
+        assert_eq!(last.message.as_deref(), Some("the last one"));
+
+        let mut asked = ReadContext::last(chat.clone());
+        asked.which = WhichTurn::This(three.clone());
+        let running = look::look(&records, at.path().to_path_buf(), asked).await;
+        let running = running.at.expect("it is known");
+        assert_eq!(running.sent, ContextSent::StillRuns);
+
+        let at = folder();
+        let records = still_writing(&mut app, at.path(), two, three).await;
+        let read = |named| read_whole(&records, &chat, at.path().to_path_buf(), named);
+        let just_ended = read(Some(two.clone())).await;
+        let just_ended = just_ended.expect("it reads").expect("it is on record");
+        assert_eq!(&just_ended.turn, two);
+        // The one after it has begun and has no file: the turn before it is
+        // not given in its place.
+        for named in [None, Some(three.clone())] {
+            let began = read(named).await.expect_err("nothing of it is there");
+            assert_eq!(began.kind, RecordsErrorKind::JustBegan);
+        }
+
+        let at = folder();
+        let records = still_writing(&mut app, at.path(), two, three).await;
+        let listed = on_record(&records, &chat, at.path()).await;
+        let listed: Vec<_> = listed.files.into_iter().map(|file| file.turn).collect();
+        assert_eq!(listed, [one.clone(), two.clone()]);
+        app.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// The desk let the tool ask. What the person then answered to the
+    /// tool is the word the record keeps.
+    #[test]
+    fn an_answer_to_the_tool_itself_is_not_replaced_by_who_let_it_ask() {
+        let call = |id: &str, answered: Option<DecidedBy>| {
+            serde_json::json!({
+                "turn_id": "turn", "round": 0, "id": id, "name": "asks", "arguments": {},
+                "arguments_run": null, "decision": "refused", "decided_by": "callback",
+                "answered": answered, "started_at": "2026-01-02T03:04:05.000Z",
+                "duration_ms": 1, "result": { "ok": null },
+            })
+        };
+        let folder = tempfile::tempdir().expect("a folder");
+        let turn = TurnId::new();
+        put(folder.path(), &turn, "hello");
+        let text = std::fs::read_to_string(file_of(folder.path(), &turn)).expect("it reads");
+        let mut record: RunRecord = serde_json::from_str(&text).expect("a record");
+        record.tool_calls = [
+            call("asked", Some(DecidedBy::Declined)),
+            call("plain", None),
+        ]
+        .map(|call| serde_json::from_value(call).expect("a call"))
+        .into();
+        let listed = || Ruled {
+            by: DecidedBy::Listed,
+            words: None,
+        };
+        let ruled = ["asked", "plain"].map(|id| (id.to_string(), listed()));
+
+        say_who_decided(&mut record, &ruled.into(), None);
+
+        let who: Vec<_> = record.tool_calls.iter().map(|call| call.answered).collect();
+        assert_eq!(who, [Some(DecidedBy::Declined), Some(DecidedBy::Listed)]);
+    }
 }

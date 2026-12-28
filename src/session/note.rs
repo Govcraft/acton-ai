@@ -52,20 +52,25 @@
 //! application that writes no notes has none, so the order of the notes
 //! alone cannot say which turn each is about.
 
+mod agents;
 mod bill;
+mod new_place;
 mod sources;
 
+pub use agents::{Agents, Share};
 pub use bill::{Bill, Cost, Dollars, TokenCap};
+pub use new_place::{new_place, NewPlace};
 pub use sources::TurnSources;
 
 use crate::memory::{note as said_note, TurnNote, COMPACTION_NOTICE, MAX_TURN_NOTE_BYTES};
-use crate::messages::{Message, MessageRole};
+use crate::messages::{Message, MessageRole, ToolCall};
 use crate::policy::Refused;
+use crate::prompt::{STOPPED_CALL_RESULT, UNDECIDED_CALL_RESULT};
 use crate::providers::{ProviderInfo, ProviderLocation};
 use crate::secrets::clean_value;
 use crate::types::TurnId;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// Whose notes these are, as they are written.
 pub const APP: &str = "acton-ai";
@@ -101,8 +106,18 @@ pub enum Ending {
     Complete,
     /// The person stopped it.
     Stopped,
+    /// The person left the chat while it ran.
+    Left,
     /// It failed. The note says why.
     Failed,
+    /// The program ended while it ran: it was killed or crashed, or its
+    /// terminal was closed. The note of a turn that still runs says this too,
+    /// from when it begins. Whoever has the chat [open] knows that no other
+    /// program runs it. Anybody else has to look [where it is open].
+    ///
+    /// [open]: crate::session::open::OpenChat
+    /// [where it is open]: crate::memory::OpenIn
+    CutOff,
     /// Nothing says how.
     #[default]
     Unanswered,
@@ -113,7 +128,9 @@ impl From<String> for Ending {
         match word.as_str() {
             "complete" => Self::Complete,
             "stopped" => Self::Stopped,
+            "left" => Self::Left,
             "failed" => Self::Failed,
+            "cut_off" => Self::CutOff,
             _ => Self::Unanswered,
         }
     }
@@ -124,7 +141,9 @@ impl From<Ending> for &'static str {
         match ending {
             Ending::Complete => "complete",
             Ending::Stopped => "stopped",
+            Ending::Left => "left",
             Ending::Failed => "failed",
+            Ending::CutOff => "cut_off",
             Ending::Unanswered => "unanswered",
         }
     }
@@ -280,7 +299,9 @@ impl AnsweredBy {
     }
 }
 
-/// What a turn that ran to its end took.
+/// What a turn that ran to its end took. The tokens and the cost are those of
+/// the whole turn, with the agents that worked for it, unless
+/// [`agents`](Self::agents) says that they may not be.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Receipt {
@@ -301,6 +322,13 @@ pub struct Receipt {
     /// say.
     #[serde(default, skip_serializing_if = "Bill::is_empty")]
     pub bill: Bill,
+    /// What agents that worked for the turn had to do with these figures.
+    #[serde(
+        default,
+        deserialize_with = "agents::known",
+        skip_serializing_if = "Agents::is_not_said"
+    )]
+    pub agents: Agents,
 }
 
 /// The start of something too long to keep whole.
@@ -341,6 +369,18 @@ impl Returned {
             summary: summary.into(),
             output: None,
             output_clipped: None,
+        }
+    }
+
+    /// What the model reads of it.
+    fn as_text(&self) -> String {
+        match (&self.output, &self.output_clipped) {
+            (Some(Value::String(text)), _) => text.clone(),
+            (Some(output), _) => output.to_string(),
+            (None, Some(cut)) if !cut.head.is_empty() => {
+                format!("{}\n[cut short, {} bytes in all]", cut.head, cut.bytes)
+            }
+            (None, _) => self.summary.clone(),
         }
     }
 
@@ -422,6 +462,36 @@ impl Tool {
     }
 }
 
+/// A call an agent made while it worked for a turn, and of which the person
+/// was asked.
+///
+/// An agent's other calls are its own work, and are not kept with the chat.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AgentCall {
+    /// The agent, by the name in its configuration.
+    pub agent: String,
+    /// The agent's own turn.
+    pub turn: TurnId,
+    /// The call. It was let run only when its [`consent`](Tool::consent)
+    /// says so: a question nobody answered is
+    /// [`Unanswered`](Consent::Unanswered). What the call returned went to
+    /// the agent, so [`result`](Tool::result) is always `None`.
+    pub tool: Tool,
+}
+
+impl AgentCall {
+    /// A call `agent` made in its turn `turn`.
+    #[must_use]
+    pub fn new(agent: impl Into<String>, turn: TurnId, tool: Tool) -> Self {
+        Self {
+            agent: agent.into(),
+            turn,
+            tool,
+        }
+    }
+}
+
 /// Reads why a call was refused. A reason a later version wrote, which this
 /// one does not know, reads as none, and costs the note nothing else.
 fn known<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Refused>, D::Error> {
@@ -466,16 +536,31 @@ pub struct Note {
     /// when there were any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools_dropped: Option<usize>,
+    /// The calls of agents that worked for the turn, as far as the person
+    /// was asked about them, in the order they were asked. The last are left
+    /// out when the note has no room for them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub for_agents: Vec<AgentCall>,
     /// Where in the answer's text each message was given to the model that
     /// the person added while the turn ran, in bytes and in order. The
     /// messages themselves are the questions saved right after the turn's
     /// own, which count as questions like any other.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub added_at: Vec<usize>,
+    /// How many of the answer's calls came before each of those messages.
+    /// Empty in a note from before that was kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_after: Vec<usize>,
     /// The web pages those calls drew on. What a long page returned is cut
     /// above, so the list is kept apart from the calls.
     #[serde(default, skip_serializing_if = "TurnSources::is_empty")]
     pub sources: TurnSources,
+    /// How many message rows the store held of the chat when this was
+    /// written, for a turn that still ran. Nothing of what it did is among
+    /// the messages while there are no more of them than that, and only
+    /// this note tells of it. Absent once the turn is over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub so_far_at: Option<usize>,
 }
 
 /// A note as it is written: with whose it is, its version and its turn.
@@ -660,6 +745,30 @@ pub fn added_last(history: &[Message], began: &[bool]) -> Vec<Message> {
     asked.into_iter().skip(before).cloned().collect()
 }
 
+/// The tool work of a chat's last turn that only its note tells of, because
+/// the program ended while the turn ran. It reads as what a turn leaves that
+/// was stopped, so the model knows what it did and what may have partly run.
+///
+/// `rows` is how many message rows the store holds.
+pub(super) fn work_of_a_cut_turn(notes: &[Kept], questions: usize, rows: usize) -> Vec<Message> {
+    let of_the_last = notes.last().filter(|kept| {
+        let is_the_last = kept.question.checked_add(1) == Some(questions);
+        is_the_last && kept.note.so_far_at == Some(rows)
+    });
+    let Some(note) = of_the_last.map(|kept| &kept.note) else {
+        return Vec::new();
+    };
+    let mut work: Vec<Message> = note.tools.iter().flat_map(Tool::as_messages).collect();
+    if let (Some(last), Some(more)) = (work.last_mut(), note.tools_dropped) {
+        let told = format!(
+            "{}\n[{more} more calls of this turn are not on record]",
+            last.text()
+        );
+        last.content = told.into();
+    }
+    work
+}
+
 /// Whether a message of a saved chat is a question the person asked.
 ///
 /// A summary of older messages is kept among the messages, worded as a
@@ -771,6 +880,29 @@ impl Tool {
         });
     }
 
+    /// The call and what came of it, as a conversation holds them.
+    fn as_messages(&self) -> [Message; 2] {
+        let arguments = match (&self.arguments, &self.arguments_clipped) {
+            (Value::Null, Some(cut)) => json!({ "cut_short": cut.head, "bytes": cut.bytes }),
+            (Value::Null, None) => json!({}),
+            (whole, _) => whole.clone(),
+        };
+        let call = ToolCall {
+            id: self.call.clone(),
+            name: self.name.clone(),
+            arguments,
+        };
+        let result = match &self.result {
+            Some(returned) => returned.as_text(),
+            None if self.consent == Consent::Unanswered => UNDECIDED_CALL_RESULT.to_string(),
+            None => STOPPED_CALL_RESULT.to_string(),
+        };
+        [
+            Message::assistant_with_tools("", vec![call]),
+            Message::tool(&self.call, result),
+        ]
+    }
+
     /// Keeps nothing of the call's arguments but how long they were.
     fn drop_arguments(&mut self) {
         let bytes = self
@@ -817,7 +949,11 @@ impl Note {
             }
         }
         self.sources = self.sources.cleaned(clean);
-        for tool in &mut self.tools {
+        for call in &mut self.for_agents {
+            clean_text(&mut call.agent, clean);
+        }
+        let for_agents = self.for_agents.iter_mut().map(|call| &mut call.tool);
+        for tool in self.tools.iter_mut().chain(for_agents) {
             clean_text(&mut tool.call, clean);
             clean_text(&mut tool.name, clean);
             clean_value(&mut tool.arguments, clean);
@@ -868,7 +1004,11 @@ impl Note {
             }
         }
         self.sources = self.sources.clipped();
-        for tool in &mut self.tools {
+        for call in &mut self.for_agents {
+            shorten(&mut call.agent, LINE_MAX);
+        }
+        let for_agents = self.for_agents.iter_mut().map(|call| &mut call.tool);
+        for tool in self.tools.iter_mut().chain(for_agents) {
             shorten(&mut tool.call, LINE_MAX);
             shorten(&mut tool.name, LINE_MAX);
             if tool.arguments_clipped.is_none() {
@@ -906,6 +1046,12 @@ impl Note {
             Tool::arguments_size,
             Tool::drop_arguments,
         );
+        if over > 0 {
+            for call in &mut self.for_agents {
+                call.tool.drop_arguments();
+            }
+        }
+        let over = self.size().saturating_sub(NOTE_MAX).min(over);
         // Then the calls themselves, the last first. Each takes its own
         // length and the comma before it.
         let mut over = over;
@@ -920,6 +1066,7 @@ impl Note {
         while self.size() > NOTE_MAX && self.tools.pop().is_some() {
             self.count_dropped();
         }
+        while self.size() > NOTE_MAX && self.for_agents.pop().is_some() {}
     }
 
     /// One more call that the note has no room for.
@@ -1043,6 +1190,7 @@ mod tests {
                 output_tokens: 310,
                 cap: Some(TokenCap::exact(412_300, 2_000_000)),
                 bill: Bill::default(),
+                agents: Agents::NoneWorked,
             }),
             tools: vec![
                 tool(
@@ -1054,7 +1202,14 @@ mod tests {
                 tool("call_b", json!({ "path": "more.txt" }), None),
             ],
             tools_dropped: None,
+            for_agents: vec![AgentCall::new(
+                "scout",
+                TurnId::new(),
+                tool("call_c", json!({ "to": "blue" }), None),
+            )],
             added_at: vec![12],
+            added_after: vec![1],
+            so_far_at: None,
             sources: TurnSources::default(),
         }
     }
@@ -1108,6 +1263,8 @@ mod tests {
                 output_tokens: 3,
                 cap: None,
                 bill: Bill::default(),
+                // Nobody counted what agents used then.
+                agents: Agents::NotSaid,
             })
         );
         // And a receipt with no cap is written as it always was.
@@ -1115,6 +1272,7 @@ mod tests {
         assert!(!written.contains("\"cap\""), "{written}");
         // The same goes for what the answer cost.
         assert!(!written.contains("\"bill\""), "{written}");
+        assert!(!written.contains("\"agents\""), "{written}");
     }
 
     #[test]
@@ -1146,6 +1304,26 @@ mod tests {
         );
         let (_, back) = read_text(&written).expect("the note is read back");
         assert_eq!(back.receipt.expect("a receipt").bill.cost, Cost::NoPrice);
+    }
+
+    #[test]
+    fn what_agents_used_is_kept_and_what_a_later_version_says_is_not_taken_for_whole() {
+        let share = Share {
+            input_tokens: 700,
+            cost: Cost::Micros(9),
+            ..Share::default()
+        };
+        for agents in [Agents::NoneWorked, Agents::LeftOut, Agents::Counted(share)] {
+            let mut note = whole();
+            note.receipt.as_mut().expect("a receipt").agents = agents;
+            let written = note.written_for(3).expect("a short note is written");
+            assert_eq!(read_text(&written), Some((3, note)), "{written}");
+        }
+
+        let text = r#"{"app":"acton-ai","v":1,"turn":0,"ending":"complete","receipt":{"elapsed_ms":9,
+            "input_tokens":1,"cached_tokens":0,"output_tokens":3,"agents":{"counted_twice":1}}}"#;
+        let (_, note) = read_text(text).expect("the rest is read");
+        assert_eq!(note.receipt.expect("a receipt").agents, Agents::NotSaid);
     }
 
     #[test]
@@ -1640,12 +1818,14 @@ mod tests {
     #[test]
     fn a_kept_note_names_its_turn_and_its_question() {
         let turn = TurnId::new();
-        let stored = whole()
+        let note = whole();
+        let stored = note
+            .clone()
             .for_turn(turn.clone(), 4)
             .expect("a short note is written");
 
         assert_eq!(stored.turn_id, turn);
-        assert_eq!(read(&stored), Some(Kept::new(4, turn.clone(), whole())));
+        assert_eq!(read(&stored), Some(Kept::new(4, turn.clone(), note)));
         assert_eq!(read(&TurnNote::new(turn, "the tools ran fine")), None);
     }
 

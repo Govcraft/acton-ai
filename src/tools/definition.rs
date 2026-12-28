@@ -132,6 +132,22 @@ pub trait ToolExecutorTrait: Send + Sync + Debug {
         Ok(())
     }
 
+    /// Why a call with these arguments is sure to be refused, when the
+    /// arguments alone show it. The error is the one
+    /// [`execute`](Self::execute) would come to, so the model can correct
+    /// itself.
+    ///
+    /// A turn asks this before it puts the call to a person, who is then not
+    /// asked about something that cannot work. Decide from `args` and
+    /// nothing else: no file is read and no service is called before the
+    /// person agreed. A tool registered with
+    /// [`with_tool_executor`](crate::facade::ActonAIBuilder::with_tool_executor)
+    /// has [`validate_args`](Self::validate_args) for this and need not
+    /// answer here. The default is `None`.
+    fn cannot_work(&self, _args: &Value) -> Option<ToolError> {
+        None
+    }
+
     /// Whether a call with these arguments puts a question to a person
     /// and waits for their answer.
     ///
@@ -155,6 +171,46 @@ pub trait ToolExecutorTrait: Send + Sync + Debug {
     fn may_change(&self, _args: &Value) -> MayChange {
         MayChange::Anything
     }
+
+    /// What the person said to the question this call put to them, read
+    /// from what the call returned.
+    ///
+    /// For a tool that asks a person itself, as one that
+    /// [`waits_for_person`](Self::waits_for_person) does. The turn's record
+    /// then holds their answer, and a no counts as a call that did not run.
+    /// The default is `None`: nobody was asked.
+    fn person_said(&self, _result: &Value) -> Option<PersonSaid> {
+        None
+    }
+
+    /// The text the model reads in place of the JSON of `result`, which the
+    /// tool returned. Records, events and front ends still get `result`.
+    ///
+    /// For what a model takes better as plain words. The default is `None`:
+    /// the model reads the JSON.
+    fn in_words(&self, _result: &Value) -> Option<String> {
+        None
+    }
+}
+
+/// What a person answered to a question that a tool put to them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PersonSaid {
+    /// Yes.
+    Yes,
+    /// No, with what they wrote beside it when they did. Also a no they
+    /// gave to the same question before, which still stands.
+    No {
+        /// Their own words.
+        words: Option<String>,
+    },
+    /// Nothing: the question was taken back before they answered, or there
+    /// was nobody to ask.
+    Nothing,
+    /// Nothing either: the tool stopped the question itself, by a rule of
+    /// its own, and they never saw it.
+    NotAsked,
 }
 
 /// What a tool call may change on the person's disk.

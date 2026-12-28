@@ -112,6 +112,15 @@ impl fmt::Display for PathValidationError {
                     path.display()
                 )
             }
+            Self::ReadOnly { path } if path.ends_with("SKILL.md") => {
+                write!(
+                    f,
+                    "'{}' is a skill of the person's, and no file tool may change it; to have \
+                     it changed, the person starts a chat in the folder that the file itself is \
+                     in, not a link to it",
+                    path.display()
+                )
+            }
             Self::ReadOnly { path } => {
                 write!(
                     f,

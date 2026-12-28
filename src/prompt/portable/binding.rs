@@ -179,4 +179,16 @@ impl ToolExecutorFn for Approved {
     fn may_change(&self, arguments: &Value) -> crate::tools::MayChange {
         self.executor.may_change(arguments)
     }
+
+    fn cannot_work(&self, arguments: &Value, sent_before: Option<usize>) -> Option<ToolError> {
+        self.executor.cannot_work(arguments, sent_before)
+    }
+
+    fn person_said(&self, result: &Value) -> Option<crate::tools::PersonSaid> {
+        self.executor.person_said(result)
+    }
+
+    fn in_words(&self, result: &Value) -> Option<String> {
+        self.executor.in_words(result)
+    }
 }

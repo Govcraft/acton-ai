@@ -263,7 +263,8 @@ use acton_ai::shell::*;
 let shell = Shell::start(&mut runtime, ShellOptions::new().dir(workspace)).await;
 
 if let Some(command) = command_in(&entered) {
-    shell.send(RunCommand::new(command, &window)).await;
+    let run = RunCommand::new(command, &window).secrets(ai.secret_source());
+    shell.send(run).await;
 }
 ```
 
@@ -294,7 +295,7 @@ What you can rely on:
 - **Output is data.** Lines are text with colours. No other instruction the command wrote for a terminal is passed on.
 - **You set the pace.** The next batch is sent when you answer `OutputShown`. A command that prints without end is slowed to that.
 - **It never outlives its front end.** `StopCommand`, the end of the actor you named and the end of the shell each stop the command and everything it started.
-- **The model is asked nothing.** `CommandEnded::note` holds the command, the start and end of its output and how it ended, for `conv.note`. Pass the window's size with `RunCommand::window` to keep the note small for a small model.
+- **The model is asked nothing.** `CommandEnded::note` holds the command, the start and end of its output and how it ended, for `conv.note`. Pass the window's size with `RunCommand::window` to keep the note small for a small model. Pass `ai.secret_source()` with `RunCommand::secrets` to keep the keys and sign-in tokens your runtime knows out of the note. `CommandEnded::printed` is the same output with them, for the person. A chat session does all of this itself.
 
 In a saved chat the command is a user message, like a question. `memory::note::read` tells the two apart, so a front end can draw each as what it is:
 
@@ -418,8 +419,51 @@ let conv = chat.conversation(&runtime).build().await;
 - `chat.added` is what the person added to the last question while the model worked on it, when that question got no answer. The builder has it too, so the conversation knows the question when you send it again. It is read from the notes you [save with each turn](#save-what-a-turn-added), and is empty without them.
 - `chat.settings` holds what was chosen for this chat, `chat.passed_over` the project's chats that are open somewhere else, and `chat.unprotected` why nothing keeps a second program out, when nothing does.
 - `saved` goes on to [Save what a turn added](#save-what-a-turn-added). It knows how many messages the store holds, so a turn that is sent twice is saved once.
+- `unsaved` is how many messages at the end of `history` the store does not hold yet: the calls of a turn that was cut off. They are saved with the next question.
 - A chat you started without a session gets one later with `CreateSession::named(name, agent).for_conversation(conversation.id().clone())`. Then a chat in which nothing was said leaves nothing in the store, and turn records kept under the conversation's ID belong to the session. The store refuses an ID it already has.
 - The chat stays claimed until the store stops or is sent `ReleaseSession`. After an error nothing stays claimed.
+
+#### Let the person choose a chat
+
+`ListChats` answers with a project's chats and those of no project, or with all of them, and says of each who has it open. A front end draws the list, and opens the one that is chosen:
+
+```rust
+use acton_ai::memory::{ListChats, OpenIn};
+
+let project = Some(project.key().to_string());
+for chat in store.ask(ListChats { project }).await?.result? {
+    let what = chat.session.latest.or(chat.session.opening);
+    let can_be_chosen = matches!(chat.open, OpenIn::Nowhere | OpenIn::Unknown);
+    list.row(&chat.session.name, what, chat.under, can_be_chosen);
+}
+
+// Or one in which nothing was said.
+let new = OpenChat::new_of_project(project.key(), "api").ask(&store).await?;
+```
+
+- Listing claims nothing. Somebody else can open a chat before it is chosen, and `OpenChat` then says that it is open.
+- `chat.under` names the chat that this one is an earlier version of, after the person went back to an earlier message.
+- `new_of_project` takes a chat that was made before and left empty, when there is one. Otherwise it makes one with the next free name.
+
+A saved chat can be opened under another configuration than the one it was left with, and its next message then sends all of it to another provider. Ask first:
+
+```rust
+let settings = chat.settings.clone();
+if let Some(new) = chat.new_place(&store, &settings, &runtime.providers()).await? {
+    // `new.answering` is the provider, the model and the place. `new.last`
+    // is where the last question went, when the chat says.
+    if !screen.may_be_sent_to(&new).await {
+        store.ask(ReleaseSession { name: chat.session.name.clone() }).await?;
+        return Ok(());
+    }
+}
+```
+
+- There is nothing to ask when the model is on this machine, when the last question went to the same place, or when the person moved the chat to that service themselves. A model on the person's own network is asked about unless the last question went to the same machine. A provider you were told to use, and gave the settings with `asked_for`, counts as a yes too.
+- Where a question went is read from the notes [saved with each turn](#save-what-a-turn-added). A chat without them may have been anywhere, so `new.last` is `None` and the person is asked.
+- A yes counts for the place it named. If what answers can change while the person decides, ask for the place again and compare with `is_settled_by`.
+
+Before the person leaves a chat that a [session](#let-a-session-run-the-chat) runs, `view.leaving()` says what closing it would cut short or leave undone: the turn and the calls that run in it, the person's own command, open questions, and messages that wait. It is `None` when nothing would be lost.
 
 #### Draw what was said
 
@@ -440,9 +484,10 @@ for row in chat.rows(&store).await?.iter() {
 
 - `chat.history` is for the model and `chat.rows` is for the person: it has the messages that a summary stands for in the history.
 - An answer says what the person saw when a note was saved with its turn: the tool calls, how it ended, and what it had written before it was stopped. Without a note it says what the messages hold. `answer.note(..)` makes the note for an answer you show.
-- What the person added while the turn ran is in `answer.added`, with its place in the text.
+- What the person added while the turn ran is in `answer.added`, with its place in the text and how many of the calls came before it. While the chat stays open, `row` is the name the message had in the queue.
 - A tool call that was refused says why in `tool.refused`, with the words the person gave.
 - The rows are data. How a stopped answer or a missing one is worded is up to you.
+- After an answer that was stopped, that failed partway, that was cut off when the program ended, or that was still being written when the person left the chat, the next message brings along what the answer had said and a note of why it broke off. The model then answers the new message and goes on with the old one only when asked. `TryAgain` starts from the question as before. Nothing has to be drawn for this: the answer's row has the text, and `Noted::BrokeOff` in a saved message is that note.
 - A front end that does not draw the whole chat again can show where it stopped: `session::row::last_exchange(&rows)` gives the last question with all that came after it, and how many questions and answers come before.
 
 ### Let a session run the chat
@@ -481,26 +526,32 @@ let left = session.close(CLOSE_LIMIT).await;
 ```
 
 - **What is sent while a turn runs** goes into that turn at its next pause, as described under [adding to a turn](#add-to-a-turn-while-it-runs), or after it. `Submit::going(Goes::AfterTheTurn)` always waits. `TakeBack` returns a message that waits.
-- **Commands** run only when you allow them with `with_commands`. Then what begins with `!` runs as the person, outside the sandbox. Use it only where a person types. `Submit::printing_to` names the actor that shows the output.
+- **Commands** run only when you allow them with `with_commands`. Then what begins with `!` runs as the person, outside the sandbox. Use it only where a person types. The model reads what a command printed without the keys and sign-in tokens your runtime knows. `Submit::printing_to` names the actor that shows the output.
+- **What your front end does itself**, such as showing a receipt or clearing the chat, can wait in the same queue. Send an `Errand::new("/receipt", &front_end)`. When its turn comes, that actor is sent `YourTurn`, and the session goes on at `ErrandOver`, or when the actor stops. `view.errand` shows it meanwhile, and `TakeBack` returns one that waits.
+- **When the person picks another model that has to start first**, send `Pause`, and `Resume` once it has taken over. If it did not, send `Hold` before `Resume`: what waits was meant for that model, so it stays until the person sends it with `SendNext`. An errand among it waits too. What the person sends after that goes at once.
 - **A save that fails** does not end the chat. `view.unsaved` names what is not saved and why, and it goes with the next save.
 - **Several front ends** can show one chat. `FindSession::named("work")` gives the session that runs, and every copy of a `Session` sees the same view.
 - **Closing** stops what runs, saves, and lets go of the store's claim. `close` gives the last view, whose `unsaved` names what the store does not have. A runtime that shuts down does not close its sessions for you.
+- **When the program is killed**, or the machine loses power, the chat comes back with the message. The session has the store keep a question as soon as its turn begins, and the turn's calls as each begins and ends. The next one to open the chat finds the answer with `Ending::CutOff` and its calls in `answer.tools`: one without a `result` had begun, and may have partly run. `TryAgain` works, and the model is told of those calls. Nothing is tried again by itself. The answer's words since its last call are lost, and so are messages that waited, messages added to the turn, and a command that ran. While a turn runs its note says `CutOff` too, so a program that only reads the store has to ask whether the chat is open somewhere. Where a folder can't be locked, that can't be told.
 - **When the actor stops by a fault**, its supervisor starts it again. It takes the chat up from the last view: a turn that ran is stopped and kept with what it had written, what waited goes on, and what was not saved is saved. Ask `session.running()` for the actor each time you send, because it is another one then. It waits while the actor starts.
 - **Files the tools change** are kept as they were with `keeping_files(&kept)`, where `kept` is a `kept_files::KeptFiles` actor. Its list names each turn as `answer.turn` does. Where files cannot be kept, the chat goes on without.
-- **Project memory** comes in with `with_memory(&memory, told)`, where `memory` is the chat's `ProjectMemory` and `told` its answer to `WhatWasTold`. The facts follow your system prompt. What others change while the chat is open is told before the next question, and is a `What::MemoryChanged` row.
-- **Instruction files** such as `AGENTS.md` come in with `with_instructions(&files)`, where `files` is an `InstructionFiles` actor. Those in force are looked up for each question. Your front end still shows the files and sends that actor the person's answers. With either of these two the session writes the system prompt, so build the conversation with your own text alone.
+- **Project memory** comes in with `with_memory(&memory, told)`, where `memory` is the chat's `ProjectMemory` and `told` its answer to `WhatWasTold`. The facts follow your system prompt. What others change while the chat is open is told before the next question, and is a `What::MemoryChanged` row: the text the model read, with how many facts were saved, corrected and forgotten, and how many changes did not fit. Another try at a question brings no news. It waits for the next question.
+- **Skills** need no call here. In a runtime with `skill_folders`, the session looks at the folders before each question. When a skill came, changed or went since the model last heard, the model is told before the question, and there is a `What::SkillsChanged` row with the text and the names. A skill whose new text the person has yet to agree to is gone for the model, and `SkillsTold::to_agree_again` names it for the person. A chat that is opened again compares the skills with what its history says of them: what the model listed, read and was told. No other skill that waits for the person's word is in it. If nobody could look in time, the question goes with the skills known so far, and `went_without` has `Without::Skills`.
+- **Instruction files** such as `AGENTS.md` come in with `with_instructions(&files)`, where `files` is an `InstructionFiles` actor. Those in force are looked up for each question. Your front end still shows the files and sends that actor the person's answers. While somebody attends the chat, a question waits until the person has answered about each new or changed file, put it off, or stopped the question. `view.asked_files` names the files that wait. With nobody there the question goes without them. With memory or instruction files the session writes the system prompt, so build the conversation with your own text alone.
 - **What does not come in time** is left out, and the question goes without it. `view.went_without` names it and says why. Show it: without the instruction files, the model did not read the project's rules.
-- **What an answer took** is in `answer.receipt`: how long, the tokens, the cost at the setup's prices, and where the caps stand that hold for its provider. `Cost::NoPrice` and `Cost::NotReported` are not zero. It is saved with the turn.
+- **What an answer took** is in `answer.receipt`: how long, the tokens, the cost at the setup's prices, and where the caps stand that hold for its provider. `Cost::NoPrice` and `Cost::NotReported` are not zero. It is saved with the turn. `receipt.agents` says how far the figures are whole. With turn records they include what agents used for the turn, and `Agents::Counted` has the agents' share. `Agents::LeftOut` means that agents worked and the figures are without them, and `Agents::NotSaid` that an older version saved the chat and nobody knows. Show both: the answer may have cost more.
 - **Turn records** come in with `with_records(&records)`, where `records` is a `TurnRecords` actor that you have asked to `KeepConversation`. The session begins and ends each record, and lets go of the conversation when it closes. The last record is then written before anybody else can open the chat. `answer.turn` names the record.
 - **How the last turn ended** is in `view.last_turn`, in the same view in which its answer becomes a row. It has the engine's own `CollectedResponse` or `ActonAIError`, what the record says, and whether the model said goodbye with the exit tool. It is not saved.
 - **A tool that lets go slowly** keeps a turn from ending, for ten seconds at most. The turn stays in `view.turn`, and the tool without a result is the one it waits for.
-- **Images a provider refuses** are left out, and the turn goes on without them. `images_left_out` of that `CollectedResponse` names them. Show it.
+- **Images a provider refuses** are left out, and the turn goes on without them. `images_left_out` of the `Answer` names them. Show it. It is not saved with the chat.
 - **A stopped question** stays in the chat, also when it was stopped before it was sent. `TryAgain` puts it to the model where it stands. A question with an image that no model takes is refused as `Refusal::Image`, so that the person can change it.
-- `SessionOpened`, `TurnSaved` and `SessionClosed` are broadcast for other actors.
+- `SessionOpened`, `TurnSaved` and `SessionClosed` are broadcast for other actors, and `NoteSaved` for a saved command.
 
 From the moment a session has a conversation, only the session sends to it.
 
-**What the chat asks.** While a front end holds the `Presence` that `session.attend()` returns, the chat's questions come to the session. `view.asked_calls` holds the tool calls that wait for a yes, and `AnswerCall` answers one. The first answer counts, whichever front end gives it. When the last `Presence` is dropped, open questions are refused. A chat nobody attends asks whoever staffs the approval desk for the whole runtime.
+**What the chat asks.** While a front end holds the `Presence` that `session.attend()` returns, the chat's questions come to the session. `view.asked_calls` holds the tool calls that wait for a yes, and `AnswerCall` answers one. Draw every question in that list. One for a call of the turn that runs can stand beside that call. One an agent asked has its name in `agent`, and `begun_by` names the chat's turn it works for, however many agents are between them. An agent can also ask when no turn runs, or for a turn that is over, so give a question that fits no turn a place of its own. The first answer counts, whichever front end gives it. When the last `Presence` is dropped, open questions are refused. A chat nobody attends asks whoever staffs the approval desk for the whole runtime.
+
+`answer.for_agents`, and `turn.for_agents` while the turn runs, keep the calls the person was asked about for an agent that worked for the turn, with who called and what was decided. They are not in `answer.tools`, which holds the chat's own calls. A question nobody answered, because the turn was stopped for example, stays `Consent::Unanswered`. The list is saved with the chat. What an agent did without asking is not in it.
 
 **Model, effort and temperature.** Send `ChooseForConversation` to change one for this chat, from the next question on. It is saved with the chat. `view.settings` has what the chat uses, with where each value came from.
 
@@ -515,9 +566,11 @@ if let ChoiceMade::Refused(why) = chat.ask(choice).await? {
 }
 ```
 
+Nothing overtakes a choice. While `view.settings.choosing` is true, nothing goes to a model, and what the person sends waits in the queue. If a move to another provider is refused, the messages that waited stay in the queue. `view.settings.not_made` says why, and `SendNext` sends the first one to the provider the chat is still on. A turn that is running when the chat moves finishes on the provider it started with, and messages sent after the move go to the new one.
+
 A saved chat can name a provider that the configuration no longer has. When the default provider would send a chat away that never left the person's machine or network, `view.settings.provider` is `OpensOn::AskFirst`, and nothing is sent until they have chosen one.
 
-**Settings the model proposes.** Start a `SettingsTool` with `Asker::of_the_chat()`, install it in the conversation, and pass it to `OpenSession::with_settings_tool`. What the model proposes is then in `view.asked_settings`, and `AnswerSetting` answers it: no, for this chat, or saved as the default. The session makes the change.
+**Settings the model proposes.** Start a `SettingsTool` with `Asker::of_the_chat()`, install it in the conversation, and pass it to `OpenSession::with_settings_tool`. What the model proposes is then in `view.asked_settings`, and `AnswerSetting` answers it: no, for this chat, or saved as the default. The session makes the change. Add `.saying(words)` to a no when the person wrote something with it: the session adds the words to the running turn as their next message, so the model acts on them, and they are shown and saved as theirs.
 
 ### What a turn's tools returned
 
@@ -529,7 +582,7 @@ A conversation keeps each turn's tool work in its history: the model's requests 
 
 **When the window fills.** What is given up, in order: what earlier turns' calls returned, oldest first; then whole earlier rounds, a request for calls together with its results; and only then what was said, as described under [Context window management](#context-window-management). The work of the turn in hand outlasts all of it.
 
-**A turn that did not finish.** A turn that fails or is cancelled leaves the tool work it had done after its message. A call that had started is kept with the result `stopped before it finished; it may have partly run`, since it may have changed something. A call that had not started is left out.
+**A turn that did not finish.** A turn that fails or is cancelled leaves the tool work it had done after its message. A call that was running is kept with the result `stopped before it finished; it may have partly run`, since it may have changed something. When the person stopped it, the result says so: `the person stopped this before it finished; it may have partly run`. A call that something or somebody was still deciding about never ran, and its result says that: `stopped before it began; it did not run`, or `the person stopped this before it began; it did not run`. A chat session does that by itself, and `Conversation::stop_for_the_person` does it for a conversation you run. A call whose turn had not come yet is left out.
 
 **What is stored.** An application that saves `history()` now saves what the tools returned, the contents of files included. `acton-ai chat` saves it in the session database with the keys and sign-in tokens it knows replaced by `[redacted]`. Any other secret a command printed or a file held is stored as the tool returned it.
 
@@ -645,7 +698,7 @@ let position = branched.session.message_count;
 - The old chat is claimed for your store. Copy what else belongs to it, then let it go with `ReleaseSession`.
 - You can send the same request again when you got no answer. The store goes back once.
 
-`SessionInfo::set_aside` and `SessionSummary::set_aside` say that a chat was set aside: for which conversation, when, and before which message. While its `folded` is true, `OpenProjectSession` doesn't choose that chat, and a list can show it under the one that took its place. It counts like any other again when it gets a new turn, or when the chat that took its place is deleted.
+`SessionInfo::set_aside` and `SessionSummary::set_aside` say that a chat was set aside: for which conversation, when, and before which message. While its `folded` is true, `OpenProjectSession` doesn't choose that chat, and a list can show it under the one that took its place. It counts like any other again when it gets a new turn, or when the chat that took its place is deleted. `session_entries` works out from a list of summaries which chat each earlier version belongs under, however many times the person went back.
 
 Deleting a chat doesn't delete the same words in the others. Ask with `AlsoIn` which other sessions hold some of the same messages, and tell the person before they confirm.
 
@@ -711,7 +764,7 @@ for point in back::points(&rows, &changes) {
 - **`since.files`** has each file once, as it was before the first change that is known.
 - **`since.others`** counts the commands and other calls that are not undone, and **`since.unknown`** the turns that are not on the list. Say both before the person chooses.
 - **`since.facts`** counts what those turns changed in project memory. That stays.
-- **`back::undoable(&changes)`** is the going back that can still be undone. There is none once another turn has run.
+- **`back::undoable(&changes)`** is the going back that can still be undone. There is none once another turn has run, or once every file is as it was before the going back, because the other of the two chats undid it.
 
 To go back, name the turn whose changes go, with everything that came after it. Files that somebody else changed or removed stay, unless the person picks them from the list:
 
@@ -725,10 +778,10 @@ let restored = kept.ask(back).await?.result?;
 
 - `restored.put_back` names each file that went back, and how it was found. For one that was `CommandToo`, tell the person how to undo this: they may have saved work in it while the command ran.
 - `restored.left` names each file that stayed, and why.
-- `restored.undo` is the turn to name in another `PutBack` to undo this one, in the same conversation. What was there is always kept first, and a file for which that fails stays. The list shows it with `going_back` set.
+- `restored.undo` is the turn to name in another `PutBack` to undo this one, in the same conversation, or in one that took it over with `CopyKept`. What was there is always kept first, and a file for which that fails stays. The list shows it with `going_back` set.
 - Files the model made are removed. Folders stay.
 - Nothing goes back while a turn runs. A turn counts as running for as long as something holds its `TurnFiles`, so don't keep one yourself.
-- With `BranchSession`, put the files back in the old conversation first. Undo it there too.
+- With `BranchSession`, put the files back in the old conversation first. You can undo it there, and in the new conversation too once that has taken over `restored.undo` with `CopyKept`.
 - Each file is looked at again right before it is replaced. A program that writes it in the instant after that loses what it wrote.
 - A new file takes the place of the old one, with the same permission bits and nothing beyond them. Another owner, access lists and extended attributes are not carried over, and a hard link to the old file keeps the old content.
 - A crash in the middle can leave a file named `.acton-ai-turn_…` beside the original. It may be deleted.
@@ -1288,15 +1341,16 @@ let recorded = records.ask(TurnOver::new(id, turn, ending)).await?;
 
 - **Nothing is recorded** for a conversation you did not name with `KeepConversation`. A record holds every tool result in full, so tell the person where the files are.
 - **The settings in a record** are those in force when its turn began, read with `TurnBegan`: the configuration with every change a running program follows, and the approval mode. A change made while the turn runs is in the next record. `RoundRecord::limits` has the window and the round limits each request was held to, and where the window came from. When the program gave the conversation a window of its own, or none, `limits.history` says so, because that decides which earlier messages are sent. A price changed in the middle of a turn counts for the whole run at once, while the turn keeps the price it began with, so the turn's cost and the run's total can differ.
-- **The provider** in `meta.provider` is the one the conversation was on. `RoundRecord::provider` is the one that served the request, and `instead_of` names the conversation's when another stood in for it.
+- **The provider** in `meta.provider` is the one the conversation was on. `RoundRecord::provider` is the one that served the request, and `instead_of` names the conversation's when another stood in for it. `location` says where the request went.
 - **`TurnRecorded`** has the record and its `TurnReceipt`. `TurnReceipt::decisions` groups the turn's tools by whether they ran and on whose word, as a `Verdict` to put into your own words. `TurnRecorded` does not wait for the disk. **`RecordKept`** follows when the file is written, and says how many older records were removed to stay within the limit. Both also go to the actor named in `report_to`.
 - **Files** are `<folder>/<conversation>/<turn>.json`, readable by their owner only. The keys of your providers and of the search service are replaced with `[redacted]`. Any other secret that a tool returned is stored as it came.
-- **A turn that is killed** leaves its record as far as it got, with the status `running`.
+- **Records in memory:** `KeepConversation::in_memory()` writes nothing to disk, for a person who wants no records. `TurnRecorded` still has the record of each turn, and in a chat session `view.last_turn` has the last one, so a front end can show what the model was sent. `Recorded::file` is `None` then. `ContextAt::of(&turn, &record)` says what it sent. `ReadRecord` and `ReadContext` answer with `None` for such a turn, and it can be neither made a case nor run again: both answer `NotOnRecord`, or `StillRuns` while the turn runs.
+- **A turn that is killed** leaves its record as far as it got, with the status `running`. The next `TurnRecords` that keeps the conversation makes that `cut_off`. `finished_at` stays at the last thing the record has.
 - **The limit** counts all records in the folder. The oldest go first, and never those of a conversation that this program or another one has open.
 - **`LetGo`** ends the recording of a conversation and is answered once its last record is written. Send it before you shut the runtime down.
 - **Deleting a session** with a `MemoryStore` of the same runtime removes the records of its conversation too, and those of the [runs](#running-a-turn-again) made of its turns when `RecordsConfig::with_runs` names their folder. `RecordsRemoved` is broadcast. When something could not be removed, `left` has each path with the reason. Show them all, because the session is gone and nothing leads there later. Keep a saved conversation under the ID of its session for this to work.
 - **Sessions kept in another runtime,** such as a desktop app's that outlives each engine, need a `RecordsRemover` there. `RecordsRemover::start(&store_runtime, ChatFiles::beside(database).to_remove())` needs no `ActonAI`: it hears each deleted session, removes its records, runs, kept files and typed messages, and tells as `TurnRecords` does. Let go of the conversation before you delete its session, and send `StopRuns` for each batch of runs of it that is still out: `RunsAgain` hears of the deletion only in its own runtime, and runs that go on for ten seconds after it are left behind.
-- **`ListRecords`** and **`ReadRecord`** read the records of any conversation in the folder, open or not. A turn that still runs is among them, marked `running`, with what it did so far. One that was cut off when its program ended is not marked, though its record says `running` too. Reading the record of a turn that just ended waits until it is written.
+- **`ListRecords`** and **`ReadRecord`** read the records of any conversation in the folder, open or not. A turn that still runs is among them, marked `running`, with what it did so far. One that was cut off when its program ended is not marked, also while its record still says `running`. Reading the record of a turn that just ended waits until it is written.
 - **What the model was sent, turn by turn:** `ReadContext::last` asks what the last turn's last request carried. The answer names the turn, what the person wrote in it and the turns before and after it, to ask for next with `ReadContext::of`. `sent` holds the `ContextFigures`, or says that the turn asked no model, still runs, or has no record that can be read. A turn that runs is no neighbour of another. An application that keeps the last turn's record in memory only gets the same from `ContextAt::of`. The record says by itself whether the conversation keeps tool work, in `RoundLimits::keeps_tool_work`.
 - **What changed since the turn before:** `Setup::change_from` gives a `SetupChange` with each part that differs, and for the model, the provider and the version what they were and are. `Recorded::earlier_setup` is the setup to hold a turn's first one against.
 
@@ -1369,7 +1423,7 @@ let kept = cases.ask(KeepWritten::for_last(conversation, expect)).await?.result?
 
 - **A proposal has an ID,** `proposal.check`, and names its turn. It stays open while the conversation goes on, until it is kept, a newer one is asked for in the same conversation, or the session is deleted. When the dataset cannot be written it stays open too.
 - **Tool calls before the turn** would go into the case, so show `proposal.carries`: each has the tool, what the call did and its size. Then say what the person chose with `KeepCheck::earlier_calls`. Without that nothing is kept, and the answer is `CasesErrorKind::CarriesCalls` with the proposal. `KeepWritten` answers the same way and leaves a proposal open for `KeepCheck`. A program that has its own rule gives it at once with `KeepWritten::earlier_calls`.
-- **`SkipCheck`** stops asking the model. Whoever waits is answered with `CasesErrorKind::Skipped`.
+- **`SkipCheck`** stops asking the model. Whoever waits is answered with `CasesErrorKind::Skipped`. A skip can arrive when its proposal has already come and the next one is asked for. To stop one request and no other, keep the `request` of the `ProposeCheck` and send `SkipCheck::new(conversation).only(request)`. `CheckProposed::request` says which one an answer is for.
 - **A turn that makes no case,** or that still runs, is refused before a model is asked. `CasesConfig::without_suggestions` asks none at all.
 - **One dataset or several:** `KeepCheck::in_dataset` and `KeepWritten::in_dataset` name another file than the one it was started with. Cases are added one after the other, so two at once don't take the same name.
 - **Keys** the runtime knows are looked for just before the case is written, and never reach the file.
@@ -1402,7 +1456,8 @@ again
 
 - **`PlanTurn` names a turn,** with `last` or `of`, and the rest is read: its record, the folder its tools worked in, and the check proposed or kept for it last. When the check is another one by the time you start the plan, `StartRuns` answers `AgainErrorKind::CheckChanged` and the plan is dropped. Plan again and show that, so that what runs is what the person saw.
 - **`PlanRuns`** takes a record, a workspace and a check of your own instead. Such a plan is not compared with anything.
-- **Nothing starts without its yes.** `needs_yes` holds `Cost` when the model has a price, and `UnaskedCommands` when commands would run that the conversation asks about. `StartRuns` is refused until `agreed` holds every one of them. A plan starts once, and a newer plan for the same conversation takes the place of one that was not started.
+- **Nothing starts without its yes.** `needs_yes` holds `Cost` when the model has a price, and `UnaskedCommands` when commands would run that the conversation asks about. Two more say that the runs don't ask what the turn asked: `GoesElsewhere` when they would send the conversation to a service that it was not sent to, and `AnotherModel`. `StartRuns` is refused until `agreed` holds every one of them. Agree only to reasons that your person was shown: `NeedsYes` can gain more, and each has a text of its own in `Display`. A plan starts once, and a newer plan for the same conversation takes the place of one that was not started.
+- **Whom the runs ask** is in `plan.provider`, `plan.model` and `plan.location`, and what the turn asked in `plan.turn_asked`. It is the provider that serves the turn's model where the turn was sent, whatever its entry is called now, or else the one of the same name, or else the default. No other provider or model stands in for it during a run.
 - **Each run works on its own copy of the files,** a clone of the workspace's git repository without a remote. Outside a repository the runs work in place, and every call that could change something is refused.
 - **Commands run unasked only where that was tried.** Planning has a command in a copy try to write in the real workspace. `ToolsRun::Unasked` means the sandbox refused it. `web_fetch` is never run unasked.
 - **A run has no MCP server, no skill, no session and no memory.** `plan.left_out` and `plan.live_tools` name the tools the turn called that the runs do not have.

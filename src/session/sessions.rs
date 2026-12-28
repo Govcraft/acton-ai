@@ -26,7 +26,7 @@
 //! the session that runs.
 
 use super::asked::{Attend, Presence};
-use super::chat::{configure, Carried, ChatSession, Close, Setup};
+use super::chat::{configure, Carried, ChatSession, Close, Setup, Stage};
 use super::choices::ChatSettings;
 use super::companions::Companions;
 use super::ledger::{Ledger, Place};
@@ -34,9 +34,10 @@ use super::open::OpenedChat;
 use super::row::{Row, RowId};
 use super::turn::Saved;
 use super::view::View;
+use crate::approval::desk::Guard;
 use crate::audit::ContextSource;
 use crate::config::conversation::{ConversationSettings, OpensOn};
-use crate::config::tool::StartedSettingsTool;
+use crate::config::tool::{Asker, StartedSettingsTool};
 use crate::conversation::Conversation;
 use crate::facade::ActonAI;
 use crate::input::MessageQueue;
@@ -79,6 +80,7 @@ pub struct Session {
     name: Option<String>,
     chat: SupervisedChild,
     view: watch::Receiver<View>,
+    stage: watch::Receiver<Stage>,
     /// Each [`Presence`] listens to it, which is how they are counted.
     people: tokio::sync::watch::Sender<()>,
     shell: Option<ActorHandle>,
@@ -101,16 +103,26 @@ impl Session {
 
     /// Where to send what the person does. Ask for it each time: the actor
     /// that runs the chat is another one after it had to start again, and
-    /// this waits while it does. `None` once the chat is closed.
+    /// this waits while it does. `None` once the chat is closed, from before
+    /// anybody hears of it.
     pub async fn running(&self) -> Option<ActorHandle> {
-        self.chat.clone().wait_running().await.ok()
+        if !self.is_open() {
+            return None;
+        }
+        let chat = self.chat.clone().wait_running().await.ok();
+        // It may have closed meanwhile.
+        chat.filter(|_| self.is_open())
+    }
+
+    fn is_open(&self) -> bool {
+        self.stage.borrow().is_open()
     }
 
     /// The same without waiting. `None` also for the moment in which the
     /// chat's actor starts again.
     #[must_use]
     pub fn handle(&self) -> Option<ActorHandle> {
-        self.chat.current()
+        self.chat.current().filter(|_| self.is_open())
     }
 
     /// The chat at this moment.
@@ -143,15 +155,38 @@ impl Session {
     /// Anybody who holds the session can do this, and any number of them at
     /// the same time.
     pub async fn close(&self, limit: Duration) -> View {
-        if let Some(chat) = self.running().await {
-            let closed = chat
-                .ask_with_timeout(Close::within(limit), limit + ANSWERING)
-                .await;
-            match closed {
-                Ok(closed) => return closed.view,
-                // Somebody else closed it a moment before.
-                Err(error) => tracing::debug!(%error, "a session had closed already"),
+        self.closed_by(Close::within(limit), limit).await
+    }
+
+    /// The same as [`close`](Self::close), for a program that has to end
+    /// though the person did not leave the chat: its terminal was closed, or
+    /// the system stops it. The answer the model was writing is kept as far
+    /// as it got, as [`Ending::CutOff`](super::note::Ending::CutOff).
+    pub async fn cut_off(&self, limit: Duration) -> View {
+        let close = Close::within(limit).as_the_program_ends();
+        self.closed_by(close, limit).await
+    }
+
+    async fn closed_by(&self, close: Close, limit: Duration) -> View {
+        let mut stage = self.stage.clone();
+        let left = stage.wait_for(|stage| *stage == Stage::Left);
+        let left = runtime::time::timeout(limit + ANSWERING, left);
+        let Some(chat) = self.running().await else {
+            // Somebody else closes it, or has. One that could not go on
+            // lets go of nothing.
+            if !self.is_open() && left.await.is_err() {
+                tracing::debug!("a session did not say that it has closed");
             }
+            return self.view();
+        };
+        let closed = chat.ask_with_timeout(close, limit + ANSWERING);
+        tokio::select! {
+            closed = closed => match closed {
+                Ok(closed) => return closed.view,
+                Err(error) => tracing::debug!(%error, "a session had closed already"),
+            },
+            // Somebody else closed it a moment before.
+            _ = left => {}
         }
         self.view()
     }
@@ -222,7 +257,9 @@ impl OpenSession {
     }
 
     /// Messages that wait from before, as when a chat goes on behind another
-    /// runtime. They go with [`Resume`](super::chat::Resume).
+    /// runtime. They go with [`Resume`](super::chat::Resume). Before that,
+    /// send each [errand](super::errand::Errand::from_queue) among them, or
+    /// it is passed over: nobody is there to do it.
     #[must_use]
     pub fn with_queue(mut self, queue: MessageQueue<RowId>) -> Self {
         self.queue = queue;
@@ -254,14 +291,20 @@ impl OpenSession {
     /// Gives the model what `files`, an
     /// [`InstructionFiles`](crate::instructions::InstructionFiles), has in
     /// force, looked at again for each question. The front end shows the
-    /// files and answers about them, as that actor describes.
+    /// files and answers about them, as that actor describes. While somebody
+    /// [attends](Session::attend), a question waits for those answers: see
+    /// [`View::asked_files`].
     ///
     /// The session writes the system prompt from here on: the one the
     /// conversation was built with, then the instructions. Build it with
     /// your own text alone.
+    ///
+    /// Give it the `SupervisedChild` when a supervisor of yours starts the
+    /// actor. The session then goes on with the one that runs after a
+    /// restart, also with a question that is waiting for the person.
     #[must_use]
-    pub fn with_instructions(mut self, files: &ActorHandle) -> Self {
-        self.companions.instructions = Some(files.clone());
+    pub fn with_instructions(mut self, files: impl Into<Asker>) -> Self {
+        self.companions.instructions = Some(files.into());
         self
     }
 
@@ -404,7 +447,13 @@ impl OpenSession {
         if let Some(kept) = companions.files.take() {
             companions.files = keep_files(kept, conversation).await;
         }
+        companions.skills = self.ai.skills_from_folders();
         companions.prompt = self.conversation.system_prompt().unwrap_or_default();
+        // A chat that went back is held to what it was held to before.
+        let guard = match self.ai.approvals() {
+            Some(desk) => desk.held_to(self.conversation.id()).await,
+            None => Guard::Nothing,
+        };
         let carried = watch::Sender::new(Carried::new(Ledger::new(saved, &self.rows), written));
         let setup = Setup {
             ai: self.ai,
@@ -417,10 +466,12 @@ impl OpenSession {
             people: tokio::sync::watch::Sender::new(()),
             sessions: sessions.clone(),
             carried,
+            stage: watch::Sender::new(Stage::Open),
             view: watch::Sender::new(View {
                 rows: self.rows,
                 queue: self.queue,
                 settings: ChatSettings::of(settings, provider),
+                guard,
                 ..View::default()
             }),
         };
@@ -624,6 +675,7 @@ impl Sessions {
             }
             let name = setup.place.as_ref().map(|place| place.session.clone());
             let (view, shell) = (setup.view.subscribe(), setup.shell.clone());
+            let stage = setup.stage.subscribe();
             let people = setup.people.clone();
             let proposals = setup.proposals.clone();
             actor.model.started += 1;
@@ -659,6 +711,7 @@ impl Sessions {
                 name: name.clone(),
                 chat,
                 view,
+                stage,
                 people,
                 shell,
                 proposals,

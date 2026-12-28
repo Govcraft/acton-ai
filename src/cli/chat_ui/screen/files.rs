@@ -181,7 +181,10 @@ impl Screen {
         let cursor = self.composer.cursor();
         let picker = &mut self.files.picker;
         // A command names its files in the shell's way or its own.
-        let looking = if text.starts_with('/') || shell::command_in(text).is_some() {
+        // What follows a skill's name is for the model, like any message.
+        let is_command = text.starts_with('/')
+            && !(text.contains(char::is_whitespace) && self.skills.started(text).is_some());
+        let looking = if is_command || shell::command_in(text).is_some() {
             picker.moved("", 0)
         } else if typed {
             picker.typed(text, cursor)
@@ -410,7 +413,7 @@ mod tests {
         let mut screen = screen();
         write(&mut screen, "go");
         press(&mut screen, KeyCode::Enter);
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         write(&mut screen, "see @a");
         screen.take_effects();
 
@@ -450,7 +453,6 @@ mod tests {
         found(&mut screen, files("a.rs", &[("a.rs", &[0])]));
         let sent = Effect::Submit("see @a.rs".to_string());
         assert!(screen.take_effects().contains(&sent));
-        screen.ready();
         screen.take_effects();
         press(&mut screen, KeyCode::Up);
         assert!(rows(&screen).contains(&"› see @a.rs".to_string()));

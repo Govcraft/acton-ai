@@ -207,7 +207,8 @@ pub struct ChangesListed {
 pub struct PutBack {
     /// The conversation, which has to be [kept](KeepFilesOf). Before a
     /// [`BranchSession`](crate::memory::BranchSession) that is the one the
-    /// turns were made in, and it stays the one that can undo this.
+    /// turns were made in. The one that goes on can undo this too when it
+    /// [takes over](CopyKept) [`Restored::undo`] with the turns before.
     pub conversation: ConversationId,
     /// The first turn whose changes go, with all that came after it.
     pub before: TurnId,
@@ -658,6 +659,7 @@ fn take(actor: &mut Root, conversation: ConversationId, ask: Ask) -> BoxFuture<'
                 TurnFiles {
                     chat: open.chat.clone(),
                     turn: turn.clone(),
+                    folder: folder.clone(),
                     _running: running,
                 }
             });

@@ -488,7 +488,7 @@ fn observed(done: &ToolCallRecord) -> ObservationResult {
     }
     ObservationResult {
         source_call_id: Some(done.id.clone()),
-        content: Some(content),
+        content: Some(done.in_words.clone().unwrap_or(content)),
         extra: Some(extra(fields)),
     }
 }
@@ -531,6 +531,7 @@ mod tests {
             delegated_by: None,
             correlation_id: format!("request_{index}"),
             api: None,
+            location: None,
             provider: "local".to_string(),
             model: "scripted".to_string(),
             dispatch: index + 1,
@@ -610,6 +611,7 @@ mod tests {
             started_at: "2026-01-02T03:04:05.100Z".to_string(),
             duration_ms: 7,
             result,
+            in_words: None,
         }
     }
 

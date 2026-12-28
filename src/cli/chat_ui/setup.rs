@@ -22,8 +22,10 @@ use crate::first_model::{
     AddressProblem, Asked, Choice, Choosing, FirstModel, ListedModel, Machine, ModelsListed, Notes,
     Provider, Server, ServerAnswer, Todo,
 };
+use crate::input::only_visible;
 
-use super::live::{read_terminal, rows_below_the_cursor, Input, TerminalLost, TerminalMode};
+use super::keyboard::read_terminal;
+use super::live::{rows_below_the_cursor, Input, TerminalLost, TerminalMode};
 use super::painter::Painter;
 use super::screen::Frame;
 use super::text::{Line, Tone};
@@ -280,7 +282,7 @@ impl Setup {
         if let Step::Address { text, .. } | Step::Named { text, .. } = &mut self.step {
             // A pasted line often ends in a line break and starts with a
             // space; neither is part of what was meant.
-            text.extend(pasted.trim().chars().filter(|c| !c.is_control()));
+            text.push_str(only_visible(pasted).trim());
         }
     }
 
@@ -851,7 +853,9 @@ pub async fn run(
     handle_messages(&mut screen);
     let screen = screen.start().await;
     screen.send(Draw).await;
-    read_terminal(&screen, closed);
+    // Nobody pastes a picture here.
+    let (_, asks) = mpsc::unbounded_channel();
+    read_terminal(&screen, closed, asks);
 
     let outcome = heard.recv().await.unwrap_or(Outcome::Left);
 
@@ -1122,7 +1126,7 @@ mod tests {
         // The example is shown where the typing goes, and is not in the box.
         assert_eq!(rows(&setup)[3], format!("  › {USUAL_SERVER}"));
         assert_eq!(setup.frame(100, 30).caret, Some((3, 4)));
-        setup.paste(" http://127.0.0.1:18892/v1/\n");
+        setup.paste(" http://127.0.0.1:\u{200B}18892/v1/\n\u{FEFF}");
         assert_eq!(rows(&setup)[3], "  › http://127.0.0.1:18892/v1/");
         setup.key(key(KeyCode::Enter));
         let asked = lookup(&mut setup).expect("the server is asked");

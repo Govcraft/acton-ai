@@ -310,7 +310,8 @@ impl TurnDriver {
                     instead_of: Some(&self.candidates[0].0)
                         .filter(|own| **own != provider)
                         .cloned(),
-                    api: running.and_then(|one| one.facts.api),
+                    api: running.as_ref().and_then(|one| one.facts.api),
+                    location: running.map(|one| one.facts.location.clone()),
                     dispatch,
                     limits: self.limits[&provider],
                     images_left_out,
@@ -328,6 +329,10 @@ impl TurnDriver {
             } => {
                 let mut step = self.tool_step(correlation_id, call);
                 step.sent_before = sent_before;
+                step.pass = self
+                    .kept
+                    .clone()
+                    .map(|keeper| super::kept::Pass { keeper, position });
                 return Done::Call(position, Box::new(step));
             }
             Command::AskForMessages => match self.add_from.clone() {
@@ -616,6 +621,7 @@ impl TurnDriver {
             origin: self.origin.clone(),
             sent_before: None,
             refused_before: None,
+            pass: None,
         }
     }
 }

@@ -21,9 +21,9 @@ use super::{
 use crate::facade::ActonAI;
 use crate::memory::SessionDeleted;
 use crate::messages::Usage;
-use crate::record::{ReadRecord, RunRecord, StoredRecord};
+use crate::record::{ReadRecord, RecordsErrorKind, RunRecord, StoredRecord};
 use crate::secrets::{SecretSource, Secrets};
-use crate::types::{CheckId, ConversationId, TurnId};
+use crate::types::{CheckId, CheckRequestId, ConversationId, TurnId};
 
 /// Where cases are kept, and whether a model is asked for their checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,24 +66,29 @@ pub struct ProposeCheck {
     pub conversation: ConversationId,
     /// The turn. `None` for the last one on record.
     pub turn: Option<TurnId>,
+    /// This request, by an ID of its own. Its answer and a [`SkipCheck`]
+    /// name it.
+    pub request: CheckRequestId,
 }
 
 impl ProposeCheck {
     /// Asks about the conversation's last recorded turn.
     #[must_use]
-    pub const fn for_last(conversation: ConversationId) -> Self {
+    pub fn for_last(conversation: ConversationId) -> Self {
         Self {
             conversation,
             turn: None,
+            request: CheckRequestId::new(),
         }
     }
 
     /// Asks about `turn`.
     #[must_use]
-    pub const fn for_turn(conversation: ConversationId, turn: TurnId) -> Self {
+    pub fn for_turn(conversation: ConversationId, turn: TurnId) -> Self {
         Self {
             conversation,
             turn: Some(turn),
+            request: CheckRequestId::new(),
         }
     }
 }
@@ -96,6 +101,9 @@ impl Request for ProposeCheck {
 #[acton_message]
 #[non_exhaustive]
 pub struct CheckProposed {
+    /// The request this answers, by [`ProposeCheck::request`]. An actor
+    /// that has asked again since leaves the answer to an older one alone.
+    pub request: CheckRequestId,
     /// The conversation.
     pub conversation: ConversationId,
     /// What was proposed, or why nothing was.
@@ -155,18 +163,35 @@ impl Proposal {
 /// Stops asking a model for the conversation's check. Whoever asked is
 /// answered with [`CasesErrorKind::Skipped`] once the request has stopped.
 /// A proposal that has already come stays open.
+///
+/// A skip can arrive when the proposal it was meant for has come and the next
+/// one is asked for. Name the request with [`only`](Self::only), and that one
+/// goes on.
 #[acton_message]
 #[non_exhaustive]
 pub struct SkipCheck {
     /// The conversation.
     pub conversation: ConversationId,
+    /// The request to stop. `None` for whichever the conversation waits for.
+    pub request: Option<CheckRequestId>,
 }
 
 impl SkipCheck {
-    /// Skips what `conversation` waits for.
+    /// Skips what `conversation` waits for, whichever request that is.
     #[must_use]
     pub const fn new(conversation: ConversationId) -> Self {
-        Self { conversation }
+        Self {
+            conversation,
+            request: None,
+        }
+    }
+
+    /// Skips `request` alone, by [`ProposeCheck::request`]. When the
+    /// conversation no longer waits for it, nothing is stopped.
+    #[must_use]
+    pub fn only(mut self, request: CheckRequestId) -> Self {
+        self.request = Some(request);
+        self
     }
 }
 
@@ -547,7 +572,9 @@ struct Staffed {
 /// A proposal that is being made.
 #[derive(Debug, Clone)]
 struct Coming {
+    /// Tells it from every other, also when a message was sent twice.
     number: u64,
+    request: CheckRequestId,
     asker: OutboundEnvelope,
     /// Stops the request to the model.
     stop: CancellationToken,
@@ -560,6 +587,7 @@ impl Coming {
         let result = Err(why.into());
         self.asker
             .send(CheckProposed {
+                request: self.request,
                 conversation,
                 result,
             })
@@ -760,12 +788,17 @@ fn handlers(desk: &mut ManagedActor<Idle, Desk, Supervising>) {
 /// The handlers that have a model propose a check.
 fn proposing(desk: &mut ManagedActor<Idle, Desk, Supervising>) {
     desk.mutate_on::<ProposeCheck>(|actor, ctx| {
-        let ProposeCheck { conversation, turn } = ctx.message().clone();
+        let ProposeCheck {
+            conversation,
+            turn,
+            request,
+        } = ctx.message().clone();
         let me = actor.handle().clone();
         let model = &mut actor.model;
         model.asked += 1;
         let coming = Coming {
             number: model.asked,
+            request,
             asker: ctx.reply_envelope(),
             stop: CancellationToken::new(),
         };
@@ -794,7 +827,14 @@ fn proposing(desk: &mut ManagedActor<Idle, Desk, Supervising>) {
     });
 
     desk.act_on_sync::<SkipCheck>(|actor, ctx| {
-        if let Some(coming) = actor.model.coming.get(&ctx.message().conversation) {
+        let SkipCheck {
+            conversation,
+            request,
+        } = ctx.message();
+        let coming = actor.model.coming.get(conversation);
+        // One that is over, or that a newer one replaced, has been answered.
+        let meant = coming.filter(|it| request.as_ref().is_none_or(|one| *one == it.request));
+        if let Some(coming) = meant {
             coming.stop.cancel();
         }
     });
@@ -820,9 +860,10 @@ fn proposing(desk: &mut ManagedActor<Idle, Desk, Supervising>) {
             proposal
         });
         Reply::pending(async move {
-            if let Some(Coming { asker, .. }) = coming {
+            if let Some(Coming { asker, request, .. }) = coming {
                 asker
                     .send(CheckProposed {
+                        request,
                         conversation,
                         result,
                     })
@@ -1022,6 +1063,9 @@ async fn read(
         Ok(None) => Err(CasesErrorKind::NotOnRecord.into()),
         Ok(Some(stored)) if stored.running => Err(CasesErrorKind::StillRuns.into()),
         Ok(Some(stored)) => Ok(stored),
+        Err(error) if error.kind == RecordsErrorKind::JustBegan => {
+            Err(CasesErrorKind::StillRuns.into())
+        }
         Err(error) => {
             let why = error.to_string();
             Err(CasesErrorKind::RecordNotRead { why }.into())

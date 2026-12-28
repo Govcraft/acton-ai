@@ -34,7 +34,7 @@
 //! - The person agreed to go from one value to another. When the setting
 //!   is no longer at the value they were shown, the change is not made.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -45,18 +45,23 @@ use acton_reactive::prelude::*;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
+use super::effort_proposal;
 use super::keeper::{model_may_propose, Caller, ChangeIfStill, WithdrawChange};
-use super::list::{number, same, ListSettings, SettingEntry, SettingKind, SettingsList, Untaken};
+use super::list::{
+    number, same, ListSettings, SettingEntry, SettingKind, SettingsList, Untaken, TEMPERATURE,
+};
 use super::{KeepSetting, SettingChange, SettingWhen, SettingsOutcome};
 use crate::approval::desk::said;
 use crate::approval::{cannot_be_seen, SETTINGS_TOOL};
 use crate::conversation::ConversationBuilder;
 use crate::error::ActonAIError;
+use crate::facade::roster::RosterView;
 use crate::facade::ActonAI;
+use crate::llm::{AskThinking, ReasoningEffort, ThinkingDefault, ThinkingLearned};
 use crate::messages::ToolDefinition;
 use crate::providers::ProviderLocation;
-use crate::secrets::Secrets;
-use crate::tools::{ToolError, ToolExecutionFuture, ToolExecutorTrait};
+use crate::secrets::SecretSource;
+use crate::tools::{PersonSaid, ToolError, ToolExecutionFuture, ToolExecutorTrait};
 use crate::types::ProposalId;
 
 mod parts;
@@ -81,10 +86,44 @@ pub(crate) const REASON_MAX_CHARS: usize = 2000;
 /// How much of what a model named is said back to it, in characters.
 const SAID_BACK_MAX_CHARS: usize = 120;
 
-/// What a model is told when the person said no.
-pub(crate) const DECLINED: &str = "The person said no. Nothing changed. Do not propose this \
-                                   again unless they ask for it. Tell them that they said no \
-                                   and nothing changed, not that it could not be changed.";
+/// How every text begins that tells a model of a person's no. A result is
+/// known by it.
+const SAID_NO: &str = "The person said no to this, so everything stays as it was.";
+
+/// What a model is told when the person said no: this, then either
+/// [`NO_MORE`] or what they wrote. [`THEIR_REPLY_FOLLOWS`] takes its place
+/// when they wrote something that is their next message.
+///
+/// Chosen by trying four texts with a live model, ten times each. The
+/// others had it tell the person that something else had refused, or that
+/// the setting was changed. It is not asked to leave the proposal alone: a
+/// repeat is turned away here. A change to it needs a new try.
+pub(crate) const DECLINED: &str = "The person said no to this, so everything stays as it was. \
+                                   Tell them in one short sentence that you leave it as it is \
+                                   because they said no.";
+
+/// What ends the text when the person wrote nothing with their no.
+const NO_MORE: &str = " Say no more about it.";
+
+/// What stands between [`DECLINED`] and the person's own words.
+const THEY_WROTE: &str = " They wrote: ";
+
+/// What a model is told of a no when what the person wrote with it is their
+/// next message.
+///
+/// Told with [`DECLINED`] to say one sentence and no more, a live model gave
+/// no reason at "why?" in 8 tries of 8. With this one it did in 24 replays of
+/// 24, and other replies went as before. A change to it needs a new try.
+const THEIR_REPLY_FOLLOWS: &str = "The person said no to this, so everything stays as it was. \
+                                   Their next message is their reply to your proposal. If it \
+                                   asks why, say why you proposed the change.";
+
+/// Stands in a result, and is false, when the tool itself stopped the
+/// proposal.
+const ASKED: &str = "asked";
+
+/// Holds, in a result, what the person wrote with their no.
+const WORDS: &str = "words";
 
 /// What a model is told when it proposes again what was just declined.
 pub(crate) const DECLINED_ALREADY: &str = "The person said no to this change a moment ago, so \
@@ -96,6 +135,9 @@ pub(crate) const DECLINED_TWICE: &str = "The person said no to two values for th
                                          so they were not asked again. Nothing changed. Leave \
                                          it as it is unless they ask for a change.";
 
+/// What the list calls the reasoning effort.
+const EFFORT_ROW: &str = "reasoning effort";
+
 /// How many times the person says no to one setting before every value
 /// for it is turned away, until they have spoken.
 const NOES_PER_SETTING: usize = 2;
@@ -103,7 +145,15 @@ const NOES_PER_SETTING: usize = 2;
 /// What the person said no to since they last spoke, by setting and the
 /// value they were shown.
 #[derive(Debug, Clone)]
-pub(crate) struct Noes<S>(Vec<(S, String)>);
+pub(crate) struct Noes<S>(Vec<(S, String, Closes)>);
+
+/// Whether a no counts toward closing its setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Closes {
+    Yes,
+    /// They wrote something with it, which may well ask for another value.
+    No,
+}
 
 impl<S> Default for Noes<S> {
     fn default() -> Self {
@@ -116,15 +166,16 @@ impl<S: Copy + PartialEq> Noes<S> {
     /// not. One value after another is one question after another, so two
     /// noes to a setting close it until the person has spoken.
     pub(crate) fn why_not(&self, setting: S, shown: &str) -> Option<&'static str> {
-        let noes = self.0.iter().filter(|(of, _)| *of == setting);
-        if noes.clone().any(|(_, value)| value == shown) {
+        let noes = self.0.iter().filter(|(of, ..)| *of == setting);
+        if noes.clone().any(|(_, value, _)| value == shown) {
             return Some(DECLINED_ALREADY);
         }
-        (noes.count() >= NOES_PER_SETTING).then_some(DECLINED_TWICE)
+        let bare = noes.filter(|(.., closes)| *closes == Closes::Yes);
+        (bare.count() >= NOES_PER_SETTING).then_some(DECLINED_TWICE)
     }
 
-    pub(crate) fn add(&mut self, setting: S, shown: String) {
-        self.0.push((setting, shown));
+    pub(crate) fn add(&mut self, setting: S, shown: String, closes: Closes) {
+        self.0.push((setting, shown, closes));
     }
 
     /// The person spoke: what they said no to may be asked again.
@@ -216,6 +267,37 @@ impl Proposable {
         }
     }
 
+    /// What the setting does, for a person who wants that and does not
+    /// name it. Without it a model promises to do so and changes nothing.
+    fn meant(self) -> String {
+        match self {
+            Self::Effort => {
+                "`reasoning_effort`: how much you think. Lower for quicker answers, higher for \
+                 deeper ones."
+            }
+            Self::Temperature => {
+                "`temperature`: how varied your answers are. Lower for steadier ones."
+            }
+            Self::Provider => "`default_provider`: which service answers.",
+        }
+        .to_string()
+    }
+
+    /// What it takes, in the words a wrong value is refused with.
+    fn takes(self) -> String {
+        match self {
+            Self::Effort => format!(
+                "one of {}",
+                ReasoningEffort::ALL.map(ReasoningEffort::as_str).join(", ")
+            ),
+            Self::Temperature => {
+                let (least, most) = (TEMPERATURE.start(), TEMPERATURE.end());
+                format!("a number from {least} to {most}")
+            }
+            Self::Provider => "the name of a configured provider".to_string(),
+        }
+    }
+
     fn named(word: &str) -> Option<Self> {
         match word {
             "effort" | "reasoning effort" | "reasoning_effort" => Some(Self::Effort),
@@ -273,6 +355,32 @@ pub struct ProposeSetting {
     pub conversations_own: bool,
 }
 
+impl ProposeSetting {
+    /// A proposal to give `setting` this value, with nothing else said of it.
+    /// The library makes the ones a person is asked about; a front end can
+    /// for its own tests, and fill in the fields it shows.
+    #[must_use]
+    pub fn new(setting: Proposable, value: impl Into<toml::Value>) -> Self {
+        let value = value.into();
+        Self {
+            id: ProposalId::new(),
+            setting,
+            name: setting.name(),
+            provider: None,
+            key: Vec::new(),
+            value_now: None,
+            shown_now: String::new(),
+            shown: value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_string),
+            value,
+            reason: String::new(),
+            can_save: false,
+            conversations_own: false,
+        }
+    }
+}
+
 /// What became of a proposal in front of a person.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -309,6 +417,9 @@ pub struct ProposalAnswered {
     /// What they wrote with a no, for the model to act on. It counts with
     /// [`ProposalAnswer::Declined`] alone.
     pub words: Option<String>,
+    /// Whether the front end adds the words to the turn itself. See
+    /// [`saying_next`](Self::saying_next).
+    pub words_go_next: bool,
 }
 
 impl ProposalAnswered {
@@ -319,6 +430,7 @@ impl ProposalAnswered {
             id,
             answer,
             words: None,
+            words_go_next: false,
         }
     }
 
@@ -329,6 +441,35 @@ impl ProposalAnswered {
         self.words = Some(words.into());
         self
     }
+
+    /// The same, for a front end that adds the words to the running turn as
+    /// the person's next message. A model acts on them there, and seldom
+    /// when it reads them in a tool's result.
+    ///
+    /// The tool's result leaves the words to that message. The asker gets
+    /// them back cleaned, in a [`SaidWithNo`], and before the call has its
+    /// result. So a turn begun with
+    /// [`TurnOptions::add_from`](crate::conversation::TurnOptions::add_from)
+    /// takes them in at its next pause.
+    #[must_use]
+    pub fn saying_next(self, words: impl Into<String>) -> Self {
+        Self {
+            words_go_next: true,
+            ..self.saying(words)
+        }
+    }
+}
+
+/// Sent to the asker: what the person wrote with their no, without the keys
+/// of any provider, to be the next message of the turn. It follows
+/// [`ProposalAnswered::saying_next`].
+#[acton_message]
+#[non_exhaustive]
+pub struct SaidWithNo {
+    /// The proposal they said no to.
+    pub id: ProposalId,
+    /// Their words.
+    pub words: String,
 }
 
 /// Sent to the asker when a proposal is no longer open: the turn that
@@ -554,6 +695,8 @@ pub struct SettingsTool {
     asker: Option<Asker>,
     may: Vec<Proposable>,
     words: Words,
+    how: Option<String>,
+    app: Option<String>,
     also: Vec<(String, String)>,
     check_asker_every: Duration,
 }
@@ -566,6 +709,8 @@ impl SettingsTool {
             asker: None,
             may: vec![Proposable::Effort, Proposable::Temperature],
             words: Words::default(),
+            how: None,
+            app: None,
             also: Vec::new(),
             check_asker_every: ASKER_CHECK,
         }
@@ -603,6 +748,22 @@ impl SettingsTool {
         words: impl Fn(&Unasked) -> String + Send + Sync + 'static,
     ) -> Self {
         self.words = Words(Arc::new(words));
+        self
+    }
+
+    /// What the model is told with the list about how a person changes a
+    /// setting in this front end, such as "The person changes one under
+    /// Settings." It reads this before anybody asks for a change, and
+    /// [`for_the_person`](Self::for_the_person) once somebody has.
+    pub fn how_to_change(mut self, words: impl Into<String>) -> Self {
+        self.how = Some(words.into());
+        self
+    }
+
+    /// What people call this application. A model that is asked about its
+    /// settings by that name then knows that this is the tool for them.
+    pub fn of_app(mut self, name: impl Into<String>) -> Self {
+        self.app = Some(name.into());
         self
     }
 
@@ -647,10 +808,13 @@ impl SettingsTool {
             asker: self.asker,
             may: may.clone(),
             local,
+            roster: Some(self.runtime.inner.roster.clone()),
+            shown: HashMap::new(),
             on: ConversationOn::provider(self.runtime.default_provider_name()),
             words: self.words,
+            how: self.how,
             also: self.also,
-            keys: self.runtime.secrets().await,
+            secrets: self.runtime.secret_source(),
             check_asker_every: self.check_asker_every,
             declined: Noes::default(),
             open: None,
@@ -658,15 +822,21 @@ impl SettingsTool {
             stopping: watch::Sender::new(()),
         };
         handlers(&mut builder);
+        builder.after_start(|actor| {
+            let me = actor.handle().clone();
+            Reply::pending(async move { me.send(LearnThinking).await })
+        });
         StartedSettingsTool {
             proposals: builder.start().await,
             may,
+            app: self.app,
         }
     }
 }
 
 /// An actor the library asks something: the one [`SettingsTool::asker`]
-/// names, or [`TurnOptions::add_from`](crate::conversation::TurnOptions::add_from).
+/// names, [`TurnOptions::add_from`](crate::conversation::TurnOptions::add_from),
+/// or [`OpenSession::with_instructions`](crate::session::sessions::OpenSession::with_instructions).
 /// An [`ActorHandle`], or a [`SupervisedChild`] for an actor that may be
 /// started again.
 #[derive(Debug, Clone)]
@@ -702,6 +872,61 @@ impl Asker {
             Reached::Chat => None,
         }
     }
+
+    /// Asks whoever runs now, and waits no longer than `limit`. A
+    /// supervised one that ends before it answers is asked again once its
+    /// supervisor has started it again, so ask only what may be asked
+    /// twice.
+    pub(crate) async fn ask<Q>(&self, question: Q, limit: Duration) -> Result<Q::Response, AskError>
+    where
+        Q: Request + Clone,
+    {
+        let asked = async {
+            match &self.0 {
+                Reached::Plain(asker) => asker.ask_with_timeout(question, limit).await,
+                Reached::Child(child) => ask_child(child.clone(), &question, limit).await,
+                Reached::Supervisor(child) => ask_child(child.clone(), &question, limit).await,
+                Reached::Chat => Err(AskError::Undeliverable),
+            }
+        };
+        tokio::time::timeout(limit, asked)
+            .await
+            .unwrap_or(Err(AskError::TimedOut { after: limit }))
+    }
+}
+
+/// Asks one incarnation after another until one answers, or its supervisor
+/// has given up.
+async fn ask_child<Q, R>(
+    mut child: SupervisedChild<R>,
+    question: &Q,
+    limit: Duration,
+) -> Result<Q::Response, AskError>
+where
+    Q: Request + Clone,
+    R: ActorRole,
+{
+    let mut from = RestartGeneration::FIRST;
+    loop {
+        let there = child
+            .wait_for(|status| {
+                (status.generation() >= from && status.handle().is_some())
+                    || status.state().is_terminal()
+            })
+            .await;
+        let Ok(there) = there else {
+            return Err(AskError::Undeliverable);
+        };
+        let Some(asker) = there.handle().filter(|_| !there.state().is_terminal()) else {
+            return Err(AskError::Undeliverable);
+        };
+        match asker.ask_with_timeout(question.clone(), limit).await {
+            Ok(answer) => return Ok(answer),
+            Err(late @ AskError::TimedOut { .. }) => return Err(late),
+            // It ended. The next one is asked, never the same one again.
+            Err(_) => from = there.generation().next(),
+        }
+    }
 }
 
 impl From<ActorHandle> for Asker {
@@ -734,6 +959,7 @@ pub struct StartedSettingsTool {
     proposals: ActorHandle,
     /// What the model may propose. Empty without an asker.
     may: Vec<Proposable>,
+    app: Option<String>,
 }
 
 impl StartedSettingsTool {
@@ -753,7 +979,7 @@ impl StartedSettingsTool {
     /// registers tools itself.
     #[must_use]
     pub fn definition(&self) -> ToolDefinition {
-        definition(&self.may)
+        definition(&self.may, self.app.as_deref())
     }
 
     /// What runs when the model calls the tool.
@@ -781,24 +1007,42 @@ impl StartedSettingsTool {
     }
 }
 
+/// Whether `tool` is the settings tool, offered so that a model can propose
+/// a change with it.
+pub(crate) fn may_propose_with(tool: &ToolDefinition) -> bool {
+    tool.name == SETTINGS_TOOL && tool.input_schema["properties"].get("propose").is_some()
+}
+
 /// The tool as the model is told about it. The settings it may propose
 /// are named one by one: a model asked to change one that is not named
 /// does not call the tool.
-fn definition(may: &[Proposable]) -> ToolDefinition {
-    let mut description = "Look up this application's own settings: the configuration file it \
-                           is running on, the provider, model, approval mode, sandbox and the \
-                           rest, each with where its value came from. Use it for any question \
-                           about the settings or the config file, instead of searching for \
-                           files: a config file in the workspace may not be the one in use."
-        .to_string();
-    if !may.is_empty() {
-        description.push_str(&format!(
-            " With `propose` it asks the person to change your {}. For any other setting they \
-             want changed, such as the sandbox or the approval mode, call it with `propose` \
-             too: it tells you what to tell them.",
-            either(may)
-        ));
-    }
+///
+/// A wish in a person's own words, such as for quicker answers, was met
+/// with a promise and no call until the text began with when to propose and
+/// the schema said what each setting does and takes. This wording was
+/// chosen by trying four with a live model: a change to it needs a new try.
+fn definition(may: &[Proposable], app: Option<&str>) -> ToolDefinition {
+    let whose = app.map_or_else(
+        || "this application's own settings".to_string(),
+        |app| format!("the settings of {app}, the application you run in"),
+    );
+    let look = format!(
+        "Look up {whose}: the config file in use, provider, model, approval mode, sandbox and \
+         the rest, each with where its value came from. Use it for any question \
+         about them instead of searching for files: a config file in the workspace may not be \
+         the one in use."
+    );
+    let description = if may.is_empty() {
+        look
+    } else {
+        format!(
+            "Call this with `propose` when the person wants you to work differently from now \
+             on, such as quicker or steadier. It asks them to change your {}. A promise in \
+             words changes nothing. Not for a wish about one task. For any other setting, such \
+             as the sandbox, call it with `propose` too: it tells you what to tell them. {look}",
+            one_of(may, |setting| setting.name().to_string())
+        )
+    };
     let mut properties = json!({});
     if !may.is_empty() {
         properties = json!({
@@ -806,8 +1050,8 @@ fn definition(may: &[Proposable]) -> ToolDefinition {
                 "type": "object",
                 "description": "Leave out to read. The person is asked and may say no.",
                 "properties": {
-                    "setting": {"type": "string", "description": "Its `name` in the list."},
-                    "value": {"type": "string"},
+                    "setting": {"type": "string", "description": meanings(may)},
+                    "value": {"type": "string", "description": values(may)},
                     "reason": {"type": "string", "description": "One short sentence."}
                 },
                 "required": ["setting", "value", "reason"]
@@ -829,14 +1073,29 @@ fn definition(may: &[Proposable]) -> ToolDefinition {
     }
 }
 
-/// The names of `may` as a sentence lists them: `a, b or c`.
-fn either(may: &[Proposable]) -> String {
-    let names: Vec<&str> = may.iter().map(|setting| setting.name()).collect();
-    match names.as_slice() {
+/// What `say` says of each of `may`, as a sentence lists them: `a, b or c`.
+fn one_of(may: &[Proposable], say: impl Fn(Proposable) -> String) -> String {
+    let said: Vec<String> = may.iter().copied().map(say).collect();
+    match said.as_slice() {
         [] => String::new(),
-        [one] => (*one).to_string(),
+        [one] => one.clone(),
         [first @ .., last] => format!("{} or {last}", first.join(", ")),
     }
+}
+
+/// What `value` may be for each of `may`, from what the settings take.
+fn values(may: &[Proposable]) -> String {
+    let takes: Vec<String> = may
+        .iter()
+        .map(|setting| format!("{}: {}.", setting.name(), setting.takes()))
+        .collect();
+    takes.join(" ")
+}
+
+/// What each of `may` is for, so that a wish finds its setting.
+fn meanings(may: &[Proposable]) -> String {
+    let meant: Vec<String> = may.iter().map(|setting| setting.meant()).collect();
+    format!("Its `name` in the list. {}", meant.join(" "))
 }
 
 #[derive(Debug)]
@@ -873,7 +1132,7 @@ impl ToolExecutorTrait for Executor {
                     )
                     .await
                     .map_err(|error| failed("the proposal could not be made", &error))?;
-                return Ok(json!({ "changed": outcome.changed, "answer": outcome.answer }));
+                return Ok(outcome.into_result());
             }
             let told = proposals
                 .ask_with_timeout(Read, READ_REPLY)
@@ -892,6 +1151,46 @@ impl ToolExecutorTrait for Executor {
     fn waits_for_person(&self, args: &Value) -> bool {
         proposal_in(args).is_some()
     }
+
+    fn person_said(&self, result: &Value) -> Option<PersonSaid> {
+        said_in(result)
+    }
+
+    /// The person's no, which a live model took for a failure more often as
+    /// JSON than as plain words. What else a result holds for the record is
+    /// not the model's to read.
+    fn in_words(&self, result: &Value) -> Option<String> {
+        let answer = result.get("answer")?.as_str()?;
+        if answer.starts_with(SAID_NO) {
+            return Some(answer.to_string());
+        }
+        result.get(ASKED)?;
+        Some(json!({ "changed": result.get("changed"), "answer": answer }).to_string())
+    }
+}
+
+/// What the person said to a proposal, from what the model was told of it.
+/// A no they gave a moment ago stands for a proposal they were not asked
+/// about again. `None` when nothing was put to them, or they agreed to what
+/// could not be done.
+fn said_in(result: &Value) -> Option<PersonSaid> {
+    let answer = result.get("answer")?.as_str()?;
+    if result.get("changed") == Some(&Value::Bool(true)) {
+        return Some(PersonSaid::Yes);
+    }
+    if [WITHDRAWN, NOBODY_TO_ASK].contains(&answer) {
+        return Some(PersonSaid::Nothing);
+    }
+    if [DECLINED_ALREADY, DECLINED_TWICE].contains(&answer) {
+        return Some(PersonSaid::No { words: None });
+    }
+    if result.get(ASKED) == Some(&Value::Bool(false)) {
+        return Some(PersonSaid::NotAsked);
+    }
+    let words = result.get(WORDS).and_then(Value::as_str);
+    answer.starts_with(SAID_NO).then(|| PersonSaid::No {
+        words: words.map(ToString::to_string),
+    })
 }
 
 /// The proposal a call carries, when it carries one: the setting, the
@@ -933,6 +1232,10 @@ impl Request for Propose {
 struct Proposed {
     changed: bool,
     answer: String,
+    /// False when the tool itself stopped the proposal.
+    asked: bool,
+    /// What the person wrote with their no.
+    words: Option<String>,
 }
 
 impl Proposed {
@@ -940,7 +1243,48 @@ impl Proposed {
         Self {
             changed: false,
             answer: answer.into(),
+            asked: true,
+            words: None,
         }
+    }
+
+    /// A rule of the tool's own stopped it, and the person never saw it.
+    fn stopped(why: impl Into<String>) -> Self {
+        Self {
+            asked: false,
+            ..Self::unchanged(why)
+        }
+    }
+
+    /// The person said no.
+    fn declined() -> Self {
+        Self::unchanged(format!("{DECLINED}{NO_MORE}"))
+    }
+
+    /// The person said no and wrote `words`. With `they_follow` the model
+    /// reads those in a message of theirs.
+    fn declined_with(words: String, they_follow: bool) -> Self {
+        let declined = if they_follow {
+            Self::unchanged(THEIR_REPLY_FOLLOWS)
+        } else {
+            Self::unchanged(format!("{DECLINED}{THEY_WROTE}{words}"))
+        };
+        Self {
+            words: Some(words),
+            ..declined
+        }
+    }
+
+    /// The tool's result.
+    fn into_result(self) -> Value {
+        let mut result = json!({ "changed": self.changed, "answer": self.answer });
+        if !self.asked {
+            result[ASKED] = Value::Bool(false);
+        }
+        if let Some(words) = self.words {
+            result[WORDS] = Value::String(words);
+        }
+        result
     }
 }
 
@@ -951,6 +1295,10 @@ struct Read;
 impl Request for Read {
     type Response = Told;
 }
+
+/// The actor is there, and can ask what the first provider's model does.
+#[acton_message]
+struct LearnThinking;
 
 /// The settings as the model reads them.
 #[acton_message]
@@ -1015,12 +1363,18 @@ struct SettingProposals {
     /// The providers a conversation may be moved to: those on this
     /// machine or the person's own network.
     local: HashSet<String>,
+    /// The providers that run, for what their servers say of their models.
+    roster: Option<RosterView>,
+    /// What the servers of local providers showed when asked for it alone,
+    /// and how often each was asked.
+    shown: HashMap<String, (u8, Option<ThinkingDefault>)>,
     /// The provider the conversation is on, and what it holds itself.
     on: ConversationOn,
     words: Words,
+    how: Option<String>,
     also: Vec<(String, String)>,
-    /// Taken out of what the person writes with a no.
-    keys: Secrets,
+    /// Asked for what the person's words are cleaned of, each time.
+    secrets: SecretSource,
     check_asker_every: Duration,
     /// What the person said no to since they last spoke.
     declined: Noes<Proposable>,
@@ -1133,6 +1487,12 @@ impl SettingProposals {
         if let Some(why) = self.declined.why_not(setting, &shown) {
             return Err(Unjudged::Say(why.to_string()));
         }
+        if setting == Proposable::Effort {
+            let now = value_now
+                .as_ref()
+                .and_then(|now| now.clone().try_into().ok());
+            self.check_effort(&value, now).map_err(Unjudged::Say)?;
+        }
         Ok(Judged {
             setting,
             name: setting.name(),
@@ -1152,6 +1512,69 @@ impl SettingProposals {
         })
     }
 
+    /// What the server of the conversation's provider says its model does
+    /// unasked.
+    fn thinking(&self) -> Option<ThinkingDefault> {
+        let name = &self.on.provider;
+        let told = self.roster.as_ref().and_then(|roster| roster.get(name));
+        told.and_then(|running| running.facts.thinking.clone())
+            .or_else(|| self.shown.get(name)?.1.clone())
+    }
+
+    /// Whether another effort would do what the model means by it. The
+    /// error is what the model is told.
+    fn check_effort(
+        &self,
+        value: &toml::Value,
+        now: Option<ReasoningEffort>,
+    ) -> Result<(), String> {
+        let running = self
+            .roster
+            .as_ref()
+            .and_then(|roster| roster.get(&self.on.provider));
+        let (Some(running), Ok(asked)) = (running, value.clone().try_into::<ReasoningEffort>())
+        else {
+            return Ok(());
+        };
+        let thinking = self.thinking();
+        let known = effort_proposal::Thinking {
+            levels: &running.facts.reasoning_efforts,
+            default: thinking.as_ref(),
+            now,
+        };
+        effort_proposal::check(asked, known).map_err(|unhelpful| {
+            let mut told = format!("{} Nothing changed.", unhelpful.why);
+            if unhelpful.least_already {
+                told.push_str(" No setting makes its thinking quicker.");
+                told.push_str(&self.other_models());
+            }
+            told
+        })
+    }
+
+    /// The providers the model could propose in place of a quicker setting.
+    /// How fast one is nobody has measured, and the sentence says so.
+    fn other_models(&self) -> String {
+        if !self.may.contains(&Proposable::Provider) {
+            return String::new();
+        }
+        let mut others: Vec<String> = self
+            .local
+            .iter()
+            .filter(|name| **name != self.on.provider)
+            .map(|name| format!("`{name}`"))
+            .collect();
+        if others.is_empty() {
+            return String::new();
+        }
+        others.sort();
+        format!(
+            " Another provider may answer sooner, but how fast they are is not known: {}. You \
+             can propose one as `default_provider`.",
+            others.join(", ")
+        )
+    }
+
     /// One setting as the model reads it: the conversation's own value
     /// where it holds one, since that is the one in force.
     fn told_of(&self, entry: &SettingEntry) -> Value {
@@ -1160,6 +1583,14 @@ impl SettingProposals {
         if let (Value::Object(map), Some((_, shown))) = (&mut told, own) {
             map.insert("value".to_string(), json!(shown));
             map.insert("from".to_string(), json!("this conversation"));
+        } else if entry.name == EFFORT_ROW && entry.value.is_none() {
+            let default = self.thinking().and_then(|thinking| thinking.unset);
+            if let (Value::Object(map), Some(unset)) = (&mut told, default) {
+                map.insert(
+                    "when_not_set".to_string(),
+                    json!(effort_proposal::told(unset)),
+                );
+            }
         }
         told
     }
@@ -1175,18 +1606,22 @@ impl SettingProposals {
                 .iter()
                 .map(|(name, value)| json!({ "name": name, "value": value })),
         );
-        let propose = if self.asker.is_some() && !self.may.is_empty() {
+        let mut propose = if self.asker.is_some() && !self.may.is_empty() {
             format!(
                 "You cannot change a setting. Call this tool with `propose` to ask the \
                  person for another {}. For anything else, tell them how to change it \
                  themselves.",
-                either(&self.may)
+                one_of(&self.may, |setting| setting.name().to_string())
             )
         } else {
             "You cannot change a setting, and nobody can be asked from here. Tell the person \
              how to change it themselves."
                 .to_string()
         };
+        if let Some(how) = &self.how {
+            propose.push(' ');
+            propose.push_str(how);
+        }
         json!({
             "config_file": match &list.file {
                 Some(file) => json!({
@@ -1196,9 +1631,16 @@ impl SettingProposals {
                              change is written to. Another config file in the workspace is \
                              not in use.",
                 }),
-                None => json!({
-                    "note": "There is no configuration file. Nothing is saved.",
-                }),
+                None => match &list.only_read {
+                    Some(file) => json!({
+                        "path": file.display().to_string(),
+                        "note": "The file these settings were read from. This program never \
+                                 writes to it. Nothing is saved.",
+                    }),
+                    None => json!({
+                        "note": "There is no configuration file. Nothing is saved.",
+                    }),
+                },
             },
             "settings": settings,
             "to_change": propose,
@@ -1262,6 +1704,31 @@ fn row(entry: &SettingEntry) -> Value {
 }
 
 type Proposals = ManagedActor<Started, SettingProposals>;
+
+/// How often a server that did not say what its model does unasked is asked
+/// for it: it may be loading the model, and may be one that never says.
+const THINKING_ASKED: u8 = 3;
+
+/// Asks the server of the conversation's provider what its model does
+/// unasked, when nothing is known of it. Nobody waits for the answer. Only
+/// a server on this machine or the person's own network is asked.
+fn learn_thinking(actor: &mut Proposals) -> Step {
+    let name = actor.model.on.provider.clone();
+    if !actor.model.local.contains(&name) || actor.model.thinking().is_some() {
+        return Reply::ready();
+    }
+    let roster = actor.model.roster.as_ref();
+    let Some(running) = roster.and_then(|roster| roster.get(&name)) else {
+        return Reply::ready();
+    };
+    let asked = &mut actor.model.shown.entry(name.clone()).or_default().0;
+    if *asked == THINKING_ASKED {
+        return Reply::ready();
+    }
+    *asked += 1;
+    let ask = envelope_to(actor, &running.handle);
+    Reply::pending(async move { ask.send(AskThinking { name }).await })
+}
 
 /// What a handler has left to send once the actor's state is settled.
 type Step = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -1327,7 +1794,7 @@ fn handlers(builder: &mut ManagedActor<Idle, SettingProposals>) {
             None
         };
         let (Some(keeper), None) = (actor.model.keeper.clone(), &refusal) else {
-            let answer = Proposed::unchanged(refusal.unwrap_or_else(|| NOBODY_TO_ASK.to_string()));
+            let answer = Proposed::stopped(refusal.unwrap_or_else(|| NOBODY_TO_ASK.to_string()));
             return Reply::pending(async move {
                 taken_down.await;
                 reply.send(answer).await;
@@ -1390,22 +1857,43 @@ fn handlers(builder: &mut ManagedActor<Idle, SettingProposals>) {
             // Withdrawn, answered before, or never asked: nothing changes.
             return Reply::ready();
         };
-        let Stage::Asking(judged, _) = open.stage.clone() else {
+        let Stage::Asking(judged, asker) = open.stage.clone() else {
             return Reply::ready();
         };
         match answered.answer {
             ProposalAnswer::Declined => {
-                actor
-                    .model
-                    .declined
-                    .add(judged.setting, judged.shown.clone());
-                let words = answered.words.as_deref();
-                let words = words.and_then(|words| said(words, &actor.model.keys));
-                let answer = match words {
-                    Some(words) => format!("{DECLINED} They wrote: {words}"),
-                    None => DECLINED.to_string(),
+                let words = answered.words.filter(|words| !words.trim().is_empty());
+                let closes = words.as_ref().map_or(Closes::Yes, |_| Closes::No);
+                let declined = &mut actor.model.declined;
+                declined.add(judged.setting, judged.shown.clone(), closes);
+                let Some(words) = words else {
+                    return close(actor, Proposed::declined());
                 };
-                close(actor, Proposed::unchanged(answer))
+                let next = answered.words_go_next.then(|| envelope_to(actor, &asker));
+                let Some(open) = actor.model.open.take() else {
+                    return Reply::ready();
+                };
+                // Sign-in tokens are read from the disk, and the next
+                // proposal does not wait for that. This one is closed
+                // already. The stop waits until the call is answered.
+                let secrets = actor.model.secrets.clone();
+                actor.handle().tracker().spawn(async move {
+                    let Some(words) = said(&words, &secrets.now().await) else {
+                        open.reply.send(Proposed::declined()).await;
+                        return;
+                    };
+                    let mut they_follow = false;
+                    if let Some(next) = next {
+                        let id = open.id.clone();
+                        let words = words.clone();
+                        // Ahead of the result, so that the turn finds it. One
+                        // the asker can't take stays in the result.
+                        they_follow = next.try_send(SaidWithNo { id, words }).await.is_ok();
+                    }
+                    let declined = Proposed::declined_with(words, they_follow);
+                    open.reply.send(declined).await;
+                });
+                Reply::ready()
             }
             ProposalAnswer::Withdrawn => close(actor, Proposed::unchanged(WITHDRAWN)),
             ProposalAnswer::Done { saved } => {
@@ -1540,11 +2028,18 @@ fn handlers(builder: &mut ManagedActor<Idle, SettingProposals>) {
             taken_down.await;
         })
     });
-    builder.mutate_on_sync::<PersonSpoke>(|actor, _| {
+    builder.mutate_on::<PersonSpoke>(|actor, _| {
         actor.model.declined.clear();
+        learn_thinking(actor)
     });
-    builder.mutate_on_sync::<ConversationOn>(|actor, ctx| {
+    builder.mutate_on::<ConversationOn>(|actor, ctx| {
         actor.model.on = ctx.message().clone();
+        learn_thinking(actor)
+    });
+    builder.mutate_on::<LearnThinking>(|actor, _| learn_thinking(actor));
+    builder.mutate_on_sync::<ThinkingLearned>(|actor, ctx| {
+        let ThinkingLearned { name, thinking } = ctx.message().clone();
+        actor.model.shown.entry(name).or_default().1 = thinking;
     });
 
     builder.before_stop(|actor| {
@@ -1588,6 +2083,8 @@ fn agreed(judged: &Judged, saved: bool) -> Proposed {
     };
     Proposed {
         changed: true,
+        asked: true,
+        words: None,
         answer: format!(
             "The person agreed. The {} is now {} (it was {}), {kept}. It counts from their \
              next message.",
@@ -1606,15 +2103,15 @@ fn listed(actor: &mut Proposals, list: &SettingsList) -> Step {
         Stage::Judging => {
             let judged = match actor.model.judge(list, &open.named, &open.value) {
                 Ok(judged) => judged,
-                Err(Unjudged::Say(why)) => return close(actor, Proposed::unchanged(why)),
+                Err(Unjudged::Say(why)) => return close(actor, Proposed::stopped(why)),
                 Err(Unjudged::ThePersons(key)) => {
                     let why = actor.model.for_the_person(&open.named, &open.value, key);
-                    return close(actor, Proposed::unchanged(why));
+                    return close(actor, Proposed::stopped(why));
                 }
             };
             let reason = match reason_in_full(&open.reason) {
                 Ok(reason) => reason,
-                Err(why) => return close(actor, Proposed::unchanged(why)),
+                Err(why) => return close(actor, Proposed::stopped(why)),
             };
             let Some(asker) = actor.model.asker.as_ref().and_then(Asker::current) else {
                 return close(actor, Proposed::unchanged(NOBODY_TO_ASK));
@@ -1828,7 +2325,10 @@ mod tests {
 
         // The refusal was not the person's no, so this one is put to them.
         let long = "x".repeat(REASON_MAX_CHARS);
-        assert_eq!(propose(&long).await.unwrap()["answer"], DECLINED);
+        assert_eq!(
+            propose(&long).await.unwrap()["answer"],
+            Proposed::declined().answer
+        );
         assert_eq!(hears.recv().await.unwrap(), long);
 
         tool.stop().await;
@@ -1888,7 +2388,10 @@ mod tests {
         reply
             .send(ProposalAnswered::new(question.id, ProposalAnswer::Declined))
             .await;
-        assert_eq!(second.await.unwrap().unwrap()["answer"], DECLINED);
+        assert_eq!(
+            second.await.unwrap().unwrap()["answer"],
+            Proposed::declined().answer
+        );
 
         tool.stop().await;
         supervisor.stop().await.unwrap();

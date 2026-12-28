@@ -269,11 +269,7 @@ pub fn limits_from_anthropic_model(body: &Value) -> Option<ModelLimits> {
 /// read: the server may have loaded the model with a fraction of it.
 #[must_use]
 pub fn limits_from_model_list(body: &Value, model: &str) -> Option<ModelLimits> {
-    let entry = body["data"]
-        .as_array()
-        .or_else(|| body.as_array())?
-        .iter()
-        .find(|entry| entry["id"].as_str() == Some(model))?;
+    let entry = listed(body, model)?;
 
     let context = [
         "max_model_len",
@@ -293,6 +289,15 @@ pub fn limits_from_model_list(body: &Value, model: &str) -> Option<ModelLimits> 
         input_tokens: None,
         output_tokens: output,
     })
+}
+
+/// The entry for `model` in a `GET /models` reply.
+pub(crate) fn listed<'a>(body: &'a Value, model: &str) -> Option<&'a Value> {
+    body["data"]
+        .as_array()
+        .or_else(|| body.as_array())?
+        .iter()
+        .find(|entry| entry["id"].as_str() == Some(model))
 }
 
 /// Reads llama.cpp's `GET /props` reply.

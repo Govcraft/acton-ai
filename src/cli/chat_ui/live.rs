@@ -8,26 +8,31 @@
 //! [`Screen`](super::screen::Screen) the actor holds; the handlers here
 //! only pass the message in and carry out what it asks for.
 //!
-//! The loop that runs turns stays outside the actor, as the boundary
-//! between the chat and the conversation. It hears from the screen over a
-//! channel: a message to send, a request to stop the turn, a request to
-//! leave.
+//! The chat itself is the library's [`ChatSession`]. What it shows of the
+//! chat reaches the screen by way of [`telling`], and what the person enters
+//! goes to it by way of [`outbox`]. The loop here only does the commands of
+//! the chat's own, such as `/case`, when the session says it is their turn.
+//!
+//! [`ChatSession`]: crate::session::chat::ChatSession
 
-use std::collections::HashMap;
+mod outbox;
+mod telling;
+
+use std::collections::{HashMap, VecDeque};
 use std::io::{Stdout, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use acton_reactive::prelude::*;
-use crossterm::event::{Event, EventStream};
-use futures::StreamExt as _;
+use crossterm::event::{Event, KeyModifiers};
 use tokio::sync::{mpsc, watch};
 
 use crate::again::{
     AgainErrorKind, PlanTurn, RunPlan, RunsAgain, RunsConfig, RunsFinished, RunsStarted, StartRuns,
     StopRuns, MOST_RUNS,
 };
-use crate::approval::desk::{Answered, Question};
+use crate::approval::desk::Guard;
+use crate::approval::make_safe;
 use crate::attention::{
     Attention, Happened, Happening, Notice, Presence, Standing, StandingChanged, WorkEnd,
 };
@@ -36,95 +41,125 @@ use crate::case::{
     size, CaseError, CaseErrorKind, Cases, CasesConfig, CasesError, CasesErrorKind, EarlierCalls,
     Expect, KeepCheck, KeepWritten, Proposal, ProposeCheck, SkipCheck,
 };
-use crate::cli::chat_changes::ChatChanges;
 use crate::cli::chat_records::ChatRecords;
 use crate::cli::commands::eval::case::{notes, replaced};
 use crate::cli::error::CliError;
-use crate::cli::setup;
+use crate::cli::stopping::{chat_is_ended, CHAT_SAVES_WITHIN};
 use crate::cli::turn_shelf;
-use crate::conversation::{Added, AnythingToAdd, Conversation, StreamToken, DEFAULT_SYSTEM_PROMPT};
+use crate::conversation::{Conversation, DEFAULT_SYSTEM_PROMPT};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::memory::{
-    claims_a_change_it_did_not_make, note, note::Noted, ContextWindow, MEMORY_UNCHANGED_NOTE,
+    note,
+    note::{BrokeOff, Noted},
 };
 use crate::mention::{
     FilesFound, FindFiles, Looking, PasteRead, ProjectFiles, ReadPaste, StopFinding,
 };
 use crate::messages::{
-    Content, LLMStreamEnd, LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message,
-    PlanUpdated, TurnLifecycle,
+    Image, LLMStreamEnd, LLMStreamStart, LLMStreamToolResult, Message, PlanUpdated, TurnLifecycle,
 };
-use crate::record::{StoredRecord, TurnEnding, TurnReceipt, WhichTurn};
+use crate::record::{StoredRecord, WhichTurn};
 use crate::remedy::Remedy;
-use crate::session::row::LastExchange;
-use crate::session::turn::Saved;
-use crate::shell::{
-    self, CommandEnded, CommandPrinted, CommandStarted, Ending, OutputShown, RunCommand, Shell,
-    ShellOptions, StopCommand,
+use crate::session::asked::{AnswerCall, AnswerSetting, ChatGuarded, GuardChat};
+use crate::session::back::{GoBack, NotBack, Places, PlacesFound, WentBack, WhereTo};
+use crate::session::broke_off::Unfinished;
+use crate::session::chat::{
+    Clear, Hold, Pause, Resume, SendNext, Stop, TakeBack, TryAgain, CLOSE_LIMIT,
 };
-use crate::types::{CheckId, MessageId, TurnId};
+use crate::session::errand::{ErrandOver, YourTurn};
+use crate::session::row::{LastExchange, Row, RowId};
+use crate::session::sessions::{Session, Sessions};
+use crate::session::view::View;
+use crate::shell::{self, CommandEnded, CommandPrinted, CommandStarted, Ending, OutputShown};
+use crate::skills::{SkillsChanged, StartedSkill};
+use crate::types::{CheckId, TurnId};
 
 use super::again::{Ear, Report};
 use super::ansi::line_of;
 use super::calling::{Calling, KEEP_TITLE, RESTORE_TITLE};
+use super::chats::{
+    Agree, Agreed, AgreedTo, AnotherReady, ChatsFound, LetGoOfAnother, ListThem, OpenAnother,
+    OtherChats, OthersTyped, ReadOthers,
+};
+use super::clipboard::{Clipboard, CopiedRead, NoPicture, ReadCopied};
+use super::keyboard::{read_terminal, Wanted};
 use super::painter::Painter;
-use super::receipt::{Brief, Plans, Receipt, Spends};
-use super::screen::{Effect, Ended, Facts, Screen, FILES_SHOWN, TICK};
+use super::receipt::{Plans, Spends};
+use super::screen::{
+    Effect, Ended, Facts, ForChats, Happened as InChat, Latest, Screen, FILES_SHOWN, TICK,
+};
 use super::settings_view::{self, Ask, Offer};
+use super::skills::Skills;
 use super::text::{Line, Tone};
 use super::{
-    agents_md::{AgentsDesk, FileQuestion, Said, NOT_USED, NO_FILES},
-    flush_new_messages, pictures, question, saved_so_far, slash, tell_memory_news, PersistCtx,
-    RunOptions, Sent, SettingsDesk, Turn,
+    agents_md::{FileQuestion, Said, NOT_USED, NO_FILES},
+    question, slash, Left, RunOptions, SettingsDesk,
 };
 use crate::cli::settings::keeper::{
-    Confirm, FileNews, Look, Outcome, PersonSpoke, SettingChanged, SettingQuestion, Staffed,
-    Withdraw,
+    AttachChat, Confirm, FileNews, Look, Outcome, SettingChanged, Withdraw,
 };
 use crate::cli::settings::Sheet;
 use crate::cli::typed::ChatTyped;
 use crate::clock::EventTime;
 use crate::config::ConfigFileInvalid;
 use crate::facade::{ListProviderModels, ProviderModels};
+use outbox::{Entered, Outbox};
+use telling::{tell, Sources};
 
 /// How many signals from the screen the loop may have unread. One message
 /// is out at a time, so this only bounds repeated presses of a key.
 const SIGNALS: usize = 32;
 
-/// How long a stopped turn is given to wind down before its record is
-/// taken. Stopping is nearly always immediate; this bounds the rest.
-const STOPPED_TURN_WAIT: Duration = Duration::from_secs(2);
-
 /// How long planning the runs of `/again` may take. It copies the files
 /// once, and a large repository takes its time.
 const PLANNING: Duration = Duration::from_secs(600);
 
-/// What the screen asks of the loop.
+/// What the screen tells the loop.
 #[derive(Debug)]
 enum Signal {
-    /// A message for the model, or a command.
-    Submit(String),
-    /// Stop the turn in progress.
+    /// It is the turn of this command of the chat's own.
+    Errand { row: RowId, text: Arc<str> },
+    /// Stop the command of the chat's own that is at work.
     Interrupt,
     /// Leave the chat.
     Quit,
+    /// The conversation went back, and the chat has to be opened again.
+    WentBack(Box<WentBack>),
 }
 
 /// The screen: the terminal's one owner.
 #[acton_actor(no_default)]
 struct LiveScreen {
     screen: Screen,
+    /// The chat that is open.
+    chat: Option<Session>,
+    /// Who takes what the person enters to it.
+    outbox: Option<ActorHandle>,
+    /// How the chat stands, as far as it is not drawn: it waits for the end
+    /// of what a command prints.
+    to_see: VecDeque<Latest>,
+    /// The newest turn of the chat as far as it is drawn.
+    drawn_to: Option<TurnId>,
+    /// What the engine said of a turn that is not drawn yet. It does not
+    /// come by way of the chat, and can be here first.
+    early: Vec<FromEngine>,
+    /// What a command of the person's own printed that is not drawn: the
+    /// chat has not come to it.
+    to_show: VecDeque<FromShell>,
+    /// Whether what waits in the chat is kept there, while `/settings` has
+    /// the input box.
+    kept_back: bool,
     painter: Painter<Stdout>,
     /// Where signals for the loop go.
     signals: Option<mpsc::Sender<Signal>>,
+    /// Told when the terminal can no longer be read.
+    lost: watch::Sender<bool>,
     /// Who adds what the person sends to the session's file, when it has
     /// one.
     writer: Option<ChatTyped>,
     /// What was sent that it has not been told yet.
     typed: Vec<String>,
-    /// Who is waiting for the answer to each question on screen.
-    asked: HashMap<u64, OutboundEnvelope>,
     /// Closes when the chat is over, which ends the tasks that watch for
     /// keys and for abandoned calls.
     closed: Option<watch::Receiver<()>>,
@@ -137,23 +172,44 @@ struct LiveScreen {
     /// The setting `/settings NAME` asked to see, until the keeper has
     /// sent the sheet it is found in.
     opening: Option<String>,
+    /// What there is for the chat that is not sent yet, and what the person
+    /// entered.
+    for_chat: Vec<ForChat>,
+    entered: Vec<Entered>,
     /// What the screen has for the settings keeper that is not sent yet.
     to_ask: Vec<Ask>,
+    /// Where the person wants the chat to go back to, until it was asked.
+    to_go_back: Option<GoBack>,
+    /// Who finds and opens the other chats, and what there is for them that
+    /// is not sent yet.
+    others: Option<ActorHandle>,
+    for_others: Vec<ForChats>,
+    /// A search that wants the messages of the other chats.
+    to_search: Option<u64>,
     /// The providers whose services are to be asked for their models.
     to_list: Vec<String>,
     /// Who lists the project's files for `@`.
     files: Option<ActorHandle>,
-    /// Messages that wait for a pause of the turn, as they will go in, with
-    /// what is to be said of their pictures once they have.
-    read_ahead: HashMap<MessageId, (Content, Vec<Line>)>,
     /// What the screen has for them that is not sent yet. Only the newest
     /// question matters.
     to_find: Option<Looking>,
     /// Pastes to ask it about.
     to_read: Vec<ReadPaste>,
-    /// Where the loop waits for the end of the person's running command.
-    command_over: Option<mpsc::Sender<CommandEnded>>,
-    /// Where the loop waits to hear about each instruction file on screen.
+    /// Who reads the clipboard, and whether it is to be read now.
+    clipboard: Option<ActorHandle>,
+    /// Has the task that reads the terminal ask it for the picture.
+    terminal: Option<mpsc::UnboundedSender<Wanted>>,
+    /// Whether it was asked in this chat. An answer may then come at any
+    /// time, and only the task that reads the terminal can throw away what
+    /// was typed without cutting it.
+    asked_terminal: bool,
+    /// How often that task was told to throw away what was typed.
+    fresh_count: u64,
+    /// The last time it was, until it says that it did. Keys that come
+    /// before that answer nothing.
+    not_fresh: Option<u64>,
+    to_paste: bool,
+    /// Where somebody waits to hear about each instruction file on screen.
     about_files: HashMap<u64, mpsc::Sender<Said>>,
     /// How many instruction files were asked about.
     files_asked: u64,
@@ -164,15 +220,161 @@ struct LiveScreen {
     happened: Vec<Happened>,
 }
 
+/// What the shell says of a command of the person's own.
+#[derive(Clone, Debug)]
+enum FromShell {
+    Started(CommandStarted),
+    Printed(CommandPrinted),
+    Ended(CommandEnded),
+}
+
+/// What the engine says of a turn besides what the chat shows.
+#[derive(Clone, Debug)]
+enum FromEngine {
+    RoundStarted,
+    RoundEnded { sent: u64, written: u64 },
+    Lifecycle(TurnLifecycle),
+    ToolResult(LLMStreamToolResult),
+}
+
+/// The turn that runs, or ran last.
+fn newest(view: &View) -> Option<&TurnId> {
+    let running = view.turn.as_ref().map(|turn| &turn.turn);
+    running.or_else(|| view.last_turn.as_ref().map(|last| &last.turn))
+}
+
 impl LiveScreen {
-    /// The running turn has these messages now.
-    fn went_in(&mut self, ids: &[MessageId]) {
-        self.screen.went_in(ids);
-        for id in ids {
-            if let Some((_, said)) = self.read_ahead.remove(id) {
-                self.screen.say(said);
+    /// Draws what the engine says, once the turn it is about is drawn.
+    fn engine_says(&mut self, said: FromEngine) {
+        // The chat shows a turn before it asks the model anything.
+        let ahead = self.chat.as_ref().is_some_and(|chat| {
+            let view = chat.view();
+            newest(&view).is_some_and(|turn| self.drawn_to.as_ref() != Some(turn))
+        });
+        self.early.push(said);
+        if !ahead && self.hear_the_engine() {
+            self.settle();
+        }
+    }
+
+    /// Returns whether the screen changed.
+    fn hear_the_engine(&mut self) -> bool {
+        let now = self.clock.now();
+        let mut changed = false;
+        for said in std::mem::take(&mut self.early) {
+            match said {
+                FromEngine::RoundStarted => self.screen.round_began(now),
+                FromEngine::RoundEnded { sent, written } => self.screen.round_ended(sent, written),
+                FromEngine::Lifecycle(event) => {
+                    changed |= self.screen.lifecycle(&event, now);
+                    continue;
+                }
+                FromEngine::ToolResult(result) => self.screen.helper_finished(&result, now),
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    /// Draws the chat and what commands print, each in its place. The two
+    /// come from different actors.
+    fn catch_up(&mut self, now: Instant) {
+        loop {
+            while self.screen.takes_output() {
+                let Some(said) = self.to_show.pop_front() else {
+                    break;
+                };
+                self.show(said, now);
+            }
+            let Some(mut latest) = self.to_see.pop_front() else {
+                return;
+            };
+            let mut did = Vec::new();
+            let all = self.screen.seen(&mut latest, now, &mut did);
+            for one in did {
+                self.did(one);
+            }
+            if !all {
+                self.to_see.push_front(latest);
+                if self.to_show.is_empty() {
+                    return;
+                }
+                continue;
+            }
+            let newest = newest(&latest.view);
+            if self.drawn_to.as_ref() != newest {
+                self.drawn_to = newest.cloned();
+                self.hear_the_engine();
             }
         }
+    }
+
+    fn show(&mut self, said: FromShell, now: Instant) {
+        match said {
+            FromShell::Started(started) => self.screen.command_began(&started.command, now),
+            FromShell::Printed(printed) => {
+                let lines = printed.lines.into_iter();
+                let lines = lines.map(|line| line_of(line, Tone::Plain)).collect();
+                let partial = printed.partial.map(|line| line_of(line, Tone::Plain));
+                self.screen.command_printed(lines, partial);
+            }
+            FromShell::Ended(ended) => {
+                self.screen.output_ended(&ended.ending, ended.shared, now);
+                self.happened
+                    .push(Happened::WorkEnded(how_it_ended(&ended.ending)));
+                let done = ended.ending == Ending::Exited(Some(0));
+                if done && shell::changes_only_its_own_shell(&ended.command) {
+                    self.screen.say(vec![Line::dim(
+                        "  Each command starts in the chat's working directory, so this does \
+                         not carry over to the next one. Put what follows on the same line, as \
+                         in !cd docs && ls.",
+                    )]);
+                }
+            }
+        }
+    }
+
+    /// Throws away what is still unread in the terminal: it was typed before
+    /// the question that is up now, and may not answer it.
+    fn throw_away_typed(&mut self) {
+        match &self.terminal {
+            Some(reader) if self.asked_terminal => {
+                self.fresh_count += 1;
+                self.not_fresh = Some(self.fresh_count);
+                // It is gone only when the chat is over.
+                let _ = reader.send(Wanted::Fresh(self.fresh_count));
+            }
+            _ => question::discard_terminal_input(),
+        }
+    }
+
+    /// Tells those who are not looking at the screen what happened.
+    fn did(&mut self, did: InChat) {
+        let happened = match did {
+            InChat::TurnBegan | InChat::CommandBegan => Happened::WorkBegan,
+            InChat::TurnEnded(ended) => Happened::WorkEnded(match ended {
+                Ended::Completed => WorkEnd::Finished,
+                Ended::Failed => WorkEnd::Failed,
+                Ended::Stopped => WorkEnd::Stopped,
+            }),
+            InChat::Asked(ticket) => {
+                // Only a key pressed after the question is up can answer
+                // it: what is still unread in the terminal was typed before.
+                self.throw_away_typed();
+                Happened::Asked(ticket)
+            }
+            InChat::ErrandBegan { row, text } => {
+                return self.signal(Signal::Errand { row, text });
+            }
+            // Work of the chat's own, such as the runs of `/again`, says
+            // that it began and not that it ended.
+            InChat::ErrandOver(stopped) => Happened::WorkEnded(if stopped {
+                WorkEnd::Stopped
+            } else {
+                WorkEnd::Finished
+            }),
+        };
+        self.happened.push(happened);
     }
 }
 
@@ -180,22 +382,39 @@ impl Default for LiveScreen {
     fn default() -> Self {
         Self {
             screen: Screen::new(80, 24, Facts::default(), Vec::new()),
+            chat: None,
+            outbox: None,
+            to_see: VecDeque::new(),
+            drawn_to: None,
+            early: Vec::new(),
+            to_show: VecDeque::new(),
+            kept_back: false,
             painter: Painter::new(std::io::stdout(), (80, 24), 24, false),
             signals: None,
+            lost: watch::Sender::new(false),
             writer: None,
             typed: Vec::new(),
-            asked: HashMap::new(),
             closed: None,
             clock: Arc::new(SystemClock),
             settings: None,
             opening: None,
+            for_chat: Vec::new(),
+            entered: Vec::new(),
             to_ask: Vec::new(),
+            to_go_back: None,
+            others: None,
+            for_others: Vec::new(),
+            to_search: None,
             to_list: Vec::new(),
             files: None,
-            read_ahead: HashMap::new(),
             to_find: None,
             to_read: Vec::new(),
-            command_over: None,
+            clipboard: None,
+            terminal: None,
+            asked_terminal: false,
+            fresh_count: 0,
+            not_fresh: None,
+            to_paste: false,
             about_files: HashMap::new(),
             files_asked: 0,
             calling: None,
@@ -204,20 +423,46 @@ impl Default for LiveScreen {
     }
 }
 
+/// What the person does in the chat, other than write to it.
+#[derive(Clone, Debug)]
+enum ForChat {
+    Stop(RowId),
+    TakeBack(RowId),
+    SendNext,
+    Hold,
+    Pause,
+    Resume,
+    Answer(AnswerCall),
+    AnswerSetting(AnswerSetting),
+    Guard(Guard),
+}
+
 /// What a change to the screen leaves to be sent.
 #[derive(Default)]
 struct Mail {
-    /// Answers to approval questions, each for whoever asked.
-    answers: Vec<(OutboundEnvelope, Answered)>,
+    /// What the person does in the chat, in order.
+    chat: Option<(Session, Vec<ForChat>)>,
+    /// This actor, for what the chat answers to that.
+    own: Option<ActorHandle>,
+    /// What they entered.
+    entered: Option<(ActorHandle, Vec<Entered>)>,
     /// What to ask the settings keeper, and the envelope its answer comes
     /// back to this actor in.
     asks: Vec<(OutboundEnvelope, Ask)>,
+    /// Where to go back to, for the chat, and this actor for its answer.
+    going_back: Option<(Session, ActorHandle, GoBack)>,
+    /// What to ask whoever has the other chats, in the same way.
+    others: Option<(OutboundEnvelope, Vec<ForChats>)>,
+    /// A search to ask them for their messages for, in the same way.
+    search: Option<(OutboundEnvelope, ReadOthers)>,
     /// Which providers' models to ask the registry for, in the same way.
     lists: Vec<(OutboundEnvelope, ListProviderModels)>,
     /// What to ask whoever lists the project's files.
     find: Option<(ActorHandle, Looking)>,
     /// Pastes to ask it about, and the envelope its answers come back in.
     pastes: Option<(OutboundEnvelope, Vec<ReadPaste>)>,
+    /// Whom to ask for the picture on the clipboard, in the same way.
+    clipboard: Option<OutboundEnvelope>,
     /// What the person sent, for the actor that keeps it.
     typed: Option<(ChatTyped, Vec<String>)>,
     /// What happened, for the actor that decides when to call the person
@@ -229,8 +474,62 @@ impl Mail {
     /// Sends everything. The keeper's answers arrive as messages of their
     /// own: the screen does not wait for them here.
     async fn send(self) {
-        for (asker, answered) in self.answers {
-            asker.send(answered).await;
+        if let Some((chat, all)) = self.chat {
+            // It waits while the chat's actor starts again.
+            if let Some(chat) = chat.running().await {
+                for one in all {
+                    match one {
+                        ForChat::Stop(row) => chat.send(Stop { row }).await,
+                        ForChat::TakeBack(row) => chat.send(TakeBack { row }).await,
+                        ForChat::SendNext => chat.send(SendNext).await,
+                        ForChat::Hold => chat.send(Hold).await,
+                        ForChat::Pause => chat.send(Pause).await,
+                        ForChat::Resume => chat.send(Resume).await,
+                        ForChat::Answer(answer) => chat.send(answer).await,
+                        // Whether it is so comes back as a message.
+                        ForChat::Guard(guard) => {
+                            if let Some(own) = &self.own {
+                                let chat = own.create_envelope(Some(chat.reply_address()));
+                                chat.send(GuardChat(guard)).await;
+                            }
+                        }
+                        ForChat::AnswerSetting(answer) => chat.send(answer).await,
+                    }
+                }
+            }
+        }
+        if let Some((chat, own, back)) = self.going_back {
+            // Its answer comes as a message: files can be on a slow disk.
+            match chat.running().await {
+                Some(chat) => {
+                    let chat = own.create_envelope(Some(chat.reply_address()));
+                    chat.send(back).await;
+                }
+                None => {
+                    let result = Err(NotBack::Closing);
+                    own.send(WentBack { result }).await;
+                }
+            }
+        }
+        if let Some((others, all)) = self.others {
+            for one in all {
+                match one {
+                    ForChats::List(asked) => others.send(ListThem { asked }).await,
+                    ForChats::Open(asked, which) => {
+                        others.send(OpenAnother { asked, which }).await;
+                    }
+                    ForChats::Go(asked) => others.send(Agree { asked }).await,
+                    ForChats::LetGo => others.send(LetGoOfAnother).await,
+                }
+            }
+        }
+        if let Some((others, search)) = self.search {
+            others.send(search).await;
+        }
+        if let Some((outbox, all)) = self.entered {
+            for one in all {
+                outbox.send(one).await;
+            }
         }
         if let Some((writer, typed)) = self.typed {
             for text in typed {
@@ -259,6 +558,9 @@ impl Mail {
                 files.send(paste).await;
             }
         }
+        if let Some(clipboard) = self.clipboard {
+            clipboard.send(ReadCopied).await;
+        }
         for (keeper, ask) in self.asks {
             match ask {
                 Ask::Look { .. } => keeper.send(Look).await,
@@ -277,17 +579,38 @@ impl Mail {
 
 impl LiveScreen {
     /// Carries out what the last change asked for and brings the terminal
-    /// up to date. Returns the answers to send, which the handler awaits.
-    /// What there is to ask the settings keeper is kept for [`mail`].
+    /// up to date. What there is to send is kept for [`mail`].
     ///
     /// [`mail`]: Self::mail
-    fn settle(&mut self) -> Vec<(OutboundEnvelope, Answered)> {
-        let mut answers = Vec::new();
+    fn settle(&mut self) {
+        // The pictures of what is submitted after them.
+        let mut copied = Vec::new();
         for effect in self.screen.take_effects() {
             match effect {
                 Effect::Print { line, hang } => self.painter.print(&line, hang),
-                Effect::Submit(text) => self.signal(Signal::Submit(text)),
-                Effect::Interrupt => self.signal(Signal::Interrupt),
+                Effect::Attach(pictures) => copied = pictures,
+                Effect::Submit(text) => {
+                    let copied = std::mem::take(&mut copied);
+                    self.entered.push(Self::entered(text, copied));
+                }
+                Effect::ReadCopied => self.to_paste = true,
+                Effect::AskTerminal => {
+                    let asked = self.terminal.as_ref();
+                    let asked = asked.map(|asks| asks.send(Wanted::Picture));
+                    self.asked_terminal = matches!(asked, Some(Ok(())));
+                    if !self.asked_terminal {
+                        let now = self.clock.now();
+                        self.screen.copied_read(&Err(NoPicture::NoClipboard), now);
+                    }
+                }
+                Effect::TakeBack(row) => self.for_chat.push(ForChat::TakeBack(row)),
+                Effect::SendNext => self.for_chat.push(ForChat::SendNext),
+                // Ahead of the `Resume` that ends the wait for the panel.
+                Effect::Hold => self.for_chat.push(ForChat::Hold),
+                Effect::Interrupt => match self.screen.stoppable().cloned() {
+                    Some(row) => self.for_chat.push(ForChat::Stop(row)),
+                    None => self.signal(Signal::Interrupt),
+                },
                 Effect::Quit => self.signal(Signal::Quit),
                 Effect::Remember(text) => self.typed.push(text),
                 Effect::Answer {
@@ -296,11 +619,24 @@ impl LiveScreen {
                     words,
                 } => {
                     self.happened.push(Happened::Answered(ticket));
-                    if let Some(asker) = self.asked.remove(&ticket) {
-                        let mut answered = Answered::new(ticket, answer);
-                        answered.words = words;
-                        answers.push((asker, answered));
+                    let mut answer = AnswerCall::new(ticket, answer);
+                    if let Some(words) = words {
+                        answer = answer.saying(words);
                     }
+                    self.for_chat.push(ForChat::Answer(answer));
+                }
+                Effect::AnswerSetting {
+                    ticket,
+                    id,
+                    answer,
+                    words,
+                } => {
+                    self.happened.push(Happened::Answered(ticket));
+                    let mut answer = AnswerSetting::new(id, question::setting_answer(answer));
+                    if let Some(words) = words {
+                        answer = answer.saying(words);
+                    }
+                    self.for_chat.push(ForChat::AnswerSetting(answer));
                 }
                 Effect::SaidOfFile { ticket, said } => {
                     self.happened.push(Happened::Answered(ticket));
@@ -326,9 +662,28 @@ impl LiveScreen {
                     }
                     self.to_ask.push(ask);
                 }
+                Effect::GoBack(wanted) => {
+                    let now = chrono::Local::now().fixed_offset();
+                    self.to_go_back = Some(wanted.asked_of(self.screen.session_name(), now));
+                }
+                Effect::Chats(wanted) => self.for_others.push(wanted),
+                Effect::Guard(guard) => self.for_chat.push(ForChat::Guard(guard)),
+                Effect::Search(asked) => self.to_search = Some(asked),
+                Effect::UndoGoingBack(turn) => self.to_go_back = Some(GoBack::undoing(turn)),
                 Effect::Files(looking) => self.to_find = Some(looking),
                 Effect::ReadPaste(paste) => self.to_read.push(paste),
             }
+        }
+        // What waits in the chat is not sent under a panel, and goes once
+        // the person is done there.
+        let keep = self.screen.holds_the_box();
+        if std::mem::replace(&mut self.kept_back, keep) != keep {
+            let change = if keep {
+                ForChat::Pause
+            } else {
+                ForChat::Resume
+            };
+            self.for_chat.push(change);
         }
         match self.screen.cover() {
             // An output is open over the whole window. Lines printed
@@ -340,14 +695,13 @@ impl LiveScreen {
                 self.painter.flush();
             }
         }
-        answers
     }
 
-    /// As [`settle`](Self::settle), with what the change left for the
-    /// settings keeper and for the actor that calls the person back. `own` is this actor's handle: the keeper's answers
-    /// come back to it as messages.
+    /// As [`settle`](Self::settle), with what the change left for others.
+    /// `own` is this actor's handle: the keeper's answers come back to it as
+    /// messages.
     fn mail(&mut self, own: &ActorHandle) -> Mail {
-        let answers = self.settle();
+        self.settle();
         let asks = std::mem::take(&mut self.to_ask);
         // The loop only passes `/settings` on when there is a keeper.
         let asks = match &self.settings {
@@ -385,13 +739,41 @@ impl LiveScreen {
             let files = own.create_envelope(Some(files.reply_address()));
             (files, pastes)
         });
+        let pasting = std::mem::take(&mut self.to_paste);
+        let clipboard = self.clipboard.as_ref().filter(|_| pasting);
+        let clipboard =
+            clipboard.map(|clipboard| own.create_envelope(Some(clipboard.reply_address())));
+        let for_others = std::mem::take(&mut self.for_others);
+        let others = self.others.as_ref().filter(|_| !for_others.is_empty());
+        let others = others.map(|others| {
+            let others = own.create_envelope(Some(others.reply_address()));
+            (others, for_others)
+        });
+        let search = self.others.as_ref().zip(self.to_search.take());
+        let search = search.map(|(others, asked)| {
+            let others = own.create_envelope(Some(others.reply_address()));
+            (others, ReadOthers { asked })
+        });
         let typed = std::mem::take(&mut self.typed);
+        let for_chat = std::mem::take(&mut self.for_chat);
+        let entered = std::mem::take(&mut self.entered);
+        let going_back = self.chat.clone().zip(self.to_go_back.take());
         Mail {
-            answers,
+            own: Some(own.clone()),
+            going_back: going_back.map(|(chat, back)| (chat, own.clone(), back)),
+            chat: self
+                .chat
+                .clone()
+                .filter(|_| !for_chat.is_empty())
+                .zip(Some(for_chat)),
+            entered: self.outbox.clone().zip(Some(entered)),
             asks,
+            others,
+            search,
             lists,
             find,
             pastes,
+            clipboard,
             typed: self.writer.clone().zip(Some(typed)),
             happened,
         }
@@ -411,19 +793,56 @@ impl LiveScreen {
     }
 }
 
-/// From the loop: it is about to have a command of the person's run, and
-/// waits for its end at `over`.
-#[acton_message]
-struct AwaitsCommand {
-    over: mpsc::Sender<CommandEnded>,
-}
-
-/// From the loop: a project's instruction file waits for the person's word,
-/// which the loop hears at `over`.
+/// A project's instruction file waits for the person's word, which is heard
+/// at `over`.
 #[acton_message]
 struct AskAboutFile {
     question: FileQuestion,
     over: mpsc::Sender<Said>,
+    /// Closes when nobody waits for it any more.
+    leash: watch::Receiver<()>,
+}
+
+/// Puts a file to the person and waits for their word. The question leaves
+/// the screen when this is given up.
+async fn word_about(screen: &ActorHandle, question: FileQuestion) -> Said {
+    let (over, mut said) = mpsc::channel(1);
+    let (_held, leash) = watch::channel(());
+    let ask = AskAboutFile {
+        question,
+        over,
+        leash,
+    };
+    screen.send(ask).await;
+    // Closed without a word: the terminal is gone.
+    said.recv().await.unwrap_or(Said::Later)
+}
+
+/// How the chat stands now.
+#[acton_message]
+struct Seen(Latest);
+
+/// The outbox has taken what the person entered first.
+#[acton_message]
+struct Arrived;
+
+/// What is to be said of the pictures of a message that is on its way.
+#[acton_message]
+struct AboutPictures {
+    row: RowId,
+    text: Arc<str>,
+    lines: Vec<Line>,
+}
+
+/// The chat did not take what the person entered.
+#[acton_message]
+struct Refused {
+    /// What it would have been. `None` for what was not sent.
+    row: Option<RowId>,
+    /// Why, for the person.
+    lines: Vec<Line>,
+    /// The copied pictures that were to go with it.
+    copied: Vec<Image>,
 }
 
 /// What the terminal reported since the screen was last told: keys, pastes
@@ -440,6 +859,20 @@ pub(super) struct Input {
     pub(super) cursor_row: Option<u16>,
 }
 
+/// What was typed before this was asked for is thrown away.
+#[acton_message]
+pub(super) struct TypedIsFresh(pub(super) u64);
+
+/// Whether this could answer a question. Ctrl with a key can't, and Ctrl+C
+/// has to work at any time.
+fn may_answer(event: &Event) -> bool {
+    matches!(event, Event::Key(key) if !key.modifiers.contains(KeyModifiers::CONTROL))
+}
+
+/// The terminal is to be sent this code, which draws nothing.
+#[acton_message]
+pub(super) struct ToTerminal(pub(super) String);
+
 /// The terminal can no longer be read.
 #[acton_message]
 pub(super) struct TerminalLost;
@@ -448,48 +881,9 @@ pub(super) struct TerminalLost;
 #[acton_message]
 struct Tick;
 
-/// The loop is ready for the next message.
-#[acton_message]
-struct Ready;
-
 /// A command of the chat's own has started work that can be stopped.
 #[acton_message]
 struct Working;
-
-/// A turn is starting.
-#[acton_message]
-struct TurnBegan;
-
-/// A turn is over. Asked, so that the reply means everything the turn sent
-/// the screen before it has been drawn.
-#[acton_message]
-struct TurnOver {
-    ended: Ended,
-    /// The messages the turn took in while it ran.
-    went_in: Vec<MessageId>,
-    /// Why the turn failed, when it did.
-    failure: Vec<Line>,
-    /// What the turn's record adds to the line under it, when the turn was
-    /// recorded.
-    brief: Option<Brief>,
-    /// What has been spent, now that the turn has been paid for.
-    spend: Spends,
-    /// What each ChatGPT plan has used, now that the turn is counted.
-    plans: Plans,
-    /// The setup the turn was made with, in its short form, when the turn
-    /// asked a model.
-    setup: Option<String>,
-    /// What to say under the turn about its setup: that it changed, or
-    /// that another provider took over.
-    notes: Vec<Line>,
-    /// The web pages the turn drew on, listed between the answer and the
-    /// line on what the turn took.
-    sources: Vec<Line>,
-}
-
-/// The screen has drawn the turn.
-#[acton_message]
-struct Settled;
 
 /// What has been spent so far.
 #[acton_message]
@@ -499,11 +893,7 @@ struct Spent {
     plans: Plans,
 }
 
-impl Request for TurnOver {
-    type Response = Settled;
-}
-
-/// Lines from the loop: the outcome of a command, or why a turn failed.
+/// Lines about the chat, such as the outcome of a command.
 #[acton_message]
 struct Say {
     lines: Vec<Line>,
@@ -515,18 +905,39 @@ struct Reopened {
     last: LastExchange,
 }
 
-/// The pictures of a message that waits for a pause of the turn are read.
+/// `/back` was entered, and this is where the chat can go. The answer means
+/// that the panel has the box.
 #[acton_message]
-struct ReadAhead {
-    id: MessageId,
-    content: Content,
-    said: Vec<Line>,
+struct ShowPlaces {
+    places: Places,
+}
+
+/// Reply to [`ShowPlaces`].
+#[acton_message]
+struct PlacesShown;
+
+impl Request for ShowPlaces {
+    type Response = PlacesShown;
+}
+
+/// The chat was opened again after it went back.
+#[acton_message]
+struct CameBack {
+    went: WentBack,
 }
 
 /// `/settings` was entered, with what followed it.
 #[acton_message]
 struct Settings {
     arguments: String,
+}
+
+/// From here what waits in the chat is kept there.
+#[acton_message]
+struct SettingsAsked;
+
+impl Request for Settings {
+    type Response = SettingsAsked;
 }
 
 /// The call a question was about has been abandoned.
@@ -659,28 +1070,34 @@ pub(super) fn rows_below_the_cursor(height: u16) -> usize {
 }
 
 /// Runs the chat with the input box pinned at the bottom.
+///
+/// # Errors
+///
+/// When the chat could not be opened, when the terminal cannot be set up,
+/// and when something of the chat was not saved as it closed.
 pub(super) async fn run(
     conv: &Conversation,
     ai: &ActonAI,
-    options: RunOptions<'_>,
-) -> Result<(), ActonAIError> {
+    options: RunOptions,
+) -> Result<Left, ActonAIError> {
     let RunOptions {
+        open,
         typed,
-        persist,
         // The answer is styled as it streams here, so there is nothing for
         // the option to turn on. It still means what it did at the line
         // prompt.
         render_markdown: _,
-        approvals,
         facts,
         settings,
         records,
-        changes,
         agents,
         cases,
         memory,
         notify,
         last,
+        went_back,
+        others,
+        trouble,
     } = options;
 
     // A terminal that reports no size is taken to be the usual one.
@@ -691,15 +1108,23 @@ pub(super) async fn run(
     let (writer, history) = typed.unzip();
     let history = history.unwrap_or_default();
     let (signals, mut heard) = mpsc::channel(SIGNALS);
-    let (open, closed) = watch::channel(());
+    let (keep_open, closed) = watch::channel(());
+
+    let sessions = Sessions::start(ai).await;
+    let session = open.ask(&sessions).await;
+    let session = session.map_err(|error| ActonAIError::prompt_failed(error.to_string()))?;
+    // The questions of the chat's calls come here, for as long as this is
+    // held.
+    let presence = session.attend().await;
 
     let mut runtime = ai.runtime().clone();
     let mut screen = runtime.new_actor::<LiveScreen>();
-    // Where the person's own commands start: where the model's do.
     let workspace = facts.workspace.clone();
     screen.model.screen = Screen::new(usize::from(width), usize::from(height), facts, history)
         .below_other_output()
-        .with_plain_answers(!crate::cli::output::OutputWriter::use_colors_on_stdout());
+        .with_plain_answers(!crate::cli::output::OutputWriter::use_colors_on_stdout())
+        .knowing(&session.view().rows);
+    screen.model.chat = Some(session.clone());
     screen.model.painter = Painter::new(
         std::io::stdout(),
         (usize::from(width), usize::from(height)),
@@ -708,6 +1133,7 @@ pub(super) async fn run(
     )
     .with_violet(super::painter::terminal_shows_256_colors());
     screen.model.signals = Some(signals);
+    let lost = screen.model.lost.subscribe();
     screen.model.writer = writer.clone();
     screen.model.closed = Some(closed.clone());
     let keeper = settings.as_ref().map(|desk| desk.keeper.clone());
@@ -717,6 +1143,26 @@ pub(super) async fn run(
         ProjectFiles::start(&mut runtime, ai.project_files().showing_to(screen.handle())).await;
     screen.model.screen.points_at_files();
     screen.model.files = Some(files.clone());
+    let clipboard = Clipboard::start(&mut runtime).await;
+    screen.model.clipboard = Some(clipboard.clone());
+    let (ask_terminal, asks) = mpsc::unbounded_channel();
+    if cfg!(all(unix, feature = "pictures")) {
+        screen.model.terminal = Some(ask_terminal);
+        screen.model.screen.may_ask_the_terminal();
+    }
+    let skills = Skills::of(ai);
+    screen.model.screen.knows_skills(skills.clone());
+    let outbox = Outbox::start(
+        &mut runtime,
+        session.clone(),
+        screen.handle(),
+        &files,
+        skills,
+    )
+    .await;
+    screen.model.outbox = Some(outbox.clone());
+    let others = OtherChats::start(&mut runtime, others, writer.clone()).await;
+    screen.model.others = Some(others.clone());
     handle_messages(&mut screen);
     let attention = if notify {
         let attention = Attention::start(&mut runtime).await;
@@ -734,12 +1180,12 @@ pub(super) async fn run(
 
     screen.handle().subscribe::<LLMStreamStart>().await;
     screen.handle().subscribe::<LLMStreamEnd>().await;
-    screen.handle().subscribe::<LLMStreamToolCall>().await;
     screen.handle().subscribe::<LLMStreamToolResult>().await;
     screen.handle().subscribe::<PlanUpdated>().await;
     screen.handle().subscribe::<TurnLifecycle>().await;
     screen.handle().subscribe::<SettingChanged>().await;
     screen.handle().subscribe::<FileNews>().await;
+    screen.handle().subscribe::<SkillsChanged>().await;
     screen.handle().subscribe::<ConfigFileInvalid>().await;
 
     // From here the terminal belongs to the screen, and log lines written
@@ -757,24 +1203,18 @@ pub(super) async fn run(
     if let Some(last) = last {
         screen.send(Reopened { last }).await;
     }
-    let mut commands = ShellOptions::new();
-    if let Some(workspace) = workspace {
-        commands = commands.dir(workspace);
+    if let Some(went) = went_back {
+        screen.send(CameBack { went }).await;
     }
-    let shell = Shell::start(&mut runtime, commands).await;
-    if let Some(approvals) = &approvals {
-        approvals.staff(&screen).await;
+    if !trouble.is_empty() {
+        let lines = trouble.into_iter().map(refused).collect();
+        screen.send(Say { lines }).await;
     }
-    // A change the model proposes to its own settings is asked about
-    // here too, by the settings keeper and whatever the approval mode.
     if let Some(keeper) = &keeper {
-        keeper
-            .send(Staffed {
-                person: screen.clone(),
-            })
-            .await;
+        let chat = session.clone();
+        keeper.send(AttachChat { chat }).await;
     }
-    read_terminal(&screen, closed);
+    read_terminal(&screen, closed, asks);
     let ticking =
         Interval::new(TICK).map(|every| screen.send_every(Tick, every, Cadence::FixedDelay));
 
@@ -808,37 +1248,60 @@ pub(super) async fn run(
         _ => None,
     };
 
+    let sources = Arc::new(Sources {
+        ai: ai.clone(),
+        chat: session.clone(),
+        screen: screen.clone(),
+        records,
+        memory: memory.is_some(),
+        agents,
+        keeper,
+        asking: tokio::sync::Mutex::new(()),
+    });
+    // A cap that outlives the process can be partly spent already.
+    screen
+        .send(Spent {
+            spend: sources.spend().await,
+            plans: sources.plans().await,
+        })
+        .await;
+    let (leaving, left) = watch::channel(());
+    let telling = screen.tracker().spawn(tell(Arc::clone(&sources), left));
     let chat = Chat {
         conv,
         ai,
         cases,
         again: again.as_ref(),
         keeper_of_cases: keeper_of_cases.as_ref(),
-        screen: &screen,
-        shell: &shell,
-        files: &files,
-        window: ai
-            .context_window()
-            .as_ref()
-            .map(ContextWindow::available_tokens),
-        persist,
-        keeper: keeper.as_ref(),
-        records,
-        changes,
-        memory,
+        sources: &sources,
     };
-    let result = chat.run(&mut heard, agents).await;
+    let (went_back, is_ended) = tokio::select! {
+        went_back = chat.run(&mut heard) => (went_back, false),
+        () = chat_is_ended() => (None, true),
+    };
+    let is_cut_off = is_ended || *lost.borrow();
 
     if let Some(ticking) = ticking {
         ticking.cancel();
     }
-    drop(open);
-    // A command of the person's that is still running stops with its shell.
-    let _ = shell.stop().await;
+    let _ = outbox.stop().await;
+    // What runs is stopped and saved, and how the chat was left is drawn.
+    let last = if is_cut_off {
+        session.cut_off(CHAT_SAVES_WITHIN).await
+    } else {
+        session.close(CLOSE_LIMIT).await
+    };
+    drop(presence);
+    drop(leaving);
+    if let Err(error) = telling.await {
+        tracing::warn!(%error, "how the chat was left was not all drawn");
+    }
+    drop(keep_open);
     for helper in [&keeper_of_cases, &again].into_iter().flatten() {
         let _ = helper.stop().await;
     }
     let _ = files.stop().await;
+    let _ = clipboard.stop().await;
     // The reply means the rows are off the terminal. A screen that has
     // stopped has nothing on it to take off.
     let _ = screen.ask(Close).await;
@@ -852,14 +1315,42 @@ pub(super) async fn run(
         let _ = attention.handle().stop().await;
     }
     drop(mode);
-    result
+    if is_cut_off {
+        return Ok(super::was_cut_off(&others, &last).await);
+    }
+    let Some(went) = went_back else {
+        return super::left(&others, &last).await;
+    };
+    let _ = others.stop().await;
+    if let Some(why) = super::not_saved(&last) {
+        return Err(ActonAIError::prompt_failed(why));
+    }
+    Ok(Left::WentBack {
+        went: Box::new(went),
+        settings: last.settings.own,
+    })
+}
+
+/// What the shell says has come. Leaves what there is to send.
+fn from_shell(actor: &mut ManagedActor<Started, LiveScreen>, said: FromShell) -> Mail {
+    let own = actor.handle().clone();
+    let now = actor.model.clock.now();
+    actor.model.to_show.push_back(said);
+    actor.model.catch_up(now);
+    actor.model.mail(&own)
 }
 
 fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
     screen.mutate_on::<Input>(|actor, ctx| {
         let own = actor.handle().clone();
         let model = &mut actor.model;
-        model.screen.input(&ctx.message().events);
+        if model.not_fresh.is_some() && model.screen.is_asking() {
+            let events = ctx.message().events.iter();
+            let events = events.filter(|(event, _)| !may_answer(event));
+            model.screen.input(&events.cloned().collect::<Vec<_>>());
+        } else {
+            model.screen.input(&ctx.message().events);
+        }
         let events = ctx.message().events.iter();
         model
             .happened
@@ -869,11 +1360,16 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             model.screen.height(),
             ctx.message().cursor_row.map(usize::from),
         );
+        // The list shows what is known, and is drawn again if the look finds
+        // something else.
+        if let Some(skills) = model.screen.looks_for_skills() {
+            own.tracker().spawn(async move { skills.look().await });
+        }
         if model.screen.is_asking() {
             // The end of a burst can stay unread in the terminal until the
             // next key arrives, and would then come in with the person's
             // answer. While a question is up nothing typed is kept anyway.
-            question::discard_terminal_input();
+            model.throw_away_typed();
         }
         Reply::pending(model.mail(&own).send())
     });
@@ -891,9 +1387,23 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         actor.model.screen.paste_read(ctx.message(), now);
         Reply::pending(actor.model.mail(&own).send())
     });
+    screen.mutate_on_sync::<CopiedRead>(|actor, ctx| {
+        let now = actor.model.clock.now();
+        actor.model.screen.copied_read(&ctx.message().0, now);
+        actor.model.settle();
+    });
+    screen.mutate_on_sync::<TypedIsFresh>(|actor, ctx| {
+        if actor.model.not_fresh == Some(ctx.message().0) {
+            actor.model.not_fresh = None;
+        }
+    });
+    screen.mutate_on_sync::<ToTerminal>(|actor, ctx| {
+        actor.model.painter.send_code(&ctx.message().0);
+    });
     screen.mutate_on_sync::<TerminalLost>(|actor, _ctx| {
         // Nobody is left to answer, and the loop is not to wait for it.
         actor.model.about_files.clear();
+        actor.model.lost.send_replace(true);
         actor.model.signal(Signal::Quit);
     });
     screen.mutate_on::<Tick>(|actor, _ctx| {
@@ -907,131 +1417,37 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         Reply::pending(mail.send())
     });
 
-    screen.mutate_on::<Ready>(|actor, _ctx| {
-        let own = actor.handle().clone();
-        let model = &mut actor.model;
-        // Work of the chat's own, such as the runs of `/again`, says that
-        // it began and not that it ended. A turn has ended before this.
-        model
-            .happened
-            .push(Happened::WorkEnded(if model.screen.work_was_stopped() {
-                WorkEnd::Stopped
-            } else {
-                WorkEnd::Finished
-            }));
-        model.screen.ready();
-        Reply::pending(model.mail(&own).send())
-    });
     screen.mutate_on::<Working>(|actor, _ctx| {
         let own = actor.handle().clone();
         actor.model.screen.work_began();
         actor.model.happened.push(Happened::WorkBegan);
         Reply::pending(actor.model.mail(&own).send())
     });
-    screen.mutate_on::<TurnBegan>(|actor, _ctx| {
+    // How the chat stands, whenever it changes.
+    screen.mutate_on::<Seen>(|actor, ctx| {
         let own = actor.handle().clone();
-        actor.model.screen.turn_began(actor.model.clock.now());
-        actor.model.happened.push(Happened::WorkBegan);
+        let now = actor.model.clock.now();
+        actor.model.to_see.push_back(ctx.message().0.clone());
+        actor.model.catch_up(now);
         Reply::pending(actor.model.mail(&own).send())
     });
-    // The turn asks between two of its steps what the person has written
-    // meanwhile, and says which of it is in.
-    screen.mutate_on::<AnythingToAdd>(|actor, ctx| {
-        let question = ctx.message().clone();
-        let mut waiting = actor.model.screen.anything_to_add();
-        actor.model.settle();
-        let mut unread = Vec::new();
-        for (at, one) in waiting.iter_mut().enumerate() {
-            match actor.model.read_ahead.get(&one.id) {
-                Some((content, _)) => one.content = content.clone(),
-                None => unread.push(at),
-            }
-        }
-        let reply = ctx.reply_envelope();
-        let files = actor.model.files.clone();
-        let screen = actor.handle().clone();
-        // Off the mailbox: a picture may take a moment to read, and the
-        // screen has keys to answer meanwhile.
-        actor.handle().tracker().spawn(async move {
-            for at in unread {
-                let one = &mut waiting[at];
-                let text = one.content.to_text().into_owned();
-                let (content, said) = pictures::prepared(files.as_ref(), &text).await;
-                one.content = content.clone();
-                // Kept, because the turn does not wait long. If this comes
-                // too late for it, the next pause has the answer at once.
-                let id = one.id.clone();
-                screen.send(ReadAhead { id, content, said }).await;
-            }
-            reply.send(question.answer(waiting)).await;
-        });
-        Reply::ready()
-    });
-    screen.mutate_on_sync::<ReadAhead>(|actor, ctx| {
-        let ReadAhead { id, content, said } = ctx.message().clone();
-        actor.model.read_ahead.insert(id, (content, said));
-    });
-    screen.mutate_on::<Added>(|actor, ctx| {
+    // The view says the same and is what the screen goes by.
+    screen.mutate_on_sync::<YourTurn>(|_, _| {});
+    screen.mutate_on::<Arrived>(|actor, _| {
         let own = actor.handle().clone();
-        let messages = &ctx.message().messages;
-        let ids: Vec<_> = messages.iter().map(|one| one.id.clone()).collect();
-        actor.model.went_in(&ids);
-        // As with a message the loop sends: the model may propose again
-        // what the person had said no to before.
-        let keeper = actor.model.settings.as_ref().map(|desk| {
-            let keeper = desk.keeper.reply_address();
-            own.create_envelope(Some(keeper))
-        });
-        let mail = actor.model.mail(&own);
-        Reply::pending(async move {
-            if let Some(keeper) = keeper {
-                keeper.send(PersonSpoke).await;
-            }
-            mail.send().await;
-        })
+        actor.model.screen.arrived();
+        Reply::pending(actor.model.mail(&own).send())
     });
-    screen.mutate_on::<TurnOver>(|actor, ctx| {
-        let TurnOver {
-            ended,
-            went_in,
-            failure,
-            brief,
-            spend,
-            plans,
-            setup,
-            notes,
-            sources,
-        } = ctx.message().clone();
+    screen.mutate_on_sync::<AboutPictures>(|actor, ctx| {
+        let AboutPictures { row, text, lines } = ctx.message().clone();
+        actor.model.screen.about_pictures(row, text, lines);
+    });
+    screen.mutate_on_sync::<Refused>(|actor, ctx| {
+        let Refused { row, lines, copied } = ctx.message().clone();
         let now = actor.model.clock.now();
-        // Nearly always known by now. What the turn took must not go again.
-        actor.model.went_in(&went_in);
-        // The rest is sent as messages of their own, read anew.
-        actor.model.read_ahead.clear();
         let screen = &mut actor.model.screen;
-        screen.failed_because(failure);
-        if let Some(brief) = brief {
-            screen.recorded(brief);
-        }
-        screen.spent(spend);
-        screen.plans(plans);
-        if setup.is_some() {
-            screen.set_up(setup);
-        }
-        screen.noted(notes);
-        screen.sourced(sources);
-        screen.turn_over(ended, now);
-        actor.model.happened.push(Happened::WorkEnded(match ended {
-            Ended::Completed => WorkEnd::Finished,
-            Ended::Failed => WorkEnd::Failed,
-            Ended::Stopped => WorkEnd::Stopped,
-        }));
-        let own = actor.handle().clone();
-        let mail = actor.model.mail(&own);
-        let reply = ctx.reply_envelope();
-        Reply::pending(async move {
-            mail.send().await;
-            reply.send(Settled).await;
-        })
+        screen.not_taken(row.as_ref(), lines, copied, now);
+        actor.model.settle();
     });
     screen.mutate_on_sync::<Spent>(|actor, ctx| {
         let Spent { spend, plans } = ctx.message().clone();
@@ -1047,13 +1463,82 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         actor.model.screen.say(ctx.message().lines.clone());
         actor.model.settle();
     });
+    screen.mutate_on::<ShowPlaces>(|actor, ctx| {
+        let own = actor.handle().clone();
+        actor
+            .model
+            .screen
+            .places_found(ctx.message().places.clone());
+        let mail = actor.model.mail(&own);
+        let reply = ctx.reply_envelope();
+        Reply::pending(async move {
+            mail.send().await;
+            reply.send(PlacesShown).await;
+        })
+    });
+    screen.mutate_on::<WentBack>(|actor, ctx| {
+        let own = actor.handle().clone();
+        if actor.model.screen.went_back(ctx.message()) {
+            actor
+                .model
+                .signal(Signal::WentBack(Box::new(ctx.message().clone())));
+        }
+        Reply::pending(actor.model.mail(&own).send())
+    });
+    // `/sessions` and `/new`: what became of each request comes back in the
+    // same way.
+    screen.mutate_on::<ChatsFound>(|actor, ctx| {
+        let own = actor.handle().clone();
+        actor.model.screen.chats_found(ctx.message());
+        Reply::pending(actor.model.mail(&own).send())
+    });
+    screen.mutate_on::<ChatGuarded>(|actor, ctx| {
+        if ctx.message().held {
+            return Reply::ready();
+        }
+        let own = actor.handle().clone();
+        actor.model.screen.not_guarded(Instant::now());
+        Reply::pending(actor.model.mail(&own).send())
+    });
+    screen.mutate_on::<OthersTyped>(|actor, ctx| {
+        let own = actor.handle().clone();
+        actor.model.screen.others_typed(ctx.message());
+        Reply::pending(actor.model.mail(&own).send())
+    });
+    screen.mutate_on::<AnotherReady>(|actor, ctx| {
+        let own = actor.handle().clone();
+        let AnotherReady { asked, result } = ctx.message().clone();
+        actor.model.screen.another_ready(asked, result);
+        Reply::pending(actor.model.mail(&own).send())
+    });
+    screen.mutate_on::<Agreed>(|actor, ctx| {
+        let own = actor.handle().clone();
+        let Agreed { asked, to } = ctx.message().clone();
+        match to {
+            // The other chat is taken once this one is closed.
+            AgreedTo::It => actor.model.signal(Signal::Quit),
+            AgreedTo::Elsewhere(ready) => actor.model.screen.another_ready(asked, Ok(ready)),
+            AgreedTo::Nothing(why) => actor.model.screen.another_ready(asked, Err(why)),
+        }
+        Reply::pending(actor.model.mail(&own).send())
+    });
+    screen.mutate_on_sync::<CameBack>(|actor, ctx| {
+        let now = actor.model.clock.now();
+        actor.model.screen.came_back(&ctx.message().went, now);
+        actor.model.settle();
+    });
     // `/settings`: the screen asks the keeper and goes on. The sheet, or
     // what became of a change, comes back as a message of its own.
     screen.mutate_on::<Settings>(|actor, ctx| {
         let own = actor.handle().clone();
         let ask = settings_view::parse(&ctx.message().arguments);
         actor.model.screen.settings_asked(ask);
-        Reply::pending(actor.model.mail(&own).send())
+        let mail = actor.model.mail(&own);
+        let reply = ctx.reply_envelope();
+        Reply::pending(async move {
+            mail.send().await;
+            reply.send(SettingsAsked).await;
+        })
     });
     screen.mutate_on::<Sheet>(|actor, ctx| {
         let own = actor.handle().clone();
@@ -1091,7 +1576,7 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
                 .ai
                 .as_ref()
                 .zip(changed.value.as_deref())
-                .and_then(|(ai, provider)| ai.provider_model(provider));
+                .and_then(|(ai, provider)| super::who_answers(ai, provider));
             // The row names a plan by the provider that answers.
             if let Some(provider) = &changed.value {
                 actor.model.screen.provider_changed(provider.clone());
@@ -1126,6 +1611,8 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         actor.model.screen.safety_changed(safety, short);
         actor.model.settle();
     });
+    // The screen reads the skills as it draws them.
+    screen.mutate_on_sync::<SkillsChanged>(|actor, _| actor.model.settle());
     screen.mutate_on_sync::<FileNews>(|actor, ctx| {
         let lines = settings_view::file_lines(ctx.message());
         actor.model.screen.say(lines);
@@ -1144,39 +1631,22 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
     });
 
     screen.mutate_on_sync::<LLMStreamStart>(|actor, _ctx| {
-        actor.model.screen.round_began(actor.model.clock.now());
-        actor.model.settle();
+        actor.model.engine_says(FromEngine::RoundStarted);
     });
     screen.mutate_on_sync::<TurnLifecycle>(|actor, ctx| {
-        let now = actor.model.clock.now();
-        if actor.model.screen.lifecycle(ctx.message(), now) {
-            actor.model.settle();
-        }
+        let event = FromEngine::Lifecycle(ctx.message().clone());
+        actor.model.engine_says(event);
     });
     screen.mutate_on_sync::<LLMStreamEnd>(|actor, ctx| {
         let usage = &ctx.message().usage;
         let sent = usage.input_tokens + usage.cache_read_tokens + usage.cache_creation_tokens;
-        actor.model.screen.round_ended(sent, usage.output_tokens);
-        actor.model.settle();
-    });
-    screen.mutate_on_sync::<StreamToken>(|actor, ctx| {
-        actor
-            .model
-            .screen
-            .token(&ctx.message().text, actor.model.clock.now());
-        actor.model.settle();
-    });
-    screen.mutate_on_sync::<LLMStreamToolCall>(|actor, ctx| {
-        actor
-            .model
-            .screen
-            .tool_called(&ctx.message().tool_call, actor.model.clock.now());
-        actor.model.settle();
+        let written = usage.output_tokens;
+        let ended = FromEngine::RoundEnded { sent, written };
+        actor.model.engine_says(ended);
     });
     screen.mutate_on_sync::<LLMStreamToolResult>(|actor, ctx| {
-        let now = actor.model.clock.now();
-        actor.model.screen.tool_finished(ctx.message(), now);
-        actor.model.settle();
+        let result = FromEngine::ToolResult(ctx.message().clone());
+        actor.model.engine_says(result);
     });
     screen.mutate_on_sync::<PlanUpdated>(|actor, ctx| {
         actor.model.screen.plan_updated(&ctx.message().plan);
@@ -1184,111 +1654,42 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
     });
 
     // A command of the person's own, as the shell reports it.
-    screen.mutate_on_sync::<AwaitsCommand>(|actor, ctx| {
-        actor.model.command_over = Some(ctx.message().over.clone());
-    });
     screen.mutate_on::<CommandStarted>(|actor, ctx| {
-        let own = actor.handle().clone();
-        let now = actor.model.clock.now();
-        actor
-            .model
-            .screen
-            .command_began(&ctx.message().command, now);
-        actor.model.happened.push(Happened::WorkBegan);
-        Reply::pending(actor.model.mail(&own).send())
+        let started = FromShell::Started(ctx.message().clone());
+        Reply::pending(from_shell(actor, started).send())
     });
     screen.mutate_on::<CommandPrinted>(|actor, ctx| {
-        let printed = ctx.message().clone();
-        let lines = printed
-            .lines
-            .into_iter()
-            .map(|line| line_of(line, Tone::Plain))
-            .collect();
-        let partial = printed.partial.map(|line| line_of(line, Tone::Plain));
-        actor.model.screen.command_printed(lines, partial);
-        actor.model.settle();
+        let shown = OutputShown {
+            id: ctx.message().id.clone(),
+        };
+        let mail = from_shell(actor, FromShell::Printed(ctx.message().clone()));
         // The shell sends no more of the output until it hears that this
         // is shown. A command that prints without end is then read no
         // faster than the terminal takes it, and a key is never far behind
         // its output in this mailbox.
-        let shown = OutputShown { id: printed.id };
         let reply = ctx.reply_envelope();
-        Reply::pending(async move { reply.send(shown).await })
+        Reply::pending(async move {
+            mail.send().await;
+            reply.send(shown).await;
+        })
     });
     screen.mutate_on::<CommandEnded>(|actor, ctx| {
-        let own = actor.handle().clone();
-        let now = actor.model.clock.now();
-        let ended = ctx.message();
-        actor
-            .model
-            .screen
-            .command_ended(&ended.ending, ended.shared, now);
-        actor
-            .model
-            .happened
-            .push(Happened::WorkEnded(how_it_ended(&ended.ending)));
-        let mail = actor.model.mail(&own);
-        // The loop waits for one command at a time, so there is room.
-        if let Some(over) = actor.model.command_over.take() {
-            let _ = over.try_send(ended.clone());
-        }
-        Reply::pending(mail.send())
+        let ended = FromShell::Ended(ctx.message().clone());
+        Reply::pending(from_shell(actor, ended).send())
     });
 
-    // A tool call is waiting for a yes. The question goes on screen and the
-    // mailbox stays open: the answer is a key like any other, and the
-    // asker's envelope is kept until it comes.
-    screen.mutate_on::<Question>(|actor, ctx| {
-        let own = actor.handle().clone();
-        let Question {
-            ticket,
-            invocation,
-            leash,
-        } = ctx.message().clone();
-        // Only a key pressed after the question is up can answer it: what
-        // is still unread in the terminal was typed before.
-        question::discard_terminal_input();
-        actor.model.asked.insert(ticket, ctx.reply_envelope());
-        actor
-            .model
-            .screen
-            .asked(ticket, &invocation, actor.model.clock.now());
-        actor.model.happened.push(Happened::Asked(ticket));
-        watch_leash(&own, ticket, leash, actor.model.closed.clone());
-        Reply::pending(actor.model.mail(&own).send())
-    });
-    // The model proposes a change to one of its own settings. Asked and
-    // answered like a call, by the same keys, with the settings keeper
-    // waiting for the answer.
-    screen.mutate_on::<SettingQuestion>(|actor, ctx| {
-        let own = actor.handle().clone();
-        let question = ctx.message().clone();
-        question::discard_terminal_input();
-        actor
-            .model
-            .asked
-            .insert(question.ticket, ctx.reply_envelope());
-        actor
-            .model
-            .screen
-            .asked_setting(&question, actor.model.clock.now());
-        actor.model.happened.push(Happened::Asked(question.ticket));
-        watch_leash(
-            &own,
-            question.ticket,
-            question.leash,
-            actor.model.closed.clone(),
-        );
-        Reply::pending(actor.model.mail(&own).send())
-    });
-    // Asked between two turns, by the loop. No call waits meanwhile.
+    // Asked before a turn. No call waits meanwhile.
     screen.mutate_on::<AskAboutFile>(|actor, ctx| {
         let own = actor.handle().clone();
-        let AskAboutFile { question, over } = ctx.message().clone();
-        question::discard_terminal_input();
+        let AskAboutFile {
+            question,
+            over,
+            leash,
+        } = ctx.message().clone();
+        actor.model.throw_away_typed();
         actor.model.files_asked += 1;
         // Clear of the approval desk's tickets, which count up from the
-        // bottom, and the settings keeper's, which count down from the top.
+        // bottom, and the model's proposals, which count down from the top.
         let ticket = u64::MAX / 2 + actor.model.files_asked;
         actor.model.about_files.insert(ticket, over);
         actor
@@ -1296,12 +1697,16 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
             .screen
             .asked_file(ticket, &question, actor.model.clock.now());
         actor.model.happened.push(Happened::Asked(ticket));
+        watch_leash(&own, ticket, leash, actor.model.closed.clone());
         Reply::pending(actor.model.mail(&own).send())
     });
     screen.mutate_on::<Withdrawn>(|actor, ctx| {
         let own = actor.handle().clone();
         let now = actor.model.clock.now();
-        actor.model.screen.withdrawn(ctx.message().ticket, now);
+        let ticket = ctx.message().ticket;
+        // Nobody waits for this answer any more.
+        actor.model.about_files.remove(&ticket);
+        actor.model.screen.withdrawn(ticket, now);
         Reply::pending(actor.model.mail(&own).send())
     });
 
@@ -1367,118 +1772,41 @@ fn watch_leash(
     });
 }
 
-/// The most events sent to the screen as one change.
-const INPUT_BATCH: usize = 4096;
-
-/// Turns what the terminal reports into messages for the screen, until the
-/// chat is over or the terminal is gone.
-pub(super) fn read_terminal(screen: &ActorHandle, mut closed: watch::Receiver<()>) {
-    let handle = screen.clone();
-    screen.tracker().spawn(async move {
-        let mut terminal = EventStream::new();
-        loop {
-            let first = tokio::select! {
-                _ = closed.changed() => break,
-                event = terminal.next() => event,
-            };
-            let Some(Ok(first)) = first else {
-                handle.send(TerminalLost).await;
-                break;
-            };
-            // Everything already waiting goes with it, each stamped as it
-            // is read: when a key arrived is what decides whether it
-            // answers a question. The rest is taken with the calls that
-            // do not wait. Polling the stream for it instead would leave
-            // the stream holding a waker that wakes nobody.
-            let mut events = vec![(first, Instant::now())];
-            let mut lost = false;
-            while events.len() < INPUT_BATCH
-                && matches!(crossterm::event::poll(Duration::ZERO), Ok(true))
-            {
-                match crossterm::event::read() {
-                    Ok(event) => events.push((event, Instant::now())),
-                    Err(_) => {
-                        lost = true;
-                        break;
-                    }
-                }
-            }
-            // Nothing is waiting on the terminal's reader here, so the
-            // terminal can be asked a question and its answer read.
-            let resized = events
-                .iter()
-                .any(|(event, _)| matches!(event, Event::Resize(..)));
-            let cursor_row = if resized && !lost {
-                crossterm::cursor::position().ok().map(|(_, row)| row)
-            } else {
-                None
-            };
-            handle.send(Input { events, cursor_row }).await;
-            if lost {
-                handle.send(TerminalLost).await;
-                break;
-            }
-        }
-    });
-}
-
-/// Where the loop goes after a message.
+/// Where the loop goes after a command.
 enum Next {
-    /// On to the next message.
+    /// On to the next one.
     Go,
     /// Out of the chat.
     Leave,
 }
 
-/// The loop that runs turns: the boundary between the screen and the
-/// conversation.
+/// The loop that does the commands of the chat's own.
 struct Chat<'a> {
     conv: &'a Conversation,
     ai: &'a ActonAI,
-    screen: &'a ActorHandle,
-    /// Runs the commands the person enters with `!`.
-    shell: &'a ActorHandle,
-    /// Reads the pictures a message names.
-    files: &'a ActorHandle,
-    /// How many tokens the model's window leaves for messages, when that is
-    /// known.
-    window: Option<usize>,
-    persist: Option<PersistCtx<'a>>,
-    /// Who keeps this chat's settings, when `/settings` has anyone to
-    /// reach.
-    keeper: Option<&'a ActorHandle>,
-    /// What keeps a record of each turn, when turns are recorded.
-    records: Option<ChatRecords>,
-    /// What keeps the files each turn changes.
-    changes: Option<ChatChanges>,
+    /// The open chat, and all there is to know around it.
+    sources: &'a Sources,
     /// Where `/case` keeps cases, and how.
     cases: super::CaseDesk,
-    /// Who owns what the model was told of the project's memory, when it
-    /// can change that memory.
-    memory: Option<ActorHandle>,
     /// The actor that keeps turns as cases, when turns are recorded.
     keeper_of_cases: Option<&'a ActorHandle>,
     /// The actor that runs a turn again, when turns are recorded.
     again: Option<&'a ActorHandle>,
 }
 
-/// What the loop carries from one message to the next.
+/// What the loop carries from one command to the next.
+#[derive(Default)]
 struct Carried {
     /// What `/case` last proposed, and for which turn. `/case keep` means
     /// the last turn, so a later turn makes it stale.
     proposed: Option<(TurnId, CheckId)>,
     /// The turn `/context` last showed, which its `earlier` and `later` go
-    /// on from. `None` for the last one.
-    looked_at: Option<TurnId>,
+    /// on from, and the last turn there was then: after another one they
+    /// start from the last turn again. `None` for the last one.
+    looked_at: Option<(TurnId, Option<TurnId>)>,
     /// Runs `/again` has described and not started. `/again go` starts
     /// them.
     again: Option<RunPlan>,
-    /// How far the conversation is saved.
-    saved: Saved,
-    /// What the last turn took, for `/receipt`.
-    receipt: Option<Receipt>,
-    /// The project's instruction files, when the chat uses them.
-    agents: Option<AgentsDesk>,
 }
 
 /// A check as a person writes it.
@@ -1581,527 +1909,188 @@ fn not_kept(why: &CasesErrorKind) -> String {
 }
 
 impl Chat<'_> {
-    async fn run(
-        &self,
-        heard: &mut mpsc::Receiver<Signal>,
-        agents: Option<AgentsDesk>,
-    ) -> Result<(), ActonAIError> {
-        let mut last_message: Option<String> = None;
-        let mut carried = Carried {
-            proposed: None,
-            looked_at: None,
-            again: None,
-            saved: saved_so_far(self.conv, &self.persist),
-            receipt: None,
-            agents,
-        };
-        // A cap that outlives the process can be partly spent already.
-        self.screen
-            .send(Spent {
-                spend: self.spend().await,
-                plans: self.plans().await,
-            })
-            .await;
-        // Asked before anything is written, so that the first message goes
-        // out with what the person decided.
-        self.settle_files(&carried.agents).await;
+    /// Returns what became of going back, when the chat has to be opened
+    /// again for it.
+    async fn run(&self, heard: &mut mpsc::Receiver<Signal>) -> Option<WentBack> {
+        let mut carried = Carried::default();
         loop {
-            self.screen.send(Ready).await;
-            let text = loop {
-                match heard.recv().await {
-                    Some(Signal::Submit(text)) => break text,
-                    // Nothing is running to stop.
-                    Some(Signal::Interrupt) => {}
-                    Some(Signal::Quit) | None => return Ok(()),
-                }
+            let (row, text) = match heard.recv().await {
+                Some(Signal::Errand { row, text }) => (row, text),
+                // Nothing of the chat's own is running to stop.
+                Some(Signal::Interrupt) => continue,
+                Some(Signal::WentBack(went)) => return Some(*went),
+                Some(Signal::Quit) | None => return None,
             };
-            // What the person said no to may be proposed again once they
-            // have spoken: "all right, do it" has to work.
-            if let Some(keeper) = self.keeper {
-                keeper.send(PersonSpoke).await;
-            }
-            // What reaches this point was entered in the input box, by keys
-            // or by a paste. Nothing the model or a tool wrote, and nothing
-            // read back from a stored session, is ever looked at for a
-            // command to run.
-            if let Some(command) = shell::command_in(&text) {
-                if matches!(
-                    self.command(command, heard, &mut carried.saved).await?,
-                    Next::Leave
-                ) {
-                    return Ok(());
-                }
-                continue;
-            }
-            let next = match slash::parse(text.trim()) {
-                slash::SlashAction::NotSlash => {
-                    last_message = Some(text.clone());
-                    self.turn(Sent::new(&text), heard, &mut carried).await?
-                }
-                slash::SlashAction::Retry => match last_message.clone() {
-                    Some(previous) => {
-                        let sent = Sent::again(self.conv, &previous, &carried.saved);
-                        self.turn(sent, heard, &mut carried).await?
-                    }
-                    None => {
-                        self.say(vec![Line::dim("  There is no message to send again.")])
-                            .await;
-                        Next::Go
-                    }
-                },
-                slash::SlashAction::Help => {
-                    self.say(help()).await;
-                    Next::Go
-                }
-                slash::SlashAction::Clear => {
-                    super::clear(self.conv, self.memory.as_ref()).await;
-                    last_message = None;
-                    // The database keeps the earlier messages; deleting
-                    // them would be a surprise. New ones start afresh.
-                    carried.saved = carried.saved.cleared();
-                    self.say(vec![Line::dim(
-                        "  The model starts from an empty conversation. Earlier messages stay saved.",
-                    )])
-                    .await;
-                    Next::Go
-                }
-                slash::SlashAction::History => {
-                    self.say(history_lines(&self.conv.history())).await;
-                    Next::Go
-                }
-                action @ (slash::SlashAction::Settings(_) | slash::SlashAction::Model(_)) => {
-                    if self.keeper.is_some() {
-                        let arguments = slash::settings_arguments(&action);
-                        self.screen.send(Settings { arguments }).await;
-                    } else {
-                        self.say(vec![Line::dim("  This chat has no settings to show.")])
-                            .await;
-                    }
-                    Next::Go
-                }
-                slash::SlashAction::Receipt => {
-                    // With no turn in this sitting, the last one on record
-                    // is shown: an earlier sitting's, or a one-shot
-                    // message's.
-                    if carried.receipt.is_none() {
-                        if let Some(records) = &self.records {
-                            carried.receipt = records.last().await.map(|last| {
-                                Receipt::of(
-                                    TurnReceipt::of(&last.turn, &last.record),
-                                    Ok(last.file),
-                                )
-                            });
-                        }
-                    }
-                    let lines = match &carried.receipt {
-                        Some(receipt) => receipt.lines(&self.spend().await, &self.plans().await),
-                        None if self.records.is_some() => {
-                            vec![Line::dim("  No turn of this conversation is on record yet.")]
-                        }
-                        None => vec![Line::dim(
-                            "  Turns are not recorded: record_chat is off under [cli] in your config.",
-                        )],
-                    };
-                    self.say(lines).await;
-                    Next::Go
-                }
-                slash::SlashAction::Case(rest) => {
-                    let mut leaving = false;
-                    let lines = self.case(rest, heard, &mut carried, &mut leaving).await;
-                    self.say(lines).await;
-                    if leaving {
-                        Next::Leave
-                    } else {
-                        Next::Go
-                    }
-                }
-                slash::SlashAction::Again(rest) => {
-                    let mut leaving = false;
-                    let lines = self.again(rest, heard, &mut carried, &mut leaving).await;
-                    self.say(lines).await;
-                    if leaving {
-                        Next::Leave
-                    } else {
-                        Next::Go
-                    }
-                }
-                slash::SlashAction::Context(rest) => {
-                    let lines = self.context(rest, &mut carried).await;
-                    self.say(lines).await;
-                    Next::Go
-                }
-                slash::SlashAction::Login => {
-                    let mut leaving = false;
-                    let lines = self.login(heard, &mut leaving).await;
-                    self.say(lines).await;
-                    self.tell_settings_who_is_signed_in().await;
-                    if leaving {
-                        Next::Leave
-                    } else {
-                        Next::Go
-                    }
-                }
-                slash::SlashAction::Logout => {
-                    let lines = self.logout().await;
-                    self.say(lines).await;
-                    self.tell_settings_who_is_signed_in().await;
-                    Next::Go
-                }
-                slash::SlashAction::TakesNothing(usage) => {
-                    self.say(vec![Line::plain("  ").with(Tone::Dim, usage)])
-                        .await;
-                    Next::Go
-                }
-                slash::SlashAction::Agents => {
-                    self.agents(&carried.agents).await;
-                    Next::Go
-                }
-                slash::SlashAction::Exit => Next::Leave,
-                slash::SlashAction::Unknown(name) => {
-                    self.say(vec![Line::plain("  ")
-                        .with(Tone::Bad, "✗")
-                        .with(Tone::Plain, format!(" {name} is not a command. "))
-                        .with(Tone::Dim, "/help lists them.")])
-                        .await;
-                    Next::Go
-                }
-            };
+            let next = self.errand(&text, heard, &mut carried).await;
             if matches!(next, Next::Leave) {
-                return Ok(());
+                return None;
+            }
+            if let Some(chat) = self.sources.chat.running().await {
+                chat.send(ErrandOver { row }).await;
             }
         }
     }
 
-    /// Asks about each instruction file that waits for the person's word.
-    async fn settle_files(&self, agents: &Option<AgentsDesk>) {
-        let Some(desk) = agents else { return };
-        while let Some((shown, question)) = desk.next().await {
-            let said = self.ask_about(question).await;
-            if let Some(note) = desk.answered(shown, said).await {
-                self.say(vec![Line::dim(format!("  {note}"))]).await;
+    /// Does one command of the chat's own.
+    async fn errand(
+        &self,
+        text: &str,
+        heard: &mut mpsc::Receiver<Signal>,
+        carried: &mut Carried,
+    ) -> Next {
+        let mut leaving = false;
+        let lines = match slash::parse(text.trim()) {
+            slash::SlashAction::Retry => self.retry().await,
+            slash::SlashAction::Back => self.back().await,
+            slash::SlashAction::Help => help(&Skills::of(self.ai)),
+            slash::SlashAction::Clear => vec![self.clear().await],
+            slash::SlashAction::History => {
+                history_lines(&self.sources.chat.view().rows, &self.conv.history())
             }
+            action @ (slash::SlashAction::Settings(_) | slash::SlashAction::Model(_)) => {
+                if self.sources.keeper.is_some() {
+                    let arguments = slash::settings_arguments(&action);
+                    // The answer means that what waits stays where it is
+                    // until the person is done there.
+                    let _ = self.sources.screen.ask(Settings { arguments }).await;
+                    Vec::new()
+                } else {
+                    vec![Line::dim("  This chat has no settings to show.")]
+                }
+            }
+            slash::SlashAction::Receipt => self.receipt().await,
+            slash::SlashAction::Case(rest) => self.case(rest, heard, carried, &mut leaving).await,
+            slash::SlashAction::Again(rest) => self.again(rest, heard, carried, &mut leaving).await,
+            slash::SlashAction::Context(rest) => self.context(rest, carried).await,
+            slash::SlashAction::Login => {
+                let lines = self.login(heard, &mut leaving).await;
+                self.tell_settings_who_is_signed_in().await;
+                lines
+            }
+            slash::SlashAction::Logout => {
+                let lines = self.logout().await;
+                self.tell_settings_who_is_signed_in().await;
+                lines
+            }
+            slash::SlashAction::TakesNothing(usage) => {
+                vec![Line::plain("  ").with(Tone::Dim, usage)]
+            }
+            slash::SlashAction::Agents => self.agents().await,
+            slash::SlashAction::Exit => return Next::Leave,
+            slash::SlashAction::Unknown(name) if name.starts_with("/skill:") => {
+                vec![Line::plain("  ").with(Tone::Bad, "✗").with(
+                    Tone::Plain,
+                    format!(
+                        " There is no skill {}.",
+                        make_safe(&name["/skill:".len()..])
+                    ),
+                )]
+            }
+            slash::SlashAction::Unknown(name) => vec![Line::plain("  ")
+                .with(Tone::Bad, "✗")
+                .with(Tone::Plain, format!(" {name} is not a command. "))
+                .with(Tone::Dim, "/help lists them.")],
+            // Only a command of the chat's own gets here, and the screen does
+            // these itself.
+            slash::SlashAction::NotSlash
+            | slash::SlashAction::Sessions(_)
+            | slash::SlashAction::Plan(_)
+            | slash::SlashAction::Go(_)
+            | slash::SlashAction::Paste(_)
+            | slash::SlashAction::New => Vec::new(),
+        };
+        if !lines.is_empty() {
+            self.say(lines).await;
+        }
+        if leaving {
+            Next::Leave
+        } else {
+            Next::Go
         }
     }
 
-    /// Puts one file to the person and waits for their word.
-    async fn ask_about(&self, question: FileQuestion) -> Said {
-        let (over, mut said) = mpsc::channel(1);
-        self.screen.send(AskAboutFile { question, over }).await;
-        // Closed without a word: the terminal is gone.
-        said.recv().await.unwrap_or(Said::Later)
+    /// `/retry`: puts the last question to the model again. That ends the
+    /// command.
+    async fn retry(&self) -> Vec<Line> {
+        let chat = self.sources.chat.running().await;
+        match chat.filter(|_| self.sources.chat.view().retry().is_some()) {
+            Some(chat) => {
+                chat.send(TryAgain).await;
+                Vec::new()
+            }
+            None => vec![Line::dim("  There is no message to send again.")],
+        }
+    }
+
+    /// `/back`: shows where the chat can go back to.
+    async fn back(&self) -> Vec<Line> {
+        let found = match self.sources.chat.running().await {
+            Some(chat) => chat.ask(WhereTo).await.ok(),
+            None => None,
+        };
+        let Some(PlacesFound { places }) = found else {
+            return vec![refused("The chat did not answer.".to_string())];
+        };
+        // What waits stays where it is until the person is done there.
+        let _ = self.sources.screen.ask(ShowPlaces { places }).await;
+        Vec::new()
+    }
+
+    /// `/clear`: the model starts from an empty conversation.
+    async fn clear(&self) -> Line {
+        let cleared = match self.sources.chat.running().await {
+            Some(chat) => chat.ask(Clear).await.is_ok_and(|cleared| cleared.done),
+            None => false,
+        };
+        // The database keeps the earlier messages; deleting them would be a
+        // surprise. New ones start afresh.
+        if cleared {
+            Line::dim("  The model starts from an empty conversation. Earlier messages stay saved.")
+        } else {
+            refused("The chat could not start again. It goes on as it was.".to_string())
+        }
+    }
+
+    async fn receipt(&self) -> Vec<Line> {
+        let sources = self.sources;
+        match sources.receipt().await {
+            Some(receipt) => receipt.lines(&sources.spend().await, &sources.plans().await),
+            None if sources.records.is_some() => {
+                vec![Line::dim(
+                    "  No turn of this conversation is on record yet.",
+                )]
+            }
+            None => vec![Line::dim(
+                "  Turns are not recorded: record_chat is off under [cli] in your config.",
+            )],
+        }
     }
 
     /// `/agents`: asks about the project's instruction files again, those
     /// the person has answered about included.
-    async fn agents(&self, agents: &Option<AgentsDesk>) {
-        let Some(desk) = agents else {
-            return self.say(vec![Line::dim(format!("  {NOT_USED}"))]).await;
+    async fn agents(&self) -> Vec<Line> {
+        let skills = Skills::of(self.ai);
+        skills.look().await;
+        let theirs = skills.of_project();
+        let said = match &self.sources.agents {
+            None => vec![Line::dim(format!("  {NOT_USED}"))],
+            Some(desk) => match desk.all().await {
+                Ok(files) if files.is_empty() && theirs.is_empty() => {
+                    vec![Line::dim(format!("  {NO_FILES}"))]
+                }
+                Ok(files) => {
+                    self.sources.ask_again(desk, files).await;
+                    Vec::new()
+                }
+                Err(why) => vec![refused(why)],
+            },
         };
-        let files = match desk.all().await {
-            Ok(files) => files,
-            Err(why) => return self.say(vec![refused(why)]).await,
-        };
-        if files.is_empty() {
-            self.say(vec![Line::dim(format!("  {NO_FILES}"))]).await;
-        }
-        for (shown, question) in files {
-            let said = self.ask_about(question).await;
-            if let Some(note) = desk.answered(shown, said).await {
-                self.say(vec![Line::dim(format!("  {note}"))]).await;
-            }
-        }
+        self.sources.ask_about_skills(&skills, theirs).await;
+        said
     }
 
     async fn say(&self, lines: Vec<Line>) {
-        self.screen.send(Say { lines }).await;
-    }
-
-    /// Runs a command of the person's own and puts it in the conversation.
-    ///
-    /// The shell actor runs it and tells the screen what it prints. This
-    /// waits for its end, passing on a request to stop it. The command and
-    /// what it printed then join the conversation as something the person
-    /// said, and are saved with the session like any message. No request is
-    /// made: the model reads the note with the next message.
-    async fn command(
-        &self,
-        command: &str,
-        heard: &mut mpsc::Receiver<Signal>,
-        saved: &mut Saved,
-    ) -> Result<Next, ActonAIError> {
-        if command.is_empty() {
-            self.say(vec![Line::dim(
-                "  Type the command after the !, as in !git status.",
-            )])
-            .await;
-            return Ok(Next::Go);
-        }
-        // The screen is told first, so it is ready for the command's end
-        // whenever that comes.
-        let (over, mut outcome) = mpsc::channel(1);
-        self.screen.send(AwaitsCommand { over }).await;
-        let (columns, rows) = room_for_output();
-        let run = RunCommand::new(command, self.screen)
-            .room(columns, rows)
-            .window(self.window);
-        let id = run.id().clone();
-        self.shell.send(run).await;
-        let shell = self.shell.tracker();
-
-        let mut leaving = false;
-        let finished = loop {
-            tokio::select! {
-                biased;
-                finished = outcome.recv() => break finished,
-                // A shell that is gone reports nothing more.
-                () = shell.wait() => break None,
-                signal = heard.recv(), if !leaving => match signal {
-                    Some(Signal::Interrupt) => {
-                        self.shell.send(StopCommand { id: id.clone() }).await;
-                    }
-                    Some(Signal::Quit) | None => {
-                        leaving = true;
-                        self.shell.send(StopCommand { id: id.clone() }).await;
-                    }
-                    // The screen holds messages back while a command runs.
-                    Some(Signal::Submit(_)) => {}
-                },
-            }
-        };
-        // There is no word of the end only when the screen or the shell has
-        // stopped.
-        let Some(finished) = finished else {
-            return Ok(Next::Leave);
-        };
-
-        // A command that never ran left nothing to tell the model about.
-        if let Some(note) = finished.note {
-            self.conv.note(note).await;
-            self.conv.sync().await?;
-            flush_new_messages(self.conv, &self.persist, saved, Turn::added()).await?;
-        }
-        if finished.ending == Ending::Exited(Some(0))
-            && shell::changes_only_its_own_shell(&finished.command)
-        {
-            self.say(vec![Line::dim(
-                "  Each command starts in the chat's working directory, so this does not carry \
-                 over to the next one. Put what follows on the same line, as in !cd docs && ls.",
-            )])
-            .await;
-        }
-        Ok(if leaving { Next::Leave } else { Next::Go })
-    }
-
-    /// Runs one turn and saves what it added to the conversation.
-    ///
-    /// A turn the model or its provider failed is reported and the chat
-    /// goes on. Only a failure to save ends the chat, because carrying on
-    /// would lose what is said from here.
-    async fn turn(
-        &self,
-        mut sent: Sent<'_>,
-        heard: &mut mpsc::Receiver<Signal>,
-        carried: &mut Carried,
-    ) -> Result<Next, ActonAIError> {
-        let text = sent.text;
-        // A file that changed since the last message is shown before this
-        // one goes out.
-        self.settle_files(&carried.agents).await;
-        self.screen.send(TurnBegan).await;
-        let files = match &carried.agents {
-            Some(desk) => {
-                let (files, said) = desk.give(self.conv).await;
-                if !said.is_empty() {
-                    let said = said.into_iter().map(|line| Line::dim(format!("  {line}")));
-                    self.say(said.collect()).await;
-                }
-                files
-            }
-            None => Vec::new(),
-        };
-        let news = tell_memory_news(
-            self.conv,
-            self.memory.as_ref(),
-            &sent,
-            &self.persist,
-            &mut carried.saved,
-        );
-        if let Some(said) = news.await? {
-            self.say(vec![Line::dim(format!("  {said}"))]).await;
-        }
-
-        // One that is sent again has its pictures.
-        if !sent.content.has_images() {
-            let (content, said) = pictures::prepared(Some(self.files), text).await;
-            sent.content = content;
-            if !said.is_empty() {
-                self.say(said).await;
-            }
-        }
-
-        let turn = TurnId::new();
-        let recorder = match &self.records {
-            Some(records) => Some(records.begin(&turn, text, &files).await),
-            None => None,
-        };
-        let mut options = sent
-            .options()
-            .leave_out_refused_images()
-            .stream_to(self.screen)
-            .add_from(self.screen)
-            .context_sources(files.iter().cloned());
-        if let Some(Ok(recorder)) = &recorder {
-            options = options.record(recorder).turn_id(turn.clone());
-        }
-        if let Some(changes) = &self.changes {
-            options = changes.keep(&turn, options).await;
-        }
-
-        let mut leaving = false;
-        let outcome = {
-            let work = self.conv.send_with(sent.content.clone(), options);
-            tokio::pin!(work);
-            loop {
-                tokio::select! {
-                    outcome = &mut work => break Some(outcome),
-                    signal = heard.recv() => match signal {
-                        Some(Signal::Interrupt) => break None,
-                        Some(Signal::Quit) | None => {
-                            leaving = true;
-                            break None;
-                        }
-                        // The screen holds messages back while a turn runs.
-                        Some(Signal::Submit(_)) => {}
-                    },
-                }
-            }
-        };
-
-        let (ended, ending) = match &outcome {
-            Some(Ok(response)) => (Ended::Completed, TurnEnding::answered(response)),
-            Some(Err(failure)) => (
-                Ended::Failed,
-                TurnEnding::Failed {
-                    why: failure.to_string(),
-                },
-            ),
-            None => (Ended::Stopped, TurnEnding::Stopped),
-        };
-        if ending == TurnEnding::Stopped {
-            // A stopped turn is still winding down. The conversation says
-            // when it is over, so that nothing it did is missing from its
-            // record, and no message it took in is sent once more. A tool
-            // that takes its time to stop does not hold the screen: the
-            // record is then taken as it stands.
-            let _ = tokio::time::timeout(STOPPED_TURN_WAIT, self.conv.sync()).await;
-        }
-        // What the turn's record says, or why there is none. `None` when
-        // turns are not recorded.
-        let recorded = match (&self.records, recorder) {
-            (Some(records), Some(Ok(_))) => Some(records.over(&turn, ending).await),
-            (_, Some(Err(why))) => Some(Err(why)),
-            _ => None,
-        };
-        let receipt = recorded.as_ref().map(|recorded| match recorded {
-            Ok(recorded) => Receipt::of(recorded.receipt.clone(), Ok(recorded.file.clone())),
-            Err(why) => Receipt::unrecorded(&turn, why.clone()),
-        });
-        let failure = match &outcome {
-            Some(Err(failure)) => failure_lines(failure),
-            _ => Vec::new(),
-        };
-        // What the turn was made with, held against the turn before it.
-        let (earlier, setups) = match &recorded {
-            Some(Ok(recorded)) => (
-                recorded.earlier_setup.as_ref(),
-                &recorded.receipt.setups[..],
-            ),
-            _ => (None, &[][..]),
-        };
-        let mut notes: Vec<Line> = setup::said_of_turn(earlier, setups)
-            .into_iter()
-            .map(|said| Line::dim(format!("  {said}")))
-            .collect();
-        // What the turn did is known from its calls, whatever its answer
-        // says of them.
-        if let (Some(_), Some(Ok(response))) = (&self.memory, &outcome) {
-            if claims_a_change_it_did_not_make(response) {
-                notes.push(Line::dim(format!("  {MEMORY_UNCHANGED_NOTE}")));
-            }
-        }
-        let went_without = match &outcome {
-            Some(Ok(response)) => response.images_left_out.as_ref(),
-            _ => None,
-        };
-        notes.extend(went_without.and_then(pictures::answered_without));
-        // The pages the turn drew on, from its calls: the record's when
-        // there is one, since a turn that failed or was stopped has no
-        // answer to read them from.
-        let sources = super::sources::lines(&match (&receipt, &outcome) {
-            (Some(receipt), _) if receipt.not_recorded().is_none() => receipt.sources().to_vec(),
-            (_, Some(Ok(response))) => crate::tools::sources(&response.tool_calls),
-            _ => Vec::new(),
-        });
-        // Wait for the screen before saving: what the turn sent it is
-        // drawn, in order, ahead of anything said about the turn below.
-        let _drawn = self
-            .screen
-            .ask(TurnOver {
-                ended,
-                went_in: self.conv.ids_added_while_it_worked(),
-                failure,
-                brief: receipt.as_ref().map(Receipt::brief),
-                spend: self.spend().await,
-                plans: self.plans().await,
-                setup: setups.first().map(|setup| setup.id().short()),
-                notes,
-                sources,
-            })
-            .await;
-        if let Some(mut receipt) = receipt {
-            // The file has been written as the turn went. This waits for
-            // its last write, with how the turn ended.
-            if let (Some(records), None) = (&self.records, receipt.not_recorded()) {
-                match records.kept(&turn).await {
-                    Ok(None) => {}
-                    Ok(Some(went)) => {
-                        self.say(vec![Line::dim(format!("  {went}"))]).await;
-                    }
-                    Err(why) => receipt = receipt.not_kept(why),
-                }
-            }
-            if let Some(why) = receipt.not_recorded() {
-                self.say(vec![Line::dim(format!(
-                    "  This turn's record was not kept: {why}"
-                ))])
-                .await;
-            }
-            carried.receipt = Some(receipt);
-            // `/context earlier` starts from the last turn again.
-            carried.looked_at = None;
-        }
-        let saved = &mut carried.saved;
-
-        match outcome {
-            Some(Ok(response)) => {
-                let turn = sent.turn(&response.compactions);
-                flush_new_messages(self.conv, &self.persist, saved, turn).await?;
-                // The model can say goodbye; only the person ends the
-                // chat.
-                if self.conv.should_exit() {
-                    self.conv.clear_exit();
-                    self.say(vec![Line::dim("  The chat stays open. Ctrl+D leaves.")])
-                        .await;
-                }
-            }
-            Some(Err(_)) => {
-                // The message, and any tool calls that finished before the
-                // failure, are part of the session.
-                flush_new_messages(self.conv, &self.persist, saved, sent.turn(&[])).await?;
-            }
-            None => flush_new_messages(self.conv, &self.persist, saved, sent.turn(&[])).await?,
-        }
-        Ok(if leaving { Next::Leave } else { Next::Go })
+        self.sources.say(lines).await;
     }
 
     /// `/again`: runs the conversation's last recorded turn several more
@@ -2115,7 +2104,7 @@ impl Chat<'_> {
         carried: &mut Carried,
         leaving: &mut bool,
     ) -> Vec<Line> {
-        let (Some(records), Some(runs)) = (&self.records, self.again) else {
+        let (Some(records), Some(runs)) = (&self.sources.records, self.again) else {
             return vec![Line::dim(
                 "  A turn is run again from its record, and turns are not recorded: \
                  record_chat is off under [cli] in your config.",
@@ -2171,7 +2160,7 @@ impl Chat<'_> {
         }
 
         // From here Ctrl+C stops the runs, and does not leave the chat.
-        self.screen.send(Working).await;
+        self.sources.screen.send(Working).await;
         let (ear, mut reports) = Ear::open(self.ai).await;
         let start = StartRuns::new(plan.batch.clone(), &ear).agreeing_to(plan.needs_yes.clone());
         let over = match runs.ask(start).await {
@@ -2205,10 +2194,11 @@ impl Chat<'_> {
         // It has nothing left to hear.
         let _ = ear.stop().await;
         // The runs' spend is on this chat's books.
-        self.screen
+        self.sources
+            .screen
             .send(Spent {
-                spend: self.spend().await,
-                plans: self.plans().await,
+                spend: self.sources.spend().await,
+                plans: self.sources.plans().await,
             })
             .await;
         match over {
@@ -2216,7 +2206,11 @@ impl Chat<'_> {
                 let home = dirs::home_dir();
                 let mut lines =
                     super::again::summary(&over, plan.expect.is_some(), home.as_deref());
-                let limit = self.records.as_ref().map_or(0, ChatRecords::limit_mb);
+                let limit = self
+                    .sources
+                    .records
+                    .as_ref()
+                    .map_or(0, ChatRecords::limit_mb);
                 let made_room = turn_shelf::said_of_runs(over.removed, over.removed_bytes, limit);
                 lines.extend(made_room.map(|said| Line::dim(format!("  {said}"))));
                 lines
@@ -2266,9 +2260,8 @@ impl Chat<'_> {
                     match signal {
                         Some(Signal::Interrupt) => {}
                         Some(Signal::Quit) | None => *leaving = true,
-                        // The screen holds messages back until the loop is
-                        // ready, so none is lost here.
-                        Some(Signal::Submit(_)) => continue,
+                        // None begins before this one is over.
+                        Some(Signal::Errand { .. } | Signal::WentBack(_)) => continue,
                     }
                     stopping = true;
                     runs.send(StopRuns::new(plan.batch.clone())).await;
@@ -2282,13 +2275,18 @@ impl Chat<'_> {
     /// the turn that was shown. Read from the turns' records, so a chat that
     /// was taken up again shows them too.
     async fn context(&self, rest: &str, carried: &mut Carried) -> Vec<Line> {
-        let Some(records) = &self.records else {
+        let Some(records) = &self.sources.records else {
             return vec![Line::dim(
                 "  What the model was sent is read from a turn's record, and turns are not \
                  recorded: record_chat is off under [cli] in your config.",
             )];
         };
+        // The turn that ended last, when it was in this sitting.
+        let newest = self.sources.chat.view().last_turn;
+        let newest = newest.as_ref().map(|last| last.turn.clone());
         let shown = carried.looked_at.clone();
+        let shown = shown.filter(|(_, then)| *then == newest);
+        let shown = shown.map(|(shown, _)| shown);
         let (which, none) = match (rest, shown) {
             ("", _) | ("summary", None) => (
                 Some(WhichTurn::Last),
@@ -2322,7 +2320,7 @@ impl Chat<'_> {
         let Some(at) = at else {
             return vec![Line::dim(none)];
         };
-        carried.looked_at = Some(at.turn.clone());
+        carried.looked_at = Some((at.turn.clone(), newest));
         if rest == "summary" {
             super::context::summary_lines(&at)
         } else {
@@ -2342,7 +2340,7 @@ impl Chat<'_> {
         carried: &mut Carried,
         leaving: &mut bool,
     ) -> Vec<Line> {
-        let (Some(records), Some(cases)) = (&self.records, self.keeper_of_cases) else {
+        let (Some(records), Some(cases)) = (&self.sources.records, self.keeper_of_cases) else {
             return vec![Line::dim(
                 "  A case is made from a turn's record, and turns are not recorded: \
                  record_chat is off under [cli] in your config.",
@@ -2440,8 +2438,8 @@ impl Chat<'_> {
         .await;
 
         // From here Ctrl+C stops the asking, and does not leave the chat.
-        self.screen.send(Working).await;
-        let conversation = ask.conversation.clone();
+        self.sources.screen.send(Working).await;
+        let skip = SkipCheck::new(ask.conversation.clone()).only(ask.request.clone());
         let asking = cases.ask(ask);
         tokio::pin!(asking);
         let mut skipped = false;
@@ -2453,12 +2451,11 @@ impl Chat<'_> {
                     match signal {
                         Some(Signal::Interrupt) => {}
                         Some(Signal::Quit) | None => *leaving = true,
-                        // The screen holds messages back until the loop is
-                        // ready, so none is lost here.
-                        Some(Signal::Submit(_)) => continue,
+                        // None begins before this one is over.
+                        Some(Signal::Errand { .. } | Signal::WentBack(_)) => continue,
                     }
                     skipped = true;
-                    cases.send(SkipCheck::new(conversation.clone())).await;
+                    cases.send(skip.clone()).await;
                 },
             }
         };
@@ -2526,7 +2523,7 @@ impl Chat<'_> {
             && crate::cli::commands::login::open_browser(sign_in.url());
         // From here Esc gives the sign-in up, and does not leave the chat.
         // That holds before the words that say so are on the screen.
-        self.screen.send(Working).await;
+        self.sources.screen.send(Working).await;
         self.say(vec![
             Line::of(Tone::Strong, "  Continue with ChatGPT"),
             Line::dim(if opened {
@@ -2559,9 +2556,8 @@ impl Chat<'_> {
                         *leaving = true;
                         cancel.cancel().await;
                     }
-                    // The screen holds messages back until the loop is
-                    // ready, so none is lost here.
-                    Some(Signal::Submit(_)) => {}
+                    // None begins before this one is over.
+                    Some(Signal::Errand { .. } | Signal::WentBack(_)) => {}
                 },
             }
         };
@@ -2635,7 +2631,7 @@ impl Chat<'_> {
     /// someone is signed in, and its keeper is told what is so now.
     async fn tell_settings_who_is_signed_in(&self) {
         #[cfg(any(feature = "tls-ring", feature = "fips"))]
-        if let (Some(keeper), Some(chatgpt)) = (self.keeper, self.ai.chatgpt()) {
+        if let (Some(keeper), Some(chatgpt)) = (&self.sources.keeper, self.ai.chatgpt()) {
             if let Ok(status) = chatgpt.status().await {
                 keeper
                     .send(crate::cli::settings::keeper::SignedIn {
@@ -2654,37 +2650,6 @@ impl Chat<'_> {
     #[cfg(not(any(feature = "tls-ring", feature = "fips")))]
     async fn logout(&self) -> Vec<Line> {
         vec![no_plan_here()]
-    }
-
-    /// What has been spent, for the status row.
-    ///
-    /// Against a cap, it is what the cap counts. Without one, it is what
-    /// this chat's requests cost, once there are any. Nothing when that is
-    /// not known: a provider that answered has no price.
-    async fn spend(&self) -> Spends {
-        let usage = self.ai.usage().await;
-        usage.map_or_else(
-            |_| Spends::default(),
-            |usage| Spends::of(&usage, self.ai.provider_names()),
-        )
-    }
-
-    /// What each provider that is a ChatGPT plan has used, for the status
-    /// row and the receipt. Empty when no provider is one, and when the
-    /// books cannot be read.
-    async fn plans(&self) -> Plans {
-        let plans: Vec<String> = self
-            .ai
-            .provider_names()
-            .filter(|name| self.ai.uses_chatgpt_plan(name))
-            .collect();
-        if plans.is_empty() {
-            return Plans::new();
-        }
-        match self.ai.usage().await {
-            Ok(usage) => usage.plan_use(plans.iter().map(String::as_str)),
-            Err(_) => Plans::new(),
-        }
     }
 }
 
@@ -2756,7 +2721,7 @@ fn step_here(remedy: &Remedy) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn help() -> Vec<Line> {
+fn help(skills: &Skills) -> Vec<Line> {
     let mut lines = vec![Line::of(Tone::Strong, "  Commands")];
     for &(name, what) in slash::COMMANDS {
         lines.push(
@@ -2765,6 +2730,7 @@ fn help() -> Vec<Line> {
                 .with(Tone::Plain, what),
         );
     }
+    lines.extend(skills.help());
     lines.push(Line::new());
     lines.push(Line::of(Tone::Strong, "  Your own commands"));
     for (name, what) in [
@@ -2796,8 +2762,20 @@ fn help() -> Vec<Line> {
             "start a new line; so does a \\ at the end of one",
         ),
         ("Esc, Ctrl+C", "stop the turn in progress"),
+        (
+            "Esc Esc",
+            "on an empty box: go back to before an earlier message",
+        ),
         ("Ctrl+C", "clear the box; twice on an empty box leaves"),
         ("Up, Down", "earlier messages; Up takes a queued one back"),
+        (
+            "Shift+Tab",
+            "have the model show a plan before it changes anything, or no longer",
+        ),
+        (
+            "Ctrl+R",
+            "find an earlier message, in the project's other chats too; Enter takes it into the box",
+        ),
         (
             "@",
             "list the project's files; Up and Down choose, Enter picks",
@@ -2814,7 +2792,20 @@ fn help() -> Vec<Line> {
     lines
 }
 
-fn history_lines(messages: &[Message]) -> Vec<Line> {
+/// What was typed of a message: without the text of the skill it started.
+pub(super) fn typed_in(sent: &str) -> &str {
+    StartedSkill::read(sent).map_or(sent, |(typed, _)| typed)
+}
+
+/// What the model has of the chat. An answer that broke off is listed with
+/// it, though the model gets that with the next message.
+fn history_lines(rows: &[Row], messages: &[Message]) -> Vec<Line> {
+    let unfinished = Unfinished::of(rows, messages).and_then(|unfinished| unfinished.wrote);
+    let messages: Vec<Message> = messages
+        .iter()
+        .cloned()
+        .chain(unfinished.map(Message::assistant))
+        .collect();
     if messages.is_empty() {
         return vec![Line::dim("  No messages yet.")];
     }
@@ -2830,9 +2821,23 @@ fn history_lines(messages: &[Message]) -> Vec<Line> {
                 .and_then(|said| said.notes.into_iter().next());
             let (who, text) = match noted {
                 Some(Noted::Command(ran)) => ("command".to_string(), ran.to_string()),
-                Some(Noted::MemoryChanged(changes)) => ("memory".to_string(), changes),
+                Some(Noted::MemoryChanged(changes)) => {
+                    ("memory".to_string(), changes.text.to_string())
+                }
+                Some(Noted::SkillsChanged(changes)) => {
+                    ("skills".to_string(), changes.text.to_string())
+                }
+                Some(Noted::BrokeOff(cause)) => {
+                    let why = match cause {
+                        BrokeOff::Stopped => "you stopped the answer above",
+                        BrokeOff::Left => "you left before the answer above was finished",
+                        BrokeOff::Failed => "the answer above failed",
+                        BrokeOff::CutOff => "the answer above was cut off when the program ended",
+                    };
+                    ("note".to_string(), why.to_string())
+                }
                 Some(Noted::Other(other)) => ("note".to_string(), other),
-                None => (message.role.to_string(), text.into_owned()),
+                None => (message.role.to_string(), typed_in(&text).to_string()),
             };
             let text = text.trim_start().replace('\n', " ");
             Line::dim(format!("  {index:>3} {who:<9} "))
@@ -2848,12 +2853,20 @@ mod tests {
     #[test]
     fn a_note_is_listed_as_what_it_is_and_a_question_as_the_users() {
         let ran = format!("{}\n$ ls\n(no output)\n[exit code 0]", shell::NOTE_OPENING);
-        let listed = history_lines(&[
-            Message::user(note::wrap(&ran)),
-            Message::user(note::wrap("It rains outside.")),
-            Message::user("Shall I go out?"),
-            Message::assistant("Take an umbrella."),
-        ]);
+        let listed = history_lines(
+            &[],
+            &[
+                Message::user(note::wrap(&ran)),
+                Message::user(note::wrap("It rains outside.")),
+                Message::user("Shall I go out?"),
+                Message::assistant("Take an umbrella."),
+                Message::user(
+                    "/tidy src\n\n[skill tidy skill_01h455vb4pex5vsknk084sn02q] The person started \
+                     this skill with the line above. Its instructions follow.\n\nSort the imports.\n\n\
+                     [end of skill skill_01h455vb4pex5vsknk084sn02q]",
+                ),
+            ],
+        );
         let listed: Vec<String> = listed.iter().map(Line::text).collect();
         assert_eq!(
             listed,
@@ -2862,6 +2875,7 @@ mod tests {
                 "    1 note      It rains outside.",
                 "    2 user      Shall I go out?",
                 "    3 assistant Take an umbrella.",
+                "    4 user      /tidy src",
             ]
         );
     }
@@ -2917,20 +2931,13 @@ mod tests {
         }
     }
     use crate::actor_host::ActorHost;
-    use crate::approval::desk::Answer;
-    use crate::conversation::Adding;
-    use crate::policy::ToolInvocation;
-    use crate::types::{CorrelationId, TurnId};
+    use crate::input::Goes;
+    use crate::session::row::Question;
+    use crate::session::rules::{Event as InRules, Outcome as How, Rules};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     /// A screen actor on a real runtime, drawing to the test's own stdout,
     /// with the loop's end of the channel in hand.
-    async fn started(runtime: &mut ActorRuntime) -> (ActorHandle, mpsc::Receiver<Signal>) {
-        let (screen, heard, _clock) = started_with_clock(runtime).await;
-        (screen, heard)
-    }
-
-    /// As [`started`], with the clock the screen reads in hand.
     async fn started_with_clock(
         runtime: &mut ActorRuntime,
     ) -> (ActorHandle, mpsc::Receiver<Signal>, ManualClock) {
@@ -2940,22 +2947,30 @@ mod tests {
         screen.model.signals = Some(signals);
         screen.model.clock = Arc::new(clock.clone());
         handle_messages(&mut screen);
+        screen.mutate_on::<Passed>(|_actor, ctx| {
+            let reply = ctx.reply_envelope();
+            Reply::pending(async move { reply.send(PassedOn).await })
+        });
         (screen.start().await, heard, clock)
     }
 
-    /// The end of a turn that was not recorded.
-    fn over(ended: Ended) -> TurnOver {
-        TurnOver {
-            ended,
-            went_in: Vec::new(),
-            failure: Vec::new(),
-            brief: None,
-            spend: Spends::default(),
-            plans: Plans::new(),
-            setup: None,
-            notes: Vec::new(),
-            sources: Vec::new(),
-        }
+    /// Asked of an actor: has it handled everything it was sent?
+    #[acton_message]
+    struct Passed;
+
+    #[acton_message]
+    struct PassedOn;
+
+    impl Request for Passed {
+        type Response = PassedOn;
+    }
+
+    /// How the chat stands, for the screen.
+    fn seen(rules: &Rules) -> Seen {
+        Seen(Latest {
+            view: rules.view(),
+            ..Latest::default()
+        })
     }
 
     fn key(code: KeyCode, at: Instant) -> Input {
@@ -3000,7 +3015,15 @@ mod tests {
         handle_messages(&mut screen);
         let screen = screen.start().await;
 
-        screen.send(TurnBegan).await;
+        let at = EventTime::wall_clock();
+        let mut chat = Rules::new(Arc::default());
+        let _ = chat.apply(InRules::Submitted {
+            row: RowId::new(),
+            said: Question::new("hello"),
+            goes: Goes::AtTheNextPause,
+            at,
+        });
+        screen.send(seen(&chat)).await;
         screen
             .send(Input {
                 events: vec![(Event::FocusLost, Instant::now())],
@@ -3009,22 +3032,44 @@ mod tests {
             .await;
         let (over, _said) = mpsc::channel(1);
         let question = FileQuestion {
+            called: "AGENTS.md".to_string(),
+            is_skill: false,
             why: "The project has instructions.",
             places: vec!["AGENTS.md".to_string()],
             text: vec!["Use tabs.".to_string()],
             whole: None,
             answered: false,
         };
-        screen.send(AskAboutFile { question, over }).await;
+        let (_held, leash) = watch::channel(());
+        let ask = AskAboutFile {
+            question,
+            over,
+            leash,
+        };
+        screen.send(ask).await;
         let asked = u64::MAX / 2 + 1;
         screen.send(Withdrawn { ticket: asked }).await;
-        screen
-            .ask(super::tests::over(Ended::Failed))
-            .await
-            .expect("it answers");
+        let turn = chat.view().turn.expect("a turn runs").turn;
+        let _ = chat.apply(InRules::TurnEnded {
+            turn: turn.clone(),
+            outcome: How::failed("the provider is down"),
+            at,
+        });
+        let row = chat.view().unsaved.rows[0].clone();
+        let _ = chat.apply(InRules::Saved { row, at });
+        let _ = chat.apply(InRules::TurnSettled { turn });
+        screen.send(seen(&chat)).await;
+        let row = RowId::new();
+        let _ = chat.apply(InRules::ErrandSent {
+            row: row.clone(),
+            text: "/again".into(),
+            at,
+        });
+        screen.send(seen(&chat)).await;
         screen.send(Working).await;
         screen.send(key(KeyCode::Char('c'), Instant::now())).await;
-        screen.send(Ready).await;
+        let _ = chat.apply(InRules::ErrandOver { row, at });
+        screen.send(seen(&chat)).await;
 
         for expected in [
             Happened::WorkBegan,
@@ -3042,171 +3087,54 @@ mod tests {
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
-    #[tokio::test]
-    async fn a_typed_message_reaches_the_loop_when_enter_is_pressed() {
-        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let (screen, mut heard) = started(&mut runtime).await;
-
-        type_text(&screen, "hello").await;
-        screen.send(key(KeyCode::Enter, Instant::now())).await;
-
-        assert!(matches!(heard.recv().await, Some(Signal::Submit(text)) if text == "hello"));
-        runtime.shutdown_all().await.expect("a clean shutdown");
-    }
-
-    #[tokio::test]
-    async fn a_message_entered_during_a_turn_is_sent_when_the_loop_is_ready() {
-        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let (screen, mut heard) = started(&mut runtime).await;
-
-        type_text(&screen, "first").await;
-        screen.send(key(KeyCode::Enter, Instant::now())).await;
-        assert!(matches!(heard.recv().await, Some(Signal::Submit(text)) if text == "first"));
-
-        screen.send(TurnBegan).await;
-        type_text(&screen, "second").await;
-        screen.send(key(KeyCode::Enter, Instant::now())).await;
-        screen
-            .ask(over(Ended::Completed))
-            .await
-            .expect("the screen answers");
-        assert!(
-            heard.try_recv().is_err(),
-            "held back until the loop is ready"
-        );
-
-        screen.send(Ready).await;
-        assert!(matches!(heard.recv().await, Some(Signal::Submit(text)) if text == "second"));
-        runtime.shutdown_all().await.expect("a clean shutdown");
-    }
-
-    /// Asks the screen what a running turn asks it.
+    /// Stands where the outbox does.
     #[acton_actor]
-    struct AskingTurn {
-        handed: Option<mpsc::Sender<Adding>>,
+    struct TakesWhatIsEntered {
+        entered: Option<mpsc::Sender<String>>,
     }
 
     #[tokio::test]
-    async fn a_waiting_messages_pictures_are_read_once_and_spoken_of_when_it_goes_in() {
-        let folder = tempfile::tempdir().expect("a folder");
-        std::fs::write(folder.path().join("a.png"), b"\x89PNG\r\n\x1a\n").expect("written");
-        std::fs::write(folder.path().join("b.png"), "text").expect("written");
+    async fn what_is_entered_goes_to_the_chat_and_its_commands_to_the_loop() {
         let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let config = crate::mention::ProjectFilesConfig::new(folder.path());
-        let files = ProjectFiles::start(&mut runtime, config).await;
-
-        let mut screen = runtime.new_actor::<LiveScreen>();
-        screen.model.files = Some(files);
-        screen.model.screen.turn_began(Instant::now());
-        handle_messages(&mut screen);
-        let (told, mut stopped) = mpsc::channel(1);
-        screen.after_stop(move |actor| {
-            let unsaid = actor.model.read_ahead.values();
-            let _ = told.try_send(unsaid.map(|(_, said)| said.len()).sum::<usize>());
-            Reply::ready()
-        });
-        let screen = screen.start().await;
-        type_text(&screen, "first").await;
-        screen.send(key(KeyCode::Enter, Instant::now())).await;
-        type_text(&screen, "see @a.png and @b.png ").await;
-        screen.send(key(KeyCode::Enter, Instant::now())).await;
-
-        let (hands, mut handed) = mpsc::channel(1);
-        let mut turn = runtime.new_actor::<AskingTurn>();
-        turn.model.handed = Some(hands);
-        turn.mutate_on_sync::<Adding>(|actor, ctx| {
-            if let Some(hands) = &actor.model.handed {
-                let _ = hands.try_send(ctx.message().clone());
+        let (entered, mut taken) = mpsc::channel(4);
+        let mut outbox = runtime.new_actor::<TakesWhatIsEntered>();
+        outbox.model.entered = Some(entered);
+        outbox.mutate_on_sync::<Entered>(|actor, ctx| {
+            if let Some(entered) = &actor.model.entered {
+                let _ = entered.try_send(ctx.message().text.clone());
             }
         });
-        let turn = turn.start().await;
-        let to_screen = turn.create_envelope(Some(screen.reply_address()));
-        for ask in 1..=2 {
-            // The keys and the question come from two sides, so the message
-            // may not be in the queue yet when it is first asked for.
-            let handed = loop {
-                to_screen.send(AnythingToAdd::new(TurnId::new(), ask)).await;
-                let handed = handed.recv().await.expect("the screen answers");
-                if !handed.messages.is_empty() {
-                    break handed;
-                }
-                tokio::task::yield_now().await;
-            };
-            assert_eq!(handed.messages[0].content.images().count(), 1);
-            // The second time it is not read again.
-            let _ = std::fs::remove_file(folder.path().join("a.png"));
-        }
-        screen.stop().await.expect("it stops");
-        let unsaid = stopped.recv().await;
-        assert_eq!(
-            unsaid,
-            Some(1),
-            "it has not gone in, so nothing is said yet"
-        );
-        runtime.shutdown_all().await.expect("a clean shutdown");
-    }
+        let outbox = outbox.start().await;
+        let (signals, mut heard) = mpsc::channel(SIGNALS);
+        let mut screen = runtime.new_actor::<LiveScreen>();
+        screen.model.signals = Some(signals);
+        screen.model.outbox = Some(outbox);
+        handle_messages(&mut screen);
+        let screen = screen.start().await;
 
-    #[tokio::test]
-    async fn a_message_the_turn_took_is_not_sent_again_when_only_its_end_says_so() {
-        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let (screen, mut heard) = started(&mut runtime).await;
-
-        type_text(&screen, "first").await;
-        screen.send(key(KeyCode::Enter, Instant::now())).await;
-        assert!(matches!(heard.recv().await, Some(Signal::Submit(text)) if text == "first"));
-        screen.send(TurnBegan).await;
-        for text in ["second", "third"] {
+        // Also a command: the chat says when its turn has come.
+        for text in ["hello", "/again"] {
             type_text(&screen, text).await;
             screen.send(key(KeyCode::Enter, Instant::now())).await;
+            assert_eq!(taken.recv().await.as_deref(), Some(text));
         }
-        let (hands, mut handed) = mpsc::channel(1);
-        let mut turn = runtime.new_actor::<AskingTurn>();
-        turn.model.handed = Some(hands);
-        turn.mutate_on_sync::<Adding>(|actor, ctx| {
-            if let Some(hands) = &actor.model.handed {
-                let _ = hands.try_send(ctx.message().clone());
-            }
+        assert!(heard.try_recv().is_err());
+        let mut chat = Rules::new(Arc::default());
+        let row = RowId::new();
+        let _ = chat.apply(InRules::ErrandSent {
+            row: row.clone(),
+            text: "/again".into(),
+            at: EventTime::wall_clock(),
         });
-        let turn = turn.start().await;
-        turn.create_envelope(Some(screen.reply_address()))
-            .send(AnythingToAdd::new(TurnId::new(), 1))
-            .await;
-        let handed = handed.recv().await.expect("the screen answers");
+        screen.send(seen(&chat)).await;
+        let signal = heard.recv().await;
+        assert!(matches!(signal, Some(Signal::Errand { row: at_hand, .. }) if at_hand == row));
 
-        // The turn was stopped right after it took the first of them, and
-        // its `Added` has not arrived.
-        let mut stopped = over(Ended::Stopped);
-        stopped.went_in = vec![handed.messages[0].id.clone()];
-        screen.ask(stopped).await.expect("the screen answers");
-        screen.send(Ready).await;
-
-        assert!(matches!(heard.recv().await, Some(Signal::Submit(text)) if text == "third"));
-        runtime.shutdown_all().await.expect("a clean shutdown");
-    }
-
-    #[tokio::test]
-    async fn escape_during_a_turn_asks_the_loop_to_stop_it() {
-        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let (screen, mut heard) = started(&mut runtime).await;
-
-        screen.send(TurnBegan).await;
+        // Esc stops that, and no turn.
+        screen.send(Working).await;
         screen.send(key(KeyCode::Esc, Instant::now())).await;
-
         assert!(matches!(heard.recv().await, Some(Signal::Interrupt)));
         runtime.shutdown_all().await.expect("a clean shutdown");
-    }
-
-    /// Stands where the approval desk does: asks the screen a question and
-    /// passes the answer on.
-    #[acton_actor]
-    struct Desk {
-        screen: Option<ActorHandle>,
-        answers: Option<mpsc::Sender<Answered>>,
-    }
-
-    #[acton_message]
-    struct Ask {
-        question: Question,
     }
 
     /// Lets a second pass on the screen with no key pressed.
@@ -3216,96 +3144,40 @@ mod tests {
         }
     }
 
-    /// Asked of the desk: has everything it was sent been passed on?
-    #[acton_message]
-    struct Passed;
-
-    #[acton_message]
-    struct PassedOn;
-
-    impl Request for Passed {
-        type Response = PassedOn;
-    }
-
-    /// Returns once a question sent to the desk is on the screen: the desk
-    /// has passed it on, and the screen has handled what it was sent.
-    async fn shown(desk: &ActorHandle, screen: &ActorHandle) {
-        desk.ask(Passed).await.expect("the desk answers");
-        screen
-            .ask(over(Ended::Completed))
-            .await
-            .expect("the screen answers");
-    }
-
-    async fn desk(
-        runtime: &mut ActorRuntime,
-        screen: &ActorHandle,
-    ) -> (ActorHandle, mpsc::Receiver<Answered>) {
-        let (answers, answered) = mpsc::channel(4);
-        let mut desk = runtime.new_actor::<Desk>();
-        desk.model.screen = Some(screen.clone());
-        desk.model.answers = Some(answers);
-        desk.mutate_on::<Ask>(|actor, ctx| {
-            let question = ctx.message().question.clone();
-            let envelope = actor
-                .model
-                .screen
-                .as_ref()
-                .map(|screen| actor.handle().create_envelope(Some(screen.reply_address())));
-            Reply::pending(async move {
-                if let Some(envelope) = envelope {
-                    envelope.send(question).await;
-                }
-            })
-        });
-        desk.mutate_on::<Passed>(|_actor, ctx| {
-            let reply = ctx.reply_envelope();
-            Reply::pending(async move { reply.send(PassedOn).await })
-        });
-        desk.mutate_on::<Answered>(|actor, ctx| {
-            let answers = actor.model.answers.clone();
-            let answered = ctx.message().clone();
-            Reply::pending(async move {
-                if let Some(answers) = answers {
-                    let _ = answers.send(answered).await;
-                }
-            })
-        });
-        (desk.start().await, answered)
-    }
-
-    fn question(ticket: u64) -> (Question, watch::Sender<()>) {
+    /// Puts a question to the person at `screen`, and returns once it is
+    /// up: where the answer is heard, and what keeps the question open.
+    async fn question(screen: &ActorHandle) -> (mpsc::Receiver<Said>, watch::Sender<()>) {
+        let (over, said) = mpsc::channel(1);
         let (hold, leash) = watch::channel(());
-        let question = Question {
-            ticket,
-            invocation: ToolInvocation {
-                tool_name: "bash".to_string(),
-                arguments: serde_json::json!({ "command": "ls" }),
-                tool_call_id: "call_1".to_string(),
-                correlation_id: CorrelationId::new(),
-                turn_id: TurnId::new(),
-                conversation: None,
-                agent: None,
-                delegated_by: None,
-            },
+        let question = FileQuestion {
+            called: "AGENTS.md".to_string(),
+            is_skill: false,
+            why: "The project has instructions.",
+            places: vec!["AGENTS.md".to_string()],
+            text: vec!["Use tabs.".to_string()],
+            whole: None,
+            answered: false,
+        };
+        let ask = AskAboutFile {
+            question,
+            over,
             leash,
         };
-        (question, hold)
+        screen.send(ask).await;
+        screen.ask(Passed).await.expect("the screen answers");
+        (said, hold)
     }
 
     #[tokio::test]
     async fn a_key_pressed_after_the_question_answers_whoever_asked() {
         let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let (screen, _heard, clock) = started_with_clock(&mut runtime).await;
-        let (desk, mut answered) = desk(&mut runtime, &screen).await;
 
-        let (question, hold) = question(7);
-        desk.send(Ask { question }).await;
-        shown(&desk, &screen).await;
+        let (mut said, hold) = question(&screen).await;
         // Typed ahead, read before the question was shown: not an answer.
         screen
             .send(key(
-                KeyCode::Char('a'),
+                KeyCode::Char('n'),
                 clock.now() - Duration::from_secs(5),
             ))
             .await;
@@ -3315,60 +3187,50 @@ mod tests {
         // The key counts once time has passed with no other key.
         pass_time(&screen).await;
 
-        let answer = answered.recv().await.expect("an answer");
-        assert_eq!(answer.ticket, 7);
-        assert_eq!(answer.answer, Answer::Yes);
+        assert_eq!(said.recv().await, Some(Said::Use));
         // The call is over, which ends the task watching for it to be
         // abandoned.
         drop(hold);
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
-    /// The whole way round with the real keeper and the real screen: the
-    /// model's proposal goes on the screen, and the key the person
-    /// presses there is what changes the setting.
+    /// The terminal may be sending a picture then, so the screen does not
+    /// empty the input itself, and waits until that is done.
     #[tokio::test]
-    async fn a_key_on_the_screen_is_what_makes_a_proposed_change() {
-        use crate::cli::settings::keeper::{self, tests::a_sheet, Propose, Reach};
-        use crate::cli::settings::Id;
-
+    async fn once_the_terminal_was_asked_keys_count_when_the_old_ones_are_gone() {
         let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let (screen, _heard, clock) = started_with_clock(&mut runtime).await;
-        let keeper = keeper::start(&mut runtime, a_sheet(), Reach::default()).await;
-        keeper
-            .send(Staffed {
-                person: screen.clone(),
-            })
-            .await;
-        let temperature =
-            |sheet: Sheet| sheet.entry(Id::Temperature).expect("listed").shown.clone();
-
-        let (hold, leash) = watch::channel(());
-        let asked = keeper.ask(Propose {
-            named: "temperature".to_string(),
-            value: "0.2".to_string(),
-            reason: "steadier answers".to_string(),
-            leash,
+        let clock = ManualClock::new();
+        let (reader, mut wanted) = mpsc::unbounded_channel();
+        let mut screen = runtime.new_actor::<LiveScreen>();
+        screen.model.clock = Arc::new(clock.clone());
+        screen.model.terminal = Some(reader);
+        screen.model.asked_terminal = true;
+        handle_messages(&mut screen);
+        screen.mutate_on::<Passed>(|_actor, ctx| {
+            let reply = ctx.reply_envelope();
+            Reply::pending(async move { reply.send(PassedOn).await })
         });
-        tokio::pin!(asked);
-        // The first poll sends the proposal. Its answer waits for a key.
-        assert!(futures::poll!(&mut asked).is_pending());
-        let sheet = keeper.ask(Look).await.expect("the keeper answers");
-        assert_eq!(temperature(sheet), "0.7", "asked, and nothing changed");
-        screen
-            .ask(over(Ended::Completed))
-            .await
-            .expect("the screen answers");
-        assert!(futures::poll!(&mut asked).is_pending());
+        let screen = screen.start().await;
 
+        let (mut said, hold) = question(&screen).await;
+        assert!(matches!(wanted.try_recv(), Ok(Wanted::Fresh(1))));
         clock.advance(Duration::from_secs(2));
         screen.send(key(KeyCode::Char('y'), clock.now())).await;
         pass_time(&screen).await;
+        clock.advance(Duration::from_secs(5));
+        // A burst can have more behind it, so it was asked for once more,
+        // and only the last time counts.
+        assert!(matches!(wanted.recv().await, Some(Wanted::Fresh(2))));
+        screen.send(TypedIsFresh(1)).await;
+        screen.send(key(KeyCode::Char('y'), clock.now())).await;
+        pass_time(&screen).await;
+        clock.advance(Duration::from_secs(5));
+        assert!(matches!(wanted.recv().await, Some(Wanted::Fresh(3))));
+        screen.send(TypedIsFresh(3)).await;
+        screen.send(key(KeyCode::Char('n'), clock.now())).await;
+        pass_time(&screen).await;
 
-        let outcome = asked.await.expect("answered");
-        assert!(matches!(outcome, Outcome::Changed(_)), "{outcome:?}");
-        let sheet = keeper.ask(Look).await.expect("the keeper answers");
-        assert_eq!(temperature(sheet), "0.2");
+        assert_eq!(said.recv().await, Some(Said::LeaveOut), "no earlier `y`");
         drop(hold);
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
@@ -3377,14 +3239,11 @@ mod tests {
     async fn a_key_followed_by_more_typing_is_not_an_answer() {
         let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let (screen, _heard, clock) = started_with_clock(&mut runtime).await;
-        let (desk, mut answered) = desk(&mut runtime, &screen).await;
 
-        let (question, hold) = question(8);
-        desk.send(Ask { question }).await;
-        shown(&desk, &screen).await;
-        // "also", begun without seeing the question.
+        let (mut said, hold) = question(&screen).await;
+        // "yes but", begun without seeing the question.
         clock.advance(Duration::from_secs(2));
-        for c in "also".chars() {
+        for c in "yes but".chars() {
             screen.send(key(KeyCode::Char(c), clock.now())).await;
             clock.advance(Duration::from_millis(150));
             screen.send(Tick).await;
@@ -3395,27 +3254,29 @@ mod tests {
         screen.send(key(KeyCode::Char('n'), clock.now())).await;
         pass_time(&screen).await;
 
-        let answer = answered.recv().await.expect("an answer");
-        assert_eq!(answer.ticket, 8);
-        assert_eq!(answer.answer, Answer::No, "not the `a` of \"also\"");
+        assert_eq!(said.recv().await, Some(Said::LeaveOut), "not the first `y`");
         drop(hold);
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
     #[tokio::test]
-    async fn an_abandoned_call_is_answered_no_without_a_key() {
+    async fn a_question_nobody_waits_for_leaves_the_screen_without_a_key() {
         let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let (screen, _heard) = started(&mut runtime).await;
-        let (desk, mut answered) = desk(&mut runtime, &screen).await;
+        let (screen, _heard, clock) = started_with_clock(&mut runtime).await;
 
-        let (question, hold) = question(9);
-        desk.send(Ask { question }).await;
-        shown(&desk, &screen).await;
+        let (mut said, hold) = question(&screen).await;
         drop(hold);
-
-        let answer = answered.recv().await.expect("an answer");
-        assert_eq!(answer.ticket, 9);
-        assert_eq!(answer.answer, Answer::No);
+        // The next one is on top once the first has gone.
+        let (mut next, hold) = question(&screen).await;
+        while !said.is_closed() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(said.recv().await, None);
+        clock.advance(Duration::from_secs(5));
+        screen.send(key(KeyCode::Char('y'), clock.now())).await;
+        pass_time(&screen).await;
+        assert_eq!(next.recv().await, Some(Said::Use));
+        drop(hold);
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 }

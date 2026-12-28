@@ -108,6 +108,8 @@ cargo nextest run --workspace
 cargo test --workspace --doc
 ```
 
+On Linux, `scripts/tests-leave-nothing.sh --workspace` runs the same tests with empty data and configuration folders and fails when a test leaves a file there, as the pull request check does. It touches nothing of yours, so an acton-ai in use on the same machine does not matter. A test that saves a setting gives its runtime a folder with `config_records_in`.
+
 To focus on the model client or job selection, run one of these commands.
 
 ```bash

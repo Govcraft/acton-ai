@@ -81,6 +81,24 @@ impl Request for InForceNow {
     type Response = InForceSaid;
 }
 
+/// Request for what the model is to be given, once the files the person is
+/// asked about are not these any more: they have answered about one, put it
+/// off, or it has changed.
+///
+/// [`InForce::waiting`] names the files that wait. Where others wait already,
+/// the reply comes at once. The person takes as long as they like, so give
+/// this no short limit. The files are not read for it: ask [`InForceNow`]
+/// before you use them.
+#[acton_message]
+pub struct OnceOthersWait {
+    /// The files that waited when the asker last heard.
+    pub than: Vec<FileShown>,
+}
+
+impl Request for OnceOthersWait {
+    type Response = InForceSaid;
+}
+
 /// Request for the files as they are now, with where each stands.
 #[acton_message]
 pub struct LookNow;
@@ -259,6 +277,8 @@ pub struct InstructionFiles {
     /// Who waits to hear what became of an answer, by ticket.
     answering: HashMap<u64, OutboundEnvelope>,
     last_ticket: u64,
+    /// Who waits until the person is asked about other files than these.
+    until_others: Vec<(Vec<FileShown>, OutboundEnvelope)>,
     /// Says to the looks under way that the actor is stopping.
     stopping: CancellationToken,
 }
@@ -316,6 +336,12 @@ impl InstructionFiles {
         files.mutate_on::<InForceNow>(|actor, ctx| {
             let asker = Asker::InForce(ctx.reply_envelope());
             look_for(actor, asker)
+        });
+        files.mutate_on::<OnceOthersWait>(|actor, ctx| {
+            let than = ctx.message().than.clone();
+            let asker = ctx.reply_envelope();
+            actor.model.until_others.push((than, asker));
+            tell_who_waits(actor)
         });
         files.mutate_on::<LookNow>(|actor, ctx| {
             let asker = Asker::View(ctx.reply_envelope());
@@ -423,8 +449,10 @@ fn advance(actor: &mut ManagedActor<Started, InstructionFiles>, event: Event) ->
         }
     }
     let in_force = (!answered.is_empty()).then(|| model.state.in_force());
+    let others_wait = tell_who_waits(actor);
 
     Reply::pending(async move {
+        others_wait.await;
         for (asker, error) in refused {
             asker.send(AnswerTaken { result: Err(error) }).await;
         }
@@ -443,6 +471,27 @@ fn advance(actor: &mut ManagedActor<Started, InstructionFiles>, event: Event) ->
             listener
                 .send(InstructionsChanged { view: view.clone() })
                 .await;
+        }
+    })
+}
+
+/// Answers those who waited until the person is asked about other files.
+fn tell_who_waits(actor: &mut ManagedActor<Started, InstructionFiles>) -> Told {
+    let model = &mut actor.model;
+    // Before the first look nobody knows which files there are.
+    if model.until_others.is_empty() || model.state.latest_taken() == 0 {
+        return Reply::ready();
+    }
+    let in_force = model.state.in_force();
+    let (same, others) = std::mem::take(&mut model.until_others)
+        .into_iter()
+        .partition(|(than, _)| *than == in_force.waiting);
+    model.until_others = same;
+    let others: Vec<_> = others;
+    Reply::pending(async move {
+        for (_, asker) in others {
+            let in_force = in_force.clone();
+            asker.send(InForceSaid { in_force }).await;
         }
     })
 }

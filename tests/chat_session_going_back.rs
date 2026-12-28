@@ -15,6 +15,7 @@ use acton_ai::memory::{
     BranchSession, InitMemoryStore, ListSessions, LoadConversation, LoadTurnNotes, MemoryStore,
     PersistenceConfig, ReleaseSession, SaveSessionTurn, SessionInfo,
 };
+use acton_ai::mention::Attached;
 use acton_ai::prelude::*;
 use acton_ai::session::back::{
     ConversationBack, Did, Done, FilesBack, GoBack, GoneBack, NotBack, Places, WentBack, WhereTo,
@@ -72,9 +73,22 @@ impl App {
         self.open_through(&self.store, Some(&self.kept)).await
     }
 
-    /// Opens the chat `main`, whose model writes files.
     async fn open_through(&self, store: &ActorHandle, kept: Option<&ActorHandle>) -> Session {
-        let opened = OpenChat::named("main").or_create().ask(&self.store).await;
+        self.open_all("main", store, kept).await
+    }
+
+    async fn open_named(&self, name: &str) -> Session {
+        self.open_all(name, &self.store, Some(&self.kept)).await
+    }
+
+    /// Opens a chat whose model writes files.
+    async fn open_all(
+        &self,
+        name: &str,
+        store: &ActorHandle,
+        kept: Option<&ActorHandle>,
+    ) -> Session {
+        let opened = OpenChat::named(name).or_create().ask(&self.store).await;
         let opened = opened.expect("it opens");
         let tool = WriteFileTool::new().with_root(self.work.path().to_path_buf());
         let conversation = opened
@@ -282,6 +296,38 @@ async fn a_going_back_is_undone_and_a_file_somebody_changed_stays_until_it_is_na
     session.close(CLOSE_LIMIT).await;
 }
 
+/// The files went back to before the first message that wrote both, and then
+/// go to a later one. What was promised is what happens, and nothing counts
+/// as somebody else's change.
+#[tokio::test]
+async fn files_that_went_far_back_go_to_a_later_message_as_promised() {
+    let [first, _] = writes("a", "one");
+    let [second, wrote] = writes("b", "two");
+    let [third, wrote_again] = writes("a", "three");
+    let app = App::new(vec![first, second, wrote, third, wrote_again]).await;
+    let session = app.open().await;
+    say_both(&session).await;
+    let at = |found: &Places, nth: usize| found.points[nth].at.clone();
+    let back = GoBack::files(at(&places(&session).await, 0));
+    go(&session, back).await.expect("both go back");
+    assert_eq!((app.file("a"), app.file("b")), (None, None));
+
+    let found = places(&session).await;
+    let since = &found.points[1].since;
+    assert_eq!(since.goes_back().count(), 2, "{since:?}");
+    assert_eq!(since.asks_for().count() + since.stays().count(), 0);
+    let back = GoBack::files(at(&found, 1));
+    let gone = go(&session, back).await.expect("they go");
+
+    assert_eq!(names(done(&gone)), [("a", true), ("b", true)]);
+    assert_eq!(done(&gone).left, []);
+    assert_eq!(app.file("a").as_deref(), Some("one"));
+    assert_eq!(app.file("b").as_deref(), Some("two"));
+    let left = &places(&session).await.points[1].since;
+    assert_eq!(left.files, []);
+    session.close(CLOSE_LIMIT).await;
+}
+
 #[tokio::test]
 async fn the_conversation_goes_back_alone_and_its_files_can_follow_later() {
     let mut script = two_turns();
@@ -339,6 +385,70 @@ async fn the_conversation_goes_back_alone_and_its_files_can_follow_later() {
     assert_eq!(names(done(&gone)), [("a", false)]);
     assert_eq!(app.file("a"), None);
     session.close(CLOSE_LIMIT).await;
+}
+
+#[tokio::test]
+async fn a_copied_picture_comes_back_with_the_message_the_chat_goes_back_to() {
+    let app = App::new(vec![Round::text("A cat.")]).await;
+    let session = app.open().await;
+    let picture = Attached::bytes("copied picture", *b"\x89PNG\r\n\x1a\n").read();
+    let picture = picture.expect("a picture");
+    let asked = Question::new("what is this?").with_images([picture.clone()]);
+    let chat = session.running().await.expect("it runs");
+    let sent = chat.ask(Submit::new(asked.clone())).await;
+    assert_eq!(sent.expect("it answers").refused, None);
+    let saved =
+        |view: &View| view.turn.is_none() && view.unsaved.rows.is_empty() && view.rows.len() == 2;
+    once(&session, saved).await;
+
+    let at = places(&session).await.points[0].at.clone();
+    let gone = go(&session, GoBack::conversation(at, "main-before")).await;
+    let message = gone.expect("it goes back").message.expect("a message");
+    assert_eq!(message, asked);
+    assert_eq!(message.attached(), [picture]);
+}
+
+/// The chat that goes on can have the files again, and the one that was set
+/// aside then offers nothing that was done already.
+#[tokio::test]
+async fn files_that_went_back_with_the_conversation_can_be_had_again_from_either_chat() {
+    for from_the_old_one in [false, true] {
+        let app = App::new(two_turns()).await;
+        let session = app.open().await;
+        say_both(&session).await;
+        let at = places(&session).await.points[1].at.clone();
+        let back = GoBack::both(at, "main-before");
+        let gone = go(&session, back).await.expect("it goes back");
+        let undo = done(&gone).undo.clone().expect("files went back");
+        goes_on(&gone);
+
+        let new = app.open().await;
+        let old = app.open_named("main-before").await;
+        for chat in [&new, &old] {
+            assert_eq!(places(chat).await.undo.as_ref(), Some(&undo));
+        }
+        let first = places(&new).await.points.remove(0);
+        assert_eq!(first.since.asks_for().count(), 0, "{first:?}");
+        let (this, other) = if from_the_old_one {
+            (&old, &new)
+        } else {
+            (&new, &old)
+        };
+        let undone = go(this, GoBack::undoing(undo.clone())).await;
+        let undone = undone.expect("it is undone");
+        assert_eq!(names(done(&undone)), [("a", true), ("b", true)]);
+        assert_eq!(app.file("a").as_deref(), Some("two"));
+        assert_eq!(app.file("b").as_deref(), Some("three"));
+        // The conversation stays back, and where the rest of it is, is said.
+        let earlier = (!from_the_old_one).then_some("main-before");
+        assert_eq!(undone.earlier.as_deref(), earlier);
+
+        assert_eq!(places(other).await.undo, None);
+        let twice = go(other, GoBack::undoing(undo)).await;
+        assert_eq!(twice, Err(NotBack::CannotUndo));
+        new.close(CLOSE_LIMIT).await;
+        old.close(CLOSE_LIMIT).await;
+    }
 }
 
 /// The [`SessionClosed`] of this runtime from now on.

@@ -7,8 +7,9 @@ mod mock_llm;
 use std::time::Duration;
 
 use acton_ai::agreements::{Agreements, Answer as Agreed};
+use acton_ai::config::tool::Asker;
 use acton_ai::instructions::{
-    AnswerAbout, InForceNow, InstructionFiles, InstructionFilesConfig, LookNow,
+    AnswerAbout, DecideLater, InForceNow, InstructionFiles, InstructionFilesConfig, LookNow,
 };
 use acton_ai::memory::{
     FactAuthor, FactStore, FactStoreConfig, InitMemoryStore, MemoryStore, NewFact,
@@ -28,6 +29,10 @@ use tokio::time::timeout;
 const PATIENCE: Duration = Duration::from_secs(30);
 
 const PROJECT: &str = "/work/api";
+
+/// What an application has its actors under.
+#[acton_actor]
+struct Desk;
 
 /// A runtime with a store for its chats and one for facts.
 struct App {
@@ -85,6 +90,10 @@ impl App {
 
     /// Opens the chat `main` with the project's memory, and with `files`.
     async fn open(&self, files: Option<&ActorHandle>) -> Session {
+        self.open_with(files.map(Asker::from)).await
+    }
+
+    async fn open_with(&self, files: Option<Asker>) -> Session {
         let opened = OpenChat::named("main").or_create().ask(&self.store).await;
         let opened = opened.expect("it opens");
         let config = ProjectMemoryConfig::new(self.facts.clone(), PROJECT).for_session("main");
@@ -106,13 +115,36 @@ impl App {
 
     /// The instruction files of a project that says this.
     async fn instructions(&self, text: &str) -> ActorHandle {
+        let config = self.project_that_says(text).await;
+        InstructionFiles::start(&mut self.ai.runtime().clone(), config).await
+    }
+
+    /// The same, with a supervisor that starts them again.
+    async fn supervised_instructions(&self, text: &str) -> SupervisedChild {
+        let config = self.project_that_says(text).await;
+        let mut runtime = self.ai.runtime().clone();
+        let desk = runtime.new_supervisor::<Desk>(SupervisionStrategy::OneForOne);
+        let desk = desk.start().await;
+        let broker = Some(runtime.broker());
+        let child = ActorConfig::for_supervised_child("files", desk.clone(), broker);
+        desk.supervise_with::<InstructionFiles, _>(
+            &runtime,
+            child.expect("a child"),
+            move |files: &mut ManagedActor<Idle, InstructionFiles>| {
+                InstructionFiles::configure(files, &config);
+            },
+        )
+        .await
+        .expect("it is supervised")
+    }
+
+    async fn project_that_says(&self, text: &str) -> InstructionFilesConfig {
         let project = self.folder.path().join("project");
         std::fs::create_dir(&project).expect("a folder");
         std::fs::write(project.join("AGENTS.md"), text).expect("a file");
         let mut runtime = self.ai.runtime().clone();
         let agreements = Agreements::spawn(&mut runtime, self.folder.path().join("agreed")).await;
-        let config = InstructionFilesConfig::new(agreements).for_folder(&project);
-        InstructionFiles::start(&mut runtime, config).await
+        InstructionFilesConfig::new(agreements).for_folder(&project)
     }
 
     fn requests(&self) -> Vec<String> {
@@ -152,7 +184,7 @@ fn read(rows: &[Row]) -> Vec<String> {
         .map(|row| match &row.what {
             What::Question(asked) => format!("> {}", asked.text),
             What::Answer(answer) => answer.text.to_string(),
-            What::MemoryChanged(changes) => format!("memory {changes}"),
+            What::MemoryChanged(changes) => format!("memory {}", changes.text),
             other => format!("{other:?}"),
         })
         .collect()
@@ -256,6 +288,107 @@ async fn a_projects_instructions_count_from_the_question_after_the_yes() {
     assert!(third.contains("Be brief.") && !third.contains("Use tabs."));
 }
 
+#[tokio::test]
+async fn a_question_waits_for_the_answer_about_an_instruction_file() {
+    let app = App::new(["One.", "Two.", "Three."].map(Round::text).into()).await;
+    let files = app.instructions("Use tabs.").await;
+    let session = app.open(Some(&files)).await;
+    let there = session.attend().await;
+
+    // It waits, and so does what is sent after it.
+    say(&session, "one").await;
+    let asked = once(&session, |view| !view.asked_files.is_empty()).await;
+    say(&session, "two").await;
+    assert!(app.requests().is_empty());
+
+    let shown = asked.asked_files[0].clone();
+    let answer = Agreed::Use;
+    let taken = files.ask(AnswerAbout { shown, answer }).await;
+    taken.expect("it answers").result.expect("it is kept");
+    let view = at_rest(&session, 4).await;
+    assert!(view.asked_files.is_empty());
+    assert!(app.requests().iter().all(|sent| sent.contains("Use tabs.")));
+
+    // A file that changed is asked about again. When whoever could answer
+    // leaves, the question goes without it.
+    std::fs::write(app.folder.path().join("project/AGENTS.md"), "Use spaces.").expect("a file");
+    say(&session, "three").await;
+    once(&session, |view| !view.asked_files.is_empty()).await;
+    assert_eq!(app.requests().len(), 2);
+    drop(there);
+    let view = at_rest(&session, 6).await;
+    assert!(view.asked_files.is_empty());
+    let third = &app.requests()[2];
+    assert!(!third.contains("Use tabs.") && !third.contains("Use spaces."));
+}
+
+#[tokio::test]
+async fn a_restart_of_the_instruction_files_costs_the_chat_nothing() {
+    let app = App::new(["One.", "Two."].map(Round::text).into()).await;
+    let mut files = app.supervised_instructions("Use tabs.").await;
+    let session = app.open_with(Some(files.clone().into())).await;
+    let _there = session.attend().await;
+
+    // It ends while a question waits for the person, who then answers the
+    // one that took its place.
+    say(&session, "one").await;
+    let asked = once(&session, |view| !view.asked_files.is_empty()).await;
+    let shown = asked.asked_files[0].clone();
+    let second = restarted(&mut files).await;
+    let answer = Agreed::Use;
+    let taken = second.ask(AnswerAbout { shown, answer }).await;
+    taken.expect("it answers").result.expect("it is kept");
+    let view = at_rest(&session, 2).await;
+    assert!(view.went_without.is_empty(), "{:?}", view.went_without);
+    assert!(app.requests()[0].contains("Use tabs."));
+
+    // It ends between two questions.
+    restarted(&mut files).await;
+    say(&session, "two").await;
+    let view = at_rest(&session, 4).await;
+    assert!(view.went_without.is_empty(), "{:?}", view.went_without);
+    assert!(app.requests()[1].contains("Use tabs."));
+}
+
+/// Ends the one that runs, and gives the one its supervisor starts next.
+async fn restarted(files: &mut SupervisedChild) -> ActorHandle {
+    let before = files.status().generation();
+    let running = files.current().expect("it runs");
+    running.stop().await.expect("it stops");
+    let next = timeout(PATIENCE, files.wait_generation(before.next())).await;
+    next.expect("it is started again").expect("it runs")
+}
+
+#[tokio::test]
+async fn a_file_that_is_put_off_or_a_stop_ends_the_wait() {
+    let app = App::new(vec![Round::text("Two.")]).await;
+    let files = app.instructions("Use tabs.").await;
+    let session = app.open(Some(&files)).await;
+    let _there = session.attend().await;
+
+    say(&session, "one").await;
+    let asked = once(&session, |view| !view.asked_files.is_empty()).await;
+    let row = asked.turn.expect("it runs").row;
+    chat(&session).await.send(Stop { row }).await;
+    let view = at_rest(&session, 2).await;
+    assert!(view.asked_files.is_empty() && app.requests().is_empty());
+
+    say(&session, "two").await;
+    let asked = once(&session, |view| !view.asked_files.is_empty()).await;
+    let shown = asked.asked_files[0].clone();
+    files.send(DecideLater { shown }).await;
+    assert_eq!(read(&at_rest(&session, 4).await.rows)[3], "Two.");
+    assert!(!app.requests()[0].contains("Use tabs."));
+
+    // One that nobody can answer about any more is no reason to wait.
+    std::fs::write(app.folder.path().join("project/AGENTS.md"), "Use spaces.").expect("a file");
+    say(&session, "three").await;
+    once(&session, |view| !view.asked_files.is_empty()).await;
+    files.stop().await.expect("it stops");
+    let view = at_rest(&session, 6).await;
+    assert!(matches!(&*view.went_without, [Without::Instructions(_)]));
+}
+
 /// Says nothing to whoever asks.
 #[acton_actor]
 struct Silent;
@@ -284,4 +417,97 @@ async fn a_question_that_waits_for_an_answer_can_be_stopped() {
     };
     assert_eq!(answer.ending, Ending::Stopped);
     assert!(app.requests().is_empty());
+}
+
+/// A question that was stopped before the model had it is taken up where it
+/// stands, and no news comes between it and its tries.
+#[tokio::test]
+async fn news_waits_for_the_next_question_when_one_was_stopped_on_its_way() {
+    let app = App::new(["One.", "Two."].map(Round::text).into()).await;
+    let files = app.instructions("Use tabs.").await;
+    let session = app.open(Some(&files)).await;
+    let _there = session.attend().await;
+    say(&session, "one").await;
+    let waits = once(&session, |view| !view.asked_files.is_empty()).await;
+    let row = waits.turn.expect("it runs").row;
+    chat(&session).await.send(Stop { row }).await;
+    at_rest(&session, 2).await;
+
+    app.learn("Deploys go to staging").await;
+    chat(&session).await.send(TryAgain).await;
+    let waits = once(&session, |view| !view.asked_files.is_empty()).await;
+    let shown = waits.asked_files[0].clone();
+    let answer = Agreed::Use;
+    let taken = files.ask(AnswerAbout { shown, answer }).await;
+    taken.expect("it answers").result.expect("it is kept");
+    let tried = ["> one", "", "One."];
+    assert_eq!(read(&at_rest(&session, 3).await.rows), tried);
+    assert!(!app.requests()[0].contains("staging"));
+
+    say(&session, "two").await;
+    let rows = at_rest(&session, 6).await.rows;
+    let What::MemoryChanged(news) = &rows[3].what else {
+        panic!("the news comes with the next question: {rows:?}");
+    };
+    let counts = (news.saved, news.corrected, news.forgotten, news.not_shown);
+    assert_eq!(counts, (1, 0, 0, 0));
+    session.close(PATIENCE).await;
+    let again = read(&app.open(None).await.view().rows);
+    assert_eq!(again, read(&rows));
+}
+
+/// Two questions in a row are stopped: one while the model writes, the next
+/// before the model had it. What was written still reaches the model.
+#[tokio::test]
+async fn an_answer_that_was_stopped_is_told_of_after_a_second_stop_too() {
+    let story = "Anna repairs clocks. ".repeat(40);
+    let slow = Round::text_by_word(&story).paced(Duration::from_millis(50));
+    let app = App::new(vec![slow, Round::text("Anna.")]).await;
+    let files = app.instructions("Use tabs.").await;
+    let session = app.open(Some(&files)).await;
+    let _there = session.attend().await;
+    let waits = |view: &View| !view.asked_files.is_empty();
+    let later = |view: View| DecideLater {
+        shown: view.asked_files[0].clone(),
+    };
+    let project = app.folder.path().join("project/AGENTS.md");
+
+    say(&session, "a story").await;
+    files.send(later(once(&session, waits).await)).await;
+    let writes = |view: &View| view.turn.as_ref().is_some_and(|turn| !turn.text.is_empty());
+    let row = once(&session, writes).await.turn.expect("it runs").row;
+    chat(&session).await.send(Stop { row }).await;
+    let wrote = read(&at_rest(&session, 2).await.rows)[1].clone();
+
+    std::fs::write(&project, "Use spaces.").expect("a file");
+    say(&session, "a sad one").await;
+    let row = once(&session, waits).await.turn.expect("it runs").row;
+    chat(&session).await.send(Stop { row }).await;
+    at_rest(&session, 4).await;
+
+    say(&session, "what is her name?").await;
+    files.send(later(once(&session, waits).await)).await;
+    let rows = at_rest(&session, 6).await.rows;
+    let request = app.requests().pop().expect("it was asked");
+    let places = [
+        "a story",
+        wrote.trim(),
+        "a sad one",
+        "You had not written",
+        "her name?",
+    ];
+    let places = places.map(|said| request.find(said).expect(said));
+    assert!(places.is_sorted(), "{places:?} in {request}");
+    session.close(PATIENCE).await;
+    let again = app.open(None).await.view().rows;
+    assert_eq!(read(&again), read(&rows));
+    // Nothing says that a turn still runs, also not of the one that the
+    // model never had.
+    let ending = |row: &Row| match &row.what {
+        What::Answer(answer) => Some(answer.ending),
+        _ => None,
+    };
+    let endings: Vec<Ending> = again.iter().filter_map(ending).collect();
+    let stopped = Ending::Stopped;
+    assert_eq!(endings, [stopped, stopped, Ending::Complete]);
 }

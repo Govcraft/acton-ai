@@ -26,7 +26,7 @@ use crate::policy::{Decider, DenialReason, GateOutcome, ToolPolicy, TurnCounts};
 use crate::stream::ExecutedToolCall;
 use crate::telemetry::metrics;
 use crate::telemetry::spans::{ToolSpan, TurnSpan};
-use crate::tools::{MayChange, ToolError};
+use crate::tools::{MayChange, PersonSaid, ToolError};
 use crate::types::{ConversationId, CorrelationId, TaskId, TurnId};
 use acton_reactive::prelude::*;
 use futures::future::BoxFuture;
@@ -267,7 +267,11 @@ struct Overdue {
 
 /// What a piece of work came to, or the panic that ended it.
 enum Report {
-    Decided(Result<GateOutcome, PanicPayload>),
+    Decided(GateOutcome),
+    /// The tool panicked while it was asked whether the call can work.
+    CheckPanicked(PanicPayload),
+    /// The approval hook panicked.
+    HookPanicked(PanicPayload),
     Returned(Result<Result<serde_json::Value, ToolError>, PanicPayload>),
 }
 
@@ -488,7 +492,11 @@ fn begin(actor: &mut ManagedActor<Started, ToolCaller>) -> BoxFuture<'static, ()
         asking: asking.clone(),
     });
     launch(actor, async move {
-        Report::Decided(caught(step.decide()).await)
+        match caught(step.decide()).await {
+            Ok(Ok(outcome)) => Report::Decided(outcome),
+            Ok(Err(payload)) => Report::CheckPanicked(payload),
+            Err(payload) => Report::HookPanicked(payload),
+        }
     });
     match asking {
         Some(above) => Reply::pending(async move {
@@ -545,18 +553,24 @@ fn reported(actor: &mut ManagedActor<Started, ToolCaller>, report: Report) {
     match (&run.stage, report) {
         (
             Stage::Deciding,
-            Report::Decided(Ok(GateOutcome::Allow {
+            Report::Decided(GateOutcome::Allow {
                 arguments,
                 decided_by,
-            })),
+            }),
         ) => {
             execute(actor, arguments, decided_by);
         }
-        (Stage::Deciding, Report::Decided(Ok(GateOutcome::Deny { reason, decided_by }))) => {
+        (Stage::Deciding, Report::Decided(GateOutcome::Deny { reason, decided_by })) => {
             refuse(actor, reason, decided_by, None);
         }
         // Nobody approved the call, so it does not run.
-        (Stage::Deciding, Report::Decided(Err(payload))) => {
+        (Stage::Deciding, Report::CheckPanicked(payload)) => {
+            let why = panic_message(&payload);
+            let why = format!("the tool's check of its arguments panicked: {why}");
+            let reason = DenialReason::CannotWork { why };
+            refuse(actor, reason, Decider::Rules, Some(payload));
+        }
+        (Stage::Deciding, Report::HookPanicked(payload)) => {
             let reason = DenialReason::Callback {
                 reason: format!("it panicked: {}", panic_message(&payload)),
             };
@@ -585,6 +599,12 @@ fn execute(
         return;
     };
     let step = Arc::clone(&run.step);
+    if step.pass.as_ref().is_some_and(|pass| !pass.is_heard()) {
+        // The turn was let go of while this was decided. Its history says
+        // that the call did not run, and the end of the turn stops this
+        // actor.
+        return;
+    }
     run.stage = Stage::Running(step.admit(&arguments, decided_by));
     run.clock.left = step.timeout;
     let (recipient, number) = (run.recipient.clone(), run.number);
@@ -639,6 +659,7 @@ fn hand_over(
         called_as: step.call.name.clone(),
         delegation: Delegation {
             by: step.turn_id.clone(),
+            begun_by: step.origin.begun_by().unwrap_or(&step.turn_id).clone(),
             conversation: step.conversation(),
             depth,
             call: call.clone(),
@@ -886,6 +907,8 @@ pub(crate) fn panic_message(payload: &PanicPayload) -> &str {
 pub(super) enum ToolOutcome {
     /// The tool ran, successfully or not.
     Ran(Result<serde_json::Value, ToolError>),
+    /// The tool ran, and has a text for the model in place of its result.
+    InWords(String),
     /// The gate refused the call, with the text the model reads.
     Refused(String),
 }
@@ -896,7 +919,7 @@ impl ToolOutcome {
         match self {
             Self::Ran(Ok(value)) => serde_json::to_string(value).unwrap_or_default(),
             Self::Ran(Err(error)) => format!("Error: {error}"),
-            Self::Refused(feedback) => feedback.clone(),
+            Self::InWords(told) | Self::Refused(told) => told.clone(),
         }
     }
 }
@@ -953,6 +976,9 @@ pub(super) struct ToolStep {
     /// earlier in the turn, as the turn that keeps the counts remembers it.
     /// They are not asked a second time.
     pub(super) refused_before: Option<String>,
+    /// Says that the call runs to whoever keeps the turn's rounds. `None`
+    /// when nobody does.
+    pub(super) pass: Option<super::kept::Pass>,
 }
 
 /// The part of a tool a single call needs.
@@ -976,8 +1002,9 @@ struct Admission {
 /// as a successful one, and an audit trail with holes in it is not evidence of
 /// anything.
 impl ToolStep {
-    /// Announces the call, then asks whether it may run.
-    async fn decide(&self) -> GateOutcome {
+    /// Announces the call, then asks whether it may run. An error is the
+    /// panic of the tool's own check of the arguments.
+    async fn decide(&self) -> Result<GateOutcome, PanicPayload> {
         // The bracket opens before the gate is consulted, so a call the gate
         // goes on to refuse is announced exactly like one that runs. This is
         // the doctrine `TurnLifecycle` documents: a consumer mapping these
@@ -994,7 +1021,7 @@ impl ToolStep {
         // attempt is in the trail — or, if the trail is what failed, in the
         // failure count.
         if let Some((reason, decided_by)) = self.audit_guard().await {
-            return GateOutcome::Deny { reason, decided_by };
+            return Ok(GateOutcome::Deny { reason, decided_by });
         }
         self.consult_policy().await
     }
@@ -1010,6 +1037,14 @@ impl ToolStep {
     /// again about a call the person has already declined this turn.
     fn asks(&self) -> bool {
         self.refused_before.is_none() && self.needs_approval()
+    }
+
+    /// What the tool says of a call whose arguments alone show that it
+    /// cannot work.
+    fn cannot_work(&self) -> Option<ToolError> {
+        let tool = self.tool.as_ref()?;
+        let arguments = &self.call.arguments;
+        tool.executor.cannot_work(arguments, self.sent_before)
     }
 
     /// Whether the rules leave this call to a hook.
@@ -1157,12 +1192,12 @@ impl ToolStep {
     }
 
     /// Applies the policy, or admits everything when there is none.
-    async fn consult_policy(&self) -> GateOutcome {
+    async fn consult_policy(&self) -> Result<GateOutcome, PanicPayload> {
         let Some(policy) = &self.policy else {
-            return GateOutcome::Allow {
+            return Ok(GateOutcome::Allow {
                 arguments: self.call.arguments.clone(),
                 decided_by: Decider::NoPolicy,
-            };
+            });
         };
 
         // The person declined this very call earlier in the turn, and their
@@ -1170,12 +1205,25 @@ impl ToolStep {
         // still have asked. A call the rules now refuse themselves,
         // over a cap for one, gets the rules' own reason below.
         if self.refused_before.is_some() && self.needs_approval() {
-            return GateOutcome::Deny {
+            return Ok(GateOutcome::Deny {
                 reason: DenialReason::DeclinedAlready {
                     tool_name: self.call.name.clone(),
                 },
                 decided_by: Decider::Callback,
-            };
+            });
+        }
+
+        // Nobody is asked to allow what would fail whatever they say. A call
+        // the rules let through unasked runs, and the tool says it itself.
+        if self.needs_approval() {
+            let error = std::panic::catch_unwind(AssertUnwindSafe(|| self.cannot_work()))?;
+            if let Some(error) = error {
+                let why = error.to_string();
+                return Ok(GateOutcome::Deny {
+                    reason: DenialReason::CannotWork { why },
+                    decided_by: Decider::Rules,
+                });
+            }
         }
 
         let invocation = crate::policy::ToolInvocation {
@@ -1187,9 +1235,10 @@ impl ToolStep {
             conversation: self.conversation(),
             agent: self.origin.agent.clone(),
             delegated_by: self.origin.delegated_by().cloned(),
+            begun_by: self.origin.begun_by().cloned(),
         };
 
-        policy.decide(invocation, &self.counts).await
+        Ok(policy.decide(invocation, &self.counts).await)
     }
 
     /// Handles a call the gate refused.
@@ -1239,6 +1288,8 @@ impl ToolStep {
             crate::record::ToolDecision::Refused,
             decided_by,
             crate::record::ToolResult::Error(reason.to_string()),
+            None,
+            None,
         )
         .await;
 
@@ -1354,14 +1405,32 @@ impl ToolStep {
             .as_ref()
             .ok()
             .map(|value| u64::try_from(value.to_string().len()).unwrap_or(u64::MAX));
+        let in_words = match (&self.tool, &result) {
+            (Some(tool), Ok(value)) => tool.executor.in_words(value),
+            _ => None,
+        };
+        // The policy let the call ask. Whether anything came of it was the
+        // person's to say.
+        let said = match (&self.tool, &result) {
+            (Some(tool), Ok(value)) => tool.executor.person_said(value),
+            _ => None,
+        };
+        let decision = match said {
+            Some(PersonSaid::No { .. } | PersonSaid::Nothing | PersonSaid::NotAsked) => {
+                crate::record::ToolDecision::Refused
+            }
+            Some(PersonSaid::Yes) | None => crate::record::ToolDecision::Approved,
+        };
         self.note(
             arguments.as_ref(),
-            crate::record::ToolDecision::Approved,
+            decision,
             decided_by,
             match &result {
                 Ok(value) => crate::record::ToolResult::Ok(value.clone()),
                 Err(error) => crate::record::ToolResult::Error(error.to_string()),
             },
+            in_words.clone(),
+            said,
         )
         .await;
         self.record(
@@ -1387,7 +1456,8 @@ impl ToolStep {
             ),
         };
 
-        (ToolOutcome::Ran(result), executed)
+        let outcome = in_words.map_or(ToolOutcome::Ran(result), ToolOutcome::InWords);
+        (outcome, executed)
     }
 
     /// Writes the settlement's verdict on a call it declined to re-run.
@@ -1404,6 +1474,8 @@ impl ToolStep {
             crate::record::ToolDecision::Refused,
             Decider::Settlement,
             crate::record::ToolResult::Error(feedback.to_string()),
+            None,
+            None,
         )
         .await;
         self.record(
@@ -1427,6 +1499,8 @@ impl ToolStep {
         decision: crate::record::ToolDecision,
         decided_by: Decider,
         result: crate::record::ToolResult,
+        in_words: Option<String>,
+        said: Option<PersonSaid>,
     ) {
         let Some(recorder) = &self.recorder else {
             return;
@@ -1443,6 +1517,8 @@ impl ToolStep {
                 decided_by: decided_by.to_string(),
                 elapsed: self.started.elapsed(),
                 result,
+                in_words,
+                said,
             })
             .await;
     }
@@ -1659,6 +1735,7 @@ mod tests {
             origin: Origin::default(),
             sent_before: None,
             refused_before: None,
+            pass: None,
         }
     }
 

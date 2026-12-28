@@ -193,6 +193,7 @@ fn a_turn_with_calls_reads_back_as_the_person_saw_it() {
                 Cost::Micros(42_100),
                 Some(Dollars::exact(420_000, Some(5_000_000))),
             ),
+            agents: Agents::NotSaid,
         }),
         ..Answer::complete(streamed)
     };
@@ -423,10 +424,53 @@ fn what_an_older_note_does_not_count_stands_behind_the_call_before_it() {
     let rows = drawn(&said, &[kept(0, &note)]);
 
     assert_eq!(rows.len(), 2);
-    assert_eq!(
-        *answer(&rows[1]).added,
-        [Added::new(Question::new("in feet"), 15)]
-    );
+    let in_feet = Added::new(Question::new("in feet"), 15).after_calls(1);
+    assert_eq!(*answer(&rows[1]).added, [in_feet]);
+}
+
+#[test]
+fn what_an_agent_asked_is_kept_and_an_older_note_has_none() {
+    let turn = TurnId::new();
+    let asked = AgentCall::new("scout", turn, call("edit", 4, Consent::Unanswered, None));
+    let answered = Answer {
+        for_agents: [asked].into(),
+        ..Answer::complete("Done.")
+    };
+    let said = [Message::user("edit it"), Message::assistant("Done.")];
+    let note = answered.note(&said[1..]);
+    let rows = drawn(&said, &[kept(0, &note)]);
+    assert_eq!(answer(&rows[1]).for_agents, answered.for_agents);
+
+    let mut older = serde_json::to_value(&note).expect("it is written");
+    let fields = older.as_object_mut().expect("fields");
+    assert!(fields.remove("for_agents").is_some());
+    let older = serde_json::from_value(older).expect("it is read");
+    let rows = drawn(&said, &[kept(0, &older)]);
+    assert!(answer(&rows[1]).for_agents.is_empty());
+}
+
+#[test]
+fn a_message_keeps_its_place_among_calls_with_no_words_between_them() {
+    let looks = |name| call(name, 0, Consent::NotAsked, returned(json!("seen")));
+    let in_feet = |calls| Added::new(Question::new("in feet"), 0).after_calls(calls);
+    let measured = Answer {
+        tools: [looks("one"), looks("two")].into(),
+        added: [in_feet(1)].into(),
+        ..Answer::complete("10 ft.")
+    };
+    let said = [
+        Message::user("how tall is it?"),
+        Message::user("in feet"),
+        Message::assistant("10 ft."),
+    ];
+    let mut note = measured.note(&said[1..]);
+    let rows = drawn(&said, &[kept(0, &note)]);
+    assert_eq!(*answer(&rows[1]).added, [in_feet(1)]);
+
+    // One from before that was kept can only go by the text.
+    note.added_after.clear();
+    let rows = drawn(&said, &[kept(0, &note)]);
+    assert_eq!(*answer(&rows[1]).added, [in_feet(2)]);
 }
 
 #[test]
@@ -448,4 +492,24 @@ fn the_last_exchange_is_the_last_question_and_all_that_came_after() {
     assert_eq!(last.earlier, 3);
     assert_eq!(*last.rows, all[4..]);
     assert_eq!(last_exchange(&[]), None);
+}
+
+/// An older note does not say whether agents worked. Without a call, none did.
+#[test]
+fn an_older_receipt_is_whole_only_when_nothing_was_called() {
+    let agents = |tools: Vec<Tool>, dropped| {
+        let mut note = Note::ended(Ending::Complete);
+        note.receipt = Some(Receipt::default());
+        note.tools = tools;
+        note.tools_dropped = dropped;
+        let said = [Message::user("one"), Message::assistant("First.")];
+        match drawn(&said, &[kept(0, &note)]).pop() {
+            Some(What::Answer(answer)) => answer.receipt.expect("a receipt").agents,
+            other => panic!("not an answer: {other:?}"),
+        }
+    };
+    let call = Tool::new("call_1", "ask_scout", json!({}), Consent::NotAsked);
+    assert_eq!(agents(Vec::new(), None), Agents::NoneWorked);
+    assert_eq!(agents(vec![call], None), Agents::NotSaid);
+    assert_eq!(agents(Vec::new(), Some(3)), Agents::NotSaid);
 }

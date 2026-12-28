@@ -2,12 +2,14 @@
 //! what came of it, drawn as they were when they were new.
 
 use super::{hang_of, Block, Effect, Kept, Line, Screen, Tone};
-use crate::approval::make_safe;
+use crate::approval::{headline, make_safe};
+use crate::cli::chat_ui::clipboard::name_of;
 use crate::cli::chat_ui::text::count;
 use crate::policy::Refused;
-use crate::session::note::{Ending, Tool};
+use crate::session::note::{Consent, Ending, Tool};
 use crate::session::row::{Answer, Command, LastExchange, Question, What};
 use crate::shell;
+use serde_json::Value;
 
 /// The fewest rows a long answer gets, however low the window is.
 const FEWEST_ROWS: usize = 6;
@@ -39,6 +41,11 @@ impl Screen {
     }
 
     fn asked_before(&mut self, question: &Question) {
+        // Pictures without a word are shown as when they were sent.
+        if question.text.trim().is_empty() {
+            self.show_question(question);
+            return;
+        }
         let drawn_so_far = self.effects.len();
         self.show_message(&question.text);
         let (gap, rows) = self.take_drawn(drawn_so_far);
@@ -63,9 +70,9 @@ impl Screen {
                 asked: None,
             });
         }
+        self.show_started(question.skill.as_ref());
         for image in question.images.iter() {
-            let named = image.name.as_deref().unwrap_or("a picture");
-            let line = Line::dim(format!("  + {}", make_safe(named)));
+            let line = Line::dim(format!("  + {}", name_of(image)));
             self.print(Block::User, line, 4);
         }
     }
@@ -83,12 +90,19 @@ impl Screen {
         self.wrote_before(answer.text.get(from..).unwrap_or_default());
         for tool in answer.tools.iter() {
             self.declined_before(tool);
+            if answer.ending == Ending::CutOff {
+                self.called_before(tool);
+            }
         }
         let ending = match (answer.ending, answer.why.as_deref()) {
             (Ending::Complete, _) => return,
             (Ending::Stopped, _) => "You stopped this answer.".to_string(),
+            (Ending::Left, _) => "You left the chat before this answer was finished.".to_string(),
             (Ending::Failed, Some(why)) => format!("This answer failed: {}", make_safe(why)),
             (Ending::Failed, None) => "This answer failed.".to_string(),
+            (Ending::CutOff, _) => {
+                "This answer was cut off when the program ended. /retry tries again.".to_string()
+            }
             (Ending::Unanswered, _) if answer.text.trim().is_empty() => {
                 "No answer to this was saved.".to_string()
             }
@@ -165,6 +179,27 @@ impl Screen {
         });
         let hang = hang_of(&line);
         self.print(Block::Note, line, hang);
+    }
+
+    /// A call of an answer that was cut off. What it did still stands, so
+    /// the person has to know of it before they try again.
+    fn called_before(&mut self, tool: &Tool) {
+        let became = match (&tool.result, tool.consent) {
+            _ if tool.refused.is_some() => return,
+            (Some(result), _) if result.success => "it ran",
+            (Some(_), _) => "it failed",
+            (None, Consent::Unanswered) => {
+                "you had not answered yet, so it most likely did not run"
+            }
+            (None, _) => "it had begun and may have partly run",
+        };
+        let what = headline(&tool.arguments).text;
+        let what = match &tool.arguments {
+            Value::Null => String::new(),
+            _ => format!(" {}", make_safe(&what)),
+        };
+        let line = Line::dim(format!("  {}{what} · {became}", make_safe(&tool.name)));
+        self.print(Block::Note, line, 4);
     }
 
     fn ran_before(&mut self, ran: &Command) {

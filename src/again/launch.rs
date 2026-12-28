@@ -242,6 +242,8 @@ impl Launch {
             // What the turn was sent is laid over what the provider was
             // started with.
             .sampling_stays()
+            // The person was told whom the runs ask.
+            .no_stand_ins()
             .spend_on(parent)
             .with_prices_of(parent);
         if let Some(file) = &self.how.file {
@@ -274,12 +276,29 @@ impl Launch {
             builder = builder.audit(trail.moved_to(file));
         }
         let ai = builder.launch().await.map_err(|error| error.to_string())?;
+        if !self.asks_as_planned(&ai) {
+            let _ = ai.shutdown().await;
+            return Err(format!(
+                "the provider {} is not the one in the plan any more",
+                self.provider
+            ));
+        }
         Ok(Launched {
             ai,
             config,
             workspace,
             copy,
         })
+    }
+
+    /// Whether `ai` asks the model that the plan names, where it says.
+    fn asks_as_planned(&self, ai: &ActonAI) -> bool {
+        let of = |ai: &ActonAI| {
+            let mut all = ai.providers().into_iter();
+            all.find(|info| info.name == self.provider)
+                .map(|info| (info.model, info.location))
+        };
+        of(ai) == of(&self.ai)
     }
 
     /// The configuration of one run: the conversation's, without what acts

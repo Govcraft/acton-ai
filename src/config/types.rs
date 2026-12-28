@@ -803,6 +803,11 @@ pub struct SkillsFileConfig {
     /// Paths to skill files or directories to load.
     #[serde(default)]
     pub paths: Vec<PathBuf>,
+    /// Whether a chat also reads the person's own `~/.agents/skills` and
+    /// the project's `.agents/skills`. Unset, it does. An evaluation, a job
+    /// and a server never do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folders: Option<bool>,
 }
 
 /// Context-window configuration loaded from `[context]` in TOML.

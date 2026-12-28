@@ -13,6 +13,7 @@ use crate::actor_host::ActorHost;
 use crate::cli::chat_ui::{self, banner, setup};
 use crate::cli::commands::init;
 use crate::cli::error::CliError;
+use crate::config::records::ConfigRecords;
 use crate::config::ActonAIConfig;
 use crate::first_model::{key_is_set, FirstModel, Provider, Starter};
 
@@ -105,7 +106,7 @@ pub(crate) async fn ask(
     banner::print_welcome();
     let (_host, mut actors) = ActorHost::launch().await?;
     let first_model = FirstModel::start(&mut actors).await;
-    let answer = choose_and_write(&mut actors, &first_model, everywhere).await;
+    let answer = choose_and_write(&mut actors, &first_model, everywhere, &source.records()).await;
     let _ = actors.shutdown_all().await;
     let (chosen, wrote) = match answer? {
         Answer::Written(chosen, wrote) => (chosen, wrote),
@@ -140,6 +141,7 @@ async fn choose_and_write(
     actors: &mut ActorRuntime,
     first_model: &FirstModel,
     everywhere: Option<PathBuf>,
+    records: &ConfigRecords,
 ) -> Result<Answer, CliError> {
     let found = setup::Found {
         machine: first_model.look_around().await?,
@@ -157,7 +159,7 @@ async fn choose_and_write(
         .create(&file, &starter, init::notes())
         .await
         .map_err(init::not_written)?;
-    init::agree(&file, &text);
+    init::agree(records, &file, &text);
     Ok(Answer::Written(chosen, file))
 }
 

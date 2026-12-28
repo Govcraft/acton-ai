@@ -25,6 +25,10 @@ pub(super) struct Settings {
     confirming: Option<Pending>,
     /// Whether the keeper has been asked something it has not answered.
     asked: bool,
+    /// The chat was to move to another model and did not, and this many of
+    /// the things entered before the person knew are still on their way to
+    /// it.
+    on_their_way: usize,
 }
 
 impl Settings {
@@ -41,7 +45,7 @@ impl Settings {
     /// Whether the input box is spoken for, so that a queued message must
     /// wait.
     pub(super) fn holds_the_box(&self) -> bool {
-        self.panel.is_some() || self.confirming.is_some() || self.asked
+        self.panel.is_some() || self.confirming.is_some() || self.asked || self.on_their_way > 0
     }
 
     pub(super) fn panel_rows(&self, room: usize, most: usize) -> Vec<Line> {
@@ -90,14 +94,12 @@ impl Screen {
                 self.say(settings_view::refused_lines(&format!(
                     "`{named}` is not a setting. The settings are: {words}."
                 )));
-                self.settings_closed();
                 return;
             };
             // A value that is typed is typed in the box.
             if let Some(text) = settings_view::typed(entry) {
                 self.say(settings_view::about_lines(entry));
                 self.composer.set(&text);
-                self.settings_closed();
                 return;
             }
         }
@@ -148,7 +150,30 @@ impl Screen {
                 for line in settings_view::outcome_lines(done) {
                     self.print(Block::Note, line, 4);
                 }
-                self.settings_closed();
+                if done.stayed() {
+                    self.keep_from_the_old_model();
+                }
+            }
+        }
+    }
+
+    /// The chat stays on the model the person wanted to leave. What they
+    /// wrote before they knew waits until they send it: the old model may
+    /// be with a service they did not want it to go to.
+    fn keep_from_the_old_model(&mut self) {
+        self.settings.on_their_way = self.entered.len();
+        if self.settings.on_their_way == 0 {
+            self.effects.push(Effect::Hold);
+        }
+    }
+
+    /// One more of the things entered has reached the chat, which holds
+    /// what it has once all of them are there.
+    pub(super) fn one_arrived(&mut self) {
+        if self.settings.on_their_way > 0 {
+            self.settings.on_their_way -= 1;
+            if self.settings.on_their_way == 0 {
+                self.effects.push(Effect::Hold);
             }
         }
     }
@@ -173,17 +198,6 @@ impl Screen {
         self.effects.push(Effect::Settings(ask));
     }
 
-    /// Nothing of `/settings` is on screen any more: a message that
-    /// waited behind it can go.
-    fn settings_closed(&mut self) {
-        if self.settings.holds_the_box() || self.busy {
-            return;
-        }
-        if let Some(next) = self.queued.pop() {
-            self.submit(next.text.to_string());
-        }
-    }
-
     /// Gives a key to `/settings` when it is the one to take it. Returns
     /// whether it did.
     pub(super) fn settings_key(&mut self, key: KeyEvent) -> bool {
@@ -197,7 +211,6 @@ impl Screen {
                 Did::Stay => self.ask_for_models(),
                 Did::Close => {
                     self.settings.panel = None;
-                    self.settings_closed();
                 }
                 Did::Ask(ask) => {
                     self.settings.panel = None;
@@ -206,7 +219,6 @@ impl Screen {
                 Did::Type(text) => {
                     self.settings.panel = None;
                     self.composer.set(&text);
-                    self.settings_closed();
                 }
             }
             return true;
@@ -252,7 +264,9 @@ impl Screen {
         for line in settings_view::kept_lines(&pending) {
             self.print(Block::Note, line, 4);
         }
-        self.settings_closed();
+        if pending.moves {
+            self.keep_from_the_old_model();
+        }
     }
 }
 
@@ -352,31 +366,21 @@ mod tests {
     }
 
     #[test]
-    fn a_message_queued_behind_settings_waits_until_the_person_is_done() {
+    fn the_box_is_spoken_for_from_the_question_until_the_person_is_done() {
         let mut screen = screen();
-        let now = Instant::now();
-        // `/settings` is with the loop, and a message was typed behind it.
-        type_text(&mut screen, "/settings", now);
-        screen.key(press(KeyCode::Enter), now);
-        type_text(&mut screen, "next question", now);
-        screen.key(press(KeyCode::Enter), now);
-        screen.take_effects();
+        assert!(!screen.holds_the_box());
+        screen.settings_asked(Ask::Look { open: None });
+        assert!(screen.holds_the_box(), "the panel is coming");
+        screen.settings_shown(crate::cli::settings::keeper::tests::a_sheet(), None);
+        assert!(screen.holds_the_box());
+        screen.key(press(KeyCode::Esc), Instant::now());
+        assert!(!screen.holds_the_box());
 
         screen.settings_asked(Ask::Look { open: None });
-        screen.ready();
-        assert!(
-            !screen
-                .take_effects()
-                .iter()
-                .any(|effect| matches!(effect, Effect::Submit(_))),
-            "the message must not go while the panel is coming"
-        );
-        screen.settings_shown(crate::cli::settings::keeper::tests::a_sheet(), None);
-        screen.key(press(KeyCode::Esc), now);
-        assert!(screen
-            .take_effects()
-            .iter()
-            .any(|effect| matches!(effect, Effect::Submit(text) if text == "next question")));
+        screen.settings_outcome(&Outcome::Pending(pending()));
+        assert!(screen.holds_the_box(), "a change waits for its word");
+        screen.key(press(KeyCode::Esc), Instant::now());
+        assert!(!screen.holds_the_box());
     }
 
     #[test]
@@ -445,37 +449,6 @@ mod tests {
         assert!(printed(&effects)
             .iter()
             .any(|line| line.contains("approval  stays asks before changes")));
-    }
-
-    /// A command entered before the question went up waits in the queue
-    /// like a message, and goes once the person is done.
-    #[test]
-    fn a_command_queued_behind_a_pending_change_waits_for_the_answer() {
-        let mut screen = screen();
-        let now = Instant::now();
-        // The loop is busy asking the keeper when the command is entered.
-        screen.settings_asked(Ask::Look { open: None });
-        screen.busy = true;
-        type_text(&mut screen, "!touch made.txt", now);
-        screen.key(press(KeyCode::Enter), now);
-        screen.settings_outcome(&Outcome::Pending(pending()));
-        screen.ready();
-        let effects = screen.take_effects();
-        assert!(
-            !effects
-                .iter()
-                .any(|effect| matches!(effect, Effect::Submit(_))),
-            "{effects:?}"
-        );
-
-        screen.key(press(KeyCode::Esc), now);
-        let effects = screen.take_effects();
-        assert!(
-            effects
-                .iter()
-                .any(|effect| matches!(effect, Effect::Submit(text) if text == "!touch made.txt")),
-            "the command goes once the change is dropped: {effects:?}"
-        );
     }
 
     #[test]
@@ -560,6 +533,7 @@ mod tests {
         let mut screen = screen();
         screen.settings_outcome(&Outcome::Changed(Changed {
             name: "reasoning effort",
+            moves: false,
             from: "the model's own".to_string(),
             to: "high".to_string(),
             saved_to: None,
@@ -581,6 +555,60 @@ mod tests {
             .iter()
             .any(|line| line == "  ✗ temperature takes a number."));
         assert!(said.iter().any(|line| line == "    Nothing was changed."));
+    }
+
+    fn holds(screen: &mut Screen) -> usize {
+        let effects = screen.take_effects();
+        let holds = effects.iter().filter(|one| matches!(one, Effect::Hold));
+        holds.count()
+    }
+
+    #[test]
+    fn what_waits_is_held_when_the_chat_does_not_move() {
+        let not_moved = Outcome::NotMoved("provider takes one of local.".to_string());
+        let mut screen = screen();
+        screen.settings_outcome(&not_moved);
+        assert_eq!(holds(&mut screen), 1);
+        assert!(!screen.holds_the_box());
+
+        // Any other refusal leaves the messages to the model they are for.
+        screen.settings_outcome(&Outcome::Refused("temperature takes a number.".to_string()));
+        assert_eq!(holds(&mut screen), 0);
+    }
+
+    #[test]
+    fn what_waits_is_held_when_a_move_does_not_get_its_word() {
+        let now = Instant::now();
+        for (outcome, held) in [
+            (crate::cli::settings::keeper::tests::a_pending_move(), 1),
+            (Outcome::Pending(pending()), 0),
+        ] {
+            for key in [KeyCode::Esc, KeyCode::Enter] {
+                let mut screen = screen();
+                screen.settings_outcome(&outcome);
+                screen.take_effects();
+                screen.key(press(key), now);
+                assert_eq!(holds(&mut screen), held, "{key:?} {outcome:?}");
+            }
+        }
+    }
+
+    /// A message can be on its way to the chat, which would not hold what
+    /// it does not have yet. The box stays taken until it is there.
+    #[test]
+    fn a_message_on_its_way_is_held_once_it_is_there() {
+        let mut screen = screen();
+        let now = Instant::now();
+        type_text(&mut screen, "hello", now);
+        screen.key(press(KeyCode::Enter), now);
+        screen.take_effects();
+
+        screen.settings_outcome(&Outcome::NotMoved("no such model".to_string()));
+        assert_eq!(holds(&mut screen), 0);
+        assert!(screen.holds_the_box());
+        screen.arrived();
+        assert_eq!(holds(&mut screen), 1);
+        assert!(!screen.holds_the_box());
     }
 
     #[test]

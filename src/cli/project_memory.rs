@@ -4,7 +4,7 @@
 //! what the model was told, as data. This module is the command's side: it
 //! says so to the person, and in the run record.
 
-use crate::memory::{MemoryNews, MemoryTold};
+use crate::memory::{MemoryChanges, MemoryTold};
 
 const fn facts(n: usize) -> &'static str {
     if n == 1 {
@@ -37,18 +37,30 @@ pub(crate) fn note(told: &MemoryTold, program: &str) -> Option<String> {
 }
 
 /// One line for the person about changes the model is told of with the
-/// message they just sent.
+/// message they just sent, from the changes as a chat keeps them.
 #[must_use]
-pub(crate) fn news(news: &MemoryNews) -> String {
+pub(crate) fn changed(changes: &MemoryChanges) -> String {
+    said_of(
+        changes.saved,
+        changes.corrected,
+        changes.forgotten,
+        changes.not_shown,
+    )
+}
+
+fn said_of(saved: usize, corrected: usize, forgotten: usize, more: usize) -> String {
     let mut what = Vec::new();
     for (n, done) in [
-        (news.saved.len(), "saved"),
-        (news.changed.len(), "corrected"),
-        (news.forgotten.len(), "forgotten"),
+        (saved, "saved"),
+        (corrected, "corrected"),
+        (forgotten, "forgotten"),
     ] {
         if n > 0 {
             what.push(format!("{n} {} {done}", facts(n)));
         }
+    }
+    if more > 0 {
+        what.push(format!("{more} more"));
     }
     format!(
         "Memory has changed: {}. The model is told with your message.",
@@ -124,11 +136,10 @@ mod tests {
 
     #[test]
     fn news_is_said_in_one_line_that_counts_what_there_is() {
-        let mut changes = MemoryNews::default();
-        changes.saved = vec![fact("One"), fact("Two")];
-        changes.forgotten = vec![MemoryId::new()];
+        let changes =
+            "The project's memory has changed:\n- new: One\n- new: Two\n- forgotten: Three";
         assert_eq!(
-            news(&changes),
+            changed(&MemoryChanges::read(changes)),
             "Memory has changed: 2 facts saved, 1 fact forgotten. The model is told with your \
              message."
         );

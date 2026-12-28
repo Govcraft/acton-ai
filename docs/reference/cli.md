@@ -145,6 +145,8 @@ Your answers are kept in `agreed/files.jsonl` under the user configuration folde
 
 The model's file tools can read your settings and can't change them: `~/.config/acton-ai/config.toml`, the desktop app's, and a file you name with `--config`. This holds for chats and jobs. The model can still propose a change through the settings tool, which asks you. Keep keys in the environment, with `api_key_env`, since what the tools can read goes to the model. This binds the file tools only. A shell command the model runs can change such a file, and the ones your answers are kept in, when you started in a folder that holds it, such as `~/.config/acton-ai` or your home folder, or with the sandbox off. Work in a project folder to avoid that.
 
+The same goes for your skills in `~/.agents/skills`: the file tools read them and don't change them, and a shell command can when you started in a folder that holds them, such as your home folder. It runs once you allow it, and with `--approval auto` nobody is asked.
+
 **Nothing else asks.** `chat -m`, a chat with piped input, `run-job` and `eval` have nobody to ask and use the files as they are, so look at a project's `AGENTS.md` before you run them in a checkout you did not make.
 
 A project file is read only when it is in the project. `AGENTS.md` may be a link to another file in the checkout, such as `CLAUDE.md`. Any link inside the checkout is followed, also one to a file that git does not track, such as `.env`, and the question names the file it leads to. A link that leads outside the checkout is not read, whatever it leads to. Your own `~/.agents/AGENTS.md` may be a link to anywhere.
@@ -187,13 +189,27 @@ Without `--session`, `chat` opens the chat of the project it is started in and c
 
 **A turn that fails stays in the chat**, with the tool work it had done. Send the same message again, with `chat -m` as well, and the model takes it up where it stopped; the chat holds the message once. Another message follows the unanswered one, and the model reads both.
 
+**Closing the terminal keeps the answer so far.** When the window of an interactive chat is closed, its connection drops, or the system stops the program with `SIGTERM`, the chat stops its turn and saves your message, the calls that ran and the text written so far. It takes at most five seconds, and the exit code is 128 plus the signal's number. The next time you open the chat, it says that the answer was cut off. `/retry` asks again, and with your next message the model reads what happened.
+
 A chat that is opened again shows where it stopped: your last message and its answer, and how many messages came before them. Of a long message you see the start and of a long answer the end; Ctrl+O opens all of it. With `--quiet` nothing is shown.
 
 A chat that ends prints the command that resumes it, named as the program was started. A launcher script that runs the binary under another name sets `ACTON_AI_PROGRAM_NAME` to the name its user types, so the line names the launcher.
 
-**What you typed.** The up arrow brings back the messages you typed in a session, also after a restart. They are kept in `typed/<conversation>.txt` beside the session database, readable by you only, and `session delete` removes them with the session. Up to 0.43 there was one file for every session of a name, whichever configuration it was started with: `~/.local/share/acton-ai/history/<session>.txt` on Linux. A session's own file starts as a copy of it. The old file is never changed or removed, because an earlier version or another setup may still use it. `session delete` names it when there is one, with the command that removes it, and `--json` has its path as `typed_messages_left`.
+**What you typed.** The up arrow brings back the messages you typed in a session, also after a restart. They are kept in `typed/<conversation>.txt` beside the session database, readable by you only, and `session delete` removes them with the session. Before 0.44 there was one file for every session of a name, whichever configuration it was started with: `~/.local/share/acton-ai/history/<session>.txt` on Linux. A session's own file starts as a copy of it. The old file is never changed or removed, because an earlier version or another setup may still use it. `session delete` names it when there is one, with the command that removes it, and `--json` has its path as `typed_messages_left`.
 
 **Several chats at once.** A session is open in one terminal at a time, so two chats never write into one history. A second `acton-ai chat` in a project whose chat is open gets the project's next chat, `api-2` beside `api`, creates it when there is none, and says so in one line. Each chat shows its session's name at the start of the row at the bottom. With several chats in a project and none open, `chat` continues the one used last and says which; `acton-ai session list` shows them all, and `--session NAME` opens one by name. A session asked for by name that is open in another terminal is refused, and so are `run-job --session` and `session delete` for it: close it there first, or start another with `--session NAME --create`. The session is let go when its chat ends, however it ends. Where the file system cannot lock a file, the chat opens anyway and says that the session is not kept to one terminal.
+
+### Change to another chat
+
+`/sessions` lists the chats of the project and those of no project, the one used last first. Type to find one by its name, its title, or the start of your first or last message in it, choose with the arrows, and press Enter. `/sessions NAME` goes there without the list, and `/new` starts another chat of the project. The program stays open: the window is emptied and the other chat shows its last exchange, as it does when it is started. At the line prompt the list is text, and both commands work.
+
+- **What was chosen for a chat stays with it**: its model, effort and temperature come back when you do. An approval mode set with `--session` ends when you leave its chat, and the banner of the next one shows the mode that holds there.
+- **A chat you leave stops.** When it still works, you are told first what is cut short: the turn, a call or a command that runs, a question, messages that wait. What a call has done by then stays done, and what the turn did so far is saved. The up arrow brings back the messages that were not sent.
+- **A chat that was killed comes back.** When the program is killed or the machine loses power during an answer, open the chat again. Your message is there, with the calls the model had begun, and `/retry` tries again. What the model had written since its last call is lost, and so is a `!` command that ran. The up arrow brings back messages that waited.
+- **A chat that is open in another terminal** is in the list and cannot be opened here. For one of another project, `/sessions NAME` says which folder it belongs to.
+- **When a chat cannot be opened**, you stay in the one you are in and read why.
+
+**A chat goes to nobody new unasked.** A chat that names no provider goes to your default, and the default can be another one than when you last wrote in it. When its next message would take the whole conversation to a service that did not answer it last, you are told where it was and where it would go, and it opens on your yes. This is asked when you change to a chat and when you start `acton-ai chat`. `chat -m` has nobody to ask: it is refused when the chat is known to have been somewhere else, with exit code 4 and nothing sent. What `run-job --session` keeps in a chat does not say where it went, so the last place that is known counts. `--provider NAME` counts as your yes, and so does a `/model` in that chat.
 
 ### Being called back
 
@@ -279,7 +295,7 @@ Before `write_file` or `edit_file` changes a file, the chat keeps a copy of it, 
 - **Commands.** Nobody knows beforehand which files a shell command or an MCP tool changes, so those are not kept. When a command changes a file the model had written before, the copy from before the model's change is still there.
 - **What is in them.** Whatever was in the files, keys included. Only you can read the copies on Linux and macOS, and the model's file tools can't. A shell command can when the chat's folder holds them, such as a chat started in your home folder.
 - **Room.** Copies of all chats together take at most 200 MB. Those of the oldest turns go first. A file over 5 MB is not copied.
-- **Deleting.** `acton-ai session delete` removes the session's copies. If 0.43 deletes the session instead, they go when a chat on the same database next starts. The turn records that 0.43 left that way stay until the size limit removes them.
+- **Deleting.** `acton-ai session delete` removes the session's copies.
 
 ```toml
 [cli]
@@ -288,6 +304,18 @@ keep_changes_max_mb = 1000  # or more; 0 means no limit
 ```
 
 `/settings copies` and `/settings copies-limit` change them too, from the next chat. The model can't. The file tools are also closed to the session database, the shared memory file, and the `turns`, `again` and `typed` folders beside the database. A folder of yours that has one of these names and holds other files stays open to them.
+
+### Go back to an earlier message
+
+`/back`, or Esc twice on an empty box, lists your messages, the last one first. Pick one, and pick what goes back to before it:
+
+- **The conversation.** The model no longer has what came after, and your message is in the box again, to change and send. Nothing said is lost: all of it is kept as another session, named like `main-before-1432` for the time you sent the message, and `acton-ai session list` shows it under the chat it was, until somebody uses it again.
+- **The files** that the model changed since. A file that you or a command changed after the model is left as it is, unless you mark it. The list says of each file what will happen to it.
+- **Both.**
+
+`/back` can also undo the last going back on files, from the chat that goes on and from the one that was set aside. The undo is gone from a chat once you send another message in it. What a shell command changed is not kept, so it does not go back. The settings you chose in the chat stay.
+
+It works while nothing runs and no message waits, and it needs the input box, so the line prompt has no `/back`.
 
 A turn's record can become a test: [`acton-ai case`](#a-turn-of-a-chat-as-a-case) takes it with the conversation that led up to it, and `eval chat` runs it.
 
@@ -335,6 +363,7 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
 ```text
 › /again 4
   Turn …qxjbnk runs 4 more times, each run on its own copy of the files
+    asks claude: claude-sonnet-5-6 at api.anthropic.com, as the turn did
     files as they are now · a copy is removed when its run ends
     files git ignores (dependencies, build output, .env) are not in a copy
     tools run without asking: the sandbox refused a test write to your own files
@@ -359,8 +388,9 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
 - **The check** is the one `/case` last proposed for the turn, or the one you wrote with `/case {"contains": "…"}`. Without one there is no pass or fail: each row shows the first line of the answer, and the summary says how many answers began the same way.
 - **Each run works on its own copy of the files**: a separate clone of the workspace's git repository in a temporary folder, with your uncommitted changes and untracked files laid over it, and no remote. Nothing a run does reaches your files, your branches or a server. The files are as they are now, not as they were when the turn began. Files git ignores are not copied, so a check that needs installed dependencies or a `.env` can fail in a copy for that reason alone. A copy is removed when its run ends, and when you stop the runs.
 - **A workspace that is not in a git repository** has no copy. Its runs work in place, and every tool call that could change something is refused.
-- **What a run is given**: the turn's message and the conversation before it, the turn's own system prompt, its temperature, effort and other model settings, its limit on tool rounds, the built-in tools, and the provider the turn was answered by. The prompt and the settings come from the turn's record, so a flag or a change made with `/settings` holds for the runs too. When the record lacks one of them, as for a turn that never reached a model, the screen says so and the runs use your config's. No MCP server and no skill is started, because those act outside the copy and several runs would do a real thing several times; the screen names the tools the turn called that the runs do not have. A run does not search the web. It has no session and no memory tool, and writes to neither. The project's saved facts are in its prompt when they were in the turn's.
+- **What a run is given**: the turn's message and the conversation before it, the turn's own system prompt, its temperature, effort and other model settings, its limit on tool rounds, and the built-in tools. The prompt and the settings come from the turn's record, so a flag or a change made with `/settings` holds for the runs too. When the record lacks one of them, as for a turn that never reached a model, the screen says so and the runs use your config's. No MCP server and no skill is started, because those act outside the copy and several runs would do a real thing several times; the screen names the tools the turn called that the runs do not have. A run does not search the web. It has no session and no memory tool, and writes to neither. The project's saved facts are in its prompt when they were in the turn's.
 - **Approval**: nobody is asked during a run, so a tool call that could change something runs only when it is approved beforehand. Commands and the file tools are approved in a copy where the sandbox is proven to hold: before the runs start, a command in a run's own sandbox tries to write a file in your real workspace, and only its refusal counts. A sandbox that is configured but cannot enforce anything, as on macOS or with `hardening = "off"`, proves nothing, and neither does a probe that could not run. Without that proof, with the sandbox off, or outside a copy, such a call is refused. A `[tool_policy]` allow list, where you have one, decides instead, as it does for the chat. Of the chat's own `approval` setting only `deny` is carried into the runs, where it refuses every such call. The folders under `[sandbox.paths] read_write` are not carried over.
+- **Whom a run asks**: the model that the turn asked, where the turn was sent. When your configuration has no such provider any more, or its entry has another model or address by now, the screen names both and the runs start only with `/again go`: a conversation that stayed on this machine does not reach a service without your yes. The same holds for an older record that doesn't say where the turn was sent. Runs that stay on this machine and ask the turn's model need no such yes. No other provider or model stands in when the one that is named cannot answer: `failover` and `fallback_model` are for the chat, and such a run did not finish.
 - **Reasoning is not taken from the record.** The conversation before the turn is given as what was said. A provider with a `reasoning_field` gets the runs' own reasoning back, and none for the earlier answers, as in a chat that was opened again. A case made with `/case` runs the same way.
 - **The network is not confined.** The sandbox keeps a command away from your files, not from the network: a command in a run can still reach a server, and several runs would reach it several times. So runs whose commands go unasked are always described first and start with `/again go`, also for a model without a price, unless the chat itself is already set to make changes without asking. `web_fetch` can post to any address and is never approved this way: it runs only where `[tool_policy]` allows it.
 - **Cost**: the runs' requests are counted on the chat's own books, so a `[budget]` cap holds for the chat and every run together, and the status row shows them. A model with a price is described first and starts with `/again go`; the screen says what the turn cost and what is left of the cap. A model without a price runs one at a time, since a model on your machine answers one request at a time, and starts at once unless its commands would run unasked.
@@ -464,6 +494,84 @@ They stay in the conversation, so a model that takes pictures sees them after yo
 
 An `@` in a `!` or `/` command, in an earlier message you brought back or in a paste opens no list until you type at it.
 
+### Paste a copied picture
+
+Copy a picture or a part of the screen, then press Ctrl+V. It stands above the box and goes with your next message:
+
+```text
+  + copied picture · 1280×800 · 340.0 kB   ctrl+z takes it out
+```
+
+- **Several pictures** can go with one message, and one can go without a word.
+- **Ctrl+Z** takes the last one out, `/paste none` all of them, and Ctrl+C empties the box with them.
+- **It stays with its message.** Take a waiting message back with the up arrow, or go back to an earlier one with `/back`, and its pictures are above the box again. Pictures that you have not sent don't come along to another chat.
+- **`/paste`** does the same as Ctrl+V. Use it where the terminal keeps Ctrl+V for itself, as Windows Terminal does, and at the line prompt.
+
+Text is pasted by the terminal, often with Ctrl+Shift+V, or Cmd+V on a Mac. The chat reads the clipboard only when you press the key or enter the command, and only for a picture. The model can't ask for it.
+
+**Over SSH** the chat runs on the other machine and can't see your clipboard, so it asks your terminal for the picture. kitty can hand one over, and Ghostty since 1.4. The terminal may ask you first whether it should. Esc stops the wait, and what you type meanwhile goes into the box. Other terminals don't know the question, and tmux in between may not pass it on. The chat says so after two seconds: copy the file to that machine and name it with `@`, or forward X11 (`ssh -X`). The line prompt doesn't ask the terminal. If you leave the chat while a picture is still on its way, the rest of it lands as letters at your shell's prompt. Nothing runs: clear the line with Ctrl+C.
+
+A picture may have up to 20 MB as it is sent. On Linux it is taken in the kind of file it was copied as: PNG, JPEG, GIF, WebP, BMP or TIFF. If the clipboard holds only another kind, such as SVG, the chat says so. A build without the feature `pictures` can't read the clipboard either.
+
+### Start a skill by its name
+
+A skill is a folder with a `SKILL.md` that describes a way of working: how you write release notes, how you review a change. Put yours in `~/.agents/skills`, as in `~/.agents/skills/release-notes/SKILL.md`. Then `/release-notes v1.2` starts the skill `release-notes`. The model gets your message and the whole text of the skill in one go, so it doesn't have to find the skill first. Type `/` to see the skills after the chat's own commands, go on typing to narrow them, and press Tab to complete a name.
+
+- `$ARGUMENTS` in the skill's text stands for all that you typed after the name, `$0` and `$ARGUMENTS[0]` for the first word, `$1` for the second. If the text has no such place, what you typed goes at its end.
+- A command of the chat keeps its name. Start a skill called `clear` with `/skill:clear`. That form works for every skill. `/cl` lists both, the command first.
+- Under your message the chat shows the skill's name and length. Ctrl+O opens the text the model was given. A chat you open again shows the same, also when the skill has changed since.
+- A skill written for another application can hold commands that the application runs while it reads the skill. Here they are not run: the model sees them as text, and the chat says so.
+- A skill you add, change or remove in one of the two `.agents/skills` folders while a chat is open counts from the next `/` you type. A turn that runs keeps the skills it began with. The chat looks before each message it sends too, and when something is different it says so and tells the model, with the name and description of what is new. It names ten skills at most. When a project's skill you agreed to has another text now, the chat says what to type to look at it again, and the model goes without it until you agree. In a chat you open again, the model hears with your first message what changed in the skills it had listed or read there. The skills of `[skills] paths` and `--skill-dir` are read when the chat starts. So is a new link in `~/.agents/skills` that leads to another place: the chat closes such places to the model's tools as it starts, and `/help` says that the skill waits.
+
+A chat reads skills from three places. When two skills have one name, the first of these is used and `/help` names the other:
+
+| Place | In the list | Read by |
+|---|---|---|
+| `[skills] paths` in your config, and `--skill-dir` of `chat` | `config` | every command that runs a model |
+| `~/.agents/skills` | `yours` | `chat` and `chat -m` |
+| `.agents/skills` in the project, from the folder you are in up to the root of its checkout | `project` | `chat` and `chat -m` |
+
+**A project's skill asks first.** Somebody else may have written it. When you type its name for the first time, the chat shows you its text and asks. Until you say yes, the model does not learn that the skill exists. Your answer holds until the file changes, and `/agents` asks again. The answer covers `SKILL.md` alone: other files in the skill's folder are read by the model like any file of the project. `chat -m` has nobody to ask and refuses such a skill unless you agreed to it before. A link that leads out of the project is not followed.
+
+**No file tool changes your skills.** Every later chat reads `~/.agents/skills`, so `write_file` and `edit_file` refuse to write there in every command that runs a model, also to a skill, or its `SKILL.md`, that is only linked there. They can read it. Start `acton-ai chat` in the folder that a skill's file really lies in, not a link to it, to work on that skill with a model.
+
+`folders = false` under `[skills]` turns the two folders off. A project's own config can turn them off for you, and not on. `eval`, `run-job` and `serve` never read them, so that a run does the same on another machine.
+
+A skill's name has small letters, digits and hyphens, at most 64 characters. A skill with another name, or one that can't be read, is not used, and `/help` says why.
+
+`acton-ai chat -m "/release-notes v1.2"` starts the skill too. A message that begins with `/` and names no skill is sent as it is.
+
+### Find an earlier message
+
+Press Ctrl+R in the input box and type some letters of a message you sent before. The newest message that has them stands in the box, with the letters marked. Upper and lower case count the same.
+
+- Ctrl+R or Up goes to the one before, Down back to a newer one.
+- Enter takes the message into the box and sends nothing. Change it if you like, and press Enter again to send it.
+- Esc brings back what you were writing. After Enter, Up brings it back.
+
+This chat's messages come first. Those of the other chats that `/sessions` lists follow, with the chat's name under the box: the project's and the ones that belong to no project, the 50 you used last. The last 1,000 messages of each are searched, commands included. What you sent in this chat before typed messages were kept, or with `chat -m`, is found too when the chat has no typed messages yet. At the line prompt Ctrl+R is the editor's own and searches this chat.
+
+### See a plan first
+
+Press Shift+Tab, or enter `/plan`, and the model shows you a plan before it changes anything. The bottom row says `plan first` for as long as that holds. Press Shift+Tab again to end it. `/plan MESSAGE` turns it on and sends the message in one go.
+
+Until you agree, the model can read files and look things up as your approval mode allows. Calls that would change something are refused, and what would be saved to the project's memory too. A shell command can do either, so you are asked about each one, also when your approval mode would let it run. Your own `!` commands are not held back.
+
+The plan stands above the question whether to go ahead:
+
+| Key | What it does |
+|---|---|
+| `y` | the model begins, and your approval mode holds again as before |
+| `a` | the model begins, and you are asked before each change |
+| `n` | the model does not begin |
+| Tab | say what should be different, and the model changes the plan |
+
+A yes to a plan is no yes to its calls: those that need your OK are still asked about.
+
+Some models write the plan as an ordinary answer. Nothing changes then until `/go`, and the row under the answer says so. Tab writes `/go` into the empty box, and Enter sends it: the model goes ahead. Tab again makes it `/go ask`, which does so and has you asked before each change, and Esc takes it back. You can type both too, as you do at the line prompt. Anything else you write is sent as your answer, for a question the model asked or for what should be different, and still nothing changes. Under such an answer a typed `yes` does not go ahead either. The chat tells you so the first time you press Enter, and sends it as your answer the second time. An empty Enter agrees to nothing, and before there is an answer `/go` does nothing.
+
+You can turn it on while the model works, and its next call is held to it. It stays on when you go back with `/back`. It ends with the chat: the next start does not remember it. Both commands work at the line prompt, which asks about the plan as it does about any call.
+
 ### Say something while the model works
 
 You don't have to wait for the answer, or stop it, to correct the model. Type your message and press Enter while it works:
@@ -495,7 +603,7 @@ In the interactive chat, start a line with `!` to run a shell command yourself, 
 The input box changes its mark and colour while it holds a command, and the status row says who will read the output.
 
 - **It runs as you.** The command runs in your shell (`$SHELL`, or `cmd.exe` on Windows), in the workspace, with your environment. The sandbox and the approval step are for the model's calls and don't apply. Only what you enter in the input box runs this way. Text from the model, a tool or a stored session never does.
-- **The model reads it with your next message.** The command, what it printed and how it ended join the conversation as a note from you, and the chat says so under the output. No request is made for it. The model is given the start and the end of the output without colour codes: up to about 10,000 characters, and less when the model's context window is small, so that one command takes no more than a sixteenth of it. Don't run a command that prints a secret you would not send to the model, or use `/clear` before your next message. The note is saved with the session, so a resumed chat still holds it, and `/history` lists it as `command`, apart from your questions.
+- **The model reads it with your next message.** The command, what it printed and how it ended join the conversation as a note from you, and the chat says so under the output. No request is made for it. The model is given the start and the end of the output without colour codes: up to about 10,000 characters, and less when the model's context window is small, so that one command takes no more than a sixteenth of it. The provider keys and sign-in tokens acton-ai knows are replaced with `[redacted]` in it, and stay as they are on your screen. Any other secret still goes to the model: don't run a command that prints one, or use `/clear` before your next message. The note is saved with the session, so a resumed chat still holds it, and `/history` lists it as `command`, apart from your questions.
 - **Output shows as it arrives**, in the colours the command prints. On Linux and macOS the command writes to a terminal of its own, so `git`, `ls` and `cargo` colour their output as they do for you. Nothing else the command sends that terminal reaches yours. On Windows the output comes through a pipe, and most programs don't colour it.
 - **Esc or Ctrl+C stops it**, with everything it started. A failed command shows its exit code.
 - **While the model is working**, Enter queues the command, and it runs when the turn ends. Press Esc first to run it now.
@@ -555,7 +663,7 @@ Every value is checked before it is used, and a value that would stop the next c
 
 Caps, prices, the context window, `summaries`, `rounds` and a stricter `approval` are used at once. A change that takes away something that holds the model back is not, because nobody knows who made the edit: the chat keeps what it has until you type the command it names, and its word. Everything else counts from your next chat, and so do `effort` and `temperature`. A value given on the command line stays as it is. When the file cannot be read as a configuration, the chat says why and keeps its settings. The line prompt, `chat -m`, `run-job`, `eval` and `serve` do not follow the file: they run with what they were started with.
 
-**Another model in the same chat.** `/model` lists the providers in your configuration with the model each serves, and under them [the other models each provider has](#a-model-that-is-not-in-your-configuration). `/model NAME` moves the chat to one from your next message. `NAME` is a provider's name, or its model's name when only one provider has that model. A provider can have [several models](providers.md#several-models-under-one-provider): each is listed under its own name, such as `claude/claude-opus-5-6`. Type in the list, or paste a name, to see only the names that have it, and press `Esc` to see them all again. It is the `provider` setting, so `/settings provider NAME` does the same. The conversation so far goes along, the window and the summaries policy become the new provider's, and the status row names the new model. The session remembers the move: it reopens on that provider, says so under the banner, and `chat -m` on the session asks it too. `--provider` on the command line still wins for that run, and `--save` makes the provider the default for every new chat. A session whose provider is no longer in the configuration opens on the default and says so, on the status stream for `chat -m`. One case is refused instead: the session's provider was on this machine or your own network and the default is not. Nothing is sent, and the message asks you to name a provider with `--provider NAME`.
+**Another model in the same chat.** `/model` lists the providers in your configuration with the model each serves, and under them [the other models each provider has](#a-model-that-is-not-in-your-configuration). `/model NAME` moves the chat to one from your next message. `NAME` is a provider's name, or its model's name when only one provider has that model. A provider can have [several models](providers.md#several-models-under-one-provider): each is listed under its own name, such as `claude/claude-opus-5-6`. Type in the list, or paste a name, to see only the names that have it, and press `Esc` to see them all again. It is the `provider` setting, so `/settings provider NAME` does the same. The conversation so far goes along, the window and the summaries policy become the new provider's, and the status row names the new model. When the chat does not move, because the name is wrong or you don't confirm it, a message you had already written after `/model` is not sent to the old model. It waits above the input box until you press Enter to send it, or `↑` to take it back. The session remembers the move: it reopens on that provider, says so under the banner, and `chat -m` on the session asks it too. `--provider` on the command line still wins for that run, and `--save` makes the provider the default for every new chat. A session whose provider is no longer in the configuration opens on the default and says so, on the status stream for `chat -m`. When that would take the conversation to a service that did not have it until now, [you are asked first](#change-to-another-chat), and `chat -m` is refused.
 
 Three things are said before a move is made, and the move then waits for you to type the provider's name:
 
@@ -591,9 +699,9 @@ Choose one, or type `/model PROVIDER/MODEL`, for example `/model claude/claude-h
 
 **Providers without prices.** `unpriced` is listed beside a cap in dollars, and is kept as `allow_unpriced` under `[budget]`. It is `off` unless you set it, and a provider with neither prices nor a cap in tokens then keeps a run with a cap in dollars from starting. `/settings unpriced on` lets such a provider be used, with what it costs not counted, and asks for the word. It cannot go back to `off` while such a provider is configured.
 
-**What the model knows of its settings.** An interactive chat gives the model one tool, `acton_settings`, that reads what `/settings` lists: the configuration file the chat runs on, which is the one named with `--config` when there is one and not another found in the workspace, and each setting with its value and where it came from. Reading asks you nothing, because it changes nothing, and the model is never told a key, only whether one is set.
+**What the model knows of its settings.** An interactive chat gives the model one tool, `acton_settings`, that reads the configuration `/settings` lists: the configuration file the chat runs on, which is the one named with `--config` when there is one and not another found in the workspace, and each setting with its value and where it came from. Reading asks you nothing, because it changes nothing, and the model is never told a key, only whether one is set.
 
-**When the model asks to change a setting.** With the same tool the model can propose a change to three settings: reasoning effort, temperature, and a move to another configured provider on your machine or your own network. It cannot make the change. The chat shows you the proposal, with the value now, the value proposed and the model's reason on one line, and waits for a key: `y` keeps the change to this chat, `a` saves it as the default (not offered for a provider), `n` leaves everything as it was. You are asked every time, also with `--approval auto` and with the tool on an allow list, and a proposal never counts as a tool call you approved. After a no the model is told so, and the same proposal is turned away without asking you again until you have sent your next message. After a second no to one setting, every value for it is turned away until then. The time you take to answer does not count against `tool_timeout_secs`. Everything else stays yours alone: approval, the sandbox, tool rules, caps, the workspace, a provider that sends the conversation elsewhere, and every other setting. For those the model is told the `/settings` or `/model` command to pass on to you. The line prompt and `chat -m` have nobody to ask, so there the model can only read.
+**When the model asks to change a setting.** With the same tool the model can propose a change to three settings: reasoning effort, temperature, and a move to another configured provider on your machine or your own network. It cannot make the change. The chat shows you the proposal, with the value now, the value proposed and the model's reason on one line, and waits for a key: `y` keeps the change to this chat, `a` saves it as the default (not offered for a provider), `n` leaves everything as it was, and Tab does too and lets you write what the model should do instead. You are asked every time, also with `--approval auto` and with the tool on an allow list, and a proposal never counts as a tool call you approved. `a` is also not offered for a value the chat already has of its own, because the chat would go on using that one. After a no the model is told so, and the same proposal is turned away without asking you again until you send your next message. After a second no without words to one setting, every value for it is turned away until then. A no with words closes only the value you refused, because the words may ask for another. The time you take to answer does not count against `tool_timeout_secs`. Everything else stays yours alone: approval, the sandbox, tool rules, caps, the workspace, a provider that sends the conversation elsewhere, and every other setting. For those the model is told the `/settings` or `/model` command to pass on to you. The line prompt asks you in the same way. `chat -m` does not have the tool, because nobody is there to ask.
 
 From the shell, the same list and the same checks, always saved:
 
@@ -656,7 +764,7 @@ Two cases keep a memory of their own:
 - A program started with `--config FILE` keeps it beside that file. To share the usual one, set `memory_path` in that file, on Linux to `"~/.local/share/acton-ai/project-memory.db"`. The facts it had are copied there.
 - In a project whose own `acton-ai.toml` sets a `db_path` inside the project, the command line keeps the memory beside that database. Other applications don't read that file, so a fact saved in one is not there in the other.
 
-Up to 0.43, facts were in the sessions database. They are copied with their whole history the first time this version uses memory. The old copy stays where it is, for a 0.43 that still uses it. What such a version saves, corrects or forgets there later is brought over the next time memory is used here. If the same fact was changed in both places, it keeps what it says here, and the other text is a line in `memory log`. Nothing is copied back.
+The release candidates of 0.43 kept facts in the sessions database. They are copied with their whole history the first time this version uses memory, and the old copy stays where it is.
 
 `memory forget ID --erase` erases the text from the old copy too. If that database can't be reached at that moment, the command says so, and the text is erased there the next time memory is used.
 
@@ -1316,6 +1424,8 @@ acton-ai heartbeat
 # Run entries for a specific session only
 acton-ai heartbeat --session main
 ```
+
+An entry's prompt holds the latest messages of its session and goes to your default provider. When that is not where the chat is known to have been answered until now, the entry is not run and nothing is sent. Its `error` in the report says so, the other entries go on, and it stays due. The same holds under `serve`. To agree, name the provider for the run, as in `acton-ai --provider NAME heartbeat`, or [open the chat](#change-to-another-chat), say yes there and send a message.
 
 ## Serve and tick
 

@@ -8,42 +8,62 @@
 //! without a terminal, a runtime or a clock.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use unicode_width::UnicodeWidthChar;
 
 use super::agents_md::{self, FileQuestion, Said};
+use super::turn_news::News;
 use crate::approval::desk::Answer;
-use crate::approval::make_safe;
-use crate::cli::settings::keeper::SettingQuestion;
-use crate::conversation::Addition;
+use crate::approval::desk::Guard;
+use crate::approval::{make_safe, refusal};
+use crate::config::tool::ProposeSetting;
 use crate::conversation::EXIT_CONVERSATION_TOOL;
-use crate::input::{Goes, MessageQueue, Waiting};
+use crate::input::{Goes, MessageQueue};
 use crate::mention::{Looking, ReadPaste};
 use crate::messages::TurnLifecycle;
-use crate::messages::{LLMStreamToolResult, ToolCall};
-use crate::policy::{Refused, ToolInvocation};
+use crate::messages::{Image, LLMStreamToolResult, ToolCall};
+use crate::policy::Refused;
+use crate::session::asked::AskedCall;
+use crate::session::note::{Returned, Tool};
+use crate::session::row::{Question, RowId};
 use crate::shell::{self, Ending, Shared};
+use crate::skills::StartedSkill;
 use crate::tools::builtins::{setup_hint, SetupHint, WEB_SEARCH_TOOL};
 use crate::tools::plan::{Plan, PlanStepStatus};
-use crate::types::MessageId;
-use crate::types::TurnId;
+use crate::tools::present_plan::{self, PRESENT_PLAN_TOOL};
+use crate::types::{ProposalId, TurnId};
 
 use super::composer::Composer;
 use super::markdown::{Markdown, Piece};
 use super::receipt::{tokens_in_short, Brief, Plans, Spends};
+use super::skills::{started_line, text_rows, Skills, SKILLS_SHOWN};
 use super::text::{count, elapsed, truncate, width, Line, Tone};
 use super::viewer::{AllOf, Did, Kept, Viewer};
-use super::{question, settings_view, slash, tool_render, tool_view};
+use super::{back_view, question, settings_view, slash, tool_render, tool_view};
 
+mod back;
+mod beside;
+mod chats;
 mod drops;
 mod files;
+mod plan;
 mod reopened;
+mod search;
+mod seen;
 mod settings;
 
+pub(crate) use chats::ForChats;
 pub(crate) use files::FILES_SHOWN;
 use files::{is_typing, FileList};
+pub(super) use plan::{GO_AHEAD, NOT_HELD, NO_PLAN, NO_PLAN_YET};
+pub(crate) use seen::{went_without, Happened, Latest, Over};
+
+/// How long what the person entered may take to reach the chat before it is
+/// shown as on its way.
+const ON_ITS_WAY: Duration = Duration::from_millis(200);
 
 /// How long the terminal has to stay silent before a key counts as an
 /// answer to an approval question. A paste arrives in bursts a few
@@ -144,11 +164,24 @@ pub(crate) enum Effect {
     /// A finished line for the scrollback. Rows after the first are
     /// indented by `hang` columns.
     Print { line: Line, hang: usize },
-    /// A message for the model, or a command.
+    /// What the person entered, for the chat: a message for the model, a
+    /// command of their own, or one of the chat's.
     Submit(String),
+    /// Pictures that go with what is submitted next.
+    Attach(Vec<Image>),
+    /// They want the picture on the clipboard.
+    ReadCopied,
+    /// The terminal is to be asked for it.
+    AskTerminal,
+    /// They want this message back, which waits.
+    TakeBack(RowId),
+    /// They let what waits go on after a turn that failed.
+    SendNext,
+    /// What waits in the chat stays until the person sends it.
+    Hold,
     /// A message to add to the history file.
     Remember(String),
-    /// Stop the turn in progress.
+    /// Stop what runs.
     Interrupt,
     /// Leave the chat.
     Quit,
@@ -159,10 +192,30 @@ pub(crate) enum Effect {
         /// What they wrote with a no.
         words: Option<String>,
     },
+    /// The person's answer to a change the model proposes to a setting.
+    AnswerSetting {
+        /// What the question is called on the screen.
+        ticket: u64,
+        id: ProposalId,
+        answer: Answer,
+        /// What they wrote with a no.
+        words: Option<String>,
+    },
     /// What the person said about an instruction file.
     SaidOfFile { ticket: u64, said: Said },
     /// Something for the settings keeper.
     Settings(settings_view::Ask),
+    /// The person wants the chat to go back.
+    GoBack(back_view::Wanted),
+    /// They want the last going back on files undone, which is this.
+    UndoGoingBack(TurnId),
+    /// They want another chat.
+    Chats(ForChats),
+    /// They search what they sent: the messages of the other chats are
+    /// wanted, under this number.
+    Search(u64),
+    /// They want the model's calls held to this.
+    Guard(Guard),
     /// Something for whoever lists the project's files.
     Files(Looking),
     /// A paste for them to read: it may be a picture that was dropped.
@@ -240,6 +293,44 @@ struct Turn {
     tokens_out: u64,
 }
 
+/// A call that is over, as the screen draws it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Finished<'a> {
+    call: &'a str,
+    pub(super) tool: &'a str,
+    pub(super) success: bool,
+    pub(super) summary: &'a str,
+    output: Option<&'a serde_json::Value>,
+    refused: Option<&'a Refused>,
+}
+
+impl<'a> From<&'a LLMStreamToolResult> for Finished<'a> {
+    fn from(result: &'a LLMStreamToolResult) -> Self {
+        Self {
+            call: &result.tool_call_id,
+            tool: &result.tool_name,
+            success: result.success,
+            summary: &result.summary,
+            output: result.output.as_ref(),
+            refused: result.refused.as_ref(),
+        }
+    }
+}
+
+impl<'a> Finished<'a> {
+    /// A call of the chat's own turn, with what came of it.
+    pub(super) fn of(tool: &'a Tool, returned: &'a Returned) -> Self {
+        Self {
+            call: &tool.call,
+            tool: &tool.name,
+            success: returned.success,
+            summary: &returned.summary,
+            output: returned.output.as_ref(),
+            refused: tool.refused.as_ref(),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Running {
     id: String,
@@ -271,6 +362,8 @@ struct Shelling {
 enum About {
     /// A call that needs the person's OK.
     Call,
+    /// The plan that the person asked for.
+    Plan,
     /// A change the model proposes to a setting.
     Setting {
         /// Whether the person may also save the change.
@@ -280,6 +373,8 @@ enum About {
     File {
         /// Whether an answer about it stands already.
         answered: bool,
+        /// Whether it is a skill the person started.
+        is_skill: bool,
     },
 }
 
@@ -348,11 +443,19 @@ pub(crate) struct Screen {
     height: usize,
     facts: Facts,
     composer: Composer,
-    /// Messages entered while the loop was busy, oldest first.
-    /// The rules by which they go are the library's.
-    queued: MessageQueue,
-    /// Whether the loop is working on a message or command.
+    /// What the person entered that waits, oldest first, as the open chat
+    /// showed it last.
+    queued: MessageQueue<RowId>,
+    /// What the person entered that the chat does not have yet, oldest
+    /// first, and when: its pictures are being read.
+    entered: VecDeque<(String, Instant)>,
+    /// Whether the chat is working on a message or command.
     busy: bool,
+    /// What of the open chat is drawn.
+    chat: seen::Chat,
+    /// Lines about a turn that arrived while the model's words before them
+    /// had not all been drawn.
+    asides: Vec<(Block, Line, usize)>,
     turn: Option<Turn>,
     /// The command of the person's own that is running.
     command: Option<Shelling>,
@@ -370,10 +473,16 @@ pub(crate) struct Screen {
     summary: Summary,
     /// The plan last shown.
     plan: Option<Plan>,
+    /// Steps the model listed while the person waits for the plan itself.
+    steps: Option<Plan>,
     /// What the model said as it asked to end the conversation, until it
     /// says something itself.
     farewell: Option<String>,
     asking: VecDeque<Asking>,
+    /// The model's proposals among them, by their tickets.
+    proposals: Vec<(u64, ProposalId)>,
+    /// How many there have been.
+    proposed: u64,
     /// The line of the answer that is still arriving, as the model wrote
     /// it.
     partial: String,
@@ -405,11 +514,19 @@ pub(crate) struct Screen {
     context: Option<(u64, u64)>,
     /// Whether this turn has already said that old messages were left out.
     said_trimmed: bool,
+    /// Whether something else came after what the model wrote last.
+    starts_anew: bool,
     /// The turn the chat itself is running, once it has started.
     own_turn: Option<TurnId>,
     /// `/settings`: the panel, a change waiting for its word, and whether
     /// the keeper has yet to answer.
     settings: settings::Settings,
+    /// `/back`: the panel, and whether the chat goes back.
+    back: back::Back,
+    /// `/sessions` and `/new`: the change to another chat.
+    chats: chats::Chats,
+    searching: search::Searching,
+    plan_first: plan::PlanFirst,
     /// How many calls of this turn the person said yes to when asked.
     approved: usize,
     /// What the turn's record adds to the line under it.
@@ -433,8 +550,14 @@ pub(crate) struct Screen {
     sources: Vec<Line>,
     /// The list of files to point at with `@`.
     files: FileList,
+    /// What a name after a `/` can start besides the chat's own commands.
+    skills: Skills,
+    /// Whether what is typed begins with a `/`.
+    lists_skills: bool,
     /// The pictures dropped on the window.
     drops: drops::Drops,
+    /// The copied pictures that go with the next message.
+    beside: beside::Beside,
     effects: Vec<Effect>,
 }
 
@@ -446,7 +569,10 @@ impl Screen {
             facts,
             composer: Composer::with_history(history),
             queued: MessageQueue::default(),
+            entered: VecDeque::new(),
             busy: false,
+            chat: seen::Chat::default(),
+            asides: Vec::new(),
             turn: None,
             command: None,
             working: None,
@@ -455,8 +581,11 @@ impl Screen {
             running: Vec::new(),
             summary: Summary::No,
             plan: None,
+            steps: None,
             farewell: None,
             asking: VecDeque::new(),
+            proposals: Vec::new(),
+            proposed: 0,
             partial: String::new(),
             partial_rows: 0,
             markdown: Markdown::new(true),
@@ -471,8 +600,13 @@ impl Screen {
             context_used: 0,
             context: None,
             said_trimmed: false,
+            starts_anew: false,
             own_turn: None,
             settings: settings::Settings::default(),
+            back: back::Back::default(),
+            chats: chats::Chats::default(),
+            searching: search::Searching::default(),
+            plan_first: plan::PlanFirst::default(),
             approved: 0,
             brief: None,
             failure: Vec::new(),
@@ -484,7 +618,10 @@ impl Screen {
             notes: Vec::new(),
             sources: Vec::new(),
             files: FileList::default(),
+            skills: Skills::default(),
+            lists_skills: false,
             drops: drops::Drops::default(),
+            beside: beside::Beside::default(),
             effects: Vec::new(),
         }
     }
@@ -503,6 +640,32 @@ impl Screen {
     pub(crate) fn with_plain_answers(mut self, plain: bool) -> Self {
         self.markdown = Markdown::new(!plain);
         self
+    }
+
+    /// The skills the person can start by name.
+    pub(crate) fn knows_skills(&mut self, skills: Skills) {
+        self.skills = skills;
+    }
+
+    /// The skills, when the person has just begun with a `/`: whoever has
+    /// them looks at the folders again.
+    pub(crate) fn looks_for_skills(&mut self) -> Option<Skills> {
+        let was = self.lists_skills;
+        self.lists_skills = self.composer.text().starts_with('/');
+        (self.lists_skills && !was).then(|| self.skills.clone())
+    }
+
+    /// What there is to say under a message that started a skill: which, and
+    /// how to read all of what the model was given.
+    fn show_started(&mut self, skill: Option<&Arc<StartedSkill>>) {
+        let Some(skill) = skill else { return };
+        self.print(Block::User, started_line(skill), 2);
+        let name = make_safe(&skill.name);
+        self.keep(Kept {
+            title: Line::of(Tone::Brand, "› ").with(Tone::Strong, format!("The skill {name}")),
+            rows: text_rows(skill),
+            asked: None,
+        });
     }
 
     /// What the last change asks the actor to do, in order.
@@ -527,23 +690,8 @@ impl Screen {
     // The loop
     // ---------------------------------------------------------------------
 
-    /// The loop is ready for the next message. A queued one goes now,
-    /// unless the last turn failed: then the queue waits for the person.
-    pub(crate) fn ready(&mut self) {
-        self.busy = false;
-        self.working = None;
-        // A message typed before `/settings` was answered waits until the
-        // person is done there: it is not sent under a panel.
-        if self.settings.holds_the_box() {
-            return;
-        }
-        if let Some(next) = self.queued.pop() {
-            self.submit(next.text.to_string());
-        }
-    }
-
     /// A command of the chat's own has started work that Ctrl+C or Esc
-    /// stops. It is over when the loop is ready again.
+    /// stops. It is over when the command is.
     pub(crate) fn work_began(&mut self) {
         self.working = Some(false);
     }
@@ -556,6 +704,10 @@ impl Screen {
     /// The loop has something to say: the outcome of a command, or why a
     /// turn failed.
     pub(crate) fn say(&mut self, lines: Vec<Line>) {
+        // With nothing to say, the row that is being written goes on.
+        if lines.is_empty() {
+            return;
+        }
         self.flush_partial();
         for line in lines {
             let hang = hang_of(&line);
@@ -565,17 +717,30 @@ impl Screen {
 
     /// Something happened to a turn. Returns whether the screen changed.
     ///
-    /// Only the chat's own turn counts. A turn the model delegates to
-    /// another agent publishes the same events about its own history, and
-    /// its context is not this conversation's.
+    /// For the size of its context, only the chat's own turn counts. A turn
+    /// the model delegates to another agent publishes the same events about
+    /// its own history, and that is not this conversation's.
     pub(crate) fn lifecycle(&mut self, event: &TurnLifecycle, now: Instant) -> bool {
-        if let TurnLifecycle::TurnStarted { turn_id } = event {
-            // The chat's turn is the first to start after its message was
-            // sent; any other starts inside it.
-            if self.turn.is_some() && self.own_turn.is_none() {
-                self.own_turn = Some(turn_id.clone());
+        if let TurnLifecycle::ToolStarted {
+            turn_id,
+            tool_call_id,
+            tool_name,
+            arguments,
+            ..
+        } = event
+        {
+            // The chat's own calls are drawn from the open chat. These are
+            // an agent's that the model gave a part of the work.
+            if !self.is_another_turn(turn_id) {
+                return false;
             }
-            return false;
+            let call = ToolCall {
+                id: tool_call_id.clone(),
+                name: tool_name.clone(),
+                arguments: arguments.clone(),
+            };
+            self.tool_called(&call, now);
+            return true;
         }
         let (TurnLifecycle::ContextCompacting { turn_id }
         | TurnLifecycle::ContextCompacted { turn_id, .. }
@@ -604,6 +769,18 @@ impl Screen {
             _ => {}
         }
         true
+    }
+
+    /// A call of an agent that the model gave a part of the work is over.
+    pub(crate) fn helper_finished(&mut self, result: &LLMStreamToolResult, now: Instant) {
+        if self.is_another_turn(&result.turn_id) {
+            self.tool_finished(result, now);
+        }
+    }
+
+    /// Whether this is a turn inside the one that runs.
+    fn is_another_turn(&self, turn: &TurnId) -> bool {
+        self.turn.is_some() && self.own_turn.as_ref().is_some_and(|own| own != turn)
     }
 
     /// How large the conversation is and how much room the model has for
@@ -676,10 +853,11 @@ impl Screen {
         self.failure = lines;
     }
 
-    pub(crate) fn turn_began(&mut self, now: Instant) {
+    pub(crate) fn turn_began(&mut self, own: Option<TurnId>, now: Instant) {
         self.muted = false;
         self.said_trimmed = false;
-        self.own_turn = None;
+        self.starts_anew = false;
+        self.own_turn = own;
         self.approved = 0;
         self.brief = None;
         self.failure.clear();
@@ -707,6 +885,8 @@ impl Screen {
             self.token(&format!("{farewell}\n"), now);
         }
         self.flush_partial();
+        self.print_asides();
+        self.steps_after_all();
         // Calls start in the order they were made, each once the one
         // before it is past its question. So the first call still waiting
         // for an answer never ran, and neither did any after it; the ones
@@ -724,9 +904,6 @@ impl Screen {
         if ended == Ended::Stopped {
             self.muted = true;
         }
-        // A turn that worked, or one the person stopped, lets the queue go
-        // on. One that failed holds it.
-        self.queued.answered(ended == Ended::Failed);
         let failure = std::mem::take(&mut self.failure);
         let explained = !failure.is_empty();
         for line in failure {
@@ -866,14 +1043,20 @@ impl Screen {
     // The turn's events
     // ---------------------------------------------------------------------
 
-    /// A request went to the model.
+    /// The model writes again, after something else.
+    fn writes_anew(&mut self) {
+        self.flush_partial();
+        self.print_asides();
+        self.answer_rows = 0;
+        self.blanks = 0;
+    }
+
+    /// A request went to the model. The last of what it wrote before may
+    /// still be on its way here.
     pub(crate) fn round_began(&mut self, now: Instant) {
         if self.muted {
             return;
         }
-        self.flush_partial();
-        self.answer_rows = 0;
-        self.blanks = 0;
         // The request for a summary begins like any other. The row keeps
         // saying what it is for until the request after it begins.
         let summary = std::mem::replace(&mut self.summary, Summary::No);
@@ -889,7 +1072,6 @@ impl Screen {
         if self.muted {
             return;
         }
-        self.flush_partial();
         self.summary = Summary::Asked;
         self.step(Step::Summarizing, now);
     }
@@ -901,7 +1083,6 @@ impl Screen {
         if self.muted {
             return;
         }
-        self.flush_partial();
         let line = Line::dim(format!(
             "  ◦ {messages} older {} summarized to fit the model's context ({} → {} tokens)",
             if messages == 1 {
@@ -912,7 +1093,7 @@ impl Screen {
             count(before),
             count(after),
         ));
-        self.print(Block::Note, line, 4);
+        self.aside(Block::Note, line, 4);
     }
 
     /// Older parts of the conversation did not fit and were left out of a
@@ -922,12 +1103,11 @@ impl Screen {
         if self.muted || std::mem::replace(&mut self.said_trimmed, true) {
             return;
         }
-        self.flush_partial();
         let line = Line::dim(
             "  ◦ the model's context is full: older parts of this conversation are left out of \
              what it is sent, and it no longer sees them. /clear starts over",
         );
-        self.print(Block::Note, line, 4);
+        self.aside(Block::Note, line, 4);
     }
 
     /// The model reported what a request used.
@@ -981,6 +1161,45 @@ impl Screen {
                 self.partial_rows = full;
                 self.answer_print(&rows[first..full]);
             }
+        }
+    }
+
+    /// The chat's own turn went on. Each piece is told once, in order.
+    pub(crate) fn turn_went_on(&mut self, news: &[News<'_>], now: Instant) {
+        for piece in news {
+            match piece {
+                News::Wrote(text) => {
+                    self.steps_after_all();
+                    if std::mem::take(&mut self.starts_anew) {
+                        self.writes_anew();
+                    }
+                    self.token(text, now);
+                }
+                News::Called(tool) => {
+                    let call = ToolCall {
+                        id: tool.call.clone(),
+                        name: tool.name.clone(),
+                        arguments: tool.arguments.clone(),
+                    };
+                    self.tool_called(&call, now);
+                }
+                News::Returned(tool) => {
+                    if let Some(returned) = &tool.result {
+                        self.tool_finished(Finished::of(tool, returned), now);
+                    }
+                }
+                News::WentIn(added) => {
+                    self.flush_partial();
+                    self.show_question(&added.said);
+                    self.goes_with(None, &added.said.text);
+                }
+            }
+            if !matches!(piece, News::Wrote(_)) {
+                self.print_asides();
+            }
+            // What the model writes after anything else is a paragraph of
+            // its own, with a mark of its own.
+            self.starts_anew = !matches!(piece, News::Wrote(_));
         }
     }
 
@@ -1041,8 +1260,9 @@ impl Screen {
     /// The call gets one line: what ran, and a few words on how it went.
     /// Under it goes only what is worth reading, such as the diff of an
     /// edit or the end of a command's output.
-    pub(crate) fn tool_finished(&mut self, result: &LLMStreamToolResult, now: Instant) {
-        if self.muted || result.tool_name == EXIT_CONVERSATION_TOOL {
+    pub(crate) fn tool_finished<'a>(&mut self, result: impl Into<Finished<'a>>, now: Instant) {
+        let result = &result.into();
+        if self.muted || result.tool == EXIT_CONVERSATION_TOOL {
             return;
         }
         // What the model wrote travels another way than its calls, so the
@@ -1051,17 +1271,18 @@ impl Screen {
         let ran = self
             .running
             .iter()
-            .position(|tool| tool.id == result.tool_call_id)
+            .position(|tool| tool.id == result.call)
             .map(|at| self.running.remove(at));
+        if result.tool == PRESENT_PLAN_TOOL && self.plan_finished(result.success, ran.as_ref()) {
+            if self.running.is_empty() {
+                self.step(Step::Waiting, now);
+            }
+            return;
+        }
         let args = ran
             .as_ref()
             .map_or(&serde_json::Value::Null, |ran| &ran.args);
-        let view = tool_view::view(
-            args,
-            result.success,
-            &result.summary,
-            result.output.as_ref(),
-        );
+        let view = tool_view::view(args, result.success, result.summary, result.output);
         let view = searched_without_setup(result)
             .or_else(|| said_no(result))
             .unwrap_or(view);
@@ -1071,10 +1292,7 @@ impl Screen {
             ("✓", Tone::Good)
         };
         let mut head = Line::plain("  ").with(tone, mark).with(Tone::Plain, " ");
-        head.push(
-            Tone::Strong,
-            make_safe(&result.tool_name).replace('\n', " "),
-        );
+        head.push(Tone::Strong, make_safe(result.tool).replace('\n', " "));
         let mut note = view.note;
         if let Some(ran) = &ran {
             head.push(Tone::Plain, format!("  {}", ran.detail));
@@ -1131,8 +1349,24 @@ impl Screen {
         if self.muted || self.plan.as_ref() == Some(plan) {
             return;
         }
+        // The person asked to read the plan itself. The steps are shown when
+        // that does not come.
+        if self.plan_comes_first() {
+            self.steps = Some(plan.clone());
+            return;
+        }
+        self.show_steps(plan);
+    }
+
+    /// Shows the steps that waited for the plan, since something else came.
+    fn steps_after_all(&mut self) {
+        if let Some(steps) = self.steps.take() {
+            self.show_steps(&steps);
+        }
+    }
+
+    fn show_steps(&mut self, plan: &Plan) {
         self.plan = Some(plan.clone());
-        self.flush_partial();
         let mut head = Line::plain("  ").with(
             Tone::Strong,
             format!("plan {}/{}", plan.completed_count(), plan.step_count()),
@@ -1140,7 +1374,7 @@ impl Screen {
         if let Some(note) = plan.note() {
             head.push(Tone::Dim, format!("  {note}"));
         }
-        self.print(Block::Tool, head, 4);
+        self.aside(Block::Tool, head, 4);
         for step in plan.steps() {
             let (mark, tone) = match step.status() {
                 PlanStepStatus::Completed => ("✓", Tone::Dim),
@@ -1148,7 +1382,7 @@ impl Screen {
                 PlanStepStatus::Pending => ("○", Tone::Dim),
             };
             let line = Line::plain("    ").with(tone, format!("{mark} {}", step.title()));
-            self.print(Block::Tool, line, 6);
+            self.aside(Block::Tool, line, 6);
         }
     }
 
@@ -1157,7 +1391,7 @@ impl Screen {
     // ---------------------------------------------------------------------
 
     /// A tool call is waiting for a yes.
-    pub(crate) fn asked(&mut self, ticket: u64, invocation: &ToolInvocation, now: Instant) {
+    pub(crate) fn asked(&mut self, call: &AskedCall, now: Instant) {
         // A question is not asked behind a cover.
         self.viewer = None;
         self.flush_partial();
@@ -1167,41 +1401,63 @@ impl Screen {
         let mut head = Line::plain("  ")
             .with(Tone::Busy, "?")
             .with(Tone::Plain, " ");
-        let tool_name = make_safe(&invocation.tool_name).replace('\n', " ");
-        head.push(Tone::Strong, tool_name.clone());
-        head.push(Tone::Dim, "  needs your OK");
-        self.print(Block::Tool, head.clone(), 6);
-        let shown = question::rows(invocation);
-        let opens = self.keep_whole(ticket, question::WHOLE_CALL, head, shown.whole);
-        for row in shown.rows {
-            let mut line = Line::plain("      ");
-            line.0.extend(row.0);
-            self.print(Block::Tool, line, 8);
+        let tool_name = make_safe(&call.tool).replace('\n', " ");
+        let plan = (call.tool == PRESENT_PLAN_TOOL).then_some(&call.arguments);
+        let plan = plan.and_then(|arguments| present_plan::read(arguments).ok());
+        let mut opens = None;
+        let mut whole_edit = None;
+        if let Some(plan) = plan {
+            self.steps = None;
+            // All of it: it is what they asked to read.
+            head.push(Tone::Strong, "The plan");
+            head.push(Tone::Dim, "  nothing is changed before your yes");
+            self.print(Block::Tool, head, 6);
+            for row in self.plan_rows(plan) {
+                self.print(Block::Tool, row, 6);
+            }
+        } else {
+            head.push(Tone::Strong, tool_name.clone());
+            head.push(Tone::Dim, "  needs your OK");
+            self.print(Block::Tool, head.clone(), 6);
+            let shown = question::rows(&call.tool, &call.arguments);
+            opens = self.keep_whole(call.ticket, question::WHOLE_CALL, head, shown.whole);
+            for row in shown.rows {
+                let mut line = Line::plain("      ");
+                line.0.extend(row.0);
+                self.print(Block::Tool, line, 8);
+            }
+            whole_edit = Some(shown.whole_edit);
         }
-        if let Some(tool) = self
-            .running
-            .iter_mut()
-            .find(|tool| tool.id == invocation.tool_call_id)
-        {
+        if let Some(tool) = self.running.iter_mut().find(|tool| tool.id == call.call) {
             tool.waiting = true;
-            tool.seen = shown.whole_edit;
+            tool.seen = whole_edit.unwrap_or(true);
         }
         self.asking.push_back(Asking {
-            ticket,
-            call: invocation.tool_call_id.clone(),
+            ticket: call.ticket,
+            call: call.call.clone(),
             tool: tool_name,
             asked: now,
             typing,
             chosen: None,
-            about: About::Call,
+            about: if plan.is_some() {
+                About::Plan
+            } else {
+                About::Call
+            },
             opens,
             saying: false,
             aside: Composer::default(),
         });
     }
 
-    /// The model proposes a change to one of its own settings.
-    pub(crate) fn asked_setting(&mut self, question: &SettingQuestion, now: Instant) {
+    /// The model proposes a change to one of its own settings. Returns what
+    /// the question is called here.
+    pub(crate) fn asked_setting(&mut self, question: &ProposeSetting, now: Instant) -> u64 {
+        // Counted down from the top, so that no ticket is one of the
+        // approval desk's, which count up.
+        self.proposed += 1;
+        let ticket = u64::MAX - self.proposed;
+        self.proposals.push((ticket, question.id.clone()));
         // A question is not asked behind a cover.
         self.viewer = None;
         self.flush_partial();
@@ -1217,14 +1473,14 @@ impl Screen {
         self.print(Block::Tool, head.clone(), 6);
         let shown = question::proposal_rows(question, room);
         let called = question::WHOLE_PROPOSAL;
-        let opens = self.keep_whole(question.ticket, called, head, shown.whole);
+        let opens = self.keep_whole(ticket, called, head, shown.whole);
         for row in shown.rows {
             let mut line = Line::plain("      ");
             line.0.extend(row.0);
             self.print(Block::Tool, line, 8);
         }
         self.asking.push_back(Asking {
-            ticket: question.ticket,
+            ticket,
             call: String::new(),
             tool: question.name.to_string(),
             asked: now,
@@ -1237,6 +1493,7 @@ impl Screen {
             saying: false,
             aside: Composer::default(),
         });
+        ticket
     }
 
     /// The project's instruction file waits for the person to say whether
@@ -1251,7 +1508,7 @@ impl Screen {
         let head = Line::plain("  ")
             .with(Tone::Busy, "?")
             .with(Tone::Plain, " ")
-            .with(Tone::Strong, AGENTS_FILE)
+            .with(Tone::Strong, question.called.clone())
             .with(Tone::Dim, format!("  {}", question.why));
         self.print(Block::Tool, head.clone(), 6);
         for place in &question.places {
@@ -1273,12 +1530,13 @@ impl Screen {
         self.asking.push_back(Asking {
             ticket,
             call: String::new(),
-            tool: AGENTS_FILE.to_string(),
+            tool: question.called.clone(),
             asked: now,
             typing,
             chosen: None,
             about: About::File {
                 answered: question.answered,
+                is_skill: question.is_skill,
             },
             opens,
             saying: false,
@@ -1305,11 +1563,7 @@ impl Screen {
             }
         }
         self.let_go_of_whole(ticket);
-        self.effects.push(Effect::Answer {
-            ticket,
-            answer: Answer::No,
-            words: None,
-        });
+        self.answered_with(ticket, Answer::No, None);
         if at == 0 {
             // The question changed under the person's hand. A key on its
             // way to the one that left must not answer the one that took
@@ -1340,8 +1594,9 @@ impl Screen {
         }
         self.let_go_of_whole(asking.ticket);
         let answer = match (choice, asking.about) {
-            (choice, About::File { answered }) => {
-                self.answer_about_file(asking.ticket, choice, answered, now);
+            (choice, About::File { answered, is_skill }) => {
+                let done = |said| agents_md::outcome(said, answered, is_skill);
+                self.answer_about_file(asking.ticket, choice, done, now);
                 return;
             }
             (Choice::Answer(answer), _) => answer,
@@ -1354,24 +1609,41 @@ impl Screen {
                 ("✓", Tone::Good, "yes, saved as the default")
             }
             (Answer::No, About::Setting { .. }) => ("✗", Tone::Bad, "no, nothing changes"),
+            (Answer::No, About::Plan) => ("✗", Tone::Bad, plan::outcome(answer)),
+            (_, About::Plan) => ("✓", Tone::Good, plan::outcome(answer)),
             (Answer::Yes, _) => ("✓", Tone::Good, "allowed"),
             (Answer::Always, _) => ("✓", Tone::Good, "allowed for the rest of this session"),
             (Answer::No, _) => ("✗", Tone::Bad, "not allowed"),
         };
         let mut line = Line::plain("      ").with(tone, mark);
-        match &words {
+        // Words with a no to a setting go into the turn as the person's next
+        // message, and are printed as that.
+        let quoted = words
+            .as_deref()
+            .filter(|_| !matches!(asking.about, About::Setting { .. }));
+        match quoted {
             Some(words) => {
-                line.push(Tone::Dim, " you said no: ");
+                line.push(
+                    Tone::Dim,
+                    match asking.about {
+                        About::Plan => " you want it different: ",
+                        _ => " you said no: ",
+                    },
+                );
                 line.push(Tone::Plain, on_one_line(words));
             }
             None => line.push(Tone::Dim, format!(" {said}")),
         }
         self.print(Block::Tool, line, 8);
-        self.effects.push(Effect::Answer {
-            ticket: asking.ticket,
-            answer,
-            words,
-        });
+        let answer = match (asking.about, answer) {
+            // Before the yes, which ends the wait for a plan.
+            (About::Plan, Answer::Always) => {
+                self.effects.push(Effect::Guard(Guard::EachChange));
+                Answer::Yes
+            }
+            (_, answer) => answer,
+        };
+        self.answered_with(asking.ticket, answer, words);
         // A proposal is not a call, and is not counted as one approved.
         if asking.about == About::Call && answer != Answer::No {
             self.approved += 1;
@@ -1391,17 +1663,40 @@ impl Screen {
         self.next_question(now, false);
     }
 
+    /// Passes an answer on to whoever asked.
+    fn answered_with(&mut self, ticket: u64, answer: Answer, words: Option<String>) {
+        let of = self.proposals.iter().position(|(of, _)| *of == ticket);
+        self.effects.push(match of {
+            Some(at) => Effect::AnswerSetting {
+                ticket,
+                id: self.proposals.remove(at).1,
+                answer,
+                words,
+            },
+            None => Effect::Answer {
+                ticket,
+                answer,
+                words,
+            },
+        });
+    }
+
     /// Answers a question about a project's instruction file.
-    fn answer_about_file(&mut self, ticket: u64, choice: Choice, answered: bool, now: Instant) {
+    fn answer_about_file(
+        &mut self,
+        ticket: u64,
+        choice: Choice,
+        done: impl Fn(Said) -> &'static str,
+        now: Instant,
+    ) {
         let (mark, tone, said) = match choice {
             Choice::Answer(Answer::No) => ("✗", Tone::Bad, Said::LeaveOut),
             Choice::Answer(_) => ("✓", Tone::Good, Said::Use),
             Choice::Later => ("○", Tone::Dim, Said::Later),
         };
-        let line = Line::plain("      ").with(tone, mark).with(
-            Tone::Dim,
-            format!(" {}", agents_md::outcome(said, answered)),
-        );
+        let line = Line::plain("      ")
+            .with(tone, mark)
+            .with(Tone::Dim, format!(" {}", done(said)));
         self.print(Block::Tool, line, 6);
         self.effects.push(Effect::SaidOfFile { ticket, said });
         self.next_question(now, false);
@@ -1456,6 +1751,8 @@ impl Screen {
             self.ask_about_paste(&before, at);
         } else if self.asking.is_empty() && self.viewer.is_none() {
             self.settings.pasted(text);
+            self.chats.pasted(text);
+            self.searching.pasted(text);
         }
     }
 
@@ -1464,6 +1761,9 @@ impl Screen {
         self.asking.front().is_none_or(|asking| asking.saying)
             && self.viewer.is_none()
             && !self.settings.panel_is_open()
+            && !self.back.holds_the_box()
+            && !self.chats.holds_the_box()
+            && !self.searching.is_on()
     }
 
     /// A key was pressed. `at` is when it was read from the terminal.
@@ -1542,9 +1842,9 @@ impl Screen {
             if self.burst || !asking.counts(at, previous) {
                 return;
             }
-            // A no with words, for a call. It is sent with Enter, so it needs
-            // no wait of its own.
-            if key.code == KeyCode::Tab && asking.about == About::Call {
+            // A no with words. It is sent with Enter, so it needs no wait of
+            // its own.
+            if key.code == KeyCode::Tab && !matches!(asking.about, About::File { .. }) {
                 asking.turn_over(&mut self.composer);
                 return;
             }
@@ -1564,7 +1864,9 @@ impl Screen {
                 // A proposal that cannot be saved has no third answer, and
                 // a file's yes stands anyway.
                 KeyCode::Char('a' | 'A') => match asking.about {
-                    About::Call | About::Setting { can_save: true } => Some(Answer::Always),
+                    About::Call | About::Plan | About::Setting { can_save: true } => {
+                        Some(Answer::Always)
+                    }
                     About::Setting { can_save: false } | About::File { .. } => None,
                 },
                 KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(Answer::No),
@@ -1576,8 +1878,16 @@ impl Screen {
             return;
         }
 
-        if self.settings_key(key) {
+        if self.settings_key(key) || self.back_key(key, at) || self.chats_key(key) {
             return;
+        }
+        if self.search_key(key) {
+            self.quit_armed = None;
+            self.back.disarm();
+            return;
+        }
+        if key.code != KeyCode::Esc {
+            self.back.disarm();
         }
 
         if !(control && key.code == KeyCode::Char('c')) {
@@ -1592,7 +1902,7 @@ impl Screen {
                     self.composer.delete();
                 }
             }
-            KeyCode::Esc => self.interrupt(),
+            KeyCode::Esc => self.escape(at),
             KeyCode::Enter if alt || shift || control => self.composer.insert('\n'),
             // A line break that arrives with other keys was pasted, on a
             // terminal that does not mark pastes. Text from somewhere else
@@ -1605,11 +1915,13 @@ impl Screen {
                 ));
             }
             KeyCode::Char('j') if control => self.composer.insert('\n'),
-            KeyCode::Enter => self.enter(),
+            KeyCode::Enter => self.enter(at),
             KeyCode::Tab => self.complete(),
-            KeyCode::Char('z') if control => self.undo_drop(),
-            KeyCode::Up => self.up(),
-            KeyCode::Char('p') if control => self.up(),
+            KeyCode::BackTab => self.turn_plan_over(),
+            KeyCode::Char('z') if control => self.undo_picture(),
+            KeyCode::Char('v') if control => self.paste_picture(at),
+            KeyCode::Up => self.up(at),
+            KeyCode::Char('p') if control => self.up(at),
             _ => self.edit(key),
         }
     }
@@ -1810,14 +2122,22 @@ impl Screen {
         if let Some(choice) = settled {
             self.answer(choice, None, now);
         }
-        let_go || expired || self.turn.is_some() || self.command.is_some() || settled.is_some()
+        // One that takes its time is shown after a moment.
+        let on_its_way = !self.entered.is_empty() || self.beside.is_reading();
+        let_go
+            || expired
+            || on_its_way
+            || self.turn.is_some()
+            || self.command.is_some()
+            || settled.is_some()
     }
 
     fn control_c(&mut self, at: Instant) {
         if self.turn.is_some() || self.command.is_some() || self.working.is_some() {
             self.interrupt();
-        } else if !self.composer.is_empty() {
+        } else if !(self.composer.is_empty() && self.beside.is_empty()) {
             self.composer.clear();
+            self.beside.clear();
             self.quit_armed = None;
         } else if self
             .quit_armed
@@ -1849,13 +2169,14 @@ impl Screen {
                 *stopping = true;
                 self.effects.push(Effect::Interrupt);
             }
-        } else if self.writing_command() {
-            // Nothing is running to stop: Esc leaves the command unwritten.
+        } else if self.writing_command() || self.plan_first.tab(self.composer.text()).is_some() {
+            // Nothing is running to stop: Esc leaves the command unwritten,
+            // and takes back what Tab wrote.
             self.composer.clear();
         }
     }
 
-    fn enter(&mut self) {
+    fn enter(&mut self, at: Instant) {
         // A backslash at the end asks for a new line, for terminals that
         // send nothing different for Alt+Enter.
         if self.composer.ends_with_continuation() {
@@ -1863,57 +2184,32 @@ impl Screen {
             self.composer.insert('\n');
             return;
         }
+        if self.waits_for_picture(at) || self.waits_for_go(at) {
+            return;
+        }
         let Some(text) = self.composer.take() else {
+            if !self.beside.is_empty() {
+                self.submit(String::new(), at);
+                return;
+            }
             // Enter on an empty box lets a held queue go.
-            if self.queued.is_held() && !self.busy {
-                if let Some(next) = self.queued.send_next() {
-                    self.submit(next.text.to_string());
-                }
+            if self.queued.is_held() && !self.busy && !self.queued.is_empty() {
+                self.effects.push(Effect::SendNext);
             }
             return;
         };
+        // Not remembered: a person who comes back gets with the first ↑ what
+        // they had left waiting here.
+        if self.asks_for_another_chat(&text) || self.does_paste(&text, at) {
+            return;
+        }
+        let text = match self.does_plan(&text, at) {
+            Some(Some(message)) => message,
+            Some(None) => return,
+            None => text,
+        };
         self.effects.push(Effect::Remember(text.clone()));
-        if self.busy {
-            // A command is for the chat, and the model cannot take it in.
-            let goes = if text.starts_with('/') || shell::command_in(&text).is_some() {
-                Goes::AfterTheTurn
-            } else {
-                Goes::AtTheNextPause
-            };
-            self.queued
-                .push(Waiting::new(MessageId::new(), text).going(goes));
-        } else {
-            self.submit(text);
-        }
-    }
-
-    /// What the running turn may take in now. Nothing while the person is
-    /// at `/settings`, or once they have asked the turn to stop.
-    pub(crate) fn anything_to_add(&mut self) -> Vec<Addition> {
-        let stopping = self.turn.as_ref().is_none_or(|turn| turn.stopping);
-        if stopping || self.settings.holds_the_box() {
-            return Vec::new();
-        }
-        let handed = self.queued.hand_in();
-        handed
-            .into_iter()
-            .map(|one| Addition::new(one.id, one.text.trim()))
-            .collect()
-    }
-
-    /// The running turn has these messages now. They are shown where they
-    /// went in.
-    pub(crate) fn went_in(&mut self, ids: &[MessageId]) {
-        for message in self.queued.went_in(ids) {
-            self.flush_partial();
-            self.show_message(&message.text);
-        }
-    }
-
-    fn submit(&mut self, text: String) {
-        self.show_message(&text);
-        self.busy = true;
-        self.effects.push(Effect::Submit(text));
+        self.submit(text, at);
     }
 
     /// Prints what the person sent, above.
@@ -1939,11 +2235,16 @@ impl Screen {
         }
     }
 
-    fn up(&mut self) {
+    fn up(&mut self, at: Instant) {
         // The last queued message comes back to be changed or dropped.
         if self.composer.is_empty() {
             if let Some(last) = self.queued.take_back_last() {
                 self.composer.set(&last.text);
+                self.effects.push(Effect::TakeBack(last.id.clone()));
+                let asked = Question::new(Arc::clone(&last.text)).with_images(last.images);
+                let pictures = asked.attached();
+                self.beside.put_back(pictures.iter().cloned(), at);
+                self.chat.taken_back(last.id, last.text, pictures);
                 return;
             }
         }
@@ -1951,21 +2252,35 @@ impl Screen {
     }
 
     fn complete(&mut self) {
-        let matches = slash::completions(self.composer.text());
-        let Some((first, _)) = matches.first() else {
+        let go = self.plan_first.tab(self.composer.text());
+        if let Some(go) = go.filter(|_| !self.busy) {
+            self.composer.set(go);
+            return;
+        }
+        let typed = self.composer.text();
+        let own = slash::completions(typed).into_iter();
+        let skills = self.skills.offered(typed).into_iter();
+        let mut matches: Vec<String> = own
+            .map(|(name, _)| name.to_string())
+            .chain(skills.map(|skill| skill.name))
+            .collect();
+        // `/skill:clear` is listed for `/cl` too, and has another beginning.
+        let begun = typed.to_lowercase();
+        if matches.iter().any(|name| name.starts_with(&begun)) {
+            matches.retain(|name| name.starts_with(&begun));
+        }
+        let Some(first) = matches.first() else {
             return;
         };
-        let shared = matches
-            .iter()
-            .fold((*first).to_string(), |shared, (name, _)| {
-                shared
-                    .chars()
-                    .zip(name.chars())
-                    .take_while(|(a, b)| a == b)
-                    .map(|(a, _)| a)
-                    .collect()
-            });
-        if shared.len() > self.composer.text().len() {
+        let shared = matches.iter().fold(first.clone(), |shared, name| {
+            shared
+                .chars()
+                .zip(name.chars())
+                .take_while(|(a, b)| a == b)
+                .map(|(a, _)| a)
+                .collect()
+        });
+        if shared != typed && shared.len() >= typed.len() {
             self.composer.set(&shared);
         }
     }
@@ -1996,6 +2311,22 @@ impl Screen {
     fn print(&mut self, block: Block, line: Line, hang: usize) {
         self.gap_before(block);
         self.effects.push(Effect::Print { line, hang });
+    }
+
+    /// Prints a line about the turn once the paragraph that is arriving is
+    /// over: what the model wrote before it can come after it.
+    fn aside(&mut self, block: Block, line: Line, hang: usize) {
+        if self.partial.is_empty() && self.asides.is_empty() {
+            self.print(block, line, hang);
+        } else {
+            self.asides.push((block, line, hang));
+        }
+    }
+
+    fn print_asides(&mut self) {
+        for (block, line, hang) in std::mem::take(&mut self.asides) {
+            self.print(block, line, hang);
+        }
     }
 
     /// Sends the unfinished line of the answer to the scrollback, because
@@ -2148,7 +2479,20 @@ impl Screen {
         rows.push(Line::new());
 
         if !self.queued.is_empty() {
-            let what = if self.queued.is_held() && !self.busy {
+            let kept = if self.queued.is_kept() {
+                // It says where the chat is now: a later move may have
+                // worked, and what was held then still waits.
+                let on = truncate(&self.facts.provider, 30);
+                let enter = if self.busy { "" } else { " · enter sends" };
+                Some(format!(
+                    "  not sent, the chat is on {on}{enter} · ↑ takes the last one back"
+                ))
+            } else {
+                None
+            };
+            let what = if let Some(kept) = &kept {
+                kept.as_str()
+            } else if self.queued.is_held() && !self.busy {
                 "  not sent, the last turn failed · enter sends · ↑ takes the last one back"
             } else if self.turn.as_ref().is_some_and(|turn| !turn.stopping)
                 && !self.queued.is_held()
@@ -2160,17 +2504,46 @@ impl Screen {
             };
             rows.push(Line::dim(truncate(what, room)));
             for message in self.queued.waiting() {
-                let first = message.text.lines().next().unwrap_or_default();
+                let asked = Question::new(Arc::clone(&message.text))
+                    .with_images(Arc::clone(&message.images));
+                let first = beside::first_row(&message.text, asked.attached().len());
                 rows.push(
-                    Line::dim("  │ ").with(Tone::Plain, truncate(first, room.saturating_sub(4))),
+                    Line::dim("  │ ").with(Tone::Plain, truncate(&first, room.saturating_sub(4))),
                 );
             }
+            rows.push(Line::new());
+        }
+
+        for (text, _) in self
+            .entered
+            .iter()
+            .filter(|(_, at)| now.saturating_duration_since(*at) >= ON_ITS_WAY)
+        {
+            let first = text.lines().next().unwrap_or_default();
+            rows.push(
+                Line::dim(format!("  {spin} "))
+                    .with(Tone::Plain, truncate(first, room.saturating_sub(4))),
+            );
+        }
+
+        if let Some(why) = self.chat.unsaved() {
+            let line = Line::plain("  ")
+                .with(Tone::Bad, "✗ Not saved yet: ")
+                .with(Tone::Plain, on_one_line(why));
+            rows.push(line.fit(room));
+            rows.push(Line::dim(truncate(
+                "    The chat goes on. Saving is tried again with your next message.",
+                room,
+            )));
             rows.push(Line::new());
         }
 
         let front = self.asking.front();
         if let Some(asking) = front.filter(|asking| matches!(asking.about, About::File { .. })) {
             rows.push(file_row(asking, room));
+        } else if let Some(asking) = front.filter(|asking| asking.about == About::Plan) {
+            let chosen = asking.chosen.map(|(choice, _)| choice);
+            rows.push(plan::choices(asking.saying, chosen, room));
         } else if let Some((asking, can_save)) = front.and_then(|asking| match asking.about {
             About::Setting { can_save } => Some((asking, can_save)),
             _ => None,
@@ -2181,6 +2554,7 @@ impl Screen {
                 .with(Tone::Strong, truncate(&asking.tool, 20))
                 .with(Tone::Plain, "?   ");
             match asking.chosen {
+                _ if asking.saying => row = saying_row(&asking.tool, 20),
                 Some((choice, _)) => {
                     let said = match choice {
                         Choice::Answer(Answer::Yes) => "for this chat",
@@ -2203,6 +2577,7 @@ impl Screen {
                     }
                     row.push(Tone::Accent, "n");
                     row.push(Tone::Plain, " no");
+                    push_say_why(&mut row, room);
                 }
             }
             rows.push(row);
@@ -2217,17 +2592,7 @@ impl Screen {
             };
             let name_room = room.saturating_sub(10 + 8 + always.len() + 14).max(8);
             if asking.saying {
-                rows.push(
-                    Line::plain("  ")
-                        .with(Tone::Bad, "✗")
-                        .with(Tone::Plain, " Not ")
-                        .with(Tone::Strong, truncate(&asking.tool, name_room))
-                        .with(Tone::Plain, "   ")
-                        .with(Tone::Accent, "enter")
-                        .with(Tone::Plain, " tells the model   ")
-                        .with(Tone::Accent, "esc")
-                        .with(Tone::Plain, " back"),
-                );
+                rows.push(saying_row(&asking.tool, name_room));
             } else if let Some((choice, _)) = asking.chosen {
                 let said = match choice {
                     Choice::Answer(Answer::Yes) => "yes",
@@ -2254,17 +2619,12 @@ impl Screen {
                     .with(Tone::Plain, always)
                     .with(Tone::Accent, "n")
                     .with(Tone::Plain, " no");
-                // The longest wording there is room for.
-                if let Some(why) = [" no, and say why", " say why"]
-                    .into_iter()
-                    .find(|why| row.width() + 6 + why.len() <= room)
-                {
-                    row.push(Tone::Plain, "   ");
-                    row.push(Tone::Accent, "tab");
-                    row.push(Tone::Plain, why);
-                }
+                push_say_why(&mut row, room);
                 rows.push(row);
             }
+        }
+        if front.is_none() && !self.busy {
+            rows.extend(self.plan_first.row(self.composer.text(), room));
         }
         if let Some((notice, _)) = &self.notice {
             rows.push(Line::of(
@@ -2273,10 +2633,15 @@ impl Screen {
             ));
         }
 
+        rows.extend(self.beside.rows(spin, now));
+
         // The settings panel takes what the terminal has left above the
         // box, the rule and the status row.
         let spare = self.height.saturating_sub(rows.len() + 5);
         rows.extend(self.settings.panel_rows(room, spare));
+        rows.extend(self.back.panel_rows(room, spare));
+        let open = &self.facts.session;
+        rows.extend(self.chats.panel_rows(open, room, spare));
 
         // The box takes the colour of the mark while it holds a command.
         let rule = if self.writing_command() {
@@ -2289,11 +2654,14 @@ impl Screen {
         let input_at = rows.len();
         rows.extend(input);
         rows.push(rule);
-        let typed = if self.is_saying() {
+        let searches = self.searching.words_row(room);
+        let searches = searches.filter(|_| self.asking.is_empty());
+        let typed = if self.is_saying() || searches.is_some() {
             ""
         } else {
             self.composer.text()
         };
+        rows.extend(searches.map(|(row, _)| row));
         for (name, what) in slash::completions(typed) {
             rows.push(
                 Line::plain("  ")
@@ -2301,6 +2669,8 @@ impl Screen {
                     .with(Tone::Dim, truncate(what, room.saturating_sub(12))),
             );
         }
+        let spare = self.height.saturating_sub(rows.len() + 2);
+        rows.extend(self.skill_rows(typed, room, spare));
         if self.takes_text() {
             let spare = self.height.saturating_sub(rows.len() + 2);
             rows.extend(self.files.rows(room, spare));
@@ -2322,9 +2692,44 @@ impl Screen {
         let rows = rows.into_iter().map(|row| row.fit(room)).collect();
         Frame {
             rows,
-            caret: ((self.asking.is_empty() || self.is_saying()) && !self.settings.panel_is_open())
-                .then_some(caret),
+            caret: ((self.asking.is_empty() || self.is_saying())
+                && !self.settings.panel_is_open()
+                && !self.back.holds_the_box()
+                && !self.chats.holds_the_box())
+            .then_some(caret),
         }
+    }
+
+    /// The skills that complete what is typed, below the chat's own commands.
+    fn skill_rows(&self, typed: &str, room: usize, spare: usize) -> Vec<Line> {
+        let offered = self.skills.offered(typed);
+        let most = spare.min(SKILLS_SHOWN);
+        let shown = if offered.len() > most {
+            most.saturating_sub(1)
+        } else {
+            offered.len()
+        };
+        let widest = offered.iter().take(shown).map(|skill| width(&skill.name));
+        let column = widest.max().unwrap_or_default().max(9) + 1;
+        let mut rows: Vec<Line> = offered
+            .iter()
+            .take(shown)
+            .map(|skill| {
+                Line::plain("  ")
+                    .with(Tone::Accent, format!("{:<column$}", skill.name))
+                    .with(
+                        Tone::Dim,
+                        truncate(&skill.what, room.saturating_sub(column + 2)),
+                    )
+            })
+            .collect();
+        if most > 0 && offered.len() > shown {
+            let more = offered.len() - shown;
+            rows.push(Line::dim(format!(
+                "  and {more} more skills: go on typing the name"
+            )));
+        }
+        rows
     }
 
     /// The input box's rows and where the cursor is among them.
@@ -2333,13 +2738,30 @@ impl Screen {
         if let Some(row) = self.settings.box_row(self.composer.is_empty(), inner) {
             return (vec![row], (0, 2));
         }
+        if let Some(row) = self.back.box_row(inner) {
+            return (vec![row], (0, 2));
+        }
+        // A question about a call takes the keys, whatever is open under it.
+        let row = self.chats.box_row(inner);
+        if let Some(row) = row.filter(|_| self.asking.is_empty()) {
+            return (vec![row], (0, 2));
+        }
+        if self.asking.is_empty() {
+            let height = self.height;
+            if let Some(rows) = self.searching.box_rows(inner, height) {
+                // What is typed stands under the box, below its rule.
+                let caret = self.searching.words_row(room).map_or(0, |(_, at)| at);
+                let below = rows.len() + 1;
+                return (rows, (below, caret));
+            }
+        }
         if self.composer.is_empty() {
             let hint = if self.is_saying() {
                 "What should the model do instead?".to_string()
             } else if let Some(asking) = self.asking.front() {
                 let keys = match asking.about {
                     About::File { .. } | About::Setting { can_save: false } => "y or n",
-                    About::Call | About::Setting { can_save: true } => "y, a or n",
+                    About::Call | About::Plan | About::Setting { can_save: true } => "y, a or n",
                 };
                 match asking.opens {
                     Some(whole) => format!("Answer {keys}; Ctrl+O opens {whole}"),
@@ -2428,10 +2850,17 @@ impl Screen {
     }
 
     fn status_row(&self, room: usize, now: Instant) -> Line {
+        let chats = self.chats.status_row(self.spin);
+        if let Some(row) = chats.filter(|_| self.asking.is_empty()) {
+            return row;
+        }
         if let Some(command) = &self.command {
             return self.command_status(command, room, now);
         }
         if let Some(row) = self.settings.status_row(room) {
+            return row;
+        }
+        if let Some(row) = self.back.status_row(self.spin, now) {
             return row;
         }
         let Some(turn) = &self.turn else {
@@ -2444,7 +2873,10 @@ impl Screen {
         // What is happening and how to stop it come first. The turn's own
         // time and the reminders about keys go when there is no room.
         let full = self.turn_status(turn, now, true);
-        let keys = Line::dim("enter queues · alt+enter new line");
+        let keys = Line::dim(match self.plan_first.word() {
+            Some(word) => format!("{word} · shift+tab ends it"),
+            None => "enter queues · alt+enter new line".to_string(),
+        });
         // The box takes no keys while a question is up.
         if self.asking.is_empty() && full.width() + 2 + keys.width() <= room {
             spread(full, keys, room)
@@ -2491,9 +2923,11 @@ impl Screen {
     /// form, then it goes too, and the setup after it.
     fn idle_row(&self, room: usize) -> Line {
         let facts = &self.facts;
+        let guard = self.plan_first.word();
+        let ends = guard.map(|word| format!("{word} · shift+tab ends it"));
         let lefts = [
-            self.idle_status(&facts.safety, true),
-            self.idle_status(&facts.safety_short, true),
+            self.idle_status(ends.as_deref().unwrap_or(&facts.safety), true),
+            self.idle_status(guard.unwrap_or(&facts.safety_short), true),
             self.idle_status("", true),
             self.idle_status("", false),
         ];
@@ -2581,6 +3015,11 @@ impl Screen {
         let mut row = Line::plain("  ");
         if turn.stopping {
             row.push(Tone::Busy, format!("{spin} Stopping"));
+            // What the wait is for, so that it does not look stuck.
+            if let Some(tool) = self.running.iter().find(|tool| !tool.waiting) {
+                let name = truncate(&tool.name, 24);
+                row.push(Tone::Dim, format!(" · waiting for {name} to end"));
+            }
             return row;
         }
         // Whether the row is saying that the model has gone silent. The way
@@ -2719,10 +3158,11 @@ fn summarize(turn: &Turn, took: &str, approved: usize, brief: Option<&Brief>) ->
 
 /// How the line of a call the person declined ends. What they said with it
 /// is on the line above, under the question.
-fn said_no(result: &LLMStreamToolResult) -> Option<tool_view::View> {
-    let note = match result.refused.as_ref()? {
+fn said_no(result: &Finished<'_>) -> Option<tool_view::View> {
+    let note = match result.refused? {
         Refused::Declined { .. } => "you said no",
         Refused::DeclinedAlready => "you had said no",
+        Refused::Other if refusal::is_plan_first(result.summary) => "waits for the plan",
         _ => return None,
     };
     Some(tool_view::View {
@@ -2744,7 +3184,7 @@ fn on_one_line(words: &str) -> String {
 /// The tool's own words are for the model, which is asked to pass them on
 /// and may not. The person is told here, in words meant for them: what
 /// happened, and what fixes it.
-fn searched_without_setup(result: &LLMStreamToolResult) -> Option<tool_view::View> {
+fn searched_without_setup(result: &Finished<'_>) -> Option<tool_view::View> {
     let hint = search_setup_hint(result)?;
     Some(tool_view::View {
         failed: true,
@@ -2757,15 +3197,14 @@ fn searched_without_setup(result: &LLMStreamToolResult) -> Option<tool_view::Vie
 
 /// The hint for a finished call, when it is a web search that failed for a
 /// reason setup fixes.
-pub(crate) fn search_setup_hint(result: &LLMStreamToolResult) -> Option<SetupHint> {
-    if result.success || result.tool_name != WEB_SEARCH_TOOL {
+pub(crate) fn search_setup_hint(result: &Finished<'_>) -> Option<SetupHint> {
+    if result.success || result.tool != WEB_SEARCH_TOOL {
         return None;
     }
     let error = result
         .output
-        .as_ref()
         .and_then(serde_json::Value::as_str)
-        .unwrap_or(&result.summary);
+        .unwrap_or(result.summary);
     setup_hint(error)
 }
 
@@ -2782,8 +3221,32 @@ fn hang_of(line: &Line) -> usize {
     (indent + if marked { 2 } else { 0 }).max(2)
 }
 
-/// The name every such file has.
-const AGENTS_FILE: &str = "AGENTS.md";
+/// The row over the box while the person writes what goes with their no to
+/// `name`.
+fn saying_row(name: &str, name_room: usize) -> Line {
+    Line::plain("  ")
+        .with(Tone::Bad, "✗")
+        .with(Tone::Plain, " Not ")
+        .with(Tone::Strong, truncate(name, name_room))
+        .with(Tone::Plain, "   ")
+        .with(Tone::Accent, "enter")
+        .with(Tone::Plain, " tells the model   ")
+        .with(Tone::Accent, "esc")
+        .with(Tone::Plain, " back")
+}
+
+/// Adds the key for a no with words, in the longest wording there is room
+/// for.
+fn push_say_why(row: &mut Line, room: usize) {
+    if let Some(why) = [" no, and say why", " say why"]
+        .into_iter()
+        .find(|why| row.width() + 6 + why.len() <= room)
+    {
+        row.push(Tone::Plain, "   ");
+        row.push(Tone::Accent, "tab");
+        row.push(Tone::Plain, why);
+    }
+}
 
 /// The row that asks about a project's instruction file, with its keys.
 fn file_row(asking: &Asking, room: usize) -> Line {
@@ -2883,17 +3346,65 @@ mod tests {
         shown(screen, now).pop().unwrap_or_default()
     }
 
-    fn invocation(tool: &str) -> ToolInvocation {
-        ToolInvocation {
-            tool_name: tool.to_string(),
-            arguments: serde_json::json!({ "command": "ls" }),
-            tool_call_id: "call_1".to_string(),
-            correlation_id: CorrelationId::new(),
-            turn_id: TurnId::new(),
-            conversation: None,
+    pub(super) fn asked_call(ticket: u64, tool: &str, turn: TurnId) -> AskedCall {
+        AskedCall {
+            ticket,
+            turn,
+            call: "call_1".to_string(),
+            tool: tool.to_string(),
+            arguments: serde_json::json!({ "command": "ls" }).into(),
             agent: None,
             delegated_by: None,
+            begun_by: None,
         }
+    }
+
+    fn call_to_ask(ticket: u64, tool: &str) -> AskedCall {
+        asked_call(ticket, tool, TurnId::new())
+    }
+
+    /// A turn read from the library's view looks as one told step by step:
+    /// the answer after a call is a paragraph of its own, and a call is one
+    /// line.
+    #[test]
+    fn a_turn_that_is_read_from_the_view_is_drawn_like_one_that_is_told() {
+        use super::super::turn_news::Drawn;
+        use crate::session::note::Consent;
+        use crate::session::row::Answer;
+
+        let now = Instant::now();
+        let output = serde_json::json!({ "exit_code": 0, "stdout": "one\ntwo", "stderr": "" });
+        let words = ["Let me look.", "It is there."];
+
+        let mut told = screen();
+        told.turn_began(None, now);
+        told.token(words[0], now);
+        told.tool_called(&call("c1", "bash"), now);
+        told.tool_finished(&finished("c1", "bash", Some(output.clone())), now);
+        told.round_began(now);
+        told.writes_anew();
+        told.token(words[1], now);
+        told.turn_over(Ended::Completed, now);
+
+        let ToolCall {
+            id,
+            name,
+            arguments,
+        } = call("c1", "bash");
+        let mut tool = Tool::new(id, name, arguments, Consent::NotAsked);
+        tool.at = words[0].len();
+        let sent = finished("c1", "bash", Some(output));
+        let mut returned = Returned::new(sent.success, sent.summary);
+        returned.output = sent.output;
+        tool.result = Some(returned);
+        let mut answer = Answer::complete(words.concat());
+        answer.tools = vec![tool].into();
+        let mut read = screen();
+        read.turn_began(None, now);
+        read.turn_went_on(&Drawn::default().over(&answer), now);
+        read.turn_over(Ended::Completed, now);
+
+        assert_eq!(printed(&read.take_effects()), printed(&told.take_effects()));
     }
 
     fn finished(id: &str, name: &str, output: Option<serde_json::Value>) -> LLMStreamToolResult {
@@ -2963,46 +3474,17 @@ mod tests {
     }
 
     #[test]
-    fn enter_runs_a_command_and_shows_it_under_its_mark() {
+    fn enter_sends_a_command_with_its_mark() {
         let now = Instant::now();
         let mut screen = screen();
         type_text(&mut screen, "!git status", now);
         screen.key(press(KeyCode::Enter), now);
         let effects = screen.take_effects();
-        assert_eq!(printed(&effects), ["! git status"]);
         assert!(effects.contains(&Effect::Submit("!git status".to_string())));
         // The up arrow brings it back as it was entered, mark and all.
         assert!(effects.contains(&Effect::Remember("!git status".to_string())));
-        screen.ready();
         screen.key(press(KeyCode::Up), now);
         assert!(shown(&screen, now).iter().any(|row| row == "! git status"));
-    }
-
-    #[test]
-    fn a_command_entered_while_the_model_works_waits_for_the_turn_to_end() {
-        let now = Instant::now();
-        let mut screen = screen();
-        type_text(&mut screen, "fix it", now);
-        screen.key(press(KeyCode::Enter), now);
-        screen.turn_began(now);
-        screen.take_effects();
-
-        type_text(&mut screen, "!cargo test", now);
-        screen.key(press(KeyCode::Enter), now);
-        let effects = screen.take_effects();
-        assert!(
-            !effects.iter().any(|e| matches!(e, Effect::Submit(_))),
-            "nothing runs beside the model's turn"
-        );
-        assert!(shown(&screen, now)
-            .iter()
-            .any(|row| row == "  │ !cargo test"));
-
-        screen.turn_over(Ended::Completed, now);
-        screen.ready();
-        assert!(screen
-            .take_effects()
-            .contains(&Effect::Submit("!cargo test".to_string())));
     }
 
     #[test]
@@ -3093,9 +3575,9 @@ mod tests {
         screen.key(control('c'), now);
         screen.key(control('c'), now);
         assert_eq!(screen.take_effects(), [Effect::Interrupt]);
-        // Once the loop is ready there is nothing to stop, and Ctrl+C is
+        // Once the command is over there is nothing to stop, and Ctrl+C is
         // the first of the two that leave.
-        screen.ready();
+        screen.working = None;
         screen.key(control('c'), now);
         assert!(screen.take_effects().is_empty());
     }
@@ -3155,7 +3637,6 @@ mod tests {
             .iter()
             .any(|effect| matches!(effect, Effect::Submit(text) if text.starts_with("!curl"))));
         // A message pasted the same way is sent as before.
-        screen.ready();
         let message: Vec<(Event, Instant)> =
             [KeyCode::Char('h'), KeyCode::Char('i'), KeyCode::Enter]
                 .map(|code| (Event::Key(press(code)), now))
@@ -3172,7 +3653,7 @@ mod tests {
         let mut screen = screen();
         type_text(&mut screen, "go", now);
         screen.key(press(KeyCode::Enter), now);
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         screen.take_effects();
 
         screen.token("!touch owned\n", now);
@@ -3188,7 +3669,6 @@ mod tests {
         screen.say(vec![Line::plain("!touch owned")]);
         screen.command_printed(vec![Line::plain("!touch owned")], None);
         screen.turn_over(Ended::Completed, now);
-        screen.ready();
         let effects = screen.take_effects();
         assert!(
             !effects
@@ -3221,12 +3701,12 @@ mod tests {
     fn a_stopped_turn_tells_a_call_that_ran_from_one_that_never_did() {
         let now = Instant::now();
         let mut screen = screen();
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         for id in ["c1", "call_1", "c3"] {
             screen.tool_called(&call(id, "bash"), now);
         }
         // The second call waits for the person; the third is behind it.
-        screen.asked(7, &invocation("bash"), now);
+        screen.asked(&call_to_ask(7, "bash"), now);
         screen.take_effects();
         screen.turn_over(Ended::Stopped, now + Duration::from_secs(1));
         let lines = printed(&screen.take_effects());
@@ -3242,9 +3722,9 @@ mod tests {
     fn a_call_the_person_allowed_was_running_when_the_turn_stopped() {
         let start = Instant::now();
         let mut screen = screen();
-        screen.turn_began(start);
+        screen.turn_began(None, start);
         screen.tool_called(&call("call_1", "bash"), start);
-        screen.asked(7, &invocation("bash"), start);
+        screen.asked(&call_to_ask(7, "bash"), start);
         let pressed = start + Duration::from_secs(2);
         screen.key(press(KeyCode::Char('y')), pressed);
         settle(&mut screen, pressed + Duration::from_secs(3));
@@ -3267,7 +3747,7 @@ mod tests {
         };
         // The model says something after the call: that is the answer.
         let mut screen = screen();
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         screen.tool_called(&exit, now);
         screen.tool_finished(&finished("bye", EXIT_CONVERSATION_TOOL, None), now);
         assert!(printed(&screen.take_effects()).is_empty());
@@ -3286,7 +3766,7 @@ mod tests {
 
         // It says nothing more: the goodbye it sent with the call is shown.
         let mut screen = self::screen();
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         screen.tool_called(&exit, now);
         screen.turn_over(Ended::Completed, now);
         let lines = printed(&screen.take_effects());
@@ -3309,16 +3789,13 @@ mod tests {
 
         // Asked about: the question shows the lines, the result only counts.
         let mut screen = screen();
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         screen.tool_called(&edit("call_1"), now);
-        screen.asked(
-            7,
-            &ToolInvocation {
-                arguments: edit("call_1").arguments,
-                ..invocation("edit_file")
-            },
-            now,
-        );
+        let question = AskedCall {
+            arguments: edit("call_1").arguments.into(),
+            ..call_to_ask(7, "edit_file")
+        };
+        screen.asked(&question, now);
         let asked = printed(&screen.take_effects());
         assert!(asked.contains(&"      - old".to_string()), "{asked:?}");
         assert!(asked.contains(&"      + new".to_string()), "{asked:?}");
@@ -3329,7 +3806,7 @@ mod tests {
 
         // Allowed without a question: the result shows the lines.
         let mut screen = self::screen();
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         screen.tool_called(&edit("c2"), now);
         screen.tool_finished(&result("c2"), now);
         let lines = printed(&screen.take_effects());
@@ -3346,7 +3823,7 @@ mod tests {
             history_room: 1_000,
         };
         let mut screen = screen();
-        screen.turn_began(now);
+        screen.turn_began(Some(own.clone()), now);
         // The chat's turn starts first; a turn it delegates starts inside.
         for turn_id in [&own, &other] {
             screen.lifecycle(
@@ -3381,7 +3858,7 @@ mod tests {
     fn a_summary_is_named_while_it_runs_and_reported_when_it_is_done() {
         let now = Instant::now();
         let mut screen = screen();
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         screen.summarizing(now);
         // The summary's own request begins and ends like any other.
         screen.round_began(now);
@@ -3406,7 +3883,7 @@ mod tests {
     fn a_summary_that_failed_does_not_keep_its_name_on_the_next_request() {
         let now = Instant::now();
         let mut screen = screen();
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         screen.summarizing(now);
         screen.round_began(now);
         screen.round_ended(900, 0);
@@ -3424,14 +3901,14 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("the model's context is full"))
         };
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         screen.trimmed();
         assert!(said(&mut screen));
         screen.trimmed();
         assert!(!said(&mut screen));
         screen.turn_over(Ended::Completed, now);
         screen.take_effects();
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         screen.trimmed();
         assert!(said(&mut screen));
     }
@@ -3467,7 +3944,7 @@ mod tests {
     fn a_path_in_the_workspace_is_shown_as_the_person_would_type_it() {
         let now = Instant::now();
         let mut screen = screen();
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         for (id, path) in [("c1", "/work/app/src/main.rs"), ("c2", "/etc/hosts")] {
             screen.tool_called(
                 &ToolCall {
@@ -3496,120 +3973,6 @@ mod tests {
     }
 
     #[test]
-    fn enter_sends_the_message_and_shows_it_above() {
-        let now = Instant::now();
-        let mut screen = screen();
-        type_text(&mut screen, "fix the median", now);
-        screen.key(press(KeyCode::Enter), now);
-
-        let effects = screen.take_effects();
-        assert_eq!(printed(&effects), ["› fix the median"]);
-        assert!(effects.contains(&Effect::Submit("fix the median".to_string())));
-        assert!(effects.contains(&Effect::Remember("fix the median".to_string())));
-    }
-
-    #[test]
-    fn a_message_entered_while_busy_waits_its_turn() {
-        let now = Instant::now();
-        let mut screen = screen();
-        type_text(&mut screen, "first", now);
-        screen.key(press(KeyCode::Enter), now);
-        screen.take_effects();
-
-        type_text(&mut screen, "second", now);
-        screen.key(press(KeyCode::Enter), now);
-        let effects = screen.take_effects();
-        assert!(
-            !effects.iter().any(|e| matches!(e, Effect::Submit(_))),
-            "nothing is sent while the loop is busy"
-        );
-        assert!(shown(&screen, now).iter().any(|row| row == "  │ second"));
-
-        screen.ready();
-        let effects = screen.take_effects();
-        assert!(effects.contains(&Effect::Submit("second".to_string())));
-        assert!(!shown(&screen, now).iter().any(|row| row.contains("queued")));
-    }
-
-    /// Sends `text` as someone at the keyboard does.
-    fn enter_text(screen: &mut Screen, text: &str, now: Instant) {
-        type_text(screen, text, now);
-        screen.key(press(KeyCode::Enter), now);
-    }
-
-    #[test]
-    fn a_running_turn_takes_messages_in_and_they_are_shown_there() {
-        let now = Instant::now();
-        let mut screen = screen();
-        enter_text(&mut screen, "first", now);
-        screen.turn_began(now);
-        enter_text(&mut screen, "use tabs", now);
-        enter_text(&mut screen, "!git status", now);
-        enter_text(&mut screen, "then commit", now);
-        screen.take_effects();
-        let next_step = |screen: &Screen| {
-            let rows = shown(screen, now);
-            rows.iter().any(|row| row.contains("queued · goes in"))
-        };
-        assert!(next_step(&screen));
-
-        // A command is the chat's, and nothing overtakes it.
-        let handed = screen.anything_to_add();
-        assert_eq!(handed.len(), 1);
-        assert!(screen.take_effects().is_empty(), "not shown until it is in");
-        screen.went_in(&[handed[0].id.clone()]);
-        assert_eq!(printed(&screen.take_effects()), ["› use tabs"]);
-        assert!(!next_step(&screen));
-        assert!(screen.anything_to_add().is_empty());
-
-        screen.turn_over(Ended::Completed, now);
-        screen.ready();
-        assert!(screen
-            .take_effects()
-            .contains(&Effect::Submit("!git status".to_string())));
-    }
-
-    #[test]
-    fn a_message_the_turn_never_took_is_the_next_one() {
-        let now = Instant::now();
-        let mut screen = screen();
-        enter_text(&mut screen, "first", now);
-        screen.turn_began(now);
-        enter_text(&mut screen, "use tabs", now);
-        assert_eq!(screen.anything_to_add().len(), 1);
-        screen.take_effects();
-
-        screen.turn_over(Ended::Completed, now);
-        screen.ready();
-        assert!(screen
-            .take_effects()
-            .contains(&Effect::Submit("use tabs".to_string())));
-        assert!(screen.anything_to_add().is_empty(), "no turn is running");
-    }
-
-    #[test]
-    fn the_up_arrow_takes_a_queued_message_back() {
-        let now = Instant::now();
-        let mut screen = screen();
-        type_text(&mut screen, "first", now);
-        screen.key(press(KeyCode::Enter), now);
-        type_text(&mut screen, "secnd", now);
-        screen.key(press(KeyCode::Enter), now);
-        screen.take_effects();
-
-        screen.key(press(KeyCode::Up), now);
-        assert!(shown(&screen, now).iter().any(|row| row == "› secnd"));
-        screen.ready();
-        assert!(
-            !screen
-                .take_effects()
-                .iter()
-                .any(|e| matches!(e, Effect::Submit(_))),
-            "a message taken back is not sent"
-        );
-    }
-
-    #[test]
     fn a_new_line_key_keeps_writing_the_same_message() {
         let now = Instant::now();
         let mut screen = screen();
@@ -3622,7 +3985,11 @@ mod tests {
 
         let effects = screen.take_effects();
         assert!(effects.contains(&Effect::Submit("one\ntwo\nthree".to_string())));
-        assert_eq!(printed(&effects), ["› one", "  two", "  three"]);
+        screen.show_message("one\ntwo\nthree");
+        assert_eq!(
+            printed(&screen.take_effects()),
+            ["› one", "  two", "  three"]
+        );
     }
 
     #[test]
@@ -3697,7 +4064,7 @@ mod tests {
     fn escape_stops_a_turn_once() {
         let now = Instant::now();
         let mut screen = screen();
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         screen.key(press(KeyCode::Esc), now);
         screen.key(press(KeyCode::Esc), now);
         screen.key(control('c'), now);
@@ -3709,7 +4076,7 @@ mod tests {
     fn the_status_row_says_what_is_happening_and_for_how_long() {
         let start = Instant::now();
         let mut screen = screen();
-        screen.turn_began(start);
+        screen.turn_began(None, start);
         screen.round_began(start);
         assert!(status(&screen, start + Duration::from_secs(3))
             .contains("Waiting for the model 3s · esc to stop"));
@@ -3730,7 +4097,7 @@ mod tests {
     fn a_model_that_has_gone_quiet_is_called_out() {
         let start = Instant::now();
         let mut screen = screen();
-        screen.turn_began(start);
+        screen.turn_began(None, start);
         screen.round_began(start);
         // The ordinary wait, then a slow start, then a model that has sent
         // nothing for so long that the row says so and how to stop it.
@@ -3766,7 +4133,7 @@ mod tests {
     fn a_search_that_needs_setting_up_tells_the_person_how() {
         let now = Instant::now();
         let mut screen = screen();
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         screen.take_effects();
         let refused = "Tool 'web_search' execution failed: DuckDuckGo refused this search \
                        because it took it for a robot's. This is not a search that found \
@@ -3812,7 +4179,7 @@ mod tests {
     fn finished_lines_of_the_answer_go_up_and_the_rest_stays_below() {
         let now = Instant::now();
         let mut screen = screen();
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         screen.token("\nFirst line.\nSecond ", now);
         screen.token("line", now);
 
@@ -3830,7 +4197,7 @@ mod tests {
     fn a_long_paragraph_goes_up_row_by_row() {
         let now = Instant::now();
         let mut screen = Screen::new(22, 24, Facts::default(), Vec::new());
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         for word in ["one ", "two ", "three ", "four ", "five ", "six ", "seven"] {
             screen.token(word, now);
         }
@@ -3842,7 +4209,7 @@ mod tests {
     fn blank_lines_inside_an_answer_are_kept_and_at_its_end_dropped() {
         let now = Instant::now();
         let mut screen = screen();
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         screen.token("One.\n\n\nTwo.\n\n", now);
         screen.turn_over(Ended::Completed, now);
         assert_eq!(
@@ -3855,7 +4222,7 @@ mod tests {
     fn words_that_arrive_after_the_call_they_came_before_stand_above_it() {
         let now = Instant::now();
         let mut screen = screen();
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         screen.tool_called(&call("c1", "bash"), now);
         screen.token("I run the tests.", now);
         screen.tool_finished(&finished("c1", "bash", None), now);
@@ -3868,7 +4235,7 @@ mod tests {
     fn a_tool_shows_while_it_runs_and_prints_one_line_when_done() {
         let now = Instant::now();
         let mut screen = screen();
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         screen.token("Checking.\n", now);
         screen.tool_called(&call("c1", "bash"), now);
         screen.take_effects();
@@ -3905,7 +4272,7 @@ mod tests {
     fn an_edit_is_one_line_with_its_diff_under_it() {
         let now = Instant::now();
         let mut screen = screen();
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         let edit = ToolCall {
             id: "c1".to_string(),
             name: "edit_file".to_string(),
@@ -3935,7 +4302,7 @@ mod tests {
     fn a_command_that_exits_with_an_error_is_marked_as_failed() {
         let now = Instant::now();
         let mut screen = screen();
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         screen.tool_called(&call("c1", "bash"), now);
         screen.take_effects();
         let output = serde_json::json!({ "exit_code": 101, "stdout": "", "stderr": "error: no such file\n" });
@@ -3950,7 +4317,7 @@ mod tests {
     fn a_note_with_no_room_on_the_line_goes_under_it() {
         let now = Instant::now();
         let mut screen = Screen::new(30, 24, Facts::default(), Vec::new());
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         let read = ToolCall {
             id: "c1".to_string(),
             name: "read_file".to_string(),
@@ -3973,7 +4340,7 @@ mod tests {
     fn rows_under_a_tool_line_are_cut_to_the_width_not_wrapped() {
         let now = Instant::now();
         let mut screen = Screen::new(30, 24, Facts::default(), Vec::new());
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         screen.tool_called(&call("c1", "bash"), now);
         screen.take_effects();
         let long = "x".repeat(80);
@@ -3989,7 +4356,7 @@ mod tests {
     fn the_answer_is_styled_as_it_arrives() {
         let now = Instant::now();
         let mut screen = screen();
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         screen.token("## Plan\n\n- fix the **median**\n- run `pytest`\n", now);
         let effects = screen.take_effects();
         assert_eq!(
@@ -4010,7 +4377,7 @@ mod tests {
     fn bold_text_that_runs_over_a_row_is_bold_on_both_rows() {
         let now = Instant::now();
         let mut screen = Screen::new(24, 24, Facts::default(), Vec::new());
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         // The first row goes up before the closing mark has arrived.
         for part in ["It is **very ", "important to ", "check", "** first.\n"] {
             screen.token(part, now);
@@ -4036,7 +4403,7 @@ mod tests {
     fn a_wrapped_list_item_stays_under_its_own_text() {
         let now = Instant::now();
         let mut screen = Screen::new(24, 24, Facts::default(), Vec::new());
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         screen.token("- one two three four five six\n", now);
         assert_eq!(
             printed(&screen.take_effects()),
@@ -4048,7 +4415,7 @@ mod tests {
     fn a_code_block_keeps_its_lines_and_loses_its_fences() {
         let now = Instant::now();
         let mut screen = screen();
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         screen.token("Run:\n```sh\ncargo test\n\ncargo fmt\n```\nDone.\n", now);
         assert_eq!(
             printed(&screen.take_effects()),
@@ -4067,7 +4434,7 @@ mod tests {
     fn a_table_is_seen_while_it_arrives_and_printed_when_it_ends() {
         let now = Instant::now();
         let mut screen = screen();
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         screen.token(
             "Results:\n| task | runs |\n|---|--:|\n| fix-git | 3 |\n| co",
             now,
@@ -4097,7 +4464,7 @@ mod tests {
     fn without_colours_the_answer_keeps_its_marks() {
         let now = Instant::now();
         let mut screen = screen().with_plain_answers(true);
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         screen.token("**bold** and `code`\n", now);
         assert_eq!(printed(&screen.take_effects()), ["● **bold** and `code`"]);
     }
@@ -4106,7 +4473,7 @@ mod tests {
     fn what_a_stopped_turn_still_sends_stays_hidden() {
         let now = Instant::now();
         let mut screen = screen();
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         screen.token("Partial", now);
         screen.turn_over(Ended::Stopped, now + Duration::from_secs(1));
         assert_eq!(
@@ -4131,8 +4498,8 @@ mod tests {
     fn the_line_under_a_recorded_turn_says_what_it_cost_and_names_its_record() {
         let start = Instant::now();
         let mut screen = screen();
-        screen.turn_began(start);
-        screen.asked(7, &invocation("bash"), start);
+        screen.turn_began(None, start);
+        screen.asked(&call_to_ask(7, "bash"), start);
         screen.key(press(KeyCode::Char('y')), start + Duration::from_secs(1));
         settle(&mut screen, start + Duration::from_millis(1500));
         screen.tool_called(&call("call_1", "bash"), start + Duration::from_secs(2));
@@ -4158,7 +4525,7 @@ mod tests {
     fn a_turn_without_a_price_shows_its_tokens_and_no_dollars() {
         let start = Instant::now();
         let mut screen = screen();
-        screen.turn_began(start);
+        screen.turn_began(None, start);
         screen.round_ended(14_210, 1_932);
         screen.recorded(brief(None));
         screen.turn_over(Ended::Completed, start + Duration::from_secs(52));
@@ -4172,8 +4539,8 @@ mod tests {
     fn a_refusal_is_not_counted_as_an_approval() {
         let start = Instant::now();
         let mut screen = screen();
-        screen.turn_began(start);
-        screen.asked(7, &invocation("bash"), start);
+        screen.turn_began(None, start);
+        screen.asked(&call_to_ask(7, "bash"), start);
         screen.key(press(KeyCode::Char('n')), start + Duration::from_secs(1));
         settle(&mut screen, start + Duration::from_millis(1500));
         screen.tool_called(&call("call_1", "bash"), start + Duration::from_secs(2));
@@ -4192,13 +4559,13 @@ mod tests {
     fn what_was_answered_in_one_turn_is_not_carried_into_the_next() {
         let start = Instant::now();
         let mut screen = screen();
-        screen.turn_began(start);
-        screen.asked(7, &invocation("bash"), start);
+        screen.turn_began(None, start);
+        screen.asked(&call_to_ask(7, "bash"), start);
         screen.key(press(KeyCode::Char('y')), start + Duration::from_secs(1));
         settle(&mut screen, start + Duration::from_millis(1500));
         screen.turn_over(Ended::Completed, start + Duration::from_secs(2));
 
-        screen.turn_began(start + Duration::from_secs(3));
+        screen.turn_began(None, start + Duration::from_secs(3));
         assert_eq!(screen.approved, 0);
     }
 
@@ -4206,7 +4573,7 @@ mod tests {
     fn a_failed_turn_says_why_and_then_what_it_took() {
         let start = Instant::now();
         let mut screen = screen();
-        screen.turn_began(start);
+        screen.turn_began(None, start);
         screen.round_ended(900, 0);
         screen.failed_because(vec![Line::plain("  ✗ the provider refused the request")]);
         screen.recorded(brief(Some(2_700)));
@@ -4221,7 +4588,7 @@ mod tests {
         );
 
         // A turn that was not recorded says why it failed and no more.
-        screen.turn_began(start);
+        screen.turn_began(None, start);
         screen.failed_because(vec![Line::plain("  ✗ the provider refused the request")]);
         screen.turn_over(Ended::Failed, start + Duration::from_secs(4));
         assert_eq!(
@@ -4234,7 +4601,7 @@ mod tests {
     fn what_is_said_of_a_turns_setup_comes_under_what_it_took() {
         let start = Instant::now();
         let mut screen = screen();
-        screen.turn_began(start);
+        screen.turn_began(None, start);
         screen.recorded(brief(Some(12_000)));
         screen.noted(vec![Line::dim(
             "  setup changed since the last turn: model · was …rtbpvd, now …9xk2aa",
@@ -4249,7 +4616,7 @@ mod tests {
         );
 
         // It is said of that turn and not of the next.
-        screen.turn_began(start);
+        screen.turn_began(None, start);
         screen.recorded(brief(Some(12_000)));
         screen.turn_over(Ended::Completed, start + Duration::from_secs(1));
         assert_eq!(
@@ -4306,7 +4673,7 @@ mod tests {
     fn a_stopped_turn_still_names_its_record() {
         let start = Instant::now();
         let mut screen = screen();
-        screen.turn_began(start);
+        screen.turn_began(None, start);
         screen.recorded(brief(Some(12_000)));
         screen.turn_over(Ended::Stopped, start + Duration::from_secs(1));
         assert_eq!(
@@ -4481,8 +4848,8 @@ mod tests {
     fn a_question_is_answered_by_a_key_pressed_after_it_appeared() {
         let start = Instant::now();
         let mut screen = screen();
-        screen.turn_began(start);
-        screen.asked(7, &invocation("bash"), start);
+        screen.turn_began(None, start);
+        screen.asked(&call_to_ask(7, "bash"), start);
         let lines = printed(&screen.take_effects());
         assert_eq!(lines[0], "  ? bash  needs your OK");
         assert_eq!(lines[1], "      command: ls");
@@ -4507,18 +4874,21 @@ mod tests {
         assert_eq!(printed(&effects), ["      ✓ allowed"]);
     }
 
-    fn proposal(can_save: bool) -> (SettingQuestion, tokio::sync::watch::Sender<()>) {
-        let (held, leash) = tokio::sync::watch::channel(());
-        let question = SettingQuestion {
-            ticket: u64::MAX - 1,
+    pub(super) fn proposal(can_save: bool) -> ProposeSetting {
+        ProposeSetting {
+            id: ProposalId::new(),
+            setting: crate::config::tool::Proposable::Temperature,
             name: "temperature",
-            from: "0.7".to_string(),
-            to: "0.2".to_string(),
+            provider: Some("local".to_string()),
+            key: Vec::new(),
+            value_now: Some(toml::Value::Float(0.7)),
+            value: toml::Value::Float(0.2),
+            shown_now: "0.7".to_string(),
+            shown: "0.2".to_string(),
             reason: "steadier answers for this task".to_string(),
             can_save,
-            leash,
-        };
-        (question, held)
+            conversations_own: false,
+        }
     }
 
     /// A model's proposal is asked like a call and reads as what it is:
@@ -4527,8 +4897,8 @@ mod tests {
     fn a_proposed_setting_is_asked_with_answers_of_its_own() {
         let start = Instant::now();
         let mut screen = wide(100);
-        screen.turn_began(start);
-        let (question, _held) = proposal(true);
+        screen.turn_began(None, start);
+        let question = proposal(true);
         screen.asked_setting(&question, start);
         let lines = printed(&screen.take_effects());
         assert_eq!(
@@ -4544,7 +4914,7 @@ mod tests {
             .find(|row| row.contains("Change temperature?"))
             .expect("the question's row");
         assert!(
-            row.ends_with("y this chat   a save as the default   n no"),
+            row.ends_with("y this chat   a save as the default   n no   tab no, and say why"),
             "{row}"
         );
 
@@ -4552,8 +4922,9 @@ mod tests {
         assert!(screen.take_effects().is_empty(), "not before the silence");
         settle(&mut screen, start + Duration::from_secs(3));
         let effects = screen.take_effects();
-        assert!(effects.contains(&Effect::Answer {
+        assert!(effects.contains(&Effect::AnswerSetting {
             ticket: u64::MAX - 1,
+            id: question.id,
             answer: Answer::Always,
             words: None,
         }));
@@ -4568,17 +4939,17 @@ mod tests {
     fn a_proposal_that_cannot_be_saved_has_two_answers() {
         let start = Instant::now();
         let mut screen = screen();
-        let (question, _held) = proposal(false);
+        let question = proposal(false);
         screen.asked_setting(&question, start);
         screen.take_effects();
         let row = shown(&screen, start)
             .into_iter()
             .find(|row| row.contains("Change temperature?"))
             .expect("the question's row");
-        assert!(row.ends_with("y this chat   n no"), "{row}");
+        assert!(row.ends_with("y this chat   n no   tab say why"), "{row}");
         // A narrow terminal keeps every key and shortens the words.
         let mut narrow = wide(60);
-        narrow.asked_setting(&proposal(true).0, start);
+        narrow.asked_setting(&proposal(true), start);
         let row = shown(&narrow, start)
             .into_iter()
             .find(|row| row.contains("Change temperature?"))
@@ -4592,8 +4963,9 @@ mod tests {
         screen.key(press(KeyCode::Char('n')), start + Duration::from_secs(4));
         settle(&mut screen, start + Duration::from_secs(5));
         let effects = screen.take_effects();
-        assert!(effects.contains(&Effect::Answer {
+        assert!(effects.contains(&Effect::AnswerSetting {
             ticket: u64::MAX - 1,
+            id: question.id,
             answer: Answer::No,
             words: None,
         }));
@@ -4606,25 +4978,25 @@ mod tests {
     fn a_long_proposal_says_so_and_opens_whole() {
         let start = Instant::now();
         let mut screen = wide(80);
-        screen.turn_began(start);
+        screen.turn_began(None, start);
         let words = |count: usize| {
             let words: Vec<String> = (0..count).map(|n| format!("word{n:03}")).collect();
             words.join(" ")
         };
 
         // Longer than a row and short enough to read: all of it is there.
-        let (mut question, _held) = proposal(true);
+        let mut question = proposal(true);
         question.reason = words(30);
-        screen.asked_setting(&question, start);
+        let ticket = screen.asked_setting(&question, start);
         let lines = printed(&screen.take_effects());
         assert_eq!(lines[2], format!("      its reason: {}", words(30)));
         assert_eq!(lines.len(), 3);
-        screen.withdrawn(question.ticket, start);
+        screen.withdrawn(ticket, start);
         screen.take_effects();
 
-        let (mut question, _held) = proposal(false);
+        let mut question = proposal(false);
         question.reason = words(200);
-        screen.asked_setting(&question, start);
+        let ticket = screen.asked_setting(&question, start);
         let asked = printed(&screen.take_effects()).join("\n");
         assert!(asked.contains("word000") && asked.contains("word199"));
         assert!(!asked.contains("word100") && asked.contains("characters not shown"));
@@ -4651,8 +5023,9 @@ mod tests {
         assert!(screen.take_effects().is_empty() && screen.is_asking());
         screen.key(press(KeyCode::Char('n')), at(7));
         settle(&mut screen, at(8));
-        assert!(screen.take_effects().contains(&Effect::Answer {
-            ticket: question.ticket,
+        assert!(screen.take_effects().contains(&Effect::AnswerSetting {
+            ticket,
+            id: question.id,
             answer: Answer::No,
             words: None,
         }));
@@ -4663,8 +5036,8 @@ mod tests {
     fn keys_from_before_the_question_do_not_answer_it() {
         let start = Instant::now();
         let mut screen = screen();
-        screen.turn_began(start);
-        screen.asked(7, &invocation("bash"), start + Duration::from_millis(10));
+        screen.turn_began(None, start);
+        screen.asked(&call_to_ask(7, "bash"), start + Duration::from_millis(10));
         screen.take_effects();
         // Read from the terminal before the question was up.
         screen.key(press(KeyCode::Char('a')), start);
@@ -4695,7 +5068,7 @@ mod tests {
         // key arrives, and then comes in with it, long after the question.
         let start = Instant::now();
         let mut screen = screen();
-        screen.asked(7, &invocation("bash"), start);
+        screen.asked(&call_to_ask(7, "bash"), start);
         screen.take_effects();
         let late = start + Duration::from_secs(5);
         let mut together: Vec<(Event, Instant)> = (0..90)
@@ -4724,7 +5097,7 @@ mod tests {
         // without having seen it.
         let start = Instant::now();
         let mut screen = screen();
-        screen.asked(7, &invocation("bash"), start);
+        screen.asked(&call_to_ask(7, "bash"), start);
         screen.take_effects();
         let began = start + Duration::from_secs(5);
         for (index, c) in "also run".chars().enumerate() {
@@ -4750,10 +5123,10 @@ mod tests {
 
     fn asked_with_a_draft(draft: &str, start: Instant) -> Screen {
         let mut screen = screen();
-        screen.turn_began(start);
+        screen.turn_began(None, start);
         type_text(&mut screen, draft, start);
         screen.tool_called(&call("call_1", "bash"), start);
-        screen.asked(7, &invocation("bash"), start);
+        screen.asked(&call_to_ask(7, "bash"), start);
         screen.take_effects();
         screen
     }
@@ -4855,24 +5228,49 @@ mod tests {
     }
 
     #[test]
-    fn a_proposed_setting_and_a_quick_tab_have_no_words() {
+    fn a_quick_tab_has_no_words() {
         let start = Instant::now();
         let mut screen = asked_with_a_draft("", start);
         // Pressed for something else, as the question came up.
         screen.key(press(KeyCode::Tab), start + Duration::from_millis(20));
         assert!(!screen.is_saying());
+    }
 
+    /// The words go into the turn as the person's message, which prints
+    /// them. The answer's own line leaves them out.
+    #[test]
+    fn a_no_to_a_proposed_setting_takes_words_too() {
+        let start = Instant::now();
         let mut screen = super::tests::screen();
-        screen.asked_setting(&proposal(true).0, start);
-        screen.key(press(KeyCode::Tab), start + Duration::from_secs(5));
-        assert!(!screen.is_saying());
+        let question = proposal(true);
+        let ticket = screen.asked_setting(&question, start);
+        screen.take_effects();
+        let later = start + Duration::from_secs(5);
+        screen.key(press(KeyCode::Tab), later);
+        let rows = shown(&screen, later);
+        assert!(rows.iter().any(|row| row.contains("✗ Not temperature")));
+        assert!(rows
+            .iter()
+            .any(|row| row.contains("What should the model do instead?")));
+
+        type_text(&mut screen, "0.3 is enough", later);
+        screen.key(press(KeyCode::Enter), later);
+        let effects = screen.take_effects();
+        assert!(effects.contains(&Effect::AnswerSetting {
+            ticket,
+            id: question.id,
+            answer: Answer::No,
+            words: Some("0.3 is enough".to_string()),
+        }));
+        assert_eq!(printed(&effects), ["      ✗ no, nothing changes"]);
+        assert!(!screen.is_asking() && screen.composer.is_empty());
     }
 
     #[test]
     fn always_takes_longer_to_count_than_yes_or_no() {
         let start = Instant::now();
         let mut screen = screen();
-        screen.asked(7, &invocation("bash"), start);
+        screen.asked(&call_to_ask(7, "bash"), start);
         screen.take_effects();
         let pressed = start + Duration::from_secs(2);
         screen.key(press(KeyCode::Char('a')), pressed);
@@ -4894,7 +5292,7 @@ mod tests {
     fn keys_that_never_stop_never_answer() {
         let start = Instant::now();
         let mut screen = screen();
-        screen.asked(7, &invocation("bash"), start);
+        screen.asked(&call_to_ask(7, "bash"), start);
         screen.take_effects();
         // A held key, or a burst the screen is slow to get through.
         for step in 1..200 {
@@ -4910,9 +5308,9 @@ mod tests {
     fn someone_typing_a_message_does_not_approve_a_tool_by_accident() {
         let start = Instant::now();
         let mut screen = screen();
-        screen.turn_began(start);
+        screen.turn_began(None, start);
         type_text(&mut screen, "also check ", start);
-        screen.asked(7, &invocation("bash"), start + Duration::from_millis(100));
+        screen.asked(&call_to_ask(7, "bash"), start + Duration::from_millis(100));
         screen.take_effects();
         // They keep typing "any" at an ordinary pace.
         for (index, c) in "any".chars().enumerate() {
@@ -4944,7 +5342,7 @@ mod tests {
     fn a_paste_never_answers_a_question() {
         let start = Instant::now();
         let mut screen = screen();
-        screen.asked(7, &invocation("bash"), start);
+        screen.asked(&call_to_ask(7, "bash"), start);
         screen.take_effects();
         screen.pasted("a", start + Duration::from_secs(5));
         assert!(screen.take_effects().is_empty());
@@ -4954,7 +5352,7 @@ mod tests {
     fn an_abandoned_call_takes_its_question_down() {
         let start = Instant::now();
         let mut screen = screen();
-        screen.asked(7, &invocation("bash"), start);
+        screen.asked(&call_to_ask(7, "bash"), start);
         screen.take_effects();
         screen.withdrawn(7, start);
         assert_eq!(
@@ -4974,8 +5372,8 @@ mod tests {
     fn a_key_meant_for_a_question_that_left_does_not_answer_the_next_one() {
         let start = Instant::now();
         let mut screen = screen();
-        screen.asked(7, &invocation("bash"), start);
-        screen.asked(8, &invocation("write_file"), start);
+        screen.asked(&call_to_ask(7, "bash"), start);
+        screen.asked(&call_to_ask(8, "write_file"), start);
         screen.take_effects();
 
         // The first question goes just as they press y for it.
@@ -5003,8 +5401,8 @@ mod tests {
     fn a_choice_made_for_a_question_that_left_is_dropped() {
         let start = Instant::now();
         let mut screen = screen();
-        screen.asked(7, &invocation("bash"), start);
-        screen.asked(8, &invocation("write_file"), start);
+        screen.asked(&call_to_ask(7, "bash"), start);
+        screen.asked(&call_to_ask(8, "write_file"), start);
         screen.take_effects();
         let pressed = start + Duration::from_secs(5);
         screen.key(press(KeyCode::Char('a')), pressed);
@@ -5019,7 +5417,7 @@ mod tests {
     fn enter_after_a_choice_confirms_it_at_once() {
         let start = Instant::now();
         let mut screen = screen();
-        screen.asked(7, &invocation("bash"), start);
+        screen.asked(&call_to_ask(7, "bash"), start);
         screen.take_effects();
         let pressed = start + Duration::from_secs(2);
         screen.key(press(KeyCode::Char('y')), pressed);
@@ -5037,7 +5435,7 @@ mod tests {
     fn enter_alone_answers_nothing() {
         let start = Instant::now();
         let mut screen = screen();
-        screen.asked(7, &invocation("bash"), start);
+        screen.asked(&call_to_ask(7, "bash"), start);
         screen.take_effects();
         screen.key(press(KeyCode::Enter), start + Duration::from_secs(2));
         settle(&mut screen, start + Duration::from_secs(4));
@@ -5051,7 +5449,7 @@ mod tests {
         // confirming.
         let start = Instant::now();
         let mut screen = screen();
-        screen.asked(7, &invocation("bash"), start);
+        screen.asked(&call_to_ask(7, "bash"), start);
         screen.take_effects();
         let pressed = start + Duration::from_secs(2);
         screen.key(press(KeyCode::Char('a')), pressed);
@@ -5082,105 +5480,16 @@ mod tests {
             },
             Vec::new(),
         );
-        screen.turn_began(start);
+        screen.turn_began(None, start);
         assert!(status(&screen, start).contains("esc to stop"));
         assert!(status(&screen, start).contains("enter queues"));
 
-        screen.asked(7, &invocation("bash"), start);
+        screen.asked(&call_to_ask(7, "bash"), start);
         let row = status(&screen, start + Duration::from_secs(3));
         assert!(row.contains("Waiting for your answer"), "{row}");
         assert!(row.contains("esc says no"), "{row}");
         assert!(!row.contains("esc to stop"), "{row}");
         assert!(!row.contains("enter queues"), "{row}");
-    }
-
-    #[test]
-    fn a_failed_turn_holds_the_queue_until_the_person_lets_it_go() {
-        let now = Instant::now();
-        let mut screen = screen();
-        type_text(&mut screen, "first", now);
-        screen.key(press(KeyCode::Enter), now);
-        screen.turn_began(now);
-        type_text(&mut screen, "second", now);
-        screen.key(press(KeyCode::Enter), now);
-        type_text(&mut screen, "third", now);
-        screen.key(press(KeyCode::Enter), now);
-        screen.take_effects();
-
-        // The provider is down: the turn fails.
-        screen.turn_over(Ended::Failed, now);
-        screen.ready();
-        let effects = screen.take_effects();
-        assert!(
-            !effects.iter().any(|e| matches!(e, Effect::Submit(_))),
-            "a queued message is not sent into the same failure"
-        );
-        let rows = shown(&screen, now);
-        assert!(
-            rows.iter().any(|row| row.contains("the last turn failed")),
-            "{rows:?}"
-        );
-        assert!(rows.iter().any(|row| row == "  │ second"));
-
-        // A command that runs no turn does not let it go either.
-        screen.ready();
-        assert!(screen.take_effects().is_empty());
-
-        // Enter on the empty box sends the next one. The rest follow when
-        // that turn works.
-        screen.key(press(KeyCode::Enter), now);
-        let effects = screen.take_effects();
-        assert!(effects.contains(&Effect::Submit("second".to_string())));
-        assert!(!effects.contains(&Effect::Submit("third".to_string())));
-        screen.turn_began(now);
-        screen.turn_over(Ended::Completed, now);
-        screen.ready();
-        assert!(screen
-            .take_effects()
-            .contains(&Effect::Submit("third".to_string())));
-    }
-
-    #[test]
-    fn a_retry_that_works_lets_the_queue_go() {
-        let now = Instant::now();
-        let mut screen = screen();
-        type_text(&mut screen, "first", now);
-        screen.key(press(KeyCode::Enter), now);
-        screen.turn_began(now);
-        type_text(&mut screen, "second", now);
-        screen.key(press(KeyCode::Enter), now);
-        screen.turn_over(Ended::Failed, now);
-        screen.ready();
-        screen.take_effects();
-
-        type_text(&mut screen, "/retry", now);
-        screen.key(press(KeyCode::Enter), now);
-        assert!(screen
-            .take_effects()
-            .contains(&Effect::Submit("/retry".to_string())));
-        screen.turn_began(now);
-        screen.turn_over(Ended::Completed, now);
-        screen.ready();
-        assert!(screen
-            .take_effects()
-            .contains(&Effect::Submit("second".to_string())));
-    }
-
-    #[test]
-    fn a_stopped_turn_does_not_hold_the_queue() {
-        let now = Instant::now();
-        let mut screen = screen();
-        type_text(&mut screen, "first", now);
-        screen.key(press(KeyCode::Enter), now);
-        screen.turn_began(now);
-        type_text(&mut screen, "second", now);
-        screen.key(press(KeyCode::Enter), now);
-        screen.take_effects();
-        screen.turn_over(Ended::Stopped, now);
-        screen.ready();
-        assert!(screen
-            .take_effects()
-            .contains(&Effect::Submit("second".to_string())));
     }
 
     #[test]
@@ -5197,12 +5506,54 @@ mod tests {
         assert!(shown(&screen, now).iter().any(|row| row == "› /history"));
     }
 
+    /// A skill called like a command is listed below it, and Tab takes the
+    /// command.
     #[test]
-    fn a_command_result_is_set_apart_from_what_came_before() {
+    fn tab_takes_the_command_before_a_skill_of_the_same_name() {
         let now = Instant::now();
         let mut screen = screen();
-        type_text(&mut screen, "/help", now);
-        screen.key(press(KeyCode::Enter), now);
+        screen.knows_skills(super::super::skills::tests::skills(&[
+            ("clear", ""),
+            ("notes", ""),
+        ]));
+        type_text(&mut screen, "/cl", now);
+        let rows = shown(&screen, now);
+        let at = |name: &str| rows.iter().position(|row| row.trim().starts_with(name));
+        assert!(at("/clear").expect("the command") < at("/skill:clear").expect("the skill"));
+
+        for (typed, taken) in [
+            ("/cl", "› /clear"),
+            ("/CL", "› /clear"),
+            ("/NO", "› /notes"),
+        ] {
+            screen.composer.set(typed);
+            screen.key(press(KeyCode::Tab), now);
+            assert!(
+                shown(&screen, now).iter().any(|row| row == taken),
+                "{typed}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_look_for_skills_is_asked_for_once_as_a_name_is_begun() {
+        let now = Instant::now();
+        let mut screen = screen();
+        let mut asks = |typed: &str| {
+            screen.composer.set("");
+            assert!(screen.looks_for_skills().is_none());
+            type_text(&mut screen, typed, now);
+            let asks = screen.looks_for_skills().is_some();
+            assert!(screen.looks_for_skills().is_none(), "{typed}");
+            asks
+        };
+        assert!(asks("/") && asks("/no") && !asks("see /") && !asks("no"));
+    }
+
+    #[test]
+    fn a_command_result_is_set_apart_from_what_came_before() {
+        let mut screen = screen();
+        screen.show_message("/help");
         screen.say(vec![Line::plain("Commands:")]);
         assert_eq!(
             printed(&screen.take_effects()),
@@ -5221,7 +5572,7 @@ mod tests {
     /// A screen on which a command has printed `lines` lines.
     fn after_a_command(lines: usize, now: Instant) -> Screen {
         let mut screen = screen();
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         screen.tool_called(&call("c1", "bash"), now);
         screen.tool_finished(&finished("c1", "bash", Some(long_output(lines))), now);
         screen.turn_over(Ended::Completed, now);
@@ -5363,18 +5714,18 @@ mod tests {
         let mut screen = after_a_command(30, now);
         screen.key(control('o'), now);
         assert!(screen.cover().is_some());
-        screen.turn_began(now);
-        screen.asked(7, &invocation("bash"), now + Duration::from_secs(5));
+        screen.turn_began(None, now);
+        screen.asked(&call_to_ask(7, "bash"), now + Duration::from_secs(5));
         assert!(screen.cover().is_none());
         assert!(screen.is_asking());
     }
 
     /// A command that the question has to shorten.
-    fn long_command() -> ToolInvocation {
+    fn long_command(ticket: u64) -> AskedCall {
         let words: Vec<String> = (0..600).map(|n| format!("word{n:03}")).collect();
-        ToolInvocation {
-            arguments: serde_json::json!({ "command": words.join(" ") }),
-            ..invocation("bash")
+        AskedCall {
+            arguments: serde_json::json!({ "command": words.join(" ") }).into(),
+            ..call_to_ask(ticket, "bash")
         }
     }
 
@@ -5382,6 +5733,8 @@ mod tests {
         let all: Vec<String> = (0..lines).map(|n| format!("rule {n}")).collect();
         let text: Vec<String> = all.iter().take(20).cloned().collect();
         FileQuestion {
+            called: "AGENTS.md".to_string(),
+            is_skill: false,
             why: "from this project has instructions for the model",
             places: vec!["/work/AGENTS.md".to_string()],
             whole: (text != all).then_some(all),
@@ -5455,8 +5808,8 @@ mod tests {
     fn a_shortened_question_opens_the_whole_call_and_is_answered_after() {
         let start = Instant::now();
         let mut screen = after_a_command(30, start);
-        screen.turn_began(start);
-        screen.asked(7, &long_command(), start);
+        screen.turn_began(None, start);
+        screen.asked(&long_command(7), start);
         let asked = printed(&screen.take_effects()).join("\n");
         assert!(asked.contains("word000") && asked.contains("word599"));
         assert!(!asked.contains("word300"), "{asked}");
@@ -5504,13 +5857,13 @@ mod tests {
     fn a_call_that_is_abandoned_closes_the_view_of_it_and_no_other() {
         let now = Instant::now();
         let mut screen = after_a_command(30, now);
-        screen.asked(7, &long_command(), now);
+        screen.asked(&long_command(7), now);
         screen.key(control('o'), now);
         screen.withdrawn(7, now);
         assert!(screen.cover().is_none());
         assert!(!screen.is_asking());
 
-        screen.asked(8, &long_command(), now);
+        screen.asked(&long_command(8), now);
         screen.key(control('o'), now);
         screen.key(press(KeyCode::Left), now);
         let before = cover(&mut screen);
@@ -5523,8 +5876,8 @@ mod tests {
     fn a_call_being_asked_about_is_kept_while_outputs_come_and_go() {
         let now = Instant::now();
         let mut screen = screen();
-        screen.turn_began(now);
-        screen.asked(7, &long_command(), now);
+        screen.turn_began(None, now);
+        screen.asked(&long_command(7), now);
         for n in 0..2 * KEPT_OUTPUTS {
             let id = format!("c{n}");
             screen.tool_called(&call(&id, "bash"), now);
@@ -5539,7 +5892,7 @@ mod tests {
     fn a_call_shown_whole_says_nothing_of_opening_it() {
         let now = Instant::now();
         let mut screen = screen();
-        screen.asked(7, &invocation("bash"), now);
+        screen.asked(&call_to_ask(7, "bash"), now);
         assert!(!printed(&screen.take_effects())
             .join("\n")
             .contains("Ctrl+O"));
@@ -5550,7 +5903,7 @@ mod tests {
     fn the_newest_output_opens_first_and_the_arrows_turn_to_the_others() {
         let now = Instant::now();
         let mut screen = screen();
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         for (id, lines) in [("c1", 10), ("c2", 20)] {
             screen.tool_called(&call(id, "bash"), now);
             screen.tool_finished(&finished(id, "bash", Some(long_output(lines))), now);
@@ -5575,7 +5928,7 @@ mod tests {
     fn only_so_many_outputs_are_kept_and_an_open_one_stays_the_same_one() {
         let now = Instant::now();
         let mut screen = screen();
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         let run = |screen: &mut Screen, n: usize| {
             let id = format!("c{n}");
             screen.tool_called(&call(&id, "bash"), now);
@@ -5602,8 +5955,8 @@ mod tests {
     fn opening_an_output_right_behind_an_answer_takes_the_answer_back() {
         let start = Instant::now();
         let mut screen = after_a_command(30, start);
-        screen.turn_began(start);
-        screen.asked(7, &invocation("bash"), start);
+        screen.turn_began(None, start);
+        screen.asked(&call_to_ask(7, "bash"), start);
         screen.take_effects();
         let pressed = start + Duration::from_secs(2);
         screen.key(press(KeyCode::Char('y')), pressed);
@@ -5633,7 +5986,7 @@ mod tests {
     fn the_kept_outputs_have_a_size_between_them_and_the_newest_always_stays() {
         let now = Instant::now();
         let mut screen = screen();
-        screen.turn_began(now);
+        screen.turn_began(None, now);
         // Each a little over a third of what may be kept.
         let line = "x".repeat(1_000);
         let big: String = (0..KEPT_BYTES / 3 / 1_000 + 20)

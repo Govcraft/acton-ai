@@ -2,19 +2,27 @@
 //!
 //! Owns the REPL: line editing + persistent history (via `reedline`), slash
 //! commands, streaming display, spinner, and (styled) speaker labels. The
+//! chat itself is the library's [`crate::session`], which saves it too. The
 //! library-level [`Conversation::run_chat_with`] remains a thin stdin/stdout
-//! loop for programmatic use; the CLI drives this richer path via the public
-//! [`Conversation::send_streaming`] API.
+//! loop for programmatic use.
 
 mod again;
 mod agents_md;
 mod ansi;
+mod back_view;
 pub mod banner;
 mod calling;
+pub(crate) mod chats;
+pub(crate) mod chats_view;
+mod clipboard;
 pub(crate) mod composer;
 mod context;
 mod editor;
 mod highlight;
+mod keyboard;
+mod line;
+#[cfg(all(target_os = "linux", feature = "pictures"))]
+mod linux_clipboard;
 mod live;
 mod markdown;
 mod painter;
@@ -25,140 +33,70 @@ pub mod render;
 mod screen;
 pub(crate) mod settings_view;
 pub mod setup;
+pub(crate) mod skills;
 pub mod slash;
 mod sources;
 pub mod spinner;
 pub mod style;
+#[cfg(all(unix, feature = "pictures"))]
+mod terminal_clipboard;
 mod text;
 pub mod tool_render;
 mod tool_view;
+mod turn_news;
 mod viewer;
 
-pub(crate) use agents_md::{left_out, AgentsDesk, Around};
-use std::io::Write;
+pub(crate) use agents_md::{left_out, AgentsDesk};
+pub(crate) use back_view::outcome_lines;
+use std::future::Future;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 pub(crate) use text::printable;
 
 use acton_reactive::prelude::*;
-use indicatif::ProgressBar;
+use futures::FutureExt as _;
 use reedline::{DefaultPrompt, DefaultPromptSegment, Signal};
 
-use crate::approval::desk::{Answered, Approvals, Question};
-use crate::cli::settings::keeper::{Confirm, Look, Outcome, Pending, Withdraw};
+use crate::approval::desk::Guard;
+use crate::cli::settings::keeper::{AttachChat, Confirm, Look, Outcome, Pending, Withdraw};
 use crate::cli::settings::Id;
+use crate::cli::stopping::{chat_is_ended, CHAT_SAVES_WITHIN};
 use crate::cli::typed::ChatTyped;
-use crate::conversation::{Conversation, StreamToken, TurnOptions};
+use crate::config::conversation::ConversationSettings;
+use crate::conversation::Conversation;
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
-use crate::memory::{ConversationCleared, NewsForTurn, NewsTold, MEMORY_REPLY};
-use crate::messages::{
-    Content, LLMStreamStart, LLMStreamToolCall, LLMStreamToolResult, Message, MessageRole,
-    PlanUpdated,
-};
-use crate::secrets::Secrets;
-use crate::session::row::{LastExchange, What};
-use crate::session::turn::{Attempt, Saved};
-use crate::types::{ConversationId, TurnId};
+use crate::messages::{Image, Message};
+use crate::providers::ProviderInfo;
+use crate::session::back::WentBack;
+use crate::session::broke_off::Unfinished;
+use crate::session::chat::{Clear, CLOSE_LIMIT};
+use crate::session::note::NewPlace;
+use crate::session::open::OpenedChat;
+use crate::session::row::{LastExchange, Question, What};
+use crate::session::sessions::{OpenSession, Sessions};
+use crate::session::view::View;
 
+use self::chats::{Another, TakeAnother};
+use self::clipboard::{Clipboard, CopiedRead, NoPicture, ReadCopied, ANSWERS};
+use self::line::{Ask, LineChats, Next, Turns};
 pub use self::screen::Facts;
+use self::screen::{GO_AHEAD, NO_PLAN, NO_PLAN_YET};
+use self::skills::Skills;
 use self::style::Theme;
-
-/// The chat screen: everything that draws during a turn.
-///
-/// One actor owns the spinner and the per-turn display state, so tokens,
-/// tool lines, the plan and an approval question each take the terminal in
-/// the order they arrive and never draw over one another.
-#[acton_actor]
-struct ChatUiActor {
-    /// The "thinking…" spinner, while nothing has been drawn this turn.
-    spinner: Option<ProgressBar>,
-    /// Set when the user cancels a turn, to silence what the still-running
-    /// stream sends afterwards. Cleared when the next turn begins.
-    muted: bool,
-    /// Whether this turn's "Assistant:" label is on screen. It is printed
-    /// with the first token, so a turn without text leaves no orphan label.
-    label_printed: bool,
-    /// The answer as it arrives, read for what a model must not send a
-    /// terminal.
-    answer: ansi::Unstyled,
-}
-
-impl ChatUiActor {
-    /// Takes the spinner off its line so something else can be drawn there.
-    fn clear_spinner(&mut self) {
-        if let Some(spinner) = self.spinner.take() {
-            spinner.finish_and_clear();
-        }
-    }
-}
-
-/// A turn is starting: reset the display and show the spinner.
-#[acton_message]
-struct TurnBegan;
-
-/// A turn is over, one way or the other.
-///
-/// Asked rather than told: the reply means everything sent to the screen
-/// before it has been drawn and the spinner is gone, so the caller may
-/// print.
-#[acton_message]
-struct TurnOver {
-    /// The user cancelled, so whatever the stream still sends stays hidden.
-    canceled: bool,
-}
-
-/// The screen is quiet.
-#[acton_message]
-struct Settled {
-    /// Whether the turn's answer is on screen, which leaves the cursor at
-    /// the end of its last line.
-    answer_shown: bool,
-}
-
-impl Request for TurnOver {
-    type Response = Settled;
-}
-
-/// Where a chat's turns are saved, passed to [`run`]. When present, each
-/// turn is saved as it completes so a Ctrl+C or crash loses at most the
-/// in-flight turn.
-pub struct PersistCtx<'a> {
-    /// The actor that owns the session database for this run. A turn is
-    /// one request to it, and it stamps the session's last-active time from
-    /// the runtime's own timeline.
-    pub store: &'a ActorHandle,
-    pub conversation_id: &'a ConversationId,
-    pub session_name: &'a str,
-    /// How far the conversation is saved as the chat begins.
-    pub saved: Saved,
-    /// The runtime whose keys and sign-in tokens are taken out of a turn's
-    /// messages before they are stored. Asked for each turn, because a
-    /// token is renewed while the chat is open.
-    pub runtime: Option<&'a ActonAI>,
-    /// Secrets to take out besides.
-    pub secrets: Secrets,
-}
-
-/// How far `conv` is saved as a chat with it begins.
-fn saved_so_far(conv: &Conversation, persist: &Option<PersistCtx<'_>>) -> Saved {
-    persist
-        .as_ref()
-        .map_or_else(|| Saved::all_of(&conv.history()), |ctx| ctx.saved.clone())
-}
 
 /// Options bag for [`run`]. Passing a struct keeps the signature stable as
 /// new toggles land in follow-up PRs.
-pub struct RunOptions<'a> {
+pub struct RunOptions {
+    /// The chat, to be opened.
+    pub(crate) open: OpenSession,
     /// Who keeps what is typed, and what was typed before.
     pub(crate) typed: Option<(ChatTyped, Vec<String>)>,
-    pub persist: Option<PersistCtx<'a>>,
     /// When true, buffer each turn's response and render it as markdown
     /// once streaming completes. Token-by-token display is suppressed —
     /// the spinner carries the "still working" signal instead.
     pub render_markdown: bool,
-    /// The run's approvals, when calls can wait for an answer. The screen
-    /// staffs them: it is where the person is.
-    pub approvals: Option<Approvals>,
     /// What the status row says about the session.
     pub facts: Facts,
     /// The chat's settings, for `/settings`.
@@ -168,8 +106,6 @@ pub struct RunOptions<'a> {
     pub(crate) agents: Option<AgentsDesk>,
     /// What keeps a record of each turn. `None` records nothing.
     pub(in crate::cli) records: Option<crate::cli::chat_records::ChatRecords>,
-    /// What keeps the files each turn changes. `None` keeps none.
-    pub(in crate::cli) changes: Option<crate::cli::chat_changes::ChatChanges>,
     /// What `/case` needs to keep a turn as a test case.
     pub cases: CaseDesk,
     /// The chat's [`ProjectMemory`](crate::memory::ProjectMemory), when it
@@ -183,6 +119,37 @@ pub struct RunOptions<'a> {
     pub notify: bool,
     /// Where the chat stopped the last time, for one that is opened again.
     pub last: Option<LastExchange>,
+    /// What became of going back, in a chat that is opened again for it.
+    pub(crate) went_back: Option<WentBack>,
+    /// How the other chats are found and opened.
+    pub(crate) others: chats::Finding,
+    /// What went wrong as the chat was changed, in sentences.
+    pub(crate) trouble: Vec<String>,
+}
+
+/// How the person left the chat.
+#[derive(Debug)]
+pub(crate) enum Left {
+    /// It is over.
+    Over,
+    /// They did not: a signal ended the program, or the terminal is gone.
+    /// Nothing can be printed.
+    CutOff,
+    /// The conversation went back, and the chat goes on as another one under
+    /// the same name. Open that again.
+    WentBack {
+        went: Box<WentBack>,
+        /// What the chat had chosen for itself.
+        settings: Arc<ConversationSettings>,
+    },
+    /// They changed to another chat, which is open and stays claimed.
+    ForAnother {
+        chat: Box<OpenedChat>,
+        /// Where it goes that is new to it, which they agreed to.
+        place: Option<NewPlace>,
+        /// What of the one they left was not saved, as a sentence.
+        lost: Option<String>,
+    },
 }
 
 /// Where `/case` keeps cases, and how.
@@ -240,6 +207,12 @@ impl SettingsDesk {
     pub(crate) fn with_providers_of(mut self, ai: crate::facade::ActonAI) -> Self {
         self.ai = Some(ai);
         self
+    }
+
+    /// The provider the chat is on, where the settings answer.
+    async fn provider(&self) -> Option<String> {
+        let sheet = self.keeper.ask(Look).await.ok()?;
+        Some(sheet.entry(Id::Provider)?.shown.clone())
     }
 }
 
@@ -355,186 +328,67 @@ pub fn pinned() -> bool {
 ///
 /// Returns any error raised while streaming an LLM response or while driving
 /// the reedline read-loop.
-pub async fn run(
+pub(crate) async fn run(
     conv: &Conversation,
     ai: &ActonAI,
-    options: RunOptions<'_>,
-) -> Result<(), ActonAIError> {
+    options: RunOptions,
+) -> Result<Left, ActonAIError> {
     // A terminal gets the input box pinned at its bottom. Anything else,
     // and a terminal that cannot move its cursor, gets the line prompt.
     if live::usable() {
         return live::run(conv, ai, options).await;
     }
     let RunOptions {
+        open,
         typed,
-        persist,
         render_markdown,
-        approvals,
         facts: _,
         settings,
         agents,
-        // The line prompt has nowhere to show a receipt, and records
-        // nothing it could not show.
+        // The line prompt has nowhere to show a receipt.
         records: _,
-        changes,
         cases: _,
-        memory,
+        // The session tells the model of changes, and the turn the person.
+        memory: _,
         // It cannot tell when the person leaves.
         notify: _,
         last,
+        // It has no `/back`.
+        went_back: _,
+        others,
+        trouble,
     } = options;
 
-    let theme = Theme::resolve();
-    // Chat-UI actor.
-    //
-    // Receives:
-    //   * `TurnBegan` / `TurnOver` from the loop below, around each turn.
-    //   * `StreamToken` (sent directly by the conversation's send_streaming
-    //     path) — writes the token to stdout and dismisses the spinner on
-    //     first arrival.
-    //   * `LLMStreamStart`, `LLMStreamToolCall`, `LLMStreamToolResult` and
-    //     `PlanUpdated` (broadcast) — the inline lines that show what ran.
-    //   * `Question` from the approval desk — asks on the terminal and
-    //     replies with the answer.
-    let mut actor_runtime = ai.runtime().clone();
-    let mut token_actor = actor_runtime.new_actor::<ChatUiActor>();
-
-    token_actor.mutate_on_sync::<TurnBegan>(|actor, _ctx| {
-        actor.model.muted = false;
-        actor.model.label_printed = false;
-        actor.model.answer.end();
-        // In streaming mode the first token dismisses it; in render mode it
-        // stays up until the turn is over.
-        actor.model.spinner = Some(spinner::build("thinking…"));
-    });
-
-    token_actor.mutate_on::<TurnOver>(|actor, ctx| {
-        if ctx.message().canceled {
-            actor.model.muted = true;
-        }
-        // Empty responses (errors, tools-only turns, canceled) may not emit
-        // a `StreamToken`, so the spinner can still be up.
-        actor.model.clear_spinner();
-        let answer_shown = actor.model.label_printed;
-        let reply = ctx.reply_envelope();
-        Reply::pending(async move { reply.send(Settled { answer_shown }).await })
-    });
-
-    let label_for_actor = theme.assistant_label.clone();
-    token_actor.mutate_on_sync::<StreamToken>(move |actor, ctx| {
-        if actor.model.muted {
-            return;
-        }
-        actor.model.clear_spinner();
-        // Print the "Assistant:" label once per turn, right before the first
-        // token. Deferring the label keeps the spinner on a clean line and
-        // avoids an orphan label when a turn ends without any tokens.
-        if !actor.model.label_printed {
-            actor.model.label_printed = true;
-            print!("{label_for_actor}");
-        }
-        // A model's bytes do not reach the terminal as they are: an
-        // instruction among them could clear the window or rename it.
-        let text = actor.model.answer.take(&ctx.message().text);
-        print!("{text}");
-        std::io::stdout().flush().ok();
-    });
-
-    let theme_for_tool = theme.clone();
-    token_actor.mutate_on_sync::<LLMStreamToolCall>(move |actor, ctx| {
-        if actor.model.muted {
-            return;
-        }
-        // Stop the spinner (tools fire after initial tokens may have streamed
-        // or, for tools-first turns, before any tokens) so the inline line
-        // isn't overlapped by the spinner animation.
-        actor.model.clear_spinner();
-        tool_render::render_tool_call(&ctx.message().tool_call, &theme_for_tool);
-    });
-
-    // The model's plan, rendered as a checklist whenever it publishes one.
-    // Same shape as the tool-call handler above: stop the spinner so the
-    // block lands on a clean line, and stay silent on a cancelled turn.
-    let theme_for_plan = theme.clone();
-    token_actor.mutate_on_sync::<PlanUpdated>(move |actor, ctx| {
-        if actor.model.muted {
-            return;
-        }
-        actor.model.clear_spinner();
-        tool_render::render_plan(&ctx.message().plan, &theme_for_plan);
-    });
-
-    let theme_for_result = theme.clone();
-    token_actor.mutate_on_sync::<LLMStreamToolResult>(move |actor, ctx| {
-        if actor.model.muted {
-            return;
-        }
-        let msg = ctx.message();
-        tool_render::render_tool_result(
-            &msg.tool_name,
-            msg.success,
-            &msg.summary,
-            &theme_for_result,
-        );
-        if let Some(hint) = screen::search_setup_hint(msg) {
-            tool_render::render_search_hint(&hint, &theme_for_result);
-        }
-    });
-
-    // On each new round AFTER the first of a turn, emit a blank line so
-    // the model's follow-up response is visually separated from the
-    // preceding tool result. We key on `label_printed` — it is set when the
-    // token handler emits the turn's "Assistant:" label, so a subsequent
-    // `LLMStreamStart` means we're already mid-turn and need a round
-    // separator.
-    token_actor.mutate_on_sync::<LLMStreamStart>(|actor, _ctx| {
-        if actor.model.muted {
-            return;
-        }
-        if actor.model.label_printed {
-            println!();
-            std::io::stdout().flush().ok();
-        }
-    });
-
-    // A tool call is waiting for a yes. The screen holds its mailbox while
-    // the question is up, so nothing else draws until the person answers or
-    // the call is abandoned.
-    token_actor.mutate_on::<Question>(|actor, ctx| {
-        actor.model.clear_spinner();
-        let Question {
-            ticket,
-            invocation,
-            leash,
-        } = ctx.message().clone();
-        let reply = ctx.reply_envelope();
-        Reply::pending(async move {
-            let (answer, words) = question::ask(&invocation, leash).await;
-            let mut answered = Answered::new(ticket, answer);
-            answered.words = words;
-            reply.send(answered).await;
-        })
-    });
-
-    // Subscribe to broadcast events BEFORE starting. `StreamToken` is sent
-    // point-to-point via the handle returned below, so it doesn't need a
-    // broadcast subscription.
-    token_actor.handle().subscribe::<LLMStreamStart>().await;
-    token_actor.handle().subscribe::<LLMStreamToolCall>().await;
-    token_actor
-        .handle()
-        .subscribe::<LLMStreamToolResult>()
-        .await;
-    token_actor.handle().subscribe::<PlanUpdated>().await;
-
-    let token_handle = token_actor.start().await;
-    if let Some(approvals) = &approvals {
-        approvals.staff(&token_handle).await;
+    let sessions = Sessions::start(ai).await;
+    let session = open.ask(&sessions).await;
+    let session = session.map_err(|error| ActonAIError::prompt_failed(error.to_string()))?;
+    // The questions of the chat's calls come here, for as long as this is
+    // held.
+    let presence = session.attend().await;
+    if let Some(desk) = &settings {
+        let chat = session.clone();
+        desk.keeper.send(AttachChat { chat }).await;
     }
+
+    let theme = Theme::resolve();
+    let mut runtime = ai.runtime().clone();
+    // A signal ends the chat also while it waits for the person or the model.
+    let signal = chat_is_ended().boxed().shared();
+    let ends = signal.clone();
+    let turns = Turns::start(
+        &mut runtime,
+        &session,
+        &theme,
+        render_markdown,
+        &agents,
+        ends,
+    )
+    .await;
 
     let (typed, earlier) = typed.unzip();
     let earlier = earlier.unwrap_or_default();
-    let mut editor = editor::build(earlier);
+    let skills = Skills::of(ai);
+    let mut editor = editor::build(earlier, skills.clone());
     let left_prompt = DefaultPrompt::new(
         DefaultPromptSegment::Basic(theme.user_prompt_label.clone()),
         DefaultPromptSegment::Empty,
@@ -543,15 +397,24 @@ pub async fn run(
     if let Some(last) = &last {
         print_last(last, &theme);
     }
+    for why in trouble {
+        println!("{}{why}{}", theme.warn_open, theme.dim_close);
+    }
+    let mut others = LineChats::start(&mut runtime, others).await;
+
+    let clipboard = Clipboard::start(&mut runtime).await;
+    // The copied pictures that go with the next message.
+    let mut copied: Vec<Image> = Vec::new();
 
     // Asked before anything is written, so that the first message goes out
     // with what the person decided.
-    settle_files(&agents, &theme).await;
+    unless(signal.clone(), turns.settle_files()).await;
 
-    let mut last_user_message: Option<String> = None;
-    let mut saved = saved_so_far(conv, &persist);
     // A change to a setting that waits for the person to type its word.
     let mut awaiting_word: Option<Pending> = None;
+    // The chat was to move to another model and did not. What the person
+    // had typed before they could read so is not sent to the old one.
+    let mut stayed = false;
 
     let result = loop {
         // reedline's `read_line` is blocking — move it to a dedicated thread
@@ -559,13 +422,21 @@ pub async fn run(
         // history state persists across turns.
         let prompt = left_prompt.clone();
         let read = tokio::task::spawn_blocking(move || {
+            let typed_ahead = stayed && crossterm::event::poll(Duration::ZERO).unwrap_or(false);
             let sig = editor.read_line(&prompt);
-            (editor, sig)
-        })
-        .await;
+            (editor, sig, typed_ahead)
+        });
+        let Some(read) = unless(signal.clone(), read).await else {
+            // The editor still reads, so it does not put this back.
+            let _ = crossterm::terminal::disable_raw_mode();
+            break Ok(());
+        };
 
         let (returned, sig) = match read {
-            Ok(pair) => pair,
+            Ok((editor, sig, typed_ahead)) => {
+                stayed = typed_ahead;
+                (editor, sig)
+            }
             Err(join_err) => {
                 break Err(ActonAIError::prompt_failed(format!(
                     "reedline read thread panicked: {join_err}"
@@ -603,25 +474,25 @@ pub async fn run(
         // included, leaves the setting as it was.
         if let Some(pending) = awaiting_word.take() {
             if let Some(desk) = &settings {
-                confirm_at_the_prompt(desk, &pending, trimmed).await;
+                let still = confirm_at_the_prompt(desk, &pending, trimmed).await;
+                stayed = still || (stayed && !pending.moves);
             }
             continue;
         }
-        if trimmed.is_empty() {
+        // The same goes for the question where another chat goes.
+        if others.asks() {
+            if others.answered(trimmed).await == Next::Exit {
+                break Ok(());
+            }
             continue;
         }
-        if let Some(typed) = &typed {
+        // Copied pictures can go without a word.
+        if trimmed.is_empty() && copied.is_empty() {
+            continue;
+        }
+        if let Some(typed) = typed.as_ref().filter(|_| !trimmed.is_empty()) {
             typed.keep(trimmed).await;
         }
-
-        let turn_ctx = TurnContext {
-            conv,
-            token_handle: &token_handle,
-            theme: &theme,
-            render_markdown,
-            memory: memory.as_ref(),
-            changes: changes.as_ref(),
-        };
 
         // Running a command of the person's own needs the screen that
         // shows it as it runs. Sent on as a message, it would only confuse.
@@ -635,40 +506,171 @@ pub async fn run(
             continue;
         }
 
-        match slash::parse(trimmed) {
+        // One may have been added or changed since the last look.
+        if trimmed.starts_with('/') {
+            skills.look().await;
+        }
+        let waits = skills.waits(trimmed);
+        let action = slash::parse(trimmed);
+        let asks = waits.is_some()
+            || skills.started(trimmed).is_some()
+            || matches!(
+                action,
+                slash::SlashAction::NotSlash
+                    | slash::SlashAction::Retry
+                    | slash::SlashAction::Go(_)
+            )
+            || matches!(action, slash::SlashAction::Plan(message) if !message.is_empty());
+        // A skill of the project is read by the person before the model.
+        if let Some((shown, question)) = waits.filter(|_| !stayed) {
+            let called = question.called.clone();
+            let said = question::ask_about_file(question).await;
+            let note = skills.answered(shown, said).await;
+            if note.is_some() || said != agents_md::Said::Use {
+                let why = note.unwrap_or_else(|| format!("{called} is not used"));
+                println!("{}(not sent: {why}){}", theme.dim_open, theme.dim_close);
+                continue;
+            }
+        }
+        let started = skills.started(trimmed);
+        match action {
+            // Typed before the person could read that the chat did not move.
+            _ if stayed && asks => {
+                let on = match &settings {
+                    Some(desk) => desk.provider().await,
+                    None => None,
+                };
+                println!(
+                    "{}(not sent, the chat is on {} · ↑ and Enter send it){}",
+                    theme.dim_open,
+                    on.as_deref().unwrap_or("the model it was on"),
+                    theme.dim_close
+                );
+            }
             slash::SlashAction::NotSlash => {
-                last_user_message = Some(trimmed.to_string());
-                let sent = Sent::new(trimmed);
-                let saved = &mut saved;
-                match take_turn(&turn_ctx, &sent, &persist, saved, &agents).await {
-                    Ok(Next::Prompt) => {}
-                    Ok(Next::Exit) => break Ok(()),
-                    Err(error) => break Err(error),
+                let asked = Question::new(trimmed).with_images(std::mem::take(&mut copied));
+                if turns.take(Ask::New(asked)).await == Next::Exit {
+                    break Ok(());
                 }
             }
-            slash::SlashAction::Help => println!("{}", slash::HELP_TEXT),
-            slash::SlashAction::Clear => {
-                clear(conv, memory.as_ref()).await;
-                last_user_message = None;
-                // The DB still has historical rows; truncating would be a
-                // destructive surprise. New messages simply start fresh.
-                saved = saved.cleared();
-                println!("{}(history cleared){}", theme.dim_open, theme.dim_close);
+            slash::SlashAction::Help => {
+                println!("{}", slash::HELP_TEXT);
+                for line in skills.help() {
+                    println!("{}", line.text().strip_prefix("  ").unwrap_or_default());
+                }
             }
-            slash::SlashAction::History => print_history(&conv.history(), &theme),
+            slash::SlashAction::Clear => {
+                // The database still has the earlier rows; truncating would be
+                // a destructive surprise. New messages simply start afresh.
+                let cleared = match session.running().await {
+                    Some(chat) => chat.ask(Clear).await.is_ok_and(|cleared| cleared.done),
+                    None => false,
+                };
+                let said = if cleared {
+                    "(history cleared)"
+                } else {
+                    "(the chat could not start again; it goes on as it was)"
+                };
+                println!("{}{said}{}", theme.dim_open, theme.dim_close);
+            }
+            slash::SlashAction::History => {
+                let mut messages = conv.history();
+                let unfinished = Unfinished::of(&session.view().rows, &messages);
+                messages.extend(
+                    unfinished
+                        .and_then(|unfinished| unfinished.wrote)
+                        .map(Message::assistant),
+                );
+                print_history(&messages, &theme);
+            }
             action @ (slash::SlashAction::Settings(_) | slash::SlashAction::Model(_)) => {
                 let arguments = slash::settings_arguments(&action);
-                awaiting_word = match &settings {
-                    Some(desk) => settings_at_the_prompt(desk, &arguments).await,
+                (awaiting_word, stayed) = match &settings {
+                    Some(desk) => settings_at_the_prompt(desk, &arguments, stayed).await,
                     None => {
                         println!("(this chat has no settings to show)");
-                        None
+                        (None, stayed)
                     }
                 };
+            }
+            slash::SlashAction::Plan(message) => {
+                let on = session.view().guard == Guard::PlanFirst;
+                let guard = if on && message.is_empty() {
+                    Guard::Nothing
+                } else {
+                    Guard::PlanFirst
+                };
+                if !turns.guard(guard).await {
+                    continue;
+                }
+                if !message.is_empty() {
+                    let asked = Question::new(message).with_images(std::mem::take(&mut copied));
+                    if turns.take(Ask::New(asked)).await == Next::Exit {
+                        break Ok(());
+                    }
+                } else if on {
+                    println!("(no plan first any more)");
+                } else {
+                    println!("(a plan first: nothing changes until /go, or your yes to the plan)");
+                }
+            }
+            slash::SlashAction::Go(how) => {
+                let guard = match how {
+                    "" => Guard::Nothing,
+                    "ask" => Guard::EachChange,
+                    _ => {
+                        println!("{}", slash::GO_USAGE);
+                        continue;
+                    }
+                };
+                let view = session.view();
+                if view.guard != Guard::PlanFirst {
+                    println!("({NO_PLAN})");
+                } else if !view.plan_in_answer() {
+                    println!("({NO_PLAN_YET})");
+                } else if turns.guard(guard).await {
+                    let asked = Question::new(GO_AHEAD).with_images(std::mem::take(&mut copied));
+                    if turns.take(Ask::New(asked)).await == Next::Exit {
+                        break Ok(());
+                    }
+                }
+            }
+            slash::SlashAction::Paste("") => {
+                let read = clipboard.ask_with_timeout(ReadCopied, ANSWERS).await;
+                match read.map_or(Err(NoPicture::TookTooLong), |CopiedRead(found)| found) {
+                    Ok(picture) => {
+                        let said = picture.line().text();
+                        println!(
+                            "{}{said} · goes with your next message{}",
+                            theme.dim_open, theme.dim_close
+                        );
+                        copied.push(picture.image);
+                    }
+                    Err(why) => println!("({})", why.said().trim_end_matches('.')),
+                }
+            }
+            slash::SlashAction::Paste("none") => {
+                copied.clear();
+                println!("(no picture goes with your next message)");
+            }
+            slash::SlashAction::Paste(_) => println!("{}", slash::PASTE_USAGE),
+            slash::SlashAction::Sessions("") => others.list().await,
+            action @ (slash::SlashAction::Sessions(_) | slash::SlashAction::New) => {
+                let which = match action {
+                    slash::SlashAction::Sessions(name) => Another::Named(name.to_string()),
+                    _ => Another::New,
+                };
+                if others.open(which).await == Next::Exit {
+                    break Ok(());
+                }
             }
             slash::SlashAction::Receipt => println!(
                 "A turn's receipt is shown on the chat screen with the input box, which this \
                  terminal does not have."
+            ),
+            slash::SlashAction::Back => println!(
+                "Going back to an earlier message is done from the chat screen with the input \
+                 box, which this terminal does not have."
             ),
             slash::SlashAction::Case(_) => println!(
                 "A turn is kept as a case from the chat screen with the input box, which this \
@@ -689,24 +691,28 @@ pub async fn run(
                  chatgpt` do the same from the shell.",
                 program = crate::cli::program_name()
             ),
-            slash::SlashAction::Agents => ask_about_files_again(&agents).await,
+            slash::SlashAction::Agents => line::ask_about_files_again(&agents, &skills).await,
             slash::SlashAction::TakesNothing(usage) => println!("{usage}"),
             slash::SlashAction::Exit => break Ok(()),
-            slash::SlashAction::Retry => match last_user_message.clone() {
-                Some(prev) => {
-                    let sent = Sent::again(conv, &prev, &saved);
-                    let saved = &mut saved;
-                    match take_turn(&turn_ctx, &sent, &persist, saved, &agents).await {
-                        Ok(Next::Prompt) => {}
-                        Ok(Next::Exit) => break Ok(()),
-                        Err(error) => break Err(error),
-                    }
+            slash::SlashAction::Retry if session.view().retry().is_none() => println!(
+                "{}(no previous message to retry){}",
+                theme.dim_open, theme.dim_close
+            ),
+            slash::SlashAction::Retry => {
+                if turns.take(Ask::Again).await == Next::Exit {
+                    break Ok(());
                 }
-                None => println!(
-                    "{}(no previous message to retry){}",
-                    theme.dim_open, theme.dim_close
-                ),
-            },
+            }
+            slash::SlashAction::Unknown(_) if started.is_some() => {
+                if let Some(caution) = skills.caution(trimmed) {
+                    println!("{}{caution}{}", theme.dim_open, theme.dim_close);
+                }
+                let mut asked = Question::new(trimmed).with_images(std::mem::take(&mut copied));
+                asked.skill = started.map(Arc::new);
+                if turns.take(Ask::New(asked)).await == Next::Exit {
+                    break Ok(());
+                }
+            }
             slash::SlashAction::Unknown(name) => {
                 println!(
                     "{warn}unknown command: {name}{reset}. Type /help for a list.",
@@ -717,19 +723,82 @@ pub async fn run(
         }
     };
 
-    let _ = token_handle.stop().await;
+    let is_cut_off = signal.now_or_never().is_some();
+    turns.stop().await;
+    let _ = clipboard.stop().await;
     if let Some(typed) = typed {
         typed.stop().await;
     }
-    result
+    let last = if is_cut_off {
+        session.cut_off(CHAT_SAVES_WITHIN).await
+    } else {
+        session.close(CLOSE_LIMIT).await
+    };
+    drop(presence);
+    if is_cut_off {
+        return Ok(was_cut_off(others.handle(), &last).await);
+    }
+    result?;
+    left(others.handle(), &last).await
+}
+
+/// What `work` comes to, or `None` when `signal` comes first.
+async fn unless<T>(signal: impl Future<Output = ()>, work: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = signal => None,
+        done = work => Some(done),
+    }
+}
+
+/// The end of a chat that a signal or a lost terminal ended and that closed
+/// as `last`. Stops `others`.
+///
+/// Nothing is printed, because there may be no terminal to print on. What
+/// was not saved is in the log.
+async fn was_cut_off(others: &ActorHandle, last: &View) -> Left {
+    let _ = others.stop().await;
+    if let Some(why) = not_saved(last) {
+        tracing::error!(%why, "the chat was cut off");
+    }
+    Left::CutOff
+}
+
+/// How the chat was left that closed as `last`: for the one that `others`
+/// has open, when the person agreed to that, and otherwise for good. Stops
+/// `others`.
+///
+/// # Errors
+///
+/// When something of the chat was not saved and no other chat is there to
+/// say so in.
+async fn left(others: &ActorHandle, last: &View) -> Result<Left, ActonAIError> {
+    let taken = others.ask(TakeAnother).await;
+    let _ = others.stop().await;
+    let lost = not_saved(last);
+    match (taken.ok().and_then(|taken| taken.chat), lost) {
+        (Some((chat, place)), lost) => Ok(Left::ForAnother {
+            chat: Box::new(chat),
+            place,
+            lost,
+        }),
+        (None, Some(why)) => Err(ActonAIError::prompt_failed(why)),
+        (None, None) => Ok(Left::Over),
+    }
 }
 
 /// `/settings` at the line prompt, where there is no panel: the list, one
-/// setting, or a change. Returns a change that now waits for its word.
+/// setting, or a change. Returns a change that now waits for its word, and
+/// whether the chat is still on a model the person wanted to leave, which
+/// it was before this if `stayed`.
 ///
 /// The loop is outside the actors, so it asks the keeper and waits for
 /// the answer.
-async fn settings_at_the_prompt(desk: &SettingsDesk, arguments: &str) -> Option<Pending> {
+async fn settings_at_the_prompt(
+    desk: &SettingsDesk,
+    arguments: &str,
+    stayed: bool,
+) -> (Option<Pending>, bool) {
     let print = |lines: Vec<text::Line>| {
         for line in lines {
             println!("{}", line.text());
@@ -739,7 +808,7 @@ async fn settings_at_the_prompt(desk: &SettingsDesk, arguments: &str) -> Option<
         settings_view::Ask::Look { open } => {
             let Ok(sheet) = desk.keeper.ask(Look).await else {
                 println!("(the settings did not answer)");
-                return None;
+                return (None, stayed);
             };
             match open.as_deref().map(|named| (named, sheet.find(named))) {
                 None => {
@@ -760,7 +829,7 @@ async fn settings_at_the_prompt(desk: &SettingsDesk, arguments: &str) -> Option<
                     sheet.words().join(", ")
                 ))),
             }
-            None
+            (None, stayed)
         }
         settings_view::Ask::Change(change) => match desk.keeper.ask(change).await {
             Ok(Outcome::Pending(pending)) => {
@@ -769,22 +838,23 @@ async fn settings_at_the_prompt(desk: &SettingsDesk, arguments: &str) -> Option<
                     "\n  Type {} and press Enter to confirm. Anything else leaves it as it is.",
                     pending.word.as_str()
                 );
-                Some(pending)
+                (Some(pending), stayed)
             }
             Ok(outcome) => {
                 print(settings_view::outcome_lines(&outcome));
-                None
+                let moved = matches!(&outcome, Outcome::Changed(changed) if changed.moves);
+                (None, outcome.stayed() || (stayed && !moved))
             }
             Err(_) => {
                 println!("(the settings did not answer)");
-                None
+                (None, true)
             }
         },
         // The command never asks for these: they follow a pending change,
         // or a panel that is open.
         settings_view::Ask::Confirm(_)
         | settings_view::Ask::Withdraw(_)
-        | settings_view::Ask::Models => None,
+        | settings_view::Ask::Models => (None, stayed),
     }
 }
 
@@ -810,431 +880,63 @@ async fn models_at_the_prompt(ai: &crate::facade::ActonAI, print: impl Fn(Vec<te
 }
 
 /// Carries out a change that waited for its word, when `typed` is that
-/// word, and drops it otherwise.
-async fn confirm_at_the_prompt(desk: &SettingsDesk, pending: &Pending, typed: &str) {
-    let lines = if typed == pending.word.as_str() {
-        let ticket = pending.ticket.clone();
+/// word, and drops it otherwise. Returns whether the chat is still on a
+/// model the person wanted to leave.
+async fn confirm_at_the_prompt(desk: &SettingsDesk, pending: &Pending, typed: &str) -> bool {
+    let ticket = pending.ticket.clone();
+    let (lines, stayed) = if typed == pending.word.as_str() {
         match desk.keeper.ask(Confirm { ticket }).await {
-            Ok(outcome) => settings_view::outcome_lines(&outcome),
-            Err(_) => settings_view::refused_lines("The settings did not answer."),
+            Ok(outcome) => (settings_view::outcome_lines(&outcome), outcome.stayed()),
+            Err(_) => (
+                settings_view::refused_lines("The settings did not answer."),
+                pending.moves,
+            ),
         }
     } else {
-        let ticket = pending.ticket.clone();
         desk.keeper.send(Withdraw { ticket }).await;
-        settings_view::kept_lines(pending)
+        (settings_view::kept_lines(pending), pending.moves)
     };
     for line in lines {
         println!("{}", line.text());
     }
+    stayed
 }
 
-/// A message on its way to the model: new, or sent again with `/retry`
-/// after its turn failed or was stopped.
-#[derive(Debug, Clone)]
-pub(crate) struct Sent<'a> {
-    pub(crate) text: &'a str,
-    /// The message as it is sent: the text, and any pictures it names.
-    pub(crate) content: Content,
-    /// Whether the message is already at the end of the conversation,
-    /// saved and unanswered. It is then answered where it stands, and
-    /// neither the conversation nor the database gets it a second time.
-    kept: bool,
-}
-
-impl<'a> Sent<'a> {
-    /// A message the person has just entered.
-    pub(crate) fn new(text: &'a str) -> Self {
-        Self {
-            text,
-            content: text.into(),
-            kept: false,
-        }
+/// What is not in the store of a chat that has closed, and why. `None` when
+/// all of it is.
+fn not_saved(view: &View) -> Option<String> {
+    let why = view.unsaved.why.as_deref();
+    if view.unsaved.rows.is_empty() {
+        return None;
     }
-
-    /// `text` sent again. `saved` is how much of the conversation has been
-    /// saved: a message that is its last, and saved, is not added again.
-    pub(crate) fn again(conv: &Conversation, text: &'a str, saved: &Saved) -> Self {
-        let history = conv.history();
-        // With the pictures it was sent with, whatever has become of their
-        // files.
-        let asked = history
-            .iter()
-            .rfind(|message| message.role == MessageRole::User && message.text() == text)
-            .cloned()
-            .unwrap_or_else(|| Message::user(text));
-        let kept = saved.awaits_answer(&history, &conv.added_while_it_worked(), &asked);
-        Self {
-            text,
-            content: if kept { asked.content } else { text.into() },
-            kept,
-        }
-    }
-
-    /// How the conversation is asked to take the message.
-    pub(crate) fn options(&self) -> TurnOptions {
-        if self.kept {
-            TurnOptions::new().again()
-        } else {
-            TurnOptions::new()
-        }
-    }
-
-    /// What the turn leaves to save, with the summaries it made.
-    pub(crate) fn turn<'r>(&self, records: &'r [crate::memory::CompactionRecord]) -> Turn<'r> {
-        Turn {
-            records,
-            attempt: if self.kept {
-                Attempt::Again
-            } else {
-                Attempt::First
-            },
-        }
-    }
-}
-
-/// What a turn leaves to save.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Turn<'a> {
-    /// The summaries the turn made.
-    records: &'a [crate::memory::CompactionRecord],
-    /// Whether its message is saved already.
-    attempt: Attempt,
-}
-
-impl Turn<'_> {
-    /// What was added to the conversation outside a turn of the model's,
-    /// such as the note about a command the person ran.
-    pub(crate) fn added() -> Self {
-        Self {
-            records: &[],
-            attempt: Attempt::First,
-        }
-    }
-}
-
-/// Empties the conversation. The model then knows its system prompt and
-/// nothing else, so what it heard of memory since is news to it again.
-pub(crate) async fn clear(conv: &Conversation, memory: Option<&ActorHandle>) {
-    conv.clear().await;
-    if let Some(memory) = memory {
-        memory.send(ConversationCleared).await;
-    }
-}
-
-/// Tells the model what changed in the project's memory since it last
-/// heard, ahead of a message about to be sent, and gives the line that says
-/// so to the person.
-///
-/// The model gets it as a note of its own, saved with the session like any
-/// message and marked as something the person did not say. A message sent
-/// again where it stands is the last thing in the conversation, so nothing
-/// is put after it; the news waits for the next one.
-async fn tell_memory_news(
-    conv: &Conversation,
-    memory: Option<&ActorHandle>,
-    sent: &Sent<'_>,
-    persist: &Option<PersistCtx<'_>>,
-    saved: &mut Saved,
-) -> Result<Option<String>, ActonAIError> {
-    let Some(memory) = memory.filter(|_| !sent.kept) else {
-        return Ok(None);
-    };
-    let found = match memory.ask_with_timeout(NewsForTurn, MEMORY_REPLY).await {
-        Ok(found) => found.result.map_err(|error| error.to_string()),
-        Err(error) => Err(error.to_string()),
-    };
-    match found {
-        Ok(None) => Ok(None),
-        Ok(Some(news)) => {
-            let said = crate::cli::project_memory::news(&news);
-            conv.note(news.text.clone()).await;
-            conv.sync().await?;
-            memory.send(NewsTold { news }).await;
-            flush_new_messages(conv, persist, saved, Turn::added()).await?;
-            Ok(Some(said))
-        }
-        // The message goes out without the news, which is asked for again
-        // with the next one.
-        Err(error) => Ok(Some(format!(
-            "Memory could not be checked for changes: {error}"
-        ))),
-    }
-}
-
-/// Asks about each instruction file that waits for the person's word.
-async fn settle_files(agents: &Option<AgentsDesk>, theme: &Theme) {
-    let Some(desk) = agents else { return };
-    while let Some((shown, file)) = desk.next().await {
-        let said = question::ask_about_file(file).await;
-        if let Some(note) = desk.answered(shown, said).await {
-            println!("{}{note}{}", theme.dim_open, theme.dim_close);
-        }
-    }
-}
-
-/// `/agents` at the line prompt: asks about the project's files again,
-/// those the person has answered about included.
-async fn ask_about_files_again(agents: &Option<AgentsDesk>) {
-    let Some(desk) = agents else {
-        println!("{}", agents_md::NOT_USED);
-        return;
-    };
-    let files = match desk.all().await {
-        Ok(files) => files,
-        Err(why) => {
-            println!("{why}");
-            return;
-        }
-    };
-    if files.is_empty() {
-        println!("{}", agents_md::NO_FILES);
-    }
-    for (shown, file) in files {
-        let said = question::ask_about_file(file).await;
-        if let Some(note) = desk.answered(shown, said).await {
-            println!("{note}");
-        }
-    }
-}
-
-/// Where the loop goes after a turn.
-enum Next {
-    /// Back to the prompt for the next message.
-    Prompt,
-    /// The model ended the conversation.
-    Exit,
-}
-
-/// Runs one turn and saves what it added to the conversation.
-///
-/// A turn the model or its provider failed is reported and the chat goes on:
-/// the person is still at the terminal, and a server that was down may be
-/// back for the next message. Only a failure to save ends the chat, because
-/// carrying on would lose what is said from here.
-async fn take_turn(
-    ctx: &TurnContext<'_>,
-    sent: &Sent<'_>,
-    persist: &Option<PersistCtx<'_>>,
-    saved: &mut Saved,
-    agents: &Option<AgentsDesk>,
-) -> Result<Next, ActonAIError> {
-    settle_files(agents, ctx.theme).await;
-    let files = match agents {
-        Some(desk) => {
-            let (files, said) = desk.give(ctx.conv).await;
-            for line in said {
-                println!("{}{line}{}", ctx.theme.dim_open, ctx.theme.dim_close);
+    let mut asked = None;
+    let mut lost = Vec::new();
+    for row in view.rows.iter() {
+        let unsaved = view.unsaved.rows.contains(&row.id);
+        match &row.what {
+            What::Question(question) => asked = Some(&question.text),
+            What::Answer(_) if unsaved => {
+                let to = asked.map(|text| first_words(text)).unwrap_or_default();
+                lost.push(format!("\"{to}\" and its answer"));
             }
-            files
+            What::Command(ran) if unsaved => {
+                lost.push(format!("the command `{}`", first_words(&ran.command)));
+            }
+            _ => {}
         }
-        None => Vec::new(),
-    };
-    if let Some(said) = tell_memory_news(ctx.conv, ctx.memory, sent, persist, saved).await? {
-        println!("{}{said}{}", ctx.theme.dim_open, ctx.theme.dim_close);
     }
-    let outcome = match send_turn(ctx, sent, files).await {
-        Ok(outcome) => outcome,
-        Err(failure) => {
-            // The message, and any tool calls that finished before the
-            // failure, are part of the session.
-            flush_new_messages(ctx.conv, persist, saved, sent.turn(&[])).await?;
-            report_failed_turn(failure, ctx.theme);
-            return Ok(Next::Prompt);
-        }
-    };
-    let records: &[crate::memory::CompactionRecord] = match &outcome {
-        TurnOutcome::Completed(records) => records,
-        _ => &[],
-    };
-    flush_new_messages(ctx.conv, persist, saved, sent.turn(records)).await?;
-    if matches!(outcome, TurnOutcome::Completed(_)) && ctx.conv.should_exit() {
-        return Ok(Next::Exit);
-    }
-    Ok(Next::Prompt)
-}
-
-/// Says why a turn failed, in the words the same failure gets when it ends
-/// a one-shot run, and how to send the message again.
-fn report_failed_turn(failure: ActonAIError, theme: &Theme) {
-    let failure = crate::cli::error::CliError::from(failure);
-    let writer = crate::cli::output::OutputWriter::new(crate::cli::output::OutputMode::Plain);
-    let _ = writer.error_with_hint(&failure.to_string(), failure.hint().as_deref());
-    eprintln!(
-        "{}(still in the chat; /retry sends your message again){}",
-        theme.dim_open, theme.dim_close
-    );
-}
-
-/// Outcome of a single chat turn, distinguishing normal completion from a
-/// user-initiated cancel.
-///
-/// A completed turn carries the compactions the prompt loop performed, so the
-/// REPL can persist each summary where it happened and the stored session
-/// records that — and what — the model was told it forgot.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum TurnOutcome {
-    Completed(Vec<crate::memory::CompactionRecord>),
-    Canceled,
-}
-
-/// Print the assistant prefix, show a spinner until the first token arrives,
-/// stream the response (racing against `Ctrl+C`), and close with a newline.
-///
-/// In `render_markdown` mode, tokens aren't displayed as they arrive — the
-/// spinner carries the waiting signal, and the full response is rendered
-/// through `termimad` when the stream ends.
-///
-/// Returns whether the turn completed normally or was canceled mid-stream.
-/// All per-turn state that `send_turn` needs. Bundled into one struct so the
-/// signature stays tidy as follow-up UX toggles land.
-struct TurnContext<'a> {
-    conv: &'a Conversation,
-    token_handle: &'a ActorHandle,
-    theme: &'a Theme,
-    render_markdown: bool,
-    /// Whom to ask what changed in the project's memory.
-    memory: Option<&'a ActorHandle>,
-    /// What keeps the files the turn changes.
-    changes: Option<&'a crate::cli::chat_changes::ChatChanges>,
-}
-
-async fn send_turn(
-    ctx: &TurnContext<'_>,
-    sent: &Sent<'_>,
-    files: Vec<crate::audit::ContextSource>,
-) -> Result<TurnOutcome, ActonAIError> {
-    // Reset the screen for this turn: the label is due again, a previous
-    // cancel no longer silences output, and the spinner goes up.
-    ctx.token_handle.send(TurnBegan).await;
-
-    // Race the stream against a SIGINT. Reedline releases raw-mode at the
-    // prompt, so Ctrl+C during streaming delivers a real SIGINT that
-    // `tokio::signal::ctrl_c()` resolves on.
-    //
-    // In render mode we use the non-streaming `send` path so tokens never
-    // reach the actor (nothing to display live). Tool-call events still
-    // broadcast and render inline via the existing subscriber.
-    let mut options = sent.options().context_sources(files);
-    if let Some(changes) = ctx.changes {
-        options = changes.keep(&TurnId::new(), options).await;
-    }
-    let outcome = if ctx.render_markdown {
-        tokio::select! {
-            res = ctx.conv.send_with(sent.content.clone(), options) => TurnSelectResult::Done(Box::new(res)),
-            _ = tokio::signal::ctrl_c() => TurnSelectResult::Canceled,
-        }
+    let why = why.unwrap_or("the chat closed before the store had answered");
+    let lost = if lost.is_empty() {
+        "the end of the chat".to_string()
     } else {
-        tokio::select! {
-            res = ctx.conv.send_with(sent.content.clone(), options.stream_to(ctx.token_handle)) => TurnSelectResult::Done(Box::new(res)),
-            _ = tokio::signal::ctrl_c() => TurnSelectResult::Canceled,
-        }
+        lost.join(", ")
     };
-
-    // Wait for the screen to settle before printing here: what the turn
-    // already sent it is drawn, and the spinner is down. A screen that has
-    // stopped has nothing left to draw either.
-    let canceled = matches!(outcome, TurnSelectResult::Canceled);
-    let settled = ctx.token_handle.ask(TurnOver { canceled }).await;
-
-    match outcome {
-        TurnSelectResult::Done(res) => {
-            let response = match *res {
-                Ok(response) => response,
-                Err(failure) => {
-                    // An answer cut short leaves the cursor at its end. The
-                    // report of the failure starts on a line of its own.
-                    if settled.is_ok_and(|settled| settled.answer_shown) {
-                        println!();
-                    }
-                    return Err(failure);
-                }
-            };
-            if ctx.render_markdown {
-                // Render header + markdown as one block. Same bold-magenta
-                // label as streaming mode keeps the UX recognisable.
-                print!("{}", ctx.theme.assistant_label);
-                std::io::stdout().flush().ok();
-                println!();
-                render::render_to_stdout(&ansi::plain(&response.text));
-            } else {
-                println!();
-            }
-            Ok(TurnOutcome::Completed(response.compactions))
-        }
-        TurnSelectResult::Canceled => {
-            eprintln!(
-                "\n{}^C canceled{}",
-                ctx.theme.warn_open,
-                if ctx.theme.colors_enabled {
-                    "\x1b[0m"
-                } else {
-                    ""
-                },
-            );
-            Ok(TurnOutcome::Canceled)
-        }
-    }
+    Some(format!("failed to save the turn: {why}. Not saved: {lost}"))
 }
 
-/// Intermediate enum used inside `send_turn` — kept private so the public
-/// surface only exposes the broader `TurnOutcome`.
-enum TurnSelectResult {
-    Done(Box<Result<crate::stream::CollectedResponse, ActonAIError>>),
-    Canceled,
-}
-
-/// Saves what a turn added to the conversation: the message that was sent,
-/// the summaries the turn made, and the answer when there is one. No-op
-/// when no persist context was supplied (e.g. tests driving the loop
-/// directly).
-///
-/// In that order, which is the order they happened in. Each summary is
-/// saved with the number of earlier messages it replaced, so the session
-/// reads back as the conversation held it: see
-/// [`persistence::load_conversation_history`]. The turn is one request to
-/// the store actor and one transaction there: it is saved whole or not at
-/// all.
-///
-/// What is new is [`Saved::added`]'s to say.
-async fn flush_new_messages(
-    conv: &Conversation,
-    persist: &Option<PersistCtx<'_>>,
-    saved: &mut Saved,
-    turn: Turn<'_>,
-) -> Result<(), ActonAIError> {
-    let Some(ctx) = persist.as_ref() else {
-        return Ok(());
-    };
-    // A turn the person stopped is over for them before the conversation
-    // has added the tool work it had done. Waiting our place in the
-    // conversation's line comes after that, so what is saved here is all
-    // the turn left, and the next turn starts counting behind it.
-    conv.sync().await?;
-    let added = saved.added(
-        &conv.history(),
-        &conv.added_while_it_worked(),
-        turn.attempt,
-        turn.records,
-    );
-    if added.is_empty() {
-        return Ok(());
-    }
-    let after = added.once_saved();
-    let secrets = match ctx.runtime {
-        Some(runtime) => runtime.secrets().await.and(ctx.secrets.to_vec()),
-        None => ctx.secrets.clone(),
-    };
-    crate::cli::chat_session::save_turn(
-        ctx.store,
-        ctx.session_name,
-        ctx.conversation_id,
-        added,
-        &secrets,
-    )
-    .await
-    .map_err(|e| ActonAIError::prompt_failed(format!("failed to save the turn: {e}")))?;
-    *saved = after;
-    Ok(())
+/// The start of what the person wrote, to know it by.
+fn first_words(text: &str) -> String {
+    text::truncate(text.trim().lines().next().unwrap_or_default(), 60)
 }
 
 /// Shows where a chat that is opened again stopped, a line to each.
@@ -1254,6 +956,18 @@ fn print_last(last: &LastExchange, theme: &Theme) {
     }
 }
 
+/// The model that `provider` serves, for the bottom row. The provider is
+/// named too when another one serves a model of that name.
+pub(crate) fn who_answers(ai: &ActonAI, provider: &str) -> Option<String> {
+    let model = ai.provider_model(provider)?;
+    let same = |one: &ProviderInfo| one.model == model && one.name != provider;
+    Some(if ai.providers().iter().any(same) {
+        format!("{model} from {provider}")
+    } else {
+        model
+    })
+}
+
 fn print_history(messages: &[Message], theme: &Theme) {
     if messages.is_empty() {
         println!("{}(no messages yet){}", theme.dim_open, theme.dim_close);
@@ -1265,7 +979,7 @@ fn print_history(messages: &[Message], theme: &Theme) {
             dim = theme.dim_open,
             reset = theme.dim_close,
             role = msg.role,
-            text = preview(&msg.content.to_transcript(), 400),
+            text = preview(live::typed_in(&msg.content.to_transcript()), 400),
         );
     }
 }
@@ -1283,31 +997,11 @@ fn preview(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::{ClientRequest, LLMClient, LLMClientResponse, LLMError, ProviderConfig};
-    use crate::memory::{
-        CompactionConfig, ContextWindow, ContextWindowConfig, CreateSession, InitMemoryStore,
-        LoadConversation, MemoryStore, PersistenceConfig, COMPACTION_NOTICE, COMPACTION_PROMPT,
-    };
-    use crate::messages::StopReason;
-
-    /// What the session holds, as a chat that opens it is given it.
-    async fn as_opened(
-        store: &ActorHandle,
-        conversation_id: &ConversationId,
-    ) -> Result<Vec<Message>, crate::memory::PersistenceError> {
-        let request = crate::memory::LoadConversationHistory {
-            conversation_id: conversation_id.clone(),
-        };
-        store.ask(request).await.expect("the store answers").result
-    }
-
-    /// `messages` as a session keeps them.
-    fn cleaned(messages: &[Message], secrets: &Secrets) -> Vec<Message> {
-        messages
-            .iter()
-            .map(|message| secrets.clean(message))
-            .collect()
-    }
+    use crate::clock::EventTime;
+    use crate::input::Goes;
+    use crate::session::row::{Question, RowId};
+    use crate::session::rules::{Event as InRules, Outcome as How, Rules};
+    use std::sync::Arc;
 
     #[test]
     fn the_status_row_does_not_say_it_asks_when_an_allowlist_replaced_asking() {
@@ -1332,592 +1026,6 @@ mod tests {
         }
     }
 
-    /// Answers every question in a line, and a summarization in another.
-    #[derive(Debug)]
-    struct Scripted;
-
-    #[async_trait::async_trait]
-    impl LLMClient for Scripted {
-        async fn send_request(
-            &self,
-            request: ClientRequest<'_>,
-        ) -> Result<LLMClientResponse, LLMError> {
-            let summarizing = request
-                .messages
-                .iter()
-                .any(|message| message.text().contains(COMPACTION_PROMPT));
-            let text = if summarizing {
-                "they talked".to_string()
-            } else {
-                format!("answer {}", "reply ".repeat(60))
-            };
-            Ok(LLMClientResponse::new(text, StopReason::EndTurn))
-        }
-
-        fn provider_name(&self) -> &'static str {
-            "scripted"
-        }
-    }
-
-    /// A store with one session in it, as `chat` has: the store actor owns
-    /// the database, and everything is asked of it.
-    async fn a_session(ai: &ActonAI) -> (ActorHandle, ConversationId) {
-        let store = MemoryStore::spawn_with_time_source(
-            &mut ai.runtime().clone(),
-            ai.time_source().clone(),
-        )
-        .await;
-        store
-            .ask(InitMemoryStore {
-                config: PersistenceConfig::in_memory(),
-            })
-            .await
-            .expect("the store answers")
-            .result
-            .expect("an in-memory database opens");
-        let conversation_id = store
-            .ask(CreateSession {
-                name: "main".to_string(),
-                agent_id: crate::types::AgentId::new(),
-                system_prompt: None,
-                metadata: None,
-                project: None,
-                conversation: None,
-            })
-            .await
-            .expect("the store answers")
-            .result
-            .expect("a session");
-        (store, conversation_id)
-    }
-
-    /// A key the run knows, which the tool below prints.
-    const PRINTED_KEY: &str = "sk-live-0123456789abcdef";
-
-    /// Asks for `peek` once for every message, answers once it has the
-    /// result, and summarizes when asked to.
-    #[derive(Debug)]
-    struct Reader;
-
-    #[async_trait::async_trait]
-    impl LLMClient for Reader {
-        async fn send_request(
-            &self,
-            request: ClientRequest<'_>,
-        ) -> Result<LLMClientResponse, LLMError> {
-            use crate::messages::{MessageRole, ToolCall};
-
-            let summarizing = request
-                .messages
-                .iter()
-                .any(|message| message.text().contains(COMPACTION_PROMPT));
-            if summarizing {
-                return Ok(LLMClientResponse::new(
-                    "The user asked several things and each file was read.",
-                    StopReason::EndTurn,
-                ));
-            }
-            let read = request
-                .messages
-                .last()
-                .is_some_and(|message| message.role == MessageRole::Tool);
-            if read {
-                return Ok(LLMClientResponse::new("I read it.", StopReason::EndTurn));
-            }
-            let mut asks = LLMClientResponse::new("Reading.", StopReason::ToolUse);
-            asks.tool_calls = vec![ToolCall {
-                id: "a provider's own id!".to_string(),
-                name: "peek".to_string(),
-                arguments: serde_json::json!({}),
-            }];
-            Ok(asks)
-        }
-
-        fn provider_name(&self) -> &'static str {
-            "scripted"
-        }
-    }
-
-    #[tokio::test]
-    async fn kept_tool_work_is_saved_without_secrets_and_reads_back_as_the_chat_held_it() {
-        use crate::messages::{MessageRole, ToolDefinition};
-
-        let ai = ActonAI::builder()
-            .app_name("chat-keeps-tool-work")
-            .provider_client(
-                "mine",
-                ProviderConfig::custom("scripted-model"),
-                std::sync::Arc::new(Reader),
-            )
-            .context_window(ContextWindow::new(ContextWindowConfig {
-                max_tokens: 4_000,
-                reserved_for_response: 0,
-                ..ContextWindowConfig::default()
-            }))
-            .compaction(CompactionConfig::default())
-            .launch()
-            .await
-            .expect("a runtime with a supplied client must launch");
-        let peek = ToolDefinition::new(
-            "peek",
-            "For this test",
-            serde_json::json!({"type": "object", "properties": {}}),
-        );
-        let conv = ai
-            .conversation()
-            .keep_tool_rounds(true)
-            .with_tool(peek, |_args| async {
-                Ok(serde_json::json!({ "printed": format!("API_KEY={PRINTED_KEY}") }))
-            })
-            .expect("the name is free")
-            .build()
-            .await;
-        let (store, conversation_id) = a_session(&ai).await;
-        let secrets = Secrets::new([PRINTED_KEY]);
-        let persist = Some(PersistCtx {
-            store: &store,
-            conversation_id: &conversation_id,
-            session_name: "main",
-            saved: Saved::all_of(&conv.history()).at(0),
-            runtime: None,
-            secrets: secrets.clone(),
-        });
-
-        let mut cursor = saved_so_far(&conv, &persist);
-        let mut summaries = 0;
-        for turn in 1..=12 {
-            let asked = format!("ask {turn:02} {}", "question ".repeat(110));
-            let sent = Sent::new(&asked);
-            let answer = conv
-                .send_with(sent.text, sent.options())
-                .await
-                .expect("an answer");
-            summaries += answer.compactions.len();
-            flush_new_messages(&conv, &persist, &mut cursor, sent.turn(&answer.compactions))
-                .await
-                .expect("the turn is saved");
-
-            // The chat holds the turn's tool work between the message and
-            // its answer, under an id of ours.
-            let history = conv.history();
-            let tail: Vec<MessageRole> = history[history.len() - 4..]
-                .iter()
-                .map(|message| message.role)
-                .collect();
-            assert_eq!(
-                tail,
-                [
-                    MessageRole::User,
-                    MessageRole::Assistant,
-                    MessageRole::Tool,
-                    MessageRole::Assistant
-                ],
-                "turn {turn}"
-            );
-            let call = &history[history.len() - 3];
-            let id = &call.tool_calls.as_ref().expect("a call")[0].id;
-            crate::types::ToolCallId::parse(id).expect("an id of ours");
-            assert_eq!(history[history.len() - 2].tool_call_id.as_ref(), Some(id));
-
-            // What a later start loads is that history, with the key the
-            // tool printed taken out.
-            let resumed = as_opened(&store, &conversation_id).await.expect("loads");
-            assert_eq!(resumed, cleaned(&history, &secrets), "turn {turn}");
-        }
-        // Some of those turns summarized, which is the harder case to save.
-        assert!(summaries >= 1, "{summaries} summaries");
-
-        // The key is in the chat's own history and nowhere in the database.
-        assert!(conv
-            .history()
-            .iter()
-            .any(|message| message.text().contains(PRINTED_KEY)));
-        let saved = store
-            .ask(LoadConversation {
-                conversation_id: conversation_id.clone(),
-            })
-            .await
-            .expect("the store answers")
-            .result
-            .expect("the conversation loads");
-        let written = serde_json::to_string(&saved).expect("serializes");
-        assert!(!written.contains(PRINTED_KEY), "the key was stored");
-        assert!(written.contains("[redacted]"));
-
-        ai.shutdown().await.expect("shutdown");
-    }
-
-    /// Like [`Reader`], but its calls carry the key, and it never answers
-    /// a message that begins with "stop": once that message's tool has
-    /// run, it says so and waits to be dropped.
-    #[derive(Debug, Default)]
-    struct Stalls {
-        waiting: tokio::sync::Notify,
-    }
-
-    #[async_trait::async_trait]
-    impl LLMClient for Stalls {
-        async fn send_request(
-            &self,
-            request: ClientRequest<'_>,
-        ) -> Result<LLMClientResponse, LLMError> {
-            use crate::messages::{MessageRole, ToolCall};
-
-            let summarizing = request
-                .messages
-                .iter()
-                .any(|message| message.text().contains(COMPACTION_PROMPT));
-            if summarizing {
-                return Ok(LLMClientResponse::new(
-                    "The user asked several things and each file was read.",
-                    StopReason::EndTurn,
-                ));
-            }
-            let read = request
-                .messages
-                .last()
-                .is_some_and(|message| message.role == MessageRole::Tool);
-            if read {
-                let stopping = request
-                    .messages
-                    .iter()
-                    .rev()
-                    .find(|message| message.role == MessageRole::User)
-                    .is_some_and(|message| message.text().starts_with("stop"));
-                if stopping {
-                    self.waiting.notify_one();
-                    std::future::pending::<()>().await;
-                }
-                return Ok(LLMClientResponse::new("I read it.", StopReason::EndTurn));
-            }
-            let mut asks = LLMClientResponse::new("Reading.", StopReason::ToolUse);
-            asks.tool_calls = vec![ToolCall {
-                id: "a provider's own id!".to_string(),
-                name: "peek".to_string(),
-                arguments: serde_json::json!({ "with": PRINTED_KEY }),
-            }];
-            Ok(asks)
-        }
-
-        fn provider_name(&self) -> &'static str {
-            "scripted"
-        }
-    }
-
-    /// The person stops a turn by dropping it, and the chat saves at once.
-    /// The conversation adds the stopped turn's tool work a moment later,
-    /// and that work must be saved with its own turn: scrubbed, and before
-    /// a later turn that summarizes starts counting from its own message.
-    #[tokio::test]
-    async fn a_stopped_turns_tool_work_is_saved_with_it_and_without_secrets() {
-        use crate::messages::ToolDefinition;
-
-        let client = std::sync::Arc::new(Stalls::default());
-        let ai = ActonAI::builder()
-            .app_name("chat-saves-a-stopped-turn")
-            .provider_client(
-                "mine",
-                ProviderConfig::custom("scripted-model"),
-                client.clone(),
-            )
-            .context_window(ContextWindow::new(ContextWindowConfig {
-                max_tokens: 4_000,
-                reserved_for_response: 0,
-                ..ContextWindowConfig::default()
-            }))
-            .compaction(CompactionConfig::default())
-            .launch()
-            .await
-            .expect("a runtime with a supplied client must launch");
-        let peek = ToolDefinition::new(
-            "peek",
-            "For this test",
-            serde_json::json!({"type": "object", "properties": {}}),
-        );
-        let conv = ai
-            .conversation()
-            .keep_tool_rounds(true)
-            .with_tool(peek, |_args| async {
-                Ok(serde_json::json!({ "printed": format!("API_KEY={PRINTED_KEY}") }))
-            })
-            .expect("the name is free")
-            .build()
-            .await;
-        let (store, conversation_id) = a_session(&ai).await;
-        let secrets = Secrets::new([PRINTED_KEY]);
-        let persist = Some(PersistCtx {
-            store: &store,
-            conversation_id: &conversation_id,
-            session_name: "main",
-            saved: Saved::all_of(&conv.history()).at(0),
-            runtime: None,
-            secrets: secrets.clone(),
-        });
-
-        let mut cursor = saved_so_far(&conv, &persist);
-        let mut summaries = 0;
-        for turn in 1..=14 {
-            // Every third turn is stopped once its tool has run.
-            let stopped = turn % 3 == 0;
-            let word = if stopped { "stop" } else { "ask" };
-            let asked = format!("{word} {turn:02} {}", "question ".repeat(110));
-            let sent = Sent::new(&asked);
-            let records = if stopped {
-                tokio::select! {
-                    _ = conv.send_with(sent.text, sent.options()) => {
-                        panic!("turn {turn} was to be stopped")
-                    }
-                    () = client.waiting.notified() => Vec::new(),
-                }
-            } else {
-                let answer = conv
-                    .send_with(sent.text, sent.options())
-                    .await
-                    .expect("an answer");
-                answer.compactions
-            };
-            summaries += records.len();
-            flush_new_messages(&conv, &persist, &mut cursor, sent.turn(&records))
-                .await
-                .expect("the turn is saved");
-
-            let history = conv.history();
-            if stopped {
-                assert_eq!(
-                    history.last().map(|message| message.role),
-                    Some(crate::messages::MessageRole::Tool),
-                    "turn {turn}: the stopped turn's tool work is in the chat"
-                );
-                // Sent again, the message is answered where it stands and
-                // is not added a second time.
-                let again = Sent::again(&conv, &asked, &cursor);
-                assert_eq!(again.turn(&[]).attempt, Attempt::Again, "turn {turn}");
-            }
-            let resumed = as_opened(&store, &conversation_id).await.expect("loads");
-            assert_eq!(resumed, cleaned(&history, &secrets), "turn {turn}");
-        }
-        assert!(summaries >= 1, "{summaries} summaries");
-
-        let saved = store
-            .ask(LoadConversation {
-                conversation_id: conversation_id.clone(),
-            })
-            .await
-            .expect("the store answers")
-            .result
-            .expect("the conversation loads");
-        let written = serde_json::to_string(&saved).expect("serializes");
-        assert!(!written.contains(PRINTED_KEY), "the key was stored");
-
-        ai.shutdown().await.expect("shutdown");
-    }
-
-    /// Refuses as many requests as it is told to, then answers like
-    /// [`Scripted`].
-    #[derive(Debug, Default)]
-    struct Flaky {
-        refusals: std::sync::atomic::AtomicUsize,
-    }
-
-    #[async_trait::async_trait]
-    impl LLMClient for Flaky {
-        async fn send_request(
-            &self,
-            request: ClientRequest<'_>,
-        ) -> Result<LLMClientResponse, LLMError> {
-            use std::sync::atomic::Ordering;
-            // A summary is not what is being refused here: the turn is.
-            let summarizing = request
-                .messages
-                .iter()
-                .any(|message| message.text().contains(COMPACTION_PROMPT));
-            let refused = !summarizing
-                && self
-                    .refusals
-                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                        left.checked_sub(1)
-                    })
-                    .is_ok();
-            if refused {
-                return Err(LLMError::invalid_request("the provider is not having it"));
-            }
-            Scripted.send_request(request).await
-        }
-
-        fn provider_name(&self) -> &'static str {
-            "flaky"
-        }
-    }
-
-    /// A turn that fails leaves its message saved and unanswered. Sent
-    /// again, the message is answered where it stands: the conversation
-    /// and the database hold it once, however often it had to be sent and
-    /// whether or not the turn that answers it makes a summary.
-    #[tokio::test]
-    async fn a_message_sent_again_is_kept_once_in_the_chat_and_in_the_database() {
-        use std::sync::atomic::Ordering;
-
-        let client = std::sync::Arc::new(Flaky::default());
-        let ai = ActonAI::builder()
-            .app_name("chat-retries-in-place")
-            .provider_client(
-                "mine",
-                ProviderConfig::custom("scripted-model"),
-                client.clone(),
-            )
-            .context_window(ContextWindow::new(ContextWindowConfig {
-                max_tokens: 4_000,
-                reserved_for_response: 0,
-                ..ContextWindowConfig::default()
-            }))
-            .compaction(CompactionConfig::default())
-            .launch()
-            .await
-            .expect("a runtime with a supplied client must launch");
-        let conv = ai.conversation().build().await;
-        let (store, conversation_id) = a_session(&ai).await;
-        let persist = Some(PersistCtx {
-            store: &store,
-            conversation_id: &conversation_id,
-            session_name: "main",
-            saved: Saved::all_of(&conv.history()).at(0),
-            runtime: None,
-            secrets: Secrets::default(),
-        });
-
-        let mut cursor = saved_so_far(&conv, &persist);
-        let mut summaries = 0;
-        for turn in 1..=24 {
-            let asked = format!("ask {turn:02} {}", "question ".repeat(110));
-            // Every third message is refused twice before it is answered.
-            let refusals = if turn % 3 == 0 { 2 } else { 0 };
-            client.refusals.store(refusals, Ordering::SeqCst);
-
-            for attempt in 0..=refusals {
-                let sent = if attempt == 0 {
-                    Sent::new(&asked)
-                } else {
-                    Sent::again(&conv, &asked, &cursor)
-                };
-                assert_eq!(sent.kept, attempt > 0, "turn {turn}, attempt {attempt}");
-                let outcome = conv.send_with(sent.text, sent.options()).await;
-                assert_eq!(outcome.is_err(), attempt < refusals, "turn {turn}");
-                let records = outcome.map(|answer| answer.compactions).unwrap_or_default();
-                summaries += records.len();
-                flush_new_messages(&conv, &persist, &mut cursor, sent.turn(&records))
-                    .await
-                    .expect("the turn is saved");
-
-                let history = conv.history();
-                let times_asked = history
-                    .iter()
-                    .filter(|message| message.text() == asked)
-                    .count();
-                assert_eq!(times_asked, 1, "turn {turn}, attempt {attempt}");
-                let resumed = as_opened(&store, &conversation_id).await.expect("loads");
-                assert_eq!(resumed, history, "turn {turn}, attempt {attempt}");
-            }
-        }
-        assert!(summaries >= 2, "{summaries} summaries");
-
-        // Every question and every answer is in the database once.
-        let saved = store
-            .ask(LoadConversation {
-                conversation_id: conversation_id.clone(),
-            })
-            .await
-            .expect("the store answers")
-            .result
-            .expect("loads");
-        assert_eq!(saved.len(), 48 + summaries);
-
-        // A message that was answered is a new message when sent again.
-        let last = format!("ask 24 {}", "question ".repeat(110));
-        assert!(!Sent::again(&conv, &last, &cursor).kept);
-        // So is one the database does not have yet.
-        assert!(!Sent::again(&conv, "never sent", &cursor).kept);
-    }
-
-    /// The chat saves a turn by its place in the history, and a turn that is
-    /// summarized leaves the history shorter than it found it. Every message
-    /// must still be saved once, and the session must read back as the
-    /// conversation holds it, whichever turn it is left on.
-    #[tokio::test]
-    async fn every_turn_is_saved_once_through_summaries_and_reads_back_as_it_was_left() {
-        let ai = ActonAI::builder()
-            .app_name("chat-saves-through-summaries")
-            .provider_client(
-                "mine",
-                ProviderConfig::custom("scripted-model"),
-                std::sync::Arc::new(Scripted),
-            )
-            .context_window(ContextWindow::new(ContextWindowConfig {
-                max_tokens: 4_000,
-                reserved_for_response: 0,
-                ..ContextWindowConfig::default()
-            }))
-            .compaction(CompactionConfig::default())
-            .launch()
-            .await
-            .expect("a runtime with a supplied client must launch");
-        let conv = ai.conversation().build().await;
-        let (store, conversation_id) = a_session(&ai).await;
-        let persist = Some(PersistCtx {
-            store: &store,
-            conversation_id: &conversation_id,
-            session_name: "main",
-            saved: Saved::all_of(&conv.history()).at(0),
-            runtime: None,
-            secrets: Secrets::default(),
-        });
-
-        let mut cursor = saved_so_far(&conv, &persist);
-        let mut summaries = 0;
-        for turn in 1..=30 {
-            let asked = format!("ask {turn:02} {}", "question ".repeat(110));
-            let response = conv.send(asked).await.expect("the turn answers");
-            summaries += response.compactions.len();
-            let saving = Sent::new("").turn(&response.compactions);
-            flush_new_messages(&conv, &persist, &mut cursor, saving)
-                .await
-                .expect("the turn is saved");
-
-            let resumed = as_opened(&store, &conversation_id).await.expect("loads");
-            assert_eq!(resumed, conv.history(), "after turn {turn}");
-        }
-        assert!(summaries >= 2, "{summaries} summaries");
-
-        // Each question and each answer is there once, in order, with the
-        // summaries between a question and its answer.
-        let saved = store
-            .ask(LoadConversation {
-                conversation_id: conversation_id.clone(),
-            })
-            .await
-            .expect("the store answers")
-            .result
-            .expect("loads");
-        assert_eq!(saved.len(), 60 + summaries);
-        let questions: Vec<String> = saved
-            .iter()
-            .filter(|message| message.text().starts_with("ask "))
-            .map(|message| message.text()[..6].to_string())
-            .collect();
-        let expected: Vec<String> = (1..=30).map(|turn| format!("ask {turn:02}")).collect();
-        assert_eq!(questions, expected);
-        for (index, message) in saved.iter().enumerate() {
-            if message.text().starts_with(COMPACTION_NOTICE) {
-                assert!(saved[index - 1].text().starts_with("ask "), "row {index}");
-                assert!(
-                    saved[index + 1].text().starts_with("answer "),
-                    "row {index}"
-                );
-            }
-        }
-
-        ai.shutdown().await.expect("clean shutdown");
-    }
-
     #[test]
     fn preview_truncates_and_flattens_newlines() {
         assert_eq!(preview("hello\nworld", 80), "hello world");
@@ -1926,6 +1034,38 @@ mod tests {
         assert_eq!(got.chars().count(), 11); // 10 chars + ellipsis
         assert!(got.ends_with('…'));
     }
+    #[test]
+    fn leaving_names_what_was_not_saved() {
+        let at = EventTime::wall_clock();
+        let mut chat = Rules::new(Arc::default());
+        let _ = chat.apply(InRules::Submitted {
+            row: RowId::new(),
+            said: Question::new("What is in here?"),
+            goes: Goes::AtTheNextPause,
+            at,
+        });
+        assert_eq!(not_saved(&chat.view()), None);
+        let turn = chat.view().turn.expect("a turn runs").turn;
+        let _ = chat.apply(InRules::TurnEnded {
+            turn,
+            outcome: How::answered("Files."),
+            at,
+        });
+        let row = chat.view().unsaved.rows[0].clone();
+        let _ = chat.apply(InRules::NotSaved {
+            row,
+            why: "the disk is full".into(),
+            at,
+        });
+        assert_eq!(
+            not_saved(&chat.view()).as_deref(),
+            Some(
+                "failed to save the turn: the disk is full. Not saved: \"What is in here?\" and \
+                 its answer"
+            )
+        );
+    }
+
     #[test]
     fn the_model_is_told_about_the_screen_it_is_shown_on() {
         assert_eq!(note_for(true, true), Some(SCREEN_NOTE));

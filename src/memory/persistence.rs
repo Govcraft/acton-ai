@@ -1133,6 +1133,9 @@ pub struct SessionTurn {
     /// turn that must not be saved anywhere else. See
     /// [`starting_at`](Self::starting_at).
     pub position: Option<usize>,
+    /// Whether the note takes the place of one that the turn has already.
+    /// See [`replacing_the_note`](Self::replacing_the_note).
+    pub replaces_note: bool,
 }
 
 impl SessionTurn {
@@ -1153,6 +1156,7 @@ impl SessionTurn {
             answered,
             note: None,
             position: None,
+            replaces_note: false,
         }
     }
 
@@ -1186,12 +1190,25 @@ impl SessionTurn {
     ///
     /// A turn that adds no message leaves the position where it is, so this
     /// cannot tell a second copy of it. The store keeps one note for a turn
-    /// ID, and refuses the second copy for that.
+    /// ID, and refuses the second copy for that, unless it
+    /// [replaces the note](Self::replacing_the_note).
     ///
     /// [`PersistenceErrorKind::TurnOutOfPlace`]: crate::memory::PersistenceErrorKind::TurnOutOfPlace
     #[must_use]
     pub const fn starting_at(mut self, position: usize) -> Self {
         self.position = Some(position);
+        self
+    }
+
+    /// Has the note take the place of one the store holds for the same
+    /// turn, which it refuses otherwise.
+    ///
+    /// This is for an application that saves a turn in more than one step:
+    /// the question when the turn begins, with a note that says so, and the
+    /// rest when it is over.
+    #[must_use]
+    pub const fn replacing_the_note(mut self) -> Self {
+        self.replaces_note = true;
         self
     }
 
@@ -1305,8 +1322,14 @@ pub async fn save_session_turn(
         insert_message(&work, &turn.conversation_id, message, None).await?;
     }
     if let Some(note) = &turn.note {
+        let insert = if turn.replaces_note {
+            "INSERT INTO turn_notes (conversation_id, turn_id, note) VALUES (?1, ?2, ?3)
+             ON CONFLICT (conversation_id, turn_id) DO UPDATE SET note = excluded.note"
+        } else {
+            "INSERT INTO turn_notes (conversation_id, turn_id, note) VALUES (?1, ?2, ?3)"
+        };
         work.execute(
-            "INSERT INTO turn_notes (conversation_id, turn_id, note) VALUES (?1, ?2, ?3)",
+            insert,
             libsql::params![
                 turn.conversation_id.to_string(),
                 note.turn_id.to_string(),
@@ -2655,6 +2678,12 @@ pub struct SessionSummary {
     /// they entered it: `!cargo test`. `None` for a session with neither.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opening: Option<String>,
+    /// The start of the last thing the person asked, cut like
+    /// [`opening`](Self::opening), with notes passed over. The same text as
+    /// `opening` in a session with one question, and `None` in one with
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest: Option<String>,
     /// What the person calls the session, when they have named it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -2679,19 +2708,24 @@ pub async fn list_session_summaries(
     const OPERATION: &str = "list_session_summaries";
     let read = |e: libsql::Error| PersistenceError::deserialization_failed(e.to_string());
 
+    // A note is a user message too, and is not what was asked.
+    let asked = |first_or_last: &str| {
+        format!(
+            "(SELECT substr(m.content, 1, {SESSION_OPENING_CHARS}) FROM messages m
+               WHERE m.conversation_id = s.conversation_id AND m.role = 'user' AND NOT {}
+               ORDER BY m.rowid {first_or_last} LIMIT 1)",
+            note::is_a_note_in_sql("m.content")
+        )
+    };
     let mut rows = conn
         .query(
             &format!(
-                // A note is a user message too, and is not what was asked.
                 "SELECT s.name, s.conversation_id, s.project, s.created_at, s.last_active,
                         (SELECT COUNT(*) FROM messages WHERE conversation_id = s.conversation_id),
-                        (SELECT substr(m.content, 1, {SESSION_OPENING_CHARS}) FROM messages m
-                          WHERE m.conversation_id = s.conversation_id AND m.role = 'user'
-                            AND NOT {}
-                          ORDER BY m.rowid LIMIT 1),
-                        s.title, s.settings
+                        {}, s.title, s.settings, {}
                  FROM sessions s ORDER BY s.last_active DESC",
-                note::is_a_note_in_sql("m.content")
+                asked("ASC"),
+                asked("DESC"),
             ),
             (),
         )
@@ -2711,6 +2745,7 @@ pub async fn list_session_summaries(
             last_active: row.get(4).map_err(read)?,
             message_count: usize::try_from(count).unwrap_or_default(),
             opening: row.get(6).map_err(read)?,
+            latest: row.get(9).map_err(read)?,
             title: row.get(7).map_err(read)?,
             set_aside: branch::split(row.get(8).map_err(read)?).1,
         });
@@ -3415,13 +3450,15 @@ fn parse_checkpoint_row(row: &libsql::Row) -> Result<CheckpointRecord, Persisten
     decode_row(&columns).map_err(|e| PersistenceError::deserialization_failed(e.to_string()))
 }
 
-/// The turn a session is in: one more than the user messages it has kept.
+/// The turn a session is in, counted from 1: that of the last question, for
+/// as long as nothing is kept behind it, and the next one after that.
 ///
 /// `None` when there is no such session.
 ///
-/// A chat keeps a turn's messages when the turn ends, so while a turn is
-/// running the session holds the turns before it. A row that stands for a
-/// summary of earlier messages is not a turn.
+/// A chat may keep a question when its turn begins, or all of the turn when
+/// it ends. A turn that runs is counted right either way, unless the one
+/// before it kept nothing behind its question and this one is not kept yet.
+/// A summary of earlier messages is not a question, and nor is a note.
 ///
 /// # Errors
 ///
@@ -3430,23 +3467,29 @@ pub async fn session_turn(
     conn: &Connection,
     session: &str,
 ) -> Result<Option<u32>, PersistenceError> {
+    let is_question = format!(
+        "m.role = 'user' AND m.elided_prefix IS NULL AND NOT {}",
+        note::is_a_note_in_sql("m.content")
+    );
+    let query = format!(
+        "SELECT (SELECT COUNT(*) FROM messages m
+                  WHERE m.conversation_id = s.conversation_id AND {is_question}),
+                (SELECT {is_question} FROM messages m
+                  WHERE m.conversation_id = s.conversation_id ORDER BY m.rowid DESC LIMIT 1)
+         FROM sessions s WHERE s.name = ?1"
+    );
     let mut rows = conn
-        .query(
-            "SELECT COUNT(m.id) FROM sessions s
-             LEFT JOIN messages m ON m.conversation_id = s.conversation_id
-                  AND m.role = 'user' AND m.elided_prefix IS NULL
-             WHERE s.name = ?1 GROUP BY s.name",
-            [session.to_string()],
-        )
+        .query(&query, [session.to_string()])
         .await
         .map_err(failed("session_turn"))?;
     let Some(row) = rows.next().await.map_err(failed("session_turn"))? else {
         return Ok(None);
     };
-    let kept: i64 = row
-        .get(0)
-        .map_err(|e| PersistenceError::deserialization_failed(e.to_string()))?;
-    Ok(u32::try_from(kept.saturating_add(1)).ok())
+    let read = |e: libsql::Error| PersistenceError::deserialization_failed(e.to_string());
+    let asked: i64 = row.get(0).map_err(read)?;
+    let is_open: Option<i64> = row.get(1).map_err(read)?;
+    let turn = if is_open == Some(1) { asked } else { asked + 1 };
+    Ok(u32::try_from(turn).ok())
 }
 
 #[cfg(test)]
@@ -3680,7 +3723,31 @@ CREATE TABLE IF NOT EXISTS sessions (
         for (name, _, opening) in &sessions {
             let session = listed.iter().find(|s| s.name == *name).expect("listed");
             assert_eq!(session.opening.as_deref(), *opening, "{name}");
+            // One question at most, and a command is none.
+            let asked = opening.filter(|text| !text.starts_with('!'));
+            assert_eq!(session.latest.as_deref(), asked, "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_latest_question_of_a_chat_is_listed_beside_its_first() {
+        let conn = fresh_connection().await;
+        let conversation = create_session(&conn, "api", &AgentId::new(), None, None)
+            .await
+            .expect("a session");
+        for message in [
+            Message::user("one"),
+            Message::assistant("First."),
+            Message::user("two"),
+            Message::assistant("Second."),
+        ] {
+            save_message(&conn, &conversation, &message)
+                .await
+                .expect("saving succeeds");
+        }
+        let listed = list_session_summaries(&conn).await.expect("a list");
+        assert_eq!(listed[0].opening.as_deref(), Some("one"));
+        assert_eq!(listed[0].latest.as_deref(), Some("two"));
     }
 
     #[tokio::test]
@@ -4268,6 +4335,7 @@ CREATE TABLE IF NOT EXISTS sessions (
                 .collect(),
             answered: answered.map(Message::assistant).into_iter().collect(),
             note: None,
+            replaces_note: false,
             position: None,
         }
     }
@@ -4341,6 +4409,32 @@ CREATE TABLE IF NOT EXISTS sessions (
 
         assert_eq!(rows, 1);
         assert_eq!(texts(&conn, &conversation).await, ["one?"]);
+    }
+
+    #[tokio::test]
+    async fn the_turn_of_now_is_the_same_whether_its_question_is_kept_yet() {
+        let conn = fresh_connection().await;
+        let conversation = create_session(&conn, "api", &AgentId::new(), None, None)
+            .await
+            .unwrap();
+        let now = || async { session_turn(&conn, "api").await.unwrap() };
+        assert_eq!(session_turn(&conn, "none").await.unwrap(), None);
+        assert_eq!(now().await, Some(1));
+
+        let mut asked = turn("api", &conversation, "one?", &[], None);
+        let at = at("2026-12-25T10:00:00Z");
+        save_session_turn(&conn, &asked, at).await.unwrap();
+        assert_eq!(now().await, Some(1));
+        let mut answer = turn("api", &conversation, "", &[], Some("one."));
+        answer.asked.clear();
+        save_session_turn(&conn, &answer, at).await.unwrap();
+        assert_eq!(now().await, Some(2));
+
+        // What goes ahead of a question is not one.
+        let told = Message::user(note::wrap("The person stopped it."));
+        asked.asked.insert(0, told);
+        save_session_turn(&conn, &asked, at).await.unwrap();
+        assert_eq!(now().await, Some(2));
     }
 
     #[tokio::test]

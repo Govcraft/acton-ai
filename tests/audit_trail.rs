@@ -17,6 +17,7 @@
 mod mock_llm;
 
 use acton_ai::prelude::*;
+use acton_ai::tools::{ToolError, ToolExecutionFuture, ToolExecutorTrait};
 use mock_llm::{contains_ref, tool_named, MockServer, Round};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -564,6 +565,61 @@ async fn a_denied_call_is_recorded_as_denied_with_the_rule_that_refused_it() {
     // as the one kind that cannot be traced.
     assert_eq!(entries[0].tool_call_id.as_deref(), Some("call_1"));
 
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+/// A tool whose own check of its arguments has a fault.
+#[derive(Debug)]
+struct FaultyCheck;
+
+impl ToolExecutorTrait for FaultyCheck {
+    fn execute(&self, args: Value) -> ToolExecutionFuture {
+        Box::pin(async move { Ok(args) })
+    }
+
+    fn validate_args(&self, _args: &Value) -> Result<(), ToolError> {
+        panic!("no such field")
+    }
+}
+
+/// The check runs before anybody is asked. When it panics, the reason names
+/// the tool and not the approval hook, which was never called.
+#[tokio::test]
+async fn a_tool_whose_check_panics_is_named_as_the_culprit() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("audit.jsonl");
+    let server = MockServer::start(vec![Round::tool_call("call_1", "ship", json!({}))]).await;
+    let ai = ActonAI::builder()
+        .app_name("audit-faulty-check")
+        .provider(ProviderConfig::openai_compatible(
+            server.base_url().to_string(),
+            "mock-model",
+        ))
+        .with_tool_executor(tool_definition("ship"), FaultyCheck)
+        .on_tool_approval(|_| async { panic!("nobody is to be asked") })
+        .audit_to(&path)
+        .launch()
+        .await
+        .expect("launching the runtime must succeed");
+
+    let conversation = ai.conversation().build().await;
+    let error = conversation.send("go").await.expect_err("the check panics");
+    assert!(error.to_string().contains("no such field"), "{error}");
+
+    ai.audit_head().await.expect("the trail must report a head");
+    let entries = read_trail(&path);
+    let decision = entries[0].decision.as_ref().expect("it was decided");
+    assert_eq!(
+        (decision.approved, decision.decided_by),
+        (false, Decider::Rules)
+    );
+    let Some(AuditOutcome::Denied { reason }) = &entries[0].outcome else {
+        panic!("it is refused: {:?}", entries[0].outcome);
+    };
+    assert_eq!(
+        reason,
+        "the tool's check of its arguments panicked: no such field"
+    );
     ai.shutdown().await.expect("clean shutdown");
 }
 

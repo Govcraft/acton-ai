@@ -32,9 +32,9 @@
 //!
 //! The keeper is the runtime's only writer of its configuration file.
 //! Changes are taken in the order they arrive and the next waits while one
-//! is being written, so two saves are applied in the order they were
-//! written in. The file is written by the writer that keeps comments and
-//! layout. When the write fails, nothing changes: not the file, not what
+//! is being written or taken up by the runtime, so two saves are applied in
+//! the order they were written in. The file is written by the writer that
+//! keeps comments and layout. When the write fails, nothing changes: not the file, not what
 //! the keeper holds, and no announcement is made. The asker hears why.
 //!
 //! # Who may change what
@@ -64,13 +64,18 @@
 //! A value is held to what the list of settings says its setting takes,
 //! whoever asks: see [`ListSettings`].
 //!
-//! The keeper holds the new value and announces it. Whether it is in
-//! force depends on the actor that uses it. The
+//! The keeper holds the new value, hands it to the actors that use it, and
+//! announces and answers the change when they have it. So the next question
+//! goes by the new value. One size is known later: a context window that a
+//! provider's server has to be asked about, which
+//! [`LimitsChanged`](crate::facade::LimitsChanged) tells. Whether a value
+//! is in force depends on the actor that uses it. The
 //! [approval desk](crate::approval::desk) takes a changed approval mode for
 //! the tool calls that come after it. In a chat, the provider changes at
 //! once, through `/settings` and `/model`. The chat also applies a changed
 //! effort or temperature itself, as values of its conversation. The cost
-//! accountant takes the prices and the `[budget]` section, unless the program set the caps itself:
+//! accountant takes the prices and the `[budget]` section, unless the
+//! program set the caps itself:
 //! see [`ActonAI::caps_follow_configuration`](crate::facade::ActonAI::caps_follow_configuration).
 //! The limits keeper takes the context windows, the summaries policy, the
 //! round limits, and each provider's reasoning effort and temperature:
@@ -121,6 +126,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_reactive::prelude::*;
+use tokio::sync::mpsc;
 
 use super::list::{self, CompareWithFile, Facts, FileDifferences, ListSettings, SettingsList};
 use super::loosening::{self, Loosens};
@@ -128,7 +134,8 @@ use super::models::{model_name, price_table, provider_of, ModelFileConfig};
 use super::project_config::is_section;
 use super::reload::{self, ConfigFileInvalid, ConfigReloaded, Following, Glance, HeldInFile};
 use super::{ActonAIConfig, ApprovalMode};
-use crate::config::config_file::{self, Edit, Saved, Turns};
+use crate::config::config_file::{self, Edit, Saved};
+use crate::config::records::ConfigRecords;
 use crate::config::redact::{is_secret_name, Unprinted};
 use crate::types::SettingsTicket;
 
@@ -391,8 +398,8 @@ pub enum SettingsOutcome {
     },
 }
 
-/// Settings changed: broadcast by the keeper once a change is made, and
-/// after it is written when it was to be saved.
+/// Settings changed: broadcast by the keeper once a change is made and the
+/// runtime uses it, and after it is written when it was to be saved.
 ///
 /// An actor that uses a value subscribes to this and replaces its copy.
 /// The values are written as in a TOML file and hold no credential.
@@ -420,9 +427,12 @@ pub(crate) struct Kept {
     /// configuration was read from: the file to create when there was
     /// none.
     pub(crate) save_to: Option<PathBuf>,
-    /// Where a save takes its turn behind another process. The person's
-    /// own directory of locks when unset.
-    pub(crate) turns: Option<Turns>,
+    /// Whether `file` belongs to somebody else: it is read, and never
+    /// written to.
+    pub(crate) file_is_only_read: bool,
+    /// Where locks and agreements are kept. The person's own places when
+    /// unset.
+    pub(crate) records: Option<ConfigRecords>,
     /// Whether the runtime's caps follow the configuration while it
     /// runs, which makes a change to one count at once.
     pub(crate) caps_live: bool,
@@ -452,7 +462,8 @@ impl Kept {
             shown: crate::config::scrub::scrub_secrets(config.clone()),
             file,
             save_to: None,
-            turns: None,
+            file_is_only_read: false,
+            records: None,
             caps_live: false,
             capped_by_program: BTreeSet::new(),
             providers: BTreeMap::new(),
@@ -476,15 +487,19 @@ impl Kept {
 pub(crate) struct ConfigKeeper {
     revision: u64,
     file: Option<PathBuf>,
+    /// The file the next start reads, which is looked at for edits.
+    reads: Option<PathBuf>,
+    /// The same, where a saved change may be written to it.
     save_to: Option<PathBuf>,
-    turns: Option<Turns>,
+    records: Option<ConfigRecords>,
     /// What the configuration says now, as the text of a TOML file with
     /// no credential in it. A change is tried on this text first.
     text: String,
     /// The same as the runtime started with it.
     launched: String,
     entries: Vec<Setting>,
-    /// Changes that arrived while one was being written, oldest first.
+    /// Changes that arrived while one was being written or taken, oldest
+    /// first.
     /// A change a person confirmed carries what it was judged against.
     waiting: VecDeque<Waiting>,
     /// A person's change that loosens something, until its word arrives.
@@ -494,6 +509,8 @@ pub(crate) struct ConfigKeeper {
     writing: Option<Writing>,
     /// The keys changed for this run and not saved.
     this_run: BTreeSet<Vec<String>>,
+    /// What each of them was before the first such change.
+    before_this_run: BTreeMap<Vec<String>, Option<toml::Value>>,
     /// The keys the program started the runtime with at another value
     /// than the file's: a flag, an override, a section it took out.
     by_program: BTreeSet<Vec<String>>,
@@ -511,6 +528,49 @@ pub(crate) struct ConfigKeeper {
     refuses_by_default: bool,
     /// What the keeper remembers of its file while it follows it.
     following: Option<Following>,
+    /// The change that the actors that own a setting are taking.
+    taking: Option<Taking>,
+}
+
+/// How long the actors that own a setting have to take a change. They do
+/// it from memory. One that is stuck must not keep every later change
+/// waiting.
+const TAKE_LIMIT: Duration = Duration::from_secs(5);
+
+/// A change that is made but not yet in use everywhere, and what is told
+/// once it is.
+#[derive(Debug)]
+struct Taking {
+    revision: u64,
+    changed: ConfigChanged,
+    then: Then,
+}
+
+/// What comes after the announcement of a change.
+#[derive(Debug)]
+enum Then {
+    /// Whoever asked for it is answered.
+    Answer {
+        settled: Option<ConfigReloaded>,
+        asker: OutboundEnvelope,
+        outcome: SettingsOutcome,
+    },
+    /// It came from the file.
+    Tell { read: FileRead, tell: bool },
+}
+
+/// Every actor that owns a setting has taken the change, or the time for
+/// it is up.
+#[acton_message]
+struct Taken {
+    revision: u64,
+}
+
+/// Open for as long as an actor has yet to take a change. Dropped with
+/// the message that carries it, also when the actor it was for is gone.
+#[derive(Debug, Clone)]
+pub(crate) struct NotTaken {
+    _open: mpsc::Sender<()>,
 }
 
 /// It is time to look at the file.
@@ -587,6 +647,87 @@ struct Waiting {
     confirmed: Option<Judged>,
     /// The value the setting must still have when its turn comes.
     still: Option<Option<toml::Value>>,
+    /// Whether it ends an earlier change for this run.
+    ends: Ends,
+}
+
+impl Waiting {
+    /// A request to end what was changed about `key` for this run.
+    fn to_end(key: Vec<String>, by: Caller, ends: Ends, asker: OutboundEnvelope) -> Self {
+        Self {
+            change: ChangeSettings::for_this_run([SettingChange { key, value: None }], by),
+            asker,
+            confirmed: None,
+            still: None,
+            ends,
+        }
+    }
+}
+
+/// Whether a request ends an earlier change for this run. What the setting
+/// goes back to is looked up when its turn comes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ends {
+    /// It is a change of its own.
+    No,
+    /// It does, by the rules of any other change.
+    ByTheRules,
+    /// It does, with the chat it was for.
+    WithItsChat,
+}
+
+/// Ends what was changed about a setting for this run.
+///
+/// The setting is again what it was before the first such change, and no
+/// longer listed as [`ThisRun`](super::SettingSource::ThisRun). Where the
+/// file was edited meanwhile, it is what the file says now, unless that is
+/// looser than what was there before.
+///
+/// Answered like [`ChangeSettings`], under the same rules for who asks: to
+/// go back can loosen something too, such as a cap that was lowered for
+/// this run. A person's request is then answered with
+/// [`SettingsOutcome::Held`] until their word arrives in a
+/// [`ConfirmChange`], and one from the model or the program is refused.
+/// Where nothing was changed for this run, the answer is
+/// [`SettingsOutcome::Changed`] with the revision as it was.
+///
+/// From outside the actor system use
+/// [`ActonAI::end_for_this_run`](crate::facade::ActonAI::end_for_this_run).
+#[acton_message]
+pub struct EndForThisRun {
+    /// The setting, as the list of settings names it
+    /// ([`SettingEntry::key`](super::SettingEntry::key)). A section ends
+    /// every change for this run under it.
+    pub key: Vec<String>,
+    /// Who asks for it.
+    pub by: Caller,
+}
+
+impl EndForThisRun {
+    /// Ends the change to `key`.
+    #[must_use]
+    pub fn new<K: Into<String>>(key: impl IntoIterator<Item = K>, by: Caller) -> Self {
+        Self {
+            key: key.into_iter().map(Into::into).collect(),
+            by,
+        }
+    }
+}
+
+impl Request for EndForThisRun {
+    type Response = SettingsOutcome;
+}
+
+/// The same for a front end that kept a change to one chat and goes on with
+/// another. It asks for no word: the person agreed to what the other chat
+/// has when they set it, and leaving a chat is no change they asked for.
+#[acton_message]
+pub(crate) struct EndWithItsChat {
+    pub(crate) key: Vec<String>,
+}
+
+impl Request for EndWithItsChat {
+    type Response = SettingsOutcome;
 }
 
 /// Changes one setting, but only from the value a person was shown.
@@ -615,6 +756,16 @@ struct HeldChange {
     ticket: SettingsTicket,
     word: Unprinted<String>,
     change: ChangeSettings,
+    judged: Judged,
+    ends: Ends,
+}
+
+/// What ending a change for this run comes to.
+struct Ending {
+    /// What the setting goes back to.
+    change: ChangeSettings,
+    /// The keeper's text with that.
+    after: String,
     judged: Judged,
 }
 
@@ -663,9 +814,14 @@ impl ConfigKeeper {
         keeper.model.entries = entries(&text);
         keeper.model.launched.clone_from(&text);
         keeper.model.text = text;
-        keeper.model.save_to = kept.save_to.or_else(|| kept.file.clone());
+        keeper.model.reads = kept.save_to.clone().or_else(|| kept.file.clone());
+        keeper.model.save_to = if kept.file_is_only_read {
+            kept.save_to
+        } else {
+            keeper.model.reads.clone()
+        };
         keeper.model.file = kept.file;
-        keeper.model.turns = kept.turns;
+        keeper.model.records = kept.records;
         keeper.model.caps_live = kept.caps_live;
         keeper.model.capped_by_program = kept.capped_by_program;
         keeper.model.on_sign_in = kept.on_sign_in;
@@ -675,7 +831,7 @@ impl ConfigKeeper {
         // What the program gave that the file does not say is the
         // program's, and is listed so. Compared once, here: a file that
         // is edited later differs for another reason.
-        if let Some(path) = keeper.model.save_to.clone() {
+        if let Some(path) = keeper.model.reads.clone() {
             let start = reload::look(&path, None).await;
             if let Some(Ok(text)) = start.text(&path) {
                 let table = |text: &str| text.parse::<toml::Table>().unwrap_or_default();
@@ -754,6 +910,7 @@ impl ConfigKeeper {
                 asker: ctx.reply_envelope(),
                 confirmed: None,
                 still: None,
+                ends: Ends::No,
             });
             take_next(actor)
         });
@@ -768,7 +925,28 @@ impl ConfigKeeper {
                 asker: ctx.reply_envelope(),
                 confirmed: None,
                 still: Some(asked.was),
+                ends: Ends::No,
             });
+            take_next(actor)
+        });
+        keeper.mutate_on::<EndForThisRun>(|actor, ctx| {
+            let EndForThisRun { key, by } = ctx.message().clone();
+            let asker = ctx.reply_envelope();
+            actor
+                .model
+                .waiting
+                .push_back(Waiting::to_end(key, by, Ends::ByTheRules, asker));
+            take_next(actor)
+        });
+        keeper.mutate_on::<EndWithItsChat>(|actor, ctx| {
+            let key = ctx.message().key.clone();
+            let asker = ctx.reply_envelope();
+            actor.model.waiting.push_back(Waiting::to_end(
+                key,
+                Caller::Program,
+                Ends::WithItsChat,
+                asker,
+            ));
             take_next(actor)
         });
         keeper.mutate_on::<ConfirmChange>(|actor, ctx| {
@@ -781,20 +959,21 @@ impl ConfigKeeper {
                 Some(held) if held.ticket == confirm.ticket => {
                     if held.word.as_str() != confirm.word.trim() {
                         let outcome = refused("That is not the word. Nothing was changed.");
-                        return answer(actor, reply, outcome, None);
+                        return answer(reply, outcome);
                     }
                     actor.model.waiting.push_back(Waiting {
                         change: held.change,
                         asker: reply,
                         confirmed: Some(held.judged),
                         still: None,
+                        ends: held.ends,
                     });
                     take_next(actor)
                 }
                 other => {
                     actor.model.held = other;
                     let outcome = refused("That change is no longer waiting. Nothing was changed.");
-                    answer(actor, reply, outcome, None)
+                    answer(reply, outcome)
                 }
             }
         });
@@ -815,27 +994,18 @@ impl ConfigKeeper {
                     writing.asker,
                     loosens.clone(),
                     judged.clone(),
+                    Ends::No,
                 ),
                 WriteResult::Done(note) => {
                     actor.model.wrote(&writing.change);
                     let announced = actor.model.apply(&writing.change, writing.after);
-                    answer(
-                        actor,
-                        writing.asker,
-                        SettingsOutcome::Changed {
-                            revision: announced.changed.revision,
-                            note: note.clone(),
-                        },
-                        Some(announced),
-                    )
+                    made(actor, writing.asker, note.clone(), announced)
                 }
                 WriteResult::Failed(why) => answer(
-                    actor,
                     writing.asker,
                     SettingsOutcome::Refused {
                         why: format!("{why} Nothing was changed."),
                     },
-                    None,
                 ),
             };
             // Whatever waited behind this write is next.
@@ -845,11 +1015,28 @@ impl ConfigKeeper {
                 next.await;
             })
         });
+        keeper.mutate_on::<Taken>(|actor, ctx| {
+            let revision = ctx.message().revision;
+            let Some(taking) = actor
+                .model
+                .taking
+                .take_if(|taking| taking.revision == revision)
+            else {
+                return Reply::ready();
+            };
+            let told = tell(actor.broker().clone(), taking);
+            // Whatever waited behind this change is next.
+            let next = take_next(actor);
+            Reply::pending(async move {
+                told.await;
+                next.await;
+            })
+        });
         // The next look is asked for when the last one has been weighed,
         // so a slow disk never has two of them.
         keeper.mutate_on_sync::<LookDue>(|actor, _| {
             let model = &actor.model;
-            let (Some(following), Some(path)) = (&model.following, model.save_to.clone()) else {
+            let (Some(following), Some(path)) = (&model.following, model.reads.clone()) else {
                 return;
             };
             let known = following.stamp();
@@ -868,26 +1055,15 @@ impl ConfigKeeper {
                 return Reply::ready();
             };
             let broker = actor.broker().clone();
-            Reply::pending(async move {
-                match news {
-                    Ok(FromFile {
-                        announced,
-                        read,
-                        tell,
-                    }) => {
-                        if let Some(Announced { held, changed, .. }) = announced {
-                            broker.broadcast(held).await;
-                            broker.broadcast(changed).await;
-                        }
-                        let told = read.told.clone();
-                        broker.broadcast(read).await;
-                        if tell {
-                            broker.broadcast(told).await;
-                        }
-                    }
-                    Err(invalid) => broker.broadcast(invalid).await,
-                }
-            })
+            match news {
+                Ok(FromFile {
+                    announced: Some(announced),
+                    read,
+                    tell,
+                }) => hand_over(actor, announced, |_| Then::Tell { read, tell }),
+                Ok(FromFile { read, tell, .. }) => Reply::pending(tell_of_file(broker, read, tell)),
+                Err(invalid) => Reply::pending(async move { broker.broadcast(invalid).await }),
+            }
         });
         let every = keeper.model.following.as_ref().map(|one| one.every);
         let keeper = keeper.start().await;
@@ -915,11 +1091,12 @@ impl ConfigKeeper {
     /// Weighs a look at the file. `None` where there is nothing to tell.
     fn weigh(&mut self, glance: &Glance) -> Option<Result<FromFile, ConfigFileInvalid>> {
         // The file is being written by this keeper. Whether the look came
-        // before or after is not known, so it says nothing.
-        if self.writing.is_some() {
+        // before or after is not known, so it says nothing. While a change
+        // is being taken, another waits, also one from the file.
+        if self.writing.is_some() || self.taking.is_some() {
             return None;
         }
-        let path = self.save_to.clone()?;
+        let path = self.reads.clone()?;
         let told = self
             .following
             .as_mut()?
@@ -990,6 +1167,7 @@ impl ConfigKeeper {
             if is_so {
                 // Saved elsewhere at the value this run has already.
                 self.this_run.retain(|one| !one.starts_with(&key));
+                self.before_this_run.retain(|one, _| !one.starts_with(&key));
                 continue;
             }
             if own(&self.this_run) || !self.follows(&key) {
@@ -1184,16 +1362,7 @@ impl ConfigKeeper {
     /// Checks `change` against what the keeper holds and says what it
     /// does next, or why it is refused.
     fn check(&self, change: &ChangeSettings) -> Result<Checked, String> {
-        if change.changes.is_empty() {
-            return Err("No setting was named.".to_string());
-        }
-        if change.by == Caller::File {
-            return Err(
-                "Only the configuration file itself changes a setting as the file. \
-                        Name who asks for this."
-                    .to_string(),
-            );
-        }
+        names_who_and_what(change)?;
         // Every check below is made on the keys a change really touches:
         // a table is as many changes as it has keys.
         let held: toml::Table = self.text.parse().unwrap_or_default();
@@ -1210,33 +1379,7 @@ impl ConfigKeeper {
                 named.join(".")
             ));
         }
-        if change.by != Caller::Person {
-            let who = match change.by {
-                Caller::Model => "the model",
-                _ => "a program",
-            };
-            // A key under a model that is not there would add the model.
-            let config = crate::config::from_str(&self.text).unwrap_or_default();
-            let adds = |key: &[String]| {
-                provider_of(key).is_some_and(|(name, _)| config.place(&name).is_none())
-            };
-            let theirs: Vec<String> = change
-                .changes
-                .iter()
-                .flat_map(|one| touched(one, &held))
-                .filter(|key| match change.by {
-                    Caller::Model => !model_may_propose(key) || adds(key),
-                    _ => is_the_persons(key),
-                })
-                .map(|key| format!("`{}`", key.join(".")))
-                .collect();
-            if !theirs.is_empty() {
-                return Err(format!(
-                    "This is for a person to change, not {who}: {}.",
-                    theirs.join(", ")
-                ));
-            }
-        }
+        self.is_theirs_to_change(change, &held)?;
         // Numbers and types first, against the list as it stands, so
         // that the refusal says what the setting takes and not what a
         // parser expected.
@@ -1249,22 +1392,7 @@ impl ConfigKeeper {
             .collect();
         let after = config_file::edited(&self.text, &edits)
             .map_err(|why| format!("The change does not fit the configuration: {why}."))?;
-        if change.by != Caller::Person {
-            self.stays_inside(&after, change.by)?;
-            // What is left to a program can still loosen by its value.
-            let keys: Vec<Vec<String>> = change
-                .changes
-                .iter()
-                .flat_map(|one| touched(one, &held))
-                .collect();
-            if let Some(loosens) = loosening::of(&self.text, &after, &keys, &self.capped_by_program)
-            {
-                return Err(format!(
-                    "This is for a person to change, not a program. {}",
-                    loosens.means.join(" ")
-                ));
-            }
-        }
+        self.loosens_only_for_a_person(change, &after, &held)?;
         // What is held, listed and announced holds no credential, also
         // when the new value does.
         let after = scrubbed(&after)?;
@@ -1277,13 +1405,82 @@ impl ConfigKeeper {
                     file: file.clone(),
                     after,
                 }),
-                None => Err(
-                    "This runtime was not started from a configuration file, so there is \
-                     nowhere to save a setting. It can be changed for this run."
+                None => Err(match &self.reads {
+                    Some(file) => format!(
+                        "The settings come from {}, which this program only reads. A setting \
+                         can be changed for this run.",
+                        file.display()
+                    ),
+                    None => "This runtime was not started from a configuration file, so there is \
+                             nowhere to save a setting. It can be changed for this run."
                         .to_string(),
-                ),
+                }),
             },
         }
+    }
+
+    /// Refuses the model and the program a key that is a person's to change.
+    fn is_theirs_to_change(
+        &self,
+        change: &ChangeSettings,
+        held: &toml::Table,
+    ) -> Result<(), String> {
+        if change.by == Caller::Person {
+            return Ok(());
+        }
+        let who = match change.by {
+            Caller::Model => "the model",
+            _ => "a program",
+        };
+        // A key under a model that is not there would add the model.
+        let config = crate::config::from_str(&self.text).unwrap_or_default();
+        let adds = |key: &[String]| {
+            provider_of(key).is_some_and(|(name, _)| config.place(&name).is_none())
+        };
+        let theirs: Vec<String> = change
+            .changes
+            .iter()
+            .flat_map(|one| touched(one, held))
+            .filter(|key| match change.by {
+                Caller::Model => !model_may_propose(key) || adds(key),
+                _ => is_the_persons(key),
+            })
+            .map(|key| format!("`{}`", key.join(".")))
+            .collect();
+        if !theirs.is_empty() {
+            return Err(format!(
+                "This is for a person to change, not {who}: {}.",
+                theirs.join(", ")
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuses the model and the program a change that loosens something by
+    /// its value. `after` is the keeper's text with the change made.
+    fn loosens_only_for_a_person(
+        &self,
+        change: &ChangeSettings,
+        after: &str,
+        held: &toml::Table,
+    ) -> Result<(), String> {
+        if change.by == Caller::Person {
+            return Ok(());
+        }
+        self.stays_inside(after, change.by)?;
+        // What is left to a program can still loosen by its value.
+        let keys: Vec<Vec<String>> = change
+            .changes
+            .iter()
+            .flat_map(|one| touched(one, held))
+            .collect();
+        if let Some(loosens) = loosening::of(&self.text, after, &keys, &self.capped_by_program) {
+            return Err(format!(
+                "This is for a person to change, not a program. {}",
+                loosens.means.join(" ")
+            ));
+        }
+        Ok(())
     }
 
     /// Whether the setting `change` names has the value `was`, as the
@@ -1368,7 +1565,7 @@ impl ConfigKeeper {
     /// before; this is the part of the project-file rule that goes by a
     /// value. What the configuration already held is not counted.
     fn stays_inside(&self, after: &str, by: Caller) -> Result<(), String> {
-        let folder = self.save_to.as_deref().map_or_else(
+        let folder = self.reads.as_deref().map_or_else(
             || PathBuf::from("."),
             crate::config::project_config::folder_of,
         );
@@ -1402,6 +1599,7 @@ impl ConfigKeeper {
         View {
             revision: self.revision,
             text: self.text.clone(),
+            reads: self.reads.clone(),
             save_to: self.save_to.clone(),
             this_run: self.this_run.clone(),
             by_program: self.by_program.clone(),
@@ -1429,10 +1627,12 @@ impl ConfigKeeper {
         self.entries = entries(&after);
         self.text = after;
         self.revision += 1;
+        let (not_taken, all_taken) = mpsc::channel(1);
         let held = ConfigHeld {
             revision: self.revision,
             before: Arc::new(was),
             after: Arc::new(now),
+            not_taken: NotTaken { _open: not_taken },
         };
         let touched: Vec<Vec<String>> = change
             .changes
@@ -1443,12 +1643,18 @@ impl ConfigKeeper {
         // is the run's own until it is saved or the run ends.
         for key in &touched {
             match change.keep {
-                KeepSetting::ThisRun => self.this_run.insert(key.clone()),
+                KeepSetting::ThisRun => {
+                    if self.this_run.insert(key.clone()) {
+                        let was = list::lookup(&before, key).cloned();
+                        self.before_this_run.insert(key.clone(), was);
+                    }
+                }
                 KeepSetting::Saved => {
                     self.by_program.remove(key);
-                    self.this_run.remove(key)
+                    self.this_run.remove(key);
+                    self.before_this_run.remove(key);
                 }
-            };
+            }
         }
         let mut keys: Vec<String> = touched.iter().map(|key| key.join(".")).collect();
         keys.sort_unstable();
@@ -1473,10 +1679,110 @@ impl ConfigKeeper {
         };
         Announced {
             held,
+            all_taken,
             changed,
             // An edit says itself what waits after it.
             settled: (change.by != Caller::File).then(|| self.settle()).flatten(),
         }
+    }
+
+    /// What the setting that `change` names goes back to when what was
+    /// changed about it for this run ends. `None` when nothing was. An error
+    /// says why it cannot end.
+    fn ending(&self, change: &ChangeSettings, ends: Ends) -> Result<Option<Ending>, String> {
+        names_who_and_what(change)?;
+        let under = as_listed(change.changes[0].key.clone());
+        // Outer keys come before the ones in them, and an inner one that
+        // was changed first is right about its own value.
+        let mut changes: Vec<SettingChange> = self
+            .before_this_run
+            .iter()
+            .filter(|(key, _)| key.starts_with(&under))
+            .map(|(key, value)| SettingChange {
+                key: key.clone(),
+                value: value.clone(),
+            })
+            .collect();
+        if changes.is_empty() {
+            return Ok(None);
+        }
+        let with = |text: &str, changes: &[SettingChange]| {
+            let edits: Vec<Edit> = changes.iter().flat_map(SettingChange::edits).collect();
+            let after = config_file::edited(text, &edits)
+                .map_err(|why| format!("The change cannot end on its own: {why}."))?;
+            scrubbed(&after)
+        };
+        let mut after = with(&self.text, &changes)?;
+        // An edit to the file waited for as long as the change stood.
+        let following = self.following.as_ref();
+        if let Some(following) = following {
+            let file: toml::Table = following.known.parse().unwrap_or_default();
+            let settings: BTreeSet<Vec<String>> = changes
+                .iter()
+                .map(|one| as_listed(one.key.clone()))
+                .collect();
+            for key in settings {
+                if self.by_program.iter().any(|own| own.starts_with(&key)) {
+                    continue;
+                }
+                let before: toml::Table = after.parse().unwrap_or_default();
+                let value = list::lookup(&file, &key).cloned();
+                let filed = SettingChange { key, value };
+                let keys = touched(&filed, &before);
+                let then = with(&after, std::slice::from_ref(&filed))
+                    .ok()
+                    .filter(|then| {
+                        loosening::of(&after, then, &keys, &self.capped_by_program).is_none()
+                    });
+                if let Some(then) = then {
+                    after = then;
+                    changes.push(filed);
+                }
+            }
+        }
+        let change = ChangeSettings {
+            changes,
+            ..change.clone()
+        };
+        if ends == Ends::ByTheRules {
+            let held: toml::Table = self.text.parse().unwrap_or_default();
+            self.is_theirs_to_change(&change, &held)?;
+            self.loosens_only_for_a_person(&change, &after, &held)?;
+            self.budget_holds(&self.text, &after)?;
+        }
+        Ok(Some(Ending {
+            change,
+            after,
+            judged: Judged {
+                revision: self.revision,
+                file: following.map(|following| following.known.clone()),
+            },
+        }))
+    }
+
+    /// Counts a change for this run as ended.
+    fn end(&mut self, ending: Ending) -> Announced {
+        let Ending { change, after, .. } = ending;
+        let announced = self.apply(&change, after);
+        let ended = |key: &Vec<String>| {
+            let mut settings = change.changes.iter();
+            settings.any(|one| key.starts_with(&one.key))
+        };
+        self.this_run.retain(|key| !ended(key));
+        self.before_this_run.retain(|key, _| !ended(key));
+        announced
+    }
+
+    /// What `change` loosens of what the keeper holds, for a person to say
+    /// yes to.
+    fn loosens(&self, change: &ChangeSettings, after: &str) -> Option<Loosens> {
+        if change.by != Caller::Person {
+            return None;
+        }
+        let held: toml::Table = self.text.parse().unwrap_or_default();
+        let touches = change.changes.iter().flat_map(|one| touched(one, &held));
+        let keys: Vec<Vec<String>> = touches.collect();
+        loosening::of(&self.text, after, &keys, &self.capped_by_program)
     }
 
     /// Lets go of what waited from an edit to the file and is in force by
@@ -1509,6 +1815,22 @@ impl ConfigKeeper {
             held: following.held.clone(),
         })
     }
+}
+
+/// Refuses a change that names no setting, or the file as who asks.
+fn names_who_and_what(change: &ChangeSettings) -> Result<(), String> {
+    let named = |one: &SettingChange| !one.key.is_empty();
+    if change.changes.is_empty() || !change.changes.iter().all(named) {
+        return Err("No setting was named.".to_string());
+    }
+    if change.by == Caller::File {
+        return Err(
+            "Only the configuration file itself changes a setting as the file. \
+             Name who asks for this."
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// Refuses a change that leaves a `[budget]` section no runtime would
@@ -1601,6 +1923,8 @@ fn budget_holds(
 /// What a change that was made is announced with.
 struct Announced {
     held: ConfigHeld,
+    /// Closes when every actor that owns a setting has taken it.
+    all_taken: mpsc::Receiver<()>,
     changed: ConfigChanged,
     /// What still waits of the edits to the file, when the change settled
     /// one of them.
@@ -1609,17 +1933,20 @@ struct Announced {
 
 /// The configuration the keeper holds after a change, and the one it
 /// held before, for the actors of the runtime that own a setting. Sent
-/// to them through the broker just before [`ConfigChanged`]. Neither
-/// holds a credential.
+/// to them through the broker before [`ConfigChanged`]. Neither holds a
+/// credential.
 ///
 /// An actor that owns a value subscribes to this, compares the part of
 /// the two that is its own, and takes the new one when it differs. It
-/// asks the keeper nothing.
+/// asks the keeper nothing. The change is announced and answered once every
+/// one of them has let go of its `not_taken`: a handler that still has
+/// something to send for the change keeps a clone until it is sent.
 #[acton_message]
 pub(crate) struct ConfigHeld {
     pub(crate) revision: u64,
     pub(crate) before: Arc<ActonAIConfig>,
     pub(crate) after: Arc<ActonAIConfig>,
+    pub(crate) not_taken: NotTaken,
 }
 
 /// Asks the keeper for the configuration in force, for a record of what a
@@ -1669,6 +1996,7 @@ pub(crate) struct ModelTaken {
 struct View {
     revision: u64,
     text: String,
+    reads: Option<PathBuf>,
     save_to: Option<PathBuf>,
     this_run: BTreeSet<Vec<String>>,
     by_program: BTreeSet<Vec<String>>,
@@ -1743,7 +2071,7 @@ impl View {
     }
 
     async fn file(&self) -> Option<Result<toml::Table, String>> {
-        read_file(self.save_to.as_deref()).await
+        read_file(self.reads.as_deref()).await
     }
 
     fn list(&self, file: Option<&toml::Table>) -> SettingsList {
@@ -1754,6 +2082,7 @@ impl View {
             revision: self.revision,
             file_exists: self.save_to.as_deref().is_some_and(std::path::Path::exists),
             file: self.save_to.clone(),
+            only_read: self.reads.clone().filter(|_| self.save_to.is_none()),
             entries: list::listed(&Facts {
                 config: &config,
                 held: &held,
@@ -1964,49 +2293,55 @@ const MOVED_TRIES: u8 = 3;
 
 type Doing = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>;
 
-/// Takes the oldest waiting change, unless one is being written. A change
-/// that is refused or needs no write is answered at once and the one
-/// behind it is taken in the same turn.
+/// Takes the oldest waiting change, unless one is being written or taken.
+/// A change that is refused is answered at once and the one behind it is
+/// taken in the same turn.
 fn take_next(actor: &mut ManagedActor<Started, ConfigKeeper>) -> Doing {
     let mut done: Vec<Doing> = Vec::new();
-    while actor.model.writing.is_none() {
+    while actor.model.writing.is_none() && actor.model.taking.is_none() {
         let Some(Waiting {
             change,
             asker,
             confirmed,
             still,
+            ends,
         }) = actor.model.waiting.pop_front()
         else {
             break;
         };
+        if ends != Ends::No {
+            done.push(match actor.model.ending(&change, ends) {
+                Err(why) => answer(asker, SettingsOutcome::Refused { why }),
+                Ok(None) => {
+                    let revision = actor.model.revision;
+                    let note = None;
+                    answer(asker, SettingsOutcome::Changed { revision, note })
+                }
+                Ok(Some(ending)) => {
+                    let has_its_word = confirmed.as_ref() == Some(&ending.judged);
+                    let loosens = actor.model.loosens(&ending.change, &ending.after);
+                    if let Some(loosens) = loosens.filter(|_| !has_its_word) {
+                        // It is looked up again once the word is there.
+                        hold(actor, change, asker, loosens, ending.judged, ends)
+                    } else {
+                        let announced = actor.model.end(ending);
+                        made(actor, asker, None, announced)
+                    }
+                }
+            });
+            continue;
+        }
         if still.is_some_and(|was| !actor.model.is_still(&change, was.as_ref())) {
             let why = OUT_OF_DATE.to_string();
-            done.push(answer(actor, asker, SettingsOutcome::Refused { why }, None));
+            done.push(answer(asker, SettingsOutcome::Refused { why }));
             continue;
         }
         // A person's change is judged for what it loosens, against what
         // the keeper holds. One that is saved is judged against the file
         // too, off the mailbox, with the write.
-        let judge = |after: &str| {
-            let held: toml::Table = actor.model.text.parse().unwrap_or_default();
-            let keys: Vec<Vec<String>> = change
-                .changes
-                .iter()
-                .flat_map(|one| touched(one, &held))
-                .collect();
-            (change.by == Caller::Person)
-                .then(|| {
-                    loosening::of(
-                        &actor.model.text,
-                        after,
-                        &keys,
-                        &actor.model.capped_by_program,
-                    )
-                })
-                .flatten()
-        };
+        let judge = |after: &str| actor.model.loosens(&change, after);
         match actor.model.check(&change) {
-            Err(why) => done.push(answer(actor, asker, SettingsOutcome::Refused { why }, None)),
+            Err(why) => done.push(answer(asker, SettingsOutcome::Refused { why })),
             Ok(Checked::Apply { after }) => {
                 let judged = Judged {
                     revision: actor.model.revision,
@@ -2014,20 +2349,11 @@ fn take_next(actor: &mut ManagedActor<Started, ConfigKeeper>) -> Doing {
                 };
                 if let Some(loosens) = judge(&after).filter(|_| confirmed.as_ref() != Some(&judged))
                 {
-                    done.push(hold(actor, change, asker, loosens, judged));
+                    done.push(hold(actor, change, asker, loosens, judged, ends));
                     continue;
                 }
                 let announced = actor.model.apply(&change, after);
-                let revision = announced.changed.revision;
-                done.push(answer(
-                    actor,
-                    asker,
-                    SettingsOutcome::Changed {
-                        revision,
-                        note: None,
-                    },
-                    Some(announced),
-                ));
+                done.push(made(actor, asker, None, announced));
             }
             Ok(Checked::Write { file, after }) => {
                 let edits: Vec<Edit> = change
@@ -2035,7 +2361,7 @@ fn take_next(actor: &mut ManagedActor<Started, ConfigKeeper>) -> Doing {
                     .iter()
                     .flat_map(SettingChange::edits)
                     .collect();
-                let turns = actor.model.turns.clone().unwrap_or_else(Turns::own);
+                let records = actor.model.records.clone().unwrap_or_default();
                 let in_force = judge(&after);
                 let person = change.by == Caller::Person;
                 let changes = change.changes.clone();
@@ -2079,7 +2405,7 @@ fn take_next(actor: &mut ManagedActor<Started, ConfigKeeper>) -> Doing {
                         // someone changed it in between, and it is judged
                         // again as it is now.
                         let read = Some(judged.file.as_deref());
-                        match config_file::apply_to(&turns, &file, &edits, read).await {
+                        match config_file::apply_to(&records, &file, &edits, read).await {
                             Ok(Saved::Done(note)) => break WriteResult::Done(note),
                             Ok(Saved::Moved) if tries < MOVED_TRIES => tries += 1,
                             Ok(Saved::Moved) => {
@@ -2112,6 +2438,7 @@ fn hold(
     asker: OutboundEnvelope,
     loosens: Loosens,
     judged: Judged,
+    ends: Ends,
 ) -> Doing {
     let ticket = SettingsTicket::new();
     actor.model.held = Some(HeldChange {
@@ -2119,42 +2446,108 @@ fn hold(
         word: loosens.word.clone().into(),
         change,
         judged,
+        ends,
     });
     let outcome = SettingsOutcome::Held {
         ticket,
         word: loosens.word,
         means: loosens.means,
     };
-    answer(actor, asker, outcome, None)
+    answer(asker, outcome)
 }
 
-/// Announces the change, then answers the asker: by the time whoever
-/// asked knows it is made, the broker has it for every listener.
-fn answer(
-    actor: &ManagedActor<Started, ConfigKeeper>,
+/// Answers a change that was not made.
+fn answer(asker: OutboundEnvelope, outcome: SettingsOutcome) -> Doing {
+    Box::pin(async move { asker.send(outcome).await })
+}
+
+/// Answers a change that was made, once it is in use.
+fn made(
+    actor: &mut ManagedActor<Started, ConfigKeeper>,
     asker: OutboundEnvelope,
-    outcome: SettingsOutcome,
-    announced: Option<Announced>,
+    note: Option<String>,
+    announced: Announced,
 ) -> Doing {
+    let outcome = SettingsOutcome::Changed {
+        revision: announced.changed.revision,
+        note,
+    };
+    hand_over(actor, announced, |settled| Then::Answer {
+        settled,
+        asker,
+        outcome,
+    })
+}
+
+/// Hands a change to the actors that own a setting. The rest is told when
+/// they have all taken it, so that whoever hears of the change can count
+/// on it: the next question goes by the new value. They are waited for off
+/// the mailbox, and that they are done comes back as a message.
+fn hand_over(
+    actor: &mut ManagedActor<Started, ConfigKeeper>,
+    announced: Announced,
+    then: impl FnOnce(Option<ConfigReloaded>) -> Then,
+) -> Doing {
+    let Announced {
+        held,
+        mut all_taken,
+        changed,
+        settled,
+    } = announced;
+    let revision = held.revision;
+    actor.model.taking = Some(Taking {
+        revision,
+        changed,
+        then: then(settled),
+    });
+    let keeper = actor.handle().clone();
+    actor.handle().tracker().spawn(async move {
+        // Nothing is ever sent: it ends when the last one lets go.
+        if tokio::time::timeout(TAKE_LIMIT, all_taken.recv())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                revision,
+                "a part of the runtime has not taken a changed setting in time"
+            );
+        }
+        keeper.send(Taken { revision }).await;
+    });
     let broker = actor.broker().clone();
+    Box::pin(async move { broker.broadcast(held).await })
+}
+
+/// Announces a change that is in use, and answers whoever asked for it.
+fn tell(broker: BrokerRef, taking: Taking) -> Doing {
+    let Taking { changed, then, .. } = taking;
     Box::pin(async move {
         // Announced before it is answered: whoever asked can then flush
         // the broker and know every listener has heard of the change.
-        if let Some(Announced {
-            held,
-            changed,
-            settled,
-        }) = announced
-        {
-            // The actors that own a setting first, then everyone else.
-            broker.broadcast(held).await;
-            broker.broadcast(changed).await;
-            if let Some(settled) = settled {
-                broker.broadcast(settled).await;
+        broker.broadcast(changed).await;
+        match then {
+            Then::Answer {
+                settled,
+                asker,
+                outcome,
+            } => {
+                if let Some(settled) = settled {
+                    broker.broadcast(settled).await;
+                }
+                asker.send(outcome).await;
             }
+            Then::Tell { read, tell } => tell_of_file(broker, read, tell).await,
         }
-        asker.send(outcome).await;
     })
+}
+
+/// Tells what an edited file says, and the program as well where `tell`.
+async fn tell_of_file(broker: BrokerRef, read: FileRead, tell: bool) {
+    let told = read.told.clone();
+    broker.broadcast(read).await;
+    if tell {
+        broker.broadcast(told).await;
+    }
 }
 
 /// Every key the configuration written as `text` sets, flattened to
@@ -2204,6 +2597,7 @@ fn flatten(under: &str, table: &toml::Table, found: &mut Vec<Setting>) {
 
 #[cfg(test)]
 mod tests {
+    use super::list::SettingSource;
     use super::*;
     use crate::actor_host::ActorHost;
 
@@ -2351,6 +2745,31 @@ webhook = { url = "https://hook:hunter5@hooks.example.com/in", listen = "127.0.0
         let settings = runtime.settings().await.expect("settings");
         runtime.shutdown().await.expect("a clean shutdown");
         assert_eq!(settings.file.as_deref(), Some(path.as_path()));
+
+        // One that starts on the file of another program says so too.
+        let runtime = crate::facade::ActonAI::builder()
+            .app_name("settings-only-read")
+            .config_file_is_only_read()
+            .from_config_file(&path)
+            .expect("a configuration")
+            .launch()
+            .await
+            .expect("the runtime starts");
+        let list = runtime.list_settings().await.expect("a list");
+        assert_eq!((list.file, list.only_read), (None, Some(path)));
+        let key = ["providers", "local", "temperature"];
+        let warmer = SettingChange::set(key, 0.9);
+        let change = ChangeSettings::for_this_run([warmer], Caller::Person);
+        runtime.change_settings(change).await.expect("answered");
+        let ended = runtime.end_for_this_run(key, Caller::Person).await;
+        let ended = ended.expect("answered");
+        assert!(matches!(
+            ended,
+            SettingsOutcome::Changed { revision: 2, .. }
+        ));
+        let settings = runtime.settings().await.expect("settings");
+        assert_eq!(settings.get(&key.join(".")), Some("0.2"));
+        runtime.shutdown().await.expect("a clean shutdown");
     }
 
     const COMMENTED: &str = r#"# The team's settings. Ask before changing.
@@ -2373,7 +2792,7 @@ temperature = 0.7   # warm on purpose
         std::fs::write(&file, text).expect("written");
         let config = crate::config::from_str(text).expect("a configuration");
         let kept = Kept {
-            turns: Some(Turns::kept_in(&folder.join("locks"))),
+            records: Some(ConfigRecords::kept_in(&folder.join("records"))),
             ..Kept::of(&config, Some(file.clone()))
         };
         (ConfigKeeper::spawn(runtime, kept).await, file)
@@ -2832,7 +3251,7 @@ temperature = 1.0
             local.temperature = Some(1.5);
         }
         let kept = Kept {
-            turns: Some(Turns::kept_in(&folder.path().join("locks"))),
+            records: Some(ConfigRecords::kept_in(&folder.path().join("records"))),
             ..Kept::of(&config, Some(file.clone()))
         };
         let keeper = ConfigKeeper::spawn(&mut runtime, kept).await;
@@ -3460,7 +3879,7 @@ pricing = { input_per_mtok = 1.0, output_per_mtok = 2.0 }
         put(&file, text);
         let config = crate::config::from_str(text).expect("a configuration");
         let kept = Kept {
-            turns: Some(Turns::kept_in(&folder.join("locks"))),
+            records: Some(ConfigRecords::kept_in(&folder.join("records"))),
             caps_live: true,
             providers: (config.clone().expanded().providers.into_keys())
                 .map(|name| (name, false))
@@ -3841,6 +4260,97 @@ plan = 1000
         listener.start().await
     }
 
+    /// Owns a setting, and takes a change to it once the gate is open.
+    #[acton_actor]
+    struct Owner {
+        gate: Option<tokio::sync::watch::Receiver<bool>>,
+    }
+
+    async fn owner(runtime: &mut ActorRuntime) -> tokio::sync::watch::Sender<bool> {
+        let (open, gate) = tokio::sync::watch::channel(false);
+        let mut owner = runtime.new_actor::<Owner>();
+        owner.model.gate = Some(gate);
+        owner.mutate_on::<ConfigHeld>(|actor, ctx| {
+            let not_taken = ctx.message().not_taken.clone();
+            let gate = actor.model.gate.clone();
+            Reply::pending(async move {
+                if let Some(mut gate) = gate {
+                    let _ = gate.wait_for(|open| *open).await;
+                }
+                drop(not_taken);
+            })
+        });
+        owner.handle().subscribe::<ConfigHeld>().await;
+        owner.start().await;
+        open
+    }
+
+    fn warmer(value: f64) -> ChangeSettings {
+        let temperature = SettingChange::set(["providers", "local", "temperature"], value);
+        ChangeSettings::for_this_run([temperature], Caller::Person)
+    }
+
+    /// Nobody is told of a change before its owner has it, the next one
+    /// waits behind it, and reads are answered meanwhile.
+    #[tokio::test]
+    async fn a_change_is_told_when_its_owner_has_taken_it() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let gate = owner(&mut runtime).await;
+        let listener = listener(&mut runtime).await;
+        let (keeper, _file) = keeper_on(&mut runtime, folder.path(), COMMENTED).await;
+
+        let mut first = Box::pin(keeper.ask(warmer(0.4)));
+        assert!(futures::poll!(&mut first).is_pending());
+        let mut second = Box::pin(keeper.ask(warmer(0.6)));
+        assert!(futures::poll!(&mut second).is_pending());
+        while keeper.ask(ReadSettings).await.expect("answered").revision == 0 {}
+        let settings = keeper.ask(ReadSettings).await.expect("answered");
+        assert_eq!(settings.revision, 1, "the second waits");
+        // A chat asks for the list before it takes a choice.
+        let list = keeper.ask(ListSettings).await.expect("answered");
+        assert_eq!(list.revision, 1);
+        assert!(futures::poll!(&mut first).is_pending());
+        let flushed = runtime.broker().ask(FlushBroadcasts).await;
+        flushed.expect("flushed");
+        let HeardSoFar(heard) = listener.ask(Heard).await.expect("answered");
+        assert!(heard.is_empty(), "{heard:?}");
+
+        gate.send_replace(true);
+        for (asked, wanted) in [(first, 1), (second, 2)] {
+            let outcome = asked.await.expect("answered");
+            assert!(
+                matches!(outcome, SettingsOutcome::Changed { revision, .. } if revision == wanted),
+                "{outcome:?}"
+            );
+        }
+        let flushed = runtime.broker().ask(FlushBroadcasts).await;
+        flushed.expect("flushed");
+        let HeardSoFar(heard) = listener.ask(Heard).await.expect("answered");
+        let revisions: Vec<u64> = heard.iter().map(|changed| changed.revision).collect();
+        assert_eq!(revisions, [1, 2]);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// An owner that never takes a change holds it up for a while, and
+    /// not for good.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_does_not_wait_for_good_for_an_owner_that_is_stuck() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let gate = owner(&mut runtime).await;
+        let (keeper, _file) = keeper_on(&mut runtime, folder.path(), COMMENTED).await;
+        let asked = tokio::time::Instant::now();
+        let outcome = keeper.ask(warmer(0.4)).await.expect("answered");
+        assert!(
+            matches!(outcome, SettingsOutcome::Changed { .. }),
+            "{outcome:?}"
+        );
+        assert!(asked.elapsed() >= TAKE_LIMIT);
+        gate.send_replace(true);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
     /// A saved change is in the file with its comments around it, in what
     /// the keeper answers, and announced once.
     #[tokio::test]
@@ -3921,6 +4431,229 @@ plan = 1000
         let settings = keeper.ask(ReadSettings).await.expect("answered");
         assert_eq!(settings.get("providers.local.top_p"), None);
         assert_eq!(settings.revision, 2);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// A mode for one chat ends with it, whichever way it went, and nobody
+    /// is asked for a word: it was in force before.
+    #[tokio::test]
+    async fn a_change_for_this_run_ends_at_what_was_before_it() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let key = || vec!["cli".to_string(), "approval".to_string()];
+        let auto = format!("{COMMENTED}\n[cli]\napproval = \"auto\"\n");
+        let (keeper, _file) = keeper_on(&mut runtime, folder.path(), &auto).await;
+        let end = || EndWithItsChat { key: key() };
+        let mode = async || {
+            let settings = keeper.ask(ReadSettings).await.expect("answered");
+            settings.get("cli.approval").map(str::to_string)
+        };
+
+        // There is nothing to end yet.
+        let outcome = keeper.ask(end()).await.expect("answered");
+        assert!(matches!(
+            outcome,
+            SettingsOutcome::Changed { revision: 0, .. }
+        ));
+        for stricter in ["ask", "deny"] {
+            let change = [SettingChange::set(key(), stricter)];
+            let change = ChangeSettings::for_this_run(change, Caller::Person);
+            keeper.ask(change).await.expect("answered");
+            assert_eq!(mode().await.as_deref(), Some(&*format!("\"{stricter}\"")));
+        }
+        let outcome = keeper.ask(end()).await.expect("answered");
+        assert!(matches!(outcome, SettingsOutcome::Changed { .. }));
+        assert_eq!(mode().await.as_deref(), Some("\"auto\""));
+
+        // One that was saved is the file's, and does not end.
+        let change = ChangeSettings::saved([SettingChange::set(key(), "deny")], Caller::Person);
+        keeper.ask(change).await.expect("answered");
+        keeper.ask(end()).await.expect("answered");
+        assert_eq!(mode().await.as_deref(), Some("\"deny\""));
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    fn path(key: &str) -> Vec<String> {
+        key.split('.').map(str::to_string).collect()
+    }
+
+    async fn entry_of(keeper: &ActorHandle, key: &str) -> list::SettingEntry {
+        let list = keeper.ask(ListSettings).await.expect("answered");
+        list.get(key).expect("it is listed").clone()
+    }
+
+    /// Whoever asks to end a change is held to the rules of a change: to go
+    /// back to more than there is now takes the person's word.
+    #[tokio::test]
+    async fn a_change_for_this_run_ends_by_the_rules_of_a_change() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let text = format!("{COMMENTED}\n[budget]\ntotal_usd = 5.0\nallow_unpriced = true\n");
+        let (keeper, file) = keeper_on(&mut runtime, folder.path(), &text).await;
+        let (cap, warmth) = ("budget.total_usd", "providers.local.temperature");
+        let set = async |key: &str, value: f64| {
+            let change = [SettingChange::set(path(key), value)];
+            let change = ChangeSettings::for_this_run(change, Caller::Person);
+            let outcome = keeper.ask(change).await.expect("answered");
+            assert!(matches!(outcome, SettingsOutcome::Changed { .. }));
+        };
+        let end = async |key: &str, by| {
+            let end = EndForThisRun::new(path(key), by);
+            keeper.ask(end).await.expect("answered")
+        };
+        set(cap, 1.0).await;
+        set(warmth, 0.1).await;
+
+        // Nothing holds the temperature back, so anybody may end it.
+        let outcome = end(warmth, Caller::Model).await;
+        assert!(matches!(
+            outcome,
+            SettingsOutcome::Changed { revision: 3, .. }
+        ));
+        let entry = entry_of(&keeper, warmth).await;
+        assert_eq!(
+            (&*entry.shown, &entry.source),
+            ("0.7", &SettingSource::File)
+        );
+        assert_eq!(entry.next, None);
+
+        for by in [Caller::Model, Caller::Program, Caller::File] {
+            let outcome = end(cap, by).await;
+            assert!(
+                matches!(outcome, SettingsOutcome::Refused { .. }),
+                "{by:?}: {outcome:?}"
+            );
+        }
+        let held = end(cap, Caller::Person).await;
+        let SettingsOutcome::Held {
+            ticket,
+            word,
+            means,
+        } = held
+        else {
+            panic!("the cap goes up again: {held:?}");
+        };
+        assert!(means[0].contains("$1.00 to $5.00"), "{means:?}");
+        let lower = entry_of(&keeper, cap).await;
+        assert_eq!(lower.source, SettingSource::ThisRun);
+
+        // What was agreed to is out of date once a setting changed.
+        set(cap, 0.5).await;
+        let confirm = |ticket, word| ConfirmChange { ticket, word };
+        let again = keeper.ask(confirm(ticket, word)).await.expect("answered");
+        let SettingsOutcome::Held {
+            ticket,
+            word,
+            means,
+        } = again
+        else {
+            panic!("it is judged again: {again:?}");
+        };
+        assert!(means[0].contains("$0.50 to $5.00"), "{means:?}");
+        let made = keeper.ask(confirm(ticket, word)).await.expect("answered");
+        assert!(matches!(made, SettingsOutcome::Changed { .. }));
+        let entry = entry_of(&keeper, cap).await;
+        assert_eq!(entry.value, Some(toml::Value::Float(5.0)));
+        assert_eq!((entry.source, entry.next), (SettingSource::File, None));
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), text);
+
+        for key in [Vec::new(), path("budget.no_such_key")] {
+            let named = !key.is_empty();
+            let outcome = keeper.ask(EndForThisRun::new(key, Caller::Person)).await;
+            let ended = matches!(outcome, Ok(SettingsOutcome::Changed { revision: 5, .. }));
+            assert_eq!(ended, named);
+        }
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// A price is one setting in the list with several keys in the file, and
+    /// ends whole, by the key the list gives it.
+    #[tokio::test]
+    async fn a_price_for_this_run_ends_as_one_setting() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let price = "providers.local.pricing";
+        let table = "input_per_mtok = 3.0\noutput_per_mtok = 15.0";
+        for (written, was) in [
+            (format!("\n[{price}]\n{table}\n"), SettingSource::File),
+            (String::new(), SettingSource::Default),
+        ] {
+            let text = format!("{COMMENTED}{written}");
+            let (keeper, _file) = keeper_on(&mut runtime, folder.path(), &text).await;
+            let before = entry_of(&keeper, price).await;
+            assert_eq!(before.source, was);
+            for (input, output) in [(4.0, 20.0), (5.0, 25.0)] {
+                let value = list::SettingKind::price(input, output);
+                let change = [SettingChange::set(path(price), value)];
+                let change = ChangeSettings::for_this_run(change, Caller::Person);
+                keeper.ask(change).await.expect("answered");
+            }
+            assert_eq!(
+                entry_of(&keeper, price).await.source,
+                SettingSource::ThisRun
+            );
+            let end = EndForThisRun::new(path(price), Caller::Person);
+            keeper.ask(end).await.expect("answered");
+            assert_eq!(entry_of(&keeper, price).await, before);
+            keeper.stop().await.expect("it stops");
+        }
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// The file of another program: its values are the file's, and nothing
+    /// is ever written to it.
+    #[tokio::test]
+    async fn a_file_that_is_only_read_is_known_and_never_written() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let file = folder.path().join("theirs.toml");
+        std::fs::write(&file, COMMENTED).expect("written");
+        let config = crate::config::from_str(COMMENTED).expect("a configuration");
+        let own = folder.path().join("own.toml");
+        std::fs::write(&own, COMMENTED).expect("written");
+        let warmth = "providers.local.temperature";
+        for save_to in [None, Some(own.clone())] {
+            let kept = Kept {
+                file_is_only_read: true,
+                save_to: save_to.clone(),
+                records: Some(ConfigRecords::kept_in(&folder.path().join("records"))),
+                ..Kept::of(&config, Some(file.clone()))
+            };
+            let keeper = ConfigKeeper::spawn(&mut runtime, kept).await;
+            let list = keeper.ask(ListSettings).await.expect("answered");
+            assert_eq!(list.file, save_to);
+            assert_eq!(list.only_read, save_to.is_none().then(|| file.clone()));
+            let saved = keeper.ask(cooler(Caller::Person)).await.expect("answered");
+            if save_to.is_none() {
+                assert_eq!(
+                    list.get(warmth).expect("listed").source,
+                    SettingSource::File
+                );
+                let SettingsOutcome::Refused { why } = saved else {
+                    panic!("it is not saved: {saved:?}");
+                };
+                assert!(
+                    why.contains("theirs.toml") && why.contains("only reads"),
+                    "{why}"
+                );
+                let change = [SettingChange::set(path(warmth), 0.1)];
+                let change = ChangeSettings::for_this_run(change, Caller::Person);
+                keeper.ask(change).await.expect("answered");
+                let entry = entry_of(&keeper, warmth).await;
+                assert_eq!(entry.source, SettingSource::ThisRun);
+                let next = entry.next.expect("the next start has another");
+                assert_eq!((&*next.shown, next.source), ("0.7", SettingSource::File));
+            } else {
+                assert!(
+                    matches!(saved, SettingsOutcome::Changed { .. }),
+                    "{saved:?}"
+                );
+            }
+            assert_eq!(std::fs::read_to_string(&file).expect("read"), COMMENTED);
+            let ours = std::fs::read_to_string(&own).expect("read");
+            assert_eq!(ours == COMMENTED, save_to.is_none());
+            keeper.stop().await.expect("it stops");
+        }
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
@@ -4012,8 +4745,8 @@ plan = 1000
         let folder = tempfile::tempdir().expect("a folder");
         let asks = format!("{COMMENTED}\n[cli]\napproval = \"ask\"\n");
         let (keeper, file) = keeper_on(&mut runtime, folder.path(), &asks).await;
-        let turns = Turns::kept_in(&folder.path().join("locks"));
-        let elsewhere = turns.held_elsewhere(&file);
+        let records = ConfigRecords::kept_in(&folder.path().join("records"));
+        let elsewhere = records.held_elsewhere(&file);
 
         // The same mode the file has: nothing is loosened.
         let same = ChangeSettings::saved(

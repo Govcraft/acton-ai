@@ -5,31 +5,37 @@
 //! `--skill-dir` flag that loads agent skills into the runtime; the model
 //! can then discover them via `list_skills` / `activate_skill`.
 
+mod making;
 mod one_message;
+mod place;
 
+pub(crate) use self::making::Going;
+use self::making::{Before, Making, Open, Word};
 use super::sampling::SamplingArgs;
-use crate::cli::chat_changes::ChatChanges;
-use crate::cli::chat_records::ChatRecords;
+use crate::approval::make_safe;
 use crate::cli::chat_session::{self, SessionChoice};
+use crate::cli::chat_ui::skills::Skills;
+use crate::cli::chat_ui::{outcome_lines, Left};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputWriter, ResponseMetadata};
+use crate::cli::overrides::Origins;
 use crate::cli::project::Project;
 use crate::cli::runtime::CliRuntime;
-use crate::cli::settings::keeper::{self, Reach};
-use crate::cli::settings::{self, Flags, Launch, Ready, Relist, Running, Source};
+use crate::cli::settings::Source;
 use crate::cli::trust::{Trust, TrustArgs};
 use crate::cli::ConfigSource;
-use crate::config::conversation::OpensOn;
+use crate::config::ActonAIConfig;
 use crate::conversation::DEFAULT_SYSTEM_PROMPT;
-use crate::memory::facts::window_holds_memory;
-use crate::memory::{MemoryTools, ProjectMemoryConfig};
-use crate::record::MemoryUse;
-use crate::secrets::Secrets;
+use crate::session::open::OpenedChat;
 use crate::session::row::Question;
+use crate::session::sessions::OpenSession;
+use crate::shell::ShellOptions;
+use crate::skills::SkillFolders;
 use acton_reactive::prelude::ActorHandleInterface as _;
 use serde::Serialize;
 use std::io::{self, Read as _};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Options for the chat command.
 #[derive(Debug, clap::Args)]
@@ -249,11 +255,19 @@ pub async fn execute<'a>(
         &args.skill_dirs,
         &trust,
         |mut builder| {
+            let mut folders = SkillFolders::new().with_own();
+            if let Some(answers) = crate::agreements::shared_file() {
+                folders = folders.with_project(&trust.workspace, answers);
+            }
+            builder = builder.skill_folders(folders);
             if let Some(file) = read_from {
                 builder = builder.config_file(file);
             }
             if let Some(file) = saved_to {
                 builder = builder.save_settings_to(file);
+            }
+            if let Some(folder) = source.config_records() {
+                builder = builder.config_records_in(folder);
             }
             if interactive {
                 // What the launch has to say while a local model loads, or
@@ -287,18 +301,15 @@ pub async fn execute<'a>(
         args.create,
         defaults.default_session.as_deref(),
     );
+    // What a chat that is made in this command runs under.
+    let new_chat_prompt = args
+        .system
+        .as_deref()
+        .or(defaults.default_system_prompt.as_deref())
+        .unwrap_or(DEFAULT_SYSTEM_PROMPT);
     // Claimed until the store stops: the session is this process's alone
     // for as long as it writes to it.
-    let opened = chat_session::open(
-        &store,
-        &choice,
-        &project,
-        args.system
-            .as_deref()
-            .or(defaults.default_system_prompt.as_deref())
-            .unwrap_or(DEFAULT_SYSTEM_PROMPT),
-    )
-    .await?;
+    let opened = chat_session::open(&store, &choice, &project, new_chat_prompt).await?;
     let earlier_chat_note = if opened.created && opened.session.project.is_some() {
         chat_session::earlier_chat_note(
             &opened,
@@ -308,69 +319,8 @@ pub async fn execute<'a>(
     } else {
         None
     };
-    // What the session remembers of the settings changed in it comes under
-    // this command's flags and over the configuration.
-    let remembered = opened.settings.clone();
-    let own = remembered.clone().asked_for(
-        provider_override.map(str::to_string),
-        args.sampling.params(args.extra_body.as_ref()),
-    );
-    let sampling = own.sampling();
-    // A session that was moved to another provider reopens on it, unless
-    // this command names one. A provider the configuration no longer has
-    // cannot answer, and the chat says so.
-    let opens_on = own.opens_on(&rt.ai.providers());
-    let default = rt.ai.default_provider_name();
-    let moved_note = match &opens_on {
-        // The conversation stayed on this machine or the person's own
-        // network, and the provider that would answer now is elsewhere.
-        // Nothing is sent there on the strength of a default.
-        OpensOn::AskFirst { gone, host } => {
-            let program = crate::cli::program_name();
-            let gone = gone_provider(gone, &rt.ai.providers());
-            return Err(CliError::configuration(format!(
-                "session '{}' was on {gone}. The default provider, '{default}', would send this conversation to \
-                 {host}, and until now it stayed on this machine or your own network. Nothing \
-                 was sent. Name the provider to use: `{program} chat --session {} --provider \
-                 NAME`. `/model NAME` in the chat then keeps the session there.",
-                opened.session.name, opened.session.name
-            )));
-        }
-        OpensOn::DefaultInstead { gone } => Some(format!(
-            "This session was on {}. It is on '{default}' now.",
-            gone_provider(gone, &rt.ai.providers())
-        )),
-        _ => None,
-    };
-    let own_provider = match opens_on {
-        OpensOn::Chosen(name) if provider_override.is_none() => Some(name),
-        _ => None,
-    };
-    // A chat that reopens on a provider other than the configuration's
-    // says which, so that nobody takes one model's answers for another's.
-    let moved_note = moved_note.or_else(|| {
-        let own = own_provider.as_deref()?;
-        (own != rt.ai.default_provider_name()).then(|| {
-            format!(
-                "This session is on '{own}' ({}), where /model put it. Your configuration's \
-                 default is '{}'.",
-                rt.ai.provider_model(own).unwrap_or_else(|| own.to_string()),
-                rt.ai.default_provider_name()
-            )
-        })
-    });
-    let provider = own_provider
-        .clone()
-        .unwrap_or_else(|| rt.ai.default_provider_name().to_string());
-    rt.ai.check_sampling(&provider, &sampling)?;
     let passed_over = !opened.passed_over.is_empty();
     let which_chat_note = chat_session::which_chat_note(&opened, &crate::cli::program_name());
-    let unprotected_note = opened.unprotected.as_ref().map(|why| {
-        format!(
-            "This session is not kept to one terminal here: {why}. Don't open it in a second \
-             one while this chat runs."
-        )
-    });
     let session_origin = if opened.created { "created" } else { "resumed" };
     // Where the session's name came from, for `/settings`. The flag and
     // `ACTON_SESSION` arrive as one value, so the variable is named only
@@ -386,202 +336,19 @@ pub async fn execute<'a>(
     } else {
         Source::Because("this project".to_string())
     };
-    let last = if interactive && !output.is_quiet() {
-        chat_session::last_exchange(&opened, &store).await
-    } else {
-        None
-    };
-    // Each turn is saved for its own place behind these.
-    let saved = opened.saved();
-    let session_name = opened.session.name.clone();
-
-    // The CLI flag wins, followed by any prompt persisted
-    // on the session, then the configured or library default.
-    let (system, system_source) = if let Some(s) = args.system.clone() {
-        (s, "cli-flag")
-    } else if let Some(s) = opened.session.system_prompt.clone() {
-        (s, "session-persisted")
-    } else if let Some(s) = defaults.default_system_prompt.clone() {
-        (s, "config-default")
-    } else {
-        (DEFAULT_SYSTEM_PROMPT.to_string(), "default")
-    };
-
-    tracing::info!(
-        session = %session_name,
-        origin = %session_origin,
-        conversation_id = %opened.session.conversation_id,
-        history_len = opened.history.len(),
-        project = %project.root().display(),
-        "chat session resolved",
-    );
-    tracing::info!(
-        source = %system_source,
-        len = system.len(),
-        prompt = %system,
-        "system prompt",
-    );
-
+    // Whether the chat runs on the pinned screen.
+    let pinned = interactive && crate::cli::chat_ui::pinned();
     // Determine message source
     let message = resolve_message(args)?;
 
-    // A chat on the pinned screen tells the model how its answers are
-    // shown. Like the instruction files, this is said on every run and
-    // never stored with the session: a session resumed in a pipe is not
-    // told it, and one with colours off is told what is true there.
-    let system = match crate::cli::chat_ui::screen_note().filter(|_| message.is_none()) {
-        Some(note) => with_screen_note(&system, note),
-        None => system,
-    };
-
-    // What earlier chats saved about this project. Like the AGENTS.md
-    // files, the facts are read fresh on every run and never stored with
-    // the session, so one that is corrected or forgotten is gone from the
-    // next start.
-    let window = rt.ai.context_window_for(&provider);
-    let window_tokens = window.as_ref().map(|window| window.config().max_tokens);
-    let memory_wanted = !(args.no_memory || defaults.memory == Some(false));
-    let memory = if memory_wanted && window_holds_memory(window_tokens) {
-        let config = ProjectMemoryConfig::new(rt.open_facts().await?, project.key())
-            .in_app(crate::cli::APP_NAME)
-            .for_session(&session_name)
-            .counting_turns_in(store.clone())
-            .within(window);
-        Some(rt.open_memory(config).await?)
-    } else {
-        None
-    };
-    let (project_memory, memory) = memory.unzip();
-    let memory_note = match (&memory, window_tokens) {
-        (Some(memory), _) => crate::cli::project_memory::note(memory, &crate::cli::program_name()),
-        // Left out for want of room, not because anyone turned it off:
-        // say so, or facts saved earlier seem to have been lost.
-        (None, Some(tokens)) if memory_wanted => Some(format!(
-            "Memory is off in this chat: the model's window of {tokens} tokens is too small \
-             for it."
-        )),
-        (None, _) => None,
-    };
-    let instructed = rt.system_prompt(&system);
-    let system_prompt = memory
-        .as_ref()
-        .map_or_else(|| instructed.clone(), |memory| memory.after(&instructed));
-
-    // The settings keeper owns what `/settings` shows and changes. It is
-    // told how to reach the two actors a change can take effect in at
-    // once: the approval desk and this conversation.
-    let keeper = match &listed {
-        Some((config, origins, provider_from)) => {
-            let ready: Vec<Ready> = rt
-                .ai
-                .provider_names()
-                .map(|name| Ready {
-                    window: rt
-                        .ai
-                        .context_window_for(&name)
-                        .map(|window| window.config().max_tokens)
-                        .zip(rt.ai.context_window_source(&name)),
-                    summaries: rt.ai.compaction_for(&name).is_some(),
-                    name,
-                })
-                .collect();
-            // A chat with a provider on a ChatGPT plan lists the sign-in.
-            let on_a_plan = rt
-                .ai
-                .provider_names()
-                .any(|name| rt.ai.uses_chatgpt_plan(&name));
-            #[cfg(any(feature = "tls-ring", feature = "fips"))]
-            let signed_in = if on_a_plan {
-                Some(
-                    crate::cli::runtime::chatgpt_not_ready(&rt.ai)
-                        .await
-                        .is_none(),
-                )
-            } else {
-                None
-            };
-            #[cfg(not(any(feature = "tls-ring", feature = "fips")))]
-            let signed_in = on_a_plan.then_some(false);
-            let relist = Relist {
-                config: config.clone(),
-                origins: origins.clone(),
-                approval_flag: flags.approval,
-                flags: Flags {
-                    effort: args.sampling.reasoning_effort,
-                    temperature: args.sampling.temperature,
-                    max_tokens: args.sampling.max_tokens,
-                },
-                provider_from: *provider_from,
-                running: Running {
-                    approval: trust.approval,
-                    sandboxed: rt.ai.sandbox_config().is_some(),
-                    workspace: trust.workspace.clone(),
-                    workspace_flag: flags.workspace,
-                    window: None,
-                    summaries: false,
-                    tool_rounds: rt.ai.default_max_tool_rounds(),
-                    session: session_name.clone(),
-                    session_source,
-                    remembered: remembered.clone(),
-                    windows: Vec::new(),
-                    signed_in,
-                    caps_live: rt.ai.caps_follow_configuration(),
-                    limits_live: rt.ai.limits_live(),
-                },
-                ready,
-            };
-            let running = relist.on(&provider);
-            let sheet = settings::sheet(
-                Launch {
-                    config,
-                    origins,
-                    provider_flag: provider_override,
-                    approval_flag: flags.approval,
-                    flags: relist.flags,
-                    provider_from: *provider_from,
-                },
-                Some(&running),
-            )?;
-            let reach = Reach {
-                approvals: rt.approvals().cloned(),
-                // The conversation is built below, with a tool that asks
-                // this keeper, and is handed over once it exists.
-                conversation: None,
-                own: own.clone(),
-                config: Some(rt.ai.config_keeper().clone()),
-                session: Some(keeper::Session {
-                    store: store.clone(),
-                    name: session_name.clone(),
-                }),
-                relist: Some(relist),
-                runtime: Some(rt.ai.clone()),
-            };
-            let mut runtime = rt.ai.runtime().clone();
-            Some(keeper::start(&mut runtime, sheet, reach).await)
-        }
-        None => None,
-    };
-
-    // Build the Conversation. The exit tool is always enabled for the CLI
-    // because the interactive REPL below depends on the model being able to
-    // terminate the session via the `exit_conversation` tool.
     // The project's AGENTS.md files are read fresh on every run and never
     // stored with the session, so editing one takes effect on the next start.
     let agents = match crate::agreements::shared_file().filter(|_| ask_about_files) {
         Some(answers) => {
-            let around = crate::cli::chat_ui::Around {
-                prompt: system,
-                memory: memory.clone(),
-            };
             let mut runtime = rt.ai.runtime().clone();
             Some(
-                crate::cli::chat_ui::AgentsDesk::open(
-                    &mut runtime,
-                    &trust.workspace,
-                    answers,
-                    around,
-                )
-                .await,
+                crate::cli::chat_ui::AgentsDesk::open(&mut runtime, &trust.workspace, answers)
+                    .await,
             )
         }
         None => None,
@@ -590,64 +357,45 @@ pub async fn execute<'a>(
         "AGENTS.md files are left out: there is no configuration folder to keep your answers in."
             .to_string()
     });
-    let one_message = message.is_some();
-    let mut conv = opened
-        .conversation(&rt.ai)
-        .system(if one_message {
-            // The session puts what the model is told of memory after it.
-            instructed.clone()
-        } else {
-            system_prompt
-        })
-        .sampling(sampling)
-        .with_exit_tool();
-    if let Some(told) = &memory {
-        conv = conv.restore(told.resume(opened.history.clone()));
-    }
-    if args.no_tool_history {
-        conv = conv.keep_tool_rounds(false);
-    }
-    if let Some(memory) = &project_memory {
-        // The tools act for this project and this session and nothing
-        // else. Each call is a request to the chat's memory actor, and is
-        // checked, asked about and audited like any other tool call.
-        conv = MemoryTools::new(memory.clone()).install(conv)?;
-        // A question about forgetting or correcting a fact shows what
-        // the fact says, which the id the model gives does not.
-        if let Some(approvals) = rt.approvals().filter(|_| !one_message) {
-            approvals.show_facts_of(memory);
-        }
-    }
-    if let Some(keeper) = &keeper {
-        // The model can look its own settings up instead of guessing at
-        // them from the files it happens to see.
-        conv = settings::tool::install(conv, keeper.clone())?;
-    }
-    let conv = conv.build().await;
-    // One ID for the chat, in the session database and everywhere else.
-    let conversation_id = conv.id().clone();
-    if let Some(keeper) = &keeper {
-        keeper
-            .send(keeper::Attach {
-                conversation: conv.clone(),
-            })
-            .await;
-    }
-    if let Some(own) = &own_provider {
-        conv.set_provider(own.clone()).await?;
-    }
 
-    // What a record of a turn says of the chat it belongs to.
-    let recorded = crate::cli::chat_records::Chat {
-        conversation: &conversation_id,
-        session: &session_name,
-        // A chat has the tools to change what is saved.
-        memory: memory.as_ref().map(MemoryUse::of),
-        tool_history: conv.keeps_tool_rounds(),
+    let making = Making {
+        rt: &rt,
+        args,
+        trust: &trust,
+        project: &project,
+        store: &store,
+        defaults: &defaults,
+        provider_override,
+        going: Going {
+            ai: rt.ai.clone(),
+            provider_override: provider_override.map(ToString::to_string),
+            sampling: args.sampling.params(args.extra_body.as_ref()),
+        },
+        flags,
+        listed: listed.as_ref(),
+        tells_of_files: agents.is_none(),
+        // Each turn is recorded as a run is, unless that is turned off: the
+        // record is what a receipt is read from. The oldest records go once
+        // together they take more than the limit. The line prompt has
+        // nowhere to show a receipt, and records nothing it could not show.
+        records: defaults.record_chat.unwrap_or(true) && (pinned || !interactive),
     };
-
-    // The files its tools change, for going back.
-    let changes = ChatChanges::start(&rt, &defaults, &store, &conversation_id).await;
+    // The conversation goes to nobody new without the person's word.
+    let word = if interactive {
+        let standing = making.going.standing().await;
+        let place = making.going.new_place(&opened, &store, &standing).await;
+        let place = place.map_err(chat_session::not_opened)?;
+        if let Some(place) = &place {
+            if !place::ask(&opened.session.name, place).await {
+                rt.shutdown().await?;
+                return Ok(());
+            }
+        }
+        Word::Person(place)
+    } else {
+        Word::Nobody
+    };
+    let mut open = making.open(opened, session_source, word, None).await?;
 
     match message {
         Some(msg) => {
@@ -662,38 +410,45 @@ pub async fn execute<'a>(
             if let Some(note) = which_chat_note.as_deref().filter(|_| passed_over) {
                 output.status(note)?;
             }
-            if let Some(note) = &unprotected_note {
+            if let Some(note) = unprotected_note(&open.opened) {
                 tracing::warn!("{note}");
             }
             rt.warn_of_instructions_left_out();
             // Which provider answers is not what the configuration says.
-            if let Some(note) = moved_note.as_deref().filter(|_| !output.is_quiet()) {
+            if let Some(note) = open.moved_note.as_deref().filter(|_| !output.is_quiet()) {
                 output.status(note)?;
             }
             // Single-shot mode: send one message and output response
             let content = super::message_with_images(&msg, &args.images)?;
 
-            // The turn is recorded as a turn of the interactive chat is,
-            // in the same place and under the same limit, so what a
-            // one-line question did can be read afterwards: `/receipt` in
-            // the chat shows it, and `case` takes it.
-            let records = if defaults.record_chat.unwrap_or(true) {
-                ChatRecords::start(&rt, &trust, defaults.record_chat_max_mb, recorded).await
-            } else {
-                None
-            };
+            // The turn is recorded as a turn of the interactive chat is, in
+            // the same place and under the same limit, so what a one-line
+            // question did can be read afterwards: `/receipt` in the chat
+            // shows it, and `case` takes it.
             let chat = one_message::Chat {
                 ai: &rt.ai,
                 store: &store,
-                opened: &opened,
-                conversation: &conv,
+                opened: &open.opened,
+                conversation: &open.conv,
                 sources: rt.context_sources(),
-                settings: own,
-                memory: project_memory.zip(memory),
-                changes,
-                records,
+                settings: open.settings,
+                memory: open.memory,
+                changes: open.changes,
+                records: open.records,
             };
-            chat.answer(Question::from(&content), output).await?;
+            let mut asked = Question::from(&content);
+            // `-m "/name"` starts a skill, as it does at the input box. Any
+            // other text is sent as it is.
+            let skills = Skills::of(&rt.ai);
+            if let Some((shown, _)) = skills.waits(&asked.text) {
+                return Err(CliError::request(format!(
+                    "this skill comes from the project, and you have not agreed to use it: {}. \
+                     Start it once in the interactive chat, which shows it to you and asks",
+                    make_safe(&shown.path.display().to_string())
+                )));
+            }
+            asked.skill = skills.started(&asked.text).map(Arc::new);
+            chat.answer(asked, output).await?;
         }
         None => {
             // Interactive mode — only valid when stdin is a TTY
@@ -703,162 +458,218 @@ pub async fn execute<'a>(
             tracing::info!(mode = "interactive", "entering chat loop");
             // Drive the richer CLI REPL: reedline line editor, persistent
             // per-session history, slash commands, styled labels + spinner.
-            let typed =
-                crate::cli::typed::ChatTyped::open(&rt, &conversation_id, &session_name).await;
             let theme = crate::cli::chat_ui::style::Theme::resolve();
-            let provider_name = provider.clone();
-            let provider_count = rt.ai.provider_names().count();
-            let banner_info = crate::cli::chat_ui::banner::BannerInfo {
-                session: &session_name,
-                origin: session_origin,
-                provider: &provider_name,
-                history_len: conv.len(),
-                provider_count,
-                workspace: &trust.workspace,
-                approval: trust.approval,
-                sandboxed: rt.ai.sandbox_config().is_some(),
-                instruction_files: match &agents {
-                    Some(agents) => agents.in_force().await,
-                    None => 0,
-                },
+            // `/settings` can change the mode while the chat is open.
+            let approval_now = async || match rt.approvals() {
+                Some(desk) => desk.mode().await.unwrap_or(trust.approval),
+                None => trust.approval,
             };
-            crate::cli::chat_ui::banner::print_startup(&banner_info, output, &theme);
+            let start_banner =
+                async |session: &str, origin: &str, provider: &str, history_len: usize| {
+                    let banner_info = crate::cli::chat_ui::banner::BannerInfo {
+                        session,
+                        origin,
+                        provider,
+                        history_len,
+                        provider_count: rt.ai.provider_names().count(),
+                        workspace: &trust.workspace,
+                        approval: approval_now().await,
+                        sandboxed: rt.ai.sandbox_config().is_some(),
+                        instruction_files: match &agents {
+                            Some(agents) => agents.in_force().await,
+                            None => 0,
+                        },
+                    };
+                    crate::cli::chat_ui::banner::print_startup(&banner_info, output, &theme);
+                };
+            start_banner(
+                &open.opened.session.name,
+                session_origin,
+                &open.provider,
+                open.conv.len(),
+            )
+            .await;
             if let Some(note) = earlier_chat_note.as_deref().filter(|_| !output.is_quiet()) {
                 output.status(&format!("{}{note}{}", theme.dim_open, theme.dim_close))?;
             }
-            // A plan is used up by the request and not by the dollar, which
-            // a person watching a spend figure would otherwise not learn.
-            let on_plan = rt.ai.uses_chatgpt_plan(&provider_name);
-            #[cfg(any(feature = "tls-ring", feature = "fips"))]
-            let not_ready = if on_plan {
-                crate::cli::runtime::chatgpt_not_ready(&rt.ai).await
-            } else {
-                None
-            };
-            #[cfg(not(any(feature = "tls-ring", feature = "fips")))]
-            let not_ready: Option<String> = None;
-            let plan_note = on_plan.then(|| match not_ready {
-                // The chat starts all the same: the person is here, and
-                // signing in is one command away.
-                Some(reason) => format!(
-                    "This chat uses your ChatGPT plan, and {reason}. {}",
-                    how_to_sign_in(crate::cli::chat_ui::pinned())
-                ),
-                None => "Using your ChatGPT plan: requests count against its limits, which \
-                         https://chatgpt.com/settings/usage shows. They cost no dollars here."
-                    .to_string(),
-            });
-            for note in [
-                &which_chat_note,
-                &unprotected_note,
-                &moved_note,
-                &plan_note,
-                &agents_note,
-            ]
-            .into_iter()
-            .flatten()
-            {
+            for note in [&which_chat_note, &agents_note].into_iter().flatten() {
                 if !output.is_quiet() {
                     output.status(&format!("{}{note}{}", theme.dim_open, theme.dim_close))?;
                 }
             }
-            if let Some(note) = memory_note.as_deref().filter(|_| !output.is_quiet()) {
-                output.status(&format!("{}{note}{}", theme.dim_open, theme.dim_close))?;
-            }
-
-            // Per-turn persistence: each finished turn (and its tool-result
-            // messages) is flushed inside the REPL. A Ctrl+C or crash
-            // therefore loses at most the current in-flight turn.
-            let persist = crate::cli::chat_ui::PersistCtx {
-                store: &store,
-                conversation_id: &conversation_id,
-                session_name: &session_name,
-                saved,
-                runtime: Some(&rt.ai),
-                secrets: Secrets::default(),
-            };
-
-            // Each turn is recorded as a run is, unless that is turned
-            // off: the record is what a receipt is read from. The oldest
-            // records go once together they take more than the limit.
-            let records = if defaults.record_chat.unwrap_or(true) {
-                ChatRecords::start(&rt, &trust, defaults.record_chat_max_mb, recorded).await
-            } else {
-                None
-            };
+            say_of(&open, &rt, output, &theme).await?;
 
             let started_at = std::time::Instant::now();
             // Read from what launch settled, not from the mode: with an
             // allowlist in force nobody is asked, whatever the mode says.
             let allowlist =
                 rt.ai.approval_in_force() == crate::safe_defaults::ApprovalInForce::Allowlist;
-            let run_options = crate::cli::chat_ui::RunOptions {
-                typed,
-                persist: Some(persist),
-                render_markdown: args.render,
-                approvals: rt.approvals().cloned(),
-                settings: keeper.clone().map(|keeper| {
-                    crate::cli::chat_ui::SettingsDesk::new(
-                        keeper,
-                        rt.ai.sandbox_config().is_some(),
-                        allowlist,
-                    )
-                    .with_providers_of(rt.ai.clone())
-                }),
-                facts: crate::cli::chat_ui::Facts {
-                    session: session_name.clone(),
-                    provider: provider_name.clone(),
-                    model: rt
-                        .ai
-                        .provider_model(&provider_name)
-                        .unwrap_or_else(|| provider_name.clone()),
-                    safety: crate::cli::chat_ui::safety_summary(
-                        rt.ai.sandbox_config().is_some(),
-                        trust.approval,
-                        allowlist,
-                    ),
-                    safety_short: crate::cli::chat_ui::safety_in_short(
-                        rt.ai.sandbox_config().is_some(),
-                        trust.approval,
-                        allowlist,
-                    ),
-                    workspace: Some(trust.workspace.clone()),
-                },
-                cases: crate::cli::chat_ui::CaseDesk {
-                    // Named as the person would type it, when the chat was
-                    // started in the workspace.
-                    dataset: match std::env::current_dir() {
-                        Ok(here) if here == trust.workspace => PathBuf::from("cases.jsonl"),
-                        _ => trust.workspace.join("cases.jsonl"),
-                    },
-                    suggest: defaults.suggestions.unwrap_or(true),
-                    again: Some(again.clone()),
-                },
-                memory: project_memory.clone(),
-                notify: defaults.notify.unwrap_or(true),
-                last,
-                agents,
-                records,
-                changes,
+            let mut went_back = None;
+            let mut trouble = Vec::new();
+            let mut last = if output.is_quiet() || open.opened.created {
+                None
+            } else {
+                crate::session::row::last_exchange(&open.rows)
             };
-            let run_result = crate::cli::chat_ui::run(&conv, &rt.ai, run_options).await;
+            // A signal ended the chat, and there may be no terminal any more.
+            let mut is_cut_off = false;
+            let run_result = loop {
+                let approval = approval_now().await;
+                let chat = {
+                    let commands = ShellOptions::new().dir(&trust.workspace);
+                    let mut chat = OpenSession::new(&rt.ai, &open.conv)
+                        .saved_as(&open.opened, &store)
+                        .with_rows(open.rows.clone())
+                        .with_settings(open.settings.clone())
+                        .with_commands(commands);
+                    chat = match &agents {
+                        Some(agents) => chat.with_instructions(agents.files()),
+                        None => chat.with_sources(rt.context_sources()),
+                    };
+                    if let Some((memory, told)) = &open.memory {
+                        chat = chat.with_memory(memory, told.clone());
+                    }
+                    if let Some(tool) = &open.settings_tool {
+                        chat = chat.with_settings_tool(tool);
+                    }
+                    if let Some(changes) = &open.changes {
+                        chat = chat.keeping_files(changes.handle());
+                    }
+                    if let Some(records) = &open.records {
+                        chat = chat.with_records(records.handle());
+                    }
+                    chat
+                };
+                let run_options = crate::cli::chat_ui::RunOptions {
+                    open: chat,
+                    typed: open.typed.take(),
+                    render_markdown: args.render,
+                    settings: open.keeper.clone().map(|keeper| {
+                        crate::cli::chat_ui::SettingsDesk::new(
+                            keeper,
+                            rt.ai.sandbox_config().is_some(),
+                            allowlist,
+                        )
+                        .with_providers_of(rt.ai.clone())
+                    }),
+                    facts: crate::cli::chat_ui::Facts {
+                        session: open.opened.session.name.clone(),
+                        provider: open.provider.clone(),
+                        model: crate::cli::chat_ui::who_answers(&rt.ai, &open.provider)
+                            .unwrap_or_else(|| open.provider.clone()),
+                        safety: crate::cli::chat_ui::safety_summary(
+                            rt.ai.sandbox_config().is_some(),
+                            approval,
+                            allowlist,
+                        ),
+                        safety_short: crate::cli::chat_ui::safety_in_short(
+                            rt.ai.sandbox_config().is_some(),
+                            approval,
+                            allowlist,
+                        ),
+                        workspace: Some(trust.workspace.clone()),
+                    },
+                    cases: crate::cli::chat_ui::CaseDesk {
+                        // Named as the person would type it, when the chat was
+                        // started in the workspace.
+                        dataset: match std::env::current_dir() {
+                            Ok(here) if here == trust.workspace => PathBuf::from("cases.jsonl"),
+                            _ => trust.workspace.join("cases.jsonl"),
+                        },
+                        suggest: defaults.suggestions.unwrap_or(true),
+                        again: Some(again.clone()),
+                    },
+                    memory: open.memory.as_ref().map(|(memory, _)| memory.clone()),
+                    notify: defaults.notify.unwrap_or(true),
+                    last,
+                    agents: agents.clone(),
+                    records: open.records.take(),
+                    went_back: went_back.take(),
+                    others: crate::cli::chat_ui::chats::Finding {
+                        store: store.clone(),
+                        project: project.key().to_string(),
+                        name: project.session_name().to_string(),
+                        system_prompt: new_chat_prompt.to_string(),
+                        going: making.going.clone(),
+                    },
+                    trouble: std::mem::take(&mut trouble),
+                };
+                let recorded_by = run_options
+                    .records
+                    .as_ref()
+                    .map(|kept| kept.handle().clone());
+                let left = crate::cli::chat_ui::run(&open.conv, &rt.ai, run_options).await;
+                let (went, settings) = match left {
+                    Ok(Left::WentBack { went, settings }) => (went, settings),
+                    Ok(Left::Over) => break Ok(()),
+                    Ok(Left::CutOff) => {
+                        is_cut_off = true;
+                        break Ok(());
+                    }
+                    Ok(Left::ForAnother { chat, place, lost }) => {
+                        let left = &open.opened.session.name;
+                        if let Err(error) = chat_session::touch(&store, left).await {
+                            tracing::warn!(%error, "when the chat was used last is not saved");
+                        }
+                        trouble.extend(lost);
+                        let before = Before {
+                            keeper: open.keeper.clone(),
+                            recorded_by,
+                        };
+                        let changed = making.change_to(*chat, place, &open, before).await;
+                        let (next, origin, why) = match changed {
+                            Ok(changed) => changed,
+                            Err(error) => break Err(error),
+                        };
+                        trouble.extend(why);
+                        std::mem::replace(&mut open, next).let_go().await;
+                        last = crate::session::row::last_exchange(&open.rows);
+                        crate::cli::chat_ui::start_on_an_empty_window();
+                        let name = &open.opened.session.name;
+                        start_banner(name, origin, &open.provider, open.conv.len()).await;
+                        if let Err(error) = say_of(&open, &rt, output, &theme).await {
+                            break Err(error);
+                        }
+                        continue;
+                    }
+                    Err(error) => break Err(CliError::from(error)),
+                };
+
+                // The session is another conversation now.
+                let chosen = std::sync::Arc::unwrap_or_clone(settings);
+                if let Err(error) = making.go_on(&mut open, chosen, recorded_by).await {
+                    // What went back is known only here, and files may
+                    // have.
+                    for line in outcome_lines(&went, &trust.workspace) {
+                        let _ = output.status(&line.text());
+                    }
+                    break Err(error);
+                }
+                last = crate::session::row::last_exchange(&open.rows);
+                went_back = Some(*went);
+                crate::cli::chat_ui::start_on_an_empty_window();
+                let name = &open.opened.session.name;
+                start_banner(name, "resumed", &open.provider, open.conv.len()).await;
+            };
             // The keeper was started for this chat and ends with it.
-            if let Some(keeper) = keeper {
+            if let Some(keeper) = open.keeper {
                 // Nothing is left to do for a keeper that will not stop:
                 // the runtime's own shutdown below ends it.
                 let _stopped = keeper.stop().await;
             }
 
-            // The REPL saves every turn as it completes, so by the time we
-            // land here the DB is already up to date. Marking the session
-            // active is idempotent and cheap — do it once more to bump the
-            // last-used timestamp on clean exit.
-            chat_session::touch(&store, &session_name).await?;
-            let history_len = conv.history().len();
+            let history_len = open.conv.history().len();
 
+            // What a chat ends with goes before anything that may fail after
+            // it: it can be that something is not saved.
             if run_result.is_ok() {
+                // Every turn is saved as it completes. The session's
+                // last-used time is that of the clean exit.
+                chat_session::touch(&store, &open.opened.session.name).await?;
+            }
+            if run_result.is_ok() && !is_cut_off {
                 crate::cli::chat_ui::banner::print_exit_summary(
-                    &session_name,
+                    &open.opened.session.name,
                     history_len,
                     started_at.elapsed(),
                     output,
@@ -867,7 +678,7 @@ pub async fn execute<'a>(
             // Warnings logged while the chat owned the terminal were kept
             // out of it. Say where they went.
             let logged = crate::cli::runtime::diverted_log_lines();
-            if logged > 0 && !output.is_quiet() {
+            if logged > 0 && !output.is_quiet() && !is_cut_off {
                 if let Some(path) = crate::cli::runtime::diverted_log_path() {
                     eprintln!(
                         "{}{logged} log {} written to {}{}",
@@ -890,13 +701,73 @@ pub async fn execute<'a>(
     Ok(())
 }
 
+/// What `/settings` lists: the configuration as the chat runs with it, which
+/// of its values the file holds, and where the provider came from when the
+/// configuration has none.
+type Listed = (ActonAIConfig, Origins, Option<&'static str>);
+
 /// What the command line itself asked for, noted before the configured
 /// defaults are laid under it.
+#[derive(Clone, Copy)]
 struct AskedFor {
     /// `--approval`.
     approval: Option<crate::config::ApprovalMode>,
     /// `--workspace` was given.
     workspace: bool,
+}
+
+/// Says that nothing keeps a session to one terminal, where that is so.
+fn unprotected_note(opened: &OpenedChat) -> Option<String> {
+    opened.unprotected.as_ref().map(|why| {
+        format!(
+            "This session is not kept to one terminal here: {why}. Don't open it in a second \
+             one while this chat runs."
+        )
+    })
+}
+
+/// Says under the banner what there is to know of the chat `open`.
+async fn say_of(
+    open: &Open,
+    rt: &CliRuntime,
+    output: &OutputWriter,
+    theme: &crate::cli::chat_ui::style::Theme,
+) -> Result<(), CliError> {
+    if output.is_quiet() {
+        return Ok(());
+    }
+    // A plan is used up by the request and not by the dollar, which a
+    // person watching a spend figure would otherwise not learn.
+    let on_plan = rt.ai.uses_chatgpt_plan(&open.provider);
+    #[cfg(any(feature = "tls-ring", feature = "fips"))]
+    let not_ready = if on_plan {
+        crate::cli::runtime::chatgpt_not_ready(&rt.ai).await
+    } else {
+        None
+    };
+    #[cfg(not(any(feature = "tls-ring", feature = "fips")))]
+    let not_ready: Option<String> = None;
+    let plan_note = on_plan.then(|| match not_ready {
+        // The chat starts all the same: the person is here, and signing in
+        // is one command away.
+        Some(reason) => format!(
+            "This chat uses your ChatGPT plan, and {reason}. {}",
+            how_to_sign_in(crate::cli::chat_ui::pinned())
+        ),
+        None => "Using your ChatGPT plan: requests count against its limits, which \
+                 https://chatgpt.com/settings/usage shows. They cost no dollars here."
+            .to_string(),
+    });
+    let notes = [
+        &unprotected_note(&open.opened),
+        &open.moved_note,
+        &plan_note,
+        &open.memory_note,
+    ];
+    for note in notes.into_iter().flatten() {
+        output.status(&format!("{}{note}{}", theme.dim_open, theme.dim_close))?;
+    }
+    Ok(())
 }
 
 /// What a chat that starts with nobody signed in says to do about it.

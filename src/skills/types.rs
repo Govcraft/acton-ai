@@ -5,6 +5,8 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use crate::instructions::LeftOutReason;
+
 /// Information about a skill (without full content).
 ///
 /// Used for listing and querying skills without loading full content.
@@ -52,6 +54,22 @@ impl LoadedSkill {
     #[must_use]
     pub fn instructions(&self) -> &str {
         &self.content
+    }
+
+    /// Whether a model that knows the one knows the other.
+    pub(super) fn says_the_same_as(&self, other: &Self) -> bool {
+        self.content == other.content
+            && self.info.description == other.info.description
+            && self.info.path == other.info.path
+    }
+
+    /// Whether the instructions hold a command that other applications run
+    /// while they read the skill, written as `` !`command` ``. This one
+    /// never does: the model reads the command and may ask to run it. Say so
+    /// to the person, who may expect its output there.
+    #[must_use]
+    pub fn has_commands(&self) -> bool {
+        super::started::has_commands(&self.content)
     }
 
     /// Returns true if this skill has trigger patterns.
@@ -124,6 +142,34 @@ pub enum SkillsError {
         /// Path that was not found
         path: PathBuf,
     },
+    /// The file is there and is not read
+    LeftOut {
+        /// The skill's file
+        path: PathBuf,
+        /// Why it is not read
+        reason: LeftOutReason,
+    },
+    /// Another skill has the name
+    NameTaken {
+        /// The name of both
+        name: String,
+        /// The file of the skill that has it
+        by: PathBuf,
+    },
+    /// The person's skill came while the application ran, by a link to a
+    /// place that the model's tools may be able to change. It counts from
+    /// the next start, which closes that place to them
+    NextStart {
+        /// The skill's file
+        path: PathBuf,
+        /// Where it lies, when that is known
+        leads_to: Option<PathBuf>,
+    },
+    /// Nobody could say in time which skills there are now
+    LookFailed {
+        /// Why
+        reason: String,
+    },
 }
 
 impl fmt::Display for SkillsError {
@@ -145,6 +191,26 @@ impl fmt::Display for SkillsError {
             }
             Self::PathNotFound { path } => {
                 write!(f, "skill path not found: {}", path.display())
+            }
+            Self::LeftOut { path, reason } => {
+                write!(f, "skill in {} left out: {reason}", path.display())
+            }
+            Self::NameTaken { name, by } => {
+                write!(f, "the skill in {} is called '{name}' too", by.display())
+            }
+            Self::NextStart { path, leads_to } => {
+                write!(
+                    f,
+                    "the skill in {} counts from the next start",
+                    path.display()
+                )?;
+                match leads_to {
+                    Some(at) => write!(f, ", because it is new and lies in {}", at.display()),
+                    None => Ok(()),
+                }
+            }
+            Self::LookFailed { reason } => {
+                write!(f, "the skill folders could not be looked at: {reason}")
             }
         }
     }

@@ -13,12 +13,13 @@ use crate::clock::TimeSource;
 use crate::memory::persistence::{
     self, list_sessions, load_conversation_messages, resolve_session, SessionInfo,
 };
-use crate::memory::PersistenceConfig;
+use crate::memory::{list_session_summaries, session_entries, PersistenceConfig, SessionSummary};
 use crate::messages::Message;
 use crate::types::ConversationId;
 use acton_reactive::prelude::ActorHandle;
 use libsql::Connection;
 use serde::Serialize;
+use std::collections::HashMap;
 
 /// Maximum number of recent messages to display in `session show`.
 const SHOW_MESSAGE_LIMIT: usize = 10;
@@ -116,7 +117,7 @@ async fn open_session_db(db_path: &str) -> Result<Connection, CliError> {
 
 /// List all sessions.
 async fn execute_list(conn: &Connection, output: &OutputWriter) -> Result<(), CliError> {
-    let sessions = list_sessions(conn).await?;
+    let sessions = list_session_summaries(conn).await?;
 
     if sessions.is_empty() {
         output.status("No sessions found.")?;
@@ -125,7 +126,7 @@ async fn execute_list(conn: &Connection, output: &OutputWriter) -> Result<(), Cl
 
     match output.mode() {
         OutputMode::Json => {
-            output.write_json(&sessions)?;
+            output.write_json(&list_sessions(conn).await?)?;
         }
         OutputMode::Plain => {
             for line in session_table(&sessions) {
@@ -142,7 +143,26 @@ async fn execute_list(conn: &Connection, output: &OutputWriter) -> Result<(), Cl
 /// The project column is last because a path is the one value with no
 /// useful width to pad to. A session somebody named has no project and
 /// shows a dash there.
-fn session_table(sessions: &[SessionInfo]) -> Vec<String> {
+///
+/// What a person went back from is listed under the chat that goes on from
+/// it, a little to the right.
+fn session_table(sessions: &[SessionSummary]) -> Vec<String> {
+    let entries = session_entries(sessions);
+    let mut earlier: HashMap<&str, Vec<&SessionSummary>> = HashMap::new();
+    for entry in &entries {
+        if let Some(now) = entry.under {
+            earlier.entry(&now.name).or_default().push(entry.session);
+        }
+    }
+    let row = |name: &str, s: &SessionSummary| {
+        format!(
+            "{name:<20} {:>8}  {:<20} {:<20} {}",
+            s.message_count,
+            s.created_at,
+            s.last_active,
+            s.project.as_deref().unwrap_or("-")
+        )
+    };
     let mut lines = vec![
         format!(
             "{:<20} {:>8}  {:<20} {:<20} {}",
@@ -150,16 +170,12 @@ fn session_table(sessions: &[SessionInfo]) -> Vec<String> {
         ),
         "-".repeat(80),
     ];
-    lines.extend(sessions.iter().map(|s| {
-        format!(
-            "{:<20} {:>8}  {:<20} {:<20} {}",
-            s.name,
-            s.message_count,
-            s.created_at,
-            s.last_active,
-            s.project.as_deref().unwrap_or("-")
-        )
-    }));
+    for entry in entries.iter().filter(|entry| entry.under.is_none()) {
+        let now = entry.session;
+        lines.push(row(&now.name, now));
+        let before = earlier.get(now.name.as_str()).into_iter().flatten();
+        lines.extend(before.map(|before| row(&format!("  {}", before.name), before)));
+    }
     lines
 }
 
@@ -352,19 +368,18 @@ fn truncate_for_display(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{AgentId, ConversationId};
+    use crate::memory::SetAside;
 
-    fn session(name: &str, project: Option<&str>) -> SessionInfo {
-        SessionInfo {
+    fn session(name: &str, project: Option<&str>) -> SessionSummary {
+        SessionSummary {
             name: name.to_string(),
             conversation_id: ConversationId::new(),
-            agent_id: AgentId::new(),
-            system_prompt: None,
+            project: project.map(str::to_string),
             created_at: "2026-12-25 20:00:00".to_string(),
             last_active: "2026-12-25 21:00:00".to_string(),
             message_count: 4,
-            metadata: None,
-            project: project.map(str::to_string),
+            opening: None,
+            latest: None,
             title: None,
             set_aside: None,
         }
@@ -382,5 +397,42 @@ mod tests {
         assert!(lines[2].ends_with(" /home/me/code/api"), "{}", lines[2]);
         assert!(lines[3].starts_with("main "), "{}", lines[3]);
         assert!(lines[3].ends_with(" -"), "{}", lines[3]);
+    }
+
+    #[test]
+    fn what_a_person_went_back_from_is_under_the_chat_that_goes_on() {
+        let before = |name: &str, by: &SessionSummary, folded: bool| SessionSummary {
+            set_aside: Some(SetAside {
+                by: by.conversation_id.clone(),
+                at: "2026-12-25 21:00:00".to_string(),
+                before: "two".to_string(),
+                folded,
+            }),
+            ..session(name, None)
+        };
+        let api = session("api", None);
+        let second = before("api-before-1432", &api, true);
+        let first = before("api-before-1400", &second, true);
+        let used = before("api-before-1500", &api, false);
+        let alone = before("web-before-0900", &session("web", None), true);
+
+        let main = session("main", None);
+        let lines = session_table(&[second, main, used, api, first, alone]);
+
+        let names: Vec<&str> = lines[2..]
+            .iter()
+            .map(|line| line[..18].trim_end())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "main",
+                "api-before-1500",
+                "api",
+                "  api-before-1432",
+                "  api-before-1400",
+                "web-before-0900",
+            ]
+        );
     }
 }

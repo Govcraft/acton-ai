@@ -278,12 +278,14 @@ mod in_a_chat {
             .expect("the binary starts");
         drop(pty.slave);
         let master = pty.master;
-        let played = tokio::task::spawn_blocking(move || person(&master, steps));
-        let drawn = match tokio::time::timeout(Duration::from_secs(30), played).await {
+        let mut played = tokio::task::spawn_blocking(move || person(&master, steps));
+        let drawn = match tokio::time::timeout(Duration::from_secs(30), &mut played).await {
             Ok(drawn) => drawn.expect("the person does not panic"),
             Err(_) => {
                 let _ = chat.kill().await;
-                panic!("the chat did not finish");
+                let drawn = played.await.unwrap_or_default();
+                let drawn = String::from_utf8_lossy(&drawn).into_owned();
+                panic!("the chat did not finish: {drawn}");
             }
         };
         let _ = chat.wait().await;
@@ -685,6 +687,77 @@ mod in_a_chat {
         assert_eq!(first.requests().len(), 2);
     }
 
+    /// What was written after `/model` was meant for the model it names.
+    /// When the chat does not move, because the name is wrong or its word
+    /// is not given, the message waits for the person and does not go to
+    /// the model they wanted to leave.
+    #[tokio::test]
+    async fn a_message_behind_a_move_that_is_not_made_waits_for_the_person() {
+        static MISTYPED: &[Step] = &[
+            Step {
+                after: "Message the model",
+                typed: &[b"one\r"],
+            },
+            Step {
+                after: "beta",
+                typed: &[b"/model mistyped\r", b"for the other one\r"],
+            },
+            Step {
+                after: "not sent, the chat is on local · enter sends",
+                typed: &[b"\r"],
+            },
+            Step {
+                after: "sent by hand",
+                typed: &[b"\x03", b"\x04"],
+            },
+        ];
+        static NO_WORD: &[Step] = &[
+            Step {
+                after: "Message the model",
+                typed: &[b"one\r"],
+            },
+            Step {
+                after: "beta",
+                typed: &[b"/model hosted\r", b"for the other one\r"],
+            },
+            Step {
+                after: "and press Enter to confirm",
+                typed: &[b"\x1b"],
+            },
+            Step {
+                after: "not sent, the chat is on local · enter sends",
+                typed: &[b"\r"],
+            },
+            Step {
+                after: "sent by hand",
+                typed: &[b"\x03", b"\x04"],
+            },
+        ];
+        for steps in [MISTYPED, NO_WORD] {
+            let server = MockServer::start(vec![
+                Round::text_by_word("alpha beta gamma delta epsilon zeta eta theta")
+                    .paced(Duration::from_millis(300)),
+                Round::text("sent by hand"),
+            ])
+            .await;
+            let dir = project(&server);
+            let hosted = config(dir.path()).replace(
+                "[cli]",
+                "[providers.hosted]\ntype = \"openai-compatible\"\nmodel = \"larger\"\n\
+                 base_url = \"https://api.example.invalid/v1\"\n\n[cli]",
+            );
+            std::fs::write(dir.path().join("acton-ai.toml"), hosted).expect("config is written");
+
+            // Named by the person, so that it is not asked about.
+            let named = ["--config", "acton-ai.toml"];
+            let drawn = played_with(dir.path(), steps, &named).await;
+            let requests = server.requests();
+            assert_eq!(requests.len(), 2, "{drawn}");
+            let sent = requests[1]["messages"].to_string();
+            assert_eq!(sent.matches("for the other one").count(), 1, "{sent}");
+        }
+    }
+
     /// `/model` also offers what the provider's service has. Choosing one
     /// moves the chat to it and adds it to the file, which is how the
     /// session finds it again.
@@ -781,7 +854,12 @@ mod in_a_chat {
         .expect("config is written");
 
         let named_text = named.to_str().expect("a path that is text").to_string();
-        let drawn = played_with(dir.path(), STEPS, &["--config", &named_text]).await;
+        let drawn = played_with(
+            dir.path(),
+            STEPS,
+            &["--config", &named_text, "--approval", "deny"],
+        )
+        .await;
 
         let requests = server.requests();
         assert_eq!(requests.len(), 2, "{drawn}");
@@ -796,6 +874,7 @@ mod in_a_chat {
             .unwrap_or_else(|| panic!("the tool answered: {drawn}"));
         assert!(told.contains("team.toml"), "{told}");
         assert!(!told.contains("decoy"), "{told}");
+        assert!(told.contains("refuses changes"), "the flag counts: {told}");
         assert!(!told.contains("sk-test-not-to-be-shown"), "{told}");
         assert!(told.contains("/settings NAME VALUE"), "{told}");
         // The person answered no question: the steps hold none, and the

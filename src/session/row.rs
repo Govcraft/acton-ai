@@ -25,13 +25,21 @@ mod printed;
 
 pub use printed::{Printed, BYTES_MAX, LINES_MAX};
 
-use super::note::{self, AnsweredBy, Ending, Kept, Note, Receipt, Tool, TurnSources};
+use super::note::{
+    self, AgentCall, Agents, AnsweredBy, Ending, Kept, Note, Receipt, Tool, TurnSources,
+};
+use crate::input::Waiting;
 use crate::memory::note::{self as said_note, Noted};
+use crate::memory::MemoryChanges;
 use crate::messages::{Content, Image, Message, MessageRole};
+use crate::prompt::ImagesLeftOut;
 use crate::shell::{self, OutputLine, RanCommand};
+use crate::skills::SkillsTold;
+use crate::skills::StartedSkill;
 use crate::stream::ExecutedToolCall;
 use crate::types::{MessageId, TurnId};
 use mti::prelude::*;
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -55,10 +63,11 @@ impl RowId {
         Self(Self::PREFIX.create_type_id::<V7>())
     }
 
-    /// The same name for a message that goes into a running turn, which the
-    /// engine knows by a [`MessageId`]. `None` never happens: the two differ
-    /// in their prefix alone.
-    pub(super) fn as_message(&self) -> Option<MessageId> {
+    /// The name the engine has for a message of this row that goes into a
+    /// running turn, as [`Added`](crate::conversation::Added) says it.
+    /// `None` never happens: the two differ in their prefix alone.
+    #[must_use]
+    pub fn as_message(&self) -> Option<MessageId> {
         let own = self.0.to_string();
         let name = own.strip_prefix(Self::PREFIX)?;
         MessageId::parse(&format!("{}{name}", MessageId::PREFIX)).ok()
@@ -115,7 +124,14 @@ pub enum What {
     Command(Command),
     /// What changed in the project's memory outside this chat, as the model
     /// was told it. The person did not say it.
-    MemoryChanged(Arc<str>),
+    ///
+    /// It stands before the question it was told with. Another try at that
+    /// question brings no more: what changes meanwhile is told with the next
+    /// question.
+    MemoryChanged(MemoryChanges),
+    /// Which skills changed while the chat was open, as the model was told
+    /// it. The person did not say it. It stands where news of memory does.
+    SkillsChanged(SkillsTold),
     /// Any other note the application added to the conversation, whole.
     Noted(Arc<str>),
 }
@@ -128,6 +144,9 @@ pub struct Question {
     pub text: Arc<str>,
     /// The images that came with them.
     pub images: Arc<[Image]>,
+    /// The skill their words started. The model is given its text behind
+    /// them.
+    pub skill: Option<Arc<StartedSkill>>,
 }
 
 impl Question {
@@ -137,6 +156,7 @@ impl Question {
         Self {
             text: text.into(),
             images: Arc::default(),
+            skill: None,
         }
     }
 
@@ -147,11 +167,76 @@ impl Question {
         self
     }
 
-    /// The question as a message holds it: the words, then the images.
+    /// The images that its text does not name with `@`, in order: those the
+    /// person pasted or chose.
+    ///
+    /// A front end that puts a question back into the box, to be changed,
+    /// puts these beside the text and sends each as
+    /// [`Attached::Image`](crate::mention::Attached::Image). The others are
+    /// read again by their names. One that can't be told from a pasted one,
+    /// as it has no name, is here too, so that none is lost. The other way
+    /// round can't be seen: when a named file could not be read, a pasted
+    /// one that is called the same is taken for it.
+    ///
+    /// ```
+    /// use acton_ai::messages::Image;
+    /// use acton_ai::session::row::Question;
+    ///
+    /// let image = |name: &str| Image::from_bytes("image/png", b"...").with_name(name);
+    /// let asked = Question::new("Is it the one in @plan.png?")
+    ///     .with_images([image("copied picture"), image("plan.png")]);
+    /// assert_eq!(asked.attached(), [image("copied picture")]);
+    /// ```
+    #[must_use]
+    pub fn attached(&self) -> Vec<Image> {
+        crate::mention::attached_of(&self.text, &self.images)
+    }
+
+    /// The same question, which started this skill.
+    #[must_use]
+    pub fn with_skill(mut self, skill: impl Into<Arc<StartedSkill>>) -> Self {
+        self.skill = Some(skill.into());
+        self
+    }
+
+    /// The question's text as the model is given it: the words, and the
+    /// text of the skill they started.
+    #[must_use]
+    pub fn sent(&self) -> Cow<'_, str> {
+        self.skill.as_ref().map_or_else(
+            || Cow::Borrowed(&*self.text),
+            |skill| Cow::Owned(skill.message(&self.text)),
+        )
+    }
+
+    /// The question whose text was [`sent`](Self::sent) so.
+    fn read(sent: &str, images: Arc<[Image]>) -> Self {
+        let (text, skill) = match StartedSkill::read(sent) {
+            Some((typed, skill)) => (typed, Some(Arc::new(skill))),
+            None => (sent, None),
+        };
+        Self {
+            text: Arc::from(text),
+            images,
+            skill,
+        }
+    }
+
+    /// The question as a message holds it: the images, then the words. A
+    /// model reads the question knowing what it is about.
     #[must_use]
     pub fn content(&self) -> Content {
-        let words = Content::new().text(&*self.text);
-        self.images.iter().cloned().fold(words, Content::image)
+        let images = self.images.iter().cloned();
+        images
+            .fold(Content::new(), Content::image)
+            .text(self.sent())
+    }
+
+    /// The question as it already stands in `history`, where another
+    /// application may have put its words before its images.
+    pub(super) fn as_it_stands(&self, history: &[Message]) -> Option<Content> {
+        let mut held = history.iter().rev().map(|message| &message.content);
+        held.find(|content| Self::from(*content) == *self).cloned()
     }
 
     /// Why one of its images cannot be sent to any model.
@@ -165,9 +250,17 @@ impl Question {
 
 impl From<&Content> for Question {
     fn from(content: &Content) -> Self {
+        Self::read(&content.to_text(), content.images().cloned().collect())
+    }
+}
+
+/// The question a message asks that waited until now.
+impl<I> From<Waiting<I>> for Question {
+    fn from(waiting: Waiting<I>) -> Self {
         Self {
-            text: Arc::from(content.to_text()),
-            images: content.images().cloned().collect(),
+            text: waiting.text,
+            images: waiting.images,
+            skill: waiting.skill,
         }
     }
 }
@@ -189,14 +282,23 @@ pub struct Answer {
     pub tools: Arc<[Tool]>,
     /// How many more calls there were that the note had no room for.
     pub tools_dropped: Option<usize>,
+    /// The calls the person was asked about for agents that worked for this
+    /// turn, in the order they were asked. None of them is among
+    /// [`tools`](Self::tools).
+    pub for_agents: Arc<[AgentCall]>,
     /// What the person added while the model worked on it, in order.
     pub added: Arc<[Added]>,
     /// The web pages those calls drew on.
     pub sources: Arc<TurnSources>,
-    /// What answered, and where the turn was sent for it.
+    /// What answered, and where the turn was sent for it. The receipt is
+    /// of this model.
     pub answered_by: Option<Arc<AnsweredBy>>,
     /// What it took, for one that ran to its end.
     pub receipt: Option<Receipt>,
+    /// The images the model was not shown because its provider had refused
+    /// them. This is not saved: `None` in a chat that was opened again, and
+    /// for an answer the model saw every image for.
+    pub images_left_out: Option<Arc<ImagesLeftOut>>,
     /// The turn it was. `None` for one that was saved without a note.
     pub turn: Option<TurnId>,
 }
@@ -210,13 +312,40 @@ pub struct Added {
     /// How much of the answer's text the model had written when it was
     /// given the message, in bytes. Always between two characters.
     pub at: usize,
+    /// How many of the answer's calls came before it. The rest, from
+    /// `tools[calls]` on, came after it, also where the model wrote nothing
+    /// in between.
+    pub calls: usize,
+    /// The name it had while it waited. `None` in a chat that was opened
+    /// again.
+    pub row: Option<RowId>,
 }
 
 impl Added {
-    /// `said`, given to the model `at` this many bytes into its answer.
+    /// `said`, given to the model `at` this many bytes into its answer,
+    /// before any call.
     #[must_use]
     pub const fn new(said: Question, at: usize) -> Self {
-        Self { said, at }
+        Self {
+            said,
+            at,
+            calls: 0,
+            row: None,
+        }
+    }
+
+    /// The same, behind this many of the answer's calls.
+    #[must_use]
+    pub const fn after_calls(mut self, calls: usize) -> Self {
+        self.calls = calls;
+        self
+    }
+
+    /// The same, which waited under this name.
+    #[must_use]
+    pub fn named(mut self, row: RowId) -> Self {
+        self.row = Some(row);
+        self
     }
 }
 
@@ -255,7 +384,9 @@ impl Answer {
         note.receipt = self.receipt;
         note.tools = self.tools.to_vec();
         note.tools_dropped = self.tools_dropped;
+        note.for_agents = self.for_agents.to_vec();
         note.added_at = self.added.iter().map(|added| added.at).collect();
+        note.added_after = self.added.iter().map(|added| added.calls).collect();
         note.sources = (*self.sources).clone();
         note
     }
@@ -302,9 +433,17 @@ impl Answer {
             .map(|(number, added)| {
                 let at = note.added_at.get(number).copied();
                 let at = at.unwrap_or_else(|| behind_a_call(&tools, added.at));
-                Added::new(added.said, within(&text, at))
+                let at = within(&text, at);
+                // A turn that was saved before the calls were counted.
+                let before = || tools.iter().filter(|tool| tool.at <= at).count();
+                let calls = note.added_after.get(number).copied();
+                Added::new(added.said, at).after_calls(calls.unwrap_or_else(before))
             })
             .collect();
+        let mut for_agents = note.for_agents.clone();
+        for call in &mut for_agents {
+            call.tool.at = within(&text, call.tool.at);
+        }
         // A turn that was saved before the pages were listed has no list.
         // Its calls give one, as long as all of them are there.
         let sources = if note.sources.is_empty() && note.tools_dropped.is_none() {
@@ -318,6 +457,16 @@ impl Answer {
             Ending::Unanswered => self.ending,
             known => known,
         };
+        // An answer that called nothing had no agent work for it, also when
+        // its note is from before that was said.
+        let called = !tools.is_empty() || note.tools_dropped.is_some();
+        let receipt = note.receipt.map(|receipt| match receipt.agents {
+            Agents::NotSaid if !called => Receipt {
+                agents: Agents::NoneWorked,
+                ..receipt
+            },
+            _ => receipt,
+        });
         Self {
             text,
             clipped,
@@ -325,10 +474,12 @@ impl Answer {
             why: note.why.as_deref().map(Arc::from),
             tools,
             tools_dropped: note.tools_dropped,
+            for_agents: for_agents.into(),
             added,
             sources: Arc::new(sources),
             answered_by: note.answered_by.clone().map(Arc::new),
-            receipt: note.receipt,
+            receipt,
+            images_left_out: None,
             turn: Some(kept.turn_id.clone()),
         }
     }
@@ -547,18 +698,22 @@ fn join(rows: &mut Vec<What>, message: &Message, question: Option<bool>) {
     let Some(read) = said_note::read(message) else {
         return;
     };
-    rows.extend(read.notes.into_iter().map(|noted| match noted {
-        Noted::Command(ran) => What::Command(Command::from(&ran)),
-        Noted::MemoryChanged(changes) => What::MemoryChanged(Arc::from(changes)),
-        Noted::Other(note) => What::Noted(Arc::from(note)),
-    }));
+    for noted in read.notes {
+        rows.push(match noted {
+            Noted::Command(ran) => What::Command(Command::from(&ran)),
+            Noted::MemoryChanged(changes) => What::MemoryChanged(changes),
+            Noted::SkillsChanged(changes) => What::SkillsChanged(changes),
+            Noted::Other(note) => What::Noted(Arc::from(note)),
+            Noted::BrokeOff(_) => {
+                belongs_to_its_answer(rows);
+                continue;
+            }
+        });
+    }
     let Some(began_a_turn) = question else {
         return;
     };
-    let asked = Question {
-        text: Arc::from(read.words),
-        images: message.content.images().cloned().collect(),
-    };
+    let asked = Question::read(&read.words, message.content.images().cloned().collect());
     if !began_a_turn {
         let its_turn = rows.iter_mut().rev().find_map(|what| match what {
             What::Answer(answer) => Some(Arc::make_mut(answer)),
@@ -573,6 +728,25 @@ fn join(rows: &mut Vec<What>, message: &Message, question: Option<bool>) {
     // The answer stands there from the start, so that a question is never
     // left alone, and fills with what the messages hold of it.
     rows.extend([What::Question(asked), What::Answer(Arc::default())]);
+}
+
+/// What an answer that broke off had written is saved with the next message.
+/// Where the person ran a command in between, it stands behind that. It is a
+/// part of the answer all the same, and not one of its own.
+fn belongs_to_its_answer(rows: &mut Vec<What>) {
+    let is_answer = |row: &What| matches!(row, What::Answer(_));
+    let is_alone = matches!(rows.as_slice(), [.., before, What::Answer(_)]
+        if !matches!(before, What::Question(_)));
+    if !is_alone {
+        return;
+    }
+    let Some(What::Answer(rest)) = rows.pop() else {
+        return;
+    };
+    match rows.iter_mut().rfind(|row| is_answer(row)) {
+        Some(What::Answer(answer)) => Arc::make_mut(answer).and(&rest.text),
+        _ => rows.push(What::Answer(rest)),
+    }
 }
 
 /// The answer the messages of one turn give when they are read again.

@@ -76,6 +76,8 @@ use crate::messages::{
     LLMRequest, Message, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
 use crate::prompt::Origin;
+use crate::providers::ProviderLocation;
+use crate::tools::PersonSaid;
 use acton_reactive::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -230,6 +232,7 @@ impl RunRecorder {
                 agent: origin.agent.clone(),
                 delegated_by: origin.delegated_by().map(ToString::to_string),
                 api: attempt.api,
+                location: attempt.location,
                 provider: attempt.provider,
                 dispatch: attempt.dispatch,
                 images_left_out: attempt.images_left_out as u64,
@@ -292,6 +295,8 @@ pub(crate) struct Attempt {
     pub(crate) instead_of: Option<String>,
     /// Which of OpenAI's APIs the request goes to, when it is one of them.
     pub(crate) api: Option<OpenAiApi>,
+    /// Where the provider is, while the runtime has it.
+    pub(crate) location: Option<ProviderLocation>,
     /// Its number within the turn, counting retries and failovers.
     pub(crate) dispatch: usize,
     /// How many images the request goes without.
@@ -330,6 +335,7 @@ struct RoundStarted {
     delegated_by: Option<String>,
     provider: String,
     api: Option<OpenAiApi>,
+    location: Option<ProviderLocation>,
     dispatch: usize,
     correlation_id: String,
     messages: Vec<Message>,
@@ -414,6 +420,10 @@ pub(crate) struct ToolCallFinished {
     pub(crate) decided_by: String,
     pub(crate) elapsed: Duration,
     pub(crate) result: ToolResult,
+    /// What the model read in place of the result.
+    pub(crate) in_words: Option<String>,
+    /// What the person said, when the tool itself asked them.
+    pub(crate) said: Option<PersonSaid>,
 }
 
 /// The record as it stands after a change. Sent to the actor a recorder
@@ -542,6 +552,7 @@ impl Recording {
             correlation_id: started.correlation_id.clone(),
             provider: started.provider.clone(),
             api: started.api,
+            location: started.location.clone(),
             model: String::new(),
             dispatch: started.dispatch,
             started_at: now(),
@@ -641,6 +652,13 @@ impl Recording {
         let started_at = chrono::Utc::now()
             - chrono::Duration::from_std(finished.elapsed)
                 .unwrap_or_else(|_| chrono::Duration::zero());
+        let (answered, words) = match finished.said.clone() {
+            Some(PersonSaid::Yes) => (Some(DecidedBy::Person), None),
+            Some(PersonSaid::No { words }) => (Some(DecidedBy::Declined), words),
+            Some(PersonSaid::Nothing) => (Some(DecidedBy::Unanswered), None),
+            Some(PersonSaid::NotAsked) => (Some(DecidedBy::Tool), None),
+            None => (None, None),
+        };
         self.tool_calls.push(ToolCallRecord {
             turn_id: finished.turn_id.clone(),
             agent: finished.agent.clone(),
@@ -655,11 +673,12 @@ impl Recording {
                 .filter(|run| *run != finished.call.arguments),
             decision: finished.decision,
             decided_by: finished.decided_by.clone(),
-            answered: None,
-            words: None,
+            answered,
+            words,
             started_at: timestamp(started_at),
             duration_ms: millis(finished.elapsed),
             result: finished.result.clone(),
+            in_words: finished.in_words.clone(),
         });
     }
 
@@ -857,6 +876,10 @@ pub struct RoundRecord {
     /// it was always Chat Completions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api: Option<OpenAiApi>,
+    /// Where the request went. Absent in records written before this was
+    /// kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<ProviderLocation>,
     /// The model the request went to, which a rate limit may have changed
     /// from the configured one to the provider's fallback. Empty while the
     /// request waits its turn.
@@ -1092,7 +1115,8 @@ fn is_zero(number: &u64) -> bool {
 pub enum ToolDecision {
     /// The call ran.
     Approved,
-    /// The call was stopped before it ran.
+    /// The call was stopped before it ran, or it was a question to the
+    /// person, as a proposed setting is, and they did not say yes.
     Refused,
 }
 
@@ -1137,19 +1161,26 @@ pub struct ToolCallRecord {
     pub decided_by: String,
     /// Who that was, where `decided_by` cannot say: a person, the approval
     /// mode or a tool approved in writing all are `callback` there. Kept by
-    /// [`TurnRecords`], and absent from a record made without it.
+    /// [`TurnRecords`], and absent from a record made without it, except for
+    /// a call that was itself a question to the person: their answer to
+    /// that is in every record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered: Option<DecidedBy>,
-    /// What the person said with their no, in their own words. Kept by
-    /// [`TurnRecords`], and only with a no.
+    /// What the person said with their no, in their own words. Kept where
+    /// [`answered`](Self::answered) is, and only with a no.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub words: Option<String>,
     /// When the call was taken up, approval included.
     pub started_at: String,
     /// How long it took from then until its result was known.
     pub duration_ms: u64,
-    /// The full result, as the model received it.
+    /// The full result, as the model received it unless
+    /// [`in_words`](Self::in_words) holds what it read instead.
     pub result: ToolResult,
+    /// The text the model read in place of the result, for a tool that has
+    /// one. See [`ToolExecutorTrait::in_words`](crate::tools::ToolExecutorTrait::in_words).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_words: Option<String>,
 }
 
 fn now() -> String {
@@ -1181,6 +1212,7 @@ mod tests {
                 agent: None,
                 delegated_by: None,
                 api: None,
+                location: None,
                 provider: provider.to_string(),
                 dispatch: self.rounds.len() + 1,
                 correlation_id: correlation_id.clone(),
@@ -1406,6 +1438,8 @@ mod tests {
                 decided_by: "callback".to_string(),
                 elapsed: Duration::from_millis(40),
                 result: ToolResult::Ok(serde_json::json!({ "exit_code": 0 })),
+                in_words: None,
+                said: None,
             });
         }
 

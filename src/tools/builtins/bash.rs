@@ -63,6 +63,21 @@ struct BashArgs {
     cwd: Option<String>,
 }
 
+impl BashArgs {
+    /// The arguments of a call that has a command to run.
+    fn to_run(args: Value) -> Result<Self, ToolError> {
+        let args: Self = serde_json::from_value(args)
+            .map_err(|e| ToolError::validation_failed("bash", format!("invalid arguments: {e}")))?;
+        if args.command.is_empty() {
+            return Err(ToolError::validation_failed(
+                "bash",
+                "command cannot be empty",
+            ));
+        }
+        Ok(args)
+    }
+}
+
 /// Maximum output size to capture (1MB).
 const MAX_OUTPUT_SIZE: usize = 1024 * 1024;
 
@@ -186,6 +201,10 @@ fn was_refused(stderr: &str) -> bool {
 use super::beside_a_kept_out_folder;
 
 impl ToolExecutorTrait for BashTool {
+    fn cannot_work(&self, args: &Value) -> Option<ToolError> {
+        BashArgs::to_run(args.clone()).err()
+    }
+
     fn execute(&self, args: Value) -> ToolExecutionFuture {
         let default_timeout = self.default_timeout;
         let max_timeout = self.max_timeout;
@@ -198,17 +217,7 @@ impl ToolExecutorTrait for BashTool {
             super::scoped_validator(self.root.as_ref()).with_kept_out(self.kept_out.clone());
 
         Box::pin(async move {
-            let args: BashArgs = serde_json::from_value(args).map_err(|e| {
-                ToolError::validation_failed("bash", format!("invalid arguments: {e}"))
-            })?;
-
-            // Validate empty command early
-            if args.command.is_empty() {
-                return Err(ToolError::validation_failed(
-                    "bash",
-                    "command cannot be empty",
-                ));
-            }
+            let args = BashArgs::to_run(args)?;
 
             // Validate and set timeout
             let timeout_secs = args.timeout.unwrap_or(default_timeout).min(max_timeout);

@@ -11,12 +11,13 @@ use acton_reactive::prelude::*;
 use tokio::sync::mpsc;
 
 use crate::again::{
-    NotOnRecord, Run, RunEnding, RunFinished, RunPlan, RunsFinished, Tally, ToolsRun,
+    NeedsYes, NotOnRecord, Run, RunEnding, RunFinished, RunPlan, RunsFinished, Tally, ToolsRun,
 };
 use crate::case::CheckFailure;
 use crate::cli::commands::eval::doubted;
 use crate::cli::settings::tilde;
 use crate::facade::ActonAI;
+use crate::providers::ProviderLocation;
 
 use super::receipt::{tokens_in_short, usd};
 use super::text::{elapsed, truncate, width, Line, Tone};
@@ -77,6 +78,59 @@ fn named(missing: &[NotOnRecord]) -> String {
     names.join(", ")
 }
 
+/// Whom the runs ask, and whom the turn asked when that is not the same.
+/// Where the conversation goes to a service that it did not go to, that
+/// stands out.
+fn asks(plan: &RunPlan) -> Vec<Line> {
+    let place = |location: &ProviderLocation| match location {
+        ProviderLocation::ThisMachine => "on this machine".to_string(),
+        other => match other.host() {
+            Some(host) => format!("at {host}"),
+            None => "at an address its client doesn't tell".to_string(),
+        },
+    };
+    let dim = |text: String| Line::dim(format!("    {text}"));
+    let turn = &plan.turn_asked;
+    let whom = format!(
+        "asks {}: {} {}",
+        plan.provider,
+        plan.model,
+        place(&plan.location)
+    );
+    let same =
+        turn.model.as_ref() == Some(&plan.model) && turn.location.as_ref() == Some(&plan.location);
+    if same {
+        return vec![dim(format!("{whom}, as the turn did"))];
+    }
+    let mut lines = vec![dim(whom)];
+    lines.push(dim(match (&turn.provider, &turn.model) {
+        (Some(provider), Some(model)) => {
+            let at = turn
+                .location
+                .as_ref()
+                .map_or_else(|| "its record doesn't say where".to_string(), place);
+            format!("the turn asked {provider}: {model}, {at}")
+        }
+        (Some(provider), None) => format!("the turn asked {provider}, and got no answer"),
+        _ => "the turn reached no model".to_string(),
+    }));
+    if plan.needs_yes.contains(&NeedsYes::GoesElsewhere) {
+        lines.push(Line::plain(format!(
+            "    the turn and the conversation before it go {}, where this turn was not sent",
+            match plan.location.host() {
+                Some(host) => format!("to {host}"),
+                None => "to that address".to_string(),
+            }
+        )));
+    }
+    if plan.needs_yes.contains(&NeedsYes::AnotherModel) {
+        lines.push(dim(
+            "so the runs say how this model does, not how steady the turn's was".to_string(),
+        ));
+    }
+    lines
+}
+
 /// What `/again` is about to do, said before it starts. `check` is the
 /// check as the person or the model wrote it.
 pub(crate) fn brief(plan: &RunPlan, check: Option<&str>) -> Vec<Line> {
@@ -97,6 +151,7 @@ pub(crate) fn brief(plan: &RunPlan, check: Option<&str>) -> Vec<Line> {
             "in place"
         }
     ))];
+    lines.extend(asks(plan));
     let mut note = |text: String| lines.push(Line::dim(format!("    {text}")));
     if plan.copies {
         note(format!(
@@ -180,14 +235,16 @@ pub(crate) fn brief(plan: &RunPlan, check: Option<&str>) -> Vec<Line> {
         }
     });
     if plan.priced {
-        let about = match plan.turn_cost_microusd {
+        let same_model = plan.turn_asked.model.as_ref() == Some(&plan.model);
+        let about = match plan.turn_cost_microusd.filter(|_| same_model) {
             Some(cost) => format!(
                 "the turn cost {}, so {} like it is about {}",
                 usd(cost),
                 plan.times,
                 usd(cost.saturating_mul(plan.times as u64))
             ),
-            None => "what the turn cost is not known".to_string(),
+            None if same_model => "what the turn cost is not known".to_string(),
+            None => "what the turn costs with this model is not known".to_string(),
         };
         note(match plan.left_of_cap_microusd {
             Some(left) => format!("{about} · at most {}, what is left of your cap", usd(left)),
@@ -361,12 +418,11 @@ pub(crate) fn summary(over: &RunsFinished, checked: bool, home: Option<&Path>) -
 
 #[cfg(test)]
 mod tests {
-    use crate::again::PassRate;
+    use crate::again::{PassRate, TurnAsked};
     use std::path::PathBuf;
     use std::time::Duration;
 
     use super::*;
-    use crate::again::NeedsYes;
     use crate::types::BatchId;
 
     fn run(number: usize, ending: RunEnding, answer: &str) -> Run {
@@ -410,6 +466,57 @@ mod tests {
     }
 
     /// Three runs in place, on a model with no price.
+    fn asked(provider: &str, model: &str, location: Option<ProviderLocation>) -> TurnAsked {
+        TurnAsked {
+            provider: Some(provider.to_string()),
+            model: Some(model.to_string()),
+            location,
+        }
+    }
+
+    #[test]
+    fn another_model_and_another_place_are_said_before_the_runs_start() {
+        let same = text(&brief(&plan(), None));
+        assert!(same[1].ends_with("asks local: qwen3:8b on this machine, as the turn did"));
+
+        let host = "api.example.com".to_string();
+        let elsewhere = RunPlan {
+            provider: "big".to_string(),
+            model: "large".to_string(),
+            location: ProviderLocation::Hosted { host },
+            needs_yes: vec![
+                NeedsYes::GoesElsewhere,
+                NeedsYes::AnotherModel,
+                NeedsYes::Cost,
+            ],
+            priced: true,
+            turn_cost_microusd: Some(140_000),
+            ..plan()
+        };
+        let shown = text(&brief(&elsewhere, None));
+        assert_eq!(
+            shown[1..5],
+            [
+                "    asks big: large at api.example.com",
+                "    the turn asked local: qwen3:8b, on this machine",
+                "    the turn and the conversation before it go to api.example.com, where this turn \
+                 was not sent",
+                "    so the runs say how this model does, not how steady the turn's was",
+            ]
+        );
+        // What the other model took says nothing of this one.
+        assert!(!shown.iter().any(|l| l.contains("$0.14")), "{shown:#?}");
+        assert!(shown.last().expect("a line").contains("/again go"));
+
+        let unsaid = RunPlan {
+            turn_asked: asked("big", "large", None),
+            needs_yes: vec![NeedsYes::GoesElsewhere],
+            ..elsewhere
+        };
+        let shown = text(&brief(&unsaid, None));
+        assert!(shown[2].ends_with("big: large, its record doesn't say where"));
+    }
+
     fn plan() -> RunPlan {
         RunPlan {
             batch: BatchId::new(),
@@ -424,6 +531,9 @@ mod tests {
             needs_yes: Vec::new(),
             expect: None,
             provider: "local".to_string(),
+            model: "qwen3:8b".to_string(),
+            location: ProviderLocation::ThisMachine,
+            turn_asked: asked("local", "qwen3:8b", Some(ProviderLocation::ThisMachine)),
             live_tools: Vec::new(),
             left_out: Vec::new(),
             images: 0,

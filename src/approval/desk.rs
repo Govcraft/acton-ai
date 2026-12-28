@@ -68,6 +68,34 @@
 //! conversation it was said in, and a mode that refuses everything takes
 //! back every "always".
 //!
+//! # A plan first
+//!
+//! [`Guard::PlanFirst`] holds one conversation, and the agents it starts, to
+//! looking around until the person has read a plan:
+//!
+//! | Call | While the plan comes first |
+//! |---|---|
+//! | A tool that only reads | runs |
+//! | A file tool that writes, a tool that saves or changes a fact, a proposed setting | refused, and nobody is asked |
+//! | `web_fetch` | as the mode has it |
+//! | Any other tool: a shell command, an MCP server's, your own | asked about each time |
+//!
+//! It is stricter than the mode and never looser: under `auto` a shell
+//! command is asked about, and under `deny` it is refused. A tool named in
+//! writing and an earlier "always" are asked about too, and an "always"
+//! given meanwhile is a yes to that one call. All of them count again once
+//! it ends.
+//!
+//! The model shows its plan with a tool,
+//! [`present_plan`](crate::tools::present_plan). The desk puts that call to
+//! the person like any other. Their yes ends the guard, and the work goes on
+//! in the same turn. A no with words is what to change. A plan that no guard
+//! waits for is not put to anybody.
+//!
+//! [`Guard::EachChange`] is the milder one: nothing is refused, and every
+//! change is asked about. Set it before the yes to a plan whose steps the
+//! person wants to see one by one.
+//!
 //! # Who decided
 //!
 //! After each decision, and before the call runs, the desk broadcasts a
@@ -83,13 +111,15 @@ use acton_reactive::prelude::*;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use crate::approval::{needs_approval, refusal, too_long_to_ask, Limits};
+use crate::approval::{is_known_to_change, needs_approval, refusal, too_long_to_ask, Limits};
 use crate::config::keeper::ConfigHeld;
 use crate::config::{ActonAIConfig, ApprovalMode};
 use crate::memory::persistence::BUSY_WAIT;
 use crate::memory::{LookUpCall, MEMORY_FORGET_TOOL, MEMORY_UPDATE_TOOL};
 use crate::policy::{name_matches, ApprovalDecision, ToolInvocation};
-use crate::secrets::Secrets;
+use crate::secrets::{SecretSource, Secrets};
+use crate::tools::present_plan::{self, PRESENT_PLAN_TOOL};
+use crate::tools::sources::WEB_FETCH_TOOL;
 use crate::types::{ConversationId, TurnId};
 
 /// How long the hook waits on the desk: as long as a person takes.
@@ -178,6 +208,13 @@ pub enum DecidedBy {
     /// Nobody was asked, because the call was too long for a person to
     /// read all of it. See [`too_long_to_ask`].
     TooLong,
+    /// The tool itself, which was to ask the person something and stopped
+    /// that by a rule of its own. No [`CallAnswered`] says this: a record of
+    /// the turn does.
+    Tool,
+    /// The person wants a [plan first](Guard::PlanFirst), and the call would
+    /// have changed something.
+    PlanFirst,
     /// A `[tool_policy]` rule. Such a call never reaches the desk, so no
     /// [`CallAnswered`] says this: a record of the turn does.
     Rule,
@@ -211,6 +248,34 @@ pub struct CallAnswered {
     pub words: Option<String>,
 }
 
+/// What one conversation, and the agents it starts, are held to beside the
+/// approval mode. A guard is stricter than the mode and never looser.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Guard {
+    /// The mode alone.
+    #[default]
+    Nothing,
+    /// Every change is asked about, one by one: also under `auto`, for a
+    /// tool named in writing, and after an "always". `web_fetch` stays with
+    /// the mode.
+    EachChange,
+    /// Nothing is changed until the person has said yes to a plan. See
+    /// [A plan first](self#a-plan-first).
+    PlanFirst,
+}
+
+/// A conversation is [held](Approvals::guard) to something else from now on.
+/// Broadcast by the desk.
+#[acton_message]
+#[non_exhaustive]
+pub struct GuardChanged {
+    /// The conversation.
+    pub conversation: ConversationId,
+    /// What it is held to now.
+    pub guard: Guard,
+}
+
 /// One call, put in front of whoever staffs the desk.
 ///
 /// Answer it by sending [`Answered`] through the reply envelope. The
@@ -222,8 +287,14 @@ pub struct Question {
     pub ticket: u64,
     /// The call to show.
     pub invocation: ToolInvocation,
-    /// Closes when the call is abandoned, as a cancelled turn does. The
-    /// question should come down then; any answer will do.
+    /// What its conversation is held to. Say so: the call may be one the
+    /// person is not asked about otherwise, and under a guard an
+    /// [`Answer::Always`] is a yes to this call alone.
+    pub guard: Guard,
+    /// Closes when the call is abandoned, as a cancelled turn does. Take
+    /// the question down then. It needs no answer: the desk drops it by
+    /// itself and asks the next one, and an answer that still comes for it
+    /// changes nothing.
     pub leash: watch::Receiver<()>,
 }
 
@@ -261,9 +332,10 @@ impl Answered {
     /// Adds what the person wrote: why not, or what to do instead.
     ///
     /// It counts with [`Answer::No`] alone. The desk takes the space around
-    /// it away, cuts it past [`WORDS_MAX_CHARS`] with a note that says so,
-    /// and takes the runtime's own provider keys out of it. The model then
-    /// reads it, the turn's record keeps it, and [`CallAnswered`] says it.
+    /// it away, takes out of it the [keys and tokens](crate::secrets) the
+    /// runtime knows at that moment, and cuts it past [`WORDS_MAX_CHARS`]
+    /// with a note that says so. The model then reads it, the turn's record
+    /// keeps it, and [`CallAnswered`] says it.
     #[must_use]
     pub fn saying(mut self, words: impl Into<String>) -> Self {
         self.words = Some(words.into());
@@ -532,8 +604,8 @@ impl Approvals {
 
     /// Starts the desk under the mode `named`, or the one these stand for
     /// where nobody named one. `listed` is the `allow` list of the tool
-    /// policy in force, when it has one, and `keys` are taken out of what
-    /// a person writes with a no. Until someone
+    /// policy in force, when it has one, and what `secrets` gives is taken
+    /// out of what a person writes with a no. Until someone
     /// [staffs](Self::staff) the desk, a call that would need asking about
     /// is refused.
     pub(crate) async fn open(
@@ -541,7 +613,7 @@ impl Approvals {
         runtime: &mut ActorRuntime,
         named: Option<ApprovalMode>,
         listed: Option<Vec<String>>,
-        keys: Secrets,
+        secrets: SecretSource,
     ) {
         if self.desk.get().is_some() {
             return;
@@ -551,16 +623,20 @@ impl Approvals {
         desk.model.named = named;
         desk.model.listed = listed;
         desk.model.never_unasked = self.never_unasked;
-        desk.model.keys = keys;
+        desk.model.secrets = secrets;
 
         desk.mutate_on::<Decide>(|actor, ctx| {
             let Decide { invocation, leash } = ctx.message().clone();
             let effects = actor.model.admit(invocation, leash, ctx.reply_envelope());
-            Reply::pending(deliver(actor.handle(), actor.broker(), effects))
+            Reply::pending(carry_out(actor, effects))
         });
         desk.mutate_on::<Answered>(|actor, ctx| {
             let effects = actor.model.answered(ctx.message().clone());
-            Reply::pending(deliver(actor.handle(), actor.broker(), effects))
+            Reply::pending(carry_out(actor, effects))
+        });
+        desk.mutate_on::<Abandoned>(|actor, ctx| {
+            let effects = actor.model.abandoned(ctx.message().ticket);
+            Reply::pending(carry_out(actor, effects))
         });
         desk.mutate_on::<Staffed>(|actor, ctx| {
             let Staffed {
@@ -569,26 +645,16 @@ impl Approvals {
                 leash,
             } = ctx.message().clone();
             let effects = actor.model.staffed(conversation, person);
-            if let Some(mut leash) = leash {
+            if let Some(leash) = leash {
                 let staffing = actor.model.staffings;
-                let me = actor.handle().clone();
-                let mut stopping = actor.model.stopping.subscribe();
-                actor.handle().tracker().spawn(async move {
-                    // The leash says nothing by its value, only by closing.
-                    // The desk's stop waits for this task, so the task ends
-                    // with the desk too.
-                    let gone = async { while leash.changed().await.is_ok() {} };
-                    tokio::select! {
-                        () = gone => me.send(Unstaffed { staffing }).await,
-                        _ = stopping.changed() => {}
-                    }
-                });
+                let stopping = actor.model.stopping.subscribe();
+                once_closed(actor.handle(), leash, stopping, Unstaffed { staffing });
             }
-            Reply::pending(deliver(actor.handle(), actor.broker(), effects))
+            Reply::pending(carry_out(actor, effects))
         });
         desk.mutate_on::<Unstaffed>(|actor, ctx| {
             let effects = actor.model.unstaffed(ctx.message().staffing);
-            Reply::pending(deliver(actor.handle(), actor.broker(), effects))
+            Reply::pending(carry_out(actor, effects))
         });
         desk.mutate_on_sync::<SetMode>(|actor, ctx| {
             actor.model.set_mode(Some(ctx.message().mode));
@@ -607,12 +673,33 @@ impl Approvals {
                 );
             }
         });
-        desk.mutate_on_sync::<AlsoAlways>(|actor, ctx| {
-            let AlsoAlways { from, to } = ctx.message();
-            actor.model.also_always(from, to);
+        desk.mutate_on_sync::<GoesOnFrom>(|actor, ctx| {
+            let GoesOnFrom { from, to } = ctx.message();
+            actor.model.goes_on_from(from, to);
         });
         desk.mutate_on_sync::<AskEachTime>(|actor, ctx| {
             actor.model.ask_each_time(&ctx.message().tool);
+        });
+        // Answered, so that whoever sets it knows that the next call is
+        // held to it.
+        desk.mutate_on::<SetGuard>(|actor, ctx| {
+            let SetGuard {
+                conversation,
+                guard,
+            } = ctx.message().clone();
+            let effects = actor.model.guard(conversation, guard);
+            let reply = ctx.reply_envelope();
+            let told = carry_out(actor, effects);
+            Reply::pending(async move {
+                told.await;
+                reply.send(GuardSet).await;
+            })
+        });
+        desk.mutate_on::<HeldTo>(|actor, ctx| {
+            let conversation = &ctx.message().conversation;
+            let held = IsHeldTo(actor.model.held_to(Some(conversation)));
+            let reply = ctx.reply_envelope();
+            Reply::pending(async move { reply.send(held).await })
         });
         // Answered in the mailbox's order, so it follows every change
         // sent before it.
@@ -640,7 +727,7 @@ impl Approvals {
         });
 
         desk.before_stop(|actor| {
-            actor.model.stopping.send_replace(());
+            actor.model.stopping.send_replace(true);
             Reply::ready()
         });
         desk.handle().subscribe::<ConfigHeld>().await;
@@ -738,17 +825,50 @@ impl Approvals {
         }
     }
 
+    /// Holds `conversation` to `guard` from the next call on, whatever it was
+    /// held to before.
+    ///
+    /// The desk keeps it until it is told otherwise or the person says yes
+    /// to a plan, and says each change as a [`GuardChanged`]. Let go of it
+    /// with [`Guard::Nothing`] when the conversation closes. A question that
+    /// is open stays open.
+    ///
+    /// Returns whether there is a desk to hold the calls back. Without one
+    /// nothing does, so don't tell the person that a plan comes first.
+    pub async fn guard(&self, conversation: &ConversationId, guard: Guard) -> bool {
+        let Some(desk) = self.desk.get() else {
+            return false;
+        };
+        let conversation = conversation.clone();
+        desk.ask(SetGuard {
+            conversation,
+            guard,
+        })
+        .await
+        .is_ok()
+    }
+
     /// What a person answered "always" to in `from` needs no question in
     /// `to` either, which goes on from it. What they answer there later
-    /// counts for one of the two.
-    pub(crate) async fn also_always(&self, from: &ConversationId, to: &ConversationId) {
+    /// counts for one of the two. `to` is held to what `from` is held to.
+    pub(crate) async fn goes_on_from(&self, from: &ConversationId, to: &ConversationId) {
         if let Some(desk) = self.desk.get() {
-            desk.send(AlsoAlways {
+            desk.send(GoesOnFrom {
                 from: from.clone(),
                 to: to.clone(),
             })
             .await;
         }
+    }
+
+    /// What `conversation` is [held](Self::guard) to now.
+    pub async fn held_to(&self, conversation: &ConversationId) -> Guard {
+        let Some(desk) = self.desk.get() else {
+            return Guard::Nothing;
+        };
+        let conversation = conversation.clone();
+        let held = desk.ask(HeldTo { conversation }).await;
+        held.map(|IsHeldTo(guard)| guard).unwrap_or_default()
     }
 
     /// The mode the desk rules by now. Under
@@ -821,15 +941,37 @@ struct Unstaffed {
     staffing: u64,
 }
 
+/// The call behind the question `ticket` was abandoned: its turn was
+/// stopped, and nobody waits for the answer.
+#[acton_message]
+struct Abandoned {
+    ticket: u64,
+}
+
 /// The mode changes for the calls that arrive from now on.
 #[acton_message]
 struct SetMode {
     mode: ApprovalMode,
 }
 
+/// What a conversation is held to from now on.
+#[acton_message]
+struct SetGuard {
+    conversation: ConversationId,
+    guard: Guard,
+}
+
+/// The desk rules by it.
+#[acton_message]
+struct GuardSet;
+
+impl Request for SetGuard {
+    type Response = GuardSet;
+}
+
 /// What was always allowed in one conversation is allowed in the other too.
 #[acton_message]
-struct AlsoAlways {
+struct GoesOnFrom {
     from: ConversationId,
     to: ConversationId,
 }
@@ -838,6 +980,20 @@ struct AlsoAlways {
 #[acton_message]
 struct AskEachTime {
     tool: String,
+}
+
+/// Asks the desk what a conversation is held to.
+#[acton_message]
+struct HeldTo {
+    conversation: ConversationId,
+}
+
+/// What it is held to.
+#[acton_message]
+struct IsHeldTo(Guard);
+
+impl Request for HeldTo {
+    type Response = IsHeldTo;
 }
 
 /// Asks the desk which mode it rules by.
@@ -880,6 +1036,9 @@ struct Open {
     invocation: ToolInvocation,
     leash: watch::Receiver<()>,
     reply: OutboundEnvelope,
+    /// Whether the desk hears when the call is abandoned. It does from the
+    /// first time the call is put to a person.
+    watched: bool,
 }
 
 /// Something the desk decided to send.
@@ -887,8 +1046,30 @@ struct Open {
 enum Effect {
     /// A ruling, to the hook that asked, and what to announce about it.
     Decided(OutboundEnvelope, ApprovalDecision, Box<CallAnswered>),
+    /// A no with words, which are cleaned before anybody gets them.
+    Clean(Box<Worded>),
     /// A question, to the person.
     Ask(Box<Asking>),
+    /// A conversation is held to something else.
+    Held(GuardChanged),
+}
+
+/// A call the person declined, and what they wrote with their no.
+#[derive(Debug)]
+struct Worded {
+    invocation: ToolInvocation,
+    words: String,
+    secrets: SecretSource,
+    reply: OutboundEnvelope,
+}
+
+impl Worded {
+    /// The ruling, with every secret known now taken out of the words.
+    async fn cleaned(self) -> (OutboundEnvelope, ApprovalDecision, CallAnswered) {
+        let words = said(&self.words, &self.secrets.now().await);
+        let refused = Some(ApprovalDecision::Declined { words });
+        ruling(self.invocation, DecidedBy::Declined, refused, self.reply)
+    }
 }
 
 /// A ruling on `invocation` by `by`, which lets it run when `refused` is
@@ -899,6 +1080,24 @@ fn decided(
     refused: Option<ApprovalDecision>,
     reply: OutboundEnvelope,
 ) -> Effect {
+    let (reply, decision, answered) = ruling(invocation, by, refused, reply);
+    Effect::Decided(reply, decision, Box::new(answered))
+}
+
+/// The no to a call that would change something before there is a plan.
+fn plan_comes_first(invocation: ToolInvocation, reply: OutboundEnvelope) -> Effect {
+    let refusal = refusal::plan_first(&invocation.tool_name);
+    let refused = Some(ApprovalDecision::deny(refusal));
+    decided(invocation, DecidedBy::PlanFirst, refused, reply)
+}
+
+/// What [`decided`] sends: the decision, and what is announced of it.
+fn ruling(
+    invocation: ToolInvocation,
+    by: DecidedBy,
+    refused: Option<ApprovalDecision>,
+    reply: OutboundEnvelope,
+) -> (OutboundEnvelope, ApprovalDecision, CallAnswered) {
     let words = match &refused {
         Some(ApprovalDecision::Declined { words }) => words.clone(),
         _ => None,
@@ -913,7 +1112,7 @@ fn decided(
         words,
     };
     let decision = refused.unwrap_or(ApprovalDecision::Approve);
-    Effect::Decided(reply, decision, Box::new(answered))
+    (reply, decision, answered)
 }
 
 /// A question and who it goes to.
@@ -921,6 +1120,48 @@ fn decided(
 struct Asking {
     person: ActorHandle,
     question: Question,
+}
+
+/// Sends `desk` the message `news` once `leash` closes.
+///
+/// The desk's stop waits for this task, so the task ends with the desk too.
+fn once_closed<M: ActonMessage>(
+    desk: &ActorHandle,
+    mut leash: watch::Receiver<()>,
+    mut stopping: watch::Receiver<bool>,
+    news: M,
+) {
+    let me = desk.clone();
+    desk.tracker().spawn(async move {
+        // The leash says nothing by its value, only by closing.
+        let closed = async { while leash.changed().await.is_ok() {} };
+        let stops = async { stopping.wait_for(|stopping| *stopping).await.is_ok() };
+        tokio::select! {
+            () = closed => me.send(news).await,
+            _ = stops => {}
+        }
+    });
+}
+
+/// Watches each call that a step put to a person, and sends everything the
+/// step decided. A call's leash closes once it is answered too, which ends
+/// the watching.
+fn carry_out(
+    actor: &mut ManagedActor<Started, Desk>,
+    effects: Vec<Effect>,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    let me = actor.handle().clone();
+    let desk = &mut actor.model;
+    let open = std::iter::once(&mut desk.everyone)
+        .chain(desk.posts.values_mut())
+        .filter_map(|post| post.asking.as_mut());
+    for open in open.filter(|open| !open.watched) {
+        open.watched = true;
+        let ticket = open.ticket;
+        let stopping = desk.stopping.subscribe();
+        once_closed(&me, open.leash.clone(), stopping, Abandoned { ticket });
+    }
+    deliver(&me, actor.broker(), effects)
 }
 
 /// Sends what a step decided. The answers to questions come back to `desk`.
@@ -934,12 +1175,21 @@ fn deliver(
     async move {
         for effect in effects {
             match effect {
-                // Announced first: by the time the call runs, the broker
-                // has it for every listener.
                 Effect::Decided(reply, decision, answered) => {
-                    broker.broadcast(*answered).await;
-                    reply.send(decision).await;
+                    announce(&broker, reply, decision, *answered).await;
                 }
+                // Sign-in tokens are read from the disk, and nobody else's
+                // question waits for that. The call is off the desk
+                // already, so nothing that comes meanwhile can be taken for
+                // its answer. The desk's stop waits until it is told.
+                Effect::Clean(worded) => {
+                    let broker = broker.clone();
+                    desk.tracker().spawn(async move {
+                        let (reply, decision, answered) = worded.cleaned().await;
+                        announce(&broker, reply, decision, answered).await;
+                    });
+                }
+                Effect::Held(changed) => broker.broadcast(changed).await,
                 Effect::Ask(asking) => {
                     let Asking { person, question } = *asking;
                     desk.create_envelope(Some(person.reply_address()))
@@ -951,12 +1201,26 @@ fn deliver(
     }
 }
 
+/// Announces a ruling and gives it to the hook that asked. In this order:
+/// by the time the call runs, the broker has it for every listener.
+async fn announce(
+    broker: &ActorHandle,
+    reply: OutboundEnvelope,
+    decision: ApprovalDecision,
+    answered: CallAnswered,
+) {
+    broker.broadcast(answered).await;
+    reply.send(decision).await;
+}
+
 /// How the rules read for one tool, before anyone is asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ruling {
     Approve(DecidedBy),
     /// The mode refuses it, whoever is there.
     Refuse,
+    /// It would change something before the person has read the plan.
+    PlanFirst,
     /// It needs a yes, and nobody can give one.
     Nobody,
     Ask,
@@ -1006,19 +1270,23 @@ struct Desk {
     facts: HashMap<ConversationId, ActorHandle>,
     /// How many times the desk was staffed.
     staffings: u64,
-    /// Tells the tasks that hold a leash that the desk is stopping.
-    stopping: watch::Sender<()>,
+    /// Tells the tasks that hold a leash that the desk is stopping. It stays
+    /// said, for a task that starts while the mailbox drains.
+    stopping: watch::Sender<bool>,
     /// Tools the person answered "always" for, by the conversation they
     /// said it in.
     remembered: HashMap<Option<ConversationId>, BTreeSet<String>>,
     /// Tools a person is asked about every time, with no "always" and no
     /// running unasked.
     each_time: BTreeSet<String>,
+    /// What a conversation is held to. One that is held to nothing is not
+    /// here.
+    guards: HashMap<ConversationId, Guard>,
     /// Tools already reported as refused, so the hint appears once each.
     warned: BTreeSet<String>,
     tickets: u64,
-    /// The keys the runtime calls its services with.
-    keys: Secrets,
+    /// Asked for what a person's words are cleaned of, each time.
+    secrets: SecretSource,
 }
 
 impl Desk {
@@ -1031,13 +1299,17 @@ impl Desk {
         self.each_time.insert(tool.to_owned());
     }
 
-    /// Has `to` start with the "always" answers `from` has.
-    fn also_always(&mut self, from: &ConversationId, to: &ConversationId) {
+    /// Has `to` start with the "always" answers `from` has, and with its
+    /// guard.
+    fn goes_on_from(&mut self, from: &ConversationId, to: &ConversationId) {
         if let Some(tools) = self.remembered.get(&Some(from.clone())).cloned() {
             self.remembered
                 .entry(Some(to.clone()))
                 .or_default()
                 .extend(tools);
+        }
+        if let Some(guard) = self.guards.get(from).copied() {
+            self.guards.insert(to.clone(), guard);
         }
     }
 
@@ -1120,16 +1392,67 @@ impl Desk {
         effects
     }
 
-    fn rule_on(&self, tool: &str, conversation: Option<&ConversationId>) -> Ruling {
+    /// What `conversation` is held to.
+    fn held_to(&self, conversation: Option<&ConversationId>) -> Guard {
+        let guard = conversation.and_then(|conversation| self.guards.get(conversation));
+        guard.copied().unwrap_or_default()
+    }
+
+    /// Holds `conversation` to `guard`, and says so if that is news.
+    fn guard(&mut self, conversation: ConversationId, guard: Guard) -> Vec<Effect> {
+        let before = match guard {
+            Guard::Nothing => self.guards.remove(&conversation),
+            guard => self.guards.insert(conversation.clone(), guard),
+        };
+        if before.unwrap_or_default() == guard {
+            return Vec::new();
+        }
+        vec![Effect::Held(GuardChanged {
+            conversation,
+            guard,
+        })]
+    }
+
+    /// Whether `tool` is asked about every time in `conversation`, with no
+    /// "always" and no running unasked.
+    fn is_asked_each_time(&self, tool: &str, conversation: Option<&ConversationId>) -> bool {
+        self.each_time.contains(tool)
+            || (self.held_to(conversation) != Guard::Nothing
+                && needs_approval(tool)
+                && tool != WEB_FETCH_TOOL)
+    }
+
+    fn rule_on(&self, invocation: &ToolInvocation) -> Ruling {
+        let tool = invocation.tool_name.as_str();
+        let conversation = invocation.conversation.as_ref();
+        let plans = self.held_to(conversation) == Guard::PlanFirst;
+        if plans
+            && self.mode() != ApprovalMode::Deny
+            && is_known_to_change(tool, &invocation.arguments)
+        {
+            return Ruling::PlanFirst;
+        }
         let person = conversation
             .and_then(|conversation| self.posts.get(conversation))
             .unwrap_or(&self.everyone)
             .person
             .as_ref();
-        if self.each_time.contains(tool) {
+        if tool == PRESENT_PLAN_TOOL {
+            // To read a plan changes nothing, whatever the mode.
+            return match person {
+                // The tool answers for itself where there is nothing to read.
+                _ if !plans || present_plan::read(&invocation.arguments).is_err() => {
+                    Ruling::Approve(DecidedBy::ReadOnly)
+                }
+                None => Ruling::Nobody,
+                Some(_) => Ruling::Ask,
+            };
+        }
+        if self.is_asked_each_time(tool, conversation) {
             // Nothing but the person reading the command stands between
-            // it and what it must not read. No mode and no list runs it
-            // unasked, and with nobody to ask it does not run.
+            // it and what it must not read, or must not change yet. No mode
+            // and no list runs it unasked, and with nobody to ask it does
+            // not run.
             return match (self.mode(), person) {
                 (ApprovalMode::Deny, _) => Ruling::Refuse,
                 (_, None) => Ruling::Nobody,
@@ -1168,9 +1491,12 @@ impl Desk {
     /// What lets `tool` run in `conversation` without a question, when
     /// something does.
     fn preapproved(&self, tool: &str, conversation: Option<&ConversationId>) -> Option<DecidedBy> {
+        if tool == PRESENT_PLAN_TOOL && self.held_to(conversation) != Guard::PlanFirst {
+            return Some(DecidedBy::ReadOnly);
+        }
         // Nothing in writing and no "always" covers a tool that is asked
         // about every time.
-        if self.each_time.contains(tool) {
+        if self.is_asked_each_time(tool, conversation) {
             return None;
         }
         let listed = self
@@ -1196,7 +1522,7 @@ impl Desk {
         reply: OutboundEnvelope,
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
-        match self.rule_on(&invocation.tool_name, invocation.conversation.as_ref()) {
+        match self.rule_on(&invocation) {
             Ruling::Approve(by) => {
                 let mut effect = decided(invocation, by, None, reply);
                 // With an allow list in force it is the list that lets the
@@ -1213,6 +1539,7 @@ impl Desk {
                 let refused = Some(ApprovalDecision::deny(refusal));
                 effects.push(decided(invocation, DecidedBy::Mode, refused, reply));
             }
+            Ruling::PlanFirst => effects.push(plan_comes_first(invocation, reply)),
             Ruling::Nobody => {
                 let refusal = self.nobody(&invocation.tool_name);
                 effects.push(decided(
@@ -1242,9 +1569,30 @@ impl Desk {
                     invocation,
                     leash,
                     reply,
+                    watched: false,
                 });
                 self.advance(at.as_ref(), &mut effects);
             }
+        }
+        effects
+    }
+
+    /// Takes the question `ticket` off the desk, if it is in front of
+    /// somebody.
+    fn take_asked(&mut self, ticket: u64) -> Option<Open> {
+        std::iter::once(&mut self.everyone)
+            .chain(self.posts.values_mut())
+            .find_map(|post| post.asking.take_if(|open| open.ticket == ticket))
+    }
+
+    /// Drops the question of a call that was abandoned, then moves on.
+    /// Nobody answered it, so nothing is decided and nothing announced.
+    fn abandoned(&mut self, ticket: u64) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        // It may have been answered first.
+        if let Some(open) = self.take_asked(ticket) {
+            let at = self.post_of(open.invocation.conversation.as_ref());
+            self.advance(at.as_ref(), &mut effects);
         }
         effects
     }
@@ -1259,36 +1607,46 @@ impl Desk {
         let mut effects = Vec::new();
         // An answer to anything but an open question is one that arrived
         // after its question came down.
-        let Some(open) = std::iter::once(&mut self.everyone)
-            .chain(self.posts.values_mut())
-            .find_map(|post| post.asking.take_if(|open| open.ticket == ticket))
-        else {
+        let Some(open) = self.take_asked(ticket) else {
             return effects;
         };
         let conversation = open.invocation.conversation.clone();
         let tool = open.invocation.tool_name.clone();
-        let (by, refused) = match answer {
-            Answer::Yes => (DecidedBy::Person, None),
-            Answer::Always => {
+        let words = words.filter(|words| !words.trim().is_empty());
+        let agreed = tool == PRESENT_PLAN_TOOL && answer != Answer::No;
+        if agreed && self.held_to(conversation.as_ref()) == Guard::PlanFirst {
+            // Said before the call runs, so the work begins without it.
+            effects.extend(conversation.clone().map_or_else(Vec::new, |conversation| {
+                self.guard(conversation, Guard::Nothing)
+            }));
+        }
+        let effect = match (answer, words) {
+            (Answer::Yes, _) => decided(open.invocation, DecidedBy::Person, None, open.reply),
+            (Answer::Always, _) => {
                 // "Always" for a tool that is asked about every time is
                 // a yes to this call.
-                if !self.each_time.contains(&tool) {
+                let once = tool == PRESENT_PLAN_TOOL
+                    || self.is_asked_each_time(&tool, conversation.as_ref());
+                if !once {
                     self.remembered
                         .entry(conversation.clone())
                         .or_default()
                         .insert(tool);
                 }
-                (DecidedBy::Person, None)
+                decided(open.invocation, DecidedBy::Person, None, open.reply)
             }
-            Answer::No => {
-                let words = words.and_then(|words| said(&words, &self.keys));
-                (
-                    DecidedBy::Declined,
-                    Some(ApprovalDecision::Declined { words }),
-                )
+            (Answer::No, Some(words)) => Effect::Clean(Box::new(Worded {
+                invocation: open.invocation,
+                words,
+                secrets: self.secrets.clone(),
+                reply: open.reply,
+            })),
+            (Answer::No, None) => {
+                let refused = Some(ApprovalDecision::Declined { words: None });
+                decided(open.invocation, DecidedBy::Declined, refused, open.reply)
             }
         };
-        effects.push(decided(open.invocation, by, refused, open.reply));
+        effects.push(effect);
         let at = self.post_of(conversation.as_ref());
         self.advance(at.as_ref(), &mut effects);
         effects
@@ -1303,6 +1661,11 @@ impl Desk {
         while let Some(open) = self.post(at).waiting.pop_front() {
             // Its turn was cancelled while it waited: nobody wants the answer.
             if open.leash.has_changed().is_err() {
+                continue;
+            }
+            // The person asked for a plan while it waited.
+            if self.rule_on(&open.invocation) == Ruling::PlanFirst {
+                effects.push(plan_comes_first(open.invocation, open.reply));
                 continue;
             }
             // It waited behind an "always" for the same tool.
@@ -1323,9 +1686,11 @@ impl Desk {
                 ));
                 continue;
             };
+            let guard = self.held_to(open.invocation.conversation.as_ref());
             effects.push(Effect::Ask(Box::new(Asking {
                 person,
                 question: Question {
+                    guard,
                     ticket: open.ticket,
                     invocation: open.invocation.clone(),
                     leash: open.leash.clone(),
@@ -1391,6 +1756,7 @@ mod tests {
             conversation: None,
             agent: None,
             delegated_by: None,
+            begun_by: None,
         }
     }
 
@@ -1463,7 +1829,7 @@ mod tests {
                 runtime,
                 approvals.named_under(&crate::config::ActonAIConfig::default()),
                 None,
-                Secrets::default(),
+                SecretSource::default(),
             )
             .await;
         approvals
@@ -1473,7 +1839,7 @@ mod tests {
     async fn open_unattended(runtime: &mut ActorRuntime, named: &[&str]) -> Approvals {
         let approvals = Approvals::refusing_by_default(named.iter().copied());
         approvals
-            .open(runtime, None, None, Secrets::default())
+            .open(runtime, None, None, SecretSource::default())
             .await;
         approvals
     }
@@ -1861,7 +2227,13 @@ mod tests {
         approvals.decide(calls("bash", &old)).await;
         assert_eq!(asked(&person).await, 1);
 
-        approvals.also_always(&old, &new).await;
+        approvals.guard(&old, Guard::EachChange).await;
+        approvals.goes_on_from(&old, &new).await;
+        // The old one closes, and the new one stays held.
+        approvals.guard(&old, Guard::Nothing).await;
+        assert_eq!(approvals.held_to(&old).await, Guard::Nothing);
+        assert_eq!(approvals.held_to(&new).await, Guard::EachChange);
+        approvals.guard(&new, Guard::Nothing).await;
         approvals.decide(calls("bash", &new)).await;
         assert_eq!(asked(&person).await, 1);
 
@@ -2044,7 +2416,7 @@ mod tests {
                 &mut runtime,
                 approvals.named_under(&crate::config::ActonAIConfig::default()),
                 None,
-                Secrets::default(),
+                SecretSource::default(),
             )
             .await;
         assert_eq!(approvals.mode().await, Some(ApprovalMode::Ask));
@@ -2090,7 +2462,7 @@ mod tests {
             .iter()
             .filter_map(|effect| match effect {
                 Effect::Ask(asking) => Some(asking.question.ticket),
-                Effect::Decided(..) => None,
+                Effect::Decided(..) | Effect::Clean(_) | Effect::Held(_) => None,
             })
             .collect()
     }
@@ -2122,6 +2494,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn words_being_cleaned_hold_up_no_question_and_are_answered_once() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let somebody = person(&mut runtime, Answer::Yes).await;
+        let tools = ["bash", "write_file", "bash"];
+        let (mut desk, _held, _taken) = desk_with_three_calls(&somebody, tools);
+
+        let next = desk.answered(Answered::new(1, Answer::No).saying("use make"));
+        assert!(matches!(&next[..], [Effect::Clean(_), Effect::Ask(_)]));
+        assert_eq!(questions(&next), [2]);
+        // Whatever else comes for it, it is answered, and the question in
+        // front of the person stays.
+        assert!(desk.answered(Answered::new(1, Answer::Always)).is_empty());
+        assert!(desk.abandoned(1).is_empty());
+        assert!(desk.remembered.is_empty());
+
+        // There is nothing to clean in a no without words.
+        let next = desk.answered(Answered::new(2, Answer::No).saying(" \n"));
+        assert!(matches!(&next[..], [Effect::Decided(..), Effect::Ask(_)]));
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
     async fn always_answers_the_calls_waiting_behind_it_for_the_same_tool() {
         let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let somebody = person(&mut runtime, Answer::Yes).await;
@@ -2133,6 +2527,101 @@ mod tests {
         assert_eq!(approvals_in(&next), 2);
         // A different tool still gets its own question.
         assert_eq!(questions(&next), [3]);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_crosses_with_a_stop_leaves_the_next_question_alone() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let somebody = person(&mut runtime, Answer::Yes).await;
+        let tools = ["bash", "write_file", "edit_file"];
+        let (mut desk, _held, _taken) = desk_with_three_calls(&somebody, tools);
+
+        // The stop came first. Nothing is announced for a call that nobody
+        // answered.
+        let next = desk.abandoned(1);
+        assert_eq!((questions(&next), next.len()), (vec![2], 1));
+        assert!(desk.answered(Answered::new(1, Answer::Always)).is_empty());
+        assert!(desk.remembered.is_empty());
+
+        // The answer came first.
+        let next = desk.answered(Answered::new(2, Answer::Yes));
+        assert_eq!((questions(&next), approvals_in(&next)), (vec![3], 1));
+        assert!(desk.abandoned(2).is_empty());
+        let last = desk.answered(Answered::new(3, Answer::Yes));
+        assert_eq!(approvals_in(&last), 1);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// Somebody who reads every question and answers none.
+    #[acton_actor]
+    struct Silent {
+        read: Option<runtime::mpsc::Sender<(u64, String)>>,
+    }
+
+    #[tokio::test]
+    async fn a_question_whose_turn_was_stopped_makes_way_for_the_one_behind_it() {
+        const SOON: std::time::Duration = std::time::Duration::from_secs(10);
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let approvals = open(&mut runtime, ApprovalMode::Ask, &[]).await;
+        let (read, mut reads) = runtime::mpsc::channel(8);
+        let mut silent = runtime.new_actor::<Silent>();
+        silent.model.read = Some(read);
+        silent.act_on::<Question>(|actor, ctx| {
+            let Question {
+                ticket, invocation, ..
+            } = ctx.message().clone();
+            let read = actor.model.read.clone().expect("somebody reads");
+            Reply::pending(async move {
+                let _ = read.send((ticket, invocation.tool_name)).await;
+            })
+        });
+        let silent = silent.start().await;
+        let own = ConversationId::new();
+        let (_here, leash) = watch::channel(());
+        approvals.staff(&silent).await;
+        approvals.staff_conversation(&own, &silent, leash).await;
+
+        // The runtime's staff, and a conversation's own.
+        for conversation in [None, Some(own)] {
+            let ask = |tool: &str| {
+                let approvals = approvals.clone();
+                let invocation = ToolInvocation {
+                    conversation: conversation.clone(),
+                    ..call(tool, json!({}))
+                };
+                Box::pin(async move { approvals.decide(invocation).await })
+            };
+            let mut first = ask("bash");
+            let stopped = tokio::select! {
+                _ = &mut first => panic!("nobody answered"),
+                read = reads.recv() => read.expect("it is asked").0,
+            };
+            // The one behind it, as an agent it delegates to would ask.
+            let mut second = ask("write_file");
+            assert!(futures::poll!(&mut second).is_pending());
+            drop(first);
+            let (ticket, tool) = tokio::select! {
+                _ = &mut second => panic!("nobody answered"),
+                read = tokio::time::timeout(SOON, reads.recv()) => {
+                    read.expect("it comes up").expect("it is asked")
+                }
+            };
+            assert_ne!(ticket, stopped);
+            assert_eq!(tool, "write_file");
+            drop(second);
+        }
+
+        // An open question does not hold up the stop.
+        let mut last = Box::pin(approvals.decide(call("bash", json!({}))));
+        tokio::select! {
+            _ = &mut last => panic!("nobody answered"),
+            read = reads.recv() => assert!(read.is_some()),
+        }
+        let stopped = tokio::time::timeout(SOON, approvals.desk.get().expect("open").stop());
+        let (stopped, last) = tokio::join!(stopped, last);
+        stopped.expect("in time").expect("it stops");
+        assert!(matches!(last, ApprovalDecision::Deny { .. }));
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
@@ -2149,5 +2638,159 @@ mod tests {
         let next = desk.answered(Answered::new(1, Answer::Yes));
         assert_eq!(questions(&next), [3]);
         runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    fn call_in(conversation: &ConversationId, tool: &str) -> ToolInvocation {
+        ToolInvocation {
+            conversation: Some(conversation.clone()),
+            ..call(tool, json!({}))
+        }
+    }
+
+    /// The tools a person is asked about while a plan comes first, and not
+    /// otherwise, are the ones whose effects nobody here can know.
+    #[tokio::test]
+    async fn a_plan_comes_before_every_change_in_its_conversation_alone() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let approvals = open(&mut runtime, ApprovalMode::Auto, &["mcp__tickets"]).await;
+        let person = person(&mut runtime, Answer::Always).await;
+        approvals.staff(&person).await;
+        let (here, elsewhere) = (ConversationId::new(), ConversationId::new());
+        assert!(approvals.guard(&here, Guard::PlanFirst).await);
+
+        let mut agents = call_in(&here, "edit_file");
+        agents.agent = Some("helper".to_string());
+        agents.begun_by = Some(TurnId::new());
+        let mut proposed = call_in(&here, crate::approval::SETTINGS_TOOL);
+        proposed.arguments = json!({ "propose": { "key": "effort" } });
+        for refused in [
+            call_in(&here, "write_file"),
+            agents,
+            call_in(&here, crate::memory::MEMORY_SAVE_TOOL),
+            call_in(&here, MEMORY_UPDATE_TOOL),
+            call_in(&here, MEMORY_FORGET_TOOL),
+            proposed,
+        ] {
+            let tool = refused.tool_name.clone();
+            let ApprovalDecision::Deny { reason } = approvals.decide(refused).await else {
+                panic!("`{tool}` ran before there was a plan");
+            };
+            assert_eq!(reason, refusal::plan_first(&tool));
+            assert!(refusal::is_whole_message(&reason) && !refusal::is_declined(&reason));
+        }
+        for unasked in ["read_file", crate::approval::SETTINGS_TOOL, WEB_FETCH_TOOL] {
+            let decision = approvals.decide(call_in(&here, unasked)).await;
+            assert_eq!(decision, ApprovalDecision::Approve, "{unasked}");
+        }
+        for tool in ["write_file", "bash", "mcp__tickets"] {
+            let decision = approvals.decide(call_in(&elsewhere, tool)).await;
+            assert_eq!(decision, ApprovalDecision::Approve, "{tool}");
+        }
+        assert_eq!(asked(&person).await, 0);
+
+        // Neither `auto`, nor a name in writing, nor an "always" counts.
+        for (tool, times) in [("bash", 1), ("bash", 2), ("mcp__tickets", 3)] {
+            let decision = approvals.decide(call_in(&here, tool)).await;
+            assert_eq!(decision, ApprovalDecision::Approve, "{tool}");
+            assert_eq!(asked(&person).await, times);
+        }
+
+        assert!(approvals.guard(&here, Guard::Nothing).await);
+        for tool in ["write_file", "bash"] {
+            let decision = approvals.decide(call_in(&here, tool)).await;
+            assert_eq!(decision, ApprovalDecision::Approve, "{tool}");
+        }
+        assert_eq!(asked(&person).await, 3);
+    }
+
+    #[tokio::test]
+    async fn an_always_from_before_the_plan_counts_again_after_it() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let approvals = open(&mut runtime, ApprovalMode::Ask, &[]).await;
+        let person = person(&mut runtime, Answer::Always).await;
+        approvals.staff(&person).await;
+        let here = ConversationId::new();
+        for (tool, guard, times) in [
+            ("bash", Guard::Nothing, 1),
+            ("bash", Guard::PlanFirst, 2),
+            // An "always" given under a guard is a yes to the one call.
+            ("mcp__tickets", Guard::PlanFirst, 3),
+            ("write_file", Guard::EachChange, 4),
+            ("write_file", Guard::EachChange, 5),
+            ("bash", Guard::EachChange, 6),
+            ("bash", Guard::Nothing, 6),
+            ("mcp__tickets", Guard::Nothing, 7),
+        ] {
+            approvals.guard(&here, guard).await;
+            let decision = approvals.decide(call_in(&here, tool)).await;
+            assert_eq!(decision, ApprovalDecision::Approve, "{tool}");
+            assert_eq!(asked(&person).await, times, "{tool} under {guard:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plan_first_loosens_nothing_and_needs_a_desk() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let here = ConversationId::new();
+        let closed = Approvals::as_configured();
+        assert!(!closed.guard(&here, Guard::PlanFirst).await);
+
+        let approvals = open(&mut runtime, ApprovalMode::Deny, &["bash"]).await;
+        let person = person(&mut runtime, Answer::Yes).await;
+        approvals.staff(&person).await;
+        approvals.guard(&here, Guard::PlanFirst).await;
+        for tool in ["bash", "write_file"] {
+            assert_eq!(
+                approvals.decide(call_in(&here, tool)).await,
+                ApprovalDecision::deny(refusal::by_mode(tool))
+            );
+        }
+        assert_eq!(asked(&person).await, 0);
+
+        // Nobody is there to be asked about the shell.
+        let approvals = open(&mut runtime, ApprovalMode::Auto, &[]).await;
+        approvals.guard(&here, Guard::PlanFirst).await;
+        let decision = approvals.decide(call_in(&here, "bash")).await;
+        assert!(matches!(decision, ApprovalDecision::Deny { .. }));
+    }
+
+    /// Whatever the mode, a plan is read by the person it is for, and their
+    /// yes is what ends the guard.
+    #[tokio::test]
+    async fn a_yes_to_the_plan_ends_the_guard_and_a_no_does_not() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let here = ConversationId::new();
+        for (answer, mode, guard, then) in [
+            (Answer::Yes, ApprovalMode::Auto, Guard::PlanFirst, true),
+            (Answer::Always, ApprovalMode::Deny, Guard::PlanFirst, false),
+            (Answer::No, ApprovalMode::Auto, Guard::PlanFirst, false),
+        ] {
+            let approvals = open(&mut runtime, mode, &[]).await;
+            let person = person(&mut runtime, answer).await;
+            approvals.staff(&person).await;
+            // Nobody asked for one, so nobody has to read it.
+            let empty = || call_in(&here, PRESENT_PLAN_TOOL);
+            let plan = || ToolInvocation {
+                arguments: json!({ "plan": "1. Do it." }),
+                ..empty()
+            };
+            assert_eq!(approvals.decide(plan()).await, ApprovalDecision::Approve);
+            assert_eq!(asked(&person).await, 0);
+
+            approvals.guard(&here, guard).await;
+            // There is nothing to read, so nothing to agree to.
+            assert_eq!(approvals.decide(empty()).await, ApprovalDecision::Approve);
+            assert_eq!(asked(&person).await, 0);
+            let agreed = approvals.decide(plan()).await == ApprovalDecision::Approve;
+            assert_eq!(agreed, answer != Answer::No);
+            assert_eq!(asked(&person).await, 1);
+            let write = approvals.decide(call_in(&here, "write_file")).await;
+            assert_eq!(
+                write == ApprovalDecision::Approve,
+                then,
+                "{mode}: {write:?}"
+            );
+            assert_eq!(asked(&person).await, 1);
+        }
     }
 }

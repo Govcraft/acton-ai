@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::messages::Image;
+use crate::skills::StartedSkill;
 use crate::types::MessageId;
 
 /// When a message that waits may go.
@@ -17,6 +18,10 @@ pub enum Goes {
     /// hand, and for a command of the front end's own, which a turn cannot
     /// take in.
     AfterTheTurn,
+    /// Into the running turn at its next pause, ahead of everything that
+    /// waits, also when the rest is held or paused. For an answer to what
+    /// the turn itself asked, which means little to another one.
+    IntoThisTurn,
 }
 
 /// A message that waits.
@@ -29,8 +34,13 @@ pub struct Waiting<I = MessageId> {
     pub text: Arc<str>,
     /// The images that go with it.
     pub images: Arc<[Image]>,
+    /// The skill it starts.
+    pub skill: Option<Arc<StartedSkill>>,
     /// When it may go.
     pub goes: Goes,
+    /// Whether the front end does it, and it is not for the model. See
+    /// [`Errand`](crate::session::errand::Errand).
+    pub errand: bool,
 }
 
 impl<I> Waiting<I> {
@@ -42,7 +52,9 @@ impl<I> Waiting<I> {
             id,
             text: text.into(),
             images: Arc::default(),
+            skill: None,
             goes: Goes::default(),
+            errand: false,
         }
     }
 
@@ -51,6 +63,24 @@ impl<I> Waiting<I> {
     pub fn with_images(mut self, images: impl Into<Arc<[Image]>>) -> Self {
         self.images = images.into();
         self
+    }
+
+    /// The same message, starting this skill.
+    #[must_use]
+    pub fn with_skill(mut self, skill: Option<Arc<StartedSkill>>) -> Self {
+        self.skill = skill;
+        self
+    }
+
+    /// The same, as something the front end does itself. A turn cannot take
+    /// it in.
+    #[must_use]
+    pub fn as_errand(self) -> Self {
+        Self {
+            errand: true,
+            goes: Goes::AfterTheTurn,
+            ..self
+        }
     }
 
     /// The same message, going when `goes` says.
@@ -69,7 +99,8 @@ impl<I> Waiting<I> {
 ///   message go.
 /// - An answer that failed holds all of them. With a provider that is down
 ///   each would fail in its turn. The person sends the next one, and the
-///   rest follow when it is answered.
+///   rest follow when it is answered. What is written after the failure is
+///   not held, and goes ahead of what is.
 /// - A command of the person's own changes neither.
 /// - A message that waits can be taken back, to be changed or dropped.
 ///
@@ -110,7 +141,10 @@ pub struct MessageQueue<I = MessageId> {
     waiting: Arc<[Waiting<I>]>,
     /// How many of them, from the first, a running turn was handed.
     on_the_way: usize,
-    held: bool,
+    /// How many of them, from the first, an answer that failed holds.
+    held: usize,
+    /// All of them are held, whatever is answered meanwhile.
+    kept: bool,
     paused: bool,
     handed_over: bool,
     taken: Option<Waiting<I>>,
@@ -121,7 +155,8 @@ impl<I> Default for MessageQueue<I> {
         Self {
             waiting: Arc::from(Vec::new()),
             on_the_way: 0,
-            held: false,
+            held: 0,
+            kept: false,
             paused: false,
             handed_over: false,
             taken: None,
@@ -149,11 +184,48 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
         self.waiting.is_empty()
     }
 
-    /// Whether the messages wait for the person to send the next one, and
-    /// not only for something to end.
+    /// Whether any of the messages wait for the person to send the next
+    /// one, and not only for something to end. After an answer that failed,
+    /// one that was written since goes by itself. After
+    /// [`hold`](Self::hold) none does.
     #[must_use]
     pub const fn is_held(&self) -> bool {
-        self.held
+        self.kept || self.held > 0
+    }
+
+    /// How many of them, from the first, are held.
+    fn stay(&self) -> usize {
+        if self.kept {
+            self.waiting.len()
+        } else {
+            self.held
+        }
+    }
+
+    /// The message that [`pop`](Self::pop) would take if nothing is paused:
+    /// the first that is not held.
+    #[must_use]
+    pub fn next(&self) -> Option<&Waiting<I>> {
+        self.waiting.get(self.stay())
+    }
+
+    /// Takes out what `goes` says, in order. The others stay, those that
+    /// are held too.
+    fn take_out(&mut self, goes: impl Fn(&Waiting<I>) -> bool) -> Vec<Waiting<I>> {
+        let held = self.waiting.iter().take(self.held);
+        self.held = held.filter(|message| !goes(message)).count();
+        let (gone, rest): (Vec<_>, Vec<_>) = self.waiting.iter().cloned().partition(goes);
+        self.waiting = Arc::from(rest);
+        self.kept &= !self.is_empty();
+        gone
+    }
+
+    /// Whether the messages were [held](Self::hold) on purpose, because the
+    /// model they were meant for did not take over, and not only since an
+    /// answer failed.
+    #[must_use]
+    pub const fn is_kept(&self) -> bool {
+        self.kept
     }
 
     /// Whether the messages wait for another model to take over.
@@ -178,6 +250,7 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
             waiting: Arc::clone(&self.waiting),
             on_the_way: 0,
             held: self.held,
+            kept: self.kept,
             paused: !self.is_empty(),
             handed_over: false,
             taken: None,
@@ -195,12 +268,37 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
     /// became of the turn before is not known.
     #[must_use]
     pub fn held(self) -> Self {
-        Self { held: true, ..self }
+        let held = self.waiting.len();
+        Self { held, ..self }
     }
 
-    /// Puts a message behind the others.
+    /// Puts a message behind the others, or before them when it goes
+    /// [into the running turn](Goes::IntoThisTurn).
     pub fn push(&mut self, message: Waiting<I>) {
-        self.waiting = self.waiting.iter().cloned().chain([message]).collect();
+        if message.goes != Goes::IntoThisTurn {
+            self.waiting = self.waiting.iter().cloned().chain([message]).collect();
+            return;
+        }
+        // Those that are held are counted from the first.
+        self.held += usize::from(self.held > 0);
+        let mut waiting = self.waiting.to_vec();
+        waiting.insert(self.for_this_turn(), message);
+        self.waiting = Arc::from(waiting);
+    }
+
+    /// How many of the messages, from the first, are for the running turn
+    /// alone.
+    fn for_this_turn(&self) -> usize {
+        let first = self.waiting.iter();
+        first
+            .take_while(|message| message.goes == Goes::IntoThisTurn)
+            .count()
+    }
+
+    /// The running turn was stopped, and with it what it had asked. What
+    /// was said in answer to that goes nowhere.
+    pub fn stopped(&mut self) {
+        self.take_out(|message| message.goes == Goes::IntoThisTurn);
     }
 
     /// What a running turn may take in now, in order, for the answer to
@@ -210,13 +308,23 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
     /// One that was handed in before and not named since is handed in
     /// again: the turn had stopped waiting for the answer.
     pub fn hand_in(&mut self) -> Vec<Waiting<I>> {
-        if self.held || self.paused {
-            return Vec::new();
+        if self.is_held() || self.paused {
+            return self.hand_in_answers();
         }
-        let handed: Vec<_> = self
-            .waiting
-            .iter()
-            .take_while(|message| message.goes == Goes::AtTheNextPause)
+        self.handed(|goes| goes != Goes::AfterTheTurn)
+    }
+
+    /// The same, with nothing but what goes
+    /// [into this turn](Goes::IntoThisTurn). For when the rest is meant for
+    /// another model.
+    pub fn hand_in_answers(&mut self) -> Vec<Waiting<I>> {
+        self.handed(|goes| goes == Goes::IntoThisTurn)
+    }
+
+    fn handed(&mut self, may_go: impl Fn(Goes) -> bool) -> Vec<Waiting<I>> {
+        let waiting = self.waiting.iter();
+        let handed: Vec<_> = waiting
+            .take_while(|message| may_go(message.goes))
             .cloned()
             .collect();
         self.on_the_way = handed.len();
@@ -231,13 +339,8 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
     /// [`answered`](Self::answered). A name that is not here any more is
     /// passed over, so naming a message twice does no harm.
     pub fn went_in(&mut self, ids: &[I]) -> Vec<Waiting<I>> {
-        let (gone, rest): (Vec<_>, Vec<_>) = self
-            .waiting
-            .iter()
-            .cloned()
-            .partition(|message| ids.contains(&message.id));
+        let gone = self.take_out(|message| ids.contains(&message.id));
         self.on_the_way = self.on_the_way.saturating_sub(gone.len());
-        self.waiting = Arc::from(rest);
         gone
     }
 
@@ -251,10 +354,10 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
             .any(|message| &message.id == id)
     }
 
-    /// An answer ended. One that failed holds what waits. What was on its
-    /// way to the turn waits again.
-    pub const fn answered(&mut self, failed: bool) {
-        self.held = failed;
+    /// An answer ended. One that failed holds what waits now. What was on
+    /// its way to the turn waits again.
+    pub fn answered(&mut self, failed: bool) {
+        self.held = if failed { self.waiting.len() } else { 0 };
         self.on_the_way = 0;
     }
 
@@ -275,19 +378,20 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
         self.handed_over = true;
     }
 
-    /// Holds the messages until the person sends the next one.
-    pub const fn hold(&mut self) {
-        self.held = true;
+    /// Holds the messages until the person sends the next one, also when
+    /// an answer arrives before that. One that is written behind them waits
+    /// with them. With none there is nothing to hold.
+    pub fn hold(&mut self) {
+        self.kept = !self.is_empty();
     }
 
     /// The next message, if one may go now.
     pub fn pop(&mut self) -> Option<Waiting<I>> {
-        if self.held || self.paused {
+        if self.paused {
             return None;
         }
-        let (next, rest) = self.waiting.split_first()?;
-        let next = next.clone();
-        self.waiting = Arc::from(rest);
+        let next = self.next()?.clone();
+        self.take_out(|message| message.id == next.id);
         self.on_the_way = self.on_the_way.saturating_sub(1);
         Some(next)
     }
@@ -297,8 +401,15 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
         if self.is_empty() || self.paused {
             return None;
         }
-        self.held = false;
+        self.let_go();
         self.pop()
+    }
+
+    /// Holds none of the messages any more. The next one goes with
+    /// [`pop`](Self::pop).
+    pub(crate) const fn let_go(&mut self) {
+        self.held = 0;
+        self.kept = false;
     }
 
     /// Takes the last message back, to be changed or dropped.
@@ -313,18 +424,8 @@ impl<I: Clone + PartialEq> MessageQueue<I> {
         if self.is_on_the_way(id) {
             return None;
         }
-        let found = self
-            .waiting
-            .iter()
-            .find(|message| &message.id == id)?
-            .clone();
+        let found = self.take_out(|message| &message.id == id).pop()?;
         self.taken = Some(found.clone());
-        self.waiting = self
-            .waiting
-            .iter()
-            .filter(|message| &message.id != id)
-            .cloned()
-            .collect();
         Some(found)
     }
 }
@@ -351,6 +452,44 @@ mod tests {
 
     fn goes(message: Option<Waiting>) -> Option<String> {
         message.map(|message| message.text.to_string())
+    }
+
+    /// A stop takes the question down, and what was said to it too: no turn
+    /// begins with it.
+    #[test]
+    fn words_with_a_no_go_nowhere_once_the_turn_is_stopped() {
+        let mut queue = MessageQueue::default();
+        queue.write("next");
+        let answer = message("medium is enough");
+        queue.push(answer.going(Goes::IntoThisTurn));
+        assert_eq!(&*queue.waiting()[0].text, "medium is enough");
+        queue.stopped();
+        queue.answered(false);
+        assert_eq!(&*queue.pop().expect("it goes").text, "next");
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn an_answer_for_this_turn_goes_in_though_the_rest_is_held() {
+        let mut queue = MessageQueue::default();
+        queue.push(message("two"));
+        queue.answered(true);
+        queue.push(message("medium is enough").going(Goes::IntoThisTurn));
+        queue.push(message("or low").going(Goes::IntoThisTurn));
+
+        let handed = queue.hand_in();
+        let texts: Vec<_> = handed.iter().map(|message| &*message.text).collect();
+        assert_eq!(texts, ["medium is enough", "or low"]);
+        assert!(queue.is_on_the_way(&handed[1].id));
+        queue.went_in(&[handed[0].id.clone(), handed[1].id.clone()]);
+        assert!(queue.is_held(), "the other still waits for the person");
+        assert!(queue.pop().is_none());
+
+        // One the turn never took is the first to go after it.
+        queue.push(message("low").going(Goes::IntoThisTurn));
+        queue.answered(false);
+        assert_eq!(&*queue.pop().expect("it goes").text, "low");
+        assert_eq!(&*queue.pop().expect("it goes").text, "two");
     }
 
     #[test]
@@ -380,11 +519,36 @@ mod tests {
     }
 
     #[test]
-    fn sending_the_next_of_none_leaves_the_hold() {
-        let mut queue = MessageQueue::<MessageId>::default().held();
+    fn a_hold_on_purpose_is_told_from_one_after_a_failed_answer() {
+        let mut queue = queue(&["one", "two"]);
+        queue.answered(true);
+        assert!(queue.is_held() && !queue.is_kept());
+        queue.hold();
+        queue.answered(false);
+        assert!(queue.is_held() && queue.is_kept());
+        assert_eq!(goes(queue.send_next()).as_deref(), Some("one"));
+        assert!(!queue.is_held() && !queue.is_kept());
+    }
 
-        assert_eq!(queue.send_next(), None);
+    #[test]
+    fn what_is_written_after_a_failed_answer_is_not_held_by_it() {
+        let mut none = MessageQueue::<MessageId>::default().held();
+        assert_eq!(none.send_next(), None);
+        assert!(!none.is_held());
+        none.answered(true);
+        none.write("one");
+        assert_eq!(goes(none.pop()).as_deref(), Some("one"));
+
+        // It goes ahead of what is.
+        let mut queue = queue(&["one", "two", "three"]);
+        queue.answered(true);
+        queue.write("four");
+        queue.take_back(&queue.waiting()[1].id.clone());
+        assert_eq!(goes(queue.pop()).as_deref(), Some("four"));
+        assert_eq!(queue.pop(), None);
         assert!(queue.is_held());
+        assert_eq!(goes(queue.send_next()).as_deref(), Some("one"));
+        assert_eq!(goes(queue.pop()).as_deref(), Some("three"));
     }
 
     #[test]

@@ -176,11 +176,6 @@ impl Receipt {
         }
     }
 
-    /// Why the turn has no record, when it has none.
-    pub(crate) fn not_recorded(&self) -> Option<&str> {
-        self.record.as_ref().err().map(String::as_str)
-    }
-
     /// The record could not be written after all, and why.
     #[must_use]
     pub(crate) fn not_kept(mut self, why: String) -> Self {
@@ -354,6 +349,7 @@ const fn decided(verdict: Verdict) -> &'static str {
         Verdict::RefusedUnanswered => "refused, nobody answered",
         Verdict::RefusedByMode => "refused by the approval mode",
         Verdict::RefusedTooLong => "refused, too long to read before a yes",
+        Verdict::RefusedBeforeThePlan => "refused, a plan comes first",
         Verdict::RefusedByRules => "refused by your rules",
         Verdict::RefusedNotListed => "refused, not on your allowlist",
         Verdict::RefusedByDenylist => "refused by your denylist",
@@ -608,7 +604,7 @@ mod tests {
         let mut lost = receipt(&[]);
         lost.record = Err("disk full".to_string());
         assert_eq!(lost.brief().parts(None), ["$0.04"]);
-        assert_eq!(lost.not_recorded(), Some("disk full"));
+        assert_eq!(lost.record, Err("disk full".to_string()));
     }
 
     #[test]

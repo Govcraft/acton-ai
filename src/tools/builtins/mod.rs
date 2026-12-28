@@ -126,7 +126,9 @@ pub use write_file::WriteFileTool;
 pub(crate) use write_file::WRITE_FILE_TOOL;
 
 pub use skill_activate::ActivateSkillTool;
+pub(crate) use skill_activate::ACTIVATE_SKILL_TOOL;
 pub use skill_list::ListSkillsTool;
+pub(crate) use skill_list::LIST_SKILLS_TOOL;
 
 use crate::messages::ToolDefinition;
 use crate::tools::security::PathValidator;

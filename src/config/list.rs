@@ -18,6 +18,7 @@
 //! `key = value`: the two together are the whole configuration.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 use acton_reactive::prelude::*;
@@ -51,6 +52,10 @@ pub struct SettingsList {
     pub file: Option<PathBuf>,
     /// Whether that file exists yet.
     pub file_exists: bool,
+    /// The file the settings were read from, where the program
+    /// [only reads it](crate::facade::ActonAIBuilder::config_file_is_only_read)
+    /// and names no other to save to. `file` is `None` then.
+    pub only_read: Option<PathBuf>,
     /// The settings, in the order a screen lists them.
     pub entries: Vec<SettingEntry>,
 }
@@ -431,6 +436,9 @@ pub(crate) fn approval_shown(mode: &str) -> &'static str {
         _ => "asks in a chat, refuses elsewhere",
     }
 }
+
+/// What a temperature may be.
+pub(crate) const TEMPERATURE: RangeInclusive<f64> = 0.0..=2.0;
 
 /// The two amounts a price has, by their names in the configuration.
 pub(crate) const INPUT_PRICE: &str = "input_per_mtok";
@@ -950,8 +958,8 @@ impl Facts<'_> {
             group: SettingGroup::Model,
             about: "How varied the model's wording is. Lower is steadier.",
             kind: SettingKind::Decimal {
-                least: 0.0,
-                most: 2.0,
+                least: *TEMPERATURE.start(),
+                most: *TEMPERATURE.end(),
             },
             when: SettingWhen::AtOnce,
             resets: true,

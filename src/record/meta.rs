@@ -89,12 +89,15 @@ pub(crate) struct EvalRef<'a> {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RunStatus {
     /// The run had not ended when the file was written. A file that still
-    /// says so is of a run that was killed.
+    /// says so when nobody runs it is of a run that was killed.
     Running,
     Completed,
     Failed,
     /// The person stopped it. Only a turn of an interactive chat ends so.
     Stopped,
+    /// Its program ended while it ran. Whoever keeps the turn's conversation
+    /// next writes this, in place of [`Running`](Self::Running).
+    CutOff,
 }
 
 /// The provider the run was addressed to. Each round names the one that

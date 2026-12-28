@@ -351,8 +351,9 @@ mod imp {
         source: ConfigSource<'_>,
         models: &[String],
     ) -> Result<Option<ProviderWritten>, CliError> {
-        use crate::config::config_file::{self, Turns};
+        use crate::config::config_file;
 
+        let records = source.records();
         let program = crate::cli::program_name();
         let asked_by_name = args.model.is_some() || args.make_default || args.token_cap.is_some();
         let (config, loaded) = match source.load() {
@@ -500,7 +501,7 @@ mod imp {
             .iter()
             .flat_map(SettingChange::edits)
             .collect();
-        let note = config_file::apply(&Turns::own(), &file, &edits).await?;
+        let note = config_file::apply(&records, &file, &edits).await?;
         if let Some(note) = note {
             output.status(&note)?;
         }

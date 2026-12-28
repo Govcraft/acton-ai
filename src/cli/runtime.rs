@@ -14,12 +14,9 @@
 //! and give the drain a `TimeoutStopSec` to finish in. Both are no-ops outside
 //! systemd.
 //!
-//! One gap, deliberately left rather than papered over: `chat`'s interactive
-//! REPL blocks in the line editor, so a `SIGTERM` that arrives while it sits
-//! at an idle prompt is not noticed until the next turn is attempted, which is
-//! then refused. Interrupting a blocked terminal read cleanly needs a REPL
-//! redesign, and a half-done version that leaves the terminal in raw mode
-//! would be worse than the gap.
+//! The interactive chat is the exception: a `SIGTERM` ends it as a closed
+//! terminal does. The turn is stopped, what it did and wrote so far is saved,
+//! and the program ends within 5 seconds.
 
 use crate::cli::error::CliError;
 use crate::cli::output::OutputWriter;
@@ -50,6 +47,8 @@ pub struct CliRuntime {
     /// The workspace's `AGENTS.md` files, when the run uses them and any
     /// exist, those that were left out among them.
     instructions: Option<crate::instructions::AgentInstructions>,
+    /// The provider the person named for this run.
+    named_provider: Option<String>,
 }
 
 impl CliRuntime {
@@ -329,7 +328,15 @@ impl CliRuntime {
             db_path,
             fact_store,
             instructions: discover_instructions(trust),
+            named_provider: provider_override.map(ToString::to_string),
         })
+    }
+
+    /// The provider the person named for this run, with `--provider` or in
+    /// the environment. `None` when the configuration's default answers.
+    #[must_use]
+    pub(crate) fn named_provider(&self) -> Option<&str> {
+        self.named_provider.as_deref()
     }
 
     /// The run's approvals, for whoever can put a question to a person.

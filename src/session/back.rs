@@ -146,13 +146,17 @@ pub fn points(rows: &[Row], changes: &[TurnChanges]) -> Vec<Point> {
 
 /// The going back that can be undone: the last thing that happened to the
 /// files. `None` when a turn came after it, since undoing it would take that
-/// turn's changes along. The person can go back to before that turn first.
+/// turn's changes along.
+/// `None` too when every file is as it was before the going back: a chat
+/// that went back and the one that was set aside can both undo it, and one
+/// of them has.
 ///
 /// To undo it, [put files back](crate::kept_files::PutBack) to before its
 /// `turn`.
 #[must_use]
 pub fn undoable(changes: &[TurnChanges]) -> Option<&TurnChanges> {
-    changes.last().filter(|last| last.going_back)
+    let last = changes.last()?;
+    (last.going_back && !last.files.is_empty()).then_some(last)
 }
 
 /// How far the list of changes is read.
@@ -186,14 +190,21 @@ fn work(rows: &[Row], changes: &[TurnChanges], until: Until) -> Work {
         _ => &[],
     };
     let mut seen = HashSet::new();
+    let files = match until {
+        // The list says itself what going back to there would do.
+        Until::Now => listed.first().map(|first| first.with_later.clone()),
+        Until::ItsLast => Some(
+            listed
+                .iter()
+                .flat_map(|turn| &turn.files)
+                .filter(|file| seen.insert(&file.path))
+                .cloned()
+                .collect(),
+        ),
+    };
     Work {
         before: listed.first().map(|first| first.turn.clone()),
-        files: listed
-            .iter()
-            .flat_map(|turn| &turn.files)
-            .filter(|file| seen.insert(&file.path))
-            .cloned()
-            .collect(),
+        files: files.unwrap_or_default(),
         others: listed.iter().map(|turn| turn.others).sum(),
         unknown: places.iter().filter(|place| place.is_none()).count(),
         facts: answers(rows).map(|answer| facts(answer)).sum(),

@@ -2,7 +2,7 @@
 title: Installation
 ---
 
-Install the CLI to run jobs from a terminal, or add the library to a Rust project. For an existing project, see [Upgrading to 0.42](/docs/upgrading-to-0-42).
+Install the CLI to run jobs from a terminal, or add the library to a Rust project. For an existing project, see [Upgrading to 0.44](/docs/upgrading-to-0-44).
 
 ## Prerequisites
 
@@ -11,16 +11,16 @@ Use a current stable [Rust toolchain](https://rustup.rs) and choose a model prov
 ## Install the CLI
 
 ```bash
-cargo install acton-ai --version 0.42.0
+cargo install acton-ai --version 0.44.0
 acton-ai --version
 ```
 
 ### Download a Linux binary
 
-From version 0.43.0, each [release](https://github.com/Govcraft/acton-ai/releases) has static binaries that run on any Linux distribution and in any container image, with nothing to install first. Use `x86_64` or `aarch64` for your machine.
+From version 0.44.0, each [release](https://github.com/Govcraft/acton-ai/releases) has static binaries that run on any Linux distribution and in any container image, with nothing to install first. Use `x86_64` or `aarch64` for your machine.
 
 ```bash
-version=0.43.0
+version=0.44.0
 name="acton-ai-${version}-$(uname -m)-unknown-linux-musl"
 curl -fsSL "https://github.com/Govcraft/acton-ai/releases/download/v${version}/${name}.tar.gz" | tar -xz
 "./${name}/acton-ai" --version
@@ -48,7 +48,7 @@ For [tool proposals and per-call settings](/docs/running-jobs), use the CLI and 
 ## Add the library
 
 ```bash
-cargo add acton-ai@0.42.0
+cargo add acton-ai@0.44.0
 cargo add tokio --features macros,rt-multi-thread
 ```
 
@@ -62,6 +62,7 @@ The examples use Tokio's `#[tokio::main]` macro to start the async runtime.
 | `derive` | on | Define a tool with the `#[tool]` macro. |
 | `otel` | on | Export telemetry over OTLP. |
 | `ipc` | on | Inspect and control the runtime on Unix. |
+| `pictures` | on | Take a picture that was copied, also as BMP, TIFF or bare pixels. Pictures from files need no feature. |
 | `tls-ring` | on | Use rustls with ring for HTTPS. |
 | `fips` | off | Use the AWS-LC provider in a release build with default features disabled. |
 
@@ -69,7 +70,7 @@ To keep HTTPS and disable the other default features, use this dependency declar
 
 ```toml
 [dependencies]
-acton-ai = { version = "0.42", default-features = false, features = ["tls-ring"] }
+acton-ai = { version = "0.44", default-features = false, features = ["tls-ring"] }
 ```
 
 ## Provider setup

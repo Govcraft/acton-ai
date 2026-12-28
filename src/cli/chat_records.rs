@@ -9,15 +9,14 @@ use std::time::Duration;
 
 use acton_reactive::prelude::*;
 
-use crate::audit::ContextSource;
 use crate::cli::error::CliError;
 use crate::cli::runtime::CliRuntime;
 use crate::cli::trust::Trust;
 use crate::cli::turn_shelf;
 use crate::record::remover;
 use crate::record::{
-    ChatFiles, ContextAt, KeepConversation, MemoryUse, ReadContext, ReadRecord, Recorded,
-    RunRecorder, StoredRecord, TurnBegan, TurnEnding, TurnOver, TurnRecords, WhenKept, WhichTurn,
+    ChatFiles, ContextAt, KeepConversation, MemoryUse, ReadContext, ReadRecord, StoredRecord,
+    TurnRecords, WhenKept, WhichTurn,
 };
 use crate::types::{ConversationId, TurnId};
 
@@ -78,16 +77,25 @@ pub(super) struct Chat<'a> {
 impl ChatRecords {
     /// Starts recording a chat's turns. `None` when the config says not to,
     /// or when the actor that records them does not answer.
+    ///
+    /// `records` is that actor, when it recorded another conversation of
+    /// this chat before.
     pub(super) async fn start(
         rt: &CliRuntime,
         trust: &Trust,
         limit_mb: Option<u64>,
         chat: Chat<'_>,
+        records: Option<ActorHandle>,
     ) -> Option<Self> {
         let limit_mb = limit_mb.unwrap_or(turn_shelf::DEFAULT_LIMIT_MB);
         let files = rt.chat_files();
-        let config = files.records().with_limit_mb(limit_mb);
-        let records = TurnRecords::start(&rt.ai, config).await;
+        let records = match records {
+            Some(records) => records,
+            None => {
+                let config = files.records().with_limit_mb(limit_mb);
+                TurnRecords::start(&rt.ai, config).await
+            }
+        };
         let keep = KeepConversation::new(chat.conversation.clone(), &trust.workspace)
             .in_session(chat.session)
             .told(chat.memory)
@@ -106,32 +114,6 @@ impl ChatRecords {
             runs: files.runs,
             limit_mb,
         })
-    }
-
-    /// Starts the record of the turn that `message` opens. The file is
-    /// written as the turn goes, so a chat that is killed leaves it.
-    pub(super) async fn begin(
-        &self,
-        turn: &TurnId,
-        message: &str,
-        sources: &[ContextSource],
-    ) -> Result<RunRecorder, String> {
-        let began = TurnBegan::new(self.conversation.clone(), turn.clone(), message)
-            .context_sources(sources.iter().cloned());
-        match self.records.ask(began).await {
-            Ok(ready) => ready.recorder.map_err(|error| error.to_string()),
-            Err(error) => Err(error.to_string()),
-        }
-    }
-
-    /// Ends the record of a turn and returns what it says. The disk is not
-    /// waited for: [`kept`](Self::kept) does that.
-    pub(super) async fn over(&self, turn: &TurnId, ending: TurnEnding) -> Result<Recorded, String> {
-        let over = TurnOver::new(self.conversation.clone(), turn.clone(), ending);
-        match self.records.ask(over).await {
-            Ok(recorded) => recorded.result.map_err(|error| error.to_string()),
-            Err(error) => Err(error.to_string()),
-        }
     }
 
     /// Waits for the last write of a turn's record. Returns what to tell

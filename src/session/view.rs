@@ -11,15 +11,18 @@
 
 use super::asked::AskedCall;
 use super::choices::ChatSettings;
-use super::note::Tool;
+use super::note::{AgentCall, Consent, Tool};
 use super::row::{Added, Row, RowId, What};
+use crate::agreements::FileShown;
+use crate::approval::desk::Guard;
 use crate::clock::EventTime;
 use crate::config::tool::ProposeSetting;
 use crate::error::ActonAIError;
-use crate::input::MessageQueue;
+use crate::input::{MessageQueue, Waiting};
 use crate::record::Recorded;
 use crate::session::note::Ending;
 use crate::stream::CollectedResponse;
+use crate::tools::present_plan::PLAN_NOTE;
 use crate::types::TurnId;
 use std::sync::Arc;
 
@@ -33,6 +36,9 @@ pub struct View {
     pub turn: Option<RunningTurn>,
     /// The person's own command that runs.
     pub command: Option<RunningCommand>,
+    /// What a front end does itself just now, in its place in the queue.
+    /// Never at the same time as a turn or a command.
+    pub errand: Option<RunningErrand>,
     /// What the person sent meanwhile. Each keeps its name when it goes and
     /// becomes a row. One that goes into the running turn becomes part of
     /// its answer: see [`RunningTurn::added`].
@@ -43,10 +49,30 @@ pub struct View {
     /// not answered. [`ProposeSetting::parts`] splits one into what they
     /// have to read.
     pub asked_settings: Arc<[ProposeSetting]>,
+    /// The instruction files the question waits for, while somebody
+    /// [attends](super::sessions::Session::attend): the person has not
+    /// answered about them. Their answer goes to the chat's
+    /// [`InstructionFiles`](crate::instructions::InstructionFiles), and the
+    /// question then goes by itself.
+    pub asked_files: Arc<[FileShown]>,
+    /// What the chat's tool calls are held to beside the approval mode.
+    /// [`GuardChat`](super::asked::GuardChat) changes it, and the person's yes
+    /// to a plan ends [`Guard::PlanFirst`].
+    ///
+    /// Under that one, a call of
+    /// [`present_plan`](crate::tools::present_plan) among
+    /// [`asked_calls`](Self::asked_calls) is the plan. A model can also
+    /// write it as its answer: then the guard is still there when the turn is
+    /// over. Offer to go ahead, which is [`Guard::Nothing`] and a message
+    /// that says so.
+    pub guard: Guard,
     /// What the chat is sent with.
     pub settings: ChatSettings,
     /// What the last question went without, although the chat was opened with
     /// somebody to give it. Empty when all was well.
+    ///
+    /// It stays as it is until the next question has been prepared, so for a
+    /// moment after that one was sent it still tells of the one before.
     pub went_without: Arc<[Without]>,
     /// All that is known of the last turn that ended since the chat was
     /// opened. It is there from the moment its answer is a row.
@@ -62,14 +88,103 @@ pub struct View {
 
 impl View {
     /// How the last question can be put to the model again. `None` while
-    /// something runs, while the chat goes back or closes, and when nothing was asked.
+    /// something runs, while the chat goes back or closes, while a
+    /// [choice](ChatSettings::choosing) waits or [another
+    /// model](super::chat::Pause) is about to take over, and when nothing was
+    /// asked. An [errand](super::errand) does not count as something that
+    /// runs.
     #[must_use]
     pub fn retry(&self) -> Option<Retry> {
-        if self.turn.is_some() || self.command.is_some() || self.going_back || self.closing {
+        let busy = self.turn.is_some() || self.command.is_some() || self.queue.is_paused();
+        if busy || self.settings.choosing || self.going_back || self.closing {
             return None;
         }
         Retry::of(&self.rows)
     }
+
+    /// Whether the last answer is where the plan is: it was asked for under
+    /// [`Guard::PlanFirst`], and the model wrote what it had to say instead
+    /// of calling [`present_plan`](crate::tools::present_plan). It can also
+    /// be a plain answer, or a question of the model's: nobody guesses which,
+    /// so say what is true of each, that nothing changes until the person
+    /// agrees. `false` while something runs, and before there is an answer.
+    #[must_use]
+    pub fn plan_in_answer(&self) -> bool {
+        if self.guard != Guard::PlanFirst || self.turn.is_some() || self.command.is_some() {
+            return false;
+        }
+        let mut rows = self.rows.iter().rev();
+        let Some(Row { id, what }) = rows.next() else {
+            return false;
+        };
+        if !matches!(what, What::Answer(answer) if answer.ending == Ending::Complete) {
+            return false;
+        }
+        // The person can ask for a plan while the model works, and the model
+        // hears of it from the first call that is refused.
+        let last = self.last_turn.as_ref().filter(|last| last.row == *id);
+        last.is_some_and(|last| last.guard == Guard::PlanFirst)
+            || rows
+                .map(|row| &row.what)
+                .skip_while(|what| !matches!(what, What::Question(_)))
+                .skip(1)
+                .take_while(|what| {
+                    matches!(
+                        what,
+                        What::Noted(_) | What::MemoryChanged(_) | What::SkillsChanged(_)
+                    )
+                })
+                .any(|what| matches!(what, What::Noted(note) if &**note == PLAN_NOTE))
+    }
+
+    /// What closing the chat now would cut short or leave undone, so that
+    /// the person can be told before they leave it. `None` when it is
+    /// nothing.
+    ///
+    /// An [errand](super::errand) that runs is the front end's own affair
+    /// and is not told of. What the store does not hold
+    /// is in [`unsaved`](Self::unsaved), before the chat closes and after.
+    #[must_use]
+    pub fn leaving(&self) -> Option<Leaving> {
+        let turn = self.turn.as_ref();
+        let calls = turn.map_or_else(Vec::new, |turn| {
+            let runs = |tool: &&Arc<Tool>| {
+                tool.result.is_none()
+                    && !matches!(tool.consent, Consent::Unanswered | Consent::Declined)
+            };
+            turn.tools.iter().filter(runs).cloned().collect()
+        });
+        let leaving = Leaving {
+            turn: turn.map(|turn| turn.row.clone()),
+            calls: calls.into(),
+            command: self.command.as_ref().map(|ran| Arc::clone(&ran.command)),
+            questions: self.asked_calls.len() + self.asked_settings.len() + self.asked_files.len(),
+            waiting: Arc::from(self.queue.waiting()),
+        };
+        (leaving != Leaving::default()).then_some(leaving)
+    }
+}
+
+/// What [closing](super::chat::Close) a chat at this moment would cut short
+/// or leave undone. See [`View::leaving`].
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Leaving {
+    /// The answer of the turn that would be stopped. What it has done so far
+    /// is saved.
+    pub turn: Option<RowId>,
+    /// The tool calls of that turn that run just now. Each may have done a
+    /// part of its work, which stays done.
+    pub calls: Arc<[Arc<Tool>]>,
+    /// The person's own command that would be stopped. It may have done a
+    /// part of its work too.
+    pub command: Option<Arc<str>>,
+    /// How many questions the person has open: tool calls, changes to a
+    /// setting and instruction files. They get no answer.
+    pub questions: usize,
+    /// What the person entered and would not be sent, or, for an
+    /// [errand](Waiting::errand), not be done. The store does not keep it.
+    pub waiting: Arc<[Waiting<RowId>]>,
 }
 
 /// Something a question went to the model without, each with why it was not
@@ -88,6 +203,9 @@ pub enum Without {
     /// Nobody could say whether the project's memory had changed. The next
     /// question asks again.
     MemoryNews(Arc<str>),
+    /// Nobody could say whether the skills had changed. The turn has them as
+    /// they were known, and the next question asks again.
+    Skills(Arc<str>),
 }
 
 /// All that is known of a turn that ended, more than is saved with it.
@@ -113,6 +231,8 @@ pub struct EndedTurn {
     /// [exit tool](crate::conversation::ConversationBuilder::with_exit_tool).
     /// Whether that closes anything is for the front end to say.
     pub said_goodbye: bool,
+    /// How the chat's calls were held back when it ended.
+    pub guard: Guard,
 }
 
 /// The turn that runs.
@@ -127,6 +247,11 @@ pub struct RunningTurn {
     pub text: Arc<str>,
     /// The tools called so far, in order. One without a result still runs.
     pub tools: Arc<[Arc<Tool>]>,
+    /// The calls the person was asked about for agents that work for it, in
+    /// order. One they have not answered is open in
+    /// [`View::asked_calls`] too, and is
+    /// [`Unanswered`](super::note::Consent::Unanswered) here.
+    pub for_agents: Arc<[AgentCall]>,
     /// What the person added while it ran, and the model has read.
     pub added: Arc<[Added]>,
     /// What the turn is doing.
@@ -151,6 +276,18 @@ pub enum Step {
     /// The person asked to stop it, and it has not ended yet. A tool
     /// without a result is what it waits for, for a while.
     Stopping,
+}
+
+/// Something a front end does itself. See [`super::errand`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RunningErrand {
+    /// Its name.
+    pub row: RowId,
+    /// What the person wrote.
+    pub text: Arc<str>,
+    /// When it began, on the runtime's clock.
+    pub since: EventTime,
 }
 
 /// The person's own command that runs.
@@ -206,5 +343,54 @@ impl Retry {
                 Some(What::Answer(answer)) if answer.ending != Ending::Complete => Self::TryAgain,
                 _ => Self::AskAgain,
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::note::Returned;
+    use serde_json::Value;
+
+    #[test]
+    fn leaving_a_chat_at_rest_costs_nothing() {
+        assert_eq!(View::default().leaving(), None);
+    }
+
+    #[test]
+    fn what_leaving_cuts_short_is_told_apart_from_what_is_left_undone() {
+        let tool = |call: &str, consent, result| {
+            let mut tool = Tool::new(call, "bash", Value::Null, consent);
+            tool.result = result;
+            Arc::new(tool)
+        };
+        let returned = Returned::new(true, "done");
+        let row = RowId::new();
+        let mut view = View {
+            turn: Some(RunningTurn {
+                row: row.clone(),
+                turn: TurnId::new(),
+                text: Arc::default(),
+                tools: Arc::from([
+                    tool("over", Consent::Allowed, Some(returned)),
+                    tool("runs", Consent::Allowed, None),
+                    tool("asks", Consent::Unanswered, None),
+                ]),
+                for_agents: Arc::default(),
+                added: Arc::default(),
+                step: Step::Working,
+                since: EventTime::wall_clock(),
+            }),
+            ..View::default()
+        };
+        view.queue.push(Waiting::new(RowId::new(), "and then?"));
+
+        let leaving = view.leaving().expect("a turn runs");
+        assert_eq!(leaving.turn, Some(row));
+        // Only this one may have done a part of its work.
+        let runs: Vec<&str> = leaving.calls.iter().map(|tool| &*tool.call).collect();
+        assert_eq!(runs, ["runs"]);
+        assert_eq!(leaving.waiting.len(), 1);
+        assert_eq!((leaving.command, leaving.questions), (None, 0));
     }
 }

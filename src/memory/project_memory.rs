@@ -459,8 +459,8 @@ impl MemoryNews {
     /// them. A saved chat reads back so as
     /// [`Noted::MemoryChanged`](crate::memory::note::Noted::MemoryChanged).
     #[must_use]
-    pub fn changes(&self) -> Arc<str> {
-        Arc::from(changes_noted(&self.text).unwrap_or(&self.text))
+    pub fn changes(&self) -> MemoryChanges {
+        MemoryChanges::read(changes_noted(&self.text).unwrap_or(&self.text))
     }
 
     /// Writes the text in `budget` tokens, and gives the facts it tells of.
@@ -469,15 +469,15 @@ impl MemoryNews {
     /// What the model knows and is wrong about comes first.
     fn write(&mut self, budget: usize, estimate: impl Fn(&str) -> usize) -> Option<Vec<MemoryId>> {
         let changed = self.changed.iter().map(|fact| {
-            let line = format!("- now reads: {}", listed(fact));
+            let line = format!("{NOW_READS}{}", listed(fact));
             (fact.id.clone(), line)
         });
         let forgotten = self.forgotten.iter().map(|id| {
-            let line = format!("- forgotten: [{}]", facts::handle_of(id));
+            let line = format!("{FORGOTTEN}[{}]", facts::handle_of(id));
             (id.clone(), line)
         });
         let saved = self.saved.iter().map(|fact| {
-            let line = format!("- new: {}", listed(fact));
+            let line = format!("{NEW}{}", listed(fact));
             (fact.id.clone(), line)
         });
         let lines: Vec<(MemoryId, String)> = changed.chain(forgotten).chain(saved).collect();
@@ -499,12 +499,61 @@ impl MemoryNews {
         self.left_out = all - told.len();
         if self.left_out > 0 {
             text.push_str(&format!(
-                "\n({} more not shown here. memory_search finds what is saved now.)",
+                "\n({}{MORE_NOT_SHOWN} memory_search finds what is saved now.)",
                 self.left_out
             ));
         }
         self.text = text;
         (!told.is_empty()).then_some(told)
+    }
+}
+
+/// How a line that tells of one change begins.
+const NOW_READS: &str = "- now reads: ";
+const FORGOTTEN: &str = "- forgotten: ";
+const NEW: &str = "- new: ";
+/// What follows the number of changes that did not fit.
+const MORE_NOT_SHOWN: &str = " more not shown here.";
+
+/// What changed in a project's memory, as a chat keeps it: the text the
+/// model was given and how many changes of each kind stand in it.
+///
+/// The counts are read from the text, so a chat that is opened again has
+/// them too.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MemoryChanges {
+    /// The changes, one on each line, as the model reads them.
+    pub text: Arc<str>,
+    /// How many facts in it are new.
+    pub saved: usize,
+    /// How many facts in it the model knew that read otherwise now.
+    pub corrected: usize,
+    /// How many facts in it the model knew that are gone.
+    pub forgotten: usize,
+    /// How many more changes of any kind did not fit in the text. The model
+    /// was told this number.
+    pub not_shown: usize,
+}
+
+impl MemoryChanges {
+    /// Counts the changes in `text`. All counts are 0 for a text that lists
+    /// none.
+    #[must_use]
+    pub fn read(text: impl Into<Arc<str>>) -> Self {
+        let text = text.into();
+        let count = |mark: &str| text.lines().filter(|line| line.starts_with(mark)).count();
+        let not_shown = text.lines().next_back().and_then(|line| {
+            let (more, _) = line.strip_prefix('(')?.split_once(MORE_NOT_SHOWN)?;
+            more.parse().ok()
+        });
+        Self {
+            saved: count(NEW),
+            corrected: count(NOW_READS),
+            forgotten: count(FORGOTTEN),
+            not_shown: not_shown.unwrap_or(0),
+            text,
+        }
     }
 }
 
@@ -1054,6 +1103,12 @@ mod tests {
         assert_eq!(news.left_out, 32 - told.len());
         let more = format!("({} more not shown here.", news.left_out);
         assert!(news.text.contains(&more), "{}", news.text);
+        // A chat keeps the text, and the counts can be read from it.
+        let kept = news.changes();
+        assert_eq!((kept.corrected, kept.forgotten), (1, 1));
+        assert_eq!(kept.saved, told.len() - 2);
+        assert_eq!(kept.not_shown, news.left_out);
+        assert_eq!(MemoryChanges::read(Arc::clone(&kept.text)), kept);
         // However little room there is, one is told.
         assert_eq!(news.write(0, str::len).expect("there is news").len(), 1);
     }

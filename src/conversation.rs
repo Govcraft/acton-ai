@@ -35,6 +35,7 @@
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::llm::{ExtraBody, SamplingParams};
+use crate::memory::note::{FOR_THE_NEXT, NOTE_SAYS};
 use crate::messages::{Content, Message, ToolDefinition};
 use crate::prompt::SharedToolSpec;
 use crate::record::RunRecorder;
@@ -48,8 +49,8 @@ use tokio::sync::{mpsc, watch};
 
 mod actor;
 mod adding;
-pub(crate) use actor::was_sent_last;
-use actor::{Asker, Dialogue, Operation, SendTurn, Settle, Settled};
+pub(crate) use actor::{is_tool_work, was_sent_last, TurnTaken};
+use actor::{Asker, Dialogue, Operation, PersonStops, SendTurn, Settle, Settled};
 
 pub use adding::{Added, AddedMessage, Adding, Addition, AnythingToAdd};
 
@@ -237,6 +238,7 @@ pub struct TurnOptions {
     context_sources: Vec<crate::audit::ContextSource>,
     add_from: Option<crate::config::tool::Asker>,
     leave_out_refused_images: bool,
+    tell_when_taken: bool,
 }
 
 impl TurnOptions {
@@ -397,6 +399,14 @@ impl TurnOptions {
     #[must_use]
     pub fn again(mut self) -> Self {
         self.again = true;
+        self
+    }
+
+    /// Has the actor the turn [reports to](Self::report_to) told once the
+    /// history has taken the message: see [`TurnTaken`].
+    #[must_use]
+    pub(crate) const fn tell_when_taken(mut self) -> Self {
+        self.tell_when_taken = true;
         self
     }
 }
@@ -716,6 +726,8 @@ pub struct Conversation {
     system_prompt_rx: watch::Receiver<Option<String>>,
     /// Whether the actor keeps its turns' tool work. Decided at build.
     keeps_tool_rounds: bool,
+    /// The tools that hand work to an agent, by name. Decided at build.
+    agent_tools: Arc<[String]>,
 }
 
 // Compile-time assertion: Conversation is Clone + Send + 'static.
@@ -740,12 +752,18 @@ impl Clone for Conversation {
             added_rx: self.added_rx.clone(),
             history_len: self.history_len.clone(),
             system_prompt_rx: self.system_prompt_rx.clone(),
+            agent_tools: Arc::clone(&self.agent_tools),
             keeps_tool_rounds: self.keeps_tool_rounds,
         }
     }
 }
 
 impl Conversation {
+    /// Whether the tool `name` of this conversation hands work to an agent.
+    pub(crate) fn hands_to_an_agent(&self, name: &str) -> bool {
+        self.agent_tools.iter().any(|tool| tool == name)
+    }
+
     /// This conversation's identity.
     ///
     /// The same ID appears on every audit entry the conversation's turns
@@ -930,6 +948,7 @@ impl Conversation {
                 context_sources: options.context_sources,
                 add_from: options.add_from,
                 leave_out_refused_images: options.leave_out_refused_images,
+                tell_when_taken: options.tell_when_taken,
                 asker: Asker::Actor(receiver),
             }))
             .await;
@@ -955,6 +974,7 @@ impl Conversation {
                 context_sources: options.context_sources,
                 add_from: options.add_from,
                 leave_out_refused_images: options.leave_out_refused_images,
+                tell_when_taken: options.tell_when_taken,
                 asker: Asker::Waiting(caller),
             }))
             .await;
@@ -993,7 +1013,21 @@ impl Conversation {
     /// let response = conv.send("Why would they fail?").await?;
     /// ```
     pub async fn note(&self, text: impl Into<String>) {
-        self.handle.send(Operation::Note(text.into())).await;
+        self.note_saying(NOTE_SAYS, text.into()).await;
+    }
+
+    /// Tells the model how the user wants the next message handled.
+    pub(crate) async fn note_for_the_next(&self, text: &str) {
+        self.note_saying(FOR_THE_NEXT, text.to_string()).await;
+    }
+
+    async fn note_saying(&self, says: &'static str, text: String) {
+        self.handle.send(Operation::Note { text, says }).await;
+    }
+
+    /// Adds what an answer that broke off had written, as the answer it was.
+    pub(crate) async fn wrote(&self, text: String) {
+        self.handle.send(Operation::Wrote(text)).await;
     }
 
     /// Adds a question that nobody is to answer now, as if its turn had been
@@ -1186,6 +1220,22 @@ impl Conversation {
             .await
             .map(|Settled| ())
             .map_err(|e| ActonAIError::prompt_failed(format!("conversation sync failed: {e}")))
+    }
+
+    /// Stops the turn `turn_id` of this conversation because the person
+    /// asked for it.
+    ///
+    /// It ends as with [`ActonAI::cancel_turn`]. The history then also says
+    /// of a tool call that was cut short that the person stopped it, so that
+    /// the model does not look for another reason. Use `cancel_turn` for a
+    /// stop that has one, such as a time limit.
+    pub async fn stop_for_the_person(&self, turn_id: &crate::types::TurnId) {
+        // Heard before the turn can end.
+        let turn = PersonStops {
+            turn_id: turn_id.clone(),
+        };
+        self.handle.send(turn).await;
+        self.runtime.cancel_turn(turn_id).await;
     }
 
     /// Returns `true` if the exit tool has been called.
@@ -1870,6 +1920,8 @@ impl ConversationBuilder {
         let keeps_tool_rounds = self
             .keep_tool_rounds
             .unwrap_or_else(|| self.runtime.keeps_tool_rounds());
+        let agent_tools = self.tools.iter().filter_map(SharedToolSpec::agent_tool);
+        let agent_tools = agent_tools.map(str::to_string).collect();
         let handle = actor::start(Dialogue {
             runtime: self.runtime.clone(),
             sampling: self.sampling,
@@ -1892,6 +1944,7 @@ impl ConversationBuilder {
             waiting: VecDeque::new(),
             running: None,
             reports: Vec::new(),
+            taken: None,
         })
         .await;
 
@@ -1906,6 +1959,7 @@ impl ConversationBuilder {
             history_len,
             system_prompt_rx,
             keeps_tool_rounds,
+            agent_tools,
         }
     }
 

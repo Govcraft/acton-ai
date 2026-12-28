@@ -48,6 +48,10 @@ impl Request for Changing {
 pub(super) struct Changed {
     pub(super) turn: TurnId,
     pub(super) path: PathBuf,
+    /// The file as the tool left it. It was looked at before the turn went
+    /// on: by the time this is handled, somebody else may have changed it.
+    /// `None` when that took too long, and then nobody knows.
+    pub(super) now: Option<Found>,
 }
 
 /// A command, or another tool that may change any file, is about to run.
@@ -70,8 +74,17 @@ impl Request for CommandBegins {
 #[acton_message]
 pub(super) struct CommandEnded {
     pub(super) turn: TurnId,
-    /// What [`CommandBegun`] said.
-    pub(super) as_left: Vec<(PathBuf, Found)>,
+    /// What it changed of the files that [`CommandBegun`] named, looked at
+    /// before the turn went on.
+    pub(super) touched: Vec<Touched>,
+}
+
+/// A file that a command changed.
+#[derive(Clone, Debug)]
+pub(super) struct Touched {
+    pub(super) path: PathBuf,
+    pub(super) was: Found,
+    pub(super) now: Found,
 }
 
 /// Lists what the turns changed.
@@ -163,6 +176,7 @@ pub(super) fn configure(
         let began = Line::Began {
             turn: turn.clone(),
             going_back: false,
+            before: None,
         };
         then(
             actor,
@@ -191,13 +205,21 @@ pub(super) fn configure(
             actor,
             move |folder| {
                 let was = folder.keep(&path, || race.copied());
-                note(folder, &[Line::Changing { turn, path, was }]);
+                note(
+                    folder,
+                    &[Line::Changing {
+                        turn,
+                        path,
+                        was,
+                        left_by: None,
+                    }],
+                );
             },
             move |()| async move { asked.send(GoOn).await },
         )
     });
     chat.mutate_on::<Changed>(|actor, ctx| {
-        let Changed { turn, path } = ctx.message().clone();
+        let Changed { turn, path, now } = ctx.message().clone();
         then(
             actor,
             move |folder| {
@@ -215,10 +237,10 @@ pub(super) fn configure(
                         turn: turn.clone(),
                         path: path.clone(),
                         was,
+                        left_by: None,
                     });
                 }
-                let now = folder.look(&path);
-                lines.push(Line::Changed { turn, path, now });
+                lines.extend(now.map(|now| Line::Changed { turn, path, now }));
                 note(folder, &lines);
             },
             |()| async {},
@@ -238,12 +260,12 @@ pub(super) fn configure(
         )
     });
     chat.mutate_on::<CommandEnded>(|actor, ctx| {
-        let CommandEnded { turn, as_left } = ctx.message().clone();
+        let CommandEnded { turn, touched } = ctx.message().clone();
         then(
             actor,
             move |folder| {
                 let lines = folder.lines().unwrap_or_default();
-                let touched = state::touched(folder, &lines, &turn, as_left);
+                let touched = state::touched(&lines, &turn, touched);
                 note(folder, &touched);
             },
             |()| async {},

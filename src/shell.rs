@@ -40,7 +40,8 @@
 //! // Where the chat is put together:
 //! let shell = Shell::start(&mut runtime, ShellOptions::new().dir(workspace)).await;
 //! if let Some(command) = command_in(&entered) {
-//!     shell.send(RunCommand::new(command, &window)).await;
+//!     let run = RunCommand::new(command, &window).secrets(ai.secret_source());
+//!     shell.send(run).await;
 //! }
 //! ```
 //!
@@ -49,7 +50,8 @@
 //! Running a command asks the model nothing. [`CommandEnded::note`] holds
 //! the command, the start and the end of what it printed, and how it ended.
 //! Give it to [`Conversation::note`](crate::conversation::Conversation::note)
-//! and the model reads it with the person's next message.
+//! and the model reads it with the person's next message. It holds none of
+//! the keys that [`RunCommand::secrets`] knows.
 //!
 //! # Output is paced by the front end
 //!
@@ -87,6 +89,7 @@ use futures::future::BoxFuture;
 use tokio::sync::mpsc;
 
 use crate::prompt::BackgroundTurn;
+use crate::secrets::SecretSource;
 use crate::types::CommandId;
 
 mod note;
@@ -199,6 +202,7 @@ pub struct RunCommand {
     owner: Option<ActorHandle>,
     room: (u16, u16),
     window: Option<usize>,
+    secrets: SecretSource,
 }
 
 impl RunCommand {
@@ -213,6 +217,7 @@ impl RunCommand {
             owner: None,
             room: USUAL_ROOM,
             window: None,
+            secrets: SecretSource::default(),
         }
     }
 
@@ -242,6 +247,21 @@ impl RunCommand {
     #[must_use]
     pub fn window(mut self, tokens: Option<usize>) -> Self {
         self.window = tokens;
+        self
+    }
+
+    /// Keeps the keys and tokens `secrets` knows out of the note about the
+    /// command, as they are when it ends. [`ActonAI::secret_source`] gives
+    /// those of a runtime. A long line of the output is cut for the note, and
+    /// what is left of a key there is found only here, not in the note
+    /// afterwards. By default none is looked for.
+    ///
+    /// What the front end is sent stays as the command printed it.
+    ///
+    /// [`ActonAI::secret_source`]: crate::facade::ActonAI::secret_source
+    #[must_use]
+    pub fn secrets(mut self, secrets: SecretSource) -> Self {
+        self.secrets = secrets;
         self
     }
 
@@ -308,8 +328,13 @@ pub struct CommandEnded {
     pub ending: Ending,
     /// How much of its output `note` holds.
     pub shared: Shared,
+    /// That output as the command printed it, without colours and with a
+    /// line in place of what was left out. It is for the person: a key it
+    /// printed is still in it.
+    pub printed: String,
     /// What the model should read of it, for
-    /// [`Conversation::note`](crate::conversation::Conversation::note).
+    /// [`Conversation::note`](crate::conversation::Conversation::note),
+    /// without the [`secrets`](RunCommand::secrets) the command came with.
     /// `None` when the command never ran, which leaves nothing to tell.
     pub note: Option<String>,
 }
@@ -407,6 +432,7 @@ struct Running {
     hears: Hears,
     reader: Reader,
     transcript: Transcript,
+    secrets: SecretSource,
     takeover: Takeover,
     pace: Pace,
     /// Tells the task that follows the command to read on.
@@ -487,6 +513,7 @@ impl Shell {
                 hears,
                 reader: Reader::default(),
                 transcript: Transcript::sized(note_room(run.window)),
+                secrets: run.secrets,
                 takeover: Takeover::default(),
                 pace: Pace::default(),
                 read_on,
@@ -505,9 +532,8 @@ impl Shell {
                 return actor.model.end(Ending::NeedsTerminal);
             }
             let (lines, partial) = running.reader.read(&printed.bytes);
-            for line in &lines {
-                running.transcript.push(&line.text());
-            }
+            let goes_on = running.reader.is_mid_line();
+            running.transcript.take(&lines, goes_on);
             let step = running.pace.printed(lines, partial);
             running.carry_out(step)
         });
@@ -567,15 +593,19 @@ impl Shell {
             running.reader.finish()
         };
         if let Some(line) = &unended {
-            running.transcript.push(&line.text());
+            // The command may have been stopped in the middle of a word.
+            running.transcript.push_piece(&line.text(), true);
         }
         let mut last = running.pace.rest();
         last.extend(unended);
-        let ended = CommandEnded {
+        let transcript = std::mem::take(&mut running.transcript);
+        let secrets = running.secrets.clone();
+        let mut ended = CommandEnded {
             id: running.id.clone(),
             command: running.command.clone(),
-            shared: running.transcript.shared(),
-            note: note(&running.command, &running.transcript, &ending),
+            shared: transcript.shared(),
+            printed: transcript.text(),
+            note: None,
             ending,
         };
         let hears = running.hears.clone();
@@ -590,6 +620,10 @@ impl Shell {
                 };
                 hears.front_end.send(printed).await;
             }
+            let secrets = secrets.now().await;
+            let command = secrets.taken_out_of(&ended.command);
+            let command = command.as_ref().unwrap_or(&ended.command);
+            ended.note = note(command, &transcript.without(&secrets), &ended.ending);
             hears.end(ended).await;
         })
     }
@@ -602,6 +636,7 @@ fn refused(hears: Hears, run: RunCommand, ending: Ending) -> BoxFuture<'static, 
         command: run.command,
         ending,
         shared: Shared::default(),
+        printed: String::new(),
         note: None,
     };
     Reply::pending(async move { hears.end(ended).await })
@@ -647,6 +682,7 @@ mod tests {
         use super::super::running::CHUNK;
         use super::*;
         use crate::actor_host::ActorHost;
+        use crate::secrets::Secrets;
 
         /// Stands where a front end does and passes on what it is sent.
         #[acton_actor]
@@ -1014,6 +1050,45 @@ mod tests {
             }
             let read = read.expect("how much was read");
             assert!(read <= WAITING_MOST + CHUNK, "{read} lines were read");
+            runtime.shutdown_all().await.expect("a clean shutdown");
+        }
+
+        /// A key as long as a sign-in token.
+        fn long_key() -> String {
+            (0..300).map(|n| format!("K{n:04}")).collect()
+        }
+
+        #[tokio::test]
+        async fn no_part_of_a_key_is_in_the_note_wherever_the_output_is_cut() {
+            let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+            let mut started = started(&mut runtime).await;
+            let key = long_key();
+            let held = started.dir.path().join("key");
+            std::fs::write(&held, &key).expect("it is written");
+            let fill = |length: usize| format!("head -c {length} /dev/zero | tr '\\0' .");
+            let commands = [
+                // Longer than a line may be.
+                "cat key; echo".to_string(),
+                // Across the end of what is kept of a line.
+                format!("{}; cat key; echo", fill(900)),
+                // Across two reads of the output.
+                format!("{}; cat key; echo", fill(CHUNK - 600)),
+                // Over before it was written whole.
+                "head -c 700 key".to_string(),
+            ];
+            for command in commands {
+                for window in [None, Some(4_000)] {
+                    let run = RunCommand::new(&command, &started.front_end).window(window);
+                    let run = run.secrets(Secrets::new([key.as_str()]).into());
+                    started.shell.send(run).await;
+                    let ended = started.ended.recv().await.expect("an outcome");
+                    let note = ended.note.expect("it ran");
+                    assert!(ended.printed.len() > 200, "{}", ended.printed);
+                    for part in ["K0000K0001", "K0150K0151", "K0298K0299"] {
+                        assert!(!note.contains(part), "{command}: {note}");
+                    }
+                }
+            }
             runtime.shutdown_all().await.expect("a clean shutdown");
         }
 

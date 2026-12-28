@@ -7,15 +7,19 @@
 //! [did without](super::view::View::went_without).
 
 use super::view::Without;
+use crate::agreements::FileShown;
 use crate::audit::ContextSource;
-use crate::instructions::{InForce, InForceNow};
+use crate::config::tool::Asker;
+use crate::instructions::{InForce, InForceNow, OnceOthersWait};
 use crate::kept_files::{KeepTurnFiles, TurnFiles};
 use crate::memory::{MemoryNews, MemoryTold, NewsForTurn, MEMORY_REPLY};
 use crate::record::{RunRecorder, TurnBegan};
+use crate::skills::{SkillRegistry, Skills};
 use crate::types::{ConversationId, TurnId};
 use acton_reactive::prelude::*;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::watch;
 
 /// How long the keeper of files gets. It makes a folder.
 const FILES_REPLY: Duration = Duration::from_secs(5);
@@ -27,20 +31,28 @@ const LOOK_REPLY: Duration = Duration::from_secs(2);
 /// configuration, and makes a file.
 const RECORD_REPLY: Duration = Duration::from_secs(5);
 
+/// How long one wait for the person's answer about a file lasts. Then the
+/// session looks at the files again, and waits on.
+const PERSON_REPLY: Duration = Duration::from_secs(60 * 60);
+
 /// The actors beside one chat.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Companions {
     /// The [`KeptFiles`](crate::kept_files::KeptFiles) that keeps the files
     /// the chat's turns change.
     pub(super) files: Option<ActorHandle>,
-    /// The [`InstructionFiles`](crate::instructions::InstructionFiles).
-    pub(super) instructions: Option<ActorHandle>,
+    /// The [`InstructionFiles`](crate::instructions::InstructionFiles),
+    /// which its supervisor may start again.
+    pub(super) instructions: Option<Asker>,
     /// The [`ProjectMemory`](crate::memory::ProjectMemory), with what it
     /// told when the chat was opened.
     pub(super) memory: Option<(ActorHandle, Arc<MemoryTold>)>,
     /// The [`TurnRecords`](crate::record::TurnRecords) that records the
     /// chat's turns.
     pub(super) records: Option<ActorHandle>,
+    /// The skills of the runtime, when they are read from folders and so
+    /// may change.
+    pub(super) skills: Option<Skills>,
     /// The files the chat's own system prompt was made from.
     pub(super) sources: Vec<ContextSource>,
     /// The chat's own system prompt, with nothing of theirs in it.
@@ -57,6 +69,18 @@ pub(super) struct About {
     pub(super) provider: Option<String>,
     /// Whether it stands at the end of the history already.
     pub(super) again: bool,
+    /// The session, which shows what the question waits for.
+    pub(super) session: ActorHandle,
+    /// Who is there to answer.
+    pub(super) people: watch::Sender<()>,
+}
+
+/// To the session: the question waits until the person has answered about
+/// these instruction files. With none it does not wait any more.
+#[acton_message]
+pub(super) struct FilesAsked {
+    pub(super) turn: TurnId,
+    pub(super) files: Vec<FileShown>,
 }
 
 /// To the session: what its companions had for a turn.
@@ -70,6 +94,8 @@ pub(super) struct Prepared {
     pub(super) sources: Vec<ContextSource>,
     /// What the model has to hear of memory before the question.
     pub(super) news: Option<MemoryNews>,
+    /// The skills the turn has, when somebody looked.
+    pub(super) skills: Option<Arc<SkillRegistry>>,
     /// What the turn is recorded with.
     pub(super) recorder: Option<RunRecorder>,
     /// What did not come.
@@ -83,6 +109,7 @@ impl Companions {
             || self.instructions.is_some()
             || self.memory.is_some()
             || self.records.is_some()
+            || self.skills.is_some()
             || !self.sources.is_empty()
     }
 
@@ -91,11 +118,12 @@ impl Companions {
     /// it stays news until the next one.
     pub(super) async fn prepare(self, about: About) -> Prepared {
         let news = self.memory.as_ref().filter(|_| !about.again);
-        let (files, (given, sources, recorder), news) = futures::join!(
+        let skills = self.skills.as_ref().filter(|_| !about.again);
+        let (files, (given, sources, recorder), news, skills) = futures::join!(
             files_of(self.files.as_ref(), &about),
             // A record names the instruction files the turn was given.
             async {
-                let given = in_force(self.instructions.as_ref()).await;
+                let given = agreed(self.instructions.as_ref(), &about).await;
                 let mut sources = self.sources.clone();
                 if let Ok(Some(given)) = &given {
                     sources.extend(given.sources.iter().cloned());
@@ -104,11 +132,13 @@ impl Companions {
                 (given, sources, recorder)
             },
             news_of(news.map(|(memory, _)| memory)),
+            skills_of(skills),
         );
         let mut without = Vec::new();
         let files = came(files, Without::KeptFiles, &mut without);
         let given = came(given, Without::Instructions, &mut without);
         let news = came(news, Without::MemoryNews, &mut without);
+        let skills = came(skills, Without::Skills, &mut without);
         let recorder = came(recorder, Without::Record, &mut without);
         Prepared {
             turn: about.turn,
@@ -116,6 +146,7 @@ impl Companions {
             prompt: self.prompt_with(given.as_ref()),
             sources,
             news,
+            skills,
             recorder,
             without,
         }
@@ -173,13 +204,56 @@ async fn recorder_of(
     ready.map(Some).map_err(|error| error.to_string())
 }
 
-async fn in_force(instructions: Option<&ActorHandle>) -> Result<Option<InForce>, String> {
+/// Looks at the folders. Files that are as they were are not read again.
+async fn skills_of(skills: Option<&Skills>) -> Result<Option<Arc<SkillRegistry>>, String> {
+    let Some(skills) = skills else {
+        return Ok(None);
+    };
+    let looked = skills.look().await;
+    looked.map(Some).map_err(|error| error.to_string())
+}
+
+async fn in_force(instructions: Option<&Asker>) -> Result<Option<InForce>, String> {
     let Some(instructions) = instructions else {
         return Ok(None);
     };
-    let said = instructions.ask_with_timeout(InForceNow, LOOK_REPLY).await;
+    let said = instructions.ask(InForceNow, LOOK_REPLY).await;
     said.map(|said| Some(said.in_force))
         .map_err(|error| error.to_string())
+}
+
+/// What is in force once the person has answered about every file they are
+/// asked about, or nobody is there to answer.
+async fn agreed(instructions: Option<&Asker>, about: &About) -> Result<Option<InForce>, String> {
+    let mut given = in_force(instructions).await?;
+    let mut shown = false;
+    while let (Some(files), Some(now)) = (instructions, &given) {
+        if now.waiting.is_empty() || about.people.receiver_count() == 0 {
+            break;
+        }
+        ask_about(about, now.waiting.clone()).await;
+        shown = true;
+        let than = now.waiting.clone();
+        let others = files.ask(OnceOthersWait { than }, PERSON_REPLY);
+        let goes_without = tokio::select! {
+            others = others => !matches!(others, Ok(_) | Err(AskError::TimedOut { .. })),
+            () = about.people.closed() => false,
+        };
+        // What they agreed to may have changed on disk meanwhile.
+        given = in_force(instructions).await?;
+        if goes_without {
+            break;
+        }
+    }
+    if shown {
+        ask_about(about, Vec::new()).await;
+    }
+    Ok(given)
+}
+
+async fn ask_about(about: &About, files: Vec<FileShown>) {
+    let turn = about.turn.clone();
+    about.session.send(FilesAsked { turn, files }).await;
 }
 
 async fn news_of(memory: Option<&ActorHandle>) -> Result<Option<MemoryNews>, String> {

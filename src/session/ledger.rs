@@ -4,6 +4,10 @@
 //! ends, and stays here until the store has it. Each entry knows the place
 //! it takes behind the ones before it, so any number of them can wait, and
 //! none is stored twice.
+//!
+//! The question of a turn is an entry of its own, from when the turn begins.
+//! A program that is killed then leaves the question, and a [note](Note) of
+//! what the turn had done so far.
 
 use super::note::{self, Note};
 use super::row::{Row, RowId, What};
@@ -31,7 +35,19 @@ pub(super) struct Ledger {
     last: Option<usize>,
     /// How the turn that runs was asked.
     attempt: Option<Attempt>,
+    /// The turn that runs, once the conversation has its question.
+    begun: Option<Begun>,
     entries: VecDeque<Entry>,
+}
+
+/// A turn that runs, whose question is an entry already.
+#[derive(Clone, Debug)]
+struct Begun {
+    row: RowId,
+    turn: TurnId,
+    question: usize,
+    /// Whether it did something its note in the store does not tell of.
+    has_news: bool,
 }
 
 /// What one turn or command left.
@@ -44,6 +60,23 @@ pub(super) struct Entry {
     /// Whether the store was asked to keep it and has not said no. It may
     /// have it then, also when nobody heard the answer.
     sent: bool,
+    /// Whether the store may hold an earlier note of the same turn.
+    renews_note: bool,
+    /// Whether it is only the beginning of a turn.
+    begins: bool,
+}
+
+impl Entry {
+    const fn new(row: RowId, added: Added, note: Option<(TurnId, usize, Note)>) -> Self {
+        Self {
+            row,
+            added,
+            note,
+            sent: false,
+            renews_note: false,
+            begins: false,
+        }
+    }
 }
 
 /// What a turn that is over added, before its row is known.
@@ -52,6 +85,8 @@ pub(super) struct Left {
     /// The number of the question it is about. `None` when the
     /// conversation never took the question.
     question: Option<usize>,
+    /// Whether its beginning is an entry of its own.
+    begun: bool,
 }
 
 impl Left {
@@ -59,6 +94,14 @@ impl Left {
     pub(super) fn answered(&self) -> &[Message] {
         &self.added.answered
     }
+}
+
+/// What the store has of a row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Held {
+    Turn(TurnId),
+    /// Only something the conversation was told, as of a command.
+    Note,
 }
 
 impl Ledger {
@@ -92,6 +135,7 @@ impl Ledger {
         again: bool,
     ) -> bool {
         let again = again && self.saved.awaits_answer(history, meanwhile, question);
+        self.begun = None;
         self.attempt = Some(if again {
             Attempt::Again
         } else {
@@ -103,7 +147,87 @@ impl Ledger {
     /// Where in the history the turn that runs adds its question, after what
     /// it was told with it. `None` for a question that stood there before.
     pub(super) fn begins_at(&self) -> Option<usize> {
-        (self.attempt == Some(Attempt::First)).then(|| self.saved.messages())
+        let is_to_come = self.attempt == Some(Attempt::First) && self.begun.is_none();
+        is_to_come.then(|| self.saved.messages())
+    }
+
+    /// The conversation has the question of the turn that runs, last in
+    /// `history` or, for another try, where it stood. It is to be saved
+    /// under the row the answer will have.
+    pub(super) fn has_begun(&mut self, row: RowId, turn: TurnId, history: &[Message]) {
+        let Some(attempt) = self.attempt else {
+            return;
+        };
+        if attempt == Attempt::First {
+            self.last = Some(self.questions);
+            self.questions += 1;
+        }
+        let Some(question) = self.last else {
+            return;
+        };
+        let added = self.saved.begun(history);
+        self.saved = added.once_saved();
+        self.entries.push_back(Entry {
+            begins: true,
+            ..Entry::new(row.clone(), added, None)
+        });
+        self.begun = Some(Begun {
+            row,
+            turn,
+            question,
+            has_news: true,
+        });
+    }
+
+    /// The turn that runs did something its note has to tell of.
+    pub(super) fn has_news(&mut self) {
+        if let Some(begun) = &mut self.begun {
+            begun.has_news = true;
+        }
+    }
+
+    /// What the store is to be asked to keep of the turn that runs, with
+    /// this note of what it did so far. `None` when the store has all of it,
+    /// and while something older is not saved, which has to go first.
+    pub(super) fn so_far(&mut self, note: impl FnOnce() -> Option<Note>) -> Option<Entry> {
+        let begun = self.begun.as_mut().filter(|begun| begun.has_news)?;
+        if self
+            .entries
+            .front()
+            .is_some_and(|first| first.row != begun.row)
+        {
+            return None;
+        }
+        let mut note = note()?;
+        let mut entry = match self.entries.front_mut() {
+            Some(first) => {
+                let as_it_was = first.clone();
+                first.sent = true;
+                as_it_was
+            }
+            None => Entry::new(begun.row.clone(), self.saved.begun(&[]), None),
+        };
+        note.so_far_at = entry.added.ends_at();
+        entry.note = Some((begun.turn.clone(), begun.question, note));
+        entry.renews_note = true;
+        begun.has_news = false;
+        Some(entry)
+    }
+
+    /// The store was asked to keep what [`so_far`](Self::so_far) gave. One
+    /// it does not have is asked for again with the turn's next news, and
+    /// when the turn is over.
+    pub(super) fn is_kept_so_far(&mut self, row: &RowId, result: &Result<(), NotKept>) {
+        match result {
+            Ok(()) => {
+                let front = self.entries.front();
+                if front.is_some_and(|first| first.begins && first.row == *row) {
+                    self.entries.pop_front();
+                }
+            }
+            Err(NotKept::Refused(_)) => self.is_refused(row),
+            Err(NotKept::Unanswered(_)) => {}
+        }
     }
 
     /// The turn is over and has joined `history`, with what the person said
@@ -115,7 +239,19 @@ impl Ledger {
         compactions: &[CompactionRecord],
     ) -> Left {
         let attempt = self.attempt.take().unwrap_or(Attempt::First);
-        let added = self.takes(history, meanwhile, attempt, compactions);
+        if let Some(begun) = self.begun.take() {
+            let saved = &self.saved;
+            let added = saved.after_it_began(history, meanwhile, attempt, compactions);
+            self.saved = added.once_saved();
+            self.questions += added.said_meanwhile();
+            return Left {
+                added,
+                question: Some(begun.question),
+                begun: true,
+            };
+        }
+        let added = self.saved.added(history, meanwhile, attempt, compactions);
+        self.saved = added.once_saved();
         let question = match attempt {
             Attempt::Again => self.last,
             Attempt::First => added
@@ -129,41 +265,28 @@ impl Ledger {
             self.questions += 1;
         }
         self.questions += added.said_meanwhile();
-        Left { added, question }
+        Left {
+            added,
+            question,
+            begun: false,
+        }
     }
 
     /// Has what the turn left saved as `row`, with this note.
     pub(super) fn keep_turn(&mut self, row: RowId, turn: TurnId, left: Left, note: Note) {
+        let note = left.question.map(|question| (turn, question, note));
         self.entries.push_back(Entry {
-            row,
-            added: left.added,
-            note: left.question.map(|question| (turn, question, note)),
-            sent: false,
+            renews_note: left.begun,
+            ..Entry::new(row, left.added, note)
         });
     }
 
     /// Has a note saved as `row`, as the one about a command: whatever
     /// `history` holds that is new.
     pub(super) fn keep_note(&mut self, row: RowId, history: &[Message]) {
-        let added = self.takes(history, &[], Attempt::First, &[]);
-        self.entries.push_back(Entry {
-            row,
-            added,
-            note: None,
-            sent: false,
-        });
-    }
-
-    fn takes(
-        &mut self,
-        history: &[Message],
-        meanwhile: &[Message],
-        attempt: Attempt,
-        compactions: &[CompactionRecord],
-    ) -> Added {
-        let added = self.saved.added(history, meanwhile, attempt, compactions);
+        let added = self.saved.added(history, &[], Attempt::First, &[]);
         self.saved = added.once_saved();
-        added
+        self.entries.push_back(Entry::new(row, added, None));
     }
 
     /// The conversation begins again. What the store holds stays there, and
@@ -172,27 +295,38 @@ impl Ledger {
         self.saved = self.saved.cleared();
     }
 
-    /// The store is about to be asked to keep this. What is returned knows
-    /// whether it was asked before.
-    pub(super) fn sends(&mut self, row: &RowId) -> Option<Entry> {
-        let entry = self.entries.iter_mut().find(|entry| entry.row == *row)?;
-        let as_it_was = entry.clone();
-        entry.sent = true;
-        Some(as_it_was)
+    /// The store is about to be asked to keep these, one after the other: a
+    /// turn's question, unless it is saved, and then the rest of it. What is
+    /// returned knows whether it was asked before.
+    pub(super) fn sends(&mut self, row: &RowId) -> Vec<Entry> {
+        let of_the_row = self.entries.iter_mut().filter(|entry| entry.row == *row);
+        of_the_row
+            .map(|entry| {
+                let as_it_was = entry.clone();
+                entry.sent = true;
+                as_it_was
+            })
+            .collect()
     }
 
-    /// The store has it. Returns the turn it is about, unless it is a
-    /// command.
-    pub(super) fn is_saved(&mut self, row: &RowId) -> Option<TurnId> {
-        let place = self.entries.iter().position(|entry| entry.row == *row)?;
-        let (turn, ..) = self.entries.remove(place)?.note?;
-        Some(turn)
+    /// The store has this many of what was [sent](Self::sends) of the row.
+    /// Returns what the last of them is, unless there was nothing to keep.
+    pub(super) fn is_saved(&mut self, row: &RowId, count: usize) -> Option<Held> {
+        let mut last = None;
+        for _ in 0..count {
+            let place = self.entries.iter().position(|entry| entry.row == *row)?;
+            last = self.entries.remove(place);
+        }
+        let entry = last?;
+        match entry.note {
+            Some((turn, ..)) => Some(Held::Turn(turn)),
+            None => (!entry.added.is_empty()).then_some(Held::Note),
+        }
     }
 
     /// The store said no.
     pub(super) fn is_refused(&mut self, row: &RowId) {
-        let entry = self.entries.iter_mut().find(|entry| entry.row == *row);
-        if let Some(entry) = entry {
+        for entry in self.entries.iter_mut().filter(|entry| entry.row == *row) {
             entry.sent = false;
         }
     }
@@ -224,7 +358,25 @@ pub(super) enum NotKept {
     Unanswered(Arc<str>),
 }
 
+/// Asks the store to keep these in turn. Returns how many of them it has,
+/// and why it does not have them all.
+pub(super) async fn save_all(entries: Vec<Entry>, place: Place) -> (usize, Result<(), NotKept>) {
+    let mut kept = 0;
+    for entry in entries {
+        if let Err(why) = entry.save(place.clone()).await {
+            return (kept, Err(why));
+        }
+        kept += 1;
+    }
+    (kept, Ok(()))
+}
+
 impl Entry {
+    /// The row it is about.
+    pub(super) const fn row(&self) -> &RowId {
+        &self.row
+    }
+
     /// Asks the store to keep it, whole or not at all, with every secret
     /// taken out of it.
     pub(super) async fn save(self, place: Place) -> Result<(), NotKept> {
@@ -238,6 +390,9 @@ impl Entry {
             .cleaned(&secrets)
             .into_session_turn(place.session, place.conversation);
         turn.note = note;
+        if self.renews_note {
+            turn = turn.replacing_the_note();
+        }
         let rows = turn.rows();
         let answer = place
             .store
@@ -358,11 +513,11 @@ mod tests {
         };
         assert_eq!(position(&ledger, &first), Some(4));
         assert_eq!(position(&ledger, &second), Some(6));
-        assert!(ledger.is_saved(&first).is_some());
-        assert!(ledger.sends(&first).is_none());
+        assert!(ledger.is_saved(&first, 1).is_some());
+        assert!(ledger.sends(&first).is_empty());
 
         // Each time it is sent, it knows whether it was before.
-        let sent = |ledger: &mut Ledger| ledger.sends(&second).expect("it waits").sent;
+        let sent = |ledger: &mut Ledger| ledger.sends(&second)[0].sent;
         assert!(!sent(&mut ledger));
         assert!(sent(&mut ledger));
         ledger.is_refused(&second);
@@ -396,7 +551,12 @@ mod tests {
     fn a_command_is_no_question() {
         let mut history = vec![Message::user(crate::memory::note::wrap("$ ls"))];
         let mut ledger = Ledger::new(Saved::default().at(0), &[]);
-        ledger.keep_note(RowId::new(), &history);
+        let row = RowId::new();
+        ledger.keep_note(row.clone(), &history);
+        assert_eq!(ledger.is_saved(&row, 1), Some(Held::Note));
+        // One the conversation was told nothing of leaves nothing to keep.
+        ledger.keep_note(row.clone(), &history);
+        assert_eq!(ledger.is_saved(&row, 1), None);
         ledger.asks(&history, &[], &Message::user("one"), false);
         asked_and_answered(&mut history, "one", "First.");
         assert_eq!(turn_over(&mut ledger, &history).1, Some(0));

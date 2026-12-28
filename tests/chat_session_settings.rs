@@ -10,13 +10,15 @@ use acton_ai::config::conversation::{
     ConversationChoice, ConversationSettings, NotChosen, OpensOn,
 };
 use acton_ai::config::tool::{Asker, Proposable, ProposeSetting, SettingsTool};
-use acton_ai::config::{from_str, SettingSource};
+use acton_ai::config::{
+    from_str, Caller, ChangeSettings, SettingChange, SettingSource, SettingsOutcome,
+};
 use acton_ai::llm::{ReasoningEffort, SamplingParams};
 use acton_ai::memory::{InitMemoryStore, MemoryStore, PersistenceConfig};
 use acton_ai::prelude::*;
 use acton_ai::session::asked::{AnswerSetting, SettingAnswer};
 use acton_ai::session::back::GoBack;
-use acton_ai::session::chat::{Submit, CLOSE_LIMIT};
+use acton_ai::session::chat::{Clear, SendNext, Submit, CLOSE_LIMIT};
 use acton_ai::session::choices::{ChoiceMade, ChooseForConversation};
 use acton_ai::session::note::Sent;
 use acton_ai::session::open::OpenChat;
@@ -25,6 +27,7 @@ use acton_ai::session::sessions::{OpenSession, Session, SessionError, Sessions};
 use acton_ai::session::view::View;
 use mock_llm::{provider_toml, MockServer, Round};
 use serde_json::json;
+use tokio::sync::watch;
 use tokio::time::timeout;
 
 /// Long enough for anything that is going to happen.
@@ -39,13 +42,24 @@ struct App {
 
 impl App {
     async fn new(config: &str, folder: &tempfile::TempDir) -> Self {
+        Self::with(config, folder, |ai| ai).await
+    }
+
+    /// The same, with what `code` adds to the configuration.
+    async fn with(
+        config: &str,
+        folder: &tempfile::TempDir,
+        code: impl FnOnce(ActonAIBuilder) -> ActonAIBuilder,
+    ) -> Self {
         let file = folder.path().join("config.toml");
         std::fs::write(&file, config).expect("a file");
         let ai = ActonAI::builder()
             .app_name("chat-session-settings")
-            .config_file(&file);
+            .config_file(&file)
+            .config_records_in(folder.path().join("records"));
         let ai = ai.apply_config(from_str(config).expect("a configuration"));
-        let ai = ai.expect("it applies").launch().await.expect("it launches");
+        let ai = code(ai.expect("it applies"));
+        let ai = ai.launch().await.expect("it launches");
         let store = MemoryStore::spawn(&mut ai.runtime().clone()).await;
         let path = folder.path().join("sessions.db");
         let config = PersistenceConfig::new(path.to_string_lossy());
@@ -65,6 +79,38 @@ impl App {
 
     /// Opens the chat `main`, where the front end was asked for `provider`.
     async fn try_open(&self, provider: Option<&str>) -> Result<Session, SessionError> {
+        self.open_with(provider, |conversation| conversation).await
+    }
+
+    /// The same, with a tool named `wait` that returns once `gone` says so.
+    async fn open_waiting(&self, gone: watch::Receiver<bool>) -> Session {
+        let definition = ToolDefinition {
+            name: "wait".to_string(),
+            description: "For this test".to_string(),
+            input_schema: json!({"type": "object", "properties": {}}),
+            idempotent: false,
+            parallel: false,
+        };
+        let wait = move |_| {
+            let mut gone = gone.clone();
+            async move {
+                gone.wait_for(|gone| *gone).await.expect("it is told");
+                Ok(json!("Done."))
+            }
+        };
+        let with = |conversation: ConversationBuilder| {
+            let conversation = conversation.with_tool(definition, wait);
+            conversation.expect("the name is free")
+        };
+        let opened = self.open_with(None, with).await;
+        opened.expect("the session starts")
+    }
+
+    async fn open_with(
+        &self,
+        provider: Option<&str>,
+        with: impl FnOnce(ConversationBuilder) -> ConversationBuilder,
+    ) -> Result<Session, SessionError> {
         let opened = OpenChat::named("main").or_create().ask(&self.store).await;
         let opened = opened.expect("it opens");
         let tool = SettingsTool::for_runtime(&self.ai)
@@ -73,7 +119,8 @@ impl App {
             .start()
             .await;
         let conversation = tool.install(opened.conversation(&self.ai));
-        let conversation = conversation.expect("the name is free").build().await;
+        let conversation = with(conversation.expect("the name is free"));
+        let conversation = conversation.build().await;
         let rows = opened.rows(&self.store).await.expect("it is read");
         let mut open = OpenSession::new(&self.ai, &conversation)
             .saved_as(&opened, &self.store)
@@ -191,6 +238,172 @@ async fn a_chat_moves_to_another_model_and_is_there_when_it_is_opened_again() {
     assert_eq!(answered(&again, 6).await.text.as_ref(), "Still.");
 }
 
+/// Sends a choice and a message right behind it, and waits for neither.
+async fn choose_and_say(session: &Session, choice: ConversationChoice, text: &str) {
+    let chat = session.running().await.expect("it runs");
+    chat.send(ChooseForConversation::new(choice)).await;
+    chat.send(Submit::new(Question::new(text))).await;
+}
+
+fn texts(view: &View) -> Vec<String> {
+    let waiting = view.queue.waiting().iter();
+    waiting.map(|waiting| waiting.text.to_string()).collect()
+}
+
+#[tokio::test]
+async fn a_message_right_behind_a_move_goes_to_the_new_provider() {
+    let one = MockServer::start(Vec::new()).await;
+    let other = MockServer::start(vec![Round::text("Large.")]).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let app = App::new(&two(&one, &other), &folder).await;
+    let session = app.open().await;
+
+    choose_and_say(&session, provider(&app.ai, "other"), "for you alone").await;
+    let answer = answered(&session, 2).await;
+    assert_eq!(answer.answered_by.expect("it says so").provider, "other");
+    assert_eq!(one.requests().len(), 0);
+}
+
+#[tokio::test]
+async fn a_message_right_behind_a_refused_move_waits_for_the_person() {
+    let one = MockServer::start(vec![Round::text("Small.")]).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let app = App::new(&two(&one, &one), &folder).await;
+    let session = app.open().await;
+
+    // One that this runtime does not have.
+    let folder = tempfile::tempdir().expect("a folder");
+    let elsewhere = App::new(&provider_toml("gone", &one, "none"), &folder).await;
+    let gone = provider(&elsewhere.ai, "gone");
+    // The chat hears of both before the configuration can answer.
+    let gate = hold_the_chat(&app.ai, &session).await;
+    choose_and_say(&session, gone, "for you alone").await;
+    gate.send_replace(true);
+    let view = once(&session, |view| view.settings.not_made.is_some()).await;
+    assert!(!view.settings.choosing && view.queue.is_held());
+    assert_eq!(texts(&view), ["for you alone"]);
+    assert!(view.rows.is_empty() && view.turn.is_none());
+    assert_eq!(one.requests().len(), 0);
+
+    // The person sends it to the old one after all.
+    let chat = session.running().await.expect("it runs");
+    chat.send(SendNext).await;
+    assert_eq!(answered(&session, 2).await.text.as_ref(), "Small.");
+    assert_eq!(session.view().settings.not_made, None);
+}
+
+#[tokio::test]
+async fn a_configuration_that_does_not_answer_holds_a_chat_only_for_a_while() {
+    let one = MockServer::start(vec![Round::text("Small.")]).await;
+    let other = MockServer::start(Vec::new()).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let app = App::new(&two(&one, &other), &folder).await;
+    let session = app.open().await;
+    once(&session, |view| view.settings.list.is_some()).await;
+    app.ai.config_keeper().stop().await.expect("it stops");
+
+    let to = provider(&app.ai, "other");
+    choose_and_say(&session, to.clone(), "for you alone").await;
+    let view = once(&session, |view| !view.queue.is_empty()).await;
+    assert!(view.settings.choosing && view.settings.not_made.is_none());
+    assert_eq!(view.retry(), None);
+
+    let view = once(&session, |view| !view.settings.choosing).await;
+    let why = view.settings.not_made.as_deref();
+    assert_eq!(why, Some(&NotChosen::NoAnswer));
+    assert_eq!(texts(&view), ["for you alone"]);
+    assert_eq!(view.settings.own.provider(), None);
+    assert_eq!((one.requests().len(), other.requests().len()), (0, 0));
+
+    // The next one is told the same, and the chat goes on.
+    let refused = ChoiceMade::Refused(NotChosen::NoAnswer);
+    assert_eq!(choose(&session, to).await, refused);
+    let chat = session.running().await.expect("it runs");
+    chat.send(SendNext).await;
+    assert_eq!(answered(&session, 2).await.text.as_ref(), "Small.");
+}
+
+#[tokio::test]
+async fn a_chat_that_starts_again_sends_nothing_that_waited_for_a_choice() {
+    let one = MockServer::start(vec![Round::text("Small.")]).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let app = App::new(&two(&one, &one), &folder).await;
+    let session = app.open().await;
+    once(&session, |view| view.settings.list.is_some()).await;
+    app.ai.config_keeper().stop().await.expect("it stops");
+    choose_and_say(&session, provider(&app.ai, "other"), "for you alone").await;
+    once(&session, |view| !view.queue.is_empty()).await;
+
+    let chat = session.running().await.expect("it runs");
+    chat.stop().await.expect("it stops");
+    let view = once(&session, |view| view.settings.not_made.is_some()).await;
+    assert!(!view.settings.choosing && view.queue.is_held());
+    assert_eq!(texts(&view), ["for you alone"]);
+    assert_eq!(one.requests().len(), 0);
+}
+
+#[tokio::test]
+async fn a_running_turn_takes_in_nothing_that_was_sent_after_a_move() {
+    let first = Round::tool_call("call_1", "wait", json!({}));
+    let one = MockServer::start(vec![first, Round::text("Small.")]).await;
+    let other = MockServer::start(vec![Round::text("Large.")]).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let app = App::new(&two(&one, &other), &folder).await;
+    let (go, gone) = watch::channel(false);
+    let session = app.open_waiting(gone).await;
+    say(&session, "begin").await;
+    once(&session, |view| {
+        view.turn
+            .as_ref()
+            .is_some_and(|turn| !turn.tools.is_empty())
+    })
+    .await;
+
+    let to = provider(&app.ai, "other");
+    assert_eq!(choose(&session, to).await, ChoiceMade::Kept);
+    say(&session, "for you alone").await;
+    go.send(true).expect("it waits");
+    let answer = answered(&session, 4).await;
+    assert_eq!(answer.answered_by.expect("it says so").provider, "other");
+    let sent = one.requests();
+    assert_eq!(sent.len(), 2);
+    assert!(sent.iter().all(|sent| !sent.to_string().contains("alone")));
+}
+
+#[tokio::test]
+async fn a_chat_moves_to_a_provider_that_is_only_in_the_code() {
+    let one = MockServer::start(Vec::new()).await;
+    let mine = MockServer::start(vec![Round::text("I am yours.")]).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let address = mine.base_url().to_string();
+    let config = ProviderConfig::openai_compatible(address, "own");
+    let one = provider_toml("one", &one, "small");
+    let in_the_file = format!("default_provider = \"one\"\n{one}");
+    let app = App::with(&in_the_file, &folder, |ai| {
+        ai.provider_named("mine", config)
+            .provider_named("away", ProviderConfig::anthropic("a-key"))
+    })
+    .await;
+    let session = app.open().await;
+
+    // By its name alone, the chat still knows that it leaves the machine.
+    let moved = choose(&session, ConversationChoice::provider_named("away")).await;
+    assert_eq!(moved, ChoiceMade::Kept);
+    let own = session.view().settings.own.written();
+    assert!(own.expect("it is kept").contains("api.anthropic.com"));
+
+    let moved = choose(&session, provider(&app.ai, "mine")).await;
+    assert_eq!(moved, ChoiceMade::Kept);
+    say(&session, "who are you?").await;
+    let by = answered(&session, 2).await.answered_by.expect("it says so");
+    assert_eq!((by.provider.as_str(), by.model.as_str()), ("mine", "own"));
+
+    // It is there again with the chat.
+    session.close(CLOSE_LIMIT).await;
+    let settings = app.open().await.view().settings;
+    assert_eq!(settings.provider, OpensOn::Chosen("mine".to_string()));
+}
+
 #[tokio::test]
 async fn a_value_a_setting_does_not_take_changes_nothing() {
     let server = MockServer::start(Vec::new()).await;
@@ -207,6 +420,18 @@ async fn a_value_a_setting_does_not_take_changes_nothing() {
         *session.view().settings.own,
         ConversationSettings::default()
     );
+
+    // Nor does a provider that nobody has, and the refusal is about that one.
+    let gone = || ConversationChoice::provider_named("gone");
+    let picked = choose(&session, gone()).await;
+    assert!(
+        matches!(picked, ChoiceMade::Refused(NotChosen::Takes { .. })),
+        "{picked:?}"
+    );
+    let name = "gone".to_string();
+    let refused = ChoiceMade::Refused(NotChosen::NoProvider { name });
+    let saved = ChooseForConversation::as_configured(gone());
+    assert_eq!(ask_again(&session, saved).await, refused);
 
     session.close(CLOSE_LIMIT).await;
     let missing = app.try_open(Some("gone")).await.map(|_| ());
@@ -437,6 +662,83 @@ async fn a_no_to_a_proposal_reaches_the_model_and_holds_until_the_person_speaks(
     once(&session, shown).await;
 }
 
+/// What they write with a no is their next message. The model reads it
+/// behind the result, once, and acts on it.
+#[tokio::test]
+async fn words_with_a_no_to_a_proposal_are_the_persons_next_message() {
+    let script = vec![
+        proposes("call_1", "effort", "high"),
+        proposes("call_2", "effort", "medium"),
+        proposes("call_3", "effort", "none"),
+        Round::text("As you like."),
+        Round::text("Later, then."),
+    ];
+    let server = MockServer::start(script).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let app = App::new(&two(&server, &server), &folder).await;
+    let session = app.open().await;
+    let _here = session.attend().await;
+    say(&session, "think").await;
+    let read = |request: usize| -> Vec<(String, String)> {
+        let messages = server.requests()[request]["messages"].clone();
+        let messages = messages.as_array().expect("messages").iter();
+        let text = |message: &serde_json::Value, key: &str| {
+            message[key].as_str().unwrap_or_default().to_string()
+        };
+        messages
+            .map(|message| (text(message, "role"), text(message, "content")))
+            .collect()
+    };
+
+    let id = proposed(&session).await.id;
+    let no = AnswerSetting::new(id, SettingAnswer::No).saying(" medium is enough ");
+    assert!(answer(&session, no).await);
+    // A no with words asks for another value as often as not, so two of
+    // them do not close the setting.
+    let second = proposed(&session).await;
+    assert_eq!(second.shown, "medium");
+    let sent = read(1);
+    let [.., (tool, result), (user, words)] = &sent[..] else {
+        panic!("{sent:?}");
+    };
+    assert_eq!((tool.as_str(), user.as_str()), ("tool", "user"));
+    assert!(
+        result.starts_with("The person said no") && !result.contains("medium"),
+        "{result}"
+    );
+    assert_eq!(words, "medium is enough");
+
+    let no = AnswerSetting::new(second.id, SettingAnswer::No).saying("or none at all");
+    assert!(answer(&session, no).await);
+    let third = proposed(&session).await;
+    assert_eq!(third.shown, "none");
+    let no = AnswerSetting::new(third.id, SettingAnswer::No);
+    assert!(answer(&session, no).await);
+
+    let last = answered(&session, 2).await;
+    assert_eq!(last.text.as_ref(), "As you like.");
+    let said = |answer: &Answer| -> Vec<String> {
+        let added = answer.added.iter();
+        added.map(|added| added.said.text.to_string()).collect()
+    };
+    assert_eq!(said(&last), ["medium is enough", "or none at all"]);
+    assert!(session.view().queue.is_empty());
+
+    // It is saved as theirs, and is there once.
+    session.close(CLOSE_LIMIT).await;
+    let again = app.open().await;
+    assert_eq!(said(&answered(&again, 2).await), said(&last));
+    say(&again, "not today").await;
+    answered(&again, 4).await;
+    let sent = read(4);
+    let words = sent.iter().filter(|(role, _)| role == "user");
+    let words: Vec<_> = words.map(|(_, text)| text.as_str()).collect();
+    assert_eq!(
+        words,
+        ["think", "medium is enough", "or none at all", "not today"]
+    );
+}
+
 #[tokio::test]
 async fn a_proposal_is_put_to_nobody_when_nobody_is_there() {
     let script = vec![
@@ -503,4 +805,93 @@ async fn a_chat_that_goes_back_keeps_what_was_chosen_for_it() {
     assert!(went.expect("it answers").goes_on().is_some());
     let settings = app.open().await.view().settings;
     assert_eq!(settings.provider, OpensOn::Chosen("other".to_string()));
+}
+
+/// Keeps whoever sends to it waiting until the gate opens.
+#[acton_actor]
+struct Slow {
+    gate: Option<watch::Receiver<bool>>,
+}
+
+#[acton_message]
+struct Stone;
+
+/// Holds back every broadcast from here on, and returns what lets them go.
+async fn hold_the_broker(ai: &ActonAI) -> watch::Sender<bool> {
+    let (slow, open) = slow(ai).await;
+    slow.subscribe::<Stone>().await;
+    // One is in hand, one is in the mailbox, and the broker waits with the
+    // third.
+    for _ in 0..3 {
+        ai.runtime().broker().broadcast(Stone).await;
+    }
+    open
+}
+
+/// Keeps the chat from hearing anything more until the gate opens: it waits
+/// to hand over an answer.
+async fn hold_the_chat(ai: &ActonAI, session: &Session) -> watch::Sender<bool> {
+    let (slow, open) = slow(ai).await;
+    // One is in hand, and one is in the mailbox.
+    slow.send(Stone).await;
+    slow.send(Stone).await;
+    let chat = session.running().await.expect("it runs");
+    let asks = slow.create_envelope(Some(chat.reply_address()));
+    asks.send(Clear).await;
+    open
+}
+
+/// An actor with room for one message, which stops at each [`Stone`] until
+/// the gate opens.
+async fn slow(ai: &ActonAI) -> (ActorHandle, watch::Sender<bool>) {
+    let (open, gate) = watch::channel(false);
+    let mut runtime = ai.runtime().clone();
+    let config = ActorConfig::new_with_name("slow")
+        .expect("a name")
+        .with_inbox_capacity(1);
+    let mut slow = runtime.new_actor_with_config::<Slow>(config);
+    slow.model.gate = Some(gate);
+    slow.mutate_on::<Stone>(|actor, _| {
+        let gate = actor.model.gate.clone();
+        Reply::pending(async move {
+            if let Some(mut gate) = gate {
+                let _ = gate.wait_for(|open| *open).await;
+            }
+        })
+    });
+    (slow.start().await, open)
+}
+
+/// The keeper of the settings waits for the runtime to take a change. A
+/// choice for the chat goes by the list it can give meanwhile, and does not
+/// wait for the change.
+#[tokio::test]
+async fn a_choice_is_made_while_a_changed_setting_is_being_taken() {
+    let one = MockServer::start(vec![]).await;
+    let other = MockServer::start(vec![Round::text("I am large.")]).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let app = App::new(&two(&one, &other), &folder).await;
+    let session = app.open().await;
+    let _here = session.attend().await;
+    let gate = hold_the_broker(&app.ai).await;
+    let cooler = SettingChange::set(["providers", "one", "temperature"], 0.2);
+    let cooler = ChangeSettings::for_this_run([cooler], Caller::Person);
+    let mut changing = Box::pin(app.ai.change_settings(cooler));
+    assert!(futures::poll!(&mut changing).is_pending());
+    while app.ai.settings().await.expect("answered").revision == 0 {}
+
+    assert_eq!(
+        choose(&session, provider(&app.ai, "other")).await,
+        ChoiceMade::Kept
+    );
+    assert!(futures::poll!(&mut changing).is_pending(), "still waiting");
+
+    gate.send_replace(true);
+    let changed = changing.await.expect("answered");
+    assert!(
+        matches!(changed, SettingsOutcome::Changed { .. }),
+        "{changed:?}"
+    );
+    say(&session, "who are you?").await;
+    assert_eq!(answered(&session, 2).await.text.as_ref(), "I am large.");
 }

@@ -53,7 +53,7 @@ use crate::messages::{
     ToolCall, ToolDefinition, Usage,
 };
 use crate::stream::{CollectedResponse, StreamContext};
-use crate::tools::{MayChange, ToolError};
+use crate::tools::{MayChange, PersonSaid, ToolError};
 use crate::types::{AgentId, CorrelationId, TurnId};
 use acton_reactive::prelude::*;
 use caller::Listener;
@@ -88,7 +88,9 @@ pub(crate) use collector::start_stream_collector;
 use driver::TurnDriver;
 pub(crate) use images::RefusedImages;
 pub use images::{ImagesLeftOut, RequestRefused};
-pub(crate) use kept::{rounds as kept_rounds, KeptRounds, KeptWork};
+pub(crate) use kept::{
+    rounds as kept_rounds, KeptRounds, KeptWork, STOPPED_CALL_RESULT, UNDECIDED_CALL_RESULT,
+};
 use machine::{CompactionPass, ToolRound, TurnConfig, TurnMachine, TurnSeed};
 pub(crate) use origin::{Delegation, Origin};
 pub(crate) use tool_call::panic_message;
@@ -286,11 +288,38 @@ pub trait ToolExecutorFn: Send + Sync {
         self.call(args)
     }
 
+    /// Why a call with these arguments, which the turn has already made
+    /// `sent_before` times, is sure to be refused. It is asked before a
+    /// person is asked about the call. See
+    /// [`ToolExecutorTrait::cannot_work`](crate::tools::ToolExecutorTrait::cannot_work).
+    fn cannot_work(
+        &self,
+        args: &serde_json::Value,
+        sent_before: Option<usize>,
+    ) -> Option<ToolError> {
+        let _ = (args, sent_before);
+        None
+    }
+
     /// What a call with these arguments may change on the person's disk.
     /// See [`ToolExecutorTrait::may_change`](crate::tools::ToolExecutorTrait::may_change).
     fn may_change(&self, args: &serde_json::Value) -> MayChange {
         let _ = args;
         MayChange::Anything
+    }
+
+    /// What the person said to the question this call put to them. See
+    /// [`ToolExecutorTrait::person_said`](crate::tools::ToolExecutorTrait::person_said).
+    fn person_said(&self, result: &serde_json::Value) -> Option<PersonSaid> {
+        let _ = result;
+        None
+    }
+
+    /// The text the model reads in place of the JSON of `result`. See
+    /// [`ToolExecutorTrait::in_words`](crate::tools::ToolExecutorTrait::in_words).
+    fn in_words(&self, result: &serde_json::Value) -> Option<String> {
+        let _ = result;
+        None
     }
 }
 
@@ -354,6 +383,14 @@ impl ToolExecutorFn for crate::tools::builtins::BuiltinExecutor {
     fn may_change(&self, args: &serde_json::Value) -> MayChange {
         crate::tools::builtins::BuiltinExecutor::may_change(self, args)
     }
+
+    fn cannot_work(
+        &self,
+        args: &serde_json::Value,
+        sent_before: Option<usize>,
+    ) -> Option<ToolError> {
+        crate::tools::builtins::BuiltinExecutor::cannot_work(self, args, sent_before)
+    }
 }
 
 /// A tool specification combining definition, executor, and optional result callback.
@@ -416,6 +453,13 @@ impl std::fmt::Debug for SharedToolSpec {
 }
 
 impl SharedToolSpec {
+    /// The tool's name, when it hands work to an agent.
+    pub(crate) fn agent_tool(&self) -> Option<&str> {
+        self.executor
+            .delegate()
+            .map(|_| self.definition.name.as_str())
+    }
+
     /// Builds a spec from a definition and an async closure — the same
     /// wrapping [`PromptBuilder::with_tool`] performs.
     pub(crate) fn from_closure<F, Fut>(definition: ToolDefinition, executor: F) -> Self
@@ -510,8 +554,26 @@ impl ToolExecutorFn for ExecutorTraitAdapter {
         self.executor.waits_for_person(args)
     }
 
+    fn cannot_work(
+        &self,
+        args: &serde_json::Value,
+        _sent_before: Option<usize>,
+    ) -> Option<ToolError> {
+        // The validator runs first in `call` too, so its no is final.
+        let refused = self.executor.validate_args(args).err();
+        refused.or_else(|| self.executor.cannot_work(args))
+    }
+
     fn may_change(&self, args: &serde_json::Value) -> MayChange {
         self.executor.may_change(args)
+    }
+
+    fn person_said(&self, result: &serde_json::Value) -> Option<PersonSaid> {
+        self.executor.person_said(result)
+    }
+
+    fn in_words(&self, result: &serde_json::Value) -> Option<String> {
+        self.executor.in_words(result)
     }
 }
 
@@ -2050,15 +2112,22 @@ impl PromptBuilder {
         // date, that is done to the message and not to what the caller
         // wrote. The same tools give the same text on every turn.
         let system_prompt = system_prompt.map(|system| {
+            let permitted = |name: &str| {
+                policy
+                    .as_ref()
+                    .is_none_or(|policy| policy.permits_name(name))
+            };
             let offered = tools
                 .iter()
-                .map(|tool| tool.definition.name.as_str())
-                .filter(|name| {
-                    policy
-                        .as_ref()
-                        .is_none_or(|policy| policy.permits_name(name))
-                });
-            let offered = crate::conversation::DefaultPromptTools::offered(offered);
+                .map(|tool| &tool.definition)
+                .filter(|tool| permitted(&tool.name));
+            let named = offered.clone().map(|tool| tool.name.as_str());
+            let offered = crate::conversation::DefaultPromptTools {
+                propose_settings: offered
+                    .into_iter()
+                    .any(crate::config::tool::may_propose_with),
+                ..crate::conversation::DefaultPromptTools::offered(named)
+            };
             crate::conversation::fit_to_tools(&system, offered).into_owned()
         });
         let mut messages = Vec::new();

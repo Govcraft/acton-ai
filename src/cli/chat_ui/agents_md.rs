@@ -2,10 +2,10 @@
 //! or left out as the person says.
 //!
 //! Which files are in force is the library's to know, in the
-//! [`InstructionFiles`] actor. Here is what the chat's loop does around it:
-//! before each message it looks whether a file waits for an answer, puts
-//! the question on the screen, passes the answer on, and gives the model
-//! what is in force then.
+//! [`InstructionFiles`] actor, and the chat's session gives the model what is
+//! in force. Here is what the terminal does around it: it looks whether a
+//! file waits for an answer, puts the question on the screen and passes the
+//! answer on.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -15,14 +15,12 @@ use acton_reactive::prelude::{ActorHandle, ActorHandleInterface as _, ActorRunti
 use super::text::Line;
 use crate::agreements::{Agreements, Answer, FileShown};
 use crate::approval::make_safe;
-use crate::audit::ContextSource;
 use crate::cli::settings::tilde;
-use crate::conversation::Conversation;
 use crate::instructions::{
-    AnswerAbout, AnswerError, DecideLater, InForceNow, InstructionFile, InstructionFiles,
+    AnswerAbout, AnswerError, DecideLater, InstructionFile, InstructionFiles,
     InstructionFilesConfig, InstructionsView, LeftOutInstructions, LeftOutTold, LookNow, Standing,
 };
-use crate::memory::MemoryTold;
+use crate::skills::ProjectSkill;
 
 /// How long a look at the files gets. They are small and on this machine.
 const LOOK_WAIT: Duration = Duration::from_secs(5);
@@ -51,6 +49,11 @@ pub(crate) enum Said {
 /// A file as the person is asked about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FileQuestion {
+    /// What the file is called in the question.
+    pub called: String,
+    /// Whether it is a skill the person started. They are asked about it
+    /// again when they start it again.
+    pub is_skill: bool,
     /// Why it is asked.
     pub why: &'static str,
     /// Where the file is, and where that leads when it is a link.
@@ -65,10 +68,24 @@ pub(crate) struct FileQuestion {
 }
 
 impl FileQuestion {
-    /// The question about `file`. Everything in it was written by whoever
-    /// wrote the project, so it is made safe to draw.
+    /// The question about an instruction file.
     fn about(file: &InstructionFile) -> Self {
-        let why = match file.standing {
+        Self::of("AGENTS.md", &file.shown, &file.text, file.standing)
+    }
+
+    /// The question about a skill of the project.
+    pub(super) fn about_skill(theirs: &ProjectSkill) -> Self {
+        let called = format!("the skill {}", make_safe(theirs.skill.name()));
+        Self {
+            is_skill: true,
+            ..Self::of(&called, &theirs.shown, &theirs.text, theirs.standing)
+        }
+    }
+
+    /// Everything in the file was written by whoever wrote the project, so
+    /// it is made safe to draw.
+    fn of(called: &str, shown: &FileShown, text: &str, standing: Standing) -> Self {
+        let why = match standing {
             Standing::Changed { was: Answer::Use } => "has changed since you agreed to it",
             Standing::Changed {
                 was: Answer::LeaveOut,
@@ -79,19 +96,21 @@ impl FileQuestion {
             _ => "from this project has instructions for the model",
         };
         let place = |path: &Path| super::printable(&tilde(path));
-        let mut places = vec![place(&file.shown.path)];
-        if let Some(target) = &file.shown.leads_to {
+        let mut places = vec![place(&shown.path)];
+        if let Some(target) = &shown.leads_to {
             places.push(format!("a link to {}", place(target)));
         }
-        let all: Vec<String> = make_safe(&file.text).lines().map(String::from).collect();
+        let all: Vec<String> = make_safe(text).lines().map(String::from).collect();
         let text = start_of(&all);
         let whole = (text != all).then_some(all);
         Self {
+            called: called.to_string(),
+            is_skill: false,
             why,
             places,
             text,
             whole,
-            answered: matches!(file.standing, Standing::Answered(_)),
+            answered: matches!(standing, Standing::Answered(_)),
         }
     }
 }
@@ -115,30 +134,16 @@ fn start_of(all: &[String]) -> Vec<String> {
     shown
 }
 
-/// What stands before the project's files in the system prompt, and after.
-#[derive(Debug)]
-pub(crate) struct Around {
-    /// The chat's own prompt.
-    pub prompt: String,
-    /// What the model was told of the project's memory when the chat began.
-    pub memory: Option<MemoryTold>,
-}
-
 /// The instruction files of one chat, as its loop holds them.
+#[derive(Debug, Clone)]
 pub struct AgentsDesk {
     files: ActorHandle,
-    around: Around,
 }
 
 impl AgentsDesk {
     /// Starts the actors for a chat in `folder`, with the person's answers
     /// kept in `answers`.
-    pub(crate) async fn open(
-        runtime: &mut ActorRuntime,
-        folder: &Path,
-        answers: PathBuf,
-        around: Around,
-    ) -> Self {
+    pub(crate) async fn open(runtime: &mut ActorRuntime, folder: &Path, answers: PathBuf) -> Self {
         let agreements = Agreements::spawn(runtime, answers).await;
         let mut config = InstructionFilesConfig::new(agreements).for_folder(folder);
         if let Some(own) = crate::instructions::own_file() {
@@ -146,7 +151,6 @@ impl AgentsDesk {
         }
         Self {
             files: InstructionFiles::start(runtime, config).await,
-            around,
         }
     }
 
@@ -221,33 +225,35 @@ impl AgentsDesk {
         ))
     }
 
-    /// Gives the model what is in force, for the message sent next. Returns
-    /// the names of those files, and what the person has to know.
-    pub(crate) async fn give(&self, conv: &Conversation) -> (Vec<ContextSource>, Vec<String>) {
-        let mut said = Vec::new();
-        let given = match self.files.ask_with_timeout(InForceNow, LOOK_WAIT).await {
-            Ok(given) => given.in_force,
-            Err(error) => {
-                said.push(not_looked_at(&error.to_string()));
-                Default::default()
-            }
-        };
-        let mut prompt = given.after(&self.around.prompt);
-        if let Some(memory) = &self.around.memory {
-            prompt = memory.after(&prompt);
-        }
-        conv.set_system_prompt(prompt).await;
+    /// The actor that keeps them.
+    pub(crate) const fn files(&self) -> &ActorHandle {
+        &self.files
+    }
 
-        said.extend(given.news.trouble.as_deref().map(not_looked_at));
-        said.extend(given.news.files.iter().map(left_out));
-        if !given.news.is_empty() {
-            self.files.send(LeftOutTold { news: given.news }).await;
+    /// What the person was not told yet of files that are there and cannot
+    /// be used, one line each. They count as told from here on.
+    pub(crate) async fn left_out(&self) -> Vec<String> {
+        // That nobody could look is said with the turn.
+        let Ok(view) = self.look().await else {
+            return Vec::new();
+        };
+        let news = view.news;
+        if news.is_empty() {
+            return Vec::new();
         }
-        (given.sources, said)
+        let mut said: Vec<String> = news
+            .trouble
+            .as_deref()
+            .map(not_looked_at)
+            .into_iter()
+            .collect();
+        said.extend(news.files.iter().map(left_out));
+        self.files.send(LeftOutTold { news }).await;
+        said
     }
 }
 
-fn not_looked_at(why: &str) -> String {
+pub(super) fn not_looked_at(why: &str) -> String {
     format!(
         "AGENTS.md files were left out, because they could not be looked at: {}",
         super::printable(why)
@@ -271,8 +277,10 @@ pub(super) const NOT_USED: &str =
     "This chat uses no AGENTS.md files: agents_md is off under [cli] in your config.";
 
 /// What the question says happened, for the line under it.
-pub(super) const fn outcome(said: Said, answered: bool) -> &'static str {
+pub(super) const fn outcome(said: Said, answered: bool, is_skill: bool) -> &'static str {
     match said {
+        Said::LeaveOut if is_skill => "left out. Type its name and it asks again",
+        Said::Later if is_skill => "not used now. Type its name and it asks again",
         Said::Later if answered => "left as it was",
         Said::Use => "used in chats here, until it changes",
         Said::LeaveOut => "left out, until it changes. /agents asks again",

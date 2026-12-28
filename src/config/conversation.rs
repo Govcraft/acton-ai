@@ -86,6 +86,14 @@ impl ConversationChoice {
             hosted_at: info.location.hosted_host().map(str::to_string),
         }))
     }
+
+    /// The provider of this name, for an open
+    /// [chat session](crate::session), which looks up where its requests go
+    /// and refuses one that its runtime does not have.
+    #[must_use]
+    pub fn provider_named(name: impl Into<String>) -> Self {
+        Self::Provider(Some(ChosenProvider::new(name, None)))
+    }
 }
 
 /// A provider a conversation is moved to.
@@ -131,6 +139,15 @@ pub enum NotChosen {
     /// The configuration has no such setting, because the provider the
     /// conversation is on is not in it.
     NotListed,
+    /// There is no provider of this name to move to.
+    NoProvider {
+        /// The name.
+        name: String,
+    },
+    /// The configuration did not say in time what the setting takes.
+    NoAnswer,
+    /// The chat has closed. What it keeps stays as it is.
+    Closed,
 }
 
 impl fmt::Display for NotChosen {
@@ -141,6 +158,9 @@ impl fmt::Display for NotChosen {
             Self::NotListed => {
                 f.write_str("the provider this conversation is on is not in the configuration")
             }
+            Self::NoProvider { name } => write!(f, "there is no provider '{name}'"),
+            Self::NoAnswer => f.write_str("the configuration did not answer"),
+            Self::Closed => f.write_str("the chat has closed"),
         }
     }
 }
@@ -191,7 +211,7 @@ impl ConversationSettings {
         };
         if kept
             .temperature
-            .is_some_and(|value| !(0.0..=2.0).contains(&value))
+            .is_some_and(|value| !super::list::TEMPERATURE.contains(&value))
         {
             tracing::warn!("the session's remembered temperature is out of range and is left out");
             kept.temperature = None;
@@ -322,7 +342,12 @@ impl ConversationSettings {
         };
         let entry = key
             .and_then(|key| list.entries.iter().find(|entry| entry.key == key))
-            .ok_or(NotChosen::NotListed)?;
+            .ok_or_else(|| match choice {
+                ConversationChoice::Provider(Some(provider)) => NotChosen::NoProvider {
+                    name: provider.name.clone(),
+                },
+                _ => NotChosen::NotListed,
+            })?;
         entry.kind.takes(&value).map_err(|untaken| match untaken {
             Untaken::Takes(takes) => NotChosen::Takes {
                 setting: entry.name,
@@ -391,6 +416,32 @@ impl ConversationSettings {
         match (elsewhere, &self.kept.provider_hosted_at) {
             (Some(host), None) => OpensOn::AskFirst { gone, host },
             _ => OpensOn::DefaultInstead { gone },
+        }
+    }
+
+    /// Whether the person has said that this conversation goes to
+    /// `provider`: the front end was told to use it when it was opened, or
+    /// they moved the conversation there and it is still at the same
+    /// service.
+    ///
+    /// The settings do not say on which machine of the person's own
+    /// network, or on this one, a provider was when the conversation was
+    /// moved. So for one on the network the answer is no, and where the
+    /// last question went has to tell.
+    #[must_use]
+    pub fn agreed_to(&self, provider: &ProviderInfo) -> bool {
+        if let Some(asked) = &self.asked_provider {
+            return *asked == provider.name;
+        }
+        if self.kept.provider.as_ref() != Some(&provider.name) {
+            return false;
+        }
+        match &provider.location {
+            ProviderLocation::ThisMachine => true,
+            ProviderLocation::Hosted { host } => {
+                self.kept.provider_hosted_at.as_ref() == Some(host)
+            }
+            ProviderLocation::PrivateNetwork { .. } | ProviderLocation::Unknown => false,
         }
     }
 
@@ -511,6 +562,7 @@ mod tests {
             revision: 0,
             file: None,
             file_exists: true,
+            only_read: None,
             entries: listed(&Facts {
                 config: &config,
                 held: &held,
@@ -537,6 +589,7 @@ mod tests {
             location,
             context_window: None,
             reasoning_efforts: Vec::new(),
+            thinking: None,
             uses_chatgpt_plan: false,
         }
     }
@@ -695,6 +748,32 @@ mod tests {
         // The value goes to whichever provider answers.
         assert_eq!(of("providers.claude.temperature").shown, "0.2");
         assert_eq!(of("providers.local.temperature").shown, "0.7");
+    }
+
+    #[test]
+    fn a_move_counts_as_a_yes_for_as_long_as_the_provider_stays_where_it_was() {
+        let moved = |to: &ProviderInfo| {
+            let mut settings = ConversationSettings::default();
+            settings.keep(ConversationChoice::provider(to));
+            settings
+        };
+        let far = provider("far", false, hosted());
+        let near = provider("near", false, ProviderLocation::ThisMachine);
+        let host = "10.0.0.7".to_string();
+        let network = provider("near", false, ProviderLocation::PrivateNetwork { host });
+
+        assert!(moved(&far).agreed_to(&far));
+        assert!(!moved(&far).agreed_to(&near));
+        assert!(!ConversationSettings::default().agreed_to(&far));
+        // It can have been on this machine when the person moved there.
+        assert!(!moved(&near).agreed_to(&network));
+        assert!(!moved(&network).agreed_to(&network));
+        // Named for this run, it is where the person wants it.
+        let named = |name: &str| {
+            let sampling = SamplingParams::default();
+            ConversationSettings::default().asked_for(Some(name.to_string()), sampling)
+        };
+        assert!(named("near").agreed_to(&network));
     }
 
     #[test]

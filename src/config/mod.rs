@@ -85,6 +85,7 @@
 
 pub(crate) mod config_file;
 pub mod conversation;
+pub(crate) mod effort_proposal;
 mod file;
 pub(crate) mod keeper;
 pub(crate) mod list;
@@ -92,6 +93,7 @@ mod loosening;
 pub(crate) mod loosening_words;
 pub(crate) mod models;
 pub(crate) mod project_config;
+pub(crate) mod records;
 mod reload;
 /// Where the `acton-ai` command keeps its chats: `[persistence] db_path`
 /// where it is set, otherwise beside a configuration file chosen by name,
@@ -130,12 +132,12 @@ pub use list::{
     SettingGroup, SettingKind, SettingProvider, SettingSource, SettingWhen, SettingsList,
 };
 
-pub(crate) use reload::LOOK_EVERY;
 pub use reload::{ConfigFileInvalid, ConfigReloaded, HeldInFile};
+pub(crate) use reload::{Stamp, LOOK_EVERY};
 
 pub use keeper::{
-    Caller, ChangeSettings, ConfigChanged, ConfirmChange, KeepSetting, ReadSettings, Setting,
-    SettingChange, Settings, SettingsOutcome, WithdrawChange,
+    Caller, ChangeSettings, ConfigChanged, ConfirmChange, EndForThisRun, KeepSetting, ReadSettings,
+    Setting, SettingChange, Settings, SettingsOutcome, WithdrawChange,
 };
 
 pub use models::{model_name, ModelFileConfig};

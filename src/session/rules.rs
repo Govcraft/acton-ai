@@ -14,15 +14,21 @@
 use super::asked::{AskedCall, SettingAnswer};
 use super::back::NotBack;
 use super::choices::ChatSettings;
-use super::note::{AnsweredBy, Consent, Ending, Receipt, Returned, Tool};
+use super::note::{AgentCall, AnsweredBy, Consent, Ending, Receipt, Returned, Tool};
 use super::row::{sources, Added, Answer, Command, Question, Row, RowId, What};
-use super::view::{Retry, RunningCommand, RunningTurn, Step, Unsaved, View, Without};
-use crate::approval::desk::{Answer as Answers, DecidedBy};
+use super::view::{
+    Retry, RunningCommand, RunningErrand, RunningTurn, Step, Unsaved, View, Without,
+};
+use crate::agreements::FileShown;
+use crate::approval::desk::{Answer as Answers, DecidedBy, Guard};
 use crate::clock::EventTime;
 use crate::config::tool::ProposeSetting;
 use crate::input::{Goes, MessageQueue, Waiting};
+use crate::memory::MemoryChanges;
 use crate::policy::Refused;
+use crate::prompt::ImagesLeftOut;
 use crate::shell::command_in;
+use crate::skills::SkillsTold;
 use crate::types::{ProposalId, TurnId};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -80,14 +86,26 @@ pub enum Event {
     /// What waits stays until it is let go: another model is about to take
     /// over.
     Paused,
-    /// The chat is about to go on behind another runtime. What waits stays,
-    /// and nothing that was sent before this is missing from it.
-    HandedOver,
+    /// What waits stays until the person sends it: it was meant for a model
+    /// that did not take over.
+    Held,
     /// Whether questions may be put to a model at all. They wait while the
     /// person has to say which one.
     MayAsk {
         /// Whether they may.
         may_ask: bool,
+        /// When.
+        at: EventTime,
+    },
+    /// The person chose another provider, effort or temperature, and it is
+    /// not known yet whether the chat can have it. Nothing goes to a model
+    /// meanwhile.
+    Choosing,
+    /// It is known now, for every choice that waited.
+    Chosen {
+        /// Whether what waits is held for the person, because the chat stays
+        /// on the provider they wanted to leave.
+        holds: bool,
         /// When.
         at: EventTime,
     },
@@ -119,6 +137,33 @@ pub enum Event {
         /// What it was called with.
         arguments: Value,
     },
+    /// A front end wants to do this itself when its turn comes.
+    ErrandSent {
+        /// The errand.
+        row: RowId,
+        /// What the queue shows.
+        text: Arc<str>,
+        /// When.
+        at: EventTime,
+    },
+    /// The front end is done with it, or gone.
+    ErrandOver {
+        /// The errand.
+        row: RowId,
+        /// When.
+        at: EventTime,
+    },
+    /// The turn's question waits until the person has answered about these
+    /// instruction files.
+    FilesAsked {
+        /// The turn.
+        turn: TurnId,
+        /// The files. With none it waits no more, and its time counts from
+        /// here.
+        files: Vec<FileShown>,
+        /// When.
+        at: EventTime,
+    },
     /// The turn's question goes to the model now, with what the chat's
     /// companions had for it.
     Prepared {
@@ -126,9 +171,18 @@ pub enum Event {
         turn: TurnId,
         /// What changed in the project's memory, as the model is told it. It
         /// becomes a row before the question, where the history has it too.
-        memory: Option<Arc<str>>,
+        memory: Option<MemoryChanges>,
+        /// Which skills changed, as the model is told it. It is a row of its
+        /// own behind that one.
+        skills: Option<SkillsTold>,
         /// What it goes without.
         without: Vec<Without>,
+    },
+    /// The model is told something with the last question. It becomes a row
+    /// before the question, where the history has it too.
+    Told {
+        /// What.
+        note: Arc<str>,
     },
     /// A tool returned, failed, or was refused.
     ToolEnded {
@@ -174,6 +228,14 @@ pub enum Event {
         /// What they wrote with it.
         words: Option<String>,
     },
+    /// What the person wrote with a no to a proposal, for the running turn.
+    /// It is the message of theirs that the model reads next.
+    SaidWithNo {
+        /// The row it gets.
+        row: RowId,
+        /// Their words, cleaned.
+        words: Arc<str>,
+    },
     /// The approval desk ruled on a call, with or without the person.
     CallDecided {
         /// The turn.
@@ -182,6 +244,8 @@ pub enum Event {
         call: String,
         /// What decided it.
         by: DecidedBy,
+        /// What the person wrote with a no, cleaned.
+        words: Option<String>,
     },
     /// The turn is over.
     TurnEnded {
@@ -237,7 +301,10 @@ pub enum Event {
         at: EventTime,
     },
     /// The chat is to be closed.
-    CloseRequested,
+    CloseRequested {
+        /// How the turn that runs ends for it.
+        turn_ends: Ending,
+    },
     /// Closing has taken as long as it may. The chat closes with whatever
     /// still runs, and with what is not saved named in the view.
     CloseOverdue,
@@ -261,6 +328,8 @@ pub struct Outcome {
     pub answered_by: Option<Arc<AnsweredBy>>,
     /// What it took, for one that ran to its end.
     pub receipt: Option<Receipt>,
+    /// The images the model was not shown.
+    pub images_left_out: Option<Arc<ImagesLeftOut>>,
 }
 
 impl Outcome {
@@ -311,6 +380,9 @@ pub enum Effect {
     CancelTurn {
         /// The turn.
         turn: TurnId,
+        /// Whether the person asked for just that, and not only the chat to
+        /// be closed.
+        by_the_person: bool,
     },
     /// Run a command as the person.
     RunCommand {
@@ -318,6 +390,14 @@ pub enum Effect {
         row: RowId,
         /// The command.
         command: Arc<str>,
+    },
+    /// Tell the front end that its errand's turn has come. Its end follows
+    /// as [`Event::ErrandOver`].
+    BeginErrand {
+        /// The errand.
+        row: RowId,
+        /// Its text.
+        text: Arc<str>,
     },
     /// Stop that command. Its end follows as [`Event::CommandEnded`].
     StopCommand {
@@ -399,10 +479,18 @@ pub struct Rules {
     unstored: bool,
     /// Whether no model may be asked until the person has named one.
     asks_nobody: bool,
+    /// Whether a choice of the person's waits, which may be for another
+    /// model.
+    choosing: bool,
+    /// Another try at the last question, asked for while a choice waits or
+    /// the store is at work: the row it would be if it is asked as a new
+    /// one.
+    tries_again: Option<RowId>,
     /// Whether nothing the person sends is a command.
     questions_only: bool,
     asked: Vec<AskedCall>,
     proposed: Vec<ProposeSetting>,
+    asked_files: Arc<[FileShown]>,
     went_without: Arc<[Without]>,
     unsaved: Unsaved,
     /// The first of the unsaved, while the store is asked to keep it.
@@ -411,13 +499,16 @@ pub struct Rules {
     settling: Vec<TurnId>,
     going_back: GoingBack,
     closing: Closing,
+    /// How a turn ends that closing stops.
+    closes_as: Ending,
 }
 
 /// What runs.
 #[derive(Clone, Debug)]
 enum Running {
-    Turn(LiveTurn),
+    Turn(Box<LiveTurn>),
     Command(RunningCommand),
+    Errand(RunningErrand),
 }
 
 /// How far a chat is with going back.
@@ -452,8 +543,12 @@ struct LiveTurn {
     /// Who let calls run that are not known to have started: the desk's
     /// news and the engine's come by different ways.
     early: HashMap<String, Consent>,
+    /// What the person was asked for agents that work for this turn.
+    for_agents: Vec<AgentCall>,
     added: Vec<Added>,
     step: Step,
+    /// How it ends when it was stopped because the chat closed.
+    closed_as: Option<Ending>,
     since: EventTime,
 }
 
@@ -520,6 +615,7 @@ impl LiveTurn {
             turn: self.turn.clone(),
             text: Arc::from(self.text.as_str()),
             tools: self.tools.iter().cloned().collect(),
+            for_agents: Arc::from(self.for_agents.as_slice()),
             added: Arc::from(self.added.as_slice()),
             step: self.step(),
             since: self.since,
@@ -536,15 +632,21 @@ impl LiveTurn {
             Some(whole) if tools.is_empty() || self.text.is_empty() => whole,
             _ => Arc::from(self.text),
         };
+        let ending = match outcome.ending {
+            Ending::Stopped => self.closed_as.unwrap_or(Ending::Stopped),
+            ending => ending,
+        };
         let answer = Answer {
             text,
-            ending: outcome.ending,
+            ending,
             why: outcome.why,
             sources: Arc::new(sources(&tools)),
             tools,
+            for_agents: Arc::from(self.for_agents),
             added: Arc::from(self.added),
             answered_by: outcome.answered_by,
             receipt: outcome.receipt,
+            images_left_out: outcome.images_left_out,
             turn: Some(self.turn),
             ..Answer::default()
         };
@@ -583,19 +685,23 @@ impl Rules {
     /// What the person was asked is not open any more: nobody waits for
     /// the answer. What ran is shown as stopping: whoever carries on has to
     /// stop it, and say so with [`Event::TurnEnded`] or [`Event::CommandEnded`].
+    /// So does an errand, with [`Event::ErrandOver`]: nobody knows whether
+    /// its front end is done.
     #[must_use]
     pub fn resumed(view: View) -> Self {
         let turn = view.turn.map(|turn| {
-            Running::Turn(LiveTurn {
+            Running::Turn(Box::new(LiveTurn {
                 row: turn.row,
                 turn: turn.turn,
                 text: turn.text.to_string(),
                 tools: turn.tools.to_vec(),
                 early: HashMap::new(),
+                for_agents: turn.for_agents.to_vec(),
                 added: turn.added.to_vec(),
                 step: Step::Stopping,
+                closed_as: view.closing.then_some(Ending::Left),
                 since: turn.since,
-            })
+            }))
         });
         let command = view.command.map(|command| {
             Running::Command(RunningCommand {
@@ -605,7 +711,7 @@ impl Rules {
         });
         Self {
             rows: view.rows,
-            running: turn.or(command),
+            running: turn.or(command).or(view.errand.map(Running::Errand)),
             queue: view.queue,
             unsaved: view.unsaved,
             going_back: if view.going_back {
@@ -618,6 +724,7 @@ impl Rules {
             } else {
                 Closing::Open
             },
+            closes_as: Ending::Left,
             ..Self::default()
         }
     }
@@ -640,11 +747,19 @@ impl Rules {
         }
     }
 
+    /// Whether what waits is held until the person sends it.
+    #[must_use]
+    pub fn holds_what_waits(&self) -> bool {
+        self.queue.is_held() && !self.queue.is_empty()
+    }
+
     /// What a front end draws. The rules know nothing of the chat's
-    /// [settings](View::settings) and leave them as they are by default.
+    /// [settings](View::settings) or its [guard](View::guard), and leave
+    /// them as they are by default.
     #[must_use]
     pub fn view(&self) -> View {
         let (turn, command) = match &self.running {
+            Some(Running::Errand(_)) => (None, None),
             Some(Running::Turn(live)) => (Some(live.view()), None),
             Some(Running::Command(command)) => (None, Some(command.clone())),
             None => (None, None),
@@ -653,13 +768,19 @@ impl Rules {
             rows: Arc::clone(&self.rows),
             turn,
             command,
+            errand: match &self.running {
+                Some(Running::Errand(errand)) => Some(errand.clone()),
+                _ => None,
+            },
             queue: self.queue.clone(),
             asked_calls: Arc::from(self.asked.as_slice()),
             asked_settings: Arc::from(self.proposed.as_slice()),
+            asked_files: Arc::clone(&self.asked_files),
             went_without: Arc::clone(&self.went_without),
             last_turn: None,
             unsaved: self.unsaved.clone(),
             settings: ChatSettings::default(),
+            guard: Guard::default(),
             going_back: self.going_back != GoingBack::No,
             closing: self.closing != Closing::Open,
         }
@@ -672,10 +793,23 @@ impl Rules {
     /// The messages wait on until [`Event::WentIn`] says that they are in.
     /// Those that are not when the turn ends go after it.
     pub fn hand_in(&mut self, turn: &TurnId) -> Vec<Waiting<RowId>> {
+        if self.choosing {
+            return self.hand_in_answers(turn);
+        }
         if self.at_work(turn).is_none() {
             return Vec::new();
         }
         self.queue.hand_in()
+    }
+
+    /// The same, with nothing but what the person said to a question of the
+    /// turn's own. For when the chat is on another model by now, which the
+    /// other messages are for.
+    pub fn hand_in_answers(&mut self, turn: &TurnId) -> Vec<Waiting<RowId>> {
+        if self.at_work(turn).is_none() {
+            return Vec::new();
+        }
+        self.queue.hand_in_answers()
     }
 
     /// Takes one event and says what has to be done about it, in order.
@@ -701,31 +835,64 @@ impl Rules {
                 if self.live(&turn).is_some() {
                     let gone = self.queue.went_in(&rows);
                     if let Some(live) = self.live(&turn) {
-                        let at = live.text.len();
-                        live.added.extend(gone.into_iter().map(|said| {
-                            Added::new(Question::new(said.text).with_images(said.images), at)
+                        let (at, calls) = (live.text.len(), live.tools.len());
+                        live.added.extend(gone.into_iter().map(|waited| {
+                            let row = waited.id.clone();
+                            Added::new(waited.into(), at).after_calls(calls).named(row)
                         }));
                     }
+                }
+            }
+            Event::SaidWithNo { row, words } => {
+                // A turn that was stopped meanwhile took its question along.
+                if matches!(&self.running, Some(Running::Turn(_)))
+                    && self.step() != Some(Step::Stopping)
+                {
+                    self.queue
+                        .push(Waiting::new(row, words).going(Goes::IntoThisTurn));
                 }
             }
             Event::TakenBack { row } => {
                 self.queue.take_back(&row);
             }
+            Event::ErrandSent { row, text, at } => return self.errand_sent(row, text, at),
+            Event::ErrandOver { row, at } => {
+                let ours = |running: &mut Running| matches!(running, Running::Errand(errand) if errand.row == row);
+                if self.running.take_if(ours).is_some() {
+                    return self.go_on(at);
+                }
+            }
             Event::NextSent { at } => {
-                if !self.is_busy() && !self.asks_nobody {
-                    let next = self.queue.send_next();
-                    return self.send_waiting(next, at);
+                if self.may_begin(self.queue.waiting().first()) {
+                    if !self.is_busy() {
+                        let next = self.queue.send_next();
+                        return self.send_waiting(next, at);
+                    }
+                    if self.is_only_saving() {
+                        // It goes by itself once that is over.
+                        self.queue.let_go();
+                    }
                 }
             }
             Event::Retried { row, at } => return self.retried(row, at),
             Event::StopRequested { row } => return self.stop(Some(&row)),
             Event::Paused => self.queue.pause(),
-            Event::HandedOver => self.queue.hand_over(),
+            Event::Held => self.queue.hold(),
             Event::MayAsk { may_ask, at } => {
                 let may_go = std::mem::replace(&mut self.asks_nobody, !may_ask) && may_ask;
                 if may_go {
                     return self.go_on(at);
                 }
+            }
+            Event::Choosing => self.choosing = true,
+            Event::Chosen { holds, at } => {
+                self.choosing = false;
+                if holds {
+                    // It was meant for the model the chat did not move to.
+                    self.tries_again = None;
+                    self.queue.hold();
+                }
+                return self.go_on(at);
             }
             Event::Resumed { at } => {
                 self.queue.resume();
@@ -767,11 +934,25 @@ impl Rules {
             Event::Prepared {
                 turn,
                 memory,
+                skills,
                 without,
             } => {
                 if self.live(&turn).is_some() {
+                    self.asked_files = Arc::default();
                     self.went_without = Arc::from(without);
-                    self.told_of_memory(memory);
+                    if let Some(changes) = memory {
+                        self.told(What::MemoryChanged(changes));
+                    }
+                    if let Some(changes) = skills {
+                        self.told(What::SkillsChanged(changes));
+                    }
+                }
+            }
+            Event::Told { note } => self.told(What::Noted(note)),
+            Event::FilesAsked { turn, files, at } => {
+                if let Some(live) = self.at_work(&turn) {
+                    live.since = at;
+                    self.asked_files = Arc::from(files);
                 }
             }
             Event::CallAsked(asked) => self.call_asked(asked),
@@ -796,9 +977,19 @@ impl Rules {
                     words,
                 })];
             }
-            Event::CallDecided { turn, call, by } => {
+            Event::CallDecided {
+                turn,
+                call,
+                by,
+                words,
+            } => {
                 if let Some(live) = self.live(&turn) {
                     live.consented(&call, |before| consent(by, before));
+                } else if let Some(tool) = self.for_an_agent(&turn, &call) {
+                    tool.consent = consent(by, tool.consent);
+                    if by == DecidedBy::Declined {
+                        tool.refused = Some(Refused::Declined { words });
+                    }
                 }
             }
             Event::TurnEnded { turn, outcome, at } => return self.turn_ended(&turn, outcome, at),
@@ -841,9 +1032,13 @@ impl Rules {
                 goes_on_elsewhere,
                 at,
             } => return self.went_back(noted, goes_on_elsewhere, at),
-            Event::CloseRequested => {
+            Event::CloseRequested { turn_ends } => {
                 if self.closing == Closing::Open {
                     self.closing = Closing::Asked;
+                    self.closes_as = turn_ends;
+                    // Whoever does it may be who closes the chat.
+                    self.running
+                        .take_if(|running| matches!(running, Running::Errand(_)));
                     let mut effects = self.stop(None);
                     if self.going_back == GoingBack::Asked {
                         self.going_back = GoingBack::No;
@@ -891,6 +1086,35 @@ impl Rules {
         self.running.is_some() || self.saving.is_some() || self.going_back != GoingBack::No
     }
 
+    /// Whether the store is all that is in the way. A person sees a chat at
+    /// rest then.
+    fn is_only_saving(&self) -> bool {
+        self.saving.is_some() && self.running.is_none() && self.going_back == GoingBack::No
+    }
+
+    /// Whether it is open which model a question would go to.
+    const fn has_nobody_to_ask(&self) -> bool {
+        self.asks_nobody || self.choosing
+    }
+
+    /// The answer of the turn that runs, as it would be if the program ended
+    /// now. What the person added to it is left out, because no message of
+    /// the turn is saved yet.
+    pub(super) fn so_far(&self) -> Option<Answer> {
+        let Some(Running::Turn(live)) = &self.running else {
+            return None;
+        };
+        let live = LiveTurn {
+            added: Vec::new(),
+            ..LiveTurn::clone(live)
+        };
+        let cut = Outcome {
+            ending: Ending::CutOff,
+            ..Outcome::default()
+        };
+        Some(live.ended(cut).1)
+    }
+
     /// Whether the store can be asked to keep something now.
     fn may_save(&self) -> bool {
         self.running.is_none() && self.saving.is_none() && self.going_back != GoingBack::Begun
@@ -916,11 +1140,12 @@ impl Rules {
         } else {
             // What was sent before goes first, so nothing overtakes a
             // message that waits for its save or for another model.
-            if self.is_busy() || self.queue.is_paused() || self.asks_nobody {
+            if self.is_busy() || self.queue.is_paused() || self.has_nobody_to_ask() {
                 let is_command = self.command_in(&said.text).is_some() && said.images.is_empty();
                 let goes = if is_command { Goes::AfterTheTurn } else { goes };
                 let waiting = Waiting::new(row, said.text)
                     .with_images(said.images)
+                    .with_skill(said.skill)
                     .going(goes);
                 self.queue.push(waiting);
                 return Vec::new();
@@ -928,6 +1153,46 @@ impl Rules {
             return self.send(row, said, at);
         };
         vec![Effect::Refused { row, because }]
+    }
+
+    /// Takes what a front end wants to do when its turn comes.
+    fn errand_sent(&mut self, row: RowId, text: Arc<str>, at: EventTime) -> Vec<Effect> {
+        let stands = |waiting: &Waiting<RowId>| waiting.errand && waiting.id == row;
+        let because = if self.closing != Closing::Open {
+            Refusal::Closing
+        } else if self.going_back != GoingBack::No {
+            Refusal::GoingBack
+        } else if self.queue.waiting().iter().any(stands) {
+            return Vec::new();
+        } else {
+            let behind = self.has_nobody_to_ask() && !self.queue.is_empty();
+            if self.is_busy() || self.queue.is_paused() || behind {
+                self.queue.push(Waiting::new(row, text).as_errand());
+                return Vec::new();
+            }
+            return self.begin_errand(row, text, at);
+        };
+        vec![Effect::Refused { row, because }]
+    }
+
+    fn begin_errand(&mut self, row: RowId, text: Arc<str>, at: EventTime) -> Vec<Effect> {
+        self.running = Some(Running::Errand(RunningErrand {
+            row: row.clone(),
+            text: Arc::clone(&text),
+            since: at,
+        }));
+        vec![Effect::BeginErrand { row, text }]
+    }
+
+    /// Whether there is a model for this message, or it needs none.
+    fn may_begin(&self, next: Option<&Waiting<RowId>>) -> bool {
+        !self.has_nobody_to_ask() || next.is_some_and(|next| next.errand)
+    }
+
+    /// Whether nothing runs but an errand, which may do more than the person
+    /// can at any time.
+    const fn is_on_an_errand(&self) -> bool {
+        matches!(self.running, Some(Running::Errand(_))) && self.saving.is_none()
     }
 
     /// The command in what the person wrote, when it is one.
@@ -963,16 +1228,18 @@ impl Rules {
 
     fn begin(&mut self, said: Question, again: bool, at: EventTime) -> Vec<Effect> {
         let turn = TurnId::new();
-        self.running = Some(Running::Turn(LiveTurn {
+        self.running = Some(Running::Turn(Box::new(LiveTurn {
             row: RowId::new(),
             turn: turn.clone(),
             text: String::new(),
             tools: Vec::new(),
             early: HashMap::new(),
+            for_agents: Vec::new(),
             added: Vec::new(),
+            closed_as: None,
             step: Step::Sending,
             since: at,
-        }));
+        })));
         vec![Effect::Ask { turn, said, again }]
     }
 
@@ -983,7 +1250,19 @@ impl Rules {
     /// is written, whatever this one does. Only a row that says no answer is
     /// on record makes way.
     fn retried(&mut self, row: RowId, at: EventTime) -> Vec<Effect> {
-        if self.is_busy() || self.asks_nobody || self.closing != Closing::Open {
+        let busy = self.is_busy() && !self.is_on_an_errand() && !self.is_only_saving();
+        if busy || self.queue.is_paused() || self.closing != Closing::Open {
+            return Vec::new();
+        }
+        if self.choosing || self.saving.is_some() {
+            // What was sent before it goes first, and is then the last
+            // question.
+            if self.queue.next().is_none() {
+                self.tries_again = Some(row);
+            }
+            return Vec::new();
+        }
+        if self.asks_nobody {
             return Vec::new();
         }
         let asked = self.rows.iter().rev().find_map(|row| match &row.what {
@@ -1010,11 +1289,15 @@ impl Rules {
         match &mut self.running {
             Some(Running::Turn(live)) if meant(&live.row) && live.step != Step::Stopping => {
                 live.step = Step::Stopping;
+                let closes = self.closing != Closing::Open;
+                live.closed_as = closes.then_some(self.closes_as);
                 // Nobody waits for an answer now.
                 self.asked.clear();
                 self.proposed.clear();
+                self.asked_files = Arc::default();
                 vec![Effect::CancelTurn {
                     turn: live.turn.clone(),
+                    by_the_person: named.is_some(),
                 }]
             }
             Some(Running::Command(command)) if meant(&command.row) && !command.stopping => {
@@ -1035,8 +1318,39 @@ impl Rules {
         // What it stays, should the turn end first.
         if let Some(live) = self.live(&asked.turn) {
             live.consented(&asked.call, |_| Consent::Unanswered);
+        } else if self.for_an_agent(&asked.turn, &asked.call).is_none() {
+            self.asked_for_an_agent(&asked);
         }
         self.asked.push(asked);
+    }
+
+    /// Notes a question for an agent with the turn it works for, if that one
+    /// still runs. One that is over is saved, and stays as it is.
+    fn asked_for_an_agent(&mut self, asked: &AskedCall) {
+        let (Some(agent), Some(begun_by)) = (&asked.agent, &asked.begun_by) else {
+            return;
+        };
+        let Some(live) = self.live(begun_by) else {
+            return;
+        };
+        let (name, arguments) = (asked.tool.as_str(), (*asked.arguments).clone());
+        // What it stays until the person has answered.
+        let mut tool = Tool::new(&*asked.call, name, arguments, Consent::Unanswered);
+        tool.at = live.text.len();
+        let call = AgentCall::new(agent, asked.turn.clone(), tool);
+        live.for_agents.push(call);
+    }
+
+    /// The call of an agent's turn that works for the one that runs, if the
+    /// person was asked about it.
+    fn for_an_agent(&mut self, turn: &TurnId, call: &str) -> Option<&mut Tool> {
+        let Some(Running::Turn(live)) = &mut self.running else {
+            return None;
+        };
+        live.for_agents
+            .iter_mut()
+            .find(|asked| asked.turn == *turn && asked.tool.call == call)
+            .map(|asked| &mut asked.tool)
     }
 
     fn call_answered(&mut self, ticket: u64, answer: Answers, words: Option<String>) -> Effect {
@@ -1044,12 +1358,15 @@ impl Rules {
             return Effect::NotOpen;
         };
         let asked = self.asked.remove(at);
+        let said = match answer {
+            Answers::Yes => Consent::Allowed,
+            Answers::Always => Consent::AlwaysAllowed,
+            Answers::No => Consent::Declined,
+        };
         if let Some(live) = self.live(&asked.turn) {
-            live.consented(&asked.call, |_| match answer {
-                Answers::Yes => Consent::Allowed,
-                Answers::Always => Consent::AlwaysAllowed,
-                Answers::No => Consent::Declined,
-            });
+            live.consented(&asked.call, |_| said);
+        } else if let Some(tool) = self.for_an_agent(&asked.turn, &asked.call) {
+            tool.consent = said;
         }
         Effect::AnswerCall {
             ticket,
@@ -1065,6 +1382,9 @@ impl Rules {
             return Vec::new();
         };
         self.settling.push(turn.clone());
+        if outcome.ending == Ending::Stopped {
+            self.queue.stopped();
+        }
         self.queue.answered(outcome.ending == Ending::Failed);
         let (row, answer) = live.ended(outcome);
         self.push(Row::named(row.clone(), What::Answer(Arc::new(answer))));
@@ -1090,9 +1410,19 @@ impl Rules {
             .collect()
     }
 
-    /// Sends the next message that waits, if nothing runs and it may go.
+    /// Makes the other try that waits, or sends the next message that does,
+    /// if nothing runs and it may go.
     fn go_on(&mut self, at: EventTime) -> Vec<Effect> {
-        if self.is_busy() || self.asks_nobody || self.closing != Closing::Open {
+        if !self.queue.is_paused() && !self.choosing {
+            // With no model to ask it comes to nothing.
+            if let Some(row) = self.tries_again.take() {
+                let again = self.retried(row, at);
+                if !again.is_empty() {
+                    return again;
+                }
+            }
+        }
+        if self.is_busy() || !self.may_begin(self.queue.next()) || self.closing != Closing::Open {
             return Vec::new();
         }
         let next = self.queue.pop();
@@ -1101,19 +1431,22 @@ impl Rules {
 
     fn send_waiting(&mut self, next: Option<Waiting<RowId>>, at: EventTime) -> Vec<Effect> {
         next.map_or_else(Vec::new, |next| {
-            let said = Question::new(next.text).with_images(next.images);
-            self.send(next.id, said, at)
+            if next.errand {
+                return self.begin_errand(next.id, next.text, at);
+            }
+            self.send(next.id.clone(), next.into(), at)
         })
     }
 
     fn cleared(&mut self) -> Vec<Effect> {
-        let at_rest = !self.is_busy() && self.queue.is_empty() && self.closing == Closing::Open;
-        if !at_rest {
+        let at_rest = !self.is_busy() && self.queue.is_empty();
+        if !(at_rest || self.is_on_an_errand()) || self.closing != Closing::Open {
             return vec![Effect::NotCleared];
         }
         // What is not saved yet still is to be: the store keeps what was said
         // before.
         self.rows = Arc::default();
+        self.tries_again = None;
         vec![Effect::Clear]
     }
 
@@ -1125,7 +1458,7 @@ impl Rules {
             NotBack::Closing
         } else if self.going_back != GoingBack::No {
             NotBack::GoingBack
-        } else if self.running.is_some() {
+        } else if self.running.is_some() || self.tries_again.is_some() {
             NotBack::Busy
         } else if !self.queue.is_empty() {
             NotBack::Waiting
@@ -1165,6 +1498,7 @@ impl Rules {
         self.going_back = GoingBack::No;
         if goes_on_elsewhere && self.closing == Closing::Open {
             self.closing = Closing::Asked;
+            self.closes_as = Ending::Left;
         }
         match noted {
             Some((row, note)) => {
@@ -1185,13 +1519,12 @@ impl Rules {
         Some(Effect::Close)
     }
 
-    /// Puts what the model hears of memory before the last question.
-    fn told_of_memory(&mut self, changes: Option<Arc<str>>) {
-        let Some(changes) = changes else { return };
+    /// Puts what the model hears with the last question before it.
+    fn told(&mut self, what: What) {
         let mut rows = self.rows.to_vec();
         let question = |row: &Row| matches!(row.what, What::Question(_));
         let at = rows.iter().rposition(question).unwrap_or(rows.len());
-        rows.insert(at, Row::new(What::MemoryChanged(changes)));
+        rows.insert(at, Row::new(what));
         self.rows = Arc::from(rows);
     }
 

@@ -16,6 +16,22 @@ pub enum SlashAction<'a> {
     Clear,
     /// `/history` — list recent messages.
     History,
+    /// `/back` — go back to before an earlier message.
+    Back,
+    /// `/sessions` — change to another chat. Carries what follows the
+    /// command: nothing, or the chat's name.
+    Sessions(&'a str),
+    /// `/new` — change to a new chat.
+    New,
+    /// `/plan` — a plan before any change, or no longer. Carries the message
+    /// to send with it, if there is one.
+    Plan(&'a str),
+    /// `/go` — yes to a plan that the model wrote as its answer. Carries
+    /// what follows the command: nothing, or `ask`.
+    Go(&'a str),
+    /// `/paste` — send the picture on the clipboard with the next message.
+    /// Carries what follows the command: nothing, or `none`.
+    Paste(&'a str),
     /// `/retry` — resend the previous user message.
     Retry,
     /// `/settings`, `/config` or `/options` — show or change settings.
@@ -74,6 +90,14 @@ pub fn parse(input: &str) -> SlashAction<'_> {
         "/history" if rest.is_empty() => SlashAction::History,
         "/retry" if rest.is_empty() => SlashAction::Retry,
         "/receipt" if rest.is_empty() => SlashAction::Receipt,
+        "/sessions" => SlashAction::Sessions(rest),
+        "/plan" => SlashAction::Plan(rest),
+        "/go" => SlashAction::Go(rest),
+        "/paste" => SlashAction::Paste(rest),
+        "/new" if rest.is_empty() => SlashAction::New,
+        "/new" => SlashAction::TakesNothing(NEW_USAGE),
+        "/back" if rest.is_empty() => SlashAction::Back,
+        "/back" => SlashAction::TakesNothing(BACK_USAGE),
         "/clear" => SlashAction::TakesNothing(CLEAR_USAGE),
         "/history" => SlashAction::TakesNothing(HISTORY_USAGE),
         "/retry" => SlashAction::TakesNothing(RETRY_USAGE),
@@ -105,6 +129,21 @@ pub const CLEAR_USAGE: &str = "/clear clears the conversation history. It takes 
 /// What `/history` is told when it is given anything.
 pub const HISTORY_USAGE: &str =
     "/history lists every message in this session. It takes nothing after it.";
+
+/// What `/back` is told when it is given anything.
+pub const BACK_USAGE: &str = "/back lists your messages, to go back to before one of them. It \
+     takes nothing after it.";
+
+/// What `/new` is told when it is given anything.
+pub const NEW_USAGE: &str = "/new starts another chat. It takes nothing after it, and none was \
+     started.";
+
+/// What `/go` is told when it is given anything else.
+pub const GO_USAGE: &str = "/go says yes to the plan, and /go ask has each change asked about.";
+
+/// What `/paste` is told when it is given anything else.
+pub const PASTE_USAGE: &str = "/paste takes the picture on the clipboard, and /paste none takes \
+     them all out again.";
 
 /// What `/retry` is told when it is given anything.
 pub const RETRY_USAGE: &str = "/retry sends your previous message again. It takes nothing after \
@@ -147,6 +186,17 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      /clear            clear the conversation history\n  \
      /history          list messages in the current session\n  \
      /retry            resend the previous user message\n  \
+     /back             go back to before one of your messages: the conversation,\n  \
+     \x20                 the files that were changed since, or both\n  \
+     /plan             have the model show a plan before it changes anything,\n  \
+     \x20                 or no longer. /plan MESSAGE sends the message with it\n  \
+     /go               yes to a plan it wrote as its answer. /go ask has each\n  \
+     \x20                 change asked about\n  \
+     /paste            send the picture on the clipboard with your next\n  \
+     \x20                 message. /paste none leaves it out again\n  \
+     /sessions         change to another chat, or see which there are\n  \
+     /sessions NAME    change to that one\n  \
+     /new              start another chat\n  \
      /settings         show the settings and change one\n  \
      /settings NAME VALUE [--session]\n  \
      \x20                 change one and save it, or keep it to this session.\n  \
@@ -179,8 +229,9 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      Tab               complete a command. At a question about a call: say\n  \
      \x20                 no, and what to do instead\n  \
      Alt+Enter, Ctrl+J start a new line in the message\n  \
-     Ctrl+Z            put back the path of a picture that was dropped on\n  \
-     \x20                 the window, so that it is only text\n  \
+     Ctrl+V            send the picture on the clipboard with your message\n  \
+     Ctrl+Z            take that picture out, or put back the path of one\n  \
+     \x20                 that was dropped on the window\n  \
      Ctrl+C            stop the answer in progress\n  \
      Ctrl+O            open the whole output of a command, or all of\n  \
      \x20                 what a question is about, and close it\n  \
@@ -194,6 +245,12 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/clear", "clear the conversation history"),
     ("/history", "list messages in the current session"),
     ("/retry", "resend the previous message"),
+    ("/back", "go back to before an earlier message"),
+    ("/plan", "see a plan before anything is changed"),
+    ("/go", "go ahead with the plan"),
+    ("/paste", "send the picture on the clipboard"),
+    ("/sessions", "change to another chat"),
+    ("/new", "start another chat"),
     ("/settings", "show the settings and change one"),
     ("/model", "move this session to another model"),
     ("/receipt", "show what the last turn took"),
@@ -210,14 +267,15 @@ pub const COMMANDS: &[(&str, &str)] = &[
 ///
 /// Only a line that is a single word starting with `/` is a command being
 /// typed. A message that mentions a path, such as `open /tmp/x`, and a
-/// command already followed by a space get no suggestions.
+/// command already followed by a space get no suggestions. Letters fit in
+/// either case, as in the names of skills.
 pub fn completions(typed: &str) -> Vec<(&'static str, &'static str)> {
     if !typed.starts_with('/') || typed.contains(char::is_whitespace) {
         return Vec::new();
     }
     COMMANDS
         .iter()
-        .filter(|(name, _)| name.starts_with(typed))
+        .filter(|(name, _)| name.starts_with(&typed.to_lowercase()))
         .copied()
         .collect()
 }
@@ -239,6 +297,7 @@ mod tests {
         assert_eq!(parse("/?"), SlashAction::Help);
         assert_eq!(parse("/clear"), SlashAction::Clear);
         assert_eq!(parse("/history"), SlashAction::History);
+        assert_eq!(parse("/back"), SlashAction::Back);
         assert_eq!(parse("/retry"), SlashAction::Retry);
         assert_eq!(parse("/login"), SlashAction::Login);
         assert_eq!(parse("/logout"), SlashAction::Logout);
@@ -277,6 +336,7 @@ mod tests {
             ("/history", SlashAction::History, HISTORY_USAGE),
             ("/retry", SlashAction::Retry, RETRY_USAGE),
             ("/receipt", SlashAction::Receipt, RECEIPT_USAGE),
+            ("/new", SlashAction::New, NEW_USAGE),
             ("/exit", SlashAction::Exit, EXIT_USAGE),
             ("/quit", SlashAction::Exit, EXIT_USAGE),
             ("/q", SlashAction::Exit, EXIT_USAGE),

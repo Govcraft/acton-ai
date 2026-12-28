@@ -334,6 +334,7 @@ impl ActonAIConfig {
                     location: facts.location,
                     context_window: None,
                     reasoning_efforts: facts.reasoning_efforts,
+                    thinking: None,
                     uses_chatgpt_plan: facts.chatgpt_plan,
                     name,
                 }

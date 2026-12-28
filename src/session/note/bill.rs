@@ -92,8 +92,8 @@ impl TokenCap {
 #[non_exhaustive]
 pub enum Cost {
     /// Nothing is said about dollars: the model runs on this machine, on
-    /// a plan or in the application, or another provider may have answered
-    /// in its place.
+    /// a plan or in the application. So it is where another provider may have
+    /// answered in its place and the turn has no record that tells.
     #[default]
     NotShown,
     /// The answer came from a service the setup gives no price for, so

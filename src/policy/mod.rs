@@ -147,7 +147,10 @@ impl ToolPolicy {
     /// Installs the async approval hook.
     ///
     /// The hook runs only for calls the rules already admitted, so it is never
-    /// asked about something a denylist has settled.
+    /// asked about something a denylist has settled. Nor is it asked about a
+    /// call whose arguments alone show that it cannot work: the model gets
+    /// the tool's answer to that at once. See
+    /// [`DenialReason::CannotWork`].
     #[must_use]
     pub fn on_approval<H>(mut self, hook: H) -> Self
     where
@@ -390,6 +393,8 @@ pub(crate) enum GateOutcome {
 #[must_use]
 pub(crate) fn denial_feedback(reason: &DenialReason) -> String {
     match reason {
+        // As if it had run and failed: the text says how to do better.
+        DenialReason::CannotWork { why } => format!("Error: {why}"),
         // The guard's verdict does not change for the rest of the session,
         // so the model is told that plainly rather than left to probe.
         DenialReason::AuditDegraded { .. } | DenialReason::AuditUnreachable { .. } => format!(
@@ -441,6 +446,7 @@ mod tests {
             conversation: None,
             agent: None,
             delegated_by: None,
+            begun_by: None,
         }
     }
 

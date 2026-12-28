@@ -16,6 +16,9 @@
 //! [end of note note_01h455vb4pex5vsknk084sn02q]
 //! ```
 //!
+//! The one note that does ask for something, that the user wants a plan
+//! first, opens with other words: they are for the next message.
+//!
 //! The identifier is new and random, so nothing the note holds can contain
 //! its closing line, and a block is a note only when both lines are there.
 //! An opening line with no closing line of the same identifier is ordinary
@@ -36,15 +39,24 @@ use std::fmt;
 
 use mti::prelude::*;
 
-use super::project_memory::changes_noted;
+mod broke_off;
+
+pub use broke_off::BrokeOff;
+
+use super::project_memory::{changes_noted, MemoryChanges};
 use crate::messages::{Message, MessageRole};
 use crate::shell::RanCommand;
+use crate::skills::{skills_noted, SkillsTold};
 
 /// What an opening line says after its identifier. It is for the model. A
 /// note is known by its identifier and its closing line alone, so a saved
 /// note stays a note when this is reworded.
 pub const NOTE_SAYS: &str =
     "This tells you what happened outside the conversation. It asks nothing of you.";
+
+/// What the opening line of a note says that is about how to go about the next
+/// message. [`NOTE_SAYS`] would contradict it.
+pub(crate) const FOR_THE_NEXT: &str = "This is how the user wants the next message handled.";
 
 /// The most a note holds, in bytes, however large the window. Nothing cuts
 /// a user message later, so a note is cut when it is made.
@@ -106,6 +118,11 @@ pub(crate) fn wrap(text: &str) -> String {
 /// `text` as a note, cut to `cap` bytes: see [`cap_for`]. The closing line
 /// is written after the cut.
 pub(crate) fn wrap_within(text: &str, cap: usize) -> String {
+    wrap_saying(NOTE_SAYS, text, cap)
+}
+
+/// The same, with `says` in its opening line.
+pub(crate) fn wrap_saying(says: &str, text: &str, cap: usize) -> String {
     let id = NoteId::new();
     let text = text.trim();
     let body = if text.len() <= cap {
@@ -117,7 +134,22 @@ pub(crate) fn wrap_within(text: &str, cap: usize) -> String {
         }
         Cow::Owned(format!("{}\n{NOTE_CUT}", &text[..end]))
     };
-    format!("{OPENS}{id}] {NOTE_SAYS}\n{body}\n{CLOSES}{id}]")
+    format!("{OPENS}{id}] {says}\n{body}\n{CLOSES}{id}]")
+}
+
+/// `text` with a mark before every line that would begin a note, so that
+/// nothing in it is read as one.
+pub(crate) fn none_begun_in(text: &str) -> Cow<'_, str> {
+    if !has_notes(text) {
+        return Cow::Borrowed(text);
+    }
+    let line = |line| if opened(line).is_some() { "> " } else { "" };
+    Cow::Owned(
+        text.split('\n')
+            .map(|own| format!("{}{own}", line(own)))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
 /// One note found in a text.
@@ -237,7 +269,14 @@ pub enum Noted {
     Command(RanCommand),
     /// What changed in the project's memory outside this conversation, as
     /// the model was told it. The person did not say it.
-    MemoryChanged(String),
+    MemoryChanged(MemoryChanges),
+    /// Which skills changed while the chat was open, as the model was told
+    /// it. The person did not say it.
+    SkillsChanged(SkillsTold),
+    /// That the answer before it did not finish, and why. What was written
+    /// of it by then is the assistant message ahead of the note. The person
+    /// saw how the answer ended, so there is nothing more to show.
+    BrokeOff(BrokeOff),
     /// Anything else given to
     /// [`Conversation::note`](crate::conversation::Conversation::note),
     /// whole.
@@ -249,8 +288,14 @@ impl Noted {
         if let Some(ran) = RanCommand::read(body) {
             return Self::Command(ran);
         }
+        if let Some(cause) = BrokeOff::read(body) {
+            return Self::BrokeOff(cause);
+        }
+        if let Some(changes) = skills_noted(body) {
+            return Self::SkillsChanged(SkillsTold::read(changes));
+        }
         match changes_noted(body) {
-            Some(changes) => Self::MemoryChanged(changes.to_string()),
+            Some(changes) => Self::MemoryChanged(MemoryChanges::read(changes)),
             None => Self::Other(body.to_string()),
         }
     }
@@ -280,7 +325,7 @@ pub struct UserMessage {
 ///     for noted in &said.notes {
 ///         match noted {
 ///             Noted::Command(ran) => window.command(&ran.command, &ran.printed, &ran.ending),
-///             Noted::MemoryChanged(changes) => window.aside(changes),
+///             Noted::MemoryChanged(changes) => window.aside(&changes.text),
 ///             _ => {}
 ///         }
 ///     }

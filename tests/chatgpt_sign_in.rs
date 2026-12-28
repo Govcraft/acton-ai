@@ -1059,3 +1059,131 @@ async fn a_host_that_asks_is_still_told_what_no_sandbox_means_for_a_sign_in() {
     }
     rig.stop().await;
 }
+
+/// A person can paste a token into what they write with a no, and a command
+/// of theirs can print one. The tokens
+/// of someone who signs in after the start are looked for, and so are the
+/// ones that replace them.
+#[tokio::test]
+async fn a_token_in_a_no_or_a_command_is_taken_out_whenever_the_sign_in_came() {
+    use acton_ai::approval::desk::{Answer, Answered, Approvals, Question};
+    use acton_ai::config::tool::{ProposalAnswer, ProposalAnswered, ProposeSetting, SettingsTool};
+    use acton_ai::policy::{ApprovalDecision, ToolInvocation};
+    use acton_ai::session::{self, chat::Submit, sessions::OpenSession, sessions::Sessions};
+    use acton_ai::shell::ShellOptions;
+    use acton_ai::tools::ToolExecutorTrait;
+    use acton_ai::types::{CorrelationId, ProposalId, TurnId};
+    use serde_json::json;
+    use tokio::sync::mpsc;
+
+    /// Hands each question and each proposed setting to the test.
+    #[acton_actor]
+    struct Asked {
+        calls: Option<mpsc::UnboundedSender<(u64, OutboundEnvelope)>>,
+        settings: Option<mpsc::UnboundedSender<ProposalId>>,
+    }
+
+    acton_ai::tools::sandbox::process::runner::run_if_sandbox_child();
+    let rig = Rig::start().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let approvals = Approvals::as_configured();
+    let defaults = acton_ai::safe_defaults::SafeDefaults::new(workspace.path());
+    let app =
+        ChatGptApp::new(APP_NAME, rig.dir.path()).with_endpoints(Endpoints::stand_in(&rig.base));
+    let config = "default_provider = \"near\"\n[providers.near]\n\
+                  type = \"openai-compatible\"\nmodel = \"small\"\n\
+                  base_url = \"http://127.0.0.1:9/v1\"\n";
+    let config = toml::from_str(config).unwrap();
+    let ai = acton_ai::prelude::ActonAI::builder()
+        .app_name("acton-ai-tests")
+        .with_safe_defaults(config, defaults.ask_through(&approvals))
+        .unwrap()
+        .provider_named("plan", rig.config())
+        .chatgpt(app)
+        .launch()
+        .await
+        .expect("it launches with nobody signed in");
+
+    let (calls, mut asked) = mpsc::unbounded_channel();
+    let (settings, mut proposed) = mpsc::unbounded_channel();
+    let mut person = ai.runtime().clone().new_actor::<Asked>();
+    person.model.calls = Some(calls);
+    person.model.settings = Some(settings);
+    person.mutate_on_sync::<Question>(|actor, ctx| {
+        let question = (ctx.message().ticket, ctx.reply_envelope());
+        actor.model.calls.as_ref().unwrap().send(question).unwrap();
+    });
+    person.mutate_on_sync::<ProposeSetting>(|actor, ctx| {
+        let id = ctx.message().id.clone();
+        actor.model.settings.as_ref().unwrap().send(id).unwrap();
+    });
+    let person = person.start().await;
+    approvals.staff(&person).await;
+    let tool = SettingsTool::for_runtime(&ai).asker(person.clone());
+    let tool = tool.start().await;
+
+    // Everything was started before anyone signed in.
+    let chatgpt = ai.chatgpt().unwrap().clone();
+    complete(chatgpt.begin_sign_in().await.unwrap())
+        .await
+        .expect("the sign-in succeeds");
+    let first = current(&chatgpt).await.unwrap();
+    let renewed = chatgpt
+        .access_tokens()
+        .replace(&AccessToken::new(first.clone()))
+        .await
+        .unwrap()
+        .expose()
+        .to_owned();
+    assert_ne!(first, renewed);
+    let words = format!("not with {renewed}, please");
+
+    let arguments = json!({ "command": "make" });
+    let ids = (CorrelationId::new(), TurnId::new());
+    let call = ToolInvocation::new("bash", arguments, "call_1", ids.0, ids.1);
+    let mut call = Box::pin(approvals.decide(call));
+    let (ticket, desk) = tokio::select! {
+        decision = &mut call => panic!("nobody was asked: {decision:?}"),
+        question = asked.recv() => question.unwrap(),
+    };
+    desk.send(Answered::new(ticket, Answer::No).saying(words.as_str()))
+        .await;
+    let decision = call.await;
+    let cleaned = "not with [redacted], please";
+    let words_kept = Some(cleaned.to_string());
+    assert_eq!(decision, ApprovalDecision::Declined { words: words_kept });
+
+    let mut proposal = tool.executor().execute(json!({"propose": {
+        "setting": "temperature", "value": "0.2", "reason": "steadier"
+    }}));
+    let id = tokio::select! {
+        answer = &mut proposal => panic!("nobody was asked: {answer:?}"),
+        id = proposed.recv() => id.unwrap(),
+    };
+    let mut no = ProposalAnswered::new(id, ProposalAnswer::Declined);
+    no.words = Some(words);
+    tool.proposals().send(no).await;
+    let answer = proposal.await;
+    let answer = answer.unwrap().to_string();
+    assert!(answer.contains(cleaned), "{answer}");
+
+    // Nor does the model read one that the person's own command printed.
+    let conversation = ai.conversation().build().await;
+    let session = OpenSession::new(&ai, &conversation).with_commands(ShellOptions::new());
+    let sessions = Sessions::start(&ai).await;
+    let session = session.ask(&sessions).await.unwrap();
+    let run = Submit::new(session::row::Question::new(format!("!echo {renewed}")));
+    session.running().await.unwrap().send(run).await;
+    let mut view = session.watch();
+    let over = view.wait_for(|view| view.command.is_none() && !view.rows.is_empty());
+    let over = tokio::time::timeout(Duration::from_secs(30), over).await;
+    drop(over.expect("it ends").unwrap());
+    let history = conversation.history();
+    let told = history[0].text();
+    assert!(told.contains("$ echo [redacted]"), "{told}");
+    assert!(!told.contains(&renewed), "{told}");
+
+    tool.stop().await;
+    ai.shutdown().await.unwrap();
+    rig.stop().await;
+}

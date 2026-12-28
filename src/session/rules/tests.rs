@@ -249,7 +249,10 @@ fn a_stop_reaches_only_the_turn_it_names() {
     let other = RowId::new();
     assert_eq!(rules.apply(Event::StopRequested { row: other }), []);
     let stop = Event::StopRequested { row };
-    let cancel = Effect::CancelTurn { turn: turn.clone() };
+    let cancel = Effect::CancelTurn {
+        turn: turn.clone(),
+        by_the_person: true,
+    };
     assert_eq!(rules.apply(stop.clone()), [cancel]);
     assert_eq!(rules.apply(stop), []);
 
@@ -328,6 +331,33 @@ fn nothing_is_sent_for_nothing() {
 }
 
 #[test]
+fn what_is_sent_after_a_failure_is_not_held_while_the_turn_is_saved() {
+    let mut rules = Rules::default();
+    let (_, effects) = submit(&mut rules, "one");
+    let (turn, ..) = asked(&effects);
+    let effects = end(&mut rules, &turn, Outcome::failed("no such host"));
+    let [Effect::Save { row: saving }] = &effects[..] else {
+        panic!("expected a save, got {effects:?}");
+    };
+
+    // The failure is on the screen, and the store has not answered yet.
+    let row = RowId::new();
+    let sent = Event::ErrandSent {
+        row: row.clone(),
+        text: "/login".into(),
+        at: at(1),
+    };
+    assert_eq!(rules.apply(sent), []);
+    assert!(!rules.holds_what_waits());
+
+    let text = "/login".into();
+    assert_eq!(
+        saved(&mut rules, saving.clone()),
+        [Effect::BeginErrand { row, text }]
+    );
+}
+
+#[test]
 fn an_image_that_no_model_takes_is_refused_before_it_is_a_question() {
     let mut rules = Rules::default();
     let row = RowId::new();
@@ -359,6 +389,116 @@ fn an_unanswered_question_is_tried_where_it_stands() {
     assert_eq!((text, again), ("one", true));
     assert_eq!(rules.view().rows.len(), 2);
     assert_eq!(rules.view().retry(), None);
+}
+
+/// A chat whose one question ended this way, and what the store is at.
+fn while_saving(outcome: Outcome) -> (Rules, RowId) {
+    let mut rules = Rules::default();
+    let (turn, ..) = asked(&submit(&mut rules, "one").1);
+    let row = to_save(&end(&mut rules, &turn, outcome));
+    (rules, row)
+}
+
+fn try_again() -> Event {
+    Event::Retried {
+        row: RowId::new(),
+        at: at(9),
+    }
+}
+
+#[test]
+fn another_try_waits_for_the_store() {
+    type Save = fn(&mut Rules, RowId) -> Vec<Effect>;
+    for over in [saved as Save, not_saved] {
+        let (mut rules, row) = while_saving(Outcome::failed("no server"));
+        assert_eq!(rules.view().retry(), Some(Retry::TryAgain));
+        assert_eq!(rules.apply(try_again()), []);
+        // What is sent after it stays behind it, and nobody goes back in
+        // between.
+        submit(&mut rules, "two");
+        assert_eq!(
+            rules.apply(Event::GoBackRequested),
+            [Effect::NotBack(NotBack::Busy)]
+        );
+
+        let (turn, said, again) = {
+            let effects = over(&mut rules, row);
+            let (turn, said, again) = asked(&effects);
+            (turn, said.to_string(), again)
+        };
+
+        assert_eq!((said.as_str(), again), ("one", true));
+        assert_eq!(waiting(&rules), ["two"]);
+        // It is made once: the next to go is what was sent after it.
+        let mut next = end(&mut rules, &turn, Outcome::answered("1"));
+        while let [Effect::Save { row }] = &*next {
+            let row = row.clone();
+            next = saved(&mut rules, row);
+        }
+        assert_eq!(asked(&next).1, "two");
+    }
+}
+
+#[test]
+fn another_try_waits_for_the_store_and_for_a_choice() {
+    let chosen = |holds| Event::Chosen { holds, at: at(11) };
+    for holds in [false, true] {
+        // The store is done first, and then the choice.
+        let (mut rules, row) = while_saving(Outcome::failed("no server"));
+        rules.apply(try_again());
+        rules.apply(Event::Choosing);
+        assert_eq!(saved(&mut rules, row), []);
+        assert_eq!(rules.apply(chosen(holds)).is_empty(), holds);
+
+        // And the other way around.
+        let (mut rules, row) = while_saving(Outcome::failed("no server"));
+        rules.apply(try_again());
+        rules.apply(Event::Choosing);
+        assert_eq!(rules.apply(chosen(holds)), []);
+        assert_eq!(saved(&mut rules, row).is_empty(), holds);
+    }
+}
+
+#[test]
+fn another_try_that_waits_stays_through_a_pause() {
+    let (mut rules, row) = while_saving(Outcome::failed("no server"));
+    rules.apply(try_again());
+    rules.apply(Event::Paused);
+    assert_eq!(saved(&mut rules, row), []);
+
+    let effects = rules.apply(Event::Resumed { at: at(12) });
+
+    assert_eq!(asked(&effects).1, "one");
+}
+
+#[test]
+fn another_try_does_not_wait_for_a_model_to_be_picked() {
+    let (mut rules, row) = while_saving(Outcome::failed("no server"));
+    let may_ask = |may_ask| Event::MayAsk { may_ask, at: at(9) };
+    rules.apply(may_ask(false));
+    rules.apply(try_again());
+
+    assert_eq!(saved(&mut rules, row), []);
+
+    // Nothing is about to begin, now or once there is a model.
+    assert_eq!(rules.apply(may_ask(true)), []);
+    assert_eq!(rules.apply(Event::GoBackRequested), [Effect::GoBack]);
+}
+
+#[test]
+fn a_held_message_sent_while_the_store_is_at_work_goes_after_it() {
+    let mut rules = Rules::default();
+    let (turn, ..) = asked(&submit(&mut rules, "one").1);
+    submit(&mut rules, "two");
+    submit(&mut rules, "three");
+    let row = to_save(&end(&mut rules, &turn, Outcome::failed("no server")));
+    assert!(rules.view().queue.is_held());
+
+    assert_eq!(rules.apply(Event::NextSent { at: at(9) }), []);
+    assert!(!rules.view().queue.is_held());
+
+    assert_eq!(asked(&saved(&mut rules, row)).1, "two");
+    assert_eq!(waiting(&rules), ["three"]);
 }
 
 #[test]
@@ -422,14 +562,180 @@ fn what_waits_stays_while_another_model_takes_over() {
     rules.apply(Event::Paused);
     assert_eq!(submit(&mut rules, "one").1, []);
     let carried = rules.view().queue.carried();
-    assert_eq!(rules.apply(Event::HandedOver), []);
-    assert!(rules.view().queue.is_handed_over());
 
     let mut next = Rules::default().unstored().queueing(carried);
     assert_eq!(submit(&mut next, "two").1, []);
 
     let effects = next.apply(Event::Resumed { at: at(5) });
     assert_eq!(asked(&effects).1, "one");
+}
+
+#[test]
+fn what_was_meant_for_another_model_stays_until_it_is_sent() {
+    let mut rules = Rules::default().unstored();
+    let (turn, ..) = asked(&submit(&mut rules, "one").1);
+    // The person picks a model while the answer is written.
+    rules.apply(Event::Paused);
+    submit(&mut rules, "two");
+    submit(&mut rules, "three");
+    rules.apply(Event::Held);
+    assert_eq!(rules.apply(Event::Resumed { at: at(5) }), []);
+    assert_eq!(end(&mut rules, &turn, Outcome::answered("1")), []);
+    assert!(rules.view().queue.is_held());
+
+    // What is sent now goes, and lets nothing else go with it.
+    let (turn, ..) = asked(&submit(&mut rules, "now").1);
+    assert_eq!(end(&mut rules, &turn, Outcome::answered("0")), []);
+
+    // An errand waits with them, and one that is sent now begins.
+    let errand = |rules: &mut Rules, text: &str| {
+        let row = RowId::new();
+        let sent = Event::ErrandSent {
+            row: row.clone(),
+            text: text.into(),
+            at: at(6),
+        };
+        (row, rules.apply(sent))
+    };
+    let (row, effects) = errand(&mut rules, "/receipt");
+    assert!(matches!(&effects[..], [Effect::BeginErrand { .. }]));
+    assert_eq!(rules.apply(Event::ErrandOver { row, at: at(7) }), []);
+
+    let (turn, ..) = asked(&rules.apply(Event::NextSent { at: at(8) }));
+    let effects = end(&mut rules, &turn, Outcome::answered("2"));
+    assert_eq!(asked(&effects).1, "three");
+}
+
+#[test]
+fn no_other_try_goes_to_a_model_that_is_being_replaced() {
+    let mut rules = Rules::default().unstored();
+    let (turn, ..) = asked(&submit(&mut rules, "one").1);
+    end(&mut rules, &turn, Outcome::answered("1"));
+    let again = || Event::Retried {
+        row: RowId::new(),
+        at: at(5),
+    };
+    rules.apply(Event::Paused);
+    assert_eq!(rules.view().retry(), None);
+    assert_eq!(rules.apply(again()), []);
+
+    // Nothing waits, so nothing is held.
+    rules.apply(Event::Held);
+    assert!(!rules.view().queue.is_held());
+    rules.apply(Event::Resumed { at: at(6) });
+    assert!(rules.view().retry().is_some());
+    assert_eq!(asked(&rules.apply(again())).1, "one");
+}
+
+#[test]
+fn a_message_sent_after_a_failed_answer_goes_once_the_choice_is_made() {
+    // The answer fails, and the person moves to another model and asks it.
+    let failed = |rules: &mut Rules| {
+        let (turn, ..) = asked(&submit(rules, "one").1);
+        end(rules, &turn, Outcome::failed("no server"));
+    };
+    let mut rules = Rules::default().unstored();
+    failed(&mut rules);
+    rules.apply(Event::Choosing);
+    assert_eq!(submit(&mut rules, "two").1, []);
+    let holds = false;
+    let effects = rules.apply(Event::Chosen { holds, at: at(5) });
+    assert_eq!(asked(&effects).1, "two");
+
+    // The same when there was nobody to ask.
+    let mut rules = Rules::default().unstored();
+    failed(&mut rules);
+    let may = |may_ask| Event::MayAsk { may_ask, at: at(5) };
+    rules.apply(may(false));
+    assert_eq!(submit(&mut rules, "two").1, []);
+    assert_eq!(asked(&rules.apply(may(true))).1, "two");
+}
+
+#[test]
+fn what_is_sent_behind_a_refused_move_waits_with_what_is_held() {
+    let mut rules = Rules::default().unstored();
+    let (turn, ..) = asked(&submit(&mut rules, "one").1);
+    rules.apply(Event::Choosing);
+    submit(&mut rules, "two");
+    let holds = true;
+    assert_eq!(rules.apply(Event::Chosen { holds, at: at(5) }), []);
+    // The person may not have seen yet that the chat stays where it is.
+    assert_eq!(submit(&mut rules, "three").1, []);
+    assert_eq!(end(&mut rules, &turn, Outcome::answered("1")), []);
+    assert_eq!(waiting(&rules), ["two", "three"]);
+
+    let effects = rules.apply(Event::NextSent { at: at(6) });
+    let (turn, said, _) = asked(&effects);
+    assert_eq!(said, "two");
+    let effects = end(&mut rules, &turn, Outcome::answered("2"));
+    assert_eq!(asked(&effects).1, "three");
+}
+
+#[test]
+fn another_try_waits_for_a_choice_and_not_for_one_that_is_refused() {
+    let again = || Event::Retried {
+        row: RowId::new(),
+        at: at(5),
+    };
+    let chosen = |holds| Event::Chosen { holds, at: at(6) };
+    let mut rules = Rules::default().unstored();
+    let (turn, ..) = asked(&submit(&mut rules, "one").1);
+    end(&mut rules, &turn, Outcome::failed("no server"));
+
+    rules.apply(Event::Choosing);
+    assert_eq!(rules.apply(again()), []);
+    assert_eq!(rules.apply(chosen(true)), []);
+    // It is gone, also for the next choice.
+    rules.apply(Event::Choosing);
+    assert_eq!(rules.apply(chosen(false)), []);
+
+    // One that waits goes ahead of a message that was sent after it.
+    rules.apply(Event::Choosing);
+    assert_eq!(rules.apply(again()), []);
+    assert_eq!(submit(&mut rules, "two").1, []);
+    let effects = rules.apply(chosen(false));
+    let (turn, said, _) = asked(&effects);
+    assert_eq!(said, "one");
+    let effects = end(&mut rules, &turn, Outcome::answered("1"));
+    assert_eq!(asked(&effects).1, "two");
+}
+
+#[test]
+fn nothing_goes_to_a_model_while_a_choice_waits() {
+    let mut rules = Rules::default().unstored();
+    let (turn, ..) = asked(&submit(&mut rules, "one").1);
+    submit(&mut rules, "two");
+    rules.apply(Event::Choosing);
+    // Neither with the turn that runs nor after it, nor when the person asks
+    // for it.
+    assert_eq!(rules.hand_in(&turn), []);
+    assert_eq!(end(&mut rules, &turn, Outcome::answered("1")), []);
+    assert_eq!(rules.apply(Event::NextSent { at: at(4) }), []);
+    let row = RowId::new();
+    assert_eq!(rules.apply(Event::Retried { row, at: at(4) }), []);
+    assert_eq!(submit(&mut rules, "three").1, []);
+    assert_eq!(waiting(&rules), ["two", "three"]);
+
+    let chosen = |holds| Event::Chosen { holds, at: at(5) };
+    let effects = rules.apply(chosen(false));
+    let (turn, said, _) = asked(&effects);
+    assert_eq!(said, "two");
+
+    // The next choice is refused: what waits is the person's to send.
+    rules.apply(Event::Choosing);
+    assert_eq!(rules.apply(chosen(true)), []);
+    assert_eq!(rules.hand_in(&turn), []);
+    assert_eq!(end(&mut rules, &turn, Outcome::answered("2")), []);
+    assert!(rules.holds_what_waits());
+    let effects = rules.apply(Event::NextSent { at: at(6) });
+    let (turn, said, _) = asked(&effects);
+    assert_eq!(said, "three");
+    end(&mut rules, &turn, Outcome::answered("3"));
+
+    // With nothing waiting there is nothing to hold.
+    rules.apply(Event::Choosing);
+    assert_eq!(rules.apply(chosen(true)), []);
+    assert_eq!(asked(&submit(&mut rules, "four").1).1, "four");
 }
 
 #[test]
@@ -455,8 +761,16 @@ fn closing_stops_the_turn_saves_it_and_waits_for_its_tools() {
     let (turn, ..) = asked(&effects);
     submit(&mut rules, "two");
 
-    let cancel = Effect::CancelTurn { turn: turn.clone() };
-    assert_eq!(rules.apply(Event::CloseRequested), [cancel]);
+    let cancel = Effect::CancelTurn {
+        turn: turn.clone(),
+        by_the_person: false,
+    };
+    assert_eq!(
+        rules.apply(Event::CloseRequested {
+            turn_ends: Ending::Left
+        }),
+        [cancel]
+    );
     let (row, effects) = submit(&mut rules, "three");
     let because = Refusal::Closing;
     assert_eq!(effects, [Effect::Refused { row, because }]);
@@ -477,6 +791,28 @@ fn closing_stops_the_turn_saves_it_and_waits_for_its_tools() {
 }
 
 #[test]
+fn a_turn_that_closing_stops_ends_as_what_it_was_closed_for() {
+    for turn_ends in [Ending::Left, Ending::CutOff] {
+        let mut rules = Rules::default();
+        let (_, effects) = submit(&mut rules, "one");
+        let (turn, ..) = asked(&effects);
+        wrote(&mut rules, &turn, "Half an ans");
+        rules.apply(Event::CloseRequested { turn_ends });
+        // Whoever asks later does not change it.
+        let turn_ends_otherwise = Ending::Stopped;
+        rules.apply(Event::CloseRequested {
+            turn_ends: turn_ends_otherwise,
+        });
+        end(&mut rules, &turn, Outcome::stopped());
+
+        let What::Answer(answer) = &rules.view().rows[1].what.clone() else {
+            panic!("an answer");
+        };
+        assert_eq!((&*answer.text, answer.ending), ("Half an ans", turn_ends));
+    }
+}
+
+#[test]
 fn closing_tries_once_more_to_save_and_closes_all_the_same() {
     let mut rules = Rules::default();
     let (_, effects) = submit(&mut rules, "one");
@@ -484,7 +820,9 @@ fn closing_tries_once_more_to_save_and_closes_all_the_same() {
     let row = to_save(&end(&mut rules, &turn, Outcome::answered("1")));
     not_saved(&mut rules, row.clone());
 
-    let effects = rules.apply(Event::CloseRequested);
+    let effects = rules.apply(Event::CloseRequested {
+        turn_ends: Ending::Left,
+    });
 
     assert_eq!(to_save(&effects), row);
     assert_eq!(not_saved(&mut rules, row.clone()), [Effect::Close]);
@@ -530,7 +868,9 @@ fn a_chat_that_takes_too_long_to_close_closes_with_what_still_runs() {
     let mut rules = Rules::new(Arc::default());
     submit(&mut rules, "one");
     assert_eq!(rules.apply(Event::CloseOverdue), []);
-    rules.apply(Event::CloseRequested);
+    rules.apply(Event::CloseRequested {
+        turn_ends: Ending::Left,
+    });
 
     assert_eq!(rules.apply(Event::CloseOverdue), [Effect::Close]);
     assert_eq!(rules.apply(Event::CloseOverdue), []);
@@ -563,6 +903,8 @@ fn a_running_turn_takes_in_what_may_go_and_the_rest_goes_after_it() {
     let (_, effects) = submit(&mut rules, "one");
     let (turn, ..) = asked(&effects);
     wrote(&mut rules, &turn, "Looking.");
+    started(&mut rules, &turn, "one");
+    returned(&mut rules, &turn, "one");
     let (tabs, _) = submit(&mut rules, "use tabs");
     submit(&mut rules, "!ls");
     submit(&mut rules, "and spaces?");
@@ -574,9 +916,14 @@ fn a_running_turn_takes_in_what_may_go_and_the_rest_goes_after_it() {
     assert_eq!(rules.hand_in(&TurnId::new()), []);
     rules.apply(Event::WentIn {
         turn: turn.clone(),
-        rows: vec![tabs],
+        rows: vec![tabs.clone()],
     });
-    let added = [Added::new(Question::new("use tabs"), "Looking.".len())];
+    // The first call came before it. The second did not, although the model
+    // wrote nothing in between.
+    let added = Added::new(Question::new("use tabs"), "Looking.".len());
+    let added = [added.after_calls(1).named(tabs)];
+    started(&mut rules, &turn, "two");
+    returned(&mut rules, &turn, "two");
     assert_eq!(*rules.view().turn.expect("it runs").added, added);
 
     wrote(&mut rules, &turn, " Tabs it is.");
@@ -608,7 +955,69 @@ fn answers(rules: &mut Rules, ticket: u64, answer: Answers) -> Vec<Effect> {
 
 fn decided(rules: &mut Rules, turn: &TurnId, call: &str, by: DecidedBy) {
     let (turn, call) = (turn.clone(), call.to_string());
-    assert_eq!(rules.apply(Event::CallDecided { turn, call, by }), []);
+    let words = (by == DecidedBy::Declined).then(|| "not now".to_string());
+    let decided = Event::CallDecided {
+        turn,
+        call,
+        by,
+        words,
+    };
+    assert_eq!(rules.apply(decided), []);
+}
+
+#[test]
+fn an_answer_keeps_what_the_person_was_asked_for_its_agents() {
+    let mut rules = Rules::default().unstored();
+    let (turn, ..) = asked(&submit(&mut rules, "one").1);
+    let agents = TurnId::new();
+    let asks = |rules: &mut Rules, ticket: u64, call: &str, begun_by: &TurnId| {
+        let round = CorrelationId::new();
+        let call = ToolInvocation::new("bash", json!({}), call, round, agents.clone());
+        let mut asked = AskedCall::new(ticket, call);
+        asked.agent = Some("scout".to_string());
+        asked.begun_by = Some(begun_by.clone());
+        assert_eq!(rules.apply(Event::CallAsked(asked)), []);
+    };
+    for (ticket, call) in ["yes", "no", "nobody", "open"].into_iter().enumerate() {
+        asks(&mut rules, ticket as u64, call, &turn);
+    }
+    // One for a turn that is over is asked, and is no part of this one.
+    asks(&mut rules, 9, "late", &TurnId::new());
+    assert_eq!(rules.view().asked_calls.len(), 5);
+
+    answers(&mut rules, 0, Answers::Yes);
+    decided(&mut rules, &agents, "yes", DecidedBy::Person);
+    answers(&mut rules, 1, Answers::No);
+    decided(&mut rules, &agents, "no", DecidedBy::Declined);
+    decided(&mut rules, &agents, "nobody", DecidedBy::Unanswered);
+    // A call the rules let run was no question.
+    decided(&mut rules, &agents, "other", DecidedBy::ReadOnly);
+
+    let expected = [
+        ("yes", Consent::Allowed, None),
+        ("no", Consent::Declined, Some("not now".to_string())),
+        ("nobody", Consent::Unanswered, None),
+        ("open", Consent::Unanswered, None),
+    ];
+    let read = |calls: &[AgentCall]| {
+        let calls = calls.iter().map(|asked| {
+            assert_eq!((asked.agent.as_str(), &asked.turn), ("scout", &agents));
+            let words = match asked.tool.refused.clone() {
+                Some(Refused::Declined { words }) => words,
+                _ => None,
+            };
+            (asked.tool.call.clone(), asked.tool.consent, words)
+        });
+        calls.collect::<Vec<_>>()
+    };
+    let expected = expected.map(|(call, consent, words)| (call.to_string(), consent, words));
+    assert_eq!(
+        read(&rules.view().turn.expect("it runs").for_agents),
+        expected
+    );
+    end(&mut rules, &turn, Outcome::stopped());
+    assert_eq!(read(&last_answer(&rules).for_agents), expected);
+    assert!(last_answer(&rules).tools.is_empty());
 }
 
 #[test]
@@ -772,13 +1181,20 @@ fn a_chat_that_waits_with_a_message_or_closes_does_not_go_back() {
     let (turn, ..) = asked(&effects);
     let row = to_save(&end(&mut rules, &turn, Outcome::answered("First.")));
     rules.apply(Event::GoBackRequested);
-    let closing = rules.apply(Event::CloseRequested);
+    let closing = rules.apply(Event::CloseRequested {
+        turn_ends: Ending::Left,
+    });
     assert_eq!(closing, [Effect::NotBack(NotBack::Closing)]);
     assert_eq!(saved(&mut rules, row), [Effect::Close]);
 
     let mut rules = Rules::default();
     assert_eq!(rules.apply(Event::GoBackRequested), [Effect::GoBack]);
-    assert_eq!(rules.apply(Event::CloseRequested), []);
+    assert_eq!(
+        rules.apply(Event::CloseRequested {
+            turn_ends: Ending::Left
+        }),
+        []
+    );
     let over = |goes_on_elsewhere| Event::WentBack {
         noted: None,
         goes_on_elsewhere,

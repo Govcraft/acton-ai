@@ -18,8 +18,15 @@ pub(super) struct Drops {
     /// text. Some terminals paste each of several files on its own.
     unread: Vec<(usize, String)>,
     /// The mentions that took the place of one, oldest first, each with the
-    /// text it was put into.
-    made: Vec<(Put, String)>,
+    /// text it was put into and when.
+    made: Vec<(Put, String, Instant)>,
+}
+
+impl Drops {
+    /// When the last mention took the place of a paste.
+    pub(super) fn last(&self) -> Option<Instant> {
+        self.made.last().map(|(_, _, at)| *at)
+    }
 }
 
 impl Screen {
@@ -54,7 +61,7 @@ impl Screen {
             *later = *later - put.range.len() + put.text.len();
         }
         self.composer.put(&put);
-        self.drops.made.push((put, before));
+        self.drops.made.push((put, before, now));
         self.look_for_files(false);
         let goes = match read.mentions.len() {
             1 => "The picture goes along".to_string(),
@@ -79,15 +86,17 @@ impl Screen {
     }
 
     /// Puts back the text of the last picture that is still in the box.
-    pub(super) fn undo_drop(&mut self) {
-        while let Some((put, before)) = self.drops.made.pop() {
+    /// Returns whether there was one.
+    pub(super) fn undo_drop(&mut self) -> bool {
+        while let Some((put, before, _)) = self.drops.made.pop() {
             let undo = put.undo(&before, self.composer.text(), self.composer.cursor());
             if let Some(undo) = undo {
                 self.composer.put(&undo);
                 self.notice = None;
-                return;
+                return true;
             }
         }
+        false
     }
 }
 

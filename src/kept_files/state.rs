@@ -4,7 +4,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use super::folder::{turns_of, Folder, Found, Line};
+use super::chat::Touched;
+use super::folder::{turns_of, Folder, Found, LeftBy, Line};
 use super::{FileChange, FileNow, FileWas, KeptFilesError, TurnChanges};
 use crate::types::TurnId;
 
@@ -20,38 +21,101 @@ pub(super) struct Way {
     others: bool,
     /// Whether a command changed it after the model's last change.
     command: bool,
+    /// What it was on the way with nobody else's change in it. A going back
+    /// that writes one of these takes the file back to that place.
+    known: Vec<(Found, bool)>,
+    /// What the last going back found, when that was the chat's own work and
+    /// nothing came after. Another chat that shares these files may have
+    /// undone it.
+    undone: Option<(Found, bool)>,
+    /// What a going back found that is not said to be done.
+    found: Option<Found>,
 }
 
 impl Way {
-    const fn from(was: Found) -> Self {
+    fn from(was: Found) -> Self {
         Self {
+            known: vec![(was.clone(), false)],
             was,
             last: None,
             others: false,
             command: false,
+            undone: None,
+            found: None,
         }
     }
 
-    /// Takes the next line about the file.
+    /// Takes the next line about the file, which a tool wrote, or a command.
     fn next(&mut self, line: &Line) {
+        self.undone = None;
         match line {
-            Line::Changing { was, .. } => {
-                // It has to be as it was left. Where nobody knows how it was
-                // left, it has to be as it was at the start.
-                let known = self.last.as_ref().unwrap_or(&self.was);
-                self.others |= !known.same_as(was);
-                self.last = None;
-                if self.others {
-                    return;
-                }
-                self.command = false;
-            }
-            Line::Changed { now, .. } => self.last = Some(now.clone()),
-            Line::Touched { now, .. } => {
-                self.last = Some(now.clone());
-                self.command = true;
-            }
+            Line::Changing { was, .. } => self.is_about_to_change(was),
+            Line::Changed { now, .. } => self.is_now(now, self.command),
+            Line::Touched { now, .. } => self.is_now(now, true),
             Line::Began { .. } | Line::Ran { .. } => {}
+        }
+    }
+
+    fn is_about_to_change(&mut self, was: &Found) {
+        // It has to be as it was left. Where nobody knows how it was
+        // left, it has to be as it was at the start.
+        let known = self.last.as_ref().unwrap_or(&self.was);
+        self.others |= !known.same_as(was);
+        self.last = None;
+        if !self.others {
+            self.command = false;
+        }
+    }
+
+    fn is_now(&mut self, now: &Found, command: bool) {
+        self.last = Some(now.clone());
+        self.command = command;
+        if !self.others {
+            self.known.push((now.clone(), command));
+        }
+    }
+
+    /// Takes the next line about the file when a person went back. `far` says
+    /// that it was to before a turn that came before this way begins.
+    fn goes_back(&mut self, line: &Line, far: bool) {
+        match line {
+            Line::Changing { was, left_by, .. } => {
+                self.found = Some(was.clone());
+                self.undone = left_by.map(|by| (was.clone(), by == LeftBy::Command));
+                match &self.undone {
+                    Some(found) => {
+                        self.known.push(found.clone());
+                        self.last = None;
+                    }
+                    None => self.is_about_to_change(was),
+                }
+            }
+            Line::Changed { now, .. } => {
+                // What the chat put back itself is not somebody else's
+                // change, unless it was that before. What the file was before
+                // this way begins is nobody's change on it. But it may have
+                // failed, and then the file is as it was found.
+                let found = self.found.take();
+                if far && !found.is_some_and(|found| found.same_as(now)) {
+                    self.known.push((now.clone(), false));
+                }
+                let mut known = self.known.iter().rev();
+                let known = known.find(|(known, _)| known.same_as(now));
+                self.others = known.is_none();
+                self.command = known.is_some_and(|(_, command)| *command);
+                self.last = Some(now.clone());
+            }
+            _ => {}
+        }
+    }
+
+    /// Who left the file as it is `there`. `None` when that was somebody
+    /// else, or nobody.
+    pub(super) fn left_by(&self, there: &Found) -> Option<LeftBy> {
+        match self.now(there)? {
+            FileNow::AsLeft => Some(LeftBy::Model),
+            FileNow::CommandToo => Some(LeftBy::Command),
+            _ => None,
         }
     }
 
@@ -64,33 +128,97 @@ impl Way {
         if let Found::NotKept { why } = &self.was {
             return Some(FileNow::NotKept(*why));
         }
-        let as_left = self.last.as_ref().is_some_and(|last| last.same_as(there));
-        Some(match (as_left && !self.others, self.command) {
-            (true, false) => FileNow::AsLeft,
-            (true, true) => FileNow::CommandToo,
-            (false, _) if *there == Found::Absent => FileNow::Gone,
-            (false, _) => FileNow::ChangedSince,
+        let last = self.last.as_ref().filter(|last| last.same_as(there));
+        let last = last.filter(|_| !self.others).map(|_| self.command);
+        let undone = self.undone.as_ref();
+        let undone = undone.filter(|(found, _)| found.same_as(there));
+        Some(match last.or(undone.map(|(_, command)| *command)) {
+            Some(false) => FileNow::AsLeft,
+            Some(true) => FileNow::CommandToo,
+            None if *there == Found::Absent => FileNow::Gone,
+            None => FileNow::ChangedSince,
         })
     }
 }
 
-/// The files changed in these lines, each with its way from the first change
-/// there, in the order of those changes.
-pub(super) fn ways(lines: &[Line]) -> Vec<(PathBuf, Way)> {
+/// The files changed in the lines from `from` on, each with its way from the
+/// first change there, in the order of those changes. The lines before that
+/// say what a file was that only a going back changed since.
+pub(super) fn ways(lines: &[Line], from: usize) -> Vec<(PathBuf, Way)> {
+    let (earlier, lines) = lines.split_at(from);
+    let earlier_turns: HashSet<&TurnId> = earlier.iter().map(Line::turn).collect();
+    let left = last_known(earlier);
+    let was_left = |path: &PathBuf, was: &Found| {
+        let left = left.get(path.as_path()).copied().flatten();
+        left.is_some_and(|left| left.same_as(was))
+    };
     let mut ways: Vec<(PathBuf, Way)> = Vec::new();
     let mut at: HashMap<&Path, usize> = HashMap::new();
+    let first = lines.first().map(Line::turn);
+    // Each going back, and whether it went to before a turn that is earlier.
+    let went_back: HashMap<&TurnId, bool> = lines
+        .iter()
+        .filter_map(|line| match line {
+            Line::Began {
+                turn,
+                going_back: true,
+                before,
+            } => {
+                let before = before.as_ref();
+                let far = before.is_some_and(|before| earlier_turns.contains(before));
+                Some((turn, far))
+            }
+            _ => None,
+        })
+        .collect();
+    // What a going back found of files that nothing before it here changed.
+    let mut found: HashMap<&Path, &Line> = HashMap::new();
     for line in lines {
         let (Line::Changing { path, .. } | Line::Changed { path, .. } | Line::Touched { path, .. }) =
             line
         else {
             continue;
         };
+        // One that is itself undone counts like a turn: what it wrote is what
+        // goes.
+        let goes_back = went_back.get(line.turn()).copied();
+        let goes_back = goes_back.filter(|_| first != Some(line.turn()));
         if let Some(way) = at.get(path.as_path()).and_then(|at| ways.get_mut(*at)) {
-            way.1.next(line);
-        } else if let Line::Changing { was, .. } = line {
-            at.insert(path, ways.len());
-            ways.push((path.clone(), Way::from(was.clone())));
+            if let Some(far) = goes_back {
+                way.1.goes_back(line, far);
+            } else {
+                way.1.next(line);
+            }
+            continue;
         }
+        let way = match (line, goes_back) {
+            // It took back a change from before these lines, so at the start
+            // the file was as that change had left it, and so it was found.
+            (Line::Changing { was, .. }, Some(true)) if was_left(path, was) => {
+                let mut way = Way::from(was.clone());
+                way.goes_back(line, true);
+                way
+            }
+            (Line::Changing { .. }, Some(_)) => {
+                found.insert(path, line);
+                continue;
+            }
+            (Line::Changing { was, .. }, None) => Way::from(was.clone()),
+            // The turn whose change went back is not on this list. The file
+            // is as it was before that turn, and so as it was at the start.
+            (Line::Changed { now, .. }, Some(far)) => {
+                let Some(changing) = found.get(path.as_path()) else {
+                    continue;
+                };
+                let mut way = Way::from(now.clone());
+                way.goes_back(changing, far);
+                way.goes_back(line, far);
+                way
+            }
+            _ => continue,
+        };
+        at.insert(path, ways.len());
+        ways.push((path.clone(), way));
     }
     ways
 }
@@ -124,28 +252,21 @@ fn turns(folder: &Folder, lines: &[Line]) -> Vec<TurnChanges> {
                     _ => {}
                 }
             }
-            let mut files = Vec::new();
-            // Nothing to work out for a turn that wrote no file.
-            let ways = if here.is_empty() {
-                Vec::new()
-            } else {
-                ways(since(lines, &turn))
-            };
-            for (path, way) in ways {
-                if !here.contains(&path) {
-                    continue;
-                }
+            let mut with_later = Vec::new();
+            for (path, way) in ways(lines, began(lines, &turn).unwrap_or(lines.len())) {
                 let found = there
                     .entry(path.clone())
                     .or_insert_with(|| folder.look(&path));
                 if let Some(now) = way.now(found) {
-                    files.push(change(path, &way, now, found));
+                    with_later.push(change(path, &way, now, found));
                 }
             }
+            let its_own = with_later.iter().filter(|file| here.contains(&file.path));
             TurnChanges {
                 turn,
                 going_back,
-                files,
+                files: its_own.cloned().collect(),
+                with_later,
                 others,
             }
         })
@@ -165,12 +286,11 @@ fn change(path: PathBuf, way: &Way, now: FileNow, there: &Found) -> FileChange {
     }
 }
 
-/// The lines from the beginning of `turn` on. The list is in the order in
-/// which things happened.
-pub(super) fn since<'a>(lines: &'a [Line], turn: &TurnId) -> &'a [Line] {
+/// Where on the list `turn` begins. The list is in the order in which things
+/// happened.
+pub(super) fn began(lines: &[Line], turn: &TurnId) -> Option<usize> {
     let began = |line: &Line| matches!(line, Line::Began { turn: this, .. } if this == turn);
-    let at = lines.iter().position(began).unwrap_or(lines.len());
-    &lines[at..]
+    lines.iter().position(began)
 }
 
 /// What the list last says of each file. `None` for one that a tool was
@@ -200,23 +320,17 @@ pub(super) fn as_left(folder: &Folder, lines: &[Line]) -> Vec<(PathBuf, Found)> 
         .collect()
 }
 
-/// What a command changed of the files that were `as_left` when it began. A
-/// file that was written again meanwhile, by an agent, has a line of its
-/// own for that.
-pub(super) fn touched(
-    folder: &Folder,
-    lines: &[Line],
-    turn: &TurnId,
-    as_left: Vec<(PathBuf, Found)>,
-) -> Vec<Line> {
+/// The lines for what a command changed. A file that was written again
+/// meanwhile, by an agent, has a line of its own for that.
+pub(super) fn touched(lines: &[Line], turn: &TurnId, touched: Vec<Touched>) -> Vec<Line> {
     let last = last_known(lines);
-    as_left
+    touched
         .into_iter()
-        .filter(|(path, was)| last.get(path.as_path()) == Some(&Some(was)))
-        .filter_map(|(path, was)| {
-            let now = folder.look(&path);
-            let turn = turn.clone();
-            (!now.same_as(&was)).then_some(Line::Touched { turn, path, now })
+        .filter(|one| last.get(one.path.as_path()) == Some(&Some(&one.was)))
+        .map(|Touched { path, now, .. }| Line::Touched {
+            turn: turn.clone(),
+            path,
+            now,
         })
         .collect()
 }

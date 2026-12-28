@@ -33,6 +33,14 @@ impl Origin {
     pub(crate) fn delegated_by(&self) -> Option<&TurnId> {
         self.delegation.as_ref().map(|delegation| &delegation.by)
     }
+
+    /// The turn a caller started that this one works for, through any
+    /// number of delegations.
+    pub(crate) fn begun_by(&self) -> Option<&TurnId> {
+        self.delegation
+            .as_ref()
+            .map(|delegation| &delegation.begun_by)
+    }
 }
 
 /// The tool call a delegated turn answers to.
@@ -40,6 +48,8 @@ impl Origin {
 pub(crate) struct Delegation {
     /// The turn that made the call.
     pub(crate) by: TurnId,
+    /// The turn at the start of the chain, which a caller started.
+    pub(crate) begun_by: TurnId,
     /// The conversation that turn belongs to, through any number of
     /// delegations. A question about a tool of the delegated turn is for
     /// the person in that conversation.

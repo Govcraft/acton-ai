@@ -150,11 +150,15 @@ pub async fn change_settings(&self, change: ChangeSettings) -> Result<SettingsOu
 
 Asks the configuration keeper to change settings while the runtime runs. `ChangeSettings::saved(changes, by)` writes the change to the configuration file; `ChangeSettings::for_this_run(changes, by)` holds it for this run only. A change is a `SettingChange::set(["providers", "local", "temperature"], 0.2)` or a `SettingChange::unset(key)`, which takes the key out so its default applies again. The changes of one message are made together or not at all.
 
+The answer comes once the runtime uses the new value, so the next question you send goes by it. One value can come later: a context window that a provider's server has to be asked about, which `LimitsChanged` tells.
+
 The keeper is the runtime's only writer of its file. It takes changes one at a time, keeps the file's comments and layout, and when a write fails it changes nothing and answers `SettingsOutcome::Refused { why }`. A change that is made is answered with `Changed { revision, note }` and broadcast as `ConfigChanged { revision, changes, keep, by }`; an actor that uses a value subscribes to that. Values in the event are written as in a TOML file and hold no credential.
 
 A value is held to what `list_settings()` says its setting takes, for every caller: a number inside the entry's range, one of its choices, the right type. A setting whose kind is `Fixed` is refused with the entry's reason. The refusal says what the setting takes. A key the list has no entry for is judged by the configuration's parser alone, and taking a key out is always a return to its default.
 
 `by` says who asks. `Caller::Person` is sent by a front end that vouches for it: a person asked for exactly this. `Caller::Model` and `Caller::Program` are held to the keys they change, whether they set one or take it out. Refused for them, with the reason: any key under `sandbox`, `tool_policy`, `budget` or `audit`, the approval mode, the limits on tool rounds, the default provider and a provider's failover list, a provider's address and key source, MCP servers, telemetry and search addresses, and a path that leaves the project's folder. A change that carries a table is checked key by key. No caller may send a credential: name the environment variable that holds it. A value a person writes that holds one, such as an address with a password, goes to the file as written and is scrubbed in what the keeper lists and announces. A program that starts without a file names the one to create with `ActonAIBuilder::save_settings_to(path)`.
+
+A saved change takes a lock, and notes that the person stands behind a file they changed themselves. Both are kept in the person's own acton-ai folders. `ActonAIBuilder::config_records_in(folder)` keeps them in `folder`, which the model's file tools are then kept out of. Use it in a test, or for an application with a configuration file of its own. Two programs that change the same file must use the same folder: with two folders, neither sees the other's lock, and one save can undo the other.
 
 **A change that loosens waits for a typed word.** A person's change that takes away something that holds the model back, or sends a conversation, a key or the start of a program somewhere new, is not made when it is asked for. The keeper answers `SettingsOutcome::Held { ticket, word, means }` and changes nothing. `means` is sentences to show as they are, such as "The spend cap goes up from $0.20 to $2.50."; they name no configuration key and carry no markup. Where the running program and the file differ, a sentence says which of the two it was compared with. Show the person `means` and the word, and send what they type with `confirm_change(ticket, word)` (the `ConfirmChange` message); `withdraw_change(ticket)` drops it. What counts: an approval mode that asks less, the sandbox off or reaching further, a spend or token cap raised or removed, unpriced spending allowed, fewer tools denied or a changed allow list, a default provider, failover or job that sends conversations beyond this machine and your own network, a provider's address moved there, an MCP server's command, address or environment, a telemetry or web search address, and the audit record switched off or moved. A saved change is judged against the file as well as against what the runtime holds, because the file is what every later run starts with. The word counts for the change as it was judged: when the file or the held settings changed in between, the change is judged again and held under a new ticket. One change is held at a time. `Held` is for a person's eyes: never return it to a model through a tool or put it into a conversation. The model and the program are refused every such change outright.
 
@@ -169,7 +173,7 @@ pub fn provider_info(&self, name: &str) -> Option<ProviderInfo>
 
 Every configured provider as someone choosing between them sees it, the default first and then by name. Each further model of a provider, from a table under `[providers.NAME.models]`, is listed after the provider's main model and is called `NAME/MODEL`. Its `service` is `NAME`, so a picker can group models by provider. Don't cut the name at the slash: an entry of the file may have one in its own name. This is what a model picker lists. A `ProviderInfo` (in `acton_ai::providers`) has the provider's `name`, which `Conversation::set_provider` takes, its `model`, `is_default`, its `location`, its `context_window` with where the size came from, and `reasoning_efforts`, the efforts a request to it can carry, least first. An empty list means the model takes none, so show no effort control: `takes_no_effort()` asks that. `check_effort(effort)` says whether a request can carry an effort, and if not, in a sentence, what the model takes instead. A model the library does not know is listed with every level its provider could take. An Ollama server names its own model's levels. For a model that is no provider yet, such as one from the list of a ChatGPT plan, `providers::check_effort(model, &levels, effort)` and `providers::takes_no_effort(&levels)` ask the same.
 
-`location` is `ProviderLocation::ThisMachine`, `PrivateNetwork { host }` for another machine on a private network, `Hosted { host }` for anything beyond, or `Unknown` for a client the application supplied. `location.host()` names the machine for the two that have one, and `hosted_host()` only for `Hosted`. It is judged from the address alone. No key and no address is in a `ProviderInfo`.
+`location` is `ProviderLocation::ThisMachine`, `PrivateNetwork { host }` for another machine on a private network, `Hosted { host }` for anything beyond, or `Unknown` for a client the application supplied without saying where it sends to. `ProviderConfig::custom(model).with_base_url(address)` says it, and the address is used for nothing else. `location.host()` names the machine for the two that have one, and `hosted_host()` only for `Hosted`. It is judged from the address alone. No key and no address is in a `ProviderInfo`.
 
 For a picker shown before a launch, `ActonAIConfig::provider_infos()` lists what a runtime launched with the configuration will have, in the same order. Nothing is started or asked, so `context_window` is always `None` and an Ollama model is listed with every effort. A provider the program adds itself is not in it.
 
@@ -221,6 +225,14 @@ match &answer.listed {
 
 An actor sends `ListProviderModels::new(provider)` to `provider_registry()` and handles the `ProviderModels` that comes back.
 
+#### `end_for_this_run()`
+
+```rust
+pub async fn end_for_this_run(&self, key: impl IntoIterator<Item = impl Into<String>>, by: Caller) -> Result<SettingsOutcome, ActonAIError>
+```
+
+Ends what was changed about a setting for this run, by the `key` of its `SettingEntry`. The setting is again what it was before the first such change, or what the file was edited to since when that is not looser, and `source` no longer says `ThisRun`. To go back can loosen something as well, such as a spend cap that was lowered for this run. A person's request is then answered with `SettingsOutcome::Held` and its word, and one from the model or the program is refused. An actor sends the keeper `EndForThisRun::new(key, by)`.
+
 #### `settings()`
 
 ```rust
@@ -230,7 +242,7 @@ pub fn config_keeper(&self) -> &ActorHandle
 
 What this runtime's configuration said and the file it was read from, asked of the runtime's configuration keeper. `Settings` (in `acton_ai::config`) has a `revision`, the `file`, and `entries`: every key the configuration set, as a path such as `providers.local.temperature`, with its value written as in a TOML file. `settings.get(key)` looks one up. Every credential is listed as `"[redacted]"`.
 
-An actor inside the system sends the keeper `ReadSettings` and handles the `Settings` reply as a message. A program that loads the file itself and calls `apply_config` names the file with `ActonAIBuilder::config_file(path)`; `from_config_file` does that by itself. A value set on the builder after the configuration was applied is the program's and is not listed.
+An actor inside the system sends the keeper `ReadSettings` and handles the `Settings` reply as a message. A program that loads the file itself and calls `apply_config` names the file with `ActonAIBuilder::config_file(path)`; `from_config_file` does that by itself. A program that starts on a file it must never write to, such as another program's, adds `config_file_is_only_read()`. The runtime then lists the values as the file's, knows what the next start has, and follows edits, but changes a setting for this run only. A value set on the builder after the configuration was applied is the program's and is not listed.
 
 #### `list_settings()`
 
@@ -239,7 +251,7 @@ pub async fn list_settings(&self) -> Result<SettingsList, ActonAIError>
 pub async fn settings_file_differences(&self) -> Result<FileDifferences, ActonAIError>
 ```
 
-The settings that have a control, as a settings screen lists them. The command line's `/settings` reads the same list. A `SettingsList` (in `acton_ai::config`) has the `revision`, the `file` a saved change is written to, `file_exists`, and `entries`. `list.get("providers.local.temperature")` looks one up.
+The settings that have a control, as a settings screen lists them. The command line's `/settings` reads the same list. A `SettingsList` (in `acton_ai::config`) has the `revision`, the `file` a saved change is written to, `file_exists`, and `entries`. Where the settings come from a file the program only reads and names no other to save to, `file` is `None` and `only_read` names that file. `list.get("providers.local.temperature")` looks one up.
 
 Each `SettingEntry` has:
 
@@ -369,13 +381,17 @@ conversation.send("Be more consistent, please.").await?;
 | `Withdrawn` | The question was taken away. Not a no |
 
 - `may_propose` names what a model may ask for: `Effort` and `Temperature` unless you say otherwise, and `Provider` for a move to another configured provider on this machine or the person's own network. For anything else nobody is asked, and the model gets the sentence `for_the_person` returns.
+- An effort that is not set leaves the model to its server, and a server may keep a model from thinking until an effort is named. A proposal of `minimal` or `low` for a model that does not think as it is would slow it down, so it reaches nobody, and the model is told that no setting makes its thinking quicker. The same goes for a level that does what is done already, on a model that only thinks or does not. Where nothing is known, only `none`, or the lowest level of a model that has no `none`, counts as quicker. The person can set any level themselves.
+- What a model does unasked comes from its server. Ollama, LM Studio and OpenRouter state it, and `ProviderInfo::thinking` holds it when the runtime asked the server for the size of the context window. llama.cpp shows it in the prompts it renders: the tool asks one on this machine or your network for them, with a made-up message and beside the conversation. The model is not run for it.
 - After a no the same value is refused without a question, and after two noes to one setting every value for it is, until your front end sends `PersonSpoke` to `tool.proposals()`. A front end that never sends it keeps those refusals for the whole chat.
+- The record of a turn holds the person's answer: a proposal they said no to is `refused`, with `answered` as `declined` and their words, if any. One they agreed to is `approved`, with `answered` as `person`. The same proposal again, which they are not asked about, is `refused` too, because their no stands. A tool of your own that asks a person does the same with `ToolExecutorTrait::person_said`.
 - A turn that is cancelled while its question is open sends the asker a `ProposalWithdrawn`. An answer sent afterwards changes nothing. When the turn is cancelled after the person's yes, the change is still made, since they agreed. Read the setting from `ConfigChanged` or the list, not from the closed card.
 - Stopping the tool or the runtime with a question open answers the call with "withdrawn" and sends the asker a `ProposalWithdrawn`. When a whole runtime stops, the asker may have stopped first and then hears nothing.
 - An asker that has stopped is not waited for: the model is told that nobody could be asked and nothing changed.
 - Send `ConversationOn::provider(name)` to `tool.proposals()` when your front end moves the conversation to another provider. Effort and temperature are kept per provider.
 - `reason` is the model's own text, on one line and all of it, up to 2,000 characters. A longer one is refused without a question. If your card is small, use `asked.parts(Extent::Short, &limits)`: when `shortened` is true, say so, and open `asked.parts(Extent::Whole, &limits)` on request.
 - A front end that sends an effort or a temperature of the conversation's own with each message says so in the same message: `ConversationOn::provider(name).effort(Some("high")).temperature(None)`. That value comes before the provider's, so the model reads it, the question shows it, and `ProposeSetting::conversations_own` is true. Change it yourself and answer `Done`. `Keep` is refused there, because the setting would change and the conversation would not. Send the message again whenever one of these values changes.
+- `of_app` tells the model what people call your application, so that it uses the tool when they ask about its settings by name. `how_to_change` adds how a person changes a setting in it to what the model reads.
 - Without an asker the tool only reads.
 
 A `ChangeSettings` you send yourself with `Caller::Model` is carried out without a question, within the few keys a model may touch. Whoever sends one has asked the person first.
@@ -782,6 +798,8 @@ let runtime = ActonAI::builder()
 
 `acton_ai::input` holds the rules around a text box, with no box in them. The CLI's chat goes by the same ones.
 
+For a box that takes a name, such as a model's, `only_visible` takes out of a paste the characters nobody can see. A model's name copied from a web page can bring some along, and then no provider finds it.
+
 `MessageQueue` keeps what is sent while the model works. Hold one in the actor that owns the conversation:
 
 ```rust
@@ -801,7 +819,7 @@ if let Some(next) = queue.pop() {
 - `take_back` and `take_back_last` return a message to change or drop. `waiting` lists what is there, and the queue is cheap to clone into what a window draws.
 - A turn that runs can [take messages in](/docs/conversation-management#add-to-a-turn-while-it-runs). Answer its `AnythingToAdd` with what `hand_in` gives, and pass the IDs in `Added` to `went_in`, which returns the messages so that you can show them there. They stay in the queue until then, so one the turn never took is sent when it is over. A message made with `going(Goes::AfterTheTurn)` waits for the end, and holds back those behind it.
 - To name the messages yourself, use `push(Waiting::new(id, text))` with an ID type of your own. `write` gives each a `MessageId`.
-- An application that starts another runtime to change the model calls `pause`, or `hand_over` once it moves the conversation. `carried` gives the queue to the new runtime, which calls `resume`.
+- An application that starts another runtime to change the model calls `pause`, or `hand_over` once it moves the conversation. `carried` gives the queue to the new runtime, which calls `resume`. If that runtime does not start, call `hold`: what waits then stays until `send_next`, also when an answer arrives before that.
 
 `Recall` is the way back through the messages sent before. `older` gives the one before, and `newer` leads down again, to what was being written. Call `forget` when the person changes the text. `sent_list` makes the list, with a message sent several times in a row in it once.
 
@@ -830,6 +848,8 @@ typed.send(KeepTyped::new(id, "Why does the build fail?")).await;
 - **What was sent before a stop is written.** Send the last message before you stop the actor or the runtime.
 - **Deleting a session** with a `MemoryStore` of the same runtime removes the file, and `TypedRemoved` is broadcast. Nothing else does. A message that comes later is refused, so it does not bring the file back. Where the sessions are kept in another runtime, start a [`RecordsRemover`](/docs/conversation-management#recording-every-turn) there.
 - **A program that kept them elsewhere** passes that file to `starting_with`. A conversation without messages of its own begins with a copy, and the file is left as it is.
+- **A chat that went on under a new ID**, as after going back, says so with `went_on_from`, and one from before anything typed was kept passes `sent_before(sent_in(&rows))`. A conversation without messages begins with the first of the three that has any: the conversation it went on from, the file, what was sent.
+- **To search in other chats**, take them from `chats_searched`, ask with `ReadTyped`, and hand the answer to `Search::add_from`.
 
 `ChatFiles` names the folders beside a session database that hold what is kept of its conversations: `turns`, `runs`, `kept_files` and `typed`. The CLI has them there too, so two programs that open the same database find the same files. Close them to the model's file tools with `ActonAIBuilder::shield_from_tools`; `ChatFiles::all` lists them.
 
@@ -870,13 +890,13 @@ let ready = files.ask(PrepareMessage::new(text)).await?;
 conversation.send(ready.content).await?;
 ```
 
-- **`Picker`** is the open list without its looks: when it opens and closes, which match is chosen, and what a pick changes. Say `typed` when the person types, and `moved` when the cursor moves or the text changes another way, such as an earlier message put back. A pick made before its answer is here waits for it, and `found` returns it. `mention_at` is there for a front end with rules of its own.
+- **`Picker`** is the open list without its looks: when it opens and closes, which match is chosen, and what a pick changes. Say `typed` when the person types, and `moved` when the cursor moves or the text changes another way, such as an earlier message put back. A pick made before its answer is here waits for it, and `found` returns it. `mention_at` is there for a front end with rules of its own, and `mentions_in` finds every name in a finished text, as for a draft that moves to another folder.
 - **A match** has `shown`, which is safe to draw, and `insert`, which replaces the mention's `range`: `@src/main.rs`, or `@"my notes.md"` for a name with a space. `letters` says which characters of `shown` matched.
 - **A folder's `insert`** ends in `/` with no closing quote. Ask again after putting it in, and the list shows what is inside. After a file, close the list and add a space.
 - **Only the newest question is answered.** The answer comes again while the first walk finds more. `coverage` says whether the walk is going, is done, or stopped at its limit of 200,000 entries or 10 seconds.
 - **Left out:** what git ignores, cache folders, links to folders, and whatever the file tools refuse. A file that an ignore rule matches is left out even if git tracks it. The person can still type its path.
 - **Only the path is sent.** The model reads the file with its tools. A picture goes along as a picture, up to 20 MB, and `left_out` names each one that did not with the reason. A name with no file behind it stays text.
-- **A picture that is pasted, dropped or chosen in a dialog** goes along with `PrepareMessage::attach`, as bytes or as a file anywhere on the disk, and gets the same checks. For a file in the project, `mention_of` writes the mention to put into the text instead.
+- **A picture that is pasted, dropped or chosen in a dialog** goes along with `PrepareMessage::attach`, as bytes or as a file anywhere on the disk, and gets the same checks. Call one that has no name, such as a screenshot, `copied picture`, so that every front end says the same. `Attached::read` checks it when it is pasted, and gives the `Image` to keep beside the draft and to send as `Attached::Image`. Nothing stands in the text for it. When a message comes back into the box, because it was taken back or the chat went back to it, `Question::attached` gives the pictures its text does not name: attach them again. For a file in the project, `mention_of` writes the mention to put into the text instead.
 - **A picture that arrives as the path of its file**, which is what a terminal pastes when one is dropped on it: `ReadPaste::new(pasted)` gives the question to ask `ProjectFiles`, or `None` for a paste that can't be a path. `PasteRead::put` then puts a mention in the place of the paste, and `Put::undo` takes that back. All of the paste has to be the full paths of pictures that are there, quoted, escaped, as `file://` addresses or as they are; anything else stays text. From then on a message may name these pictures wherever they are, and no other file beside them.
 - **Whether the model takes pictures** isn't known here. A provider refuses a message with a picture that its model can't take. Send it with `TurnOptions::leave_out_refused_images()` and the turn goes on without the refused ones; `CollectedResponse::images_left_out` names them, so tell the person.
 

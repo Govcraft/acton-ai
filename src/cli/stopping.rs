@@ -8,7 +8,6 @@
 use super::Cli;
 #[cfg(unix)]
 use super::{output::OutputWriter, Commands};
-#[cfg(unix)]
 use std::time::Duration;
 #[cfg(unix)]
 use tokio::signal::unix::SignalKind;
@@ -18,23 +17,43 @@ use tokio::signal::unix::SignalKind;
 #[cfg(unix)]
 const GRACE: Duration = Duration::from_secs(1);
 
+/// How long the interactive chat may take to save the answer so far, and
+/// let go of the chat, once a signal ends it.
+pub(crate) const CHAT_SAVES_WITHIN: Duration = Duration::from_secs(4);
+
+/// How long the program may take to end after a signal in the interactive
+/// chat, which [closes the chat](CHAT_SAVES_WITHIN) first.
+#[cfg(unix)]
+const CHAT_GRACE: Duration = Duration::from_secs(5);
+
 /// Runs the command line and returns the exit code: the command's own, or
 /// 128 plus the signal's number if one ended it first. A signal the program
 /// was started to ignore, as `nohup` does with a hangup, stays ignored.
 pub async fn run(cli: Cli) -> i32 {
     #[cfg(unix)]
     {
-        let signals = ending_signals(&cli.command, OutputWriter::stdin_is_tty());
+        let is_chat = is_interactive_chat(&cli.command, OutputWriter::stdin_is_tty());
+        let (signals, grace) = if is_chat {
+            (ENDING_A_CHAT, CHAT_GRACE)
+        } else {
+            (ENDING_A_COMMAND, GRACE)
+        };
         let (ended, mut end) = tokio::sync::mpsc::channel(1);
         for signal in signals.iter().filter(|signal| !ignored::at_start(**signal)) {
-            listen(*signal, ended.clone());
+            listen(*signal, grace, ended.clone());
         }
         drop(ended);
         let mut command = super::on_heap(|| super::run(cli));
-        tokio::select! {
-            code = &mut command => code,
+        let code = tokio::select! {
+            code = &mut command => return end.try_recv().unwrap_or(code),
             Some(code) = end.recv() => code,
+        };
+        if is_chat {
+            // It heard the signal too. One that is not open yet has nothing
+            // to save, and one that takes too long is ended by `listen`.
+            command.await;
         }
+        code
     }
     #[cfg(not(unix))]
     super::on_heap(|| super::run(cli)).await
@@ -48,26 +67,51 @@ pub fn stop_commands() {
     acton_sandbox::stop_all();
 }
 
-/// The signals that end this command.
-///
-/// Ctrl+C and closing the terminal, except that in the interactive chat
-/// Ctrl+C stops the turn. `SIGTERM` is not here because the runtime answers
-/// it by finishing the turns it has.
+/// The signals that end a command: Ctrl+C and closing the terminal.
+/// `SIGTERM` is not here because the runtime answers it by finishing the
+/// turns it has.
 #[cfg(unix)]
-fn ending_signals(command: &Commands, stdin_is_tty: bool) -> &'static [SignalKind] {
-    const HANGUP: SignalKind = SignalKind::hangup();
-    const INTERRUPT: SignalKind = SignalKind::interrupt();
+const ENDING_A_COMMAND: &[SignalKind] = &[SignalKind::interrupt(), SignalKind::hangup()];
 
-    match command {
-        Commands::Chat(args) if args.message.is_none() && stdin_is_tty => &[HANGUP],
-        _ => &[INTERRUPT, HANGUP],
+/// The signals that end the interactive chat, where Ctrl+C stops the turn.
+/// A person may be long gone when the system asks it to end, so it does not
+/// wait for them.
+#[cfg(unix)]
+const ENDING_A_CHAT: &[SignalKind] = &[SignalKind::hangup(), SignalKind::terminate()];
+
+#[cfg(unix)]
+fn is_interactive_chat(command: &Commands, stdin_is_tty: bool) -> bool {
+    matches!(command, Commands::Chat(args) if args.message.is_none() && stdin_is_tty)
+}
+
+/// Comes back once the interactive chat is to end because of a signal. A
+/// signal the program was started to ignore stays ignored.
+///
+/// It listens from the call on, not from the first poll. Call it where Tokio
+/// runs. An actor's task can wait for what it gives back, but cannot call it.
+pub(crate) fn chat_is_ended() -> impl std::future::Future<Output = ()> + Send + 'static {
+    #[cfg(unix)]
+    let mut heard: futures::stream::FuturesUnordered<_> = ENDING_A_CHAT
+        .iter()
+        .filter(|signal| !ignored::at_start(**signal))
+        .filter_map(|signal| tokio::signal::unix::signal(*signal).ok())
+        .map(|mut signals| async move { signals.recv().await })
+        .collect();
+    async move {
+        #[cfg(unix)]
+        while let Some(heard) = futures::StreamExt::next(&mut heard).await {
+            if heard.is_some() {
+                return;
+            }
+        }
+        std::future::pending().await
     }
 }
 
 /// Sends the exit code to `ended` when `signal` arrives. A signal that
 /// cannot be listened for keeps its default effect.
 #[cfg(unix)]
-fn listen(signal: SignalKind, ended: tokio::sync::mpsc::Sender<i32>) {
+fn listen(signal: SignalKind, grace: Duration, ended: tokio::sync::mpsc::Sender<i32>) {
     let Ok(mut signals) = tokio::signal::unix::signal(signal) else {
         return;
     };
@@ -79,7 +123,7 @@ fn listen(signal: SignalKind, ended: tokio::sync::mpsc::Sender<i32>) {
             return;
         }
         std::thread::spawn(move || {
-            std::thread::sleep(GRACE);
+            std::thread::sleep(grace);
             stop_commands();
             std::process::exit(code);
         });
@@ -132,24 +176,16 @@ mod tests {
     use super::*;
     use clap::Parser;
 
-    fn signals_for(line: &[&str], stdin_is_tty: bool) -> &'static [SignalKind] {
-        let cli = Cli::try_parse_from(line).expect("the command line parses");
-        ending_signals(&cli.command, stdin_is_tty)
-    }
-
     #[test]
-    fn ctrl_c_ends_every_command_but_the_interactive_chat_and_a_hangup_ends_all() {
-        let both = [SignalKind::interrupt(), SignalKind::hangup()];
-        assert_eq!(signals_for(&["acton-ai", "run-job", "x"], true), both);
-        assert_eq!(
-            signals_for(&["acton-ai", "chat", "--message", "hi"], true),
-            both
-        );
-        assert_eq!(signals_for(&["acton-ai", "chat"], false), both);
-        assert_eq!(
-            signals_for(&["acton-ai", "chat"], true),
-            [SignalKind::hangup()]
-        );
+    fn only_a_chat_with_a_person_at_the_terminal_is_interactive() {
+        let is_chat = |line: &[&str], stdin_is_tty| {
+            let cli = Cli::try_parse_from(line).expect("the command line parses");
+            is_interactive_chat(&cli.command, stdin_is_tty)
+        };
+        assert!(is_chat(&["acton-ai", "chat"], true));
+        assert!(!is_chat(&["acton-ai", "chat"], false));
+        assert!(!is_chat(&["acton-ai", "chat", "--message", "hi"], true));
+        assert!(!is_chat(&["acton-ai", "run-job", "x"], true));
     }
 
     #[cfg(target_os = "linux")]

@@ -16,8 +16,10 @@ use super::persistence::PersistenceConfig;
 use acton_reactive::prelude::runtime::task;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, TryLockError};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 /// The folder, beside the database, with a lock file for each session that
 /// is or was open.
@@ -28,6 +30,12 @@ const ENDING: &str = ".lock";
 
 /// How often a lock is tried again when its file was removed in between.
 const TRIES: usize = 3;
+
+/// How often a lock is tried again because others were only looking whether
+/// the session is open, and how long to wait each time. A look takes far
+/// less than one wait.
+const LOOKED_AT: usize = 500;
+const A_LOOK: Duration = Duration::from_millis(1);
 
 /// What became of an attempt to claim a session.
 ///
@@ -53,6 +61,22 @@ pub enum SessionClaim {
         /// What stood in the way.
         why: String,
     },
+}
+
+/// Who has a session open, as far as this store can see. It is how things
+/// stood at one moment: only a [claim](SessionClaim) says who has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OpenIn {
+    /// Nobody has it.
+    Nowhere,
+    /// This store has it.
+    Here,
+    /// Another store has it, in another process or in this one.
+    Elsewhere,
+    /// It cannot be told, because sessions are not protected here. See
+    /// [`SessionClaim::Unprotected`].
+    Unknown,
 }
 
 /// Where the sessions of one database are locked.
@@ -137,7 +161,8 @@ impl SessionLocks {
             ));
         }
         let path = folder.join(file_name(session));
-        for _ in 0..TRIES {
+        let (mut removed, mut looked_at) = (0, 0);
+        while removed < TRIES {
             let file = match crate::owner_only::options()
                 .create(true)
                 .truncate(false)
@@ -157,11 +182,20 @@ impl SessionLocks {
                 // removed between opening it and locking it is a file
                 // nobody else will ever find, so its lock protects
                 // nothing: the one that has the name now is tried.
-                Ok(()) if !is_at(&file, &path) => {}
+                Ok(()) if !is_at(&file, &path) => removed += 1,
                 Ok(()) => {
                     return Locked::Held(SessionHold {
                         file: Some((file, path)),
                     })
+                }
+                // Whoever has the session shares its lock with nobody. One
+                // that can be shared is held by others who only look.
+                Err(TryLockError::WouldBlock)
+                    if looked_at < LOOKED_AT && file.try_lock_shared().is_ok() =>
+                {
+                    let _ = file.unlock();
+                    looked_at += 1;
+                    std::thread::sleep(A_LOOK);
                 }
                 Err(TryLockError::WouldBlock) => return Locked::OpenElsewhere,
                 Err(TryLockError::Error(error)) => {
@@ -173,6 +207,47 @@ impl SessionLocks {
             }
         }
         Locked::Unprotected(format!("{} kept being removed", path.display()))
+    }
+
+    /// Looks who has each of `sessions` open, without claiming any. `ours`
+    /// are those this store has.
+    ///
+    /// The work on the disk is done on the pool for work that blocks.
+    pub(super) async fn look(self, sessions: Vec<String>, ours: HashSet<String>) -> Vec<OpenIn> {
+        let unknown = vec![OpenIn::Unknown; sessions.len()];
+        let look = move || {
+            let look = |session: &String| match ours.contains(session) {
+                true => OpenIn::Here,
+                false => self.look_now(session),
+            };
+            sessions.iter().map(look).collect()
+        };
+        task::spawn_blocking(look).await.unwrap_or(unknown)
+    }
+
+    /// The lock is only shared, and only for a moment. So those who look
+    /// are not in each other's way, and [`lock_now`](Self::lock_now) can
+    /// tell them from somebody who has the session.
+    fn look_now(&self, session: &str) -> OpenIn {
+        let folder = match self.folder() {
+            Ok(Some(folder)) => folder,
+            Ok(None) => return OpenIn::Nowhere,
+            Err(_) => return OpenIn::Unknown,
+        };
+        let file = match File::open(folder.join(file_name(session))) {
+            Ok(file) => file,
+            // Nobody ever claimed it.
+            Err(error) if error.kind() == ErrorKind::NotFound => return OpenIn::Nowhere,
+            Err(_) => return OpenIn::Unknown,
+        };
+        match file.try_lock_shared() {
+            Ok(()) => {
+                let _ = file.unlock();
+                OpenIn::Nowhere
+            }
+            Err(TryLockError::WouldBlock) => OpenIn::Elsewhere,
+            Err(TryLockError::Error(_)) => OpenIn::Unknown,
+        }
     }
 
     /// Removes the lock files of sessions that are not among `kept` and
@@ -416,6 +491,67 @@ mod tests {
 
         drop(hold);
         held(locks.lock_now("api"));
+    }
+
+    #[test]
+    fn a_look_says_who_has_a_session_and_makes_no_file() {
+        let (folder, locks) = locks();
+        assert_eq!(locks.look_now("api"), OpenIn::Nowhere);
+        assert!(!folder.path().join(FOLDER).exists());
+
+        let hold = held(locks.lock_now("api"));
+        assert_eq!(locks.look_now("api"), OpenIn::Elsewhere);
+        assert_eq!(locks.look_now("web"), OpenIn::Nowhere);
+        drop(hold);
+        assert_eq!(locks.look_now("api"), OpenIn::Nowhere);
+
+        let address = SessionLocks::of(&PersistenceConfig::new("file:/data/acton-ai.db"));
+        assert_eq!(address.look_now("api"), OpenIn::Unknown);
+    }
+
+    /// Somebody who looks is in nobody's way: neither of another who does,
+    /// nor of one who claims the session at the same moment.
+    #[test]
+    fn a_session_that_is_only_looked_at_can_be_claimed() {
+        let (folder, locks) = locks();
+        drop(held(locks.lock_now("api")));
+        let path = folder.path().join(FOLDER).join("api.lock");
+        let looking = File::open(path).expect("the lock file is there");
+        looking.try_lock_shared().expect("nobody has it");
+        assert_eq!(locks.look_now("api"), OpenIn::Nowhere);
+
+        let claims = locks.clone();
+        let claim = std::thread::spawn(move || claims.lock_now("api"));
+        std::thread::sleep(A_LOOK * 20);
+        assert!(!claim.is_finished(), "it waits for the look to end");
+        drop(looking);
+        let _hold = held(claim.join().expect("no panic"));
+    }
+
+    /// Two terminals with a list that is opened over and over, and a third
+    /// that opens the chat.
+    #[test]
+    fn lists_that_are_opened_all_the_time_keep_nobody_from_a_session() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (_folder, locks) = locks();
+        drop(held(locks.lock_now("api")));
+        let over = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    while !over.load(Ordering::Relaxed) {
+                        // The claims below come and go meanwhile.
+                        assert_ne!(locks.look_now("api"), OpenIn::Unknown);
+                    }
+                });
+            }
+            let claimed: Vec<bool> = (0..300)
+                .map(|_| matches!(locks.lock_now("api"), Locked::Held(_)))
+                .collect();
+            over.store(true, Ordering::Relaxed);
+            assert!(claimed.iter().all(|held| *held), "a claim was refused");
+        });
     }
 
     #[test]
