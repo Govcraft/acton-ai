@@ -3,9 +3,15 @@
 use std::path::{Path, PathBuf};
 
 use super::compare::{Baseline, BaselineCase, Comparison};
-use super::results::{by_case, CaseResult, DatasetInfo, Scored, Spread, Summary, TrialResult};
+use super::results::{
+    by_case, CaseResult, DatasetInfo, RanAs, Scored, Spread, Summary, TrialResult,
+};
 use super::verdict::Judged;
 use super::*;
+use crate::error::{ActonAIError, ActonAIErrorKind};
+use crate::prelude::BudgetScope;
+use crate::types::EvalId;
+use serde_json::json;
 
 fn trial(number: usize, passed: bool) -> TrialResult {
     TrialResult {
@@ -257,6 +263,7 @@ fn exited(number: usize, code: i32) -> TrialResult {
 /// The results of one case with `trials`, held to every one passing.
 fn results_of(trials: Vec<TrialResult>) -> EvalResults {
     let ran = RanAs {
+        id: EvalId::new(),
         job: "support".to_string(),
         started_at: "2026-12-27T00:00:00Z".to_string(),
         duration_ms: 1,
@@ -269,6 +276,7 @@ fn results_of(trials: Vec<TrialResult>) -> EvalResults {
         provider: serde_json::Value::Null,
         sampling: serde_json::Value::Null,
         grader: Some("judge".to_string()),
+        capped: None,
     };
     let cases = vec![CaseResult::of("a".to_string(), trials)];
     EvalResults::of(ran, cases, Bar::every_trial(), None)
@@ -527,10 +535,87 @@ fn a_baseline_needs_only_what_a_comparison_looks_at() {
     assert!(matches!(error.kind, EvalErrorKind::NotResults { .. }));
 }
 
+/// Two cases to run twice each, ended by a spending cap once `trials` of the
+/// first had finished.
+fn capped(trials: Vec<TrialResult>, bar: Bar, before: Option<&Baseline>) -> EvalResults {
+    let ran = RanAs {
+        id: EvalId::new(),
+        job: "support".to_string(),
+        started_at: "2026-12-28T00:00:00Z".to_string(),
+        duration_ms: 100,
+        dataset: dataset("same"),
+        trials_per_case: 2,
+        concurrency: 1,
+        provider: serde_json::Value::Null,
+        sampling: serde_json::Value::Null,
+        grader: None,
+        capped: Some("the budget is spent".to_string()),
+    };
+    let scored = trials
+        .into_iter()
+        .map(|result| Scored { case: 0, result })
+        .collect();
+    let cases = by_case(&["a".to_string(), "b".to_string()], scored);
+    EvalResults::of(ran, cases, bar, before)
+}
+
+#[test]
+fn a_cap_that_was_reached_leaves_a_bar_within_reach_undecided() {
+    let half = Bar::default().fail_under(0.5);
+    let results = capped(vec![trial(1, false), trial(2, false)], half, None);
+
+    assert!(results.interrupted);
+    assert_eq!((results.summary.cases, results.summary.trials), (1, 2));
+    assert!(results.verdict.undecided && !results.verdict.passed);
+    let said: Vec<_> = results
+        .verdict
+        .reasons
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        said,
+        ["a spending cap was reached with 2 of 4 trials finished: the budget is spent"]
+    );
+}
+
+#[test]
+fn a_bar_no_other_trial_could_have_met_is_missed_whatever_the_cap() {
+    let results = capped(vec![trial(1, false)], Bar::every_trial(), None);
+
+    assert!(!results.verdict.undecided && !results.verdict.passed);
+    assert_eq!(
+        results.verdict.reasons[1].to_string(),
+        "with every other trial counted as passed, the pass rate is 75.0%, under the 100.0% \
+         asked for"
+    );
+
+    // The same for a fall from an earlier run.
+    let before = baseline(&[("a", 1.0), ("b", 1.0)]);
+    let fell = capped(vec![trial(1, false)], Bar::default(), Some(&before));
+    assert!(!fell.verdict.undecided);
+    let allowed = Bar::default().max_drop(0.25);
+    let within = capped(vec![trial(1, false)], allowed, Some(&before));
+    assert!(within.verdict.undecided);
+}
+
+#[test]
+fn an_outage_before_the_cap_does_not_count_against_the_job() {
+    let mut outage = trial(1, false);
+    outage.error = Some(TrialError {
+        kind: "provider".to_string(),
+        message: "down".to_string(),
+    });
+    let results = capped(vec![outage], Bar::every_trial(), None);
+
+    assert!(results.verdict.undecided);
+}
+
 /// Two cases to run three times each, and what had finished: one trial of
 /// the first, which failed.
 fn stopped_early() -> EvalResults {
     let ran = RanAs {
+        id: EvalId::new(),
         job: "support".to_string(),
         started_at: "2026-12-28T00:00:00Z".to_string(),
         duration_ms: 100,
@@ -540,6 +625,7 @@ fn stopped_early() -> EvalResults {
         provider: serde_json::Value::Null,
         sampling: serde_json::Value::Null,
         grader: None,
+        capped: None,
     };
     let scored = vec![Scored {
         case: 0,
@@ -674,4 +760,74 @@ fn a_dataset_is_read_with_its_digest() {
     let error = DatasetFile::read(&path).expect_err("the line is no case");
     assert!(matches!(error.kind, EvalErrorKind::NotADataset(_)));
     assert!(error.to_string().starts_with("dataset '"), "{error}");
+}
+
+/// Every way a request is refused at a spending cap, in the words an error
+/// has for it.
+fn refusals_at_a_cap() -> Vec<String> {
+    let (scope, provider) = (BudgetScope::Total, "local".to_string());
+    [
+        ActonAIErrorKind::BudgetExceeded {
+            scope: scope.clone(),
+            limit_microusd: 1,
+            spent_microusd: 2,
+        },
+        ActonAIErrorKind::BudgetWouldBeExceeded {
+            scope,
+            limit_microusd: 1,
+            committed_microusd: 0,
+            request_microusd: 2,
+        },
+        ActonAIErrorKind::TokenCapReached {
+            provider: provider.clone(),
+            limit_tokens: 1,
+            spent_tokens: 2,
+        },
+        ActonAIErrorKind::TokenCapWouldBeExceeded {
+            provider,
+            limit_tokens: 1,
+            committed_tokens: 0,
+            request_tokens: 2,
+        },
+        ActonAIErrorKind::SignInTokenCapReached {
+            limit_tokens: 1,
+            spent_tokens: 2,
+        },
+        ActonAIErrorKind::SignInTokenCapWouldBeExceeded {
+            limit_tokens: 1,
+            committed_tokens: 0,
+            request_tokens: 2,
+        },
+    ]
+    .into_iter()
+    .map(|kind| ActonAIError::new(kind).to_string())
+    .collect()
+}
+
+#[test]
+fn results_with_trials_that_a_cap_kept_from_running_are_no_baseline() {
+    let saved = |message: &str| {
+        json!({
+            "schemaVersion": 1,
+            "dataset": { "path": "c", "blake3": "x", "cases": 1 },
+            "cases": [{ "id": "a", "pass_rate": 0.5, "trials": [
+                { "trial": 1, "passed": true },
+                { "trial": 2, "passed": false,
+                  "error": { "kind": "limit_reached", "message": message } },
+            ] }],
+        })
+        .to_string()
+    };
+    for message in refusals_at_a_cap() {
+        // As version 0.44 wrote it, with the job named before the error.
+        let (_dir, path) = written(&saved(&format!("job 'sums': {message}")));
+        let error = Baseline::read(&path).expect_err("it is no measure");
+        assert_eq!(error.kind, EvalErrorKind::ReachedACap, "{message}");
+        assert!(error.to_string().contains("a higher cap"), "{error}");
+    }
+
+    // A run that used up its tool rounds was tried, and it failed.
+    let rounds = ActonAIError::tool_rounds_exceeded(10).to_string();
+    let (_dir, path) = written(&saved(&rounds));
+    assert_eq!(Baseline::read(&path).expect("it reads").cases.len(), 1);
 }

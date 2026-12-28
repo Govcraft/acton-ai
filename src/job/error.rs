@@ -3,7 +3,7 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use crate::error::ActonAIError;
+use crate::error::{ActonAIError, FailureClass};
 
 /// Why a job could not be started, or would not take an input.
 ///
@@ -115,6 +115,18 @@ impl fmt::Display for AnswerFileHolds {
             Self::Schema => "output schema",
             Self::Proposals => "proposal tools",
         })
+    }
+}
+
+impl JobError {
+    /// What kind of failure this is.
+    #[must_use]
+    pub fn class(&self) -> FailureClass {
+        match &self.kind {
+            JobErrorKind::Engine(error) => error.class(),
+            JobErrorKind::SignInRequired { .. } => FailureClass::SignInRequired,
+            _ => FailureClass::Configuration,
+        }
     }
 }
 

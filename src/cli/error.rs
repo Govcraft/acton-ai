@@ -2,6 +2,8 @@
 //!
 //! Maps library errors to user-facing CLI errors with appropriate exit codes.
 
+pub use crate::error::FailureClass;
+
 use crate::error::ActonAIError;
 use crate::memory::PersistenceError;
 use crate::remedy::Remedy;
@@ -49,38 +51,6 @@ pub mod exit_code {
     pub const SIGN_IN_REQUIRED: i32 = 10;
 }
 
-/// What kind of failure a [`CliError`] is, as a script needs to know it.
-///
-/// A harness that runs the CLI many times has to tell a run that failed
-/// because of the agent from one that failed because of what it ran on. The
-/// class decides the exit code and is named in the `--json` error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum FailureClass {
-    /// Not one of the others.
-    Runtime,
-    /// The audit trail's hash chain does not verify.
-    AuditChainBroken,
-    /// The configuration or the request is wrong.
-    Configuration,
-    /// The model provider could not be reached or failed.
-    Provider,
-    /// The run was stopped at a limit it was given.
-    LimitReached,
-    /// The model finished without an answer: an empty reply, or not the
-    /// structured answer asked for.
-    NoAnswer,
-    /// An evaluation ran and its answers did not meet the bar.
-    EvalFailed,
-    /// The run was stopped because the model kept repeating itself.
-    NoProgress,
-    /// A person has to sign in with ChatGPT first.
-    SignInRequired,
-    /// A signal, such as Ctrl+C, ended the run. It holds the exit code: 128
-    /// and the signal's number.
-    Interrupted(i32),
-}
-
 impl FailureClass {
     /// The exit code a failure of this class ends the process with.
     #[must_use]
@@ -96,23 +66,6 @@ impl FailureClass {
             Self::NoProgress => exit_code::NO_PROGRESS,
             Self::SignInRequired => exit_code::SIGN_IN_REQUIRED,
             Self::Interrupted(code) => code,
-        }
-    }
-
-    /// The name of this class in the `--json` error.
-    #[must_use]
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Runtime => "runtime",
-            Self::AuditChainBroken => "audit_chain_broken",
-            Self::Configuration => "configuration",
-            Self::Provider => "provider",
-            Self::LimitReached => "limit_reached",
-            Self::NoAnswer => "no_answer",
-            Self::EvalFailed => "eval_failed",
-            Self::NoProgress => "no_progress",
-            Self::SignInRequired => "sign_in_required",
-            Self::Interrupted(_) => "interrupted",
         }
     }
 }
@@ -237,7 +190,6 @@ impl CliError {
     /// What kind of failure this is.
     #[must_use]
     pub fn class(&self) -> FailureClass {
-        use crate::error::ActonAIErrorKind as Kind;
         match &self.kind {
             CliErrorKind::AfterAnswer(failure) => failure.class(),
             CliErrorKind::AuditChainBroken { .. } => FailureClass::AuditChainBroken,
@@ -254,28 +206,7 @@ impl CliError {
             }
             CliErrorKind::SignInRequired { .. } => FailureClass::SignInRequired,
             CliErrorKind::Interrupted { code } => FailureClass::Interrupted(*code),
-            CliErrorKind::Framework(error) => match &error.kind {
-                Kind::Configuration { .. } => FailureClass::Configuration,
-                Kind::SignInRequired { .. } => FailureClass::SignInRequired,
-                Kind::ProviderError { .. }
-                | Kind::StreamError { .. }
-                | Kind::AllProvidersFailed { .. } => FailureClass::Provider,
-                Kind::BudgetExceeded { .. }
-                | Kind::TokenCapReached { .. }
-                | Kind::TokenCapWouldBeExceeded { .. }
-                | Kind::SignInTokenCapReached { .. }
-                | Kind::SignInTokenCapWouldBeExceeded { .. }
-                | Kind::ToolRoundsExceeded { .. }
-                | Kind::ToolCallCutOff {
-                    reached_limit: true,
-                    ..
-                } => FailureClass::LimitReached,
-                Kind::NoProgress { .. } => FailureClass::NoProgress,
-                Kind::Extraction { .. }
-                | Kind::EmptyAnswer { .. }
-                | Kind::ToolCallCutOff { .. } => FailureClass::NoAnswer,
-                _ => FailureClass::Runtime,
-            },
+            CliErrorKind::Framework(error) => error.class(),
             CliErrorKind::Io(_) | CliErrorKind::Persistence(_) => FailureClass::Runtime,
         }
     }
@@ -646,10 +577,11 @@ impl From<crate::record::writer::RecordError> for CliError {
 mod tests {
     use super::*;
     use crate::accounting::BudgetScope;
+    use crate::error::ActonAIErrorKind;
 
     #[test]
     fn each_kind_of_failure_has_its_own_exit_code() {
-        let cases: [(CliError, FailureClass, i32); 7] = [
+        let cases: [(CliError, FailureClass, i32); 8] = [
             (
                 CliError::configuration("bad"),
                 FailureClass::Configuration,
@@ -667,6 +599,17 @@ mod tests {
             ),
             (
                 ActonAIError::tool_rounds_exceeded(3).into(),
+                FailureClass::LimitReached,
+                6,
+            ),
+            (
+                ActonAIError::new(ActonAIErrorKind::BudgetWouldBeExceeded {
+                    scope: BudgetScope::Total,
+                    limit_microusd: 10,
+                    committed_microusd: 9,
+                    request_microusd: 2,
+                })
+                .into(),
                 FailureClass::LimitReached,
                 6,
             ),

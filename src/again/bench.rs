@@ -146,7 +146,7 @@ struct Bench<T: Trials> {
 impl<T: Trials> Default for Bench<T> {
     fn default() -> Self {
         Self {
-            queue: Queue::new(1),
+            queue: Queue::default(),
             how: None,
             asked: None,
         }
@@ -205,7 +205,7 @@ fn send_out<T: Trials>(bench: &ActorHandle, how: Option<&Arc<T>>, trials: Vec<Tr
 
 /// The order of work: what waits, how much is out, what has come back.
 #[derive(Debug)]
-struct Queue<S> {
+pub(crate) struct Queue<S> {
     waiting: VecDeque<Trial>,
     out: usize,
     limit: usize,
@@ -213,10 +213,16 @@ struct Queue<S> {
     total: usize,
 }
 
+impl<S> Default for Queue<S> {
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
 impl<S> Queue<S> {
     /// A queue that lets `limit` trials out at once, and never fewer than
     /// one.
-    fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
         Self {
             waiting: VecDeque::new(),
             out: 0,
@@ -227,17 +233,34 @@ impl<S> Queue<S> {
     }
 
     /// Takes on `trials` and returns the ones to start now.
-    fn add(&mut self, trials: Vec<Trial>) -> Vec<Trial> {
+    pub(crate) fn add(&mut self, trials: Vec<Trial>) -> Vec<Trial> {
         self.total += trials.len();
         self.waiting.extend(trials);
         self.next()
     }
 
     /// Notes one finished trial and returns the ones to start in its place.
-    fn came_in(&mut self, scored: S) -> Vec<Trial> {
+    pub(crate) fn came_in(&mut self, scored: S) -> Vec<Trial> {
         self.out = self.out.saturating_sub(1);
         self.scored.push(scored);
         self.next()
+    }
+
+    /// Notes that a trial which was out has no score, and returns the ones to
+    /// start in its place.
+    pub(crate) fn went_away(&mut self) -> Vec<Trial> {
+        self.out = self.out.saturating_sub(1);
+        self.next()
+    }
+
+    /// Drops the trials that wait, so that none starts any more.
+    pub(crate) fn let_none_wait(&mut self) {
+        self.waiting.clear();
+    }
+
+    /// The scores so far, in the order the trials finished.
+    pub(crate) fn scores(&self) -> &[S] {
+        &self.scored
     }
 
     /// As many waiting trials as the limit leaves room for.
@@ -248,7 +271,7 @@ impl<S> Queue<S> {
     }
 
     /// Whether nothing waits and nothing is out.
-    fn is_done(&self) -> bool {
+    pub(crate) fn is_done(&self) -> bool {
         self.waiting.is_empty() && self.out == 0
     }
 
@@ -310,6 +333,21 @@ mod tests {
         }
         assert!(queue.is_done());
         assert_eq!(queue.take_scores().len(), 5);
+    }
+
+    #[test]
+    fn a_queue_whose_waiting_trials_are_dropped_is_done_once_the_others_are_home() {
+        let mut queue = Queue::<Went>::new(2);
+        queue.add(schedule(5, 1));
+
+        queue.let_none_wait();
+        assert!(queue.went_away().is_empty(), "none starts in its place");
+        assert!(!queue.is_done(), "one is still out");
+
+        assert!(queue.came_in(Went::Well).is_empty());
+        assert!(queue.is_done());
+        // Only a trial that finished has a score.
+        assert_eq!(queue.scores(), [Went::Well]);
     }
 
     #[test]

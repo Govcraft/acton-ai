@@ -1,9 +1,9 @@
 //! The evaluation as a person reads it at a terminal.
 
-use super::trial::seconds;
+use super::progress::seconds;
 use crate::accounting::pricing::Usd;
 use crate::again::Doubt;
-use crate::eval::{percent, CaseResult, Comparison, EvalResults, Summary};
+use crate::eval::{percent, CaseResult, Comparison, EvalResults, Missed, Summary};
 use std::fmt::Write as _;
 
 /// How wide a failure reason may run before it is cut.
@@ -50,9 +50,16 @@ pub(super) fn render(results: &EvalResults, results_file: Option<&str>) -> Strin
     }
 
     if results.interrupted {
+        let reasons = &results.verdict.reasons;
+        let capped = reasons.iter().any(|it| matches!(it, Missed::Capped { .. }));
+        let how = if capped {
+            "Ended early at a spending cap"
+        } else {
+            "Stopped early"
+        };
         let _ = writeln!(
             text,
-            "\nStopped early. These are the trials that had finished, not a full run."
+            "\n{how}. These are the trials that had finished, not a full run."
         );
     }
     let _ = write!(
