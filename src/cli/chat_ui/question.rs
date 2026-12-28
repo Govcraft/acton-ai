@@ -469,7 +469,22 @@ fn read_words(stderr: &mut std::io::Stderr, stop: &AtomicBool) -> Option<String>
     use crossterm::event::{KeyCode, KeyModifiers};
 
     let mut words = String::new();
-    while let Some(key) = next_key(stop) {
+    while let Some(typed) = next_typed(stop) {
+        let key = match typed {
+            Typed::Key(key) => key,
+            // Its line breaks do not send it: only the person's Enter does.
+            Typed::Paste(text) => {
+                let text: String = text
+                    .chars()
+                    .map(|c| if c.is_whitespace() { ' ' } else { c })
+                    .filter(|c| !c.is_control())
+                    .collect();
+                words.push_str(&text);
+                let _ = write!(stderr, "{text}");
+                let _ = stderr.flush();
+                continue;
+            }
+        };
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Enter => {
@@ -497,8 +512,22 @@ fn read_words(stderr: &mut std::io::Stderr, stop: &AtomicBool) -> Option<String>
 }
 
 /// The next key pressed, or `None` when `stop` is set or the terminal
-/// cannot be read.
+/// cannot be read. A paste is passed over: no letter of it is an answer.
 fn next_key(stop: &AtomicBool) -> Option<crossterm::event::KeyEvent> {
+    loop {
+        if let Typed::Key(key) = next_typed(stop)? {
+            return Some(key);
+        }
+    }
+}
+
+/// What the person did at the keyboard.
+enum Typed {
+    Key(crossterm::event::KeyEvent),
+    Paste(String),
+}
+
+fn next_typed(stop: &AtomicBool) -> Option<Typed> {
     use crossterm::event::{self, Event, KeyEventKind};
 
     loop {
@@ -511,7 +540,10 @@ fn next_key(stop: &AtomicBool) -> Option<crossterm::event::KeyEvent> {
             Err(_) => return None,
         }
         match event::read() {
-            Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => return Some(key),
+            Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+                return Some(Typed::Key(key));
+            }
+            Ok(Event::Paste(text)) => return Some(Typed::Paste(text)),
             _ => {}
         }
     }

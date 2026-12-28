@@ -463,3 +463,38 @@ async fn a_paste_while_the_model_answers_stays_whole_and_waits() {
     let asked_for = drawn.rfind("\x1b[?2004h").expect("asked for");
     assert!(drawn[asked_for..].contains("\x1b[?2004l"), "{drawn}");
 }
+
+/// A letter in a paste is not the person's answer, and neither is its line
+/// break. The question goes on waiting, and takes a paste as their words.
+#[tokio::test]
+async fn a_pasted_yes_does_not_allow_a_call() {
+    let write = json!({ "path": "made.txt", "content": "made" });
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "write_file", write),
+        Round::text("As you say."),
+    ])
+    .await;
+    let dir = project(&server);
+    let drawn = at_a_prompt(
+        chat(dir.path()),
+        &[
+            (&[PROMPT], Then::Enter("make a file")),
+            (
+                &["Allow write_file?", "say why"],
+                Then::Press(b"\x1b[200~y\ra\r\x1b[201~\t"),
+            ),
+            (
+                &["do instead?"],
+                Then::Press(b"\x1b[200~use\ranother\r\x1b[201~"),
+            ),
+            (&["use another"], Then::Press(b" name\r")),
+            (&["As you say.", PROMPT], LEAVE),
+        ],
+    )
+    .await;
+    assert!(!dir.path().join("made.txt").exists(), "{drawn}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "{drawn}");
+    let sent = requests[1]["messages"].to_string();
+    assert!(sent.contains("use another  name"), "{sent}");
+}
