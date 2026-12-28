@@ -9,7 +9,7 @@ use crate::cli::chat_session;
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
 use crate::cli::run_record::RecordTo;
-use crate::cli::ConfigSource;
+use crate::cli::{stopping, ConfigSource};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::job::once::Answer;
@@ -18,6 +18,7 @@ use crate::memory::persistence::{self, PersistenceConfig};
 use crate::messages::Content;
 use crate::stream::CollectedResponse;
 use crate::types::TurnId;
+use acton_reactive::prelude::runtime::sync::CancellationToken;
 use serde::Serialize;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
@@ -139,26 +140,27 @@ pub async fn execute<'a>(
 ) -> Result<(), CliError> {
     // Read before anything is launched: a mistyped path should cost nothing.
     let images = super::attached(&args.images)?;
+    let ended = stopping::runs_are_ended();
 
-    let started = job::start(
-        &JobFlags {
-            name: &args.name,
-            command: "run-job",
-            provider: provider_override,
-            sampling: &args.sampling,
-            extra_body: args.extra_body.as_ref(),
-            max_rounds: args.max_rounds,
-            schema: args.schema.as_deref(),
-            tools: args.tools.as_deref(),
-            memory: args.memory,
-            date: args.date,
-            at_once: 1,
-        },
-        config_path.into(),
-        trust,
-    )
-    .await?;
-    let result = run(args, images, output, &started).await;
+    let flags = JobFlags {
+        name: &args.name,
+        command: "run-job",
+        provider: provider_override,
+        sampling: &args.sampling,
+        extra_body: args.extra_body.as_ref(),
+        max_rounds: args.max_rounds,
+        schema: args.schema.as_deref(),
+        tools: args.tools.as_deref(),
+        memory: args.memory,
+        date: args.date,
+        at_once: 1,
+    };
+    let starting = job::start(&flags, config_path.into(), trust);
+    // Nothing has been asked of a model yet, so there is nothing to keep.
+    let started = stopping::unless(&ended, starting)
+        .await
+        .ok_or_else(ActonAIError::turn_cancelled)??;
+    let result = run(args, images, output, &started, &ended).await;
     // A failed run still needs to drain the runtime. Its own failure is the
     // one to report if the shutdown fails as well.
     result.and(started.stop().await)
@@ -170,10 +172,18 @@ async fn run(
     images: Vec<crate::messages::Image>,
     output: &OutputWriter,
     started: &job::Started,
+    ended: &CancellationToken,
 ) -> Result<(), CliError> {
     let job = &started.job;
     let id = TurnId::new();
-    let mut input = piped()?
+    // On a thread of its own: whoever writes to the pipe may take their
+    // time, and Ctrl+C has to be heard meanwhile.
+    let reading = tokio::task::spawn_blocking(piped);
+    let piped = stopping::unless(ended, reading)
+        .await
+        .ok_or_else(ActonAIError::turn_cancelled)?
+        .map_err(io::Error::from)??;
+    let mut input = piped
         .map_or_else(JobInput::new, JobInput::text)
         .named(id.clone());
     for (key, value) in &args.params {
@@ -199,7 +209,7 @@ async fn run(
         &args.name,
         &id,
     );
-    let ran = job.run(to.laid_on(input)).await?;
+    let ran = job.run_until(to.laid_on(input), ended).await?;
 
     let JobFinished {
         ending,

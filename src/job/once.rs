@@ -6,6 +6,7 @@
 //! setup.
 
 use std::panic::AssertUnwindSafe;
+use std::pin::pin;
 use std::time::Duration;
 
 use acton_reactive::prelude::runtime::sync::CancellationToken;
@@ -17,7 +18,7 @@ use crate::extract::AnswerSpec;
 use crate::facade::ActonAI;
 use crate::job::JobAnswer;
 use crate::messages::StopReason;
-use crate::prompt::{panic_message, PromptBuilder};
+use crate::prompt::{note_what_is_written, panic_message, PromptBuilder};
 use crate::record::meta::RunStatus;
 use crate::record::writer::{RecordError, Recording, Written, LONGEST_FINAL_WRITE};
 use crate::record::RunRecord;
@@ -27,6 +28,9 @@ use crate::types::TurnId;
 /// How long a stopped run waits for its tools to let go before its record
 /// is finished without them.
 const LONGEST_STOP: Duration = Duration::from_secs(5);
+
+/// How long a stopped run waits to hear what the model had written.
+const LONGEST_NOTE: Duration = Duration::from_secs(1);
 
 /// One run, ready to go.
 pub(crate) struct Once<'a> {
@@ -205,20 +209,30 @@ pub(crate) async fn run<M: Serialize>(once: Once<'_>, describe: impl Fn(Moment<'
             .await;
     }
 
-    let ending = tokio::select! {
-        // A run that was stopped before it began sends nothing.
-        biased;
-        () = stop.cancelled() => Ending::Stopped,
+    let ending = {
         // A panic in a tool comes out here. The run still has a record to
         // finish, and somebody who waits for its end.
-        answered = AssertUnwindSafe(answered(prompt, answer)).catch_unwind() => match answered {
-            Ok(Ok((response, structured))) => Ending::Answered(Box::new(response), structured),
-            Ok(Err(error)) => Ending::Failed(error),
-            Err(payload) => Ending::Failed(ActonAIError::prompt_failed(format!(
-                "the turn panicked: {}",
-                panic_message(&payload)
-            ))),
-        },
+        let running = pin!(AssertUnwindSafe(answered(prompt, answer)).catch_unwind());
+        tokio::select! {
+            // A run that was stopped before it began sends nothing.
+            biased;
+            () = stop.cancelled() => {
+                // Before the turn is let go of, which is when this block ends.
+                if let Some(recording) = &recording {
+                    let collector = &ai.inner.stream_collector;
+                    note_what_is_written(collector, &recording.recorder, LONGEST_NOTE).await;
+                }
+                Ending::Stopped
+            }
+            answered = running => match answered {
+                Ok(Ok((response, structured))) => Ending::Answered(Box::new(response), structured),
+                Ok(Err(error)) => Ending::Failed(error),
+                Err(payload) => Ending::Failed(ActonAIError::prompt_failed(format!(
+                    "the turn panicked: {}",
+                    panic_message(&payload)
+                ))),
+            },
+        }
     };
     if matches!(ending, Ending::Stopped) {
         let turns = &ai.inner.turns;

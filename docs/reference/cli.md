@@ -1065,8 +1065,10 @@ handle the file as you would the conversation itself. On Linux and macOS only
 your account can read it.
 
 The file is written while the run goes, after every request, reply and tool
-call, and once more when the run ends. A run that is killed leaves the file
-as it stood, with `meta.status` still `running`.
+call, and once more when the run ends. A run that Ctrl+C ends has
+`meta.status` `stopped` and holds what the model had written by then. A run
+that is killed leaves the file as it stood, with `meta.status` still
+`running`.
 
 Credentials in the configuration are replaced with `[redacted]`: API keys,
 MCP server environment values, telemetry headers, the user and password in a
@@ -1194,6 +1196,12 @@ on stdout.
 jq '.summary, .verdict' eval/results.json
 jq -r '.cases[] | select(.pass_rate < 1) | .trials[] | select(.passed | not) | .record' eval/results.json
 ```
+
+**Ctrl+C** stops the evaluation and keeps the trials that had finished. The
+report says that it was stopped early, `results.json` says
+`"interrupted": true` with a verdict that is `undecided`, and `--baseline`
+refuses such a file. Trials that were cut short are not counted. If no trial
+had finished, an earlier `results.json` in the same directory stays as it is.
 
 ### Hold a run to an earlier one
 
@@ -1504,7 +1512,7 @@ the agent failed from one that never got a fair try.
 | 9 | `no_progress` | The run was stopped because the model kept repeating the same tool calls and getting the same results. |
 | 10 | `sign_in_required` | A provider uses your ChatGPT plan and nobody is signed in, the sign-in ended while the run was going, or `login` did not finish. Run `acton-ai login chatgpt` at a terminal: only a person can fix this, in a browser. |
 | 129 | | Closing the terminal ended the run. The command it was running was stopped with it. A run started with `nohup` goes on instead. |
-| 130 | | Ctrl+C ended the run. The command it was running was stopped with it. |
+| 130 | | Ctrl+C ended the run. The command it was running was stopped with it. `run-job` and `eval` first finish their records and results, which takes eight seconds at the most. A second Ctrl+C ends them at once. |
 
 With `--json`, a failed run prints one JSON object on stdout in place of the
 response. The same message still goes to stderr.

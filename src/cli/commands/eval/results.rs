@@ -211,6 +211,8 @@ fn percentile(sorted: &[u64], percent: usize) -> u64 {
 pub(super) struct Baseline {
     #[serde(rename = "schemaVersion")]
     pub(super) schema_version: u32,
+    #[serde(default)]
+    pub(super) interrupted: bool,
     pub(super) dataset: DatasetInfo,
     pub(super) cases: Vec<BaselineCase>,
 }
@@ -368,6 +370,10 @@ pub(super) struct Results {
     pub(super) started_at: String,
     /// How long the whole evaluation took.
     pub(super) duration_ms: u64,
+    /// Set when a person ended the evaluation before every trial was done.
+    /// Only the trials that finished are here, and the cases they belong to.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) interrupted: bool,
     pub(super) dataset: DatasetInfo,
     /// How many times each case ran.
     pub(super) trials_per_case: usize,
@@ -438,7 +444,8 @@ pub(super) struct Verdict {
     pub(super) passed: bool,
     /// Set when the bar was missed and the runs the provider failed could
     /// account for all of it: had they passed, the bar would have been met.
-    /// The run then shows an outage, not worse answers.
+    /// The run then shows an outage, not worse answers. Also set when the
+    /// evaluation was interrupted.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(super) undecided: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -474,6 +481,18 @@ impl Verdict {
             passed: reasons.is_empty(),
             undecided: false,
             reasons,
+        }
+    }
+
+    /// No verdict: the evaluation was ended with `done` of its `planned`
+    /// trials finished.
+    pub(super) fn interrupted(done: usize, planned: usize) -> Self {
+        Self {
+            passed: false,
+            undecided: true,
+            reasons: vec![format!(
+                "it was stopped with {done} of {planned} trials finished"
+            )],
         }
     }
 
@@ -634,6 +653,7 @@ mod tests {
     fn baseline(cases: &[(&str, f64)]) -> Baseline {
         Baseline {
             schema_version: RESULTS_SCHEMA_VERSION,
+            interrupted: false,
             dataset: dataset("same"),
             cases: cases
                 .iter()
