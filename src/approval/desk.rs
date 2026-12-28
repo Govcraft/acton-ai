@@ -291,6 +291,10 @@ pub struct Question {
     /// person is not asked about otherwise, and under a guard an
     /// [`Answer::Always`] is a yes to this call alone.
     pub guard: Guard,
+    /// Whether an [`Answer::Always`] is a yes to this call alone, because
+    /// the person is asked about every such call: under a guard, for a tool
+    /// of [`Approvals::ask_each_time`], and for a plan. Don't offer it then.
+    pub each_time: bool,
     /// Closes when the call is abandoned, as a cancelled turn does. Take
     /// the question down then. It needs no answer: the desk drops it by
     /// itself and asks the next one, and an answer that still comes for it
@@ -1422,6 +1426,11 @@ impl Desk {
                 && tool != WEB_FETCH_TOOL)
     }
 
+    /// Whether an "always" for `tool` is a yes to one call.
+    fn always_is_once(&self, tool: &str, conversation: Option<&ConversationId>) -> bool {
+        tool == PRESENT_PLAN_TOOL || self.is_asked_each_time(tool, conversation)
+    }
+
     fn rule_on(&self, invocation: &ToolInvocation) -> Ruling {
         let tool = invocation.tool_name.as_str();
         let conversation = invocation.conversation.as_ref();
@@ -1625,9 +1634,7 @@ impl Desk {
             (Answer::Always, _) => {
                 // "Always" for a tool that is asked about every time is
                 // a yes to this call.
-                let once = tool == PRESENT_PLAN_TOOL
-                    || self.is_asked_each_time(&tool, conversation.as_ref());
-                if !once {
+                if !self.always_is_once(&tool, conversation.as_ref()) {
                     self.remembered
                         .entry(conversation.clone())
                         .or_default()
@@ -1686,11 +1693,14 @@ impl Desk {
                 ));
                 continue;
             };
-            let guard = self.held_to(open.invocation.conversation.as_ref());
+            let conversation = open.invocation.conversation.as_ref();
+            let guard = self.held_to(conversation);
+            let each_time = self.always_is_once(&open.invocation.tool_name, conversation);
             effects.push(Effect::Ask(Box::new(Asking {
                 person,
                 question: Question {
                     guard,
+                    each_time,
                     ticket: open.ticket,
                     invocation: open.invocation.clone(),
                     leash: open.leash.clone(),

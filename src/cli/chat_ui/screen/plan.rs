@@ -10,13 +10,11 @@ use std::time::Instant;
 use super::{Block, Choice, Effect, Line, Markdown, Piece, Running, Screen, Tone, NOTICE};
 use crate::approval::desk::{Answer, Guard};
 use crate::approval::make_safe;
-use crate::cli::chat_ui::slash::{self, SlashAction};
+use crate::cli::chat_ui::slash;
 use crate::cli::chat_ui::text::truncate;
+use crate::input::PlanWords;
 use crate::session::view::View;
-use crate::tools::present_plan;
-
-/// What `/go` sends.
-pub(in crate::cli::chat_ui) const GO_AHEAD: &str = "Go ahead with the plan.";
+use crate::tools::present_plan::{is_bare_yes, plan_in, GO_AHEAD};
 
 /// What Tab writes under an answer that is a plan, one after the other.
 const GO: [&str; 2] = ["/go", "/go ask"];
@@ -174,24 +172,20 @@ impl Screen {
     /// the model, which can be nothing, or `None` when it is about
     /// something else.
     pub(super) fn does_plan(&mut self, text: &str, at: Instant) -> Option<Option<String>> {
-        match slash::parse(text.trim()) {
-            SlashAction::Plan("") => {
-                self.turn_plan_over();
+        match PlanWords::read(text)? {
+            PlanWords::TurnOver => {
+                self.guard(self.plan_first.guard.turned_over());
                 Some(None)
             }
-            SlashAction::Plan(message) => {
+            PlanWords::First(message) => {
                 self.guard(Guard::PlanFirst);
                 Some(Some(message.to_string()))
             }
-            SlashAction::Go(how) => {
-                let guard = match how {
-                    "" => Guard::Nothing,
-                    "ask" => Guard::EachChange,
-                    _ => {
-                        self.notice = Some((slash::GO_USAGE.to_string(), at + NOTICE));
-                        return Some(None);
-                    }
-                };
+            PlanWords::Unclear => {
+                self.notice = Some((slash::GO_USAGE.to_string(), at + NOTICE));
+                Some(None)
+            }
+            PlanWords::GoAhead { asks } => {
                 if self.busy || !self.plan_first.in_answer {
                     let why = match self.plan_first.guard {
                         Guard::PlanFirst => NO_PLAN_YET,
@@ -200,10 +194,9 @@ impl Screen {
                     self.notice = Some((why.to_string(), at + NOTICE));
                     return Some(None);
                 }
-                self.guard(guard);
+                self.guard(Guard::after_a_yes(asks));
                 Some(Some(GO_AHEAD.to_string()))
             }
-            _ => None,
         }
     }
 
@@ -211,7 +204,7 @@ impl Screen {
     /// does not go ahead, and the person may think that it does, so it is
     /// sent the second time.
     pub(super) fn waits_for_go(&mut self, at: Instant) -> bool {
-        let yes = self.plan_first.in_answer && present_plan::is_bare_yes(self.composer.text());
+        let yes = self.plan_first.in_answer && is_bare_yes(self.composer.text());
         if !yes || std::mem::replace(&mut self.plan_first.told, true) {
             self.plan_first.told = false;
             return false;
@@ -229,7 +222,7 @@ impl Screen {
         if call.seen {
             return true;
         }
-        let plan = present_plan::read(&call.args).ok();
+        let plan = plan_in(&call.name, &call.args);
         let Some(plan) = plan.filter(|_| went_well) else {
             return false;
         };

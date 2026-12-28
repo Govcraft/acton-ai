@@ -9,12 +9,12 @@ use super::error::{CliError, CliErrorKind};
 use super::Cli;
 #[cfg(unix)]
 use super::{output::OutputWriter, Commands};
+#[cfg(unix)]
+use crate::ending::{EndSignal, EndSignals};
 use crate::error::ActonAIError;
 use acton_reactive::prelude::runtime::sync::CancellationToken;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-#[cfg(unix)]
-use tokio::signal::unix::SignalKind;
 
 /// How long the program may take to end after a signal. It ends at once
 /// unless the main thread is blocked, for example reading its input.
@@ -50,10 +50,7 @@ pub async fn run(cli: Cli) -> i32 {
             _ => (ENDING_A_COMMAND, GRACE),
         };
         let (ended, mut end) = tokio::sync::mpsc::channel(1);
-        for signal in signals.iter().filter(|signal| !ignored::at_start(**signal)) {
-            listen(*signal, grace, has_runs, ended.clone());
-        }
-        drop(ended);
+        listen(signals, grace, has_runs, ended);
         let mut command = super::on_heap(|| super::run(cli));
         let code = tokio::select! {
             code = &mut command => return end.try_recv().unwrap_or(code),
@@ -82,13 +79,13 @@ pub fn stop_commands() {
 /// `SIGTERM` is not here because the runtime answers it by finishing the
 /// turns it has.
 #[cfg(unix)]
-const ENDING_A_COMMAND: &[SignalKind] = &[SignalKind::interrupt(), SignalKind::hangup()];
+const ENDING_A_COMMAND: &[EndSignal] = &[EndSignal::Interrupt, EndSignal::HangUp];
 
 /// The signals that end the interactive chat, where Ctrl+C stops the turn.
 /// A person may be long gone when the system asks it to end, so it does not
 /// wait for them.
 #[cfg(unix)]
-const ENDING_A_CHAT: &[SignalKind] = &[SignalKind::hangup(), SignalKind::terminate()];
+const ENDING_A_CHAT: &[EndSignal] = &[EndSignal::HangUp, EndSignal::Terminate];
 
 #[cfg(unix)]
 fn is_interactive_chat(command: &Commands, stdin_is_tty: bool) -> bool {
@@ -102,7 +99,12 @@ fn is_interactive_chat(command: &Commands, stdin_is_tty: bool) -> bool {
 /// runs. An actor's task can wait for what it gives back, but cannot call it.
 pub(crate) fn chat_is_ended() -> impl std::future::Future<Output = ()> + Send + 'static {
     #[cfg(unix)]
-    return futures::FutureExt::map(heard(ENDING_A_CHAT), drop);
+    {
+        let mut signals = EndSignals::listen(ENDING_A_CHAT);
+        async move {
+            signals.next().await;
+        }
+    }
     #[cfg(not(unix))]
     std::future::pending()
 }
@@ -137,12 +139,12 @@ pub(crate) fn runs_end() -> RunsEnded {
     };
     #[cfg(unix)]
     {
-        let (signal, token) = (heard(ENDING_A_COMMAND), ended.token.clone());
+        let (mut signals, token) = (EndSignals::listen(ENDING_A_COMMAND), ended.token.clone());
         let code = ended.code.clone();
         // Until the program ends: the command looks at the token between
         // its steps, and nothing would ask the signal itself then.
         tokio::spawn(async move {
-            let _ = code.set(128 + signal.await.as_raw_value());
+            let _ = code.set(signals.next().await.exit_code());
             token.cancel();
         });
     }
@@ -167,40 +169,21 @@ pub(crate) async fn unless<T>(
     }
 }
 
-/// The first of `signals` that arrives, listening from the call on.
-#[cfg(unix)]
-fn heard(signals: &[SignalKind]) -> impl std::future::Future<Output = SignalKind> + Send + 'static {
-    let mut heard: futures::stream::FuturesUnordered<_> = signals
-        .iter()
-        .filter(|signal| !ignored::at_start(**signal))
-        .filter_map(|signal| Some((*signal, tokio::signal::unix::signal(*signal).ok()?)))
-        .map(|(kind, mut signals)| async move { signals.recv().await.map(|()| kind) })
-        .collect();
-    async move {
-        while let Some(heard) = futures::StreamExt::next(&mut heard).await {
-            if let Some(kind) = heard {
-                return kind;
-            }
-        }
-        std::future::pending().await
-    }
-}
-
-/// Sends the exit code to `ended` when `signal` arrives, and ends the
-/// program `grace` later, or as soon as it arrives `again` where that is
+/// Sends the exit code to `ended` when one of `signals` arrives, and ends the
+/// program `grace` later, or as soon as one arrives `again` where that is
 /// asked for. A signal that cannot be listened for keeps its default effect.
 #[cfg(unix)]
-fn listen(signal: SignalKind, grace: Duration, again: bool, ended: tokio::sync::mpsc::Sender<i32>) {
-    let Ok(mut signals) = tokio::signal::unix::signal(signal) else {
-        return;
-    };
-    let code = 128 + signal.as_raw_value();
+fn listen(
+    signals: &[EndSignal],
+    grace: Duration,
+    again: bool,
+    ended: tokio::sync::mpsc::Sender<i32>,
+) {
+    let mut signals = EndSignals::listen(signals);
     // A task of its own, because the command may be blocking the main one,
     // for example while it reads its input.
     tokio::spawn(async move {
-        if signals.recv().await.is_none() {
-            return;
-        }
+        let code = signals.next().await.exit_code();
         let end_now = move || {
             stop_commands();
             std::process::exit(code);
@@ -210,50 +193,11 @@ fn listen(signal: SignalKind, grace: Duration, again: bool, ended: tokio::sync::
             end_now();
         });
         let _ = ended.send(code).await;
-        if again && signals.recv().await.is_some() {
+        if again {
+            signals.next().await;
             end_now();
         }
     });
-}
-
-/// Which signals the program was started to ignore.
-///
-/// `nohup` starts a program with `SIGHUP` ignored so that it outlives its
-/// terminal, and a script's `&` does the same with `SIGINT`. Listening for
-/// such a signal would undo that.
-#[cfg(unix)]
-mod ignored {
-    use super::SignalKind;
-
-    /// Whether `signal` is ignored. Only meaningful before anything listens
-    /// for it, because listening replaces how it is handled.
-    #[cfg(target_os = "linux")]
-    pub(super) fn at_start(signal: SignalKind) -> bool {
-        std::fs::read_to_string("/proc/self/status").is_ok_and(|status| in_status(&status, signal))
-    }
-
-    /// Reads the mask of ignored signals, in which signal 1 is the lowest bit.
-    #[cfg(target_os = "linux")]
-    pub(super) fn in_status(status: &str, signal: SignalKind) -> bool {
-        status
-            .lines()
-            .find_map(|line| line.strip_prefix("SigIgn:"))
-            .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
-            .is_some_and(|mask| mask >> (signal.as_raw_value() - 1) & 1 == 1)
-    }
-
-    /// Whether `signal` is ignored. A program inherits which signals are, so
-    /// a shell that sends itself this one lives on only if it is.
-    #[cfg(not(target_os = "linux"))]
-    pub(super) fn at_start(signal: SignalKind) -> bool {
-        std::process::Command::new("/bin/sh")
-            .args(["-c", &format!("kill -{} $$", signal.as_raw_value())])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-    }
 }
 
 #[cfg(all(test, unix))]
@@ -271,17 +215,5 @@ mod tests {
         assert!(!is_chat(&["acton-ai", "chat"], false));
         assert!(!is_chat(&["acton-ai", "chat", "--message", "hi"], true));
         assert!(!is_chat(&["acton-ai", "run-job", "x"], true));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn an_ignored_signal_is_read_from_the_mask() {
-        let status = "Name:\tacton-ai\nSigBlk:\t0000000000000002\nSigIgn:\t0000000000001001\n";
-        assert!(ignored::in_status(status, SignalKind::hangup()));
-        assert!(!ignored::in_status(status, SignalKind::interrupt()));
-        assert!(!ignored::in_status(
-            "Name:\tacton-ai\n",
-            SignalKind::hangup()
-        ));
     }
 }

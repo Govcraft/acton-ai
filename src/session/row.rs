@@ -277,6 +277,10 @@ pub struct Answer {
     pub ending: Ending,
     /// Why, for one that failed.
     pub why: Option<Arc<str>>,
+    /// Whether the token limit for one answer (`max_tokens`) ended it, so
+    /// that its text breaks off. `false` for one that was saved before this
+    /// was kept.
+    pub cut_at_limit: bool,
     /// The tools it called, in the order it called them. Each says where in
     /// the text it was called, always between two characters of it.
     pub tools: Arc<[Tool]>,
@@ -387,6 +391,7 @@ impl Answer {
         note.shown_clipped = self.clipped.filter(|_| note.shown.is_some());
         note.answered_by = self.answered_by.as_deref().cloned();
         note.receipt = self.receipt;
+        note.cut_at_limit = self.cut_at_limit;
         note.elapsed_ms = self
             .elapsed
             .filter(|_| self.receipt.is_none())
@@ -481,6 +486,7 @@ impl Answer {
             clipped,
             ending,
             why: note.why.as_deref().map(Arc::from),
+            cut_at_limit: note.cut_at_limit,
             tools,
             tools_dropped: note.tools_dropped,
             for_agents: for_agents.into(),

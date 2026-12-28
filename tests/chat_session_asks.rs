@@ -453,6 +453,7 @@ async fn a_plan_comes_first_and_the_work_goes_on_in_the_same_turn() {
     assert!(matches!(view.rows[0].what, What::Noted(_)));
     let asked = &view.asked_calls[0];
     assert_eq!(asked.tool, PRESENT_PLAN_TOOL);
+    assert!(asked.each_time, "an always would be a yes to this plan");
     assert_eq!(asked.arguments["plan"], "1. Rewrite it.");
     let other = AnswerCall::new(asked.ticket, Answer::No).saying("Only rename it");
     chat.ask(other).await.expect("it answers");
@@ -475,6 +476,7 @@ async fn a_plan_comes_first_and_the_work_goes_on_in_the_same_turn() {
     let view = once(&session, work).await;
     assert_eq!(view.guard, Guard::EachChange);
     assert!(app.last_request().contains("first call of the work itself"));
+    assert!(view.asked_calls[0].each_time);
     let yes = AnswerCall::new(view.asked_calls[0].ticket, Answer::Yes);
     chat.ask(yes).await.expect("it answers");
     let view = once(&session, |view| view.turn.is_none()).await;

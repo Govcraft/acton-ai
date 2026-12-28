@@ -334,6 +334,11 @@ pub(crate) fn sheet(
         book.date_line(),
         book.agents_md(),
         book.tool_rounds(),
+        book.plain(
+            ["defaults", "max_repeated_rounds"],
+            Id::RepeatedRounds,
+            "repeats",
+        ),
         book.plain(["cli", "record_chat_max_mb"], Id::RecordsLimit, "records"),
         book.plain(["cli", "keep_changes"], Id::KeepChanges, "copies"),
         book.plain(
@@ -1308,6 +1313,7 @@ approval = "ask"
         );
         assert_eq!(said(Id::Session), pair("stats", "this project"));
         assert_eq!(said(Id::ToolRounds), pair("50 a turn", "default"));
+        assert_eq!(said(Id::RepeatedRounds), pair("6 in a row", "default"));
         assert_eq!(said(Id::RecordsLimit), pair("1,024 MB", "default"));
         assert_eq!(said(Id::KeepChanges), pair("on", "default"));
         assert_eq!(said(Id::ChangesLimit), pair("200 MB", "default"));

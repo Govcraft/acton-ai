@@ -75,6 +75,7 @@ pub(crate) mod bench;
 mod compared;
 mod error;
 pub(crate) mod files;
+pub mod follow;
 pub(crate) mod kept;
 mod launch;
 mod plan;
@@ -624,6 +625,7 @@ pub struct RunFinished {
 
 /// Every run of a batch ended.
 #[acton_message]
+#[derive(PartialEq)]
 #[non_exhaustive]
 pub struct RunsFinished {
     /// The batch.

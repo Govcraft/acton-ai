@@ -8,6 +8,7 @@ use crate::cli::chat_ui::clipboard::{name_of, size_of, Copied, NoPicture};
 use crate::cli::chat_ui::slash::SlashAction;
 use crate::cli::chat_ui::text::width;
 use crate::cli::chat_ui::tool_view;
+use crate::input::PlanWords;
 use crate::messages::Image;
 use crate::session::row::Question;
 use crate::shell;
@@ -168,8 +169,7 @@ impl Screen {
         shell::command_in(text).is_none()
             && match slash::parse(text) {
                 SlashAction::NotSlash => true,
-                SlashAction::Plan(message) => !message.is_empty(),
-                SlashAction::Go(_) => true,
+                SlashAction::Plan(words) => words != PlanWords::TurnOver,
                 _ => self.skills.started(text).is_some() || self.skills.waits(text).is_some(),
             }
     }

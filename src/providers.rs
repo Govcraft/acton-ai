@@ -73,6 +73,37 @@ pub struct ProviderInfo {
 }
 
 impl ProviderInfo {
+    /// The provider that `config` would be under `name`, for one that is not
+    /// part of a runtime yet: a model from the list of a ChatGPT plan before
+    /// it is added, or an entry a person is still filling in.
+    ///
+    /// Nobody is asked, so what only a server can say is not known: the
+    /// context window, and which efforts a model on an Ollama server takes.
+    ///
+    /// ```rust
+    /// use acton_ai::llm::ProviderConfig;
+    /// use acton_ai::providers::ProviderInfo;
+    ///
+    /// let info = ProviderInfo::of("plan", &ProviderConfig::chatgpt_plan("gpt-5.2"));
+    /// assert!(info.uses_chatgpt_plan && !info.takes_temperature(0.7));
+    /// ```
+    #[must_use]
+    pub fn of(name: impl Into<String>, config: &ProviderConfig) -> Self {
+        let facts = ProviderFacts::of(config);
+        let name = name.into();
+        Self {
+            service: name.clone(),
+            name,
+            model: config.model.clone(),
+            is_default: false,
+            location: facts.location,
+            context_window: None,
+            reasoning_efforts: facts.reasoning_efforts,
+            thinking: None,
+            uses_chatgpt_plan: facts.chatgpt_plan,
+        }
+    }
+
     /// Whether a request to this provider can carry `effort`.
     ///
     /// Turning reasoning off fits a model that takes no effort at all:
