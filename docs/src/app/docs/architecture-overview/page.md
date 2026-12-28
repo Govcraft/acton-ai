@@ -189,6 +189,10 @@ Key types:
 
 What each part of a line of code is, for a front end that colours the code in an answer. `CodeBlock::of("rust")` reads a block by the label of its fence, and each line gives `Part`s with a `Kind`, such as `Keyword` or `Comment`, and their place in it. The front end picks the colours. A line that is still arriving is read only as far as nothing can change it.
 
+### `plain_math` (`src/plain_math.rs`)
+
+Simple math in a model's answer as plain characters, for a front end that draws Markdown and no formulas: `plain(r"$32^\circ\text{F}$")` is `32°F`. It gives Markdown back, and leaves a formula it can't write whole as it was. Use it when an answer is shown, not on what is saved or sent.
+
 ### `shell` (`src/shell.rs`)
 
 Commands the person runs themselves from a chat, such as the CLI's `!git status`. The `Shell` actor owns the one command that is running and reports to the front end's actor. It draws nothing.

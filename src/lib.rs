@@ -106,6 +106,7 @@ pub mod mention;
 pub mod messages;
 mod owner_only;
 pub mod pictures;
+pub mod plain_math;
 pub mod policy;
 pub mod project;
 pub mod prompt;

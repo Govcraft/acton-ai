@@ -27,6 +27,7 @@
 use super::ansi::{self, Shown};
 use super::text::{width, Line, Paint, Tone, QUOTE_BAR};
 use crate::code::{CodeBlock, Kind, Part};
+use crate::plain_math;
 
 /// How far past a `[` its `]` may be for the two to be a link's text.
 const LINK_TEXT: usize = 80;
@@ -142,6 +143,7 @@ impl Markdown {
             };
             return vec![Piece::text(indented(code), 2)];
         }
+        let raw = &*plain_math::plain(raw);
         if is_table_row(raw) {
             self.table.push(raw.to_string());
             return Vec::new();
@@ -213,6 +215,7 @@ impl Markdown {
                 Piece::text(indented(code), 2)
             });
         }
+        let raw = &*plain_math::plain(plain_math::settled(raw));
         if !self.table.is_empty() || !settled(raw) {
             return None;
         }
@@ -893,6 +896,23 @@ mod tests {
     }
 
     #[test]
+    fn simple_math_is_shown_in_plain_characters() {
+        for (raw, shown) in [
+            (r"It is $32^\circ\text{F}$ outside.", "It is 32°F outside."),
+            (r"$-3 \times x^2$ falls", "-3 × x² falls"),
+            (r"\(a_1 * b_1\) and **$n \leq 5$**", "a₁ * b₁ and n ≤ 5"),
+            // Not math, or none that can be written plainly.
+            ("It costs $5 to $10.", "It costs $5 to $10."),
+            ("Set $HOME and $PATH first", "Set $HOME and $PATH first"),
+            (r"the code `$x^2$` stays", "the code $x^2$ stays"),
+        ] {
+            assert_eq!(text(&one(raw)), shown, "{raw}");
+        }
+        let code = all("```sh\necho $x^2$\n```");
+        assert_eq!(code.last().map(|line| line.trim()), Some("echo $x^2$"));
+    }
+
+    #[test]
     fn nothing_inside_a_code_span_is_a_mark() {
         assert_eq!(
             spans(&one("run `ls **/*.rs` here")),
@@ -1106,6 +1126,10 @@ mod tests {
             "text with a trailing star *",
             "a [bracket that never closes and goes on for a long while, well past the point where it could still be a link's text",
             "~~~ is not a fence here ` because",
+            r"It is $32^\circ\text{F}$ now, or **$72^{\circ}$F** and $x * y$.",
+            r"- \(a_1 * b_1\) for $5 to $10, with $DIR_1/$DIR_2 and `$x^2$`",
+            r"$-3 \times x^2$ falls and [$x^2$](https://x.dev/$x^2$) stays",
+            r"> $\oint$ and $$x^2$$ and a ` tick, $y^2$",
         ] {
             let markdown = Markdown::new(true);
             let whole = Markdown::new(true).line(raw, 200);
