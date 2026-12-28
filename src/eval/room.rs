@@ -167,7 +167,7 @@ fn in_its_root(own: &Path) -> Option<(PathBuf, PathBuf)> {
 
 /// Whether an evaluation or a line-up wrote in `folder` itself, and not each
 /// in a folder of its own.
-fn is_ones_own(folder: &Path) -> bool {
+pub(super) fn is_ones_own(folder: &Path) -> bool {
     let holds = |name: &str| folder.join(name).symlink_metadata().is_ok();
     [LINEUP_FILE, RESULTS_FILE, RECORDS_DIR, UNFINISHED]
         .into_iter()
@@ -198,11 +198,11 @@ struct Kept {
 
 /// What is asked of a `results.json` here.
 #[derive(Deserialize)]
-struct Results {
+pub(super) struct Results {
     #[serde(rename = "schemaVersion")]
     _schema_version: u32,
-    job: String,
-    started_at: DateTime<Utc>,
+    pub(super) job: String,
+    pub(super) started_at: DateTime<Utc>,
     #[serde(default)]
     interrupted: bool,
     #[serde(default)]
@@ -228,7 +228,7 @@ struct ComparedWith {
 }
 
 /// What `file` holds, when that is a `T`.
-fn read_as<T: DeserializeOwned>(file: &Path) -> Option<T> {
+pub(super) fn read_as<T: DeserializeOwned>(file: &Path) -> Option<T> {
     serde_json::from_slice(&std::fs::read(file).ok()?).ok()
 }
 

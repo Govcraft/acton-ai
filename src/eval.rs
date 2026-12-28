@@ -16,6 +16,8 @@
 //!   [`Summary`], and the [`Verdict`] it came to.
 //! - [`Baseline::read`] opens an earlier run to compare with, and
 //!   [`EvalResults::compared_with`] says which cases got better or worse.
+//! - [`EvalFolder`] finds the newest results of a job or of one model in a
+//!   folder with many evaluations.
 //! - [`EvalResults::held_to`] holds a run against another [`Bar`].
 //! - [`DatasetFile::read`] reads the cases, with the digest that tells two
 //!   versions of a dataset apart.
@@ -52,6 +54,7 @@ mod chance;
 mod compare;
 mod copies;
 mod dataset;
+mod earlier;
 mod error;
 mod evaluation;
 mod failure;
@@ -71,6 +74,7 @@ mod written;
 
 pub use compare::{Baseline, BaselineCase, CaseChange, Comparison};
 pub use dataset::DatasetFile;
+pub use earlier::{EarlierResults, EvalFolder};
 pub use error::{EvalError, EvalErrorKind, EvalFile};
 pub use evaluation::{Evaluation, EvaluationUsage};
 pub use failure::TrialFailure;
