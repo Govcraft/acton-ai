@@ -7,6 +7,11 @@ use crate::stream::CollectedResponse;
 use serde::Serialize;
 use std::io::{self, IsTerminal, Write};
 
+/// Said after an answer that the token limit ended.
+const CUT_OFF: &str =
+    "the answer is not complete: it reached its token limit. Raise max_tokens in \
+    the configuration, or pass --max-tokens";
+
 /// Fields shared by single-shot chat and job JSON responses.
 ///
 /// The final round determines the stop reason. Usage covers the entire turn,
@@ -169,6 +174,17 @@ impl OutputWriter {
         let mut stderr = io::stderr().lock();
         writeln!(stderr, "{msg}")?;
         stderr.flush()
+    }
+
+    /// Write a model's answer to stdout. That it was cut off is said on
+    /// stderr, since the text itself does not show it: an answer can stop
+    /// at the end of a sentence too.
+    pub(super) fn write_answer(&self, response: &CollectedResponse) -> io::Result<()> {
+        self.write_line(&response.text)?;
+        if response.is_truncated() && !self.is_quiet() {
+            self.status(CUT_OFF)?;
+        }
+        Ok(())
     }
 
     /// Write an error message to stderr, styled with bold-red `error:` when

@@ -118,7 +118,7 @@ impl Chat<'_> {
                         text: response.text.clone(),
                         token_count: response.token_count,
                     }),
-                    OutputMode::Plain => output.write_line(&response.text),
+                    OutputMode::Plain => output.write_answer(response),
                 };
                 written.map_err(CliError::from)
             }

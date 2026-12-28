@@ -410,7 +410,7 @@ async fn report(finished: Finished<'_>) -> Result<(), CliError> {
             })?;
         }
         OutputMode::Plain => {
-            output.write_line(&response.text)?;
+            output.write_answer(response)?;
             if !output.is_quiet() {
                 for line in lines(files) {
                     output.status(&line)?;

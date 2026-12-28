@@ -1041,7 +1041,8 @@ the answer locally, allows two validation repairs, and exits nonzero with
 the last error if the answer still fails.
 
 With `--json`, single-shot chat and jobs report `schemaVersion: 2` and a
-final `stop_reason`. Check for `max_tokens` before forwarding prose. A
+final `stop_reason`. Check for `max_tokens` before forwarding prose. Without
+`--json`, a line on stderr says that the answer reached its token limit. A
 schema job returns `value` in place of `text` and can finish with `tool_use`.
 Plain mode prints the checked JSON directly. `input_tokens`, `output_tokens`
 and `reasoning_tokens` cover all rounds. `input_tokens` is uncached input.
