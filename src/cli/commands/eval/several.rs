@@ -76,9 +76,7 @@ pub(super) async fn execute(
         OutputMode::Plain => output.write_line(render(&over, &candidates).trim_end())?,
     }
     for candidate in &candidates {
-        let facts = facts.iter().find(|facts| facts.name == candidate.name);
-        let out = facts.and_then(|facts| facts.out.as_deref());
-        say_what_is_there(&candidate.over, out, output);
+        say_what_is_there(&candidate.over, output);
     }
 
     // The results are out. Whatever failed after this point fails the
@@ -354,6 +352,13 @@ fn render(over: &LineupOver, ran: &[CandidateOver]) -> String {
     against_the_baseline(&mut text, results, ran);
     if let Some(file) = &over.file {
         let _ = writeln!(text, "\nresults: {}", file.display());
+        if let Some(earlier) = &over.earlier_file {
+            let earlier = earlier.display();
+            let _ = writeln!(
+                text,
+                "'{earlier}' has a result of every model and was left as it was."
+            );
+        }
     }
     text
 }

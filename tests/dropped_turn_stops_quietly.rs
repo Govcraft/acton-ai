@@ -19,6 +19,10 @@ use tracing_subscriber::layer::SubscriberExt;
 /// has stopped, a child that tells its parent it has stopped, a parent that
 /// tells a child to stop. The last is logged under the turn too, once in some
 /// 2,400 turns. So one line about a turn is let pass.
+///
+/// acton-reactive logs a broadcast to a stopping subscriber differently from
+/// its pull request 35 on. Once acton-ai uses a release with that change, try
+/// again whether this can look for any failed delivery at all.
 fn unexpected(errors: &Errors) -> Vec<String> {
     let about = |part: &str| -> Vec<String> {
         let mut seen = errors.seen();

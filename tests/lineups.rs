@@ -18,9 +18,10 @@ use std::time::Duration;
 
 use acton_ai::accounting::Budget;
 use acton_ai::eval::{
-    Candidate, CandidateOver, CandidateStarted, CandidateState, DatasetFile, EvalSetup, Grader,
-    Lineup, LineupErrorKind, LineupNotice, LineupOver, LineupResults, LineupSetup, ReadLineup,
-    StartLineup, StopLineup, TrialFinished, TrialStarted, WhyInTurn, WhyNotFinished,
+    Candidate, CandidateOver, CandidateStarted, CandidateState, DatasetFile, EvalResults,
+    EvalSetup, Grader, Lineup, LineupErrorKind, LineupNotice, LineupOver, LineupResults,
+    LineupSetup, ReadLineup, StartLineup, StopLineup, TrialFinished, TrialStarted, WhyInTurn,
+    WhyNotFinished,
 };
 use acton_ai::job::JobSetup;
 use acton_ai::llm::SamplingParams;
@@ -362,6 +363,47 @@ async fn a_stop_ends_all_that_run_and_those_that_wait_never_begin() {
     assert_eq!(other.request_count(), 0);
     assert!(over.file.is_some(), "a trial was paid for");
     end(lineup).await;
+}
+
+#[tokio::test]
+async fn a_lineup_without_all_results_leaves_one_that_has_them() {
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let server = MockServer::start_looping(vec![Round::text("yes")]).await;
+    let place = Place::new(&[&server, &server], "");
+    let prepare = || async {
+        let eval = place.eval(3).out(place.home.path().join("out"));
+        let lineup = Lineup::prepare(place.job(), setup(eval, &["a", "b"])).await;
+        lineup.expect("it is ready")
+    };
+    let file = place.home.path().join("out/lineup.json");
+
+    let lineup = prepare().await;
+    let over = lineup.run().await.expect("it runs");
+    end(lineup).await;
+    assert_eq!(
+        (&over.file, &over.earlier_file),
+        (&Some(file.clone()), &None)
+    );
+    let whole = std::fs::read(&file).expect("it is there");
+
+    // Stopped as the second model begins.
+    let lineup = prepare().await;
+    let (front, mut hears) = front_end(&mut runtime).await;
+    started(&lineup, &front).await;
+    while !matches!(next(&mut hears).await, Heard::CandidateOver(_)) {}
+    lineup.handle().send(StopLineup).await;
+    let (_, over) = until_over(&mut hears).await;
+    end(lineup).await;
+
+    assert_eq!(
+        over.file,
+        Some(file.with_file_name("lineup-unfinished.json"))
+    );
+    assert_eq!(over.earlier_file, Some(file.clone()));
+    assert_eq!(std::fs::read(&file).expect("it is there"), whole);
+    let b = place.home.path().join("out/b/results.json");
+    let b = EvalResults::read(&b).expect("the second model's from before");
+    assert!(!b.interrupted);
 }
 
 #[tokio::test]

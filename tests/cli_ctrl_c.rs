@@ -223,8 +223,60 @@ async fn an_evaluation_stopped_before_its_first_trial_leaves_earlier_results_alo
     assert!(stderr.contains("0 of 3 trials finished"), "{stderr}");
     let said = "'out/results.json' is of an earlier run and was left as it was";
     assert!(stderr.contains(said), "{stderr}");
-    let records = "'out/records' holds a record of the trial that was cut short";
+    let records = "'out/unfinished/records' holds a record of the trial that was cut short";
     assert!(stderr.contains(records), "{stderr}");
+}
+
+#[tokio::test]
+async fn an_evaluation_that_is_stopped_says_where_its_part_is() {
+    let server = MockServer::start(vec![Round::text("done"), slow_answer()]).await;
+    let dir = project(&server);
+    std::fs::create_dir(dir.path().join("out")).expect("a folder");
+    std::fs::write(dir.path().join("out/results.json"), "\"earlier\"").expect("a file");
+    let args = ["eval", "work", "--dataset", "cases.jsonl", "--out", "out"];
+    let run = start(dir.path(), &args, Stdio::null());
+    until("the second case is under way", || {
+        server.request_count() == 2
+    })
+    .await;
+
+    ctrl_c(&run);
+    let output = over(run).await;
+
+    assert_eq!(read(&dir.path().join("out/results.json")), "earlier");
+    let part = read(&dir.path().join("out/unfinished/results.json"));
+    assert_eq!(part["summary"]["trials"], 1);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for said in [
+        "'out/results.json' is of an earlier run and was left as it was. What this one had done \
+         is in 'out/unfinished/results.json'",
+        "'out/unfinished/records' holds a record of",
+    ] {
+        assert!(stderr.contains(said), "{stderr}");
+    }
+}
+
+/// The signal decides the exit code, whatever the models came to.
+#[tokio::test]
+async fn a_comparison_of_models_that_is_stopped_ends_with_the_same_code() {
+    let server = MockServer::start(vec![Round::text("done"), slow_answer()]).await;
+    let dir = project(&server);
+    // With a tool that changes files, each model would need a copy of a
+    // git repository.
+    let config = dir.path().join("acton-ai.toml");
+    let written = std::fs::read_to_string(&config).expect("the config");
+    let without = written.replace(r#"tools = ["bash"]"#, "tools = []");
+    std::fs::write(&config, without).expect("config is written");
+    let args = ["eval", "work", "--dataset", "cases.jsonl"];
+    let models = ["--model", "local", "--model", "local,effort=high"];
+    let run = start(dir.path(), &[&args[..], &models].concat(), Stdio::null());
+    until("the second case is under way", || {
+        server.request_count() >= 2
+    })
+    .await;
+
+    ctrl_c(&run);
+    over(run).await;
 }
 
 /// Ctrl+C at a terminal reaches the grader as well.

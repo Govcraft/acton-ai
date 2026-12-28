@@ -18,6 +18,7 @@ use super::{LineupError, LineupErrorKind, LineupResults};
 use crate::accounting::BudgetStatus;
 use crate::again::files::{why_no_copy, FilesCopy, WhyNoCopy};
 use crate::eval::evaluation::Evaluation;
+use crate::eval::place::Place;
 use crate::eval::setup::{EvalSetup, EvaluationError};
 use crate::facade::{ActonAI, FinalUsage};
 use crate::job::ready::folder_at;
@@ -342,7 +343,7 @@ impl Lineup {
                 job: seat.plan.job.facts(),
                 at_once: seat.plan.at_once,
                 trials: seat.plan.planned(),
-                out: seat.plan.out.clone(),
+                out: seat.plan.place.as_ref().map(Place::folder),
             })
             .collect()
     }

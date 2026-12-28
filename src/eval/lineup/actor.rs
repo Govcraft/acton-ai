@@ -10,7 +10,7 @@
 //! twice by itself.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use acton_reactive::prelude::*;
@@ -29,6 +29,9 @@ use crate::types::{EvalId, LineupId};
 
 /// The file in the line-up's folder that holds its results.
 pub(super) const LINEUP_FILE: &str = "lineup.json";
+/// Where a line-up without all of its results goes when the file before has
+/// them.
+const UNFINISHED_FILE: &str = "lineup-unfinished.json";
 
 /// To a line-up: run every candidate, and tell this actor how it goes.
 ///
@@ -166,9 +169,12 @@ pub struct LineupOver {
     pub stopped: bool,
     /// The candidates side by side.
     pub results: LineupResults,
-    /// The `lineup.json` that was written. None is when no trial finished:
-    /// an earlier one is left as it is then.
+    /// The `lineup.json` that was written. None is when no trial finished.
+    /// It is called `lineup-unfinished.json` when a candidate has no result
+    /// here and every one had in the `lineup.json` that was there before.
     pub file: Option<PathBuf>,
+    /// The `lineup.json` of an earlier line-up that is still there.
+    pub earlier_file: Option<PathBuf>,
     /// Why that file could not be written, when it could not. The results
     /// stand: the trials were paid for.
     pub not_written: Option<String>,
@@ -676,6 +682,7 @@ fn lost(plan: &Plan, cut_short: Vec<TrialStarted>) -> EvaluationOver {
         file: None,
         not_written: None,
         earlier_file: None,
+        records: None,
         cut_short,
     }
 }
@@ -693,18 +700,22 @@ async fn close(table: Arc<Table>, began: Began, places: Vec<Place>, stopped: boo
         let any = results.finished.iter().any(|it| ran(it.summary.trials))
             || results.not_finished.iter().any(|it| ran(it.done));
         let file = table.out.as_ref().filter(|_| any);
-        let (file, not_written) = match file.map(|out| out.join(LINEUP_FILE)) {
+        let (file, not_written) = match file.map(|out| place_of(out, &results)) {
             None => (None, None),
             Some(file) => match write_whole(&file, "line-up", &results, &secrets) {
                 Ok(()) => (Some(file), None),
                 Err(error) => (None, Some(error.to_string())),
             },
         };
+        let earlier_file = table.out.as_ref().map(|out| out.join(LINEUP_FILE));
+        let earlier_file =
+            earlier_file.filter(|earlier| file.as_ref() != Some(earlier) && earlier.exists());
         LineupOver {
             id: table.id.clone(),
             stopped,
             results,
             file,
+            earlier_file,
             not_written,
         }
     });
@@ -719,6 +730,19 @@ async fn close(table: Arc<Table>, began: Began, places: Vec<Place>, stopped: boo
         // The runtime goes down, and whoever waits hears that instead.
         Err(error) => tracing::error!(%error, "the line-up was not put together"),
     }
+}
+
+/// The file in `out` for `results`. One that lacks a candidate's result does
+/// not take the place of one that has them all, nor of one that can't be
+/// read.
+fn place_of(out: &Path, results: &LineupResults) -> PathBuf {
+    let file = out.join(LINEUP_FILE);
+    let has_all = |lineup: &LineupResults| lineup.not_finished.is_empty();
+    let is_there = file.symlink_metadata().is_ok();
+    if has_all(results) || !is_there || LineupResults::read(&file).is_ok_and(|it| !has_all(&it)) {
+        return file;
+    }
+    out.join(UNFINISHED_FILE)
 }
 
 /// The candidates as `places` has them, in the table's order.

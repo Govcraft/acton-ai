@@ -385,9 +385,9 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
   records in ~/.local/share/acton-ai/again/conv_01k…/turn_01mar6580se9bbqm1t3cqxjbnk/again_01k…
 ```
 
-- **The check** is the one `/case` last proposed for the turn, or the one you wrote with `/case {"contains": "…"}`. Without one there is no pass or fail: each row shows the first line of the answer, and the summary says how many answers began the same way.
+- **The check** is the one `/case` last proposed for the turn, or the one you wrote with `/case {"contains": "…"}`. Without one there is no pass or fail: each row shows the first line of the answer, and the summary says how many answers have the same first line.
 - **Each run works on its own copy of the files**: a separate clone of the workspace's git repository in a temporary folder, with your uncommitted changes and untracked files laid over it, and no remote. Nothing a run does reaches your files, your branches or a server. The files are as they are now, not as they were when the turn began. Files git ignores are not copied, so a check that needs installed dependencies or a `.env` can fail in a copy for that reason alone. A copy is removed when its run ends, and when you stop the runs.
-- **A workspace that is not in a git repository** has no copy, and neither has one that git ignores or finds no file in. Its runs work in place, and every tool call that could change something is refused.
+- **A workspace that is not in a git repository** has no copy, and neither has a folder inside one that git ignores or that is empty. Its runs work in place, and every tool call that could change something is refused.
 - **What a run is given**: the turn's message and the conversation before it, the turn's own system prompt, its temperature, effort and other model settings, its limit on tool rounds, and the built-in tools. The prompt and the settings come from the turn's record, so a flag or a change made with `/settings` holds for the runs too. When the record lacks one of them, as for a turn that never reached a model, the screen says so and the runs use your config's. No MCP server and no skill is started, because those act outside the copy and several runs would do a real thing several times; the screen names the tools the turn called that the runs do not have. A run does not search the web. It has no session and no memory tool, and writes to neither. The project's saved facts are in its prompt when they were in the turn's.
 - **Approval**: nobody is asked during a run, so a tool call that could change something runs only when it is approved beforehand. Commands and the file tools are approved in a copy where the sandbox is proven to hold: before the runs start, a command in a run's own sandbox tries to write a file in your real workspace, and only its refusal counts. A sandbox that is configured but cannot enforce anything, as on macOS or with `hardening = "off"`, proves nothing, and neither does a probe that could not run. Without that proof, with the sandbox off, or outside a copy, such a call is refused. A `[tool_policy]` allow list, where you have one, decides instead, as it does for the chat. Of the chat's own `approval` setting only `deny` is carried into the runs, where it refuses every such call. The folders under `[sandbox.paths] read_write` are not carried over.
 - **Whom a run asks**: the model that the turn asked, where the turn was sent. When your configuration has no such provider any more, or its entry has another model or address by now, the screen names both and the runs start only with `/again go`: a conversation that stayed on this machine does not reach a service without your yes. The same holds for an older record that doesn't say where the turn was sent. Runs that stay on this machine and ask the turn's model need no such yes. No other provider or model stands in when the one that is named cannot answer: `failover` and `fallback_model` are for the chat, and such a run did not finish.
@@ -1243,7 +1243,9 @@ small cost is never shown as `$0.0000`.
 
 `--out DIR` writes `results.json` and one [run record](#record-a-run) per
 trial under `DIR/records/`. With `--json` the same results object is printed
-on stdout. Its `id` names the evaluation.
+on stdout. Its `id` names the evaluation. When `DIR` holds the complete results
+of an earlier run, those and their records are replaced only once every trial is
+done. Until then the new files are in `DIR/unfinished/`.
 
 ```bash
 jq '.summary, .verdict' eval/results.json
@@ -1260,8 +1262,9 @@ report says that it was stopped early, `results.json` says
 refuses such a file. The report leaves out the pass rate, which would be a mean
 over a part of the cases. Trials that were cut short are not counted, but the
 records they had begun are kept with the others, and the command says how many
-there are. If no trial had finished, an earlier `results.json` in the same
-directory stays as it is, and the command says so.
+there are. Complete results of an earlier run in the same directory stay as they
+are, records included, and the command says so. What the stopped run had done is
+then in `DIR/unfinished/`, with a `results.json` of its own.
 
 **A spending cap** from `[budget]` ends the evaluation when it is reached. No
 other trial starts, those that are out may finish, and the ones that never ran
@@ -1335,7 +1338,9 @@ path to the original files: they are the same for every model.
 **What is kept.** With `--out` each model has a folder of its own with the
 `results.json` and records of a single evaluation, so any of them serves as a
 later `--baseline`. `lineup.json` beside them holds the comparison and no answers,
-and `--json` prints the same.
+and `--json` prints the same. When a model has no result this time, a
+`lineup.json` that has one of every model stays, and the comparison goes into
+`lineup-unfinished.json`.
 
 **How it ends.** Without `--fail-under` or `--baseline` the command exits with
 code 0 whatever the models passed. With one of them it exits with 8 when any

@@ -56,6 +56,7 @@ mod evaluation;
 mod failure;
 mod grader;
 mod lineup;
+mod place;
 mod results;
 mod running;
 mod setup;
