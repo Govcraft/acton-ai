@@ -196,6 +196,45 @@ fn first_reason(case: &CaseResult) -> Option<String> {
     Some(shown)
 }
 
+/// Whether the change is more than chance, in words. `None` when nothing
+/// changed, or when the results don't say.
+fn by_chance(comparison: &Comparison) -> Option<String> {
+    let chance = comparison.change_by_chance?;
+    if comparison.regressed.is_empty() && comparison.improved.is_empty() {
+        return None;
+    }
+    let interval = comparison.change_interval_95;
+    let leaves_out_zero = interval.is_some_and(|[low, high]| low > 0.0 || high < 0.0);
+    let (says, and_so) = if comparison.is_shown() {
+        ("this is more than chance", "")
+    } else if leaves_out_zero {
+        (
+            "too few cases to rule out chance",
+            ". The interval leaves out zero because it is too narrow for so few",
+        )
+    } else {
+        ("this may be chance", "")
+    };
+    let goes_by = match comparison.trials_compared {
+        None => String::new(),
+        Some(1) => "going by the first trial of each case, ".to_string(),
+        Some(first) => format!("going by the first {first} trials of each case, "),
+    };
+    Some(format!(
+        "{goes_by}{says}: two equally good runs differ this much {} of the time{and_so}",
+        share(chance)
+    ))
+}
+
+/// A chance in percent, finer near the 5% that decides and never nothing.
+fn share(chance: f64) -> String {
+    match chance * 100.0 {
+        under if under < 0.1 => "less than 0.1%".to_string(),
+        under if under < 10.0 => format!("{under:.2}%"),
+        whole => format!("{whole:.1}%"),
+    }
+}
+
 fn compared(text: &mut String, comparison: &Comparison) {
     let _ = write!(
         text,
@@ -210,6 +249,9 @@ fn compared(text: &mut String, comparison: &Comparison) {
         let _ = write!(text, " (95% interval {} to {})", signed(low), signed(high));
     }
     text.push('\n');
+    if let Some(said) = by_chance(comparison) {
+        let _ = writeln!(text, "  {said}");
+    }
     for (label, moved) in [
         ("regressed", &comparison.regressed),
         ("improved", &comparison.improved),
@@ -381,6 +423,52 @@ mod tests {
              \x20 the dataset file has changed since the baseline\n\
              results: out/results.json\n"
         );
+    }
+
+    #[test]
+    fn a_change_is_called_more_than_chance_only_when_the_test_shows_it() {
+        let changed = |interval, chance: Option<f64>| {
+            let mut comparison = results().comparison.expect("there is one");
+            comparison.change_interval_95 = Some(interval);
+            comparison.change_by_chance = chance;
+            comparison
+        };
+        let may_be = by_chance(&changed([-1.48, 0.48], Some(0.5)));
+        assert_eq!(
+            may_be.expect("words"),
+            "this may be chance: two equally good runs differ this much 50.0% of the time"
+        );
+        let too_few = by_chance(&changed([-0.9, -0.1], Some(0.125)));
+        assert_eq!(
+            too_few.expect("words"),
+            "too few cases to rule out chance: two equally good runs differ this much 12.5% of \
+             the time. The interval leaves out zero because it is too narrow for so few"
+        );
+        let shown = by_chance(&changed([-0.9, -0.1], Some(0.0003)));
+        assert_eq!(
+            shown.expect("words"),
+            "this is more than chance: two equally good runs differ this much less than 0.1% \
+             of the time"
+        );
+
+        // The runs had different numbers of trials.
+        let goes_by = |trials| {
+            let mut comparison = changed([-1.48, 0.48], Some(1.0));
+            comparison.trials_compared = Some(trials);
+            by_chance(&comparison).expect("words")
+        };
+        assert_eq!(
+            goes_by(3),
+            "going by the first 3 trials of each case, this may be chance: two equally good \
+             runs differ this much 100.0% of the time"
+        );
+        assert!(goes_by(1).starts_with("going by the first trial of each case, this may"));
+
+        // A file from before 0.45 does not say, and no change is none.
+        assert_eq!(by_chance(&changed([-0.9, -0.1], None)), None);
+        let mut same = changed([0.0, 0.0], Some(1.0));
+        same.regressed.clear();
+        assert_eq!(by_chance(&same), None);
     }
 
     #[test]

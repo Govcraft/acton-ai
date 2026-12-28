@@ -22,7 +22,7 @@ use crate::input::{MessageQueue, Waiting};
 use crate::record::Recorded;
 use crate::session::note::Ending;
 use crate::stream::CollectedResponse;
-use crate::tools::present_plan::PLAN_NOTE;
+use crate::tools::present_plan::is_plan_note;
 use crate::types::TurnId;
 use std::sync::Arc;
 
@@ -134,7 +134,7 @@ impl View {
                         What::Noted(_) | What::MemoryChanged(_) | What::SkillsChanged(_)
                     )
                 })
-                .any(|what| matches!(what, What::Noted(note) if &**note == PLAN_NOTE))
+                .any(|what| matches!(what, What::Noted(note) if is_plan_note(note)))
     }
 
     /// What closing the chat now would cut short or leave undone, so that

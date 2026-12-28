@@ -1288,12 +1288,24 @@ acton-ai --set providers.local.model=qwen3:8b \
 
 ```
 baseline eval/main/results.json: 83.3% then, 66.7% now over 2 shared cases, change -16.7 points (95% interval -49.3 points to +16.0 points)
+  this may be chance: two equally good runs differ this much 100.0% of the time
   regressed: cancel 66.7% then, 33.3% now
 ```
 
 The change is the mean of the per-case differences, and the 95% interval
-comes from those differences. While the interval holds zero, the run is not
-shown to be better or worse. The report also lists cases only one of the runs
+comes from those differences. With few cases that interval is too narrow, so
+the line after it does not go by it. It comes from an exact test: if the two
+runs were equally good, how often would they still differ this much? At 5% or
+less the report calls the change more than chance. That takes at least six
+cases that all changed the same way. "This may be chance" does not mean that
+the runs are equally good: more cases can still show a difference. When the two
+runs had different numbers of trials, the test takes only the first trials of
+each case, as many as both runs have, and the line says how many. Give both runs
+the same `--trials` to use them all. A baseline that lists no trials gets no such
+line. In
+`results.json` the figure is `comparison.change_by_chance`, from 0 to 1. It has
+no part in what fails the command.
+The report also lists cases only one of the runs
 has, and says when the dataset file itself has changed.
 
 What fails the command:
