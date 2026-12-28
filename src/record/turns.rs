@@ -438,8 +438,9 @@ pub struct Recorded {
 /// Asks to hear when the record of a turn has been written. Answered with
 /// [`RecordKept`], at once when it already is.
 ///
-/// Only the conversation's last record is remembered. Ask about an older
-/// one with [`ReadRecord`]. It is still known once the conversation was let
+/// Only the record of the turn that began last is remembered. About an older
+/// one that is written the answer is [`RecordsErrorKind::NotBegun`]: read it
+/// with [`ReadRecord`]. The last is still known once the conversation was let
 /// go of: a front end can ask while it closes the chat.
 #[acton_message]
 #[non_exhaustive]
