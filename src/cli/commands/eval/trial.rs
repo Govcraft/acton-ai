@@ -4,13 +4,13 @@
 //! keeps the same record, so a trial that fails can be read the way any
 //! other run is.
 
-use super::results::{Scored, TrialError, TrialResult};
 use crate::again::bench::{Trial, Trials};
 use crate::case::{Case, Observed, Said};
 use crate::cli::error::CliError;
 use crate::cli::output::OutputWriter;
 use crate::cli::stopping::unless;
 use crate::error::ActonAIError;
+use crate::eval::{Scored, TrialError, TrialResult};
 use crate::job::{Job, JobAnswer, JobEnding, JobInput};
 use crate::record::RunRecord;
 use crate::stream::CollectedResponse;

@@ -1,0 +1,571 @@
+//! Tests of the numbers, the bar and the files.
+
+use std::path::{Path, PathBuf};
+
+use super::compare::{Baseline, BaselineCase, Comparison};
+use super::results::{by_case, CaseResult, DatasetInfo, Scored, Spread, Summary, TrialResult};
+use super::verdict::Judged;
+use super::*;
+
+fn trial(number: usize, passed: bool) -> TrialResult {
+    TrialResult {
+        trial: number,
+        passed,
+        failures: Vec::new(),
+        error: None,
+        answer: None,
+        record: None,
+        duration_ms: 100 * u64::try_from(number).expect("a small number"),
+        input_tokens: 10,
+        cache_read_tokens: 30,
+        cache_creation_tokens: 3,
+        output_tokens: 5,
+        cost_microusd: Some(2_000),
+        tool_calls: Vec::new(),
+        history_shortened: false,
+        cut_off: false,
+    }
+}
+
+/// A case that passed `passed` of `of` trials.
+fn case(id: &str, passed: usize, of: usize) -> CaseResult {
+    let scored = (1..=of)
+        .map(|number| Scored {
+            case: 0,
+            result: trial(number, number <= passed),
+        })
+        .collect();
+    by_case(&[id.to_string()], scored).remove(0)
+}
+
+fn baseline(cases: &[(&str, f64)]) -> Baseline {
+    Baseline {
+        name: "old.json".to_string(),
+        dataset: dataset("same"),
+        cases: cases
+            .iter()
+            .map(|(id, pass_rate)| BaselineCase {
+                id: (*id).to_string(),
+                pass_rate: *pass_rate,
+            })
+            .collect(),
+    }
+}
+
+fn dataset(digest: &str) -> DatasetInfo {
+    DatasetInfo {
+        path: "cases.jsonl".to_string(),
+        blake3: digest.to_string(),
+        cases: 2,
+    }
+}
+
+fn close(left: f64, right: f64) -> bool {
+    (left - right).abs() < 1e-9
+}
+
+/// `case`, with its failed trials ended by a failure of class `kind`.
+fn failing_with(mut case: CaseResult, kind: &str) -> CaseResult {
+    for trial in case.trials.iter_mut().filter(|trial| !trial.passed) {
+        trial.error = Some(TrialError {
+            kind: kind.to_string(),
+            message: "it failed".to_string(),
+        });
+    }
+    case
+}
+
+fn judged(cases: &[CaseResult], bar: Bar, before: Option<&Baseline>) -> Judged {
+    Judged::of(&dataset("same"), cases, bar, before)
+}
+
+fn verdict(cases: &[CaseResult], bar: Bar) -> Verdict {
+    judged(cases, bar, None).verdict
+}
+
+fn said(verdict: &Verdict) -> Vec<String> {
+    verdict.reasons.iter().map(ToString::to_string).collect()
+}
+
+#[test]
+fn trials_are_grouped_under_their_cases_in_dataset_order() {
+    let ids = ["a".to_string(), "b".to_string()];
+    let scored = vec![
+        Scored {
+            case: 1,
+            result: trial(2, false),
+        },
+        Scored {
+            case: 0,
+            result: trial(1, true),
+        },
+        Scored {
+            case: 1,
+            result: trial(1, true),
+        },
+    ];
+
+    let cases = by_case(&ids, scored);
+
+    assert_eq!(cases[0].id, "a");
+    assert_eq!(cases[0].passed, 1);
+    assert!(close(cases[0].pass_rate, 1.0));
+    assert_eq!(cases[1].id, "b");
+    let numbers: Vec<usize> = cases[1].trials.iter().map(|trial| trial.trial).collect();
+    assert_eq!(numbers, [1, 2]);
+    assert!(close(cases[1].pass_rate, 0.5));
+}
+
+#[test]
+fn the_summary_counts_trials_and_averages_the_cases() {
+    let cases = [case("a", 4, 4), case("b", 2, 4)];
+
+    let summary = Summary::of(&cases);
+
+    assert_eq!(summary.cases, 2);
+    assert_eq!(summary.trials, 8);
+    assert_eq!(summary.passed, 6);
+    assert_eq!(summary.errors, 0);
+    assert!(close(summary.pass_rate, 0.75));
+    // Two cases at 1.0 and 0.5: deviation 0.3536, over the root of two.
+    assert!(close(summary.pass_rate_stderr.expect("two cases"), 0.25));
+    assert_eq!(summary.input_tokens, 80);
+    assert_eq!(summary.cache_read_tokens, 240);
+    assert_eq!(summary.cache_creation_tokens, 24);
+    assert_eq!(summary.output_tokens, 40);
+    assert!(close(
+        summary.cost_usd.expect("every trial is priced"),
+        0.016
+    ));
+    assert_eq!(
+        summary.duration_ms,
+        Spread {
+            mean: 250,
+            p50: 200,
+            p95: 400
+        }
+    );
+}
+
+#[test]
+fn a_trial_keeps_the_cached_input_it_was_given() {
+    let json = serde_json::to_value(trial(1, true)).expect("a trial serializes");
+
+    assert_eq!(json["input_tokens"], 10);
+    assert_eq!(json["cache_read_tokens"], 30);
+    assert_eq!(json["cache_creation_tokens"], 3);
+}
+
+#[test]
+fn a_trial_written_before_cache_counts_reads_back_with_none_cached() {
+    let older = serde_json::json!({
+        "trial": 1,
+        "passed": true,
+        "duration_ms": 100,
+        "input_tokens": 10,
+        "output_tokens": 5,
+        "cost_microusd": null,
+    });
+
+    let read: TrialResult = serde_json::from_value(older).expect("an older trial reads");
+
+    assert_eq!(read.input_tokens, 10);
+    assert_eq!(read.cache_read_tokens, 0);
+    assert_eq!(read.cache_creation_tokens, 0);
+}
+
+#[test]
+fn one_case_has_no_error_bar_and_an_unpriced_trial_leaves_no_total() {
+    let mut only = case("a", 1, 2);
+    only.trials[1].cost_microusd = None;
+
+    let summary = Summary::of(&[only]);
+
+    assert_eq!(summary.pass_rate_stderr, None);
+    assert_eq!(summary.cost_usd, None);
+}
+
+#[test]
+fn a_comparison_pairs_the_cases_both_runs_have() {
+    let before = baseline(&[("a", 1.0), ("b", 1.0), ("gone", 1.0)]);
+    let cases = [case("a", 4, 4), case("b", 2, 4), case("new", 0, 4)];
+
+    let comparison =
+        Comparison::between(&before, &dataset("other"), &cases).expect("two cases are shared");
+
+    assert_eq!(comparison.shared_cases, 2);
+    assert!(close(comparison.baseline_pass_rate, 1.0));
+    assert!(close(comparison.pass_rate, 0.75));
+    assert!(close(comparison.change, -0.25));
+    // Differences 0 and -0.5: deviation 0.3536, over the root of two.
+    assert!(close(
+        comparison.change_stderr.expect("two shared cases"),
+        0.25
+    ));
+    let [low, high] = comparison.change_interval_95.expect("two shared cases");
+    assert!(close(low, -0.74) && close(high, 0.24), "{low} {high}");
+    assert_eq!(comparison.regressed.len(), 1);
+    assert_eq!(comparison.regressed[0].id, "b");
+    assert!(comparison.improved.is_empty());
+    assert_eq!(comparison.only_in_baseline, ["gone"]);
+    assert_eq!(comparison.only_in_this_run, ["new"]);
+    assert!(comparison.dataset_changed);
+}
+
+#[test]
+fn runs_with_no_case_in_common_cannot_be_compared() {
+    let before = baseline(&[("x", 1.0)]);
+
+    assert_eq!(
+        Comparison::between(&before, &dataset("same"), &[case("a", 1, 1)]),
+        None
+    );
+}
+
+#[test]
+fn a_bar_missed_only_by_provider_failures_is_left_undecided() {
+    let cases = [failing_with(case("a", 1, 3), "provider"), case("b", 2, 2)];
+
+    let judged = judged(&cases, Bar::every_trial(), None);
+
+    // The trials themselves are counted as they ran.
+    assert_eq!(judged.summary.passed, 3);
+    assert_eq!(judged.summary.errors, 2);
+    assert!(!judged.verdict.passed);
+    assert!(judged.verdict.undecided);
+    assert_eq!(
+        judged.verdict.reasons[1],
+        Missed::LostAtTheProvider { trials: 2 }
+    );
+}
+
+#[test]
+fn only_the_providers_failures_are_set_aside() {
+    // A wrong answer, a run stopped at its limit and a missing structured
+    // answer are all the job's own doing.
+    let cases = [
+        case("wrong", 0, 2),
+        failing_with(case("limit", 0, 2), "limit_reached"),
+        failing_with(case("silent", 0, 2), "no_answer"),
+    ];
+
+    for case in cases {
+        let verdict = verdict(&[case], Bar::every_trial());
+        assert!(!verdict.passed && !verdict.undecided, "{verdict:?}");
+    }
+}
+
+#[test]
+fn a_bar_still_missed_with_the_provider_excused_is_a_failed_evaluation() {
+    // One run was lost to the provider, and another answer was wrong.
+    let cases = [failing_with(case("a", 1, 2), "provider"), case("b", 1, 2)];
+
+    let verdict = verdict(&cases, Bar::every_trial());
+
+    assert!(!verdict.passed);
+    assert!(!verdict.undecided);
+    assert_eq!(verdict.reasons.len(), 1);
+}
+
+#[test]
+fn an_undecided_verdict_says_so_in_the_results_and_a_decided_one_does_not() {
+    let decided = verdict(&[case("a", 0, 1)], Bar::every_trial());
+    let lost = failing_with(case("a", 0, 1), "provider");
+    let undecided = verdict(&[lost], Bar::every_trial());
+
+    let decided = serde_json::to_value(&decided).expect("it serializes");
+    let undecided = serde_json::to_value(&undecided).expect("it serializes");
+
+    assert_eq!(decided.get("undecided"), None);
+    assert_eq!(undecided["undecided"], true);
+}
+
+#[test]
+fn the_bar_is_a_floor_and_a_largest_fall() {
+    let cases = [case("a", 4, 4), case("b", 2, 4)];
+    let before = baseline(&[("a", 1.0), ("b", 1.0)]);
+    let bar = |floor, drop| Bar::default().fail_under(floor).max_drop(drop);
+
+    // 75% meets a floor of 75% and a fall of 25 points is allowed 25.
+    assert!(
+        judged(&cases, bar(0.75, 0.25), Some(&before))
+            .verdict
+            .passed
+    );
+
+    let missed = judged(&cases, bar(0.8, 0.1), Some(&before)).verdict;
+    assert!(!missed.passed);
+    assert_eq!(
+        said(&missed),
+        [
+            "the pass rate is 75.0%, under the 80.0% asked for",
+            "the pass rate fell 25.0 points from the baseline (100.0% to 75.0%), more than the \
+             10.0 points allowed",
+        ]
+    );
+
+    // With no floor and no baseline there is nothing to miss.
+    assert!(verdict(&cases, Bar::default()).passed);
+}
+
+#[test]
+fn a_run_that_got_better_passes_any_allowed_fall() {
+    let before = baseline(&[("a", 0.5)]);
+
+    let judged = judged(&[case("a", 4, 4)], Bar::default(), Some(&before));
+
+    assert!(judged.verdict.passed);
+    let comparison = judged.comparison.expect("one shared case");
+    assert_eq!(comparison.improved[0].id, "a");
+}
+
+#[test]
+fn a_rate_is_trusted_by_its_cases_and_not_by_how_often_they_ran() {
+    let trusted = |cases: &[CaseResult]| Summary::of(cases).trust().expect("trials ran");
+
+    // Four trials of one case are four observations, of two cases two.
+    let one = trusted(&[case("a", 4, 4)]);
+    let two = trusted(&[case("a", 2, 2), case("b", 2, 2)]);
+
+    assert_eq!((one.passed, one.of), (4, 4));
+    let as_low_as = |rate: crate::again::PassRate| match rate.doubt {
+        crate::again::Doubt::AsLowAs(low) => low,
+        other => panic!("every trial passed, and the doubt is {other:?}"),
+    };
+    assert!(as_low_as(two) < as_low_as(one));
+    assert_eq!(Summary::of(&[]).trust(), None);
+}
+
+/// A results file the command wrote before its results were public.
+fn saved(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/eval")
+        .join(name)
+}
+
+/// `body` as a file of its own.
+fn written(body: &str) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("results.json");
+    std::fs::write(&path, body).expect("the file is written");
+    (dir, path)
+}
+
+fn json(path: &Path) -> serde_json::Value {
+    let text = std::fs::read_to_string(path).expect("the file reads");
+    serde_json::from_str(&text).expect("the file is JSON")
+}
+
+#[test]
+fn a_saved_run_reads_back_whole() {
+    for name in ["earlier.json", "later.json"] {
+        let path = saved(name);
+
+        let results = EvalResults::read(&path).expect("the results read");
+
+        let again = serde_json::to_value(&results).expect("they serialize");
+        assert_eq!(again, json(&path), "{name}");
+    }
+}
+
+#[test]
+fn a_saved_run_comes_to_the_same_numbers_when_judged_again() {
+    let earlier = EvalResults::read(&saved("earlier.json")).expect("the results read");
+    let later = EvalResults::read(&saved("later.json")).expect("the results read");
+    let before = Baseline::of("out/main/results.json", &earlier).expect("it ran whole");
+
+    assert_eq!(later.compared_with(&before), later.comparison);
+    let verdict = later.held_to(Bar::default().max_drop(0.05), Some(&before));
+    assert!(verdict.undecided);
+    assert_eq!(said(&verdict), said(&later.verdict));
+    assert_eq!(Summary::of(&later.cases), later.summary);
+}
+
+#[test]
+fn a_run_saved_before_cache_counts_reads_back_with_none_cached() {
+    let mut older = json(&saved("earlier.json"));
+    let forget = |counts: &mut serde_json::Value| {
+        let counts = counts.as_object_mut().expect("an object");
+        counts.remove("cache_read_tokens").expect("it was there");
+        counts
+            .remove("cache_creation_tokens")
+            .expect("it was there");
+    };
+    forget(&mut older["summary"]);
+    for case in older["cases"].as_array_mut().expect("the cases") {
+        for trial in case["trials"].as_array_mut().expect("the trials") {
+            forget(trial);
+        }
+    }
+    let (_dir, path) = written(&older.to_string());
+
+    let results = EvalResults::read(&path).expect("the older results read");
+
+    assert_eq!(results.summary.cache_read_tokens, 0);
+    assert_eq!(results.summary.trials, 6);
+}
+
+#[test]
+fn a_baseline_needs_only_what_a_comparison_looks_at() {
+    let (_dir, path) = written(
+        r#"{"schemaVersion": 1, "dataset": {"path": "c", "blake3": "x", "cases": 1},
+            "cases": [{"id": "a", "pass_rate": 1.0}]}"#,
+    );
+
+    let before = Baseline::read(&path).expect("the baseline reads");
+
+    assert_eq!(before.name, path.display().to_string());
+    assert!(before.shares_a_case(["b", "a"]));
+    assert!(!before.shares_a_case(["b"]));
+    let error = EvalResults::read(&path).expect_err("these are not whole results");
+    assert!(matches!(error.kind, EvalErrorKind::NotResults { .. }));
+}
+
+/// Two cases to run three times each, and what had finished: one trial of
+/// the first, which failed.
+fn stopped_early() -> EvalResults {
+    let ran = RanAs {
+        job: "support".to_string(),
+        started_at: "2026-12-28T00:00:00Z".to_string(),
+        duration_ms: 100,
+        dataset: dataset("same"),
+        trials_per_case: 3,
+        concurrency: 1,
+        provider: serde_json::Value::Null,
+        sampling: serde_json::Value::Null,
+        grader: None,
+    };
+    let scored = vec![Scored {
+        case: 0,
+        result: trial(1, false),
+    }];
+    let cases = by_case(&["a".to_string(), "b".to_string()], scored);
+    let before = baseline(&[("a", 1.0), ("b", 1.0)]);
+    EvalResults::of(ran, cases, Bar::every_trial(), Some(&before))
+}
+
+#[test]
+fn a_run_that_was_stopped_early_settles_nothing() {
+    let results = stopped_early();
+
+    assert!(results.interrupted);
+    // The case nothing is known of is not there as one that failed.
+    assert_eq!(results.summary.cases, 1);
+    assert_eq!(results.comparison, None);
+    assert!(!results.verdict.passed && results.verdict.undecided);
+    let why = [Missed::Interrupted {
+        done: 1,
+        planned: 6,
+    }];
+    assert_eq!(results.verdict.reasons, why);
+    assert_eq!(
+        said(&results.verdict),
+        ["it was stopped with 1 of 6 trials finished"]
+    );
+
+    // The same goes for a program that looks at it later.
+    let before = baseline(&[("a", 1.0)]);
+    assert_eq!(results.compared_with(&before), None);
+    let verdict = results.held_to(Bar::default(), Some(&before));
+    assert!(verdict.undecided);
+    assert_eq!(verdict.reasons, why);
+}
+
+#[test]
+fn a_run_that_was_stopped_early_is_no_baseline() {
+    let results = stopped_early();
+    let saved = serde_json::to_string(&results).expect("they serialize");
+    let (_dir, path) = written(&saved);
+
+    assert!(
+        EvalResults::read(&path)
+            .expect("it can be looked at")
+            .interrupted
+    );
+    assert_eq!(Baseline::of("old", &results), None);
+    let error = Baseline::read(&path).expect_err("it is no measure");
+
+    assert_eq!(error.kind, EvalErrorKind::Interrupted);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "baseline '{}': that evaluation was stopped before it was done, so it is no measure \
+             for this one",
+            path.display()
+        )
+    );
+}
+
+#[test]
+fn answers_that_were_cut_off_are_counted() {
+    let mut case = case("a", 2, 2);
+    case.trials[1].cut_off = true;
+
+    assert_eq!(Summary::of(&[case]).cut_off, 1);
+}
+
+#[test]
+fn a_later_layout_is_refused_as_that_whatever_else_is_in_the_file() {
+    let (_dir, path) = written(r#"{"schemaVersion": 2, "cases": "somewhere else"}"#);
+
+    let error = Baseline::read(&path).expect_err("it is of a later layout");
+
+    assert_eq!(error.kind, EvalErrorKind::OtherLayout { found: 2 });
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "baseline '{}': it was written by a later version of acton-ai: its schemaVersion \
+             is 2, and this version reads 1",
+            path.display()
+        )
+    );
+}
+
+#[test]
+fn a_file_that_holds_no_results_says_so() {
+    for body in ["not json", "[]", r#"{"cases": []}"#] {
+        let (_dir, path) = written(body);
+
+        let error = EvalResults::read(&path).expect_err("it holds no results");
+
+        let said = error.to_string();
+        assert!(said.contains("it is not an eval results file"), "{said}");
+    }
+}
+
+#[test]
+fn a_trials_record_is_found_only_inside_the_results_folder() {
+    let file = Path::new("out/results.json");
+    let named = |record: &str| {
+        let trial = TrialResult {
+            record: Some(record.to_string()),
+            ..trial(1, true)
+        };
+        trial.record_beside(file)
+    };
+
+    assert_eq!(
+        named("records/0001-a-t1.json"),
+        Some(PathBuf::from("out/records/0001-a-t1.json"))
+    );
+    assert_eq!(named("../secrets.json"), None);
+    assert_eq!(named("records/../../secrets.json"), None);
+    assert_eq!(named("/etc/passwd"), None);
+    assert_eq!(trial(1, true).record_beside(file), None);
+}
+
+#[test]
+fn a_dataset_is_read_with_its_digest() {
+    let (_dir, path) = written(r#"{"id": "a", "input": "x", "expect": {"contains": "y"}}"#);
+
+    let read = DatasetFile::read(&path).expect("the dataset reads");
+
+    assert_eq!(read.info.cases, 1);
+    assert_eq!(read.dataset.cases[0].id, "a");
+    assert_eq!(read.info.blake3.len(), 64);
+
+    let (_dir, path) = written("no case");
+    let error = DatasetFile::read(&path).expect_err("the line is no case");
+    assert!(matches!(error.kind, EvalErrorKind::NotADataset(_)));
+    assert!(error.to_string().starts_with("dataset '"), "{error}");
+}

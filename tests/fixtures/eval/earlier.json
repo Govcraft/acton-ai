@@ -1,0 +1,157 @@
+{
+  "schemaVersion": 1,
+  "acton_ai_version": "0.44.0-dev",
+  "job": "support",
+  "started_at": "2026-12-27T07:10:27Z",
+  "duration_ms": 334,
+  "dataset": {
+    "path": "cases.jsonl",
+    "blake3": "9cf89929147ae80d633c046fdda86f8ae7999cd5d67e97774ac823c55716ec24",
+    "cases": 3
+  },
+  "trials_per_case": 2,
+  "concurrency": 1,
+  "provider": {
+    "base_url": "http://127.0.0.1:18777/v1",
+    "model": "scripted",
+    "name": "local",
+    "type": "openai-compatible"
+  },
+  "sampling": {
+    "temperature": 0.2
+  },
+  "summary": {
+    "cases": 3,
+    "trials": 6,
+    "passed": 3,
+    "errors": 2,
+    "pass_rate": 0.5,
+    "pass_rate_stderr": 0.28867513459481287,
+    "input_tokens": 160,
+    "cache_read_tokens": 320,
+    "cache_creation_tokens": 0,
+    "output_tokens": 36,
+    "cost_usd": null,
+    "duration_ms": {
+      "mean": 47,
+      "p50": 54,
+      "p95": 57
+    }
+  },
+  "verdict": {
+    "passed": false,
+    "reasons": [
+      "the pass rate is 50.0%, under the 100.0% asked for"
+    ]
+  },
+  "cases": [
+    {
+      "id": "refund",
+      "passed": 2,
+      "pass_rate": 1.0,
+      "trials": [
+        {
+          "trial": 1,
+          "passed": true,
+          "answer": "Your refund arrives in 5 days.",
+          "record": "records/0001-refund-t1.json",
+          "duration_ms": 14,
+          "input_tokens": 40,
+          "cache_read_tokens": 80,
+          "cache_creation_tokens": 0,
+          "output_tokens": 9,
+          "cost_microusd": 165,
+          "tool_calls": []
+        },
+        {
+          "trial": 2,
+          "passed": true,
+          "answer": "Your refund arrives in 5 days.",
+          "record": "records/0001-refund-t2.json",
+          "duration_ms": 51,
+          "input_tokens": 40,
+          "cache_read_tokens": 80,
+          "cache_creation_tokens": 0,
+          "output_tokens": 9,
+          "cost_microusd": 165,
+          "tool_calls": []
+        }
+      ]
+    },
+    {
+      "id": "cancel",
+      "passed": 1,
+      "pass_rate": 0.5,
+      "trials": [
+        {
+          "trial": 1,
+          "passed": true,
+          "answer": "It is cancelled.",
+          "record": "records/0002-cancel-t1.json",
+          "duration_ms": 55,
+          "input_tokens": 40,
+          "cache_read_tokens": 80,
+          "cache_creation_tokens": 0,
+          "output_tokens": 9,
+          "cost_microusd": 165,
+          "tool_calls": []
+        },
+        {
+          "trial": 2,
+          "passed": false,
+          "failures": [
+            "the answer does not match /cancelled/"
+          ],
+          "answer": "I can't do that.",
+          "record": "records/0002-cancel-t2.json",
+          "duration_ms": 57,
+          "input_tokens": 40,
+          "cache_read_tokens": 80,
+          "cache_creation_tokens": 0,
+          "output_tokens": 9,
+          "cost_microusd": 165,
+          "tool_calls": []
+        }
+      ]
+    },
+    {
+      "id": "outage",
+      "passed": 0,
+      "pass_rate": 0.0,
+      "trials": [
+        {
+          "trial": 1,
+          "passed": false,
+          "error": {
+            "kind": "provider",
+            "message": "LLM provider error: provider 'local': the provider refused the request (HTTP 400)"
+          },
+          "record": "records/0003-outage-t1.json",
+          "duration_ms": 54,
+          "input_tokens": 0,
+          "cache_read_tokens": 0,
+          "cache_creation_tokens": 0,
+          "output_tokens": 0,
+          "cost_microusd": null,
+          "tool_calls": []
+        },
+        {
+          "trial": 2,
+          "passed": false,
+          "error": {
+            "kind": "provider",
+            "message": "LLM provider error: provider 'local': the provider refused the request (HTTP 400)"
+          },
+          "record": "records/0003-outage-t2.json",
+          "duration_ms": 54,
+          "input_tokens": 0,
+          "cache_read_tokens": 0,
+          "cache_creation_tokens": 0,
+          "output_tokens": 0,
+          "cost_microusd": null,
+          "tool_calls": []
+        }
+      ]
+    }
+  ]
+}

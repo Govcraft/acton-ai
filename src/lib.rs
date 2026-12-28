@@ -85,6 +85,7 @@ pub mod clock;
 pub mod config;
 pub mod conversation;
 pub mod error;
+pub mod eval;
 pub mod extract;
 pub mod facade;
 pub mod fips;

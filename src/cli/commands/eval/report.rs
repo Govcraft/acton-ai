@@ -1,15 +1,16 @@
 //! The evaluation as a person reads it at a terminal.
 
-use super::results::{percent, CaseResult, Comparison, Results, Summary};
 use super::trial::seconds;
 use crate::accounting::pricing::Usd;
+use crate::again::Doubt;
+use crate::eval::{percent, CaseResult, Comparison, EvalResults, Summary};
 use std::fmt::Write as _;
 
 /// How wide a failure reason may run before it is cut.
 const REASON_WIDTH: usize = 100;
 
 /// Renders `results` as the text `eval` prints without `--json`.
-pub(super) fn render(results: &Results, results_file: Option<&str>) -> String {
+pub(super) fn render(results: &EvalResults, results_file: Option<&str>) -> String {
     let mut text = String::new();
     let summary = &results.summary;
     let model = results.provider["model"]
@@ -61,19 +62,7 @@ pub(super) fn render(results: &Results, results_file: Option<&str>) -> String {
         summary.trials,
         percent(summary.pass_rate)
     );
-    // Cases are the independent observations when there are several;
-    // with one case, its trials are.
-    let units = if summary.cases > 1 {
-        (summary.cases, "cases")
-    } else {
-        (summary.trials, "trials")
-    };
-    if let Some(trust) = super::results::trust(
-        summary.passed,
-        summary.trials,
-        units,
-        summary.pass_rate_stderr,
-    ) {
+    if let Some(trust) = trust(summary) {
         let _ = write!(text, " ({trust})");
     }
     text.push('\n');
@@ -122,6 +111,39 @@ pub(super) fn render(results: &Results, results_file: Option<&str>) -> String {
         let _ = writeln!(text, "results: {file}");
     }
     text
+}
+
+/// How far the pass rate can be trusted, in words. `None` when nothing can
+/// be said: the scatter of one case's trials is not that of the job.
+fn trust(summary: &Summary) -> Option<String> {
+    let doubt = summary.trust()?.doubt;
+    let units = match (summary.cases, doubt) {
+        (0 | 1, Doubt::StandardError(_)) => return None,
+        (0 | 1, _) => (summary.trials, "trials"),
+        (cases, _) => (cases, "cases"),
+    };
+    Some(doubted(doubt, units))
+}
+
+/// How far a pass rate of `units` observations can be trusted, in words,
+/// for `eval`'s report and the chat's `/again` alike.
+///
+/// At the two ends the standard error of the runs is zero, and "0.0
+/// points" after five runs reads as certainty. What is said there is how
+/// far from the end the true rate can still be: five passes of five are
+/// consistent with a true rate of 57%.
+pub(crate) fn doubted(doubt: Doubt, (units, unit): (usize, &str)) -> String {
+    match doubt {
+        Doubt::StandardError(error) => format!("standard error {:.1} points", error * 100.0),
+        Doubt::AsLowAs(low) => format!(
+            "{units} {unit}: the true rate may be as low as {:.0}%",
+            low * 100.0
+        ),
+        Doubt::AsHighAs(high) => format!(
+            "{units} {unit}: the true rate may be as high as {:.0}%",
+            high * 100.0
+        ),
+    }
 }
 
 /// The tokens every trial used, named as `results.json` names them.
@@ -209,118 +231,93 @@ fn signed(change: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::results::{
-        by_case, Bar, Baseline, BaselineCase, DatasetInfo, Scored, Summary, TrialError,
-        TrialResult, Verdict, RESULTS_SCHEMA_VERSION,
-    };
     use super::*;
-    use serde_json::json;
 
-    fn trial(number: usize, failure: Option<&str>) -> TrialResult {
-        TrialResult {
-            trial: number,
-            passed: failure.is_none(),
-            failures: failure.into_iter().map(str::to_string).collect(),
-            error: None,
-            answer: Some("an answer".to_string()),
-            record: None,
-            duration_ms: 1200,
-            input_tokens: 100,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-            output_tokens: 20,
-            cost_microusd: Some(1_500),
-            tool_calls: Vec::new(),
-            history_shortened: false,
-            cut_off: false,
+    /// Two cases run twice each: one passed both times, one failed a check
+    /// and then broke, and an earlier run had passed both.
+    const TWO_CASES: &str = r#"{
+        "schemaVersion": 1,
+        "acton_ai_version": "0.0.0",
+        "job": "support",
+        "started_at": "2026-12-25T00:00:00Z",
+        "duration_ms": 5000,
+        "dataset": { "path": "cases.jsonl", "blake3": "now", "cases": 2 },
+        "trials_per_case": 2,
+        "concurrency": 1,
+        "provider": { "name": "local", "model": "scripted" },
+        "summary": {
+            "cases": 2, "trials": 4, "passed": 2, "errors": 1,
+            "pass_rate": 0.5, "pass_rate_stderr": 0.5,
+            "input_tokens": 400, "cache_read_tokens": 0, "cache_creation_tokens": 0,
+            "output_tokens": 80, "cost_usd": 0.006,
+            "duration_ms": { "mean": 1200, "p50": 1200, "p95": 1200 }
+        },
+        "comparison": {
+            "baseline": "old/results.json",
+            "shared_cases": 2, "baseline_pass_rate": 1.0, "pass_rate": 0.5,
+            "change": -0.5, "change_stderr": 0.5, "change_interval_95": [-1.48, 0.48],
+            "regressed": [{ "id": "cancel", "baseline": 1.0, "now": 0.0 }],
+            "improved": [], "only_in_baseline": [], "only_in_this_run": [],
+            "dataset_changed": true
+        },
+        "verdict": { "passed": false, "reasons": ["it fell"] },
+        "cases": [
+            { "id": "refund", "passed": 2, "pass_rate": 1.0, "trials": [
+                { "trial": 1, "passed": true, "answer": "an answer", "duration_ms": 1200,
+                  "input_tokens": 100, "output_tokens": 20, "cost_microusd": 1500 },
+                { "trial": 2, "passed": true, "answer": "an answer", "duration_ms": 1200,
+                  "input_tokens": 100, "output_tokens": 20, "cost_microusd": 1500 }
+            ] },
+            { "id": "cancel", "passed": 0, "pass_rate": 0.0, "trials": [
+                { "trial": 1, "passed": false, "answer": "an answer",
+                  "failures": ["the answer does not contain \"cancelled\""],
+                  "duration_ms": 1200, "input_tokens": 100, "output_tokens": 20,
+                  "cost_microusd": 1500 },
+                { "trial": 2, "passed": false,
+                  "error": { "kind": "provider", "message": "the request failed" },
+                  "duration_ms": 1200, "input_tokens": 100, "output_tokens": 20,
+                  "cost_microusd": 1500 }
+            ] }
+        ]
+    }"#;
+
+    fn results() -> EvalResults {
+        serde_json::from_str(TWO_CASES).expect("the results read")
+    }
+
+    fn summed(cases: usize, passed: usize, trials: usize, error: Option<f64>) -> Summary {
+        Summary {
+            cases,
+            passed,
+            trials,
+            pass_rate_stderr: error,
+            ..results().summary
         }
     }
 
-    fn results() -> Results {
-        let ids = ["refund".to_string(), "cancel".to_string()];
-        let mut broken = trial(2, None);
-        broken.passed = false;
-        broken.error = Some(TrialError {
-            kind: "provider".to_string(),
-            message: "the request failed".to_string(),
-        });
-        let scored = vec![
-            Scored {
-                case: 0,
-                result: trial(1, None),
-            },
-            Scored {
-                case: 0,
-                result: trial(2, None),
-            },
-            Scored {
-                case: 1,
-                result: trial(1, Some("the answer does not contain \"cancelled\"")),
-            },
-            Scored {
-                case: 1,
-                result: broken,
-            },
-        ];
-        let cases = by_case(&ids, scored);
-        let summary = Summary::of(&cases);
-        let dataset = DatasetInfo {
-            path: "cases.jsonl".to_string(),
-            blake3: "now".to_string(),
-            cases: 2,
-        };
-        let baseline = Baseline {
-            schema_version: RESULTS_SCHEMA_VERSION,
-            interrupted: false,
-            dataset: DatasetInfo {
-                blake3: "then".to_string(),
-                ..dataset.clone()
-            },
-            cases: vec![
-                BaselineCase {
-                    id: "refund".to_string(),
-                    pass_rate: 1.0,
-                },
-                BaselineCase {
-                    id: "cancel".to_string(),
-                    pass_rate: 1.0,
-                },
-            ],
-        };
-        let comparison = Comparison::between("old/results.json", &baseline, &dataset, &cases);
-        let verdict = Verdict::of(
-            &summary,
-            comparison.as_ref(),
-            Bar {
-                fail_under: None,
-                max_drop: 0.0,
-            },
+    #[test]
+    fn a_rate_at_either_end_says_how_far_off_it_may_be_and_not_zero_error() {
+        // Between the ends, the standard error as it was computed.
+        assert_eq!(
+            trust(&summed(2, 2, 4, Some(0.5))).as_deref(),
+            Some("standard error 50.0 points")
         );
-        Results {
-            schema_version: RESULTS_SCHEMA_VERSION,
-            interrupted: false,
-            acton_ai_version: "0.0.0",
-            job: "support".to_string(),
-            started_at: "2026-12-25T00:00:00Z".to_string(),
-            duration_ms: 5000,
-            dataset,
-            trials_per_case: 2,
-            concurrency: 1,
-            provider: json!({ "name": "local", "model": "scripted" }),
-            sampling: serde_json::Value::Null,
-            grader: None,
-            summary,
-            comparison,
-            verdict,
-            cases,
-        }
+        assert_eq!(trust(&summed(1, 2, 4, None)), None);
+        // At the ends a computed error of zero is not shown.
+        assert_eq!(
+            trust(&summed(12, 24, 24, Some(0.0))).as_deref(),
+            Some("12 cases: the true rate may be as low as 76%")
+        );
+        assert_eq!(
+            trust(&summed(1, 0, 5, None)).as_deref(),
+            Some("5 trials: the true rate may be as high as 43%")
+        );
     }
 
     #[test]
     fn trials_that_were_not_sent_their_whole_history_are_counted() {
         let mut results = results();
-        results.cases[0].trials[1].history_shortened = true;
-        results.summary = Summary::of(&results.cases);
+        results.summary.history_shortened = 1;
         let text = render(&results, None);
         let said = "1 trial was not sent all of the case's history";
         assert!(text.contains(said), "{text}");
@@ -329,10 +326,7 @@ mod tests {
     #[test]
     fn trials_that_reached_their_token_limit_are_counted() {
         let mut results = results();
-        for trial in &mut results.cases[0].trials {
-            trial.cut_off = true;
-        }
-        results.summary = Summary::of(&results.cases);
+        results.summary.cut_off = 2;
         let text = render(&results, None);
         assert!(
             text.contains("2 trials' answers are not complete"),

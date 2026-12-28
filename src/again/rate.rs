@@ -35,23 +35,38 @@ impl PassRate {
     /// The rate of `passed` out of `of` runs. `None` when no run finished.
     #[must_use]
     pub fn of(passed: usize, of: usize) -> Option<Self> {
-        if of == 0 || passed > of {
+        let rate = (of > 0).then(|| count(passed) / count(of))?;
+        let error = (rate * (1.0 - rate) / count(of)).sqrt();
+        Self::over(passed, of, of, Some(error))
+    }
+
+    /// The rate of `passed` out of `of` runs that make up only `units`
+    /// independent observations, such as the cases they are runs of.
+    /// `standard_error` is the rate's, over those units.
+    ///
+    /// `None` when no run finished, or when the doubt is not known.
+    pub(crate) fn over(
+        passed: usize,
+        of: usize,
+        units: usize,
+        standard_error: Option<f64>,
+    ) -> Option<Self> {
+        if of == 0 || passed > of || units == 0 {
             return None;
         }
-        let rate = count(passed) / count(of);
         // Runs that all went one way have a standard error of nothing,
         // which reads as certainty.
         let doubt = if passed == of {
-            Doubt::AsLowAs(as_low_as(of))
+            Doubt::AsLowAs(as_low_as(units))
         } else if passed == 0 {
-            Doubt::AsHighAs(as_high_as(of))
+            Doubt::AsHighAs(as_high_as(units))
         } else {
-            Doubt::StandardError((rate * (1.0 - rate) / count(of)).sqrt())
+            Doubt::StandardError(standard_error?)
         };
         Some(Self {
             passed,
             of,
-            rate,
+            rate: count(passed) / count(of),
             doubt,
         })
     }
@@ -114,17 +129,17 @@ fn wilson(rate: PassRate) -> (f64, f64) {
 
 /// How low the true rate may be after `units` independent observations
 /// that all passed: the Wilson 95% bound.
-pub(crate) fn as_low_as(units: usize) -> f64 {
+fn as_low_as(units: usize) -> f64 {
     count(units) / (count(units) + Z2)
 }
 
 /// How high the true rate may be after `units` that all failed.
-pub(crate) fn as_high_as(units: usize) -> f64 {
+fn as_high_as(units: usize) -> f64 {
     Z2 / (count(units) + Z2)
 }
 
-/// A count as a float. Counts here are numbers of runs and cases.
-fn count(n: usize) -> f64 {
+/// A count as a float. Counts here are numbers of runs, trials and cases.
+pub(crate) fn count(n: usize) -> f64 {
     u32::try_from(n).map_or(f64::from(u32::MAX), f64::from)
 }
 
