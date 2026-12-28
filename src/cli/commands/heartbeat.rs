@@ -6,6 +6,9 @@
 //! runtime's current time and exits, and `acton-ai serve` runs one per tick,
 //! against the tick's time.
 
+use acton_reactive::prelude::runtime::sync::CancellationToken;
+use serde::Serialize;
+
 use crate::cli::chat_ui::chats_view::{place_said, who_answers};
 use crate::cli::error::CliError;
 use crate::cli::output::OutputWriter;
@@ -13,11 +16,12 @@ use crate::cli::runtime::CliRuntime;
 use crate::cli::ConfigSource;
 use crate::clock::EventTime;
 use crate::config::conversation::ConversationSettings;
+use crate::error::ActonAIError;
+use crate::job::once::{self, Ending, Once};
 use crate::llm::SamplingParams;
 use crate::memory::persistence;
 use crate::messages::Message;
 use crate::session::note::{self, AnsweredBy};
-use serde::Serialize;
 
 /// Options for the heartbeat command.
 #[derive(Debug, clap::Args)]
@@ -236,6 +240,9 @@ async fn process_entry(
 
 /// Execute the LLM prompt for a single heartbeat entry.
 ///
+/// The run is made the way a job's is, so a tool that panics fails its own
+/// entry and the pass goes on with the next. It keeps no record of its own.
+///
 /// Returns the response text and token count on success.
 async fn execute_entry(
     rt: &CliRuntime,
@@ -264,14 +271,20 @@ async fn execute_entry(
     let system_prompt = build_system_prompt(&entry.summary, &history_context);
 
     // The user-facing message is the entry summary itself.
-    let response = rt
-        .ai
-        .prompt(&entry.summary)
-        .system(system_prompt)
-        .collect()
-        .await?;
-
-    Ok((response.text, response.token_count))
+    let run = Once {
+        ai: &rt.ai,
+        prompt: rt.ai.prompt(&entry.summary).system(system_prompt),
+        answer: None,
+        recording: None,
+        // A signal ends the whole command, and a drain lets the entry in
+        // hand finish, so nothing stops one run by itself.
+        stop: CancellationToken::new(),
+    };
+    match once::run(run, |_| ()).await.ending {
+        Ending::Answered(response, _) => Ok((response.text, response.token_count)),
+        Ending::Failed(error) => Err(error.into()),
+        Ending::Stopped => Err(ActonAIError::turn_cancelled().into()),
+    }
 }
 
 /// Makes sure that this run's provider is no news to the chat an entry reads.
@@ -343,7 +356,119 @@ async fn update_entry_status(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::messages::Message;
+    use crate::cli::output::OutputMode;
+    use crate::cli::trust::TrustArgs;
+    use crate::config::ApprovalMode;
+    use crate::llm::{ClientRequest, LLMClient, LLMClientResponse, LLMError, ProviderConfig};
+    use crate::messages::{Message, StopReason, ToolCall, ToolDefinition};
+    use crate::types::AgentId;
+    use std::sync::Arc;
+
+    /// Calls `breaks` when asked to break, and answers anything else.
+    #[derive(Debug)]
+    struct BreaksWhenAsked;
+
+    #[async_trait::async_trait]
+    impl LLMClient for BreaksWhenAsked {
+        async fn send_request(
+            &self,
+            request: ClientRequest<'_>,
+        ) -> Result<LLMClientResponse, LLMError> {
+            let asked = request
+                .messages
+                .last()
+                .map(|last| last.content.to_transcript());
+            if asked.as_deref() != Some("Break") {
+                return Ok(LLMClientResponse::new("Fine.", StopReason::EndTurn));
+            }
+            let mut asks = LLMClientResponse::new("", StopReason::ToolUse);
+            asks.tool_calls = vec![ToolCall {
+                id: "call".to_string(),
+                name: "breaks".to_string(),
+                arguments: serde_json::json!({}),
+            }];
+            Ok(asks)
+        }
+
+        fn provider_name(&self) -> &'static str {
+            "scripted"
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tool_that_panics_fails_its_own_entry_and_no_other() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let file = folder.path().join("acton-ai.toml");
+        let database = folder.path().join("chats.db");
+        let config = format!(
+            "[persistence]\ndb_path = {database:?}\n[sandbox]\nenabled = false\n\
+             [providers.unused]\ntype = \"ollama\"\nmodel = \"none\"\n\
+             base_url = \"http://127.0.0.1:9\"\n"
+        );
+        std::fs::write(&file, config).expect("the file is written");
+        let trust = TrustArgs {
+            workspace: Some(folder.path().to_path_buf()),
+            approval: Some(ApprovalMode::Auto),
+            trust_project_config: false,
+        };
+        let breaks = ToolDefinition::new(
+            "breaks",
+            "For this test",
+            serde_json::json!({"type": "object", "properties": {}}),
+        );
+        let rt = CliRuntime::with_builder(Some(&file), Some("mine"), &[], &trust, |builder| {
+            builder
+                .provider_client(
+                    "mine",
+                    ProviderConfig::custom("scripted-model"),
+                    Arc::new(BreaksWhenAsked),
+                )
+                .with_tool(breaks, |_| async { panic!("this tool broke") })
+        })
+        .await
+        .expect("it launches");
+        let conn = rt.connection().await.expect("it opens");
+        let agent = AgentId::new();
+        let made = persistence::create_session(&conn, "main", &agent, None, None);
+        made.await.expect("a session");
+        let at = |hour: u8| {
+            EventTime::parse_rfc3339(&format!("2026-12-28T0{hour}:00:00Z")).expect("a time")
+        };
+        // The oldest runs first.
+        for (summary, created) in [("Break", 1), ("Look", 2)] {
+            let entry = persistence::create_heartbeat_entry(
+                &conn,
+                "main",
+                summary,
+                Some("once"),
+                None,
+                at(created),
+            );
+            entry.await.expect("an entry");
+        }
+
+        let quiet = OutputWriter::new(OutputMode::Json);
+        let report = run_pass(&rt, None, at(3), None, &quiet).await;
+
+        let report = report.expect("a report");
+        let [broke, looked] = &report.results[..] else {
+            panic!("{report:?}");
+        };
+        assert_eq!((&*broke.summary, &*broke.status), ("Break", "error"));
+        let why = broke.error.as_deref().expect("a reason");
+        assert!(why.contains("this tool broke"), "{why}");
+        assert_eq!((&*looked.summary, &*looked.status), ("Look", "ok"));
+        assert_eq!(looked.response_text.as_deref(), Some("Fine."));
+        // Only what was done is off the list.
+        let left = persistence::list_due_entries(&conn, at(4)).await;
+        let left: Vec<_> = left
+            .expect("a list")
+            .into_iter()
+            .map(|e| e.summary)
+            .collect();
+        assert_eq!(left, ["Break"]);
+        rt.shutdown().await.expect("it stops");
+    }
 
     #[test]
     fn build_system_prompt_contains_task_and_context() {
