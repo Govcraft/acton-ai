@@ -5162,7 +5162,11 @@ impl ActonAIBuilder {
     ///     .launch()
     ///     .await?;
     /// ```
-    pub async fn launch(mut self) -> Result<ActonAI, ActonAIError> {
+    pub async fn launch(self) -> Result<ActonAI, ActonAIError> {
+        crate::heap::on_heap(|| self.launching()).await
+    }
+
+    async fn launching(mut self) -> Result<ActonAI, ActonAIError> {
         if self.no_stand_ins {
             for provider in self.providers.values_mut() {
                 provider.failover.clear();

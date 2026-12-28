@@ -13,6 +13,7 @@ use super::running::{self, EndEvaluation, EvaluationOver, RanToEnd, RunToEnd, Ru
 use super::setup::{notices, EvalNotice, EvalSetup, EvaluationError, EvaluationErrorKind};
 use super::trial::{input_of, Plan, RECORDS_DIR};
 use crate::facade::{ActonAI, FinalUsage};
+use crate::heap::on_heap;
 use crate::job::{Job, JobFacts, JobSetup, Out};
 use crate::providers::ProviderLocation;
 use crate::types::EvalId;
@@ -85,7 +86,7 @@ impl Evaluation {
     /// [`EvaluationErrorKind`] says what is in the way. Nothing is left
     /// running then.
     pub async fn prepare(job: JobSetup, setup: EvalSetup) -> Result<Self, EvaluationError> {
-        Self::preparing(job, setup, None, false).await
+        on_heap(|| Self::preparing(job, setup, None, false)).await
     }
 
     /// The same beside an engine the program has already, on that engine's
@@ -100,7 +101,7 @@ impl Evaluation {
         setup: EvalSetup,
         engine: &ActonAI,
     ) -> Result<Self, EvaluationError> {
-        Self::preparing(job, setup, Some(engine), false).await
+        on_heap(|| Self::preparing(job, setup, Some(engine), false)).await
     }
 
     /// With `alone_on_a_machine`, a model on this machine or this network

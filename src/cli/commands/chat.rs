@@ -5,6 +5,7 @@
 //! `--skill-dir` flag that loads agent skills into the runtime; the model
 //! can then discover them via `list_skills` / `activate_skill`.
 
+mod arriving;
 mod making;
 mod one_message;
 mod place;

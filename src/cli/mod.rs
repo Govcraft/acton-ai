@@ -16,6 +16,7 @@ mod first_run;
 pub mod output;
 mod overrides;
 mod own_files;
+use crate::heap::on_heap;
 use crate::project;
 mod chat_changes;
 mod chat_records;
@@ -359,25 +360,6 @@ pub enum Commands {
                             in a systemd ExecStop or a deploy script."
     )]
     Drain(commands::introspect::DrainArgs),
-}
-
-/// Starts a command's future on the heap, from a frame of its own.
-///
-/// A future is built on the stack of whoever calls for it before it is
-/// moved anywhere, and an unoptimized build gives every one of them its own
-/// space in the caller's frame for as long as the caller runs. A function
-/// that starts one command or another, as [`run`] does, would hold room for
-/// them all at once, several hundred kilobytes of the main thread's stack,
-/// under everything the chosen command goes on to do. Built here, a
-/// future's room on the stack is given back before the command is polled.
-#[inline(never)]
-pub(crate) fn on_heap<'a, F>(
-    start: impl FnOnce() -> F,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + 'a>>
-where
-    F: std::future::Future + 'a,
-{
-    Box::pin(start())
 }
 
 /// Run the CLI with the parsed arguments.

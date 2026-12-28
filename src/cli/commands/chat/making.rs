@@ -268,22 +268,20 @@ impl Going {
             }
             // Nothing is sent there on the strength of a default.
             OpensOn::AskFirst { gone, by, at } => {
-                let program = crate::cli::program_name();
                 let gone = standing.gone(gone);
                 let to = at.host().unwrap_or("a place that it does not name");
                 let session = &opened.session.name;
-                return Err(CliError::configuration(format!(
+                return Err(CliError::request(format!(
                     "session '{session}' was on {gone}. The default provider, '{by}', would send \
-                     this conversation to {to}. Nothing was sent. Name the provider to use: \
-                     `{program} chat --session {session} --provider NAME`. `/model NAME` in the \
-                     chat then keeps the session there."
+                     this conversation to {to}. Nothing was sent. {}",
+                    place::another(session)
                 )));
             }
             OpensOn::Instead { gone, by } => {
                 let gone = standing.gone(gone);
                 Some(format!("This session was on {gone}. It is on '{by}' now."))
             }
-            _ => None,
+            _ => self.passed_over(opened, standing),
         };
         let stands_in = matches!(opens_on, OpensOn::Default | OpensOn::Instead { .. });
         let own_provider = match opens_on {
@@ -314,6 +312,26 @@ impl Going {
             provider,
             moved_note,
         })
+    }
+
+    /// What to say of a session whose own provider is gone and that this
+    /// command names another one for. The flag holds for one run, so the
+    /// next one would find it gone again.
+    fn passed_over(&self, opened: &OpenedChat, standing: &Standing) -> Option<String> {
+        let named = self.provider_override.as_deref()?;
+        let own = &opened.settings;
+        // One that only has to be added again is not gone.
+        if let OpensOn::ToAdd { .. } = own.opens_on(&Finds::new(&standing.providers)) {
+            return None;
+        }
+        match own.opens_on(&standing.finds(opened)) {
+            OpensOn::AskFirst { gone, .. } | OpensOn::Instead { gone, .. } => Some(format!(
+                "This session was on {}. It is on '{named}' for this run. `/model {named}` in the \
+                 chat keeps it there.",
+                standing.gone(&gone)
+            )),
+            _ => None,
+        }
     }
 }
 
@@ -369,7 +387,7 @@ impl Making<'_> {
             if !by_a_person {
                 place::refuse(&opened.session.name, &place)?;
             } else if !known.is_some_and(|then| place.is_settled_by(then)) {
-                return Err(CliError::configuration(format!(
+                return Err(CliError::request(format!(
                     "it would now go to {}, which you were not asked about. Nothing was sent.",
                     who_answers(&place)
                 )));
