@@ -236,6 +236,8 @@ Set it for every prompt with `ActonAIBuilder::max_repeated_rounds` or `max_repea
 
 A turn that ends with an empty reply is handled in a similar way. The model is asked to answer, up to twice, and a turn that still says nothing fails with `ActonAIErrorKind::EmptyAnswer` instead of returning an empty `response.text`.
 
+A reply can also reach its token limit in the middle of a tool call. That call does not run. The model is told so and asked for a shorter one, up to twice in a row, and then the turn fails with `ActonAIErrorKind::ToolCallCutOff`. Raise `max_tokens` for a job whose calls are long, such as one that writes whole files.
+
 {% callout type="note" title="Tool calls in CollectedResponse" %}
 After `collect()` completes, `response.tool_calls` contains a `Vec<ExecutedToolCall>` with every tool call that was executed during the conversation, including the arguments passed and the results returned (or errors).
 {% /callout %}

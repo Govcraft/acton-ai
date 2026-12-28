@@ -30,8 +30,9 @@ use super::images::{self, ImagesLeftOut, RefusedImages, RequestRefused, Served};
 use super::kept::Kept;
 use super::progress::{repeat_note, Progress, Verdict};
 use super::{
-    tool_call_correction, RoundResult, ToolOutcome, EMPTY_ANSWER_NUDGE, MAX_CORRECTION_ROUNDS,
-    MAX_EMPTY_ANSWERS, MAX_STREAM_RETRIES, STREAM_RETRY_BACKOFF, STRUCTURED_OUTPUT_NUDGE,
+    is_cut_off_call, tool_call_correction, RoundResult, ToolOutcome, EMPTY_ANSWER_NUDGE,
+    MAX_CORRECTION_ROUNDS, MAX_CUT_OFF_ROUNDS, MAX_EMPTY_ANSWERS, MAX_STREAM_RETRIES,
+    STREAM_RETRY_BACKOFF, STRUCTURED_OUTPUT_NUDGE,
 };
 use crate::checkpoint::{
     resolve_pending_call, FinalAnswer, PendingCallAction, PendingCallState, PendingRound,
@@ -456,6 +457,8 @@ struct Walk {
     retries: u32,
     /// Retries spent on this provider correcting the model's tool calls.
     corrections: u32,
+    /// Replies of this provider that ended in the middle of a tool call.
+    cut_off: u32,
 }
 
 /// What to do once progress is stored.
@@ -955,6 +958,7 @@ impl TurnMachine {
         };
         walk.retries = 0;
         walk.corrections = 0;
+        walk.cut_off = 0;
         self.admit(walk).after(vec![notice])
     }
 
@@ -994,7 +998,7 @@ impl TurnMachine {
             let about_a_call = result
                 .transient_error
                 .as_deref()
-                .is_some_and(|reason| tool_call_correction(reason).is_some());
+                .is_some_and(crate::llm::describes_model_tool_fault);
             if !about_a_call && result.request_refused.is_some() {
                 if self.try_without_images(&walk, &result) {
                     return self.dispatch(walk);
@@ -1032,12 +1036,18 @@ impl TurnMachine {
         let provider = self.provider(walk.candidate);
 
         if let Some(reason) = transient_error {
+            let is_cut_off = is_cut_off_call(&reason);
+            if is_cut_off && walk.cut_off >= MAX_CUT_OFF_ROUNDS {
+                let error = ActonAIError::tool_call_cut_off(walk.cut_off + 1);
+                return self.unserved(walk, Unserved::Rejected(error));
+            }
             // A tool call the provider rejected is the model's mistake. The
             // corrected request carries new feedback, so it has its own
             // allowance and needs no delay.
-            if let Some(correction) = tool_call_correction(&reason) {
+            if let Some(correction) = tool_call_correction(&reason, walk.cut_off) {
                 if walk.corrections < MAX_CORRECTION_ROUNDS {
                     walk.corrections += 1;
+                    walk.cut_off += u32::from(is_cut_off);
                     if self.messages.last().map(Message::text).as_deref()
                         != Some(correction.as_str())
                     {

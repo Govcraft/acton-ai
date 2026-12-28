@@ -87,3 +87,27 @@ async fn quiet_and_json_say_nothing_on_stderr() {
         assert!(!stderr(&output).contains("token limit"), "{output:?}");
     }
 }
+
+/// The provider was blamed, after six requests, five of them the same.
+#[tokio::test]
+async fn tool_calls_that_keep_being_cut_off_name_the_token_limit() {
+    let cut = || Round::cut_off_tool_call("call", "calculate", r#"{"expression":"1 +"#);
+    let (output, requests) = run(vec![cut(), cut(), cut(), cut()], JOB).await;
+
+    let said = stderr(&output);
+    assert_eq!(output.status.code(), Some(6), "{said}");
+    assert_eq!(requests, 3, "{said}");
+    assert!(said.contains("token limit"), "{said}");
+    assert!(said.contains("raise max_tokens"), "{said}");
+    assert!(!said.contains("check that its address"), "{said}");
+}
+
+/// A call whose arguments had not begun must not run with none.
+#[tokio::test]
+async fn a_call_that_was_cut_off_before_its_arguments_does_not_run() {
+    let cut = Round::cut_off_tool_call("call", "calculate", "");
+    let (output, requests) = run(vec![cut, Round::text("Shorter.")], JOB).await;
+
+    assert_eq!(output.stdout, b"Shorter.\n", "{}", stderr(&output));
+    assert_eq!(requests, 2);
+}

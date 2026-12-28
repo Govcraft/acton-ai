@@ -430,6 +430,16 @@ pub enum ActonAIErrorKind {
         /// How many times the model was asked to answer after an empty reply.
         nudges: u32,
     },
+    /// The model's reply ended in the middle of a tool call, and did so
+    /// again each time it was asked for a shorter one.
+    ///
+    /// That is what a token limit does that is too low for the calls the
+    /// model has to make. The provider works, and what the model had to say
+    /// is not wrong. Raise `max_tokens`.
+    ToolCallCutOff {
+        /// How many replies in a row were cut off.
+        replies: u32,
+    },
     /// Every provider in a failover chain was unusable, so the round could
     /// not be dispatched anywhere.
     ///
@@ -685,6 +695,22 @@ impl ActonAIError {
         })
     }
 
+    /// Creates the error for replies that were cut off in the middle of a
+    /// tool call.
+    ///
+    /// ```rust
+    /// use acton_ai::prelude::ActonAIError;
+    ///
+    /// let err = ActonAIError::tool_call_cut_off(3);
+    ///
+    /// assert!(err.is_tool_call_cut_off());
+    /// assert!(err.to_string().contains("max_tokens"));
+    /// ```
+    #[must_use]
+    pub fn tool_call_cut_off(replies: u32) -> Self {
+        Self::new(ActonAIErrorKind::ToolCallCutOff { replies })
+    }
+
     /// Creates an all-providers-failed error from the attempts, in chain order.
     ///
     /// ```rust
@@ -856,6 +882,13 @@ impl ActonAIError {
     #[must_use]
     pub fn is_empty_answer(&self) -> bool {
         matches!(self.kind, ActonAIErrorKind::EmptyAnswer { .. })
+    }
+
+    /// Returns true if the model's replies kept being cut off in the middle
+    /// of a tool call.
+    #[must_use]
+    pub fn is_tool_call_cut_off(&self) -> bool {
+        matches!(self.kind, ActonAIErrorKind::ToolCallCutOff { .. })
     }
 
     /// Returns true if a failover chain was exhausted without a dispatch.
@@ -1047,6 +1080,11 @@ impl fmt::Display for ActonAIError {
                 }
                 Ok(())
             }
+            ActonAIErrorKind::ToolCallCutOff { replies } => write!(
+                f,
+                "the model's reply reached its token limit in the middle of a tool call, \
+                 {replies} times in a row, so the call never ran; raise max_tokens"
+            ),
             ActonAIErrorKind::TurnsNotAdmitted { state } => {
                 // Both routes back out are named, because whoever reads this
                 // may be an operator at a shell or a developer in a debugger,

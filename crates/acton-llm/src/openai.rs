@@ -626,8 +626,15 @@ struct ToolCallAccumulator {
 /// object. Anything else that fails to parse is an error: a truncated or
 /// malformed fragment must never be silently rounded down to `{}`, because the
 /// tool would then run against inputs the model never supplied.
-fn parse_tool_arguments(tool_name: &str, raw: &str) -> Result<serde_json::Value, LLMError> {
-    if raw.trim().is_empty() {
+///
+/// In a reply that its token limit `cut` off, a blank string is one more
+/// fragment: the arguments had not begun.
+fn parse_tool_arguments(
+    tool_name: &str,
+    raw: &str,
+    cut: bool,
+) -> Result<serde_json::Value, LLMError> {
+    if raw.trim().is_empty() && !cut {
         return Ok(serde_json::Value::Object(serde_json::Map::new()));
     }
 
@@ -1244,6 +1251,7 @@ impl LLMClient for OpenAIClient {
                             arguments: parse_tool_arguments(
                                 &tc.function.name,
                                 &tc.function.arguments,
+                                choice.finish_reason.as_deref() == Some("length"),
                             )?,
                         })
                     })
@@ -1450,6 +1458,7 @@ impl LLMClient for OpenAIClient {
                                                                 match parse_tool_arguments(
                                                                     &name,
                                                                     &acc.arguments,
+                                                                    reason == "length",
                                                                 ) {
                                                                     Ok(arguments) => arguments,
                                                                     Err(e) => {
@@ -2028,7 +2037,7 @@ mod tests {
 
     #[test]
     fn openai_unparseable_tool_arguments_are_an_error() {
-        let result = parse_tool_arguments("bash", "{\"command\":\"rm -");
+        let result = parse_tool_arguments("bash", "{\"command\":\"rm -", false);
 
         assert!(
             result.is_err(),
@@ -2038,7 +2047,7 @@ mod tests {
 
     #[test]
     fn openai_absent_tool_arguments_mean_no_arguments() {
-        let parsed = parse_tool_arguments("now", "").unwrap();
+        let parsed = parse_tool_arguments("now", "", false).unwrap();
 
         assert_eq!(parsed, serde_json::json!({}));
     }

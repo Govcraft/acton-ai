@@ -1544,7 +1544,7 @@ the agent failed from one that never got a fair try.
 | 3 | `audit_chain_broken` | `audit verify` found the trail altered. |
 | 4 | `configuration` | The config or the request is wrong: no provider, a bad config file, an unknown job or session, no input. Running it again fails the same way. |
 | 5 | `provider` | The model provider could not be reached or failed. Running it again may work. From `eval`: the bar was missed, and provider failures could account for it. |
-| 6 | `limit_reached` | The run was stopped at its tool round limit or a spending cap. |
+| 6 | `limit_reached` | The run was stopped at its tool round limit or a spending cap, or `max_tokens` kept cutting off the tool calls the model had to make. |
 | 7 | `no_answer` | The model finished without an answer: its last reply was empty and stayed empty when it was asked to answer, or the job asked for a structured answer and got none. |
 | 8 | `eval_failed` | `eval` ran, and the pass rate missed the bar it was held to. |
 | 9 | `no_progress` | The run was stopped because the model kept repeating the same tool calls and getting the same results. |
