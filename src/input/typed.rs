@@ -344,6 +344,7 @@ impl TypedMessages {
         });
         keeper.mutate_on::<KeepTyped>(|actor, ctx| {
             let KeepTyped { conversation, text } = ctx.message().clone();
+            let keeper = actor.handle().clone();
             let file = actor.model.usable(&conversation);
             let secrets = actor.model.secrets.clone();
             let reply = ctx.reply_envelope();
@@ -365,7 +366,7 @@ impl TypedMessages {
                     conversation,
                     result,
                 };
-                tell::the_asker(&reply, kept).await;
+                tell::the_asker_meanwhile(&keeper, reply, kept);
             })
         });
         // It changes nothing, so what is typed meanwhile need not wait.
