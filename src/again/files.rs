@@ -130,10 +130,20 @@ impl FilesCopy {
         &self.workspace
     }
 
+    /// Where the folder `original` of the repository is in the copy. `None`
+    /// when it is not in the repository, or was not copied.
+    pub(crate) async fn folder_like(&self, original: &Path) -> Option<PathBuf> {
+        let really = tokio::fs::canonicalize(original).await.ok()?;
+        let copied = self.clone.join(really.strip_prefix(&self.top).ok()?);
+        let found = tokio::fs::metadata(&copied).await.ok()?;
+        found.is_dir().then_some(copied)
+    }
+
     /// Takes out of the copy what lies at `closed` in the original: files
     /// and folders the tools are kept out of there. Where a home folder is
     /// the repository, a saved sign-in can be among what was copied, and
-    /// nobody keeps the tools out of its copy.
+    /// nobody keeps the tools out of its copy. A folder that holds the
+    /// workspace stays: the tools work in there, closed or not.
     pub(crate) async fn leave_out(&self, closed: &[PathBuf]) -> std::io::Result<()> {
         for path in closed {
             let really = tokio::fs::canonicalize(path).await;
@@ -145,6 +155,9 @@ impl FilesCopy {
                 continue;
             };
             let copied = self.clone.join(inside);
+            if self.workspace.starts_with(&copied) {
+                continue;
+            }
             let removed = match tokio::fs::symlink_metadata(&copied).await {
                 Err(_) => continue,
                 Ok(found) if found.is_dir() => tokio::fs::remove_dir_all(&copied).await,
@@ -371,6 +384,29 @@ mod tests {
 
         copy.remove().await.expect("it is removed");
         assert!(!inside.exists());
+    }
+
+    #[tokio::test]
+    async fn a_closed_folder_that_holds_the_workspace_stays_in_the_copy() {
+        let repository = repository().await;
+        let at = repository.path();
+        let work = at.join("closed/work");
+        std::fs::create_dir_all(work.join("closed-too")).expect("made");
+        std::fs::write(work.join("mine"), "mine").expect("written");
+        std::fs::write(work.join("closed-too/token"), "secret").expect("written");
+
+        let copy = FilesCopy::of(&work).await.expect("a copy is made");
+        let closed = [at.join("closed"), work.clone(), work.join("closed-too")];
+        copy.leave_out(&closed)
+            .await
+            .expect("the last is taken out");
+
+        assert!(copy.workspace().join("mine").exists());
+        assert!(!copy.workspace().join("closed-too").exists());
+        let like = copy.folder_like(&work).await.expect("it was copied");
+        assert_eq!(like, copy.workspace());
+        assert_eq!(copy.folder_like(&at.join("never-there")).await, None);
+        assert_eq!(copy.folder_like(&std::env::temp_dir()).await, None);
     }
 
     #[tokio::test]

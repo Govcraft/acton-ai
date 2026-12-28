@@ -1205,7 +1205,8 @@ Every check under `expect` has to hold.
 `--grader COMMAND` runs a shell command on each answer after the case's own
 checks, for what those can't judge. It reads the answer on stdin and finds the
 case as JSON in `ACTON_EVAL_CASE`, its id in `ACTON_EVAL_CASE_ID`, the trial
-number in `ACTON_EVAL_TRIAL` and, with `--out`, the trial's run record in
+number in `ACTON_EVAL_TRIAL`, the folder the job's tools worked in in
+`ACTON_EVAL_WORKSPACE` and, with `--out`, the trial's run record in
 `ACTON_EVAL_RECORD`. Exit code 0 passes the answer. Anything else fails it,
 and the first line the command printed is the reason. A grader that takes
 longer than `--grader-timeout SECONDS` over one answer, 120 by default, is

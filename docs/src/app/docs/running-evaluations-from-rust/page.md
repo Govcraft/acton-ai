@@ -107,6 +107,7 @@ A candidate is a name and what it changes in the job: its provider, sampling set
 - Models that share a machine, a provider entry or a spending cap run one after another. The others run side by side. `lineup.notices()` says which wait and why.
 - A model on your machine or your network gets one trial at a time.
 - A job that can change files works in a copy of the repository for each candidate, so that none finds the work of another. Outside a git repository such a job is refused. What an MCP server does, and folders outside the workspace, are not copied, and a notice says so.
+- A grader command sees the files of the model it judges. It runs at the same place in that model's copy, and `ACTON_EVAL_WORKSPACE` names the copied workspace. A grader function finds it in `graded.workspace`. A path to the original folder would judge the same untouched files for every model.
 - `prepare` starts the job once for each candidate, before any trial is paid for. An error names the candidate.
 
 `out` gives each candidate a folder of its own, with the `results.json` and records of a single evaluation, beside one `lineup.json`. Always call `shutdown`: it removes the copies, and `copies_left` names any it could not remove.

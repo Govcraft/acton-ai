@@ -23,6 +23,7 @@ use crate::eval::running::{
     StopEvaluation, TrialFinished, TrialStarted,
 };
 use crate::eval::trial::Plan;
+use crate::job::Out;
 use crate::record::writer::write_whole;
 use crate::types::{EvalId, LineupId};
 
@@ -277,8 +278,9 @@ pub(super) struct Running {
     began: Option<Began>,
     /// It was told to stop while something ran or waited.
     stopped: bool,
-    /// The last candidate is over, and the results are put together.
-    closing: bool,
+    /// Set when the last candidate is over: a task puts the results
+    /// together, and cancels this once whoever listens was told.
+    closing: Option<CancellationToken>,
     /// The end was told.
     over: bool,
     /// Set once it takes no start any more.
@@ -362,21 +364,16 @@ pub(super) fn configure(actor: &mut ManagedActor<Idle, Running>, table: &Arc<Tab
             None => Reply::ready(),
         }
     });
-    actor.mutate_on::<WentQuiet>(|actor, ctx| {
-        let candidate = ctx.message().candidate;
-        let runs = matches!(actor.model.places.get(candidate), Some(Place::Runs { .. }));
-        let table = actor.model.table.clone().filter(|_| runs);
-        let Some(table) = table else {
-            return Reply::ready();
-        };
-        // Its actor went down without a word, as it does with its runtime.
-        let cut_short = match actor.model.places.get(candidate) {
-            Some(Place::Runs { trials, .. }) => trials.values().cloned().collect(),
-            _ => Vec::new(),
-        };
-        let over = lost(&table.seats[candidate].plan, cut_short);
-        is_over(actor, candidate, over)
+    // The answer to the start of a candidate. One that did not begin says
+    // nothing more.
+    actor.mutate_on::<EvaluationStarted>(|actor, ctx| {
+        let EvaluationStarted { id, result, .. } = ctx.message();
+        match (actor.model.seat_of(id), result) {
+            (Some(candidate), Err(_)) => went_quiet(actor, candidate),
+            _ => Reply::ready(),
+        }
     });
+    actor.mutate_on::<WentQuiet>(|actor, ctx| went_quiet(actor, ctx.message().candidate));
     actor.mutate_on_sync::<AllOver>(|actor, _| close_apart(actor));
     actor.mutate_on::<EndTold>(|actor, _| {
         actor.model.over = true;
@@ -408,7 +405,10 @@ pub(super) fn configure(actor: &mut ManagedActor<Idle, Running>, table: &Arc<Tab
     actor.before_stop(|actor| {
         let model = &actor.model;
         let running = model.table.clone().zip(model.began.clone());
-        let running = running.filter(|_| model.runs());
+        // The end is told once: a task that is about to tell it is waited
+        // for.
+        let closing = model.closing.clone();
+        let running = running.filter(|_| model.runs() && closing.is_none());
         for place in &model.places {
             if let Place::Runs { over, .. } = place {
                 over.cancel();
@@ -419,6 +419,9 @@ pub(super) fn configure(actor: &mut ManagedActor<Idle, Running>, table: &Arc<Tab
             if let Some((table, began)) = running {
                 began.over.cancel();
                 close(table, began, places, true).await;
+            }
+            if let Some(told) = closing {
+                told.cancelled().await;
             }
             tell_ended(waiting).await;
         })
@@ -502,18 +505,37 @@ fn begin(actor: &mut Actor, listener: Listener) -> Result<BoxFuture<'static, ()>
             me.send(StopLineup).await;
         }
     });
-    let started: Vec<CandidateStarted> = (0..lanes)
+    let begins: Vec<Begins> = (0..lanes)
         .filter_map(|lane| let_next_begin(actor, lane))
         .collect();
     Ok(Reply::pending(async move {
-        for started in started {
-            listener.hears(started).await;
+        for begins in begins {
+            begins.go(&listener).await;
         }
     }))
 }
 
-/// Starts the evaluation of the next candidate in `lane`.
-fn let_next_begin(actor: &mut Actor, lane: usize) -> Option<CandidateStarted> {
+/// A candidate that is about to begin.
+struct Begins {
+    says: CandidateStarted,
+    asks: OutboundEnvelope,
+    start: StartEvaluation,
+}
+
+impl Begins {
+    /// Tells `listener` and starts the evaluation.
+    ///
+    /// It is part of the handler that let the candidate begin. So a stop,
+    /// which is handled after that one, reaches the evaluation after its
+    /// start and never before it.
+    async fn go(self, listener: &Listener) {
+        listener.hears(self.says).await;
+        self.asks.send(self.start).await;
+    }
+}
+
+/// Lets the next candidate in `lane` begin.
+fn let_next_begin(actor: &mut Actor, lane: usize) -> Option<Begins> {
     let candidate = actor.model.lanes.get_mut(lane)?.pop_front()?;
     let table = actor.model.table.clone()?;
     let seat = &table.seats[candidate];
@@ -526,25 +548,36 @@ fn let_next_begin(actor: &mut Actor, lane: usize) -> Option<CandidateStarted> {
     let (me, evaluation) = (actor.handle().clone(), seat.evaluation.clone());
     actor.handle().tracker().spawn(async move {
         let gone = evaluation.tracker();
-        let begins = evaluation.ask(StartEvaluation::new(&me));
-        let began = tokio::select! {
-            begins = begins => matches!(begins, Ok(EvaluationStarted { result: Ok(()), .. })),
-            () = gone.wait() => false,
-        };
-        if began {
-            tokio::select! {
-                () = over.cancelled() => return,
-                () = gone.wait() => {}
-            }
+        tokio::select! {
+            () = over.cancelled() => {}
+            () = gone.wait() => me.send(WentQuiet { candidate }).await,
         }
-        me.send(WentQuiet { candidate }).await;
     });
-    Some(CandidateStarted {
-        id: table.id.clone(),
-        name: seat.name.clone(),
-        evaluation: seat.plan.id.clone(),
-        trials: seat.plan.planned(),
+    let me = actor.handle();
+    Some(Begins {
+        says: CandidateStarted {
+            id: table.id.clone(),
+            name: seat.name.clone(),
+            evaluation: seat.plan.id.clone(),
+            trials: seat.plan.planned(),
+        },
+        asks: me.create_envelope(Some(seat.evaluation.reply_address())),
+        start: StartEvaluation::new(me),
     })
+}
+
+/// Notes that `candidate` will not say how it ended. Its actor went down
+/// without a word, as it does with its runtime.
+fn went_quiet(actor: &mut Actor, candidate: usize) -> BoxFuture<'static, ()> {
+    let model = &actor.model;
+    let (Some(table), Some(Place::Runs { trials, .. })) =
+        (&model.table, model.places.get(candidate))
+    else {
+        return Reply::ready();
+    };
+    let cut_short = trials.values().cloned().collect();
+    let over = lost(&table.seats[candidate].plan, cut_short);
+    is_over(actor, candidate, over)
 }
 
 /// Notes how `candidate` ended and lets the next in its lane begin.
@@ -574,7 +607,7 @@ fn is_over(actor: &mut Actor, candidate: usize, over: EvaluationOver) -> BoxFutu
     Reply::pending(async move {
         began.listener.hears(tells).await;
         if let Some(next) = next {
-            began.listener.hears(next).await;
+            next.go(&began.listener).await;
         }
         if let Some(me) = all_over {
             me.send(AllOver).await;
@@ -611,14 +644,19 @@ fn close_apart(actor: &mut Actor) {
     let (Some(table), Some(began)) = (model.table.clone(), model.began.clone()) else {
         return;
     };
-    if std::mem::replace(&mut model.closing, true) {
+    if model.closing.is_some() {
         return;
     }
+    let told = CancellationToken::new();
+    model.closing = Some(told.clone());
     began.over.cancel();
     let (places, stopped) = (model.places.clone(), model.stopped);
     let me = actor.handle().clone();
     actor.handle().tracker().spawn(async move {
+        // Also when the task is dropped with its runtime.
+        let told = Out(told);
         close(table, began, places, stopped).await;
+        drop(told);
         me.send(EndTold).await;
     });
 }

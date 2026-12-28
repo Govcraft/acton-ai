@@ -238,6 +238,8 @@ impl Lineup {
             jobs.resize(candidates.len(), job.clone());
         }
 
+        // Where a grader's command runs when there are no copies.
+        let here = std::env::current_dir().ok();
         let folders = folder_names(&candidates, LINEUP_FILE);
         let out = eval.out.clone();
         let mut seats: Vec<Seat> = Vec::with_capacity(candidates.len());
@@ -247,6 +249,15 @@ impl Lineup {
             let mut eval = eval.clone();
             if let Some(out) = &out {
                 eval = eval.out(out.join(&folder));
+            }
+            // A command that looks at the files has to see the candidate's.
+            if let Some(copy) = begun.copies.get(at) {
+                let like = match &here {
+                    Some(here) => copy.folder_like(here).await,
+                    None => None,
+                };
+                let folder = like.unwrap_or_else(|| copy.workspace().to_path_buf());
+                eval.grader = eval.grader.map(|grader| grader.running_in(folder));
             }
             let job = job.further_overriding(candidate.over).no_stand_ins();
             // The first holds the books for the others.

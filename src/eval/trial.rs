@@ -251,7 +251,8 @@ impl Plan {
             .with_tool_calls(&record.tool_calls);
         let graded = Graded::new(self.cases[trial.case].clone(), trial.number, &*text)
             .with_record(Arc::clone(&record))
-            .kept_at(record_file);
+            .kept_at(record_file)
+            .worked_in(self.job.facts().workspace);
         let judged = held_against(graded, &seen, self.grader.as_ref()).await;
         let met = judged.as_ref().is_ok_and(Vec::is_empty);
         if self.grader.is_some() && !met {

@@ -18,9 +18,9 @@ use std::time::Duration;
 
 use acton_ai::accounting::Budget;
 use acton_ai::eval::{
-    Candidate, CandidateOver, CandidateStarted, CandidateState, DatasetFile, EvalSetup, Lineup,
-    LineupErrorKind, LineupNotice, LineupOver, LineupResults, LineupSetup, ReadLineup, StartLineup,
-    StopLineup, TrialFinished, TrialStarted, WhyInTurn, WhyNotFinished,
+    Candidate, CandidateOver, CandidateStarted, CandidateState, DatasetFile, EvalSetup, Grader,
+    Lineup, LineupErrorKind, LineupNotice, LineupOver, LineupResults, LineupSetup, ReadLineup,
+    StartLineup, StopLineup, TrialFinished, TrialStarted, WhyInTurn, WhyNotFinished,
 };
 use acton_ai::job::JobSetup;
 use acton_ai::llm::SamplingParams;
@@ -365,6 +365,39 @@ async fn a_stop_ends_all_that_run_and_those_that_wait_never_begin() {
 }
 
 #[tokio::test]
+async fn a_stop_right_behind_a_start_is_not_lost() {
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let server = MockServer::start_looping(vec![Round::text("yes")]).await;
+    let place = Place::new(&[&server, &server], "");
+    let prepare = || async {
+        let setup = setup(place.eval(12), &["a", "b"]);
+        let lineup = Lineup::prepare(place.job(), setup).await;
+        lineup.expect("it is ready")
+    };
+
+    // Both are in the mailbox before the line-up looks at the first.
+    let lineup = prepare().await;
+    let (front, mut hears) = front_end(&mut runtime).await;
+    lineup.handle().send(StartLineup::new(&front)).await;
+    lineup.handle().send(StopLineup).await;
+    let (_, over) = until_over(&mut hears).await;
+    assert!(over.stopped);
+    assert_eq!(names(&over.results), (vec![], vec!["a", "b"]));
+    end(lineup).await;
+
+    // The same as the next model in the lane begins.
+    let lineup = prepare().await;
+    let (front, mut hears) = front_end(&mut runtime).await;
+    started(&lineup, &front).await;
+    while !matches!(next(&mut hears).await, Heard::CandidateOver(_)) {}
+    lineup.handle().send(StopLineup).await;
+    let (_, over) = until_over(&mut hears).await;
+    assert!(over.stopped);
+    assert_eq!(names(&over.results), (vec!["a"], vec!["b"]));
+    end(lineup).await;
+}
+
+#[tokio::test]
 async fn the_line_up_stops_when_its_front_end_does() {
     let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let slow = MockServer::start(vec![endless()]).await;
@@ -481,6 +514,45 @@ async fn each_model_works_in_its_own_copy_and_no_copy_is_left() {
     assert_eq!(note(&place.work()), "as it was\n");
     end(lineup).await;
     assert!(folders.iter().all(|folder| !folder.exists()));
+}
+
+/// The command that judges looks at the files, so it has to be shown those
+/// of the model it judges.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_grader_judges_the_files_of_the_model_it_is_asked_about() {
+    let writes = |text: &str| {
+        let note = json!({ "path": "notes.txt", "content": text });
+        vec![
+            Round::tool_call("call_1", "write_file", note),
+            Round::text("yes"),
+        ]
+    };
+    let (right, wrong) = (
+        MockServer::start_looping(writes("right\n")).await,
+        MockServer::start_looping(writes("wrong\n")).await,
+    );
+    let place = Place::new(&[&right, &wrong], "tools = [\"write_file\"]\n");
+    place.committed();
+    // By the folder it runs in, and by the one it is told.
+    for line in [
+        "grep -q right notes.txt",
+        "grep -q right \"$ACTON_EVAL_WORKSPACE/notes.txt\"",
+    ] {
+        let eval = place.eval(1).grader(Grader::command(line));
+        let lineup = Lineup::prepare(place.job(), setup(eval, &["a", "b"]))
+            .await
+            .expect("it is ready");
+        let over = lineup.run().await.expect("it runs");
+        let passed: Vec<_> = over
+            .results
+            .finished
+            .iter()
+            .map(|it| (it.name.as_str(), it.summary.passed))
+            .collect();
+        assert_eq!(passed, [("a", 1), ("b", 0)], "{line}");
+        end(lineup).await;
+    }
 }
 
 #[tokio::test]
