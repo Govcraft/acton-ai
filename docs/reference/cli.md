@@ -1474,8 +1474,8 @@ times in a row, five unless you configured it otherwise, is left alone for 30 se
 `eval` waits for that time, says so, tries one trial and goes on once that one is
 answered. After three waits in a row without an answer it gives up. The trials that are left
 are reported as not sent. A trial whose request went out and failed is not made again,
-because its tools may have changed something. With `--copy` each trial has a runtime of
-its own that does not know of the others' failures, so there is no wait.
+because its tools may have changed something. It is the same with `--copy`, and models
+that ask the same provider know of each other's failures.
 
 A failed evaluation exits with code 8 after the results are printed and
 written, so a CI step needs no parsing:

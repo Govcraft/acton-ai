@@ -10,6 +10,7 @@ use crate::approval::needs_approval;
 use crate::config::{ActonAIConfig, ApprovalMode};
 use crate::facade::{ActonAI, ActonAIBuilder};
 use crate::instructions::InForce;
+use crate::llm::outages::ShareOutages;
 
 /// A built-in tool that needs a yes because of what it can send, and does
 /// nothing to a file.
@@ -60,6 +61,8 @@ pub struct JobSetup {
     /// What the job is given of instruction files, when the program says.
     pub(super) instructions: Option<InForce>,
     pub(super) stand_ins: bool,
+    /// Whose failures of a provider it counts with its own.
+    pub(super) outages: Option<ShareOutages>,
     pub(super) own_files: Vec<PathBuf>,
     pub(super) sign_ins: Vec<PathBuf>,
     pub(super) adds: Option<Arc<Adds>>,
@@ -96,6 +99,7 @@ impl JobSetup {
             facts_of: None,
             instructions: None,
             stand_ins: true,
+            outages: None,
             own_files: Vec::new(),
             sign_ins: Vec::new(),
             adds: None,
@@ -233,6 +237,15 @@ impl JobSetup {
     /// that is asked, whatever the configuration says.
     pub(crate) const fn no_stand_ins(mut self) -> Self {
         self.stand_ins = false;
+        self
+    }
+
+    /// Counts its providers' failures together with the jobs of the same run:
+    /// with those of `first`, or of the ones that join this one. A job that
+    /// is started [once more](super::Job::once_more_in) joins by itself.
+    pub(crate) fn sharing_outages(mut self, first: Option<&ActonAI>) -> Self {
+        let known = first.and_then(|first| first.inner.outages.clone());
+        self.outages = Some(known.map_or(ShareOutages::Begin, ShareOutages::With));
         self
     }
 

@@ -79,6 +79,7 @@ use crate::config::{self, ActonAIConfig, SandboxFileConfig};
 use crate::conversation::ConversationBuilder;
 use crate::error::{ActonAIError, ActonAIErrorKind};
 use crate::launch::Announcer;
+use crate::llm::outages::{Outages, ShareOutages};
 use crate::llm::RequestPacer;
 use crate::llm::{
     DescribeModel, FailoverEvent, HoldWindow, LLMClient, LLMProvider, ModelDescription,
@@ -301,6 +302,8 @@ pub(crate) struct ActonAIInner {
     pub(crate) time: crate::clock::TimeSource,
     /// What the runtime's actors measure their waits by.
     pub(crate) wait_clock: crate::clock::WaitClock,
+    /// What it knows of outages together with other runtimes, if it does.
+    pub(crate) outages: Option<Outages>,
     /// The clock actor: the one entry point for ticks.
     pub(crate) clock: ActorHandle,
     /// The configuration keeper: what the configuration said and the file
@@ -2881,6 +2884,8 @@ pub struct ActonAIBuilder {
     shared_spend: Option<SharedSpend>,
     /// The registry of the runtime whose rate limits this one counts on.
     shared_limits: Option<ActorHandle>,
+    /// Whose failures of a provider it counts with its own.
+    share_outages: Option<ShareOutages>,
     spend_carried: crate::accounting::SpendCarried,
     /// Callback registered with [`on_budget_event`](Self::on_budget_event).
     budget_event_callback: Option<Arc<dyn Fn(BudgetEvent) + Send + Sync>>,
@@ -3446,6 +3451,15 @@ impl ActonAIBuilder {
     /// provider's and not a runtime's. `other` must outlive this runtime.
     pub(crate) fn paced_with(mut self, other: &ActonAI) -> Self {
         self.shared_limits = Some(other.inner.registry.clone());
+        self
+    }
+
+    /// Has one circuit breaker for each provider together with the other
+    /// runtimes that share these: once a provider is left alone, all of them
+    /// leave it alone. They must be launched from the same configuration,
+    /// and the one that began must outlive the others.
+    pub(crate) fn sharing_outages(mut self, share: ShareOutages) -> Self {
+        self.share_outages = Some(share);
         self
     }
 
@@ -5556,6 +5570,13 @@ impl ActonAIBuilder {
                 shared.insert(name.clone());
             }
         }
+        let outages = match self.share_outages.take() {
+            Some(ShareOutages::With(outages)) => Some(outages),
+            Some(ShareOutages::Begin) => {
+                Some(Outages::start(&mut runtime, self.wait_clock.clone()).await)
+            }
+            None => None,
+        };
         for (name, config) in std::mem::take(&mut self.providers) {
             provider_models.insert(name.clone(), config.model.clone());
             let mut facts = crate::providers::ProviderFacts::of(&config);
@@ -5596,6 +5617,9 @@ impl ActonAIBuilder {
             }
             if let Some(client) = self.provider_clients.remove(&name) {
                 init = init.with_client(client);
+            }
+            if let Some(outages) = &outages {
+                init = init.with_outages(outages.clone());
             }
             let handle = LLMProvider::spawn_as(&mut runtime, init).await;
             providers.insert(name, handle);
@@ -6363,6 +6387,7 @@ impl ActonAIBuilder {
                 admission,
                 time,
                 wait_clock: self.wait_clock,
+                outages,
                 clock,
                 config_keeper,
                 keys,

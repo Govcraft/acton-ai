@@ -279,9 +279,12 @@ impl Lineup {
                 .clone()
                 .further_overriding(candidate.over)
                 .no_stand_ins();
-            // The first holds the books for the others.
+            // The first holds the books for the others, and counts how often
+            // a provider failed for all of them. It stops last.
             let first = begun.evaluations.first();
-            let books = engine.or_else(|| first.map(|first| first.plan().job.engine()));
+            let first = first.map(|first| first.plan().job.engine());
+            let job = job.sharing_outages(first);
+            let books = engine.or(first);
             let books = books.cloned();
             let evaluation = Box::pin(Evaluation::starting(job, eval, books.as_ref(), snapshot))
                 .await

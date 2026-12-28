@@ -82,6 +82,17 @@ fn dataset(home: &Path, cases: &str) -> DatasetFile {
     DatasetFile::read(&file).expect("the dataset reads")
 }
 
+/// A provider of this name that is left alone after two failures in a row.
+fn provider(name: &str) -> String {
+    format!(
+        "[providers.{name}]\ntype = \"openai-compatible\"\nmodel = \"m\"\n\
+         base_url = \"https://{name}.invalid\"\n\
+         [providers.{name}.circuit_breaker]\nfailure_threshold = 2\ncooldown_secs = 30\n"
+    )
+}
+
+const JOB: &str = "[sandbox]\nenabled = false\n[jobs.ask]\nsystem_prompt = \"Answer.\"\n";
+
 /// An evaluation of a case for each letter of `cases`.
 async fn evaluation(
     home: &Path,
@@ -432,16 +443,7 @@ async fn in_a_line_up_the_models_of_another_provider_go_on_meanwhile() {
         })
     };
     let (main, other) = (model(|_, since| since < COOLDOWN), model(|_, _| false));
-    let provider = |name| {
-        format!(
-            "[providers.{name}]\ntype = \"openai-compatible\"\nmodel = \"m\"\n\
-             base_url = \"https://{name}.invalid\"\n\
-             [providers.{name}.circuit_breaker]\nfailure_threshold = 2\ncooldown_secs = 30\n"
-        )
-    };
-    let toml = provider("main")
-        + &provider("other")
-        + "[sandbox]\nenabled = false\n[jobs.ask]\nsystem_prompt = \"Answer.\"\n";
+    let toml = provider("main") + &provider("other") + JOB;
     let config = crate::config::from_str(&toml).expect("the configuration reads");
     let by = clock.clone();
     let job = JobSetup::new(config, "ask", home.path()).building(move |builder| {
@@ -499,4 +501,133 @@ fn a_trial_that_comes_back_late_begins_no_wait_of_its_own() {
     assert!(!tries.begins_with(trial(1)));
     assert!(tries.begins_with(trial(0)));
     assert!(Outage::default().begins_with(trial(1)));
+}
+
+/// Makes `home` a repository with one file that is committed.
+fn committed(home: &Path) {
+    std::fs::write(home.join("notes.txt"), "as it was\n").expect("written");
+    for arguments in [
+        &["init", "--quiet"][..],
+        &["add", "."],
+        &["commit", "--quiet", "-m", "first"],
+    ] {
+        let ran = std::process::Command::new("git")
+            .current_dir(home)
+            .args(["-c", "user.name=A Person"])
+            .args(["-c", "user.email=person@example.invalid"])
+            .args(arguments)
+            .status();
+        assert!(ran.expect("git runs").success(), "{arguments:?}");
+    }
+}
+
+#[tokio::test]
+async fn trials_in_copies_know_of_each_others_failures() {
+    let home = tempfile::tempdir().expect("a folder");
+    let work = tempfile::tempdir().expect("a workspace");
+    committed(work.path());
+    let clock = ManualClock::new();
+    let model = Arc::new(NowAndThen {
+        down: |_, since| since < COOLDOWN,
+        began: clock.now(),
+        asked: Mutex::new(0),
+        clock: clock.clone(),
+    });
+    let turned = Arc::new(Mutex::new(Vec::new()));
+    // A job that can write gets the copies, and each has a runtime.
+    let toml = provider("main") + JOB + "tools = [\"write_file\"]\n";
+    let config = crate::config::from_str(&toml).expect("the configuration reads");
+    let (client, tells, by) = (Arc::clone(&model), Arc::clone(&turned), clock.clone());
+    let job = JobSetup::new(config, "ask", work.path()).building(move |builder| {
+        let tells = Arc::clone(&tells);
+        builder
+            .wait_clock(&by)
+            .provider_client(
+                "main",
+                ProviderConfig::custom("m"),
+                Arc::clone(&client) as Arc<dyn LLMClient>,
+            )
+            .on_failover_event(move |event| {
+                let mut told = tells.lock().expect("nobody panicked");
+                told.push(event.to_string());
+            })
+    });
+    let setup = EvalSetup::new(dataset(home.path(), "abcdef")).in_a_copy();
+    let evaluation = Evaluation::prepare(job, setup).await.expect("it is ready");
+
+    let (said, over) = until_over(&mut begin(&evaluation).await.0, &evaluation, &clock).await;
+
+    let waits: Vec<_> = said.iter().filter(|it| it.starts_with("waits")).collect();
+    assert_eq!(waits, ["waits 1/3"], "{said:?}");
+    let wait = said.iter().position(|it| it == "waits 1/3").expect("one");
+    assert!(
+        !said[wait..].iter().any(|it| it.contains("failed")),
+        "{said:?}"
+    );
+    let summary = &over.results.summary;
+    assert!(summary.passed >= 3, "{said:?}");
+    assert_eq!(summary.passed + summary.not_judged, 6);
+    end(evaluation).await;
+    // Said once, however many runtimes there were.
+    let turned = turned.lock().expect("nobody panicked");
+    assert_eq!(turned.len(), 2, "{turned:?}");
+}
+
+#[tokio::test]
+async fn in_a_line_up_the_next_model_knows_that_its_provider_is_down() {
+    let home = tempfile::tempdir().expect("a folder");
+    let clock = ManualClock::new();
+    let model: Arc<dyn LLMClient> = Arc::new(NowAndThen {
+        down: |_, since| since < 2 * COOLDOWN,
+        began: clock.now(),
+        asked: Mutex::new(0),
+        clock: clock.clone(),
+    });
+    let config = crate::config::from_str(&(provider("main") + JOB)).expect("it reads");
+    let by = clock.clone();
+    let job = JobSetup::new(config, "ask", home.path()).building(move |builder| {
+        let main = ProviderConfig::custom("m");
+        builder
+            .wait_clock(&by)
+            .provider_client("main", main, Arc::clone(&model))
+    });
+    let eval = EvalSetup::new(dataset(home.path(), "abcd")).waits(1);
+    let setup = LineupSetup::new(eval)
+        .candidate(Candidate::new("one"))
+        .candidate(Candidate::new("two").max_tokens(50));
+    let lineup = Lineup::prepare(job, setup).await.expect("it is ready");
+
+    let handle = lineup.handle().clone();
+    let each_wait_ends = async {
+        let mut ended = Vec::new();
+        while ended.len() < 2 {
+            let so_far = handle.ask(ReadLineup).await.expect("so far");
+            for candidate in &so_far.candidates {
+                match &candidate.state {
+                    CandidateState::Running { waits: Some(_), .. }
+                        if !ended.contains(&candidate.name) =>
+                    {
+                        ended.push(candidate.name.clone());
+                        clock.advance(COOLDOWN);
+                    }
+                    _ => {}
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    let (over, waited) = tokio::join!(lineup.run(), timeout(LIMIT, each_wait_ends));
+    waited.expect("each of them waits");
+
+    // The first got no answer at all. The second sent nothing before the
+    // provider was back, so it lost no trial.
+    let results = over.expect("it runs").results;
+    let finished = results.finished.iter();
+    let passed: Vec<_> = finished
+        .map(|it| (it.name.as_str(), it.summary.passed))
+        .collect();
+    assert_eq!(passed, [("two", 4)]);
+    assert_eq!(results.not_finished[0].name, "one");
+    let used = lineup.shutdown(LIMIT).await;
+    used.usage.stopped.expect("it stops");
 }
