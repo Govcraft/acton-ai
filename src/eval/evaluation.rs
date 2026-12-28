@@ -174,6 +174,9 @@ impl Evaluation {
         let copies = Copies::of(&workspace).await.map_err(no_copy)?;
         let (servers, folders) = job.reaches_besides();
         let snapshot = Some(copies.snapshot());
+        // Each trial has a runtime of its own, and none of them would see
+        // enough failures by itself to leave the provider alone.
+        let job = job.sharing_outages(None);
         match on_heap(|| Self::starting(job, setup, beside, snapshot)).await {
             Ok(mut evaluation) => {
                 let room = copies.room();

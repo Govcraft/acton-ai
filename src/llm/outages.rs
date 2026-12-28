@@ -1,0 +1,195 @@
+//! One circuit breaker for the same provider of several runtimes.
+//!
+//! Each runtime has providers of its own, and each of those counts its own
+//! failures. The trials of an evaluation that work in copies have a runtime
+//! each, so none of them would ever see enough failures in a row to leave
+//! the provider alone. There one actor counts for all of them. A provider
+//! tells it how each request ended, and looks at what it publishes before
+//! the next.
+//!
+//! It is only for runtimes that are launched from one configuration: the
+//! name of a provider then stands for the same address and the same key in
+//! each of them.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use acton_llm::breaker::{next_state, phase, BreakerPhase, BreakerState};
+use acton_llm::CircuitBreakerConfig;
+use acton_reactive::prelude::*;
+use tokio::sync::watch;
+
+use crate::clock::WaitClock;
+use crate::llm::failover::{FailoverEvent, ProviderHealth};
+
+/// How each provider stands, by its name.
+type Known = Arc<HashMap<String, BreakerState>>;
+
+/// What several runtimes know together of their providers' failures.
+#[derive(Debug, Clone)]
+pub(crate) struct Outages {
+    keeper: ActorHandle,
+    known: watch::Receiver<Known>,
+}
+
+/// Whose failures a runtime counts with its own.
+#[derive(Debug, Clone)]
+pub(crate) enum ShareOutages {
+    /// Those of the runtimes that will join it.
+    Begin,
+    /// Those of the runtimes that have these.
+    With(Outages),
+}
+
+/// A request to `provider` ended, and this says something about its health.
+#[acton_message]
+struct Ended {
+    provider: String,
+    succeeded: bool,
+    config: CircuitBreakerConfig,
+}
+
+/// Has `to` told how `provider` stands.
+#[acton_message]
+struct TellHealth {
+    provider: String,
+    to: OutboundEnvelope,
+}
+
+/// Owns the breakers of all the runtimes' providers.
+#[acton_actor(no_default)]
+struct OutageKeeper {
+    publish: watch::Sender<Known>,
+    clock: WaitClock,
+}
+
+impl Default for OutageKeeper {
+    fn default() -> Self {
+        Self {
+            publish: watch::Sender::new(Known::default()),
+            clock: WaitClock::default(),
+        }
+    }
+}
+
+impl Outages {
+    /// Starts the actor that counts in `runtime`, which must outlive the
+    /// runtimes that join. It is there that a circuit that opens or closes
+    /// is broadcast, once for all of them.
+    pub(crate) async fn start(runtime: &mut ActorRuntime, clock: WaitClock) -> Self {
+        let mut builder = runtime.new_actor_with_name::<OutageKeeper>("outage_keeper".to_string());
+        builder.model.clock = clock;
+        let known = builder.model.publish.subscribe();
+        builder.mutate_on::<Ended>(|actor, ctx| {
+            let Ended {
+                provider,
+                succeeded,
+                config,
+            } = ctx.message();
+            let now = actor.model.clock.now();
+            let before = of(&actor.model.publish.borrow(), provider);
+            let after = next_state(before, config, *succeeded, now);
+            if after != before {
+                actor.model.publish.send_modify(|known| {
+                    Arc::make_mut(known).insert(provider.clone(), after);
+                });
+            }
+            let Some(event) = turned(provider, config, before, after, now) else {
+                return Reply::ready();
+            };
+            let broker = actor.broker().clone();
+            Reply::pending(async move { broker.broadcast(event).await })
+        });
+        builder.act_on::<TellHealth>(|actor, ctx| {
+            let TellHealth { provider, to } = ctx.message().clone();
+            let state = of(&actor.model.publish.borrow(), &provider);
+            let health = ProviderHealth::from_state(state, actor.model.clock.now());
+            Reply::pending(async move { to.send(health).await })
+        });
+        Self {
+            keeper: builder.start().await,
+            known,
+        }
+    }
+
+    /// How `provider` stands.
+    pub(crate) fn of(&self, provider: &str) -> BreakerState {
+        of(&self.known.borrow(), provider)
+    }
+
+    /// Counts how a request to `provider` ended, for `me`.
+    pub(crate) fn ended(
+        &self,
+        me: &ActorHandle,
+        provider: String,
+        succeeded: bool,
+        config: CircuitBreakerConfig,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        self.tell(
+            me,
+            Ended {
+                provider,
+                succeeded,
+                config,
+            },
+        )
+    }
+
+    /// Has `to` told how `provider` stands, after all that `me` said before.
+    pub(crate) fn tell_health(
+        &self,
+        me: &ActorHandle,
+        provider: String,
+        to: OutboundEnvelope,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        self.tell(me, TellHealth { provider, to })
+    }
+
+    fn tell(
+        &self,
+        me: &ActorHandle,
+        message: impl ActonMessage,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let to = me.create_envelope(Some(self.keeper.reply_address()));
+        async move {
+            // It stops with the runtime the others were launched beside, so
+            // there is no request left that would go by it.
+            if let Err(error) = to.try_send(message).await {
+                tracing::debug!(%error, "nobody counts the failures of a provider any more");
+            }
+        }
+    }
+}
+
+fn of(known: &Known, provider: &str) -> BreakerState {
+    known.get(provider).copied().unwrap_or_default()
+}
+
+/// What there is to tell of a breaker that went from `before` to `after`.
+///
+/// Only the edges are worth telling anyone about: a circuit that stays closed
+/// through a successful request is the ordinary case, and an event per
+/// request would drown the two that matter.
+pub(super) fn turned(
+    provider: &str,
+    config: &CircuitBreakerConfig,
+    before: BreakerState,
+    after: BreakerState,
+    now: Instant,
+) -> Option<FailoverEvent> {
+    let provider = provider.to_string();
+    let event = match (phase(before, now), phase(after, now)) {
+        (BreakerPhase::Closed, BreakerPhase::Open) => FailoverEvent::CircuitOpened {
+            provider,
+            consecutive_failures: config.failure_threshold,
+            cooldown_secs: config.cooldown.as_secs(),
+        },
+        (BreakerPhase::HalfOpen | BreakerPhase::Open, BreakerPhase::Closed) => {
+            FailoverEvent::CircuitClosed { provider }
+        }
+        _ => return None,
+    };
+    tracing::info!(event = %event, "Circuit breaker state changed");
+    Some(event)
+}

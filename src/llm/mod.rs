@@ -6,6 +6,7 @@
 
 mod describe;
 pub(crate) mod failover;
+pub(crate) mod outages;
 pub(crate) mod pacer;
 mod provider;
 mod streaming;

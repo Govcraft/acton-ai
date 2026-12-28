@@ -20,6 +20,7 @@ use crate::error::ActonAIError;
 use crate::facade::{ActonAI, ActonAIBuilder};
 use crate::instructions::{AgentInstructions, InForce, LeftOutInstructions};
 use crate::introspection::AdmissionState;
+use crate::llm::outages::ShareOutages;
 use crate::memory::{
     FactStore, FactStoreConfig, MemoryTold, ProjectMemory, ProjectMemoryConfig, WhatWasTold,
 };
@@ -55,6 +56,8 @@ struct Settled {
     /// The files that are there and could not be used.
     left_out: Vec<LeftOutInstructions>,
     stand_ins: bool,
+    /// Whose failures of a provider the job counts with its own.
+    outages: Option<ShareOutages>,
     own_files: Vec<PathBuf>,
     sign_ins: Vec<PathBuf>,
     adds: Option<Arc<Adds>>,
@@ -107,6 +110,7 @@ impl Settled {
             date,
             instructions,
             stand_ins,
+            outages,
             own_files,
             sign_ins,
             adds,
@@ -141,6 +145,7 @@ impl Settled {
             instructions,
             left_out,
             stand_ins,
+            outages,
             own_files,
             sign_ins,
             adds,
@@ -203,6 +208,9 @@ impl Settled {
         if let Some(file) = &self.named_file {
             builder = builder.config_file(file.clone());
         }
+        if let Some(share) = &self.outages {
+            builder = builder.sharing_outages(share.clone());
+        }
         if let Some(provider) = &rules.provider {
             builder = builder.default_provider(provider);
         }
@@ -249,7 +257,10 @@ impl Ready {
     /// those of this one: nothing is read again.
     pub(super) async fn once_more_in(&self, workspace: &Path) -> Result<Self, JobError> {
         let workspace = folder_at(workspace).await?;
-        let builder = self.settled.builder_in(&workspace, Some(&self.ai))?;
+        let mut builder = self.settled.builder_in(&workspace, Some(&self.ai))?;
+        if let Some(outages) = self.ai.inner.outages.clone() {
+            builder = builder.sharing_outages(ShareOutages::With(outages));
+        }
         // What there is to say was said when this one was launched.
         let builder = builder.launch_reporter(|event| tracing::debug!(?event, "launched again"));
         let ready = Self {

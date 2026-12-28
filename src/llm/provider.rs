@@ -9,6 +9,7 @@ use crate::llm::describe::{
     AskThinking, DescribeModel, HoldWindow, ModelDescription, TakeSampling, ThinkingLearned,
 };
 use crate::llm::failover::{CheckHealth, FailoverEvent, ProviderHealth};
+use crate::llm::outages::{turned, Outages};
 use crate::llm::pacer::{
     AskPermit, ModelGone, PermitBack, PermitId, PermitSaid, SentAnyway, SentBefore, Wait,
     RATE_LIMIT_WINDOW,
@@ -22,7 +23,7 @@ use crate::prompt::RequestRefused;
 use crate::remedy::{ModelUnfit, Remedy};
 use crate::tell;
 use crate::types::CorrelationId;
-use acton_llm::breaker::{next_state, phase, BreakerPhase, BreakerState};
+use acton_llm::breaker::{next_state, BreakerState};
 use acton_llm::{
     build_client, ClientRequest, LLMClient, LLMError, LLMStreamEvent, ProviderConfig,
     SamplingParams, ThinkingDefault, WindowSettlement,
@@ -65,6 +66,9 @@ pub struct InitLLMProvider {
     pacer: Option<ActorHandle>,
     /// What it measures its limits and its breaker by.
     clock: WaitClock,
+    /// Who counts its failures, when it shares its breaker with the same
+    /// provider of other runtimes. `None` lets it count its own.
+    outages: Option<Outages>,
 }
 
 impl InitLLMProvider {
@@ -80,6 +84,7 @@ impl InitLLMProvider {
             client: None,
             pacer: None,
             clock: WaitClock::default(),
+            outages: None,
         }
     }
 
@@ -93,6 +98,12 @@ impl InitLLMProvider {
     /// Has it measure its limits and its breaker by this clock.
     pub(crate) fn with_clock(mut self, clock: WaitClock) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Has it count its failures with the same provider of other runtimes.
+    pub(crate) fn with_outages(mut self, outages: Outages) -> Self {
+        self.outages = Some(outages);
         self
     }
 
@@ -411,6 +422,9 @@ pub struct LLMProvider {
     /// State per actor, never a shared registry behind a lock: the actor that
     /// observes the failures is the one that owns the consequence.
     breaker: BreakerState,
+    /// Who counts the failures in its place, when several runtimes do that
+    /// together. `breaker` then stays as it began.
+    outages: Option<Outages>,
     /// Request queue
     queue: VecDeque<PendingRequest>,
     /// Rate limiter state
@@ -599,6 +613,14 @@ fn answer_when_closed(
 }
 
 impl LLMProvider {
+    /// How this provider's breaker stands, whoever counts for it.
+    fn breaker(&self) -> BreakerState {
+        match &self.outages {
+            Some(outages) => outages.of(&self.name),
+            None => self.breaker,
+        }
+    }
+
     /// Has requests name `window` from here on.
     fn take_window(&mut self, window: Option<usize>) {
         let before = std::mem::replace(&mut self.request_window, window);
@@ -705,6 +727,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         actor.model.service.clone_from(&envelope.message().service);
         actor.model.pacer.clone_from(&envelope.message().pacer);
         actor.model.clock.clone_from(&envelope.message().clock);
+        actor.model.outages.clone_from(&envelope.message().outages);
         actor.model.rate_limiter.shared = actor.model.pacer.is_some();
 
         let supplied = envelope.message().client.clone();
@@ -806,7 +829,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
             // carry a running count, since nothing is counting while it is
             // open.
             if let ProviderHealth::Open { remaining } =
-                ProviderHealth::from_state(actor.model.breaker, now)
+                ProviderHealth::from_state(actor.model.breaker(), now)
             {
                 tracing::warn!(
                     correlation_id = %correlation_id,
@@ -1177,6 +1200,11 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
             .map(|config| config.circuit_breaker)
             .unwrap_or_default();
 
+        if let Some(outages) = &actor.model.outages {
+            let name = actor.model.name.clone();
+            return Reply::pending(outages.ended(actor.handle(), name, succeeded, config));
+        }
+
         // One `now` for the transition and both phase readings. Three separate
         // clock reads would let a short cooldown expire *between* them, and
         // the edge would be computed against a state nobody was ever in.
@@ -1185,28 +1213,9 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         let after = next_state(before, &config, succeeded, now);
         actor.model.breaker = after;
 
-        // Only the edges are worth telling anyone about: a circuit that stays
-        // closed through a successful request is the ordinary case, and an
-        // event per request would drown the two that matter.
-        let event = match (phase(before, now), phase(after, now)) {
-            (BreakerPhase::Closed, BreakerPhase::Open) => Some(FailoverEvent::CircuitOpened {
-                provider: actor.model.name.clone(),
-                consecutive_failures: config.failure_threshold,
-                cooldown_secs: config.cooldown.as_secs(),
-            }),
-            (BreakerPhase::HalfOpen | BreakerPhase::Open, BreakerPhase::Closed) => {
-                Some(FailoverEvent::CircuitClosed {
-                    provider: actor.model.name.clone(),
-                })
-            }
-            _ => None,
-        };
-
-        let Some(event) = event else {
+        let Some(event) = turned(&actor.model.name, &config, before, after, now) else {
             return Reply::ready();
         };
-
-        tracing::info!(event = %event, "Circuit breaker state changed");
 
         let broker = actor.broker().clone();
         Reply::pending(async move {
@@ -1221,6 +1230,11 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
     // answer here also proves every outcome reported before the ask has
     // already been folded in.
     builder.act_on::<CheckHealth>(|actor, envelope| {
+        if let Some(outages) = &actor.model.outages {
+            // Asked there, behind what this one has told it.
+            let (name, to) = (actor.model.name.clone(), envelope.reply_envelope());
+            return Reply::pending(outages.tell_health(actor.handle(), name, to));
+        }
         let health = ProviderHealth::from_state(actor.model.breaker, actor.model.clock.now());
         let reply_to = envelope.reply_envelope();
         Reply::pending(async move {
