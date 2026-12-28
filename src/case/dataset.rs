@@ -25,7 +25,8 @@ use std::io::Write as _;
 use std::path::Path;
 
 use regex::Regex;
-use serde::de::{SeqAccess, Visitor};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::ser::SerializeMap as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -231,18 +232,28 @@ fn one_or_many<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>
     deserializer.deserialize_any(Texts)
 }
 
-/// Reads the checks of a case. A list would otherwise be read as the values
-/// of the checks, in their order.
+/// Reads the checks of a case. Left to itself, serde would read a list as
+/// the values of the checks, in their order. A check that is there twice is
+/// refused, as `Expect` alone would.
 fn checks<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Expect, D::Error> {
-    let checks = Value::deserialize(deserializer)?;
-    if !checks.is_object() {
-        return Err(serde::de::Error::custom(NO_CHECKS));
-    }
-    Expect::deserialize(checks).map_err(serde::de::Error::custom)
-}
+    struct Checks;
 
-const NO_CHECKS: &str =
-    r#"expect has to be one object with all checks, such as {"contains": "5 days"}"#;
+    impl<'de> Visitor<'de> for Checks {
+        type Value = Expect;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(
+                r#"`expect` to be one object with all checks, such as {"contains": "5 days"}"#,
+            )
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, checks: A) -> Result<Self::Value, A::Error> {
+            Expect::deserialize(MapAccessDeserializer::new(checks))
+        }
+    }
+
+    deserializer.deserialize_any(Checks)
+}
 
 /// A case as its line is written.
 #[derive(Deserialize)]
@@ -392,15 +403,32 @@ fn free_id(wanted: &str, dataset: &Dataset) -> String {
         .unwrap_or_else(|| wanted.to_string())
 }
 
+/// What is wrong with a line, without the parser's own count of lines: it
+/// was given this one alone.
+fn in_the_line(error: &serde_json::Error) -> String {
+    let said = error.to_string();
+    let place = format!(" at line {} column {}", error.line(), error.column());
+    match said.strip_suffix(&place) {
+        Some(why) => format!("{why} (column {})", error.column()),
+        None => said,
+    }
+}
+
 /// Reads the case on one line, or says what is wrong with it. A case
 /// without an ID is named for the line it is on.
 fn read(line: &str, number: usize) -> Result<Case, CaseErrorKind> {
     let mut written: Value =
         serde_json::from_str(line).map_err(|error| CaseErrorKind::NotJson {
-            why: error.to_string(),
+            why: in_the_line(&error),
         })?;
-    let parsed = Line::deserialize(&written).map_err(|error| CaseErrorKind::NotACase {
-        why: error.to_string(),
+    if !written.is_object() {
+        let why = "a case has to be one object".to_string();
+        return Err(CaseErrorKind::NotACase { why });
+    }
+    // From the text and not from the value, which has one of two equal keys
+    // only: a check would be gone without a word.
+    let parsed: Line = serde_json::from_str(line).map_err(|error| CaseErrorKind::NotACase {
+        why: in_the_line(&error),
     })?;
     let id = match parsed.id {
         None | Some(Value::Null) => number.to_string(),
@@ -507,14 +535,28 @@ mod tests {
     fn checks_of_another_shape_are_told_what_shape_they_need() {
         let one = parse(r#"{"input": "a", "expect": [{"contains": "x"}]}"#)
             .expect_err("a list is no set of checks");
-        assert!(one.contains("expect has to be one object"), "{one}");
+        assert!(one.contains("`expect` to be one object"), "{one}");
         assert!(one.contains(r#"{"contains": "5 days"}"#), "{one}");
         let bare = Expect::from_json(&serde_json::json!("x")).expect_err("nor is a text");
-        assert!(bare.to_string().contains(NO_CHECKS), "{bare}");
+        assert!(
+            bare.to_string().contains("`expect` to be one object"),
+            "{bare}"
+        );
 
         let nested = parse(r#"{"input": "a", "expect": {"contains": {"text": "x"}}}"#)
             .expect_err("a check needs texts");
         assert!(nested.contains("a text or a list of texts"), "{nested}");
+    }
+
+    #[test]
+    fn a_check_that_is_there_twice_is_refused() {
+        let twice = parse(r#"{"input": "a", "expect": {"contains": "a", "contains": "b"}}"#)
+            .expect_err("one of the two would not be checked");
+
+        assert!(twice.contains("duplicate field `contains`"), "{twice}");
+        assert!(!twice.contains("at line"), "{twice}");
+        let list = parse(r#"["a", "b"]"#).expect_err("a list is no case");
+        assert!(list.contains("one object"), "{list}");
     }
 
     #[test]
