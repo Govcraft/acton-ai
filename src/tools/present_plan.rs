@@ -27,7 +27,9 @@ pub const PRESENT_PLAN_TOOL: &str = "present_plan";
 /// What the model is told before a message for which the person wants a plan
 /// first.
 ///
-/// A [chat session](crate::session) adds it to the conversation by itself.
+/// A [chat session](crate::session) adds it to the conversation by itself. In
+/// one that also has [`update_plan`](crate::tools::plan) it adds
+/// [`PLAN_NOTE_BESIDE_UPDATE_PLAN`] instead.
 pub const PLAN_NOTE: &str =
     "For the next message the user wants to read a plan before anything is changed. Look around \
      with the tools that only read, as much as you need. Then call `present_plan` with the whole \
@@ -35,6 +37,24 @@ pub const PLAN_NOTE: &str =
      reaches them only through `present_plan`: do not write it as your answer, and do not ask \
      whether they approve, because the call asks them. Change nothing before they agree. If the \
      message asks for no change, answer it without a plan.";
+
+/// The same for a model that has [`update_plan`](crate::tools::plan) too. A
+/// small model that wants to plan calls that one first, by its name, and is
+/// refused.
+pub const PLAN_NOTE_BESIDE_UPDATE_PLAN: &str =
+    "For the next message the user wants to read a plan before anything is changed. Look around \
+     with the tools that only read, as much as you need. Then call `present_plan` with the whole \
+     plan: which files and what in them, step by step, and what you are unsure of. The plan \
+     reaches them only through `present_plan`: do not send it to `update_plan`, which shows \
+     your progress once the work has begun, do not write it as your answer, and do not ask \
+     whether they approve, because the call asks them. Change nothing before they agree. If the \
+     message asks for no change, answer it without a plan.";
+
+/// Whether `note` is what a model was told before a message for which the
+/// person wants a plan first.
+pub(crate) fn is_plan_note(note: &str) -> bool {
+    [PLAN_NOTE, PLAN_NOTE_BESIDE_UPDATE_PLAN].contains(&note)
+}
 
 /// What the model hears once the person agreed. It is as true of a plan that
 /// nobody waited for.
