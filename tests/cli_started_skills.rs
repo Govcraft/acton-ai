@@ -153,7 +153,7 @@ async fn the_line_prompt_starts_a_skill_too() {
         on(dir.path(), "classic"),
         &[
             (&["You"], Then::Enter("/release-notes v2")),
-            (&["Notes are written."], Then::Enter("/exit")),
+            (&["Notes are written.", "You"], Then::Enter("/exit")),
         ],
     )
     .await;
@@ -301,8 +301,8 @@ async fn a_skill_that_comes_while_the_chat_is_open_can_be_started() {
                 on(dir.path(), screen),
                 &[
                     (&["You"], Then::Enter("hello")),
-                    (&["Hello."], Then::Enter("/tidy shelf")),
-                    (&["Tidied."], Then::Enter("/exit")),
+                    (&["Hello.", "You"], Then::Enter("/tidy shelf")),
+                    (&["Tidied.", "You"], Then::Enter("/exit")),
                 ],
             );
             futures::join!(chat, written).0
