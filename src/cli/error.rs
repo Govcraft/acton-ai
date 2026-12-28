@@ -444,6 +444,23 @@ fn closest_match(input: &str, candidates: &[String], threshold: f64) -> Option<S
         .map(|(c, _)| c)
 }
 
+/// The first of `reasons` to go on a sentence, and each other one as a
+/// sentence of its own.
+fn as_sentences(reasons: &[String]) -> String {
+    let mut text = String::new();
+    for reason in reasons {
+        if text.is_empty() {
+            text.push_str(reason);
+            continue;
+        }
+        text.push_str(if text.ends_with('.') { " " } else { ". " });
+        let mut letters = reason.chars();
+        text.extend(letters.next().into_iter().flat_map(char::to_uppercase));
+        text.push_str(letters.as_str());
+    }
+    text
+}
+
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
@@ -481,13 +498,13 @@ impl fmt::Display for CliError {
                 write!(f, "no input provided; use --message or pipe via stdin")
             }
             CliErrorKind::EvalFailed { reasons } => {
-                write!(f, "the evaluation did not pass: {}", reasons.join("; "))
+                write!(f, "the evaluation did not pass: {}", as_sentences(reasons))
             }
             CliErrorKind::EvalUndecided { reasons } => {
                 write!(
                     f,
                     "the evaluation could not be judged: {}",
-                    reasons.join("; ")
+                    as_sentences(reasons)
                 )
             }
             CliErrorKind::NoProvider { .. } => write!(

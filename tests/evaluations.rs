@@ -267,7 +267,12 @@ async fn an_actor_hears_each_trial_and_then_one_end() {
 /// `stop` once that one has begun and the first is in.
 async fn stopped_at_the_second(
     stop: impl AsyncFnOnce(&Evaluation, &ActorHandle),
-) -> (Place, Evaluation, mpsc::UnboundedReceiver<Heard>, ActorHost) {
+) -> (
+    Place,
+    Evaluation,
+    mpsc::UnboundedReceiver<Heard>,
+    (ActorHost, MockServer),
+) {
     let (host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let server = MockServer::start(vec![Round::text("yes"), endless()]).await;
     let place = Place::new(&server, "");
@@ -294,12 +299,14 @@ async fn stopped_at_the_second(
     );
 
     stop(&evaluation, &front_end).await;
-    (place, evaluation, hears, host)
+    // The server lives as long as the test. Without it the trial that runs
+    // could end with a failed provider before the stop reaches it.
+    (place, evaluation, hears, (host, server))
 }
 
 #[tokio::test]
 async fn an_evaluation_that_is_stopped_keeps_the_trials_that_finished() {
-    let (place, evaluation, mut hears, _host) = stopped_at_the_second(async |evaluation, _| {
+    let (place, evaluation, mut hears, _alive) = stopped_at_the_second(async |evaluation, _| {
         evaluation.handle().send(StopEvaluation).await;
     })
     .await;
@@ -307,6 +314,10 @@ async fn an_evaluation_that_is_stopped_keeps_the_trials_that_finished() {
     let (before, over) = until_over(&mut hears).await;
 
     assert!(before.is_empty(), "no other trial is heard of: {before:?}");
+    let cut_short: Vec<_> = over.cut_short.iter().map(|it| it.case.as_str()).collect();
+    assert_eq!(cut_short, ["b"]);
+    let record = over.cut_short[0].record.as_ref().expect("records are kept");
+    assert!(record.exists());
     assert_eq!(over.ending, EvaluationEnding::Stopped);
     assert!(over.results.interrupted && over.results.verdict.undecided);
     assert_eq!(over.results.summary.trials, 1);
@@ -318,7 +329,7 @@ async fn an_evaluation_that_is_stopped_keeps_the_trials_that_finished() {
 
 #[tokio::test]
 async fn shutting_an_evaluation_down_ends_it_for_whoever_listens() {
-    let (_place, evaluation, mut hears, _host) = stopped_at_the_second(async |_, _| {}).await;
+    let (_place, evaluation, mut hears, _alive) = stopped_at_the_second(async |_, _| {}).await;
 
     end(evaluation).await;
 
@@ -329,7 +340,7 @@ async fn shutting_an_evaluation_down_ends_it_for_whoever_listens() {
 
 #[tokio::test]
 async fn the_trials_stop_when_their_front_end_does() {
-    let (place, evaluation, _hears, _host) = stopped_at_the_second(async |_, front_end| {
+    let (place, evaluation, _hears, _alive) = stopped_at_the_second(async |_, front_end| {
         front_end.stop().await.expect("it stops");
     })
     .await;
@@ -409,7 +420,17 @@ async fn a_spending_cap_ends_an_evaluation_undecided_and_without_a_file() {
     let said = over.results.verdict.reasons[0].to_string();
     assert!(said.contains("1 of 4 trials finished"), "{said}");
     assert!(said.contains("budget.provider_tokens.local"), "{said}");
-    assert_eq!((over.file, over.not_written, wrote), (None, None, false));
+    assert_eq!(
+        (&over.file, &over.not_written, wrote),
+        (&None, &None, false)
+    );
+    // The one it refused had begun, and its record is kept.
+    let [refused] = over.cut_short.as_slice() else {
+        panic!("{:?}", over.cut_short);
+    };
+    assert_eq!(refused.case, "b");
+    assert!(refused.record.is_some());
+    assert_eq!(over.earlier_file, None);
 }
 
 #[tokio::test]

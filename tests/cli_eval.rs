@@ -207,7 +207,7 @@ async fn an_answer_that_misses_its_check_fails_the_run_with_exit_8() {
     assert_eq!(results["verdict"]["passed"], false);
     assert_eq!(
         results["verdict"]["reasons"][0],
-        "the pass rate is 50.0%, under the 100.0% asked for"
+        "the pass rate is 50.0%, and every trial has to pass"
     );
     assert_eq!(
         results["cases"][1]["trials"][0]["failures"][0],
@@ -938,9 +938,21 @@ async fn a_spending_cap_halfway_exits_5_and_writes_no_results() {
     assert!(stderr.contains("no results.json was written"), "{stderr}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Ended early at a spending cap"), "{stdout}");
-    assert!(stdout.contains("1 of 1 trials passed"), "{stdout}");
+    assert!(stdout.contains("1 of 1 trial passed\n"), "{stdout}");
+    assert!(!stdout.contains("pass rate"), "{stdout}");
+    let records = "holds a record of the trial that finished, and of the one that the cap ended";
+    assert!(stderr.contains(records), "{stderr}");
+    // The cap is said once, in the command's own words.
+    let caps: Vec<_> = stderr.lines().filter(|it| it.contains("cap on")).collect();
+    assert_eq!(
+        caps,
+        ["the cap on 'local' is reached: 1200 of 1000 tokens"],
+        "{stderr}"
+    );
+    assert!(!stderr.contains("budget event"), "{stderr}");
     assert!(!dir.path().join("out/results.json").exists());
     assert!(dir.path().join("out/records/0001-one-t1.json").exists());
+    assert!(dir.path().join("out/records/0002-two-t1.json").exists());
 }
 
 #[tokio::test]
@@ -949,6 +961,10 @@ async fn a_spending_cap_after_a_wrong_answer_that_settles_it_exits_8() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(8), "{stderr}");
+    // What decides the exit code comes first, then the cap.
+    let said = "the evaluation did not pass: with every other trial counted as passed, the pass \
+                rate is 66.7%, and every trial has to pass. A spending cap was reached";
+    assert!(stderr.contains(said), "{stderr}");
     let results = results_on_stdout(&output);
     assert_eq!(results["interrupted"], true);
     assert_eq!(results["summary"]["errors"], 0, "{results:#}");

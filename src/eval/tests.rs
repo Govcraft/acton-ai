@@ -54,6 +54,7 @@ fn baseline(cases: &[(&str, f64)]) -> Baseline {
                 id: (*id).to_string(),
                 pass_rate: *pass_rate,
                 trials_passed: Vec::new(),
+                trials_excused: Vec::new(),
             })
             .collect(),
     }
@@ -258,6 +259,38 @@ fn a_change_is_shown_only_when_enough_cases_changed_the_same_way() {
     let older: Comparison = serde_json::from_value(older).expect("it reads");
     assert_eq!(older.change_by_chance, None);
     assert!(!older.is_shown());
+}
+
+#[test]
+fn an_outage_is_never_shown_as_a_change() {
+    let compared = |before: &[CaseResult], now: &[CaseResult]| {
+        let mut run = EvalResults::read(&saved("later.json")).expect("the results read");
+        run.cases = before.to_vec();
+        let before = Baseline::of("old.json", &run).expect("it ran whole");
+        Comparison::between(&before, &dataset("same"), now).expect("they share cases")
+    };
+    let cases = |passed: usize| -> Vec<CaseResult> {
+        (0..6).map(|id| case(&id.to_string(), passed, 4)).collect()
+    };
+    let failing = |passed: usize, kind: &str| -> Vec<CaseResult> {
+        let cases = cases(passed).into_iter();
+        cases.map(|case| failing_with(case, kind)).collect()
+    };
+
+    // The rates keep the failed trials. Only what is shown leaves them out.
+    for kind in ["provider", "grader"] {
+        let down_now = compared(&cases(4), &failing(1, kind));
+        assert!(close(down_now.change, -0.75));
+        assert_eq!(down_now.change_by_chance, Some(1.0));
+        let down_before = compared(&failing(1, kind), &cases(4));
+        assert!(close(down_before.change, 0.75));
+        assert_eq!(down_before.change_by_chance, Some(1.0));
+        // Failures of the run that did better don't help the other one.
+        assert!(compared(&failing(2, kind), &cases(0)).is_shown());
+        assert!(!compared(&failing(2, kind), &cases(2)).is_shown());
+    }
+    assert!(compared(&cases(4), &failing(1, "timeout")).is_shown());
+    assert!(compared(&cases(4), &cases(1)).is_shown());
 }
 
 #[test]
@@ -672,9 +705,9 @@ fn a_bar_no_other_trial_could_have_met_is_missed_whatever_the_cap() {
 
     assert!(!results.verdict.undecided && !results.verdict.passed);
     assert_eq!(
-        results.verdict.reasons[1].to_string(),
-        "with every other trial counted as passed, the pass rate is 75.0%, under the 100.0% \
-         asked for"
+        results.verdict.reasons[0].to_string(),
+        "with every other trial counted as passed, the pass rate is 75.0%, and every trial has \
+         to pass"
     );
 
     // The same for a fall from an earlier run.
