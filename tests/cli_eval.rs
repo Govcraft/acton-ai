@@ -996,3 +996,33 @@ async fn a_key_in_an_answer_is_not_printed() {
     assert!(!results.to_string().contains(key), "{results:#}");
     assert!(!stderr.contains(key), "{stderr}");
 }
+
+/// The verdict fails the command, and that must not hide where the results
+/// are: they were paid for.
+#[tokio::test]
+async fn results_that_could_not_be_put_in_place_are_named_whatever_the_verdict() {
+    let server = MockServer::start_looping(vec![Round::text("no")]).await;
+    let case = json!({"id": "a", "input": "one", "expect": {"contains": "yes"}});
+    let dir = project(&server, &[case]);
+    let run = [
+        "eval",
+        "support",
+        "--dataset",
+        "cases.jsonl",
+        "--out",
+        "out",
+    ];
+    let first = acton(dir.path(), &run).await;
+    assert_eq!(first.status.code(), Some(8));
+    let blocks = "out/unfinished/replaced/records/0001-a-t1.json/held";
+    std::fs::create_dir_all(dir.path().join(blocks)).expect("a folder in the way");
+
+    let second = acton(dir.path(), &[&["--quiet"], &run[..]].concat()).await;
+
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert_eq!(second.status.code(), Some(8), "{stderr}");
+    assert!(stderr.contains("0001-a-t1.json"), "{stderr}");
+    let beside = format!("{}", Path::new("out/unfinished/results.json").display());
+    assert!(stderr.contains(&beside), "{stderr}");
+    assert!(dir.path().join(beside).exists());
+}
