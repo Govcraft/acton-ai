@@ -70,7 +70,7 @@ impl Unstyled {
         let mut text = String::new();
         loop {
             let ready = settled(&self.held).len();
-            text.push_str(&plain(&self.held[..ready]));
+            text.push_str(&unlaid(&self.held[..ready]));
             self.held.drain(..ready);
             if !self.never_ends() {
                 return text;
@@ -94,6 +94,22 @@ impl Unstyled {
     pub(crate) fn end(&mut self) {
         self.held.clear();
     }
+}
+
+/// `raw` without its instructions to the terminal and its control
+/// characters, for a terminal to lay out itself: line breaks and tabs stay.
+fn unlaid(raw: &str) -> String {
+    let mut reader = Shown::default();
+    let mut text = String::new();
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if begins_an_instruction(c) {
+            reader.sequence(c, &mut chars);
+        } else if !c.is_control() || matches!(c, '\n' | '\t') {
+            text.push(c);
+        }
+    }
+    text
 }
 
 /// `raw` over as many lines as it has, without its instructions to the
@@ -363,11 +379,13 @@ mod tests {
         assert!(instructs("a\u{1b}[0m"));
         assert!(!instructs("\\033[0m"));
     }
+
     #[test]
     fn an_answer_in_pieces_loses_its_instructions_wherever_they_are_cut() {
         let answer = "one\n\u{1b}[34mblue\u{1b}[0m two\u{1b}[2J\u{1b}]0;title\u{7}\nthree\ttab\r\n";
-        let whole = plain(answer);
-        assert_eq!(whole, "one\nblue two\nthree    tab\n");
+        assert_eq!(plain(answer), "one\nblue two\nthree    tab\n");
+        // A tab stays one, for the terminal it is printed on.
+        let whole = "one\nblue two\nthree\ttab\n";
         // Cut at every character, the pieces print the same text.
         for cut in (0..=answer.len()).filter(|at| answer.is_char_boundary(*at)) {
             let mut reader = Unstyled::default();

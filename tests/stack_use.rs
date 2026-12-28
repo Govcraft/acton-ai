@@ -12,9 +12,13 @@
 mod mock_llm;
 
 use acton_ai::cli::Cli;
+use acton_ai::config::ActonAIConfig;
+use acton_ai::eval::{DatasetFile, EvalSetup, Evaluation};
+use acton_ai::job::{Job, JobSetup};
 use acton_ai::prelude::*;
 use clap::Parser;
 use mock_llm::{MockServer, Round};
+use std::mem::size_of_val;
 
 const MIB: usize = 1024 * 1024;
 
@@ -84,8 +88,9 @@ fn a_run_of_the_command_line_fits_in_a_quarter_of_its_stack() {
 }
 
 /// Whoever awaits one of these holds all of it, on the stack if they await
-/// it from `main`. None is near these limits today; a future that grows
-/// past one wants a `Box::pin` inside it.
+/// it from `main`, and a function that awaits several holds them all. None
+/// is near these limits today; a future that grows past one wants its inside
+/// on the heap.
 #[test]
 fn the_futures_an_application_awaits_stay_small() {
     const KIB: usize = 1024;
@@ -93,15 +98,40 @@ fn the_futures_an_application_awaits_stay_small() {
     let cli = Cli::parse_from(["acton-ai", "status"]);
     let command = acton_ai::cli::stopping::run(cli);
     assert!(
-        std::mem::size_of_val(&command) <= 4 * KIB,
+        size_of_val(&command) <= 4 * KIB,
         "the command line's future is {} bytes",
-        std::mem::size_of_val(&command)
+        size_of_val(&command)
     );
 
+    let dataset = tempfile::NamedTempFile::new().expect("a file");
+    std::fs::write(
+        dataset.path(),
+        r#"{"id": "a", "input": "Go.", "expect": {"contains": "a"}}"#,
+    )
+    .expect("the dataset is written");
+    let trials = || EvalSetup::new(DatasetFile::read(dataset.path()).expect("a dataset"));
+    let config = toml::from_str::<ActonAIConfig>("[jobs.answer]\nsystem_prompt = \"Answer.\"\n");
+    let config = config.expect("a configuration");
+    let job = || JobSetup::new(config.clone(), "answer", ".");
     let launch = ActonAI::builder().app_name("stack-use").launch();
-    assert!(
-        std::mem::size_of_val(&launch) <= 32 * KIB,
-        "launch() is {} bytes",
-        std::mem::size_of_val(&launch)
-    );
+    let mut sizes = vec![
+        ("launch", size_of_val(&launch)),
+        ("Job::start", size_of_val(&Job::start(job()))),
+        (
+            "Evaluation::prepare",
+            size_of_val(&Evaluation::prepare(job(), trials())),
+        ),
+    ];
+    runtime().block_on(async {
+        let server = MockServer::start(Vec::new()).await;
+        let ai = mock_llm::runtime_pointed_at(&server, "stack-use").await;
+        let beside = size_of_val(&Job::start_beside(job(), &ai));
+        sizes.push(("Job::start_beside", beside));
+        let beside = size_of_val(&Evaluation::prepare_beside(job(), trials(), &ai));
+        sizes.push(("Evaluation::prepare_beside", beside));
+        ai.shutdown().await.expect("the runtime stops");
+    });
+    for (name, size) in &sizes {
+        assert!(*size <= 6 * KIB, "{name} is {size} bytes: {sizes:?}");
+    }
 }

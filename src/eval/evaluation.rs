@@ -15,6 +15,7 @@ use super::running::{self, EndEvaluation, EvaluationOver, RanToEnd, RunToEnd, Ru
 use super::setup::{notices, EvalNotice, EvalSetup, EvaluationError, EvaluationErrorKind};
 use super::trial::{input_of, Plan, RECORDS_DIR};
 use crate::facade::{ActonAI, FinalUsage};
+use crate::heap::on_heap;
 use crate::job::{Job, JobFacts, JobSetup, Out};
 use crate::providers::ProviderLocation;
 use crate::types::EvalId;
@@ -101,7 +102,7 @@ impl Evaluation {
     /// [`EvaluationErrorKind`] says what is in the way. Nothing is left
     /// running then.
     pub async fn prepare(job: JobSetup, setup: EvalSetup) -> Result<Self, EvaluationError> {
-        Self::preparing(job, setup, None).await
+        on_heap(|| Self::preparing(job, setup, None)).await
     }
 
     /// The same beside an engine the program has already, on that engine's
@@ -116,7 +117,7 @@ impl Evaluation {
         setup: EvalSetup,
         engine: &ActonAI,
     ) -> Result<Self, EvaluationError> {
-        Self::preparing(job, setup, Some(engine)).await
+        on_heap(|| Self::preparing(job, setup, Some(engine))).await
     }
 
     async fn preparing(
@@ -138,11 +139,11 @@ impl Evaluation {
             None
         };
         let Some(workspace) = workspace else {
-            return Self::starting(job, setup, beside, false).await;
+            return on_heap(|| Self::starting(job, setup, beside, false)).await;
         };
         let no_copy = |why: String| EvaluationErrorKind::NoCopy { why };
         let copy = Copied::of(&workspace, &job).await.map_err(no_copy)?;
-        match Self::starting_in(&copy, job, setup, beside).await {
+        match on_heap(|| Self::starting_in(&copy, job, setup, beside)).await {
             Ok(evaluation) => Ok(Self {
                 copy: Some(copy),
                 ..evaluation
