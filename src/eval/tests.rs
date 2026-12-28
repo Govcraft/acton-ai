@@ -21,6 +21,7 @@ fn trial(number: usize, passed: bool) -> TrialResult {
         error: None,
         answer: None,
         record: None,
+        not_sent: false,
         duration_ms: 100 * u64::try_from(number).expect("a small number"),
         input_tokens: 10,
         cache_read_tokens: 30,

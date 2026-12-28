@@ -61,6 +61,11 @@ pub struct TrialResult {
     /// The tools the model called, in the order the calls finished.
     #[serde(default)]
     pub tool_calls: Vec<String>,
+    /// Whether the model was never asked. The provider had failed several
+    /// times in a row and was left alone, so nothing was sent and nothing
+    /// paid: [`error`](Self::error) says so too. Such a trial is not judged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_sent: bool,
     /// Whether a part of the case's earlier conversation was left out or
     /// summed up, because it did not fit the model's window.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -185,9 +190,26 @@ impl TrialResult {
             output_tokens: 0,
             cost_microusd: None,
             tool_calls: Vec::new(),
+            not_sent: false,
             history_shortened: false,
             cut_off: false,
         }
+    }
+
+    /// The same for a trial that was never sent. It cost nothing, which is
+    /// known whatever the model's price.
+    pub(super) fn never_sent(mut self) -> Self {
+        self.not_sent = true;
+        self.cost_microusd = Some(0);
+        self
+    }
+
+    /// Whether the provider answered any of its requests.
+    pub(super) fn was_served(&self) -> bool {
+        self.outcome() != TrialOutcome::NotJudged
+            || self.answer.is_some()
+            || self.output_tokens > 0
+            || !self.tool_calls.is_empty()
     }
 
     /// How the trial counts.
@@ -316,6 +338,9 @@ pub struct Summary {
     /// [`EvalResults::answers`] counts those.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub not_judged: usize,
+    /// How many of those were [never sent](TrialResult::not_sent).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub not_sent: usize,
     /// Trials that were not sent all of their case's earlier conversation.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub history_shortened: usize,
@@ -389,6 +414,7 @@ impl Summary {
             passed: trials().filter(|trial| trial.passed).count(),
             errors: trials().filter(|trial| trial.error.is_some()).count(),
             not_judged: 0,
+            not_sent: trials().filter(|trial| trial.not_sent).count(),
             history_shortened: trials().filter(|trial| trial.history_shortened).count(),
             cut_off: trials().filter(|trial| trial.cut_off).count(),
             pass_rate: mean(&rates),

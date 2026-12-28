@@ -70,6 +70,7 @@ mod stats;
 mod tests;
 mod trial;
 mod verdict;
+mod waiting;
 mod written;
 
 pub use compare::{Baseline, BaselineCase, CaseChange, Comparison, CountedChange};
@@ -90,8 +91,8 @@ pub use results::{
     TrialOutcome, TrialResult, RESULTS_LAYOUT,
 };
 pub use running::{
-    EvaluationEnding, EvaluationOver, EvaluationSoFar, EvaluationStarted, ReadEvaluation,
-    StartEvaluation, StopEvaluation, TrialFinished, TrialStarted,
+    EvaluationEnding, EvaluationOver, EvaluationSoFar, EvaluationStarted, EvaluationWaits,
+    ReadEvaluation, StartEvaluation, StopEvaluation, TrialFinished, TrialPutBack, TrialStarted,
 };
 pub use setup::{EvalNotice, EvalSetup, EvaluationError, EvaluationErrorKind};
 pub(crate) use verdict::percent;

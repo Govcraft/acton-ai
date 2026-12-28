@@ -526,6 +526,15 @@ pub struct LLMStreamEnd {
     /// the turn through [`ActonAIError::remedies`](crate::error::ActonAIError::remedies).
     #[serde(default)]
     pub remedy: Option<crate::remedy::Remedy>,
+    /// How long the provider is still left alone, when it refused the
+    /// request for that reason: it had failed too often in a row. The
+    /// request was not sent.
+    ///
+    /// `Some` only alongside [`StopReason::Error`]. A turn that sent nothing
+    /// at all says so through
+    /// [`ActonAIError::left_alone_for`](crate::error::ActonAIError::left_alone_for).
+    #[serde(default)]
+    pub left_alone_for: Option<std::time::Duration>,
     /// Whether the round failed because the sign-in it needs is missing or
     /// has ended, which only the person can mend by signing in again.
     ///
@@ -583,6 +592,7 @@ impl LLMStreamEnd {
             transient_error: None,
             failure_reason: None,
             remedy: None,
+            left_alone_for: None,
             sign_in_required: false,
             user_after_tools_refused: false,
             request_refused: None,

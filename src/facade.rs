@@ -299,6 +299,8 @@ pub(crate) struct ActonAIInner {
     /// calendar timestamp the runtime writes — audit records, stored rows,
     /// heartbeat reports — comes from here.
     pub(crate) time: crate::clock::TimeSource,
+    /// What the runtime's actors measure their waits by.
+    pub(crate) wait_clock: crate::clock::WaitClock,
     /// The clock actor: the one entry point for ticks.
     pub(crate) clock: ActorHandle,
     /// The configuration keeper: what the configuration said and the file
@@ -2430,6 +2432,11 @@ impl ActonAI {
         &self.inner.time
     }
 
+    /// What this runtime's actors measure their waits by.
+    pub(crate) fn wait_clock(&self) -> &crate::clock::WaitClock {
+        &self.inner.wait_clock
+    }
+
     /// The current time on this runtime's timeline.
     #[must_use]
     pub fn now(&self) -> crate::clock::EventTime {
@@ -2955,6 +2962,8 @@ pub struct ActonAIBuilder {
     /// The time source set with [`time_source`](Self::time_source). `None`
     /// is the wall clock.
     time_source: Option<crate::clock::TimeSource>,
+    /// What the providers measure their limits and their breakers by.
+    wait_clock: crate::clock::WaitClock,
     /// Where ticks are journaled, set with [`tick_journal`](Self::tick_journal).
     tick_journal: Option<PathBuf>,
     /// Callback registered with [`on_tick`](Self::on_tick).
@@ -4000,6 +4009,14 @@ impl ActonAIBuilder {
     #[must_use]
     pub fn time_source(mut self, time: crate::clock::TimeSource) -> Self {
         self.time_source = Some(time);
+        self
+    }
+
+    /// Has the providers measure their limits and their breakers by a clock
+    /// that the test moves.
+    #[cfg(test)]
+    pub(crate) fn wait_clock(mut self, clock: &ManualClock) -> Self {
+        self.wait_clock = crate::clock::WaitClock::by_hand(clock);
         self
     }
 
@@ -5523,7 +5540,7 @@ impl ActonAIBuilder {
                 shared.insert(name.clone());
                 continue;
             }
-            let clock = Arc::new(SystemClock);
+            let clock = self.wait_clock.shared();
             let pacer = RequestPacer::spawn(&mut runtime, per_minute, clock).await;
             let own = registry::Lent {
                 service: config.provider_type.clone(),
@@ -5568,7 +5585,8 @@ impl ActonAIBuilder {
             // it broadcasts are keyed by it rather than by vendor.
             // A supplied client moves into its actor here; the builder keeps
             // nothing, so the actor is the client's only owner on this side.
-            let mut init = crate::llm::InitLLMProvider::new(name.clone(), config);
+            let mut init = crate::llm::InitLLMProvider::new(name.clone(), config)
+                .with_clock(self.wait_clock.clone());
             let entry = self.services.get(&name).unwrap_or(&name);
             if let (Some(lent), true) = (pacers.get(entry), shared.contains(entry)) {
                 init = init.with_pacer(lent.pacer.clone());
@@ -6280,6 +6298,7 @@ impl ActonAIBuilder {
                 config_keeper: config_keeper.clone(),
                 accountant: accountant.clone(),
                 time: time.clone(),
+                wait_clock: self.wait_clock.clone(),
             },
         )
         .await;
@@ -6343,6 +6362,7 @@ impl ActonAIBuilder {
                 telemetry,
                 admission,
                 time,
+                wait_clock: self.wait_clock,
                 clock,
                 config_keeper,
                 keys,

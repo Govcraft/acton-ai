@@ -211,6 +211,8 @@ pub(crate) struct Queue<S> {
     limit: usize,
     scored: Vec<S>,
     total: usize,
+    /// Set while no other trial may go out, whatever the limit leaves.
+    held: bool,
 }
 
 impl<S> Default for Queue<S> {
@@ -229,6 +231,7 @@ impl<S> Queue<S> {
             limit: limit.max(1),
             scored: Vec::new(),
             total: 0,
+            held: false,
         }
     }
 
@@ -258,6 +261,37 @@ impl<S> Queue<S> {
         self.waiting.clear();
     }
 
+    /// Puts a trial that was out first in line again, and lets no other out
+    /// until [`go_on`](Self::go_on).
+    pub(crate) fn put_back(&mut self, trial: Trial) {
+        self.out = self.out.saturating_sub(1);
+        self.waiting.push_front(trial);
+        self.held = true;
+    }
+
+    /// Lets one waiting trial out while the others are held.
+    pub(crate) fn try_one(&mut self) -> Vec<Trial> {
+        let one: Vec<Trial> = self.waiting.pop_front().into_iter().collect();
+        self.out += one.len();
+        one
+    }
+
+    /// Holds nothing back any more, and returns the trials to start now.
+    pub(crate) fn go_on(&mut self) -> Vec<Trial> {
+        self.held = false;
+        self.next()
+    }
+
+    /// Scores all that wait as `score` says, so that none starts any more,
+    /// and returns how many those were.
+    pub(crate) fn score_those_that_wait(&mut self, score: impl FnMut(Trial) -> S) -> usize {
+        self.held = false;
+        let waiting = std::mem::take(&mut self.waiting);
+        let count = waiting.len();
+        self.scored.extend(waiting.into_iter().map(score));
+        count
+    }
+
     /// The scores so far, in the order the trials finished.
     pub(crate) fn scores(&self) -> &[S] {
         &self.scored
@@ -265,6 +299,9 @@ impl<S> Queue<S> {
 
     /// As many waiting trials as the limit leaves room for.
     fn next(&mut self) -> Vec<Trial> {
+        if self.held {
+            return Vec::new();
+        }
         let room = self.limit.saturating_sub(self.out).min(self.waiting.len());
         self.out += room;
         self.waiting.drain(..room).collect()
@@ -309,6 +346,26 @@ mod tests {
             .map(|trial| (trial.case, trial.number))
             .collect();
         assert_eq!(order, [(0, 1), (1, 1), (0, 2), (1, 2)]);
+    }
+
+    #[test]
+    fn a_trial_that_is_put_back_goes_out_alone_and_first() {
+        let mut queue: Queue<Went> = Queue::new(2);
+        let out = queue.add(schedule(4, 1));
+        assert_eq!(out.len(), 2);
+
+        queue.put_back(out[1]);
+        assert!(queue.came_in(Went::Well).is_empty(), "the others are held");
+        assert!(!queue.is_done());
+        assert_eq!(queue.try_one(), [out[1]]);
+
+        assert!(queue.came_in(Went::Well).is_empty(), "until they may go on");
+        assert_eq!(queue.go_on().len(), 2);
+        queue.put_back(Trial { case: 2, number: 1 });
+        queue.came_in(Went::Well);
+        assert_eq!(queue.score_those_that_wait(|_| Went::Badly), 1);
+        assert!(queue.is_done());
+        assert_eq!(queue.scores().len(), 4);
     }
 
     #[test]

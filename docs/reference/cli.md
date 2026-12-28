@@ -1376,7 +1376,8 @@ reason, and apart from them those that could not be judged. A reason that all of
 entry and models under one spending cap run one after another. The others run side
 by side, and `--concurrency` counts for each. A model on your machine or your
 network gets one trial at a time. The command says before it starts which models
-wait and why.
+wait and why. While a model waits for its provider to come back, those that take turns
+with it wait too.
 
 **Files.** When the job can change files, each trial works in a fresh copy of the
 git repository, as with `--copy`, and all trials of all models start from the same
@@ -1467,6 +1468,14 @@ missed and the trials that failed at the provider or could not be judged can
 account for all of it, the command exits with code 5, as a single run does when
 its provider fails, and the results have `"undecided": true` under `verdict`. Run it again. It exits with code 8 only
 when the bar is still missed with those trials counted as passes.
+
+A short outage costs only the trials that were out. A provider that failed several
+times in a row, five unless you configured it otherwise, is left alone for 30 seconds.
+`eval` waits for that time, says so, tries one trial and goes on once that one is
+answered. After three waits in a row without an answer it gives up. The trials that are left
+are reported as not sent. A trial whose request went out and failed is not made again,
+because its tools may have changed something. With `--copy` each trial has a runtime of
+its own that does not know of the others' failures, so there is no wait.
 
 A failed evaluation exits with code 8 after the results are printed and
 written, so a CI step needs no parsing:

@@ -4,13 +4,14 @@
 //! Each trial is a task of the actor's, off its mailbox, and comes home as a
 //! message, so a stop reaches the actor whatever the trials do. It is never
 //! started a second time and starts no trial again by itself: the job's
-//! tools may have changed something already.
+//! tools may have changed something already. The one exception is a trial that
+//! never reached the provider: see [`waiting`].
 
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use acton_reactive::prelude::*;
 use futures::future::BoxFuture;
@@ -21,6 +22,7 @@ use super::place::{Kept, Place};
 use super::results::{by_case, CaseResult, EvalResults, RanAs, Scored, TrialResult};
 use super::setup::{EvaluationError, EvaluationErrorKind};
 use super::trial::{lost, Home, Plan, RECORDS_DIR};
+use super::waiting::{self, Outage, PutBack, Tried, TryOne};
 use crate::again::bench::{schedule, Queue, Trial};
 use crate::error::ActonAIError;
 use crate::secrets::Secrets;
@@ -91,6 +93,9 @@ pub struct EvaluationSoFar {
     /// The cases that have finished trials, with those, in the dataset's
     /// order.
     pub cases: Vec<CaseResult>,
+    /// What it waits for, as it was told when the wait began. `None` while
+    /// it doesn't wait.
+    pub waits: Option<EvaluationWaits>,
     /// Whether the evaluation is over.
     pub over: bool,
 }
@@ -132,6 +137,43 @@ pub struct TrialFinished {
     /// How many trials have finished with this one.
     pub done: usize,
     /// How many there are to run.
+    pub of: usize,
+}
+
+/// A trial that had begun did not begin after all: the provider is left alone
+/// and refused its first request. It is made later, which another
+/// [`TrialStarted`] says.
+#[acton_message]
+#[non_exhaustive]
+pub struct TrialPutBack {
+    /// The evaluation.
+    pub id: EvalId,
+    /// The ID of the trial's case in the dataset.
+    pub case: String,
+    /// Which run of the case it was to be.
+    pub trial: usize,
+    /// The run of the job, as its [`TrialStarted`] named it.
+    pub run: TurnId,
+}
+
+/// An evaluation waits for a provider that failed several times in a row.
+/// No trial begins meanwhile. After it one does, and when the provider
+/// answers that, the others follow. See
+/// [`EvalSetup::waits`](super::EvalSetup::waits).
+#[acton_message]
+#[derive(PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EvaluationWaits {
+    /// The evaluation.
+    pub id: EvalId,
+    /// The provider that the job asks, by its configured name.
+    pub provider: String,
+    /// How long it waits, from this message on.
+    pub time: Duration,
+    /// Which wait in a row this is, counted from 1. An answer from the
+    /// provider starts the count again.
+    pub wait: usize,
+    /// After how many it gives up.
     pub of: usize,
 }
 
@@ -278,8 +320,11 @@ struct Began {
 /// The state of one evaluation. See the [module](self).
 #[acton_actor]
 pub(super) struct Running {
-    plan: Option<Arc<Plan>>,
-    queue: Queue<Scored>,
+    pub(super) plan: Option<Arc<Plan>>,
+    pub(super) queue: Queue<Scored>,
+    /// The trials that wait again after a provider refused them.
+    pub(super) back: BTreeMap<(usize, usize), PutBack>,
+    pub(super) outage: Outage,
     out: BTreeMap<(usize, usize), TrialStarted>,
     /// Those that came home without a result.
     cut_short: Vec<TrialStarted>,
@@ -293,7 +338,7 @@ pub(super) struct Running {
     waiting: Vec<OutboundEnvelope>,
 }
 
-type Actor = ManagedActor<Started, Running>;
+pub(super) type Actor = ManagedActor<Started, Running>;
 
 pub(super) fn configure(actor: &mut ManagedActor<Idle, Running>, plan: &Arc<Plan>) {
     actor.model.queue = Queue::new(plan.at_once);
@@ -339,14 +384,23 @@ pub(super) fn configure(actor: &mut ManagedActor<Idle, Running>, plan: &Arc<Plan
         let CameHome { trial, home } = ctx.message().clone();
         came_home(actor, trial, home)
     });
-    actor.mutate_on_sync::<StopEvaluation>(|actor, _| actor.model.stop());
+    actor.mutate_on::<TryOne>(|actor, ctx| {
+        let one = waiting::wake(actor, ctx.message());
+        lets_go(actor, one, Vec::new())
+    });
+    actor.mutate_on::<StopEvaluation>(|actor, _| {
+        actor.model.stop();
+        // While it waits for a provider nothing may be out that would come
+        // home and end it.
+        finish(actor)
+    });
     actor.mutate_on::<EndEvaluation>(|actor, ctx| {
         actor.model.closed = true;
         actor.model.stop();
         let asker = ctx.reply_envelope();
         if actor.model.runs() {
             actor.model.waiting.push(asker);
-            return Reply::ready();
+            return finish(actor);
         }
         Reply::pending(async move { asker.send(EvaluationEnded).await })
     });
@@ -369,6 +423,7 @@ pub(super) fn configure(actor: &mut ManagedActor<Idle, Running>, plan: &Arc<Plan
         let ending = running.filter(|_| model.runs()).map(|(plan, began)| {
             let scored = model.queue.scores().to_vec();
             let mut cut_short = model.cut_short.clone();
+            cut_short.extend(model.back.values().map(|it| it.started.clone()));
             cut_short.extend(model.out.values().cloned());
             close(plan, began, scored, model.capped.clone(), cut_short)
         });
@@ -390,14 +445,46 @@ impl Running {
 
     /// Lets no other trial out and stops those that are.
     fn stop(&mut self) {
-        self.queue.let_none_wait();
+        self.let_none_wait();
         self.cancel();
     }
 
+    /// Drops the trials that wait, so that none starts any more.
+    fn let_none_wait(&mut self) {
+        self.outage.is_over();
+        self.queue.let_none_wait();
+        let back = std::mem::take(&mut self.back).into_values();
+        self.cut_short.extend(back.map(|it| it.started));
+    }
+
     fn cancel(&self) {
+        self.outage.watches_no_more();
         if let Some(began) = &self.began {
             began.stop.cancel();
         }
+    }
+
+    /// What to say of the trials that finished after the first `before`.
+    pub(super) fn finished_since(&self, before: usize) -> Vec<TrialFinished> {
+        let Some(plan) = &self.plan else {
+            return Vec::new();
+        };
+        let scores = self.queue.scores().iter().enumerate().skip(before);
+        scores
+            .map(|(place, scored)| TrialFinished {
+                id: plan.id.clone(),
+                case: plan.cases[scored.case].id.clone(),
+                result: scored.result.clone(),
+                done: place + 1,
+                of: plan.planned(),
+            })
+            .collect()
+    }
+
+    /// Who hears how it goes, and what stops it.
+    pub(super) fn heard_by(&self) -> Option<(Listener, CancellationToken)> {
+        let began = self.began.as_ref()?;
+        Some((began.listener.clone(), began.stop.clone()))
     }
 
     fn so_far(&self) -> Option<EvaluationSoFar> {
@@ -410,6 +497,7 @@ impl Running {
             of: plan.planned(),
             running: self.out.values().cloned().collect(),
             cases,
+            waits: self.outage.waits(),
             over: self.over,
         })
     }
@@ -463,26 +551,36 @@ fn came_home(actor: &mut Actor, trial: Trial, home: Home) -> BoxFuture<'static, 
     let (Some(plan), Some(began)) = (model.plan.clone(), model.began.clone()) else {
         return Reply::ready();
     };
-    let Began { listener, stop, .. } = began;
+    let Began { stop, .. } = began;
     let started = model.out.remove(&(trial.case, trial.number));
-    if !matches!(home, Home::Scored(_)) {
-        model.cut_short.extend(started);
-    }
-    let mut finished = None;
     if stop.is_cancelled() {
-        model.queue.let_none_wait();
+        model.let_none_wait();
+    }
+    let home = match home {
+        Home::NotSent { .. } if stop.is_cancelled() => Home::Stopped,
+        Home::NotSent { scored, .. } if !model.outage.may_wait(plan.waits) => Home::Scored(scored),
+        home => home,
+    };
+    if matches!(home, Home::Stopped | Home::Capped(_)) {
+        model.cut_short.extend(started.clone());
     }
     let next = match home {
         Home::Scored(scored) => {
-            let next = model.queue.came_in((*scored).clone());
-            finished = Some(TrialFinished {
-                id: plan.id.clone(),
-                case: plan.cases[trial.case].id.clone(),
-                result: scored.result,
-                done: model.queue.scores().len(),
-                of: plan.planned(),
-            });
-            next
+            let served = scored.result.was_served();
+            let next = model.queue.came_in(*scored);
+            let finished = model.finished_since(model.queue.scores().len() - 1);
+            let next = match model.outage.came_home(trial, served) {
+                Tried::Nothing => next,
+                Tried::Another => waiting::try_one(actor),
+                Tried::AllGoOn => model.queue.go_on(),
+            };
+            return lets_go(actor, next, finished);
+        }
+        Home::NotSent { after, scored } => {
+            let Some(started) = started else {
+                return Reply::ready();
+            };
+            return waiting::put_back(actor, trial, PutBack { started, scored }, after);
         }
         Home::Stopped => model.queue.went_away(),
         Home::Capped(cap) => {
@@ -491,18 +589,31 @@ fn came_home(actor: &mut Actor, trial: Trial, home: Home) -> BoxFuture<'static, 
             if !stop.is_cancelled() {
                 model.capped.get_or_insert(cap);
             }
-            model.queue.let_none_wait();
+            model.let_none_wait();
             model.queue.went_away()
         }
     };
-    let out = let_out(actor, &plan, &stop, next);
+    lets_go(actor, next, Vec::new())
+}
+
+/// Says that `finished` are over, lets `next` out, and ends the evaluation
+/// when nothing is left.
+pub(super) fn lets_go(
+    actor: &mut Actor,
+    next: Vec<Trial>,
+    finished: Vec<TrialFinished>,
+) -> BoxFuture<'static, ()> {
+    let (Some(plan), Some(began)) = (actor.model.plan.clone(), actor.model.began.clone()) else {
+        return Reply::ready();
+    };
+    let out = let_out(actor, &plan, &began.stop, next);
     let over = finish(actor);
     Reply::pending(async move {
-        if let Some(finished) = finished {
-            listener.hears(finished).await;
+        for finished in finished {
+            began.listener.hears(finished).await;
         }
         for started in out {
-            listener.hears(started).await;
+            began.listener.hears(started).await;
         }
         over.await;
     })
@@ -526,6 +637,7 @@ fn let_out(
             record: plan.record_file(trial),
         };
         let key = (trial.case, trial.number);
+        actor.model.back.remove(&key);
         actor.model.out.insert(key, started.clone());
         out.push(started);
 

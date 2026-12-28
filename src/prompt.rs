@@ -3215,6 +3215,9 @@ pub(crate) struct RoundResult {
     /// What a person can do about it; see
     /// [`crate::messages::LLMStreamEnd::remedy`].
     pub(crate) remedy: Option<crate::remedy::Remedy>,
+    /// How long the provider is left alone, when that is why the request was
+    /// not sent; see [`crate::messages::LLMStreamEnd::left_alone_for`].
+    pub(crate) left_alone_for: Option<Duration>,
     /// Whether the round failed for want of a sign-in; see
     /// [`crate::messages::LLMStreamEnd::sign_in_required`].
     pub(crate) sign_in_required: bool,

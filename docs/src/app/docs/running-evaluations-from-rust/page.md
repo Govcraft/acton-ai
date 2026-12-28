@@ -54,7 +54,10 @@ The program has to call `run_if_sandbox_child()` first in `main`, as for any job
 | `bar(…)` | The lowest pass rate, and how far it may fall from the baseline |
 | `out("eval/main")` | Writes `results.json` and one record per trial into this folder |
 | `in_a_copy()` | Gives each trial of a job that can change files a fresh copy of its git repository. See below |
+| `waits(3)` | How often in a row it waits for a provider that is down. 3 unless you set it, and 0 waits for none. See below |
 | `with_limit_mb(500)` | Keeps the folder that holds `out` within 500 MB. Off unless you set it. See below |
+
+A provider that failed several times in a row is left alone for a while, usually 30 seconds. A trial that meets this with its first request sent nothing, so it goes back in line and no other begins. After that while one trial goes out, and the others follow once the provider has answered it. The count of waits then starts again. After the last wait the trials that are left are not made: their results have `not_sent`, and `summary.not_sent` counts them. A trial whose request went out and failed is not made again. With copies each trial has a provider of its own that does not know of the others' failures, so nothing waits there.
 
 `with_limit_mb` is for a program that gives each evaluation a new folder inside one folder for all of them. When they take more than the limit together, `shutdown` deletes the oldest evaluations and line-ups there, and `removed` names their folders. Results with only a part of their trials go first. The newest complete results of each job, and those they were compared with, go last. The evaluation that just ended stays whatever its size, and so does one that still runs, in this program or another. A line-up goes as a whole or not at all. Files that no evaluation wrote stay.
 
@@ -110,7 +113,7 @@ lineup.shutdown(Duration::from_secs(10)).await;
 
 A candidate is a name and what it changes in the job: its provider, sampling settings or token limit. Every other setting is the job's own. No fallback model stands in for a candidate that fails.
 
-- Models that share a machine, a provider entry or a spending cap run one after another. The others run side by side. `lineup.notices()` says which wait and why.
+- Models that share a machine, a provider entry or a spending cap run one after another. The others run side by side. `lineup.notices()` says which wait and why. While one of them waits for a provider that is down, those after it wait too.
 - A model on your machine or your network gets one trial at a time.
 - Each trial of a job that can change files works in a fresh copy of the repository, so that none finds the work of another. Outside a git repository such a job is refused. What an MCP server does, and folders outside the workspace, are not copied, and a notice says so.
 - A grader command sees the files of the trial it judges. It runs at the same place in that trial's copy, and `ACTON_EVAL_WORKSPACE` names the copied workspace. A grader function finds it in `graded.workspace`. A path to the original folder would judge the same untouched files for every trial.
@@ -118,7 +121,7 @@ A candidate is a name and what it changes in the job: its provider, sampling set
 
 `out` gives each candidate a folder of its own, with the `results.json` and records of a single evaluation, beside one `lineup.json`. Always call `shutdown`: it removes the copies, and `copies_left` names their folder if it could not.
 
-An actor sends `StartLineup` to `lineup.handle()`. It hears `CandidateStarted` and `CandidateOver` for each model, the `TrialStarted` and `TrialFinished` of each evaluation between them, and one `LineupOver` at the end. `StopLineup` and `ReadLineup` work as they do for one evaluation.
+An actor sends `StartLineup` to `lineup.handle()`. It hears `CandidateStarted` and `CandidateOver` for each model, what each evaluation says of its trials and waits between them, and one `LineupOver` at the end. `StopLineup` and `ReadLineup` work as they do for one evaluation.
 
 ### From results you have already
 
@@ -200,7 +203,7 @@ result?;
 evaluation.handle().send(StopEvaluation).await;
 ```
 
-`TrialStarted` names the file a trial's record is written to while it runs, so a screen can open it. A window that opens late asks `ReadEvaluation` for what there is so far. If the actor stops, so do the trials. Dropping the future of `evaluation.run()` stops them as well.
+`TrialStarted` names the file a trial's record is written to while it runs, so a screen can open it. `EvaluationWaits` says that no trial begins for a while and why, and `TrialPutBack` that one which had begun is made later: take it off the list of those that run. A window that opens late asks `ReadEvaluation` for what there is so far. If the actor stops, so do the trials. Dropping the future of `evaluation.run()` stops them as well.
 
 ## How it can end
 

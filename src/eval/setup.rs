@@ -12,6 +12,10 @@ use crate::error::FailureClass;
 use crate::job::JobError;
 use crate::tools::builtins::CHANGES_BY_THE_DAY;
 
+/// How often in a row an evaluation waits for a provider, unless it is told
+/// otherwise.
+const USUAL_WAITS: usize = 3;
+
 /// A dataset, and how a job is to be run over it.
 ///
 /// Give it to [`Evaluation::prepare`](super::Evaluation::prepare).
@@ -47,6 +51,7 @@ pub struct EvalSetup {
     /// whatever `at_once` says.
     pub(super) alone_on_a_machine: bool,
     pub(super) limit_mb: u64,
+    pub(super) waits: usize,
 }
 
 impl EvalSetup {
@@ -64,6 +69,7 @@ impl EvalSetup {
             in_a_copy: false,
             alone_on_a_machine: false,
             limit_mb: 0,
+            waits: USUAL_WAITS,
         }
     }
 
@@ -133,6 +139,29 @@ impl EvalSetup {
     /// stays.
     pub const fn with_limit_mb(mut self, limit_mb: u64) -> Self {
         self.limit_mb = limit_mb;
+        self
+    }
+
+    /// Waits up to `times` times in a row for a provider that is down, and
+    /// then gives up. 0 waits for none. Without this it is three times.
+    ///
+    /// A provider that failed several times in a row is
+    /// [left alone](crate::llm::CircuitBreakerConfig) for a while, usually
+    /// 30 seconds, and what is asked of it meanwhile is refused. A trial
+    /// whose first request is refused so has sent nothing, spent nothing and
+    /// run no tool. It goes back in line, and no other begins. After that
+    /// while one trial is let out, and the others follow once the provider
+    /// has answered it, which also starts the count again.
+    ///
+    /// When the last wait has brought nothing, the trials that are left are
+    /// not made. They are [not judged](super::TrialOutcome::NotJudged) and
+    /// marked as [not sent](super::TrialResult::not_sent). Trials whose
+    /// requests did go out and failed stay as they are: they are not made
+    /// again. Where each trial works in a [copy](Self::in_a_copy), each has
+    /// a provider of its own that knows nothing of the others' failures, so
+    /// there is nothing to wait for.
+    pub const fn waits(mut self, times: usize) -> Self {
+        self.waits = times;
         self
     }
 

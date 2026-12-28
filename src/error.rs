@@ -11,6 +11,7 @@ use crate::messages::StopReason;
 use crate::remedy::Remedy;
 use crate::types::AgentId;
 use std::fmt;
+use std::time::Duration;
 
 /// Errors that can occur in an Agent actor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -264,6 +265,11 @@ pub enum ActonAIErrorKind {
         /// What a person can do about it, where the failure tells. Read it
         /// with [`ActonAIError::remedies`], which covers every kind.
         remedy: Option<Remedy>,
+        /// How long the provider is still left alone, when that is why
+        /// nothing was sent. Read it with
+        /// [`ActonAIError::left_alone_for`], which covers a chain of
+        /// providers too.
+        left_alone_for: Option<Duration>,
     },
     /// The provider needs a sign-in that is missing or has ended, such as a
     /// ChatGPT plan nobody is signed in to. The provider is not failing:
@@ -502,6 +508,9 @@ pub struct ProviderAttempt {
     pub reason: String,
     /// What a person can do about it, where the failure tells.
     pub remedy: Option<Remedy>,
+    /// How long this provider is still left alone, when that is the one
+    /// reason and the turn had sent nothing to anyone before.
+    pub left_alone_for: Option<Duration>,
 }
 
 impl ProviderAttempt {
@@ -512,6 +521,7 @@ impl ProviderAttempt {
             provider: provider.into(),
             reason: reason.into(),
             remedy: None,
+            left_alone_for: None,
         }
     }
 }
@@ -620,6 +630,7 @@ impl ActonAIError {
         Self::new(ActonAIErrorKind::ProviderError {
             reason: reason.into(),
             remedy: None,
+            left_alone_for: None,
         })
     }
 
@@ -631,6 +642,38 @@ impl ActonAIError {
             *remedy = step.into();
         }
         self
+    }
+
+    /// Says that the provider was left alone, so nothing was sent.
+    #[must_use]
+    pub(crate) fn with_left_alone_for(mut self, time: Option<Duration>) -> Self {
+        if let ActonAIErrorKind::ProviderError { left_alone_for, .. } = &mut self.kind {
+            *left_alone_for = time;
+        }
+        self
+    }
+
+    /// How long until a provider takes requests again, when that is all that
+    /// kept the turn from beginning.
+    ///
+    /// A provider that failed several times in a row is left alone for a
+    /// while: see [`CircuitBreakerConfig`](crate::llm::CircuitBreakerConfig).
+    /// A turn that meets this with its first request has sent nothing, spent
+    /// nothing and run no tool, so it can be made again as if it had never
+    /// been. `None` for every other failure, and for a turn that had sent a
+    /// request before. In a chain of providers all of them were left alone,
+    /// and this is the shortest time.
+    #[must_use]
+    pub fn left_alone_for(&self) -> Option<Duration> {
+        match &self.kind {
+            ActonAIErrorKind::ProviderError { left_alone_for, .. } => *left_alone_for,
+            ActonAIErrorKind::AllProvidersFailed { attempts } => {
+                let times: Option<Vec<Duration>> =
+                    attempts.iter().map(|it| it.left_alone_for).collect();
+                times?.into_iter().min()
+            }
+            _ => None,
+        }
     }
 
     /// Creates the error for a provider whose sign-in is missing or has

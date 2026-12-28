@@ -56,6 +56,8 @@ pub(super) struct Plan {
     pub(super) dataset: DatasetInfo,
     pub(super) trials: usize,
     pub(super) at_once: usize,
+    /// How often in a row it waits for a provider that is left alone.
+    pub(super) waits: usize,
     /// Where the files go, when they are kept.
     pub(super) place: Option<Place>,
     pub(super) grader: Option<Grader>,
@@ -89,6 +91,13 @@ impl fmt::Debug for Plan {
 pub(super) enum Home {
     /// Its run is over, whether or not that went well.
     Scored(Box<Scored>),
+    /// Its first request was refused, because the provider is left alone for
+    /// this long. Nothing ran, so it can be made again as if it had not been.
+    NotSent {
+        after: Duration,
+        /// What it comes to when it is not made again.
+        scored: Box<Scored>,
+    },
     /// The end of the evaluation kept it from finishing.
     Stopped,
     /// A spending cap ended it, which says nothing about the answers and
@@ -188,7 +197,7 @@ impl Plan {
                 self.score(by, trial, run, stop).await
             }
         };
-        if let Home::Scored(scored) = &mut home {
+        if let Home::Scored(scored) | Home::NotSent { scored, .. } = &mut home {
             without_keys(&mut scored.result, &self.keys().await);
         }
         home
@@ -285,6 +294,15 @@ impl Plan {
         match (ran.ending, ran.record, ran.record_error) {
             (JobEnding::Failed(error), ..) if error.cap_setting().is_some() => {
                 return Home::Capped(error);
+            }
+            (JobEnding::Failed(error), ..) if error.left_alone_for().is_some() => {
+                result.error = Some(TrialError::of(error.class(), error.to_string()));
+                let scored = Box::new(Scored {
+                    case: trial.case,
+                    result: result.never_sent(),
+                });
+                let after = error.left_alone_for().unwrap_or_default();
+                return Home::NotSent { after, scored };
             }
             (JobEnding::Failed(error), ..) => {
                 result.error = Some(TrialError::of(error.class(), error.to_string()));
