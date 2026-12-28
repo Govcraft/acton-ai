@@ -1,7 +1,7 @@
 //! What an evaluation is asked to do, and what is looked at before it does.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::compare::Baseline;
 use super::dataset::DatasetFile;
@@ -254,7 +254,7 @@ pub struct EvaluationError {
     pub kind: EvaluationErrorKind,
     /// The folder with the [copy](EvalSetup::in_a_copy) that was made of the
     /// files, when it could not be removed.
-    pub copy_left: Option<PathBuf>,
+    pub copy_left: Option<Box<Path>>,
 }
 
 /// What is in the way of an evaluation.

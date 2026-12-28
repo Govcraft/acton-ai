@@ -149,7 +149,7 @@ impl Evaluation {
                 ..evaluation
             }),
             Err(error) => Err(EvaluationError {
-                copy_left: copy.remove().await,
+                copy_left: copy.remove().await.map(PathBuf::into_boxed_path),
                 ..error
             }),
         }
