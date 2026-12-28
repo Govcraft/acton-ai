@@ -258,8 +258,9 @@ async fn lay_over(theirs: &Path, ours: &Path, names: &BTreeSet<&str>) -> Result<
             removed.map_err(|error| not_copied(name, error))?;
         }
         // A folder git lists is a repository of its own inside this one, and
-        // is left as the clone has it.
-        if let Some(found) = found.filter(|found| !found.is_dir()) {
+        // is left as the clone has it. Anything else, such as a pipe, has
+        // nothing to copy, and reading it could wait forever.
+        if let Some(found) = found.filter(|found| found.is_file() || found.is_symlink()) {
             to_write.push((name, found));
         }
     }
@@ -559,6 +560,21 @@ mod tests {
         let changed = std::fs::read_to_string(copied.join("changed"));
         assert_eq!(changed.expect("copied"), "changed since");
         assert!(!copied.join("deleted").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_that_became_a_pipe_is_left_out_and_not_waited_for() {
+        let repository = repository().await;
+        let at = repository.path();
+        std::fs::remove_file(at.join("kept.txt")).expect("removed");
+        let made = Command::new("mkfifo").arg(at.join("kept.txt")).status();
+        assert!(made.await.expect("mkfifo runs").success());
+
+        let copy = tokio::time::timeout(std::time::Duration::from_secs(20), FilesCopy::of(at));
+
+        let copy = copy.await.expect("it does not wait").expect("a copy");
+        assert!(!copy.workspace().join("kept.txt").exists());
     }
 
     #[cfg(unix)]
