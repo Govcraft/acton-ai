@@ -162,6 +162,16 @@ pub struct InForce {
 }
 
 impl InForce {
+    /// Every file in `found`, for a program that has agreed to them all.
+    #[must_use]
+    pub fn of(found: &AgentInstructions) -> Self {
+        Self {
+            fragment: Arc::from(found.context_fragment()),
+            sources: found.context_sources(),
+            ..Self::default()
+        }
+    }
+
     /// `prompt` with the files in force after it.
     #[must_use]
     pub fn after(&self, prompt: &str) -> String {
@@ -519,14 +529,13 @@ impl InstructionsState {
         };
         let kept = read.keeping(|layer| self.found.standing(layer).in_force());
         InForce {
-            fragment: Arc::from(kept.context_fragment()),
-            sources: kept.context_sources(),
             waiting: self
                 .view()
                 .asking()
                 .map(|file| file.shown.clone())
                 .collect(),
             news: self.news(),
+            ..InForce::of(&kept)
         }
     }
 

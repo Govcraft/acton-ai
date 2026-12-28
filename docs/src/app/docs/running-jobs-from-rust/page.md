@@ -87,6 +87,7 @@ Nobody is there to ask while a job runs. These hold unless you say otherwise:
 - **`approval = "auto"` doesn't count.** Call `follow_auto()` if the job should do what the file says. The command does.
 - **`web_search` and `latest_release` are left out** unless the job names them, since their answers change from day to day. `tools = ["*"]` means the other built-in tools.
 - **The job isn't told the date or the project's saved facts.** Ask for them with `telling_the_date(true)` and `telling_project_facts(true)`.
+- **The `AGENTS.md` files of the workspace are read as the job starts** and sent to its provider with nobody asked. If your program asks its person about them, hand over what they agreed to with `instructed_by(..)`. The job then reads none itself.
 - **Its rules stay as they are** for as long as the `Job` is there, whatever happens to the file. Read the file again and start another `Job` to use an edit.
 
 `job.facts()` says what was settled: the provider and model, the tools, the approval mode, the `AGENTS.md` files in the prompt and what holds the built-in tools.
