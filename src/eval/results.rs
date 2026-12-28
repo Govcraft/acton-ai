@@ -351,8 +351,14 @@ pub struct Summary {
     pub output_tokens: u64,
     /// What every trial cost together. Absent when any could not be priced.
     pub cost_usd: Option<f64>,
-    /// How long one trial took.
+    /// How long one trial took, over every trial. A provider that was down
+    /// fails fast: [`time_of_judged`](Self::time_of_judged) leaves such
+    /// trials out.
     pub duration_ms: Spread,
+    /// How long one judged trial took, when some were not judged. Absent
+    /// when all were judged, or none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judged_duration_ms: Option<Spread>,
 }
 
 /// Where a set of durations sits.
@@ -376,8 +382,7 @@ impl Summary {
             .map(|trial| trial.cost_microusd)
             .sum::<Option<u64>>()
             .filter(|_| trials().next().is_some());
-        let mut durations: Vec<u64> = trials().map(|trial| trial.duration_ms).collect();
-        durations.sort_unstable();
+        let durations = trials().map(|trial| trial.duration_ms).collect();
         let summary = Self {
             cases: cases.len(),
             trials: trials().count(),
@@ -395,7 +400,8 @@ impl Summary {
             cache_creation_tokens: trials().map(|trial| trial.cache_creation_tokens).sum(),
             output_tokens: trials().map(|trial| trial.output_tokens).sum(),
             cost_usd: cost.map(crate::accounting::pricing::microusd_to_usd),
-            duration_ms: Spread::of(&durations),
+            duration_ms: Spread::of(durations),
+            judged_duration_ms: None,
         };
         summary.with_judged(cases)
     }
@@ -408,10 +414,16 @@ impl Summary {
             0 => Vec::new(),
             _ => cases.iter().filter_map(CaseResult::judged_rate).collect(),
         };
+        let trials = cases.iter().flat_map(|case| &case.trials);
+        let times = trials
+            .filter(|trial| trial.outcome() != TrialOutcome::NotJudged)
+            .map(|trial| trial.duration_ms)
+            .collect();
         Self {
             not_judged,
             judged_rate: (!judged.is_empty()).then(|| mean(&judged)),
             judged_cases: judged.len(),
+            judged_duration_ms: (!judged.is_empty()).then(|| Spread::of(times)),
             ..self
         }
     }
@@ -438,6 +450,18 @@ impl Summary {
             Answers { judged: 0, .. } => None,
             Answers { not_judged: 0, .. } => Some(self.pass_rate),
             _ => self.judged_rate,
+        }
+    }
+
+    /// How long one trial took that could be judged. `None` when nothing was
+    /// judged.
+    #[must_use]
+    pub fn time_of_judged(&self) -> Option<Spread> {
+        match self.answers() {
+            Answers { judged: 0, .. } => None,
+            Answers { not_judged: 0, .. } => Some(self.duration_ms),
+            // A file without it says how long all of them took.
+            _ => Some(self.judged_duration_ms.unwrap_or(self.duration_ms)),
         }
     }
 
@@ -479,8 +503,9 @@ fn is_zero(count: &usize) -> bool {
 }
 
 impl Spread {
-    /// Summarises `sorted`, which is in rising order.
-    fn of(sorted: &[u64]) -> Self {
+    fn of(mut times: Vec<u64>) -> Self {
+        times.sort_unstable();
+        let sorted = times.as_slice();
         let Some(count) = u64::try_from(sorted.len()).ok().filter(|count| *count > 0) else {
             return Self {
                 mean: 0,

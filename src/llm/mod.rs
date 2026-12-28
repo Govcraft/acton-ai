@@ -10,6 +10,9 @@ pub(crate) mod pacer;
 mod provider;
 mod streaming;
 
+/// The log target of the requests to a provider and what came of them.
+pub(crate) const REQUEST_LOG: &str = "acton_ai::llm::provider";
+
 pub use acton_llm::{
     async_trait, AnthropicClient, BrokenToolCall, CircuitBreakerConfig, ClientRequest, ExtraBody,
     JsonSchemaFormat, LLMClient, LLMClientResponse, LLMError, LLMErrorKind, LLMEventStream,

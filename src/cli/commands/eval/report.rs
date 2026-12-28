@@ -137,12 +137,15 @@ pub(super) fn render(results: &EvalResults, results_file: Option<&str>, has_a_ba
     if let Some(cost) = summary.cost_usd {
         let _ = write!(text, ", cost {}", Usd::from_dollars(cost));
     }
-    let _ = writeln!(
-        text,
-        ", trial time {} median, {} p95",
-        seconds(summary.duration_ms.p50),
-        seconds(summary.duration_ms.p95)
-    );
+    if let Some(time) = summary.time_of_judged() {
+        let _ = write!(
+            text,
+            ", trial time {} median, {} p95",
+            seconds(time.p50),
+            seconds(time.p95)
+        );
+    }
+    text.push('\n');
 
     if let Some(comparison) = &results.comparison {
         compared(&mut text, comparison);

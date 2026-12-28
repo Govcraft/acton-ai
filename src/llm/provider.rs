@@ -1664,7 +1664,12 @@ fn dispatch_request(
                 to_model: model.clone(),
                 retry_after_secs: retry_after.as_secs(),
             };
-            tracing::warn!(event = %event, "Degrading to the fallback model");
+            // Another model answers now, so no command leaves this out.
+            tracing::warn!(
+                target: "acton_ai::llm::failover",
+                event = %event,
+                "Degrading to the fallback model"
+            );
             (client, model, Some(event))
         }
         None => {

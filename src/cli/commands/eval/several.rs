@@ -32,7 +32,7 @@ use crate::eval::TrialOutcome::{NotJudged, Wrong};
 use crate::eval::{
     percent, Candidate, CandidateOver, CandidateStarted, CaseResult, EvalSetup, Lineup,
     LineupError, LineupErrorKind, LineupNotice, LineupOver, LineupResults, LineupSetup,
-    LineupStarted, NotFinished, Pair, StartLineup, StopLineup, TrialFinished, TrialResult,
+    LineupStarted, NotFinished, Pair, StartLineup, StopLineup, TrialFinished, TrialResult, Verdict,
     WhyInTurn, WhyNotFinished,
 };
 use crate::types::EvalId;
@@ -104,35 +104,43 @@ pub(super) async fn execute(
 /// What fails the command: with a bar any model that missed it, and with or
 /// without one any that has no result. Without a bar the command is a
 /// question and not a gate.
+///
+/// Every model that did not pass is named, so that none reads as passed
+/// because another one missed the bar.
 fn fails(results: &LineupResults, ran: &[CandidateOver], has_a_bar: bool) -> Option<CliError> {
-    // Each model's name goes beside what is said of it.
-    let reasons = |undecided: bool| -> Vec<(&String, String)> {
-        let evaluations = ran.iter().map(|it| (&it.name, &it.over.results));
-        evaluations
-            .filter(|(_, it)| !it.verdict.passed && it.verdict.undecided == undecided)
-            .filter_map(|(name, it)| {
-                let why = of_the_bar(it.verdict.reasons.first()?, it.comparison.as_ref());
-                Some((name, format!("'{name}': {why}")))
-            })
-            .collect()
-    };
-    let missed: Vec<String> = reasons(false).into_iter().map(|(_, said)| said).collect();
-    if has_a_bar && !missed.is_empty() {
-        return Some(CliError::eval_failed(missed));
+    let has_no_result = |name: &str| results.not_finished.iter().any(|it| it.name == name);
+    let mut missed: Vec<(&str, String)> = Vec::new();
+    let mut undecided = Vec::new();
+    for CandidateOver { name, over, .. } in ran.iter().filter(|_| has_a_bar) {
+        let Verdict {
+            passed,
+            undecided: is_open,
+            reasons,
+            ..
+        } = &over.results.verdict;
+        // What says nothing of the answers stands last in an open verdict.
+        let why = if *is_open {
+            reasons.last()
+        } else {
+            reasons.first()
+        };
+        let why = why.map(|it| of_the_bar(it, over.results.comparison.as_ref()));
+        let why = why.unwrap_or_default();
+        if *is_open && !has_no_result(name) {
+            undecided.push(format!("'{name}' is undecided: {why}"));
+        } else if !passed && !is_open {
+            missed.push((name, format!("'{name}': {why}")));
+        }
     }
-    let mut open: Vec<String> = results
-        .not_finished
-        .iter()
-        .map(|it| format!("'{}' has no result: {}", it.name, how_it_ended(it)))
-        .collect();
-    if has_a_bar {
-        let has_a_result = |name: &String| results.not_finished.iter().all(|it| it.name != *name);
-        let undecided = reasons(true).into_iter();
-        open.extend(
-            undecided
-                .filter(|(name, _)| has_a_result(name))
-                .map(|(_, said)| said),
-        );
+    // One that a cap ended can have missed the bar all the same.
+    let has_missed = |name: &str| missed.iter().any(|(it, _)| *it == name);
+    let open = results.not_finished.iter();
+    let open = open.filter(|it| !has_missed(&it.name));
+    let open = open.map(|it| format!("'{}' has no result: {}", it.name, how_it_ended(it)));
+    let open: Vec<String> = open.chain(undecided).collect();
+    if !missed.is_empty() {
+        let missed = missed.into_iter().map(|(_, said)| said);
+        return Some(CliError::eval_failed(missed.chain(open).collect()));
     }
     (!open.is_empty()).then(|| CliError::eval_undecided(open))
 }
@@ -408,6 +416,7 @@ fn table(text: &mut String, results: &LineupResults, room: Option<usize>, has_a_
         .map(|candidate| {
             let summary = &candidate.summary;
             let rate = summary.rate_of_judged();
+            let time = summary.time_of_judged();
             let mut passed = rate.map_or_else(|| "not judged".to_string(), percent);
             if let Some(interval) = between(summary) {
                 let _ = write!(passed, " ({interval})");
@@ -419,7 +428,7 @@ fn table(text: &mut String, results: &LineupResults, room: Option<usize>, has_a_
                 candidate.name.clone(),
                 passed,
                 cost.unwrap_or_else(|| "no price".to_string()),
-                seconds(summary.duration_ms.p50),
+                time.map_or_else(String::new, |time| seconds(time.p50)),
             ]
         })
         .collect();
@@ -574,6 +583,22 @@ fn once_judged<'a>(
     open
 }
 
+/// What to call the cases that `pairs` were compared on, when those are not
+/// all `cases`.
+fn the_shared(pairs: &[&Pair], cases: usize) -> Option<String> {
+    let first = pairs.first()?.shared_cases;
+    if pairs.iter().all(|pair| pair.shared_cases == cases) {
+        return None;
+    }
+    Some(if pairs.iter().any(|pair| pair.shared_cases != first) {
+        "the cases compared".to_string()
+    } else if first == 1 {
+        "this one case".to_string()
+    } else {
+        format!("these {first} cases")
+    })
+}
+
 /// That none of the `open` pairs is shown to differ, by the cases they were
 /// compared on out of `cases`.
 fn too_few_to_tell(text: &mut String, open: &[&Pair], cases: usize) {
@@ -622,9 +647,13 @@ fn told_apart(text: &mut String, results: &LineupResults) {
         if open.iter().any(differs) {
             too_few_to_tell(text, &open, results.dataset.cases);
         } else {
-            text.push_str(
-                "The pass rates are the same. That does not mean that the answers are equally \
-                 good.\n",
+            let _ = writeln!(
+                text,
+                "{} the same. That does not mean that the answers are equally good.",
+                match the_shared(&open, results.dataset.cases) {
+                    Some(these) => format!("On {these} the pass rates are"),
+                    None => "The pass rates are".to_string(),
+                }
             );
         }
         return;
@@ -668,14 +697,17 @@ fn told_apart(text: &mut String, results: &LineupResults) {
     }
     for pair in open {
         let (one, other) = (&pair.one, &pair.other);
+        // The table's rates are over all judged cases, so these may differ.
+        let these = the_shared(&[pair], results.dataset.cases);
+        let on = these.map_or_else(String::new, |these| format!(" on {these}"));
         let _ = if differs(&pair) {
             writeln!(
                 text,
-                "'{one}' and '{other}' are {:.1} points apart, which may be chance.",
+                "'{one}' and '{other}' are {:.1} points apart{on}, which may be chance.",
                 pair.change.abs() * 100.0
             )
         } else {
-            writeln!(text, "'{one}' and '{other}' have the same pass rate.")
+            writeln!(text, "'{one}' and '{other}' have the same pass rate{on}.")
         };
     }
 }
@@ -926,7 +958,7 @@ mod tests {
         assert_eq!(
             apart,
             "'a' and 'down' are compared on 7 of 8 cases: those that both have a judged answer \
-             for.\nThe pass rates are the same. That does not mean that the answers are equally \
+             for.\nOn these 7 cases the pass rates are the same. That does not mean that the answers are equally \
              good."
         );
         let apart = against(ONE, down_for(2, FIVE));
