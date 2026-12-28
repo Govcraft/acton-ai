@@ -1,25 +1,38 @@
 //! An answer on a terminal while the model writes it.
 
+use crate::cli::chat_ui::ansi::Unstyled;
 use crate::session::row::Answer;
 use crate::session::view::RunningTurn;
 use std::io::{self, Write};
 
 /// Writes an answer piece by piece as it arrives. What the model wrote
-/// before it called a tool is a paragraph of its own.
+/// before it called a tool is a paragraph of its own. Instructions to the
+/// terminal are left out, as in the open chat.
 pub(super) struct Arriving<W> {
     to: W,
-    /// What is written so far, without the breaks put into it.
+    /// What of the answer has been written, as the model wrote it.
     shown: String,
+    /// Leaves out instructions to the terminal, also one that is split
+    /// between two pieces.
+    unstyled: Unstyled,
     /// Where the last break was put, in bytes of `shown`.
     broken_at: usize,
+    /// How many line breaks the terminal's text ends with. Before the first
+    /// text, as many as a new paragraph needs.
+    breaks: usize,
 }
 
 impl<W: Write> Arriving<W> {
+    /// The line breaks before a new paragraph.
+    const PARAGRAPH: usize = 2;
+
     pub(super) fn on(to: W) -> Self {
         Self {
             to,
             shown: String::new(),
+            unstyled: Unstyled::default(),
             broken_at: 0,
+            breaks: Self::PARAGRAPH,
         }
     }
 
@@ -30,12 +43,6 @@ impl<W: Write> Arriving<W> {
 
     /// Writes the rest of `answer`, and ends its line.
     pub(super) fn end(&mut self, answer: &Answer) -> io::Result<()> {
-        if !answer.text.starts_with(&self.shown) {
-            // Another text than the one that arrived is written whole.
-            self.end_line()?;
-            self.shown.clear();
-            self.broken_at = 0;
-        }
         self.go_on(&answer.text, answer.tools.iter().map(|tool| tool.at))?;
         writeln!(self.to)?;
         self.to.flush()
@@ -44,23 +51,33 @@ impl<W: Write> Arriving<W> {
     /// Ends the line of an answer that does not go on, for the next word on
     /// the terminal to begin its own.
     pub(super) fn end_line(&mut self) -> io::Result<()> {
-        if !self.shown.is_empty() && !self.shown.ends_with('\n') {
-            writeln!(self.to)?;
+        if self.breaks == 0 {
+            self.put("\n")?;
             self.to.flush()?;
         }
         Ok(())
     }
 
     fn go_on(&mut self, text: &str, calls: impl Iterator<Item = usize>) -> io::Result<()> {
+        if !text.starts_with(&self.shown) {
+            // The answer began anew, as after a request that broke off. It
+            // is written whole, on a line of its own.
+            self.end_line()?;
+            self.shown.clear();
+            self.unstyled.end();
+            self.broken_at = 0;
+        }
         let from = self.shown.len();
-        if text.len() <= from {
+        if text.len() == from {
             return Ok(());
         }
         for at in calls.filter(|at| *at >= from && *at < text.len()) {
             self.write(text, at)?;
             if at > self.broken_at {
-                let ends = self.shown.bytes().rev().take_while(|b| *b == b'\n').count();
-                self.to.write_all(&b"\n\n"[ends.min(2)..])?;
+                // An instruction the call cut short does not go on after it.
+                self.unstyled.end();
+                let missing = Self::PARAGRAPH.saturating_sub(self.breaks);
+                self.put(&"\n".repeat(missing))?;
                 self.broken_at = at;
             }
         }
@@ -70,9 +87,22 @@ impl<W: Write> Arriving<W> {
 
     fn write(&mut self, text: &str, to: usize) -> io::Result<()> {
         if let Some(new) = text.get(self.shown.len()..to) {
-            self.to.write_all(new.as_bytes())?;
             self.shown.push_str(new);
+            let safe = self.unstyled.take(new);
+            self.put(&safe)?;
         }
+        Ok(())
+    }
+
+    /// Writes `text`, which holds nothing but text, to the terminal.
+    fn put(&mut self, text: &str) -> io::Result<()> {
+        self.to.write_all(text.as_bytes())?;
+        let ends = text.bytes().rev().take_while(|b| *b == b'\n').count();
+        self.breaks = if ends == text.len() {
+            self.breaks + ends
+        } else {
+            ends
+        };
         Ok(())
     }
 }
@@ -141,5 +171,50 @@ mod tests {
             .expect("written");
         arriving.end(&answer("No.")).expect("it is written");
         assert_eq!(arriving.to, b"It is\nNo.\n");
+    }
+
+    /// A request that breaks off is made again, and its answer begins anew.
+    #[test]
+    fn an_answer_that_begins_anew_gets_a_line_of_its_own() {
+        let steps: &[(&str, &[usize])] = &[
+            ("It is probably", &[]),
+            ("The answer", &[]),
+            ("The answer is 42.", &[]),
+        ];
+        assert_eq!(
+            after(steps),
+            [
+                "It is probably",
+                "It is probably\nThe answer",
+                "It is probably\nThe answer is 42."
+            ]
+        );
+        // Also when what there is of it so far is how the first one began.
+        let steps: &[(&str, &[usize])] = &[("It is", &[]), ("It", &[]), ("It was", &[])];
+        assert_eq!(after(steps), ["It is", "It is\nIt", "It is\nIt was"]);
+    }
+
+    /// What a model read on a page can make it write to the terminal's
+    /// clipboard, its title or the lines above.
+    #[test]
+    fn instructions_to_the_terminal_are_left_out() {
+        let steps: &[(&str, &[usize])] = &[
+            ("a\tb\n", &[]),
+            ("a\tb\nc\u{1b}]52;c;aGk", &[]),
+            ("a\tb\nc\u{1b}]52;c;aGk=\u{7}d\u{1b}", &[]),
+            ("a\tb\nc\u{1b}]52;c;aGk=\u{7}d\u{1b}[2Je\u{8}\rf", &[]),
+        ];
+        assert_eq!(
+            after(steps),
+            ["a\tb\n", "a\tb\nc", "a\tb\ncd", "a\tb\ncdef"]
+        );
+
+        let mut arriving = Arriving::on(Vec::new());
+        let whole = Answer {
+            text: "\u{1b}[31mIt is\u{1b}[0m 42.\u{1b}[".into(),
+            ..Answer::default()
+        };
+        arriving.end(&whole).expect("it is written");
+        assert_eq!(arriving.to, b"It is 42.\n");
     }
 }
