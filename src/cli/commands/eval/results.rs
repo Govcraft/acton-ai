@@ -60,6 +60,10 @@ pub(crate) struct TrialResult {
     /// summed up, because it did not fit the model's window.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) history_shortened: bool,
+    /// Whether the answer ended at its token limit. It is checked like any
+    /// other.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) cut_off: bool,
 }
 
 /// Why a run did not finish.
@@ -123,6 +127,9 @@ pub(super) struct Summary {
     /// Trials that were not sent all of their case's earlier conversation.
     #[serde(skip_serializing_if = "is_zero")]
     pub(super) history_shortened: usize,
+    /// Trials whose answer ended at its token limit.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub(super) cut_off: usize,
     /// The mean of the cases' pass rates.
     pub(super) pass_rate: f64,
     /// The standard error of `pass_rate`, taking each case as one
@@ -166,6 +173,7 @@ impl Summary {
             passed: trials().filter(|trial| trial.passed).count(),
             errors: trials().filter(|trial| trial.error.is_some()).count(),
             history_shortened: trials().filter(|trial| trial.history_shortened).count(),
+            cut_off: trials().filter(|trial| trial.cut_off).count(),
             pass_rate: mean(&rates),
             pass_rate_stderr: standard_error(&rates),
             input_tokens: trials().map(|trial| trial.input_tokens).sum(),
@@ -636,6 +644,7 @@ mod tests {
             cost_microusd: Some(2_000),
             tool_calls: Vec::new(),
             history_shortened: false,
+            cut_off: false,
         }
     }
 

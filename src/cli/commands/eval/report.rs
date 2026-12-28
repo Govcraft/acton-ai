@@ -94,6 +94,16 @@ pub(super) fn render(results: &Results, results_file: Option<&str>) -> String {
             }
         );
     }
+    if summary.cut_off > 0 {
+        let _ = writeln!(
+            text,
+            "{} complete: the token limit (max_tokens) was reached",
+            match summary.cut_off {
+                1 => "1 trial's answer is not".to_string(),
+                count => format!("{count} trials' answers are not"),
+            }
+        );
+    }
     text.push_str(&tokens(summary));
     if let Some(cost) = summary.cost_usd {
         let _ = write!(text, ", cost {}", Usd::from_dollars(cost));
@@ -222,6 +232,7 @@ mod tests {
             cost_microusd: Some(1_500),
             tool_calls: Vec::new(),
             history_shortened: false,
+            cut_off: false,
         }
     }
 
@@ -313,6 +324,20 @@ mod tests {
         let text = render(&results, None);
         let said = "1 trial was not sent all of the case's history";
         assert!(text.contains(said), "{text}");
+    }
+
+    #[test]
+    fn trials_that_reached_their_token_limit_are_counted() {
+        let mut results = results();
+        for trial in &mut results.cases[0].trials {
+            trial.cut_off = true;
+        }
+        results.summary = Summary::of(&results.cases);
+        let text = render(&results, None);
+        assert!(
+            text.contains("2 trials' answers are not complete"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -30,6 +30,7 @@ use super::style::Theme;
 use super::turn_news::{Drawn, News};
 use super::{ansi, question, render, spinner, tool_render, unless};
 use crate::approval::desk::{Answered, Guard};
+use crate::cli::output::CUT_OFF_IN_CHAT;
 use crate::cli::project_memory;
 use crate::config::tool::ProposeSetting;
 use crate::error::ActonAIError;
@@ -689,6 +690,13 @@ impl<'a> Turns<'a> {
     }
 
     async fn say_how_it_ended(&self, last: &EndedTurn) {
+        self.show_how_it_ended(last).await;
+        if last.result.as_ref().is_ok_and(|it| it.is_truncated()) {
+            self.dim(&format!("({CUT_OFF_IN_CHAT})"));
+        }
+    }
+
+    async fn show_how_it_ended(&self, last: &EndedTurn) {
         // What the turn sent the terminal is printed, and the spinner is
         // down. A printer that has stopped has nothing left to print either.
         let settled = self.printer.ask(TurnOver { canceled: false }).await;

@@ -13,6 +13,7 @@ use crate::cli::stopping::unless;
 use crate::error::ActonAIError;
 use crate::job::{Job, JobAnswer, JobEnding, JobInput};
 use crate::record::RunRecord;
+use crate::stream::CollectedResponse;
 use acton_reactive::prelude::runtime::sync::CancellationToken;
 use futures::future::BoxFuture;
 use std::path::{Path, PathBuf};
@@ -169,6 +170,7 @@ impl Work {
             cost_microusd: None,
             tool_calls: Vec::new(),
             history_shortened: false,
+            cut_off: false,
         };
         if let Some(record) = &ran.record {
             result.record = ran.files.record.and(record_name);
@@ -180,6 +182,9 @@ impl Work {
             result.tool_calls = ran.tool_calls;
             result.history_shortened = ran.history_shortened;
         }
+
+        let response = ran.response.as_ref();
+        result.cut_off = response.is_some_and(CollectedResponse::is_truncated);
 
         // Without its record a run cannot be checked for the tools it
         // called, and a trial nobody can read back is not a pass.
@@ -284,6 +289,7 @@ fn errored(trial: Trial, error: TrialError, duration_ms: u64) -> Scored {
             cost_microusd: None,
             tool_calls: Vec::new(),
             history_shortened: false,
+            cut_off: false,
         },
     }
 }

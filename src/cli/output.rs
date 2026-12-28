@@ -12,6 +12,10 @@ const CUT_OFF: &str =
     "the answer is not complete: it reached its token limit. Raise max_tokens in \
     the configuration, or pass --max-tokens";
 
+/// Said under an answer in the chat that the token limit ended.
+pub(super) const CUT_OFF_IN_CHAT: &str =
+    "This answer is not complete: it reached its token limit (max_tokens).";
+
 /// Fields shared by single-shot chat and job JSON responses.
 ///
 /// The final round determines the stop reason. Usage covers the entire turn,

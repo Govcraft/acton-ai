@@ -1235,6 +1235,10 @@ jq '.summary, .verdict' eval/results.json
 jq -r '.cases[] | select(.pass_rate < 1) | .trials[] | select(.passed | not) | .record' eval/results.json
 ```
 
+An answer that reached its token limit is checked like any other. The report
+counts such trials, and `results.json` marks each with `cut_off`: raise
+`max_tokens` before you judge the job by them.
+
 **Ctrl+C** stops the evaluation and keeps the trials that had finished. The
 report says that it was stopped early, `results.json` says
 `"interrupted": true` with a verdict that is `undecided`, and `--baseline`
