@@ -119,10 +119,10 @@ struct RunOver {
     run: TurnId,
 }
 
-/// A run that is out. It stops when this is let go of, so an actor that
-/// goes leaves no run behind it.
+/// A run, or runs, that are out. They stop when this is let go of, so an
+/// actor or a caller that goes leaves none behind.
 #[derive(Debug)]
-pub(super) struct Out(pub(super) CancellationToken);
+pub(crate) struct Out(pub(crate) CancellationToken);
 
 impl Drop for Out {
     fn drop(&mut self) {

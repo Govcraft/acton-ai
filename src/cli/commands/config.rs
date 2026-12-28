@@ -127,7 +127,7 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
     }
 }
 
-pub(crate) use crate::config::scrub::{scrub_extra_body, scrub_secrets};
+pub(crate) use crate::config::scrub::scrub_secrets;
 
 fn resolve_default_provider(
     cfg: &ActonAIConfig,

@@ -32,6 +32,10 @@ export const navigation = [
         href: '/docs/running-jobs-from-rust',
       },
       {
+        title: 'Running Evaluations from Rust',
+        href: '/docs/running-evaluations-from-rust',
+      },
+      {
         title: 'Multi-Agent Collaboration',
         href: '/docs/multi-agent-collaboration',
       },

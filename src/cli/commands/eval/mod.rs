@@ -5,38 +5,28 @@
 //! against its case, the rates are added up, and the command fails when
 //! they miss the bar: a pass rate, or a comparison with an earlier run.
 //!
-//! The cases and their checks are [`crate::case`]. The parts here:
-//!
-//! - [`trial`] makes one run and holds its answer against its case.
-//! - [`bench`](crate::again::bench) is the actor that runs trials side by side.
-//! - [`crate::eval`] adds the trials up, compares them with a baseline and
-//!   holds them against the bar.
-//! - [`report`] prints what was found.
+//! All of that is [`crate::eval`], which any program can do as well. The
+//! command's own parts are its flags, its files, what a person sees while the
+//! trials run ([`progress`]) and the [`report`] at the end.
 
 pub mod case;
+mod progress;
 mod report;
-mod trial;
 
 pub(crate) use report::doubted;
 
 use super::job::{self, JobFlags};
 use super::sampling::SamplingArgs;
-use crate::again::bench;
-use crate::case::{Case, Dataset};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
 use crate::cli::{stopping, ConfigSource};
 use crate::error::ActonAIError;
-use crate::eval::{by_case, Bar, Baseline, DatasetFile, EvalResults, Grader, Missed, RanAs};
-use crate::job::Job;
-use crate::record::writer::write_whole;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Instant;
-use trial::Work;
-
-/// The file under `--out` that holds the results.
-const RESULTS_FILE: &str = "results.json";
+use crate::eval::{
+    Bar, Baseline, DatasetFile, EvalNotice, EvalSetup, Evaluation, EvaluationEnding,
+    EvaluationError, EvaluationErrorKind, Grader,
+};
+use std::path::PathBuf;
+use std::time::Duration;
 
 /// Options for the eval command.
 #[derive(Debug, clap::Args)]
@@ -164,35 +154,7 @@ pub async fn execute<'a>(
 ) -> Result<(), CliError> {
     // Everything that can be wrong before a model is called is found
     // first: a trial costs money and a typo should not.
-    let DatasetFile {
-        dataset: Dataset { cases },
-        info: dataset,
-    } = DatasetFile::read(&args.dataset)
-        .map_err(|problem| CliError::request(problem.to_string()))?;
-    if args.grader.is_none() {
-        // A case that checks nothing passes whatever the model says, and a
-        // pass rate with such cases in it reads better than it is.
-        if let Some(case) = cases.iter().find(|case| case.expect.is_empty()) {
-            return Err(CliError::request(format!(
-                "dataset '{}': case '{}' has no checks under expect and there is no --grader, \
-                 so any answer would pass it",
-                args.dataset.display(),
-                case.id
-            )));
-        }
-    }
-    let baseline = args
-        .baseline
-        .as_deref()
-        .map(|path| read_baseline(path, &cases))
-        .transpose()?;
-    if let Some(out) = &args.out {
-        let records = out.join(trial::RECORDS_DIR);
-        std::fs::create_dir_all(&records).map_err(|error| {
-            CliError::request(format!("could not create '{}': {error}", records.display()))
-        })?;
-    }
-
+    let setup = set_up(args)?;
     let ended = stopping::runs_are_ended();
     let flags = JobFlags {
         name: &args.name,
@@ -205,339 +167,184 @@ pub async fn execute<'a>(
         tools: args.tools.as_deref(),
         memory: args.memory,
         date: args.date,
-        // The bench gives out no more than this many trials.
         at_once: args.concurrency,
     };
-    let starting = job::start(&flags, config_path.into(), trust);
+    let described = job::set_up(&flags, config_path.into(), trust)?;
+    let preparing = Evaluation::prepare(described.setup, setup);
     // Nothing has been asked of a model yet, so there is nothing to keep.
-    let job = stopping::unless(&ended, starting)
+    let evaluation = stopping::unless(&ended, preparing)
         .await
-        .ok_or_else(ActonAIError::turn_cancelled)??
-        .job;
-    let unusable = cases
-        .iter()
-        .find_map(|case| job.message(&trial::input_of(case)).err().map(|_| &case.id));
-    if let Some(id) = unusable {
-        let problem = CliError::configuration(format!(
-            "case '{id}' has no input, and the job '{}' has no message_template to make \
-             one from its params",
-            args.name
-        ));
-        let _ = job::stop(&job).await;
-        return Err(problem);
-    }
+        .ok_or_else(ActonAIError::turn_cancelled)?
+        .map_err(|error| not_prepared(error, described.no_provider))?;
+    job::has_started(&evaluation.facts());
 
     if !output.is_quiet() {
-        let facts = job.facts();
-        let names_live = |tool: &str| facts.live_tools.iter().any(|named| named == tool);
-        if let Some(said) = runs_without(&cases, &args.name, names_live) {
-            let _ = output.status(&said);
-        }
-        if let Some(said) = goes_on_without(&cases, &args.name, &facts.tools) {
-            let _ = output.status(&said);
+        for notice in evaluation.notices() {
+            if let Some(said) = in_words(&notice, &args.name) {
+                let _ = output.status(&said);
+            }
         }
     }
-
-    let provider = serde_json::to_value(job.provider_meta()).unwrap_or_default();
-    let sampling = sampling_asked_for(&job);
-    let ids: Vec<String> = cases.iter().map(|case| case.id.clone()).collect();
-    let trials = bench::schedule(cases.len(), args.trials);
-    let planned = trials.len();
-    let engine = job.engine().clone();
-    let secrets_at_start = engine.secrets().await.to_vec();
-    let work = Arc::new(Work {
-        job,
-        cases,
-        out: args.out.clone(),
-        grader: args.grader.as_ref().map(|line| {
-            Grader::command(line).within(std::time::Duration::from_secs(args.grader_timeout))
-        }),
-        progress: (!output.is_quiet())
-            .then(|| OutputWriter::new(output.mode()).with_quiet(output.is_quiet())),
-        ended,
-    });
-
-    let started_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let clock = Instant::now();
-    let scored = bench::run(
-        engine.runtime(),
-        Arc::clone(&work),
-        trials,
-        args.concurrency,
-    )
-    .await;
-    let duration_ms = u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let scored = match scored {
-        Ok(scored) => scored.into_iter().flatten().collect::<Vec<_>>(),
-        Err(error) => {
-            let _ = job::stop(&work.job).await;
-            let why = format!("the evaluation did not finish: {error}");
-            return Err(CliError::request(why));
-        }
-    };
-    // A trial comes home without a score only when the evaluation was ended.
-    if scored.is_empty() && planned > 0 {
-        // Results of an earlier run in the same place are left as they are.
-        let _ = job::stop(&work.job).await;
-        let stopped = Missed::Interrupted { done: 0, planned };
-        return Err(CliError::eval_undecided(vec![stopped.to_string()]));
-    }
-
-    // With nothing else to hold the run to, every trial has to pass.
-    let bar = match (args.fail_under, &baseline) {
-        (Some(rate), _) => Bar::default().fail_under(rate),
-        (None, None) => Bar::every_trial(),
-        (None, Some(_)) => Bar::default(),
-    }
-    .max_drop(args.max_drop);
-    let results = EvalResults::of(
-        RanAs {
-            job: args.name.clone(),
-            started_at,
-            duration_ms,
-            dataset,
-            trials_per_case: args.trials,
-            concurrency: args.concurrency,
-            provider,
-            sampling,
-            grader: args.grader.clone(),
-        },
-        by_case(&ids, scored),
-        bar,
-        baseline.as_ref(),
-    );
-
-    // Written before anything is printed: the file is what a later run
-    // compares itself with.
-    let results_file = args.out.as_ref().map(|out| out.join(RESULTS_FILE));
-    // The tokens as they were when the runs began and as they are now: a
-    // long evaluation renews its sign-in on the way.
-    let mut secrets = secrets_at_start;
-    secrets.extend(engine.secrets().await.to_vec());
-    let written = results_file
-        .as_deref()
-        .map(|path| write_whole(path, "results", &results, &secrets))
-        .transpose();
+    let lines = (!output.is_quiet()).then(|| OutputWriter::new(output.mode()));
+    let over = progress::until_over(&evaluation, lines, &ended).await;
     // After the file, which has to be there however the job comes down when
     // a person has ended the evaluation.
-    let stopped = job::stop(&work.job).await;
+    let stopped = evaluation.shutdown(job::LONGEST_COUNT).await.stopped;
+    let over = over?;
+    let results = &over.results;
+    let verdict = &results.verdict;
+    let reasons = verdict.reasons.iter().map(ToString::to_string).collect();
+    if results.summary.trials == 0 && over.ending != EvaluationEnding::Finished {
+        return Err(CliError::eval_undecided(reasons));
+    }
 
     match output.mode() {
-        OutputMode::Json => output.write_json(&results)?,
+        OutputMode::Json => output.write_json(results)?,
         OutputMode::Plain => {
-            let file = results_file
-                .as_ref()
-                .filter(|_| written.is_ok())
-                .map(|path| path.display().to_string());
-            output.write_line(report::render(&results, file.as_deref()).trim_end())?;
+            let file = over.file.as_ref().map(|path| path.display().to_string());
+            output.write_line(report::render(results, file.as_deref()).trim_end())?;
         }
+    }
+    if let (EvaluationEnding::Capped(_), Some(out), false) =
+        (&over.ending, &args.out, output.is_quiet())
+    {
+        let _ = output.status(&format!(
+            "no results.json was written, because a part of the trials is no measure for a \
+             later run. The records of those that ran are in '{}'",
+            out.join("records").display()
+        ));
     }
 
     // The results are out. Whatever failed after this point fails the
     // command without taking them back.
-    let failure = if results.verdict.passed {
-        written.err().map(CliError::from).or(stopped.err())
+    let failure = if verdict.passed {
+        let written = over.not_written.map(CliError::request);
+        written.or(stopped.err().map(CliError::from))
+    } else if verdict.undecided {
+        Some(CliError::eval_undecided(reasons))
     } else {
-        let reasons = results
-            .verdict
-            .reasons
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        Some(if results.verdict.undecided {
-            CliError::eval_undecided(reasons)
-        } else {
-            CliError::eval_failed(reasons)
-        })
+        Some(CliError::eval_failed(reasons))
     };
     failure.map_or(Ok(()), |failure| Err(CliError::after_answer(failure)))
 }
 
-/// What to say before the trials when cases come from turns that called
-/// a tool whose answers change from day to day, and the job does not
-/// have it: such a case is not run as its turn was. `None` when there is
-/// nothing to say.
-fn runs_without(cases: &[Case], job: &str, names: impl Fn(&str) -> bool) -> Option<String> {
-    let mut tools: Vec<&str> = Vec::new();
-    let mut from = 0usize;
-    for case in cases {
-        let missing: Vec<&str> = case.written()["meta"]["live_tools"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(serde_json::Value::as_str)
-            // Only the tools a job must name to have: anything else in a
-            // dataset someone wrote by hand is not this rule's business.
-            .filter(|tool| crate::tools::builtins::CHANGES_BY_THE_DAY.contains(tool))
-            .filter(|tool| !names(tool))
-            .collect();
-        if !missing.is_empty() {
-            from += 1;
-        }
-        for tool in missing {
-            if !tools.contains(&tool) {
-                tools.push(tool);
-            }
-        }
+/// Reads the files the flags name and says what is to be run over them.
+fn set_up(args: &EvalArgs) -> Result<EvalSetup, CliError> {
+    let dataset = DatasetFile::read(&args.dataset)
+        .map_err(|problem| CliError::request(problem.to_string()))?;
+    let mut setup = EvalSetup::new(dataset)
+        .trials(args.trials)
+        .at_once(args.concurrency);
+    if let Some(line) = &args.grader {
+        let limit = Duration::from_secs(args.grader_timeout);
+        setup = setup.grader(Grader::command(line).within(limit));
     }
-    if tools.is_empty() {
-        return None;
+    if let Some(path) = &args.baseline {
+        let baseline =
+            Baseline::read(path).map_err(|problem| CliError::request(problem.to_string()))?;
+        setup = setup
+            .baseline(baseline)
+            .bar(Bar::default().max_drop(args.max_drop));
     }
-    let cases = if from == 1 {
-        "1 case comes from a turn".to_string()
-    } else {
-        format!("{from} cases come from turns")
-    };
-    let named = tools.join(" and ");
-    Some(format!(
-        "{cases} that called {named}. The job '{job}' does not name {}, so {} without. \
-         What {named} returned that day is not in the case",
-        if tools.len() == 1 { "it" } else { "them" },
-        if from == 1 { "it runs" } else { "they run" },
-    ))
+    if let Some(rate) = args.fail_under {
+        let bar = Bar::default().fail_under(rate).max_drop(args.max_drop);
+        setup = setup.bar(bar);
+    }
+    if let Some(out) = &args.out {
+        setup = setup.out(out);
+    }
+    Ok(setup)
 }
 
-/// What to say before the trials when cases go on from earlier calls of
-/// tools that the job does not have. `None` when it has them all.
-fn goes_on_without(cases: &[Case], job: &str, has: &[String]) -> Option<String> {
-    let mut lacks: Vec<&str> = Vec::new();
-    let mut from = 0usize;
-    for case in cases {
-        let mut lacking = false;
-        for call in case.history.iter().flat_map(|said| &said.tool_calls) {
-            if has.contains(&call.name) {
-                continue;
-            }
-            lacking = true;
-            if !lacks.contains(&call.name.as_str()) {
-                lacks.push(&call.name);
-            }
+/// What to tell a person whose evaluation did not start.
+fn not_prepared(error: EvaluationError, no_provider: Option<CliError>) -> CliError {
+    match error.kind {
+        EvaluationErrorKind::Job(error) => job::did_not_start(error, no_provider),
+        EvaluationErrorKind::NothingChecked { dataset, case } => CliError::request(format!(
+            "dataset '{dataset}': case '{case}' has no checks under expect and there is no \
+             --grader, so any answer would pass it"
+        )),
+        kind @ EvaluationErrorKind::NoInput { .. } => CliError::configuration(kind.to_string()),
+        kind => CliError::request(kind.to_string()),
+    }
+}
+
+/// What to say before the trials about cases that the job `job` can't run
+/// as they were recorded. `None` for a notice this version has no words for.
+fn in_words(notice: &EvalNotice, job: &str) -> Option<String> {
+    match notice {
+        EvalNotice::LiveToolsMissing { cases, tools } => {
+            let one = *cases == 1;
+            let named = tools.join(" and ");
+            let from = if one {
+                "1 case comes from a turn".to_string()
+            } else {
+                format!("{cases} cases come from turns")
+            };
+            Some(format!(
+                "{from} that called {named}. The job '{job}' does not name {}, so {} without. \
+                 What {named} returned that day is not in the case",
+                if tools.len() == 1 { "it" } else { "them" },
+                if one { "it runs" } else { "they run" },
+            ))
         }
-        from += usize::from(lacking);
+        EvalNotice::EarlierToolsMissing { cases, tools } => {
+            let have = if *cases == 1 {
+                "1 case has".to_string()
+            } else {
+                format!("{cases} cases have")
+            };
+            Some(format!(
+                "{have} earlier calls of {}, which the job '{job}' does not have. The model \
+                 reads what those calls returned and cannot call {} again",
+                tools.join(" and "),
+                if tools.len() == 1 { "it" } else { "them" },
+            ))
+        }
     }
-    let (cases, them) = match (from, lacks.len()) {
-        (0, _) => return None,
-        (1, 1) => ("1 case has".to_string(), "it"),
-        (1, _) => ("1 case has".to_string(), "them"),
-        (_, 1) => (format!("{from} cases have"), "it"),
-        _ => (format!("{from} cases have"), "them"),
-    };
-    Some(format!(
-        "{cases} earlier calls of {}, which the job '{job}' does not have. The model reads what \
-         those calls returned and cannot call {them} again",
-        lacks.join(" and "),
-    ))
-}
-
-/// Reads an earlier run's results and checks they can be compared with
-/// this dataset.
-fn read_baseline(path: &Path, cases: &[Case]) -> Result<Baseline, CliError> {
-    let baseline =
-        Baseline::read(path).map_err(|problem| CliError::request(problem.to_string()))?;
-    if !baseline.shares_a_case(cases.iter().map(|case| case.id.as_str())) {
-        return Err(CliError::request(format!(
-            "baseline '{}': it has no case with an id that is in this dataset, so there is \
-             nothing to compare",
-            path.display()
-        )));
-    }
-    Ok(baseline)
-}
-
-/// The sampling settings the job and the command line asked for, with any
-/// credentials in the provider's own request fields taken out.
-fn sampling_asked_for(job: &Job) -> serde_json::Value {
-    let mut sampling = job.facts().sampling;
-    if sampling.is_empty() {
-        return serde_json::Value::Null;
-    }
-    sampling.extra_body = super::config::scrub_extra_body(&sampling.extra_body);
-    serde_json::to_value(sampling).unwrap_or_default()
 }
 
 #[cfg(test)]
-mod live_tools {
-    use super::{goes_on_without, runs_without, Case, Dataset};
+mod tests {
+    use super::*;
 
-    fn cases(lines: &[&str]) -> Vec<Case> {
-        Dataset::parse(&lines.join("\n"))
-            .expect("the dataset reads")
-            .cases
+    fn tools(names: &[&str]) -> Vec<String> {
+        names.iter().map(ToString::to_string).collect()
     }
 
     #[test]
     fn cases_from_turns_that_searched_are_named_before_they_run_without() {
-        let cases = cases(&[
-            r#"{"id":"a","input":"x","meta":{"live_tools":["web_search"]}}"#,
-            r#"{"id":"b","input":"x","meta":{"live_tools":["web_search","latest_release"]}}"#,
-            r#"{"id":"c","input":"x","meta":{"job":"chat"}}"#,
-            r#"{"id":"d","input":"x"}"#,
-        ]);
-        assert_eq!(
-            runs_without(&cases, "chat", |_| false).as_deref(),
-            Some(
-                "2 cases come from turns that called web_search and latest_release. The job \
-                 'chat' does not name them, so they run without. What web_search and \
-                 latest_release returned that day is not in the case"
-            )
-        );
-        // A job that names one of them is short of the other only.
-        assert_eq!(
-            runs_without(&cases, "chat", |tool| tool == "web_search").as_deref(),
-            Some(
-                "1 case comes from a turn that called latest_release. The job 'chat' does not \
-                 name it, so it runs without. What latest_release returned that day is not in \
-                 the case"
-            )
-        );
-        assert_eq!(runs_without(&cases, "chat", |_| true), None);
-    }
-
-    #[test]
-    fn tools_of_earlier_calls_that_the_job_lacks_are_named_once() {
-        let history = |tools: [&str; 2]| {
-            let calls: Vec<_> = tools
-                .iter()
-                .map(|tool| serde_json::json!({ "id": tool, "name": tool, "arguments": {} }))
-                .collect();
-            let result = |id: &str| serde_json::json!({ "role": "tool", "tool_call_id": id, "content": "ok" });
-            serde_json::json!([
-                { "role": "assistant", "content": "", "tool_calls": calls },
-                result(tools[0]),
-                result(tools[1]),
-            ])
+        let says = |cases, names| {
+            let tools = tools(names);
+            in_words(&EvalNotice::LiveToolsMissing { cases, tools }, "chat").expect("words")
         };
-        let case = |id: &str, tools| {
-            serde_json::json!({ "id": id, "input": "x", "history": history(tools) }).to_string()
-        };
-        let cases = cases(&[
-            &case("a", ["bash", "glob"]),
-            &case("b", ["glob", "mine"]),
-            r#"{"id":"c","input":"x"}"#,
-        ]);
-        let has = |tools: &[&str]| tools.iter().map(ToString::to_string).collect::<Vec<_>>();
-
         assert_eq!(
-            goes_on_without(&cases, "chat", &has(&["glob", "bash"])).as_deref(),
-            Some(
-                "1 case has earlier calls of mine, which the job 'chat' does not have. The \
-                 model reads what those calls returned and cannot call it again"
-            )
+            says(2, &["web_search", "latest_release"]),
+            "2 cases come from turns that called web_search and latest_release. The job \
+             'chat' does not name them, so they run without. What web_search and \
+             latest_release returned that day is not in the case"
         );
-        let said = goes_on_without(&cases, "chat", &[]).expect("something to say");
-        assert!(said.starts_with("2 cases have earlier calls of bash and glob and mine"));
         assert_eq!(
-            goes_on_without(&cases, "chat", &has(&["bash", "glob", "mine"])),
-            None
+            says(1, &["latest_release"]),
+            "1 case comes from a turn that called latest_release. The job 'chat' does not \
+             name it, so it runs without. What latest_release returned that day is not in \
+             the case"
         );
     }
 
     #[test]
-    fn a_case_written_by_hand_says_nothing() {
-        let cases = cases(&[
-            r#"{"id":"a","input":"x","meta":{"live_tools":["bash", 3]}}"#,
-            r#"{"id":"b","input":"x","meta":"a note"}"#,
-        ]);
-        assert_eq!(runs_without(&cases, "chat", |_| false), None);
+    fn tools_of_earlier_calls_that_the_job_lacks_are_named() {
+        let says = |cases, names| {
+            let tools = tools(names);
+            in_words(&EvalNotice::EarlierToolsMissing { cases, tools }, "chat").expect("words")
+        };
+        assert_eq!(
+            says(1, &["mine"]),
+            "1 case has earlier calls of mine, which the job 'chat' does not have. The model \
+             reads what those calls returned and cannot call it again"
+        );
+        assert!(
+            says(2, &["bash", "glob"]).starts_with("2 cases have earlier calls of bash and glob")
+        );
     }
 }

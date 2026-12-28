@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::compare::{Baseline, Comparison};
 use super::failure::GRADER;
-use super::results::{rate, CaseResult, DatasetInfo, Summary, TrialResult};
+use super::results::{rate, CaseResult, DatasetInfo, Summary};
 use super::stats::TOLERANCE;
 
 /// The [`kind`](super::TrialError::kind) of a trial whose provider failed.
@@ -55,7 +55,8 @@ pub struct Verdict {
     /// or the grader could not judge can account for all of it: had they
     /// passed, the bar would have been met. The run then shows an outage or
     /// a broken grader, not worse answers. Also set when the evaluation was
-    /// interrupted.
+    /// interrupted, unless a spending cap ended it and the trials that
+    /// finished had put the bar out of reach.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub undecided: bool,
     /// Why it was not met.
@@ -104,6 +105,18 @@ pub enum Missed {
         /// How many there were to be.
         planned: usize,
     },
+    /// A spending cap was reached before every trial was done.
+    Capped {
+        /// How many trials had finished.
+        done: usize,
+        /// How many there were to be.
+        planned: usize,
+        /// The failure that named the cap.
+        cap: String,
+    },
+    /// The bar would have been missed whatever the trials that never ran, or
+    /// say nothing about the answers, had come to.
+    EvenAtBest(Box<Missed>),
     /// A reason read from a file, as it was written there.
     Said(String),
 }
@@ -139,6 +152,13 @@ impl fmt::Display for Missed {
             }
             Self::Interrupted { done, planned } => {
                 write!(f, "it was stopped with {done} of {planned} trials finished")
+            }
+            Self::Capped { done, planned, cap } => write!(
+                f,
+                "a spending cap was reached with {done} of {planned} trials finished: {cap}"
+            ),
+            Self::EvenAtBest(missed) => {
+                write!(f, "with every other trial counted as passed, {missed}")
             }
             Self::Said(reason) => f.write_str(reason),
         }
@@ -226,6 +246,66 @@ impl Judged {
             },
         }
     }
+
+    /// Adds up what had finished when a spending cap ended the evaluation.
+    /// `cases` are all there were to be, each with the trials that finished
+    /// out of `per_case`.
+    ///
+    /// The bar was missed if it still is with every other trial counted as
+    /// passed. Otherwise there is no saying.
+    pub(super) fn capped(
+        cases: &[CaseResult],
+        per_case: usize,
+        bar: Bar,
+        baseline: Option<(&Baseline, &DatasetInfo)>,
+        cap: String,
+    ) -> Self {
+        let ran: Vec<_> = cases
+            .iter()
+            .filter(|case| !case.trials.is_empty())
+            .cloned()
+            .collect();
+        let summary = Summary::of(&ran);
+        let best: Vec<_> = cases
+            .iter()
+            .map(|case| {
+                let never_ran = per_case.saturating_sub(case.trials.len());
+                let excused = ended_by(case, PROVIDER) + ended_by(case, GRADER);
+                let passed = case.passed + never_ran + excused;
+                CaseResult {
+                    passed,
+                    pass_rate: rate(passed, per_case),
+                    ..case.clone()
+                }
+            })
+            .collect();
+        let comparison =
+            baseline.and_then(|(baseline, dataset)| Comparison::between(baseline, dataset, &best));
+        let at_best = Verdict::of(&Summary::of(&best), comparison.as_ref(), bar);
+
+        let mut reasons = vec![Missed::Capped {
+            done: summary.trials,
+            planned: cases.len().saturating_mul(per_case),
+            cap,
+        }];
+        let missed = at_best.reasons.into_iter();
+        reasons.extend(missed.map(|missed| Missed::EvenAtBest(Box::new(missed))));
+        Self {
+            summary,
+            comparison: None,
+            verdict: Verdict {
+                passed: false,
+                undecided: at_best.passed,
+                reasons,
+            },
+        }
+    }
+}
+
+/// How many trials of `case` ended in an error of this kind.
+fn ended_by(case: &CaseResult, kind: &str) -> usize {
+    let errors = case.trials.iter().filter_map(|trial| trial.error.as_ref());
+    errors.filter(|error| error.kind == kind).count()
 }
 
 /// `cases` as they would stand had every trial that says nothing about its
@@ -234,11 +314,7 @@ impl Judged {
 ///
 /// A bar that only these trials put out of reach was not missed by the job.
 fn at_best(cases: &[CaseResult]) -> Option<(Vec<CaseResult>, Missed)> {
-    let ended_by = |kind: &'static str| {
-        move |trial: &&TrialResult| trial.error.as_ref().is_some_and(|error| error.kind == kind)
-    };
-    let count = |case: &CaseResult, kind| case.trials.iter().filter(ended_by(kind)).count();
-    let total = |kind| cases.iter().map(|case| count(case, kind)).sum();
+    let total = |kind| cases.iter().map(|case| ended_by(case, kind)).sum();
     let (provider, grader) = (total(PROVIDER), total(GRADER));
     if provider + grader == 0 {
         return None;
@@ -246,7 +322,7 @@ fn at_best(cases: &[CaseResult]) -> Option<(Vec<CaseResult>, Missed)> {
     let best = cases
         .iter()
         .map(|case| {
-            let passed = case.passed + count(case, PROVIDER) + count(case, GRADER);
+            let passed = case.passed + ended_by(case, PROVIDER) + ended_by(case, GRADER);
             CaseResult {
                 passed,
                 pass_rate: rate(passed, case.trials.len()),

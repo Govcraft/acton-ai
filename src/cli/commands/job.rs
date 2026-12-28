@@ -12,11 +12,11 @@ use crate::cli::error::CliError;
 use crate::cli::runtime::{resolve_db_path, warn_of_left_out, CliRuntime};
 use crate::cli::trust::TrustArgs;
 use crate::cli::ConfigSource;
-use crate::job::{Job, JobErrorKind, JobOverrides, JobSetup};
+use crate::job::{Job, JobError, JobErrorKind, JobFacts, JobOverrides, JobSetup};
 use crate::memory::FactStoreConfig;
 
 /// How long the end of a command waits for the last request to be counted.
-const LONGEST_COUNT: Duration = Duration::from_secs(10);
+pub(super) const LONGEST_COUNT: Duration = Duration::from_secs(10);
 
 /// What a command asks of a job, beyond its name: the flags that shape the
 /// request.
@@ -68,6 +68,17 @@ impl JobFlags<'_> {
     }
 }
 
+/// A job as its flags and the configuration describe it, not started yet.
+pub(super) struct Described {
+    pub(super) setup: JobSetup,
+    /// Where the command keeps its sessions.
+    pub(super) db_path: String,
+    /// Where the configuration has records written.
+    pub(super) record: Option<PathBuf>,
+    /// Why no provider was found, when the configuration has none.
+    pub(super) no_provider: Option<CliError>,
+}
+
 /// A job a command has started.
 pub(super) struct Started {
     pub(super) job: Job,
@@ -80,21 +91,16 @@ pub(super) struct Started {
 impl Started {
     /// Stops the job's runtime once its last run is over.
     pub(super) async fn stop(self) -> Result<(), CliError> {
-        stop(&self.job).await
+        Ok(self.job.shutdown(LONGEST_COUNT).await.stopped?)
     }
 }
 
-/// Stops `job` once its last run is over.
-pub(super) async fn stop(job: &Job) -> Result<(), CliError> {
-    Ok(job.stop(LONGEST_COUNT).await.stopped?)
-}
-
-/// Reads the configuration and starts the job the flags describe.
-pub(super) async fn start(
+/// Reads the configuration and sets up the job the flags describe.
+pub(super) fn set_up(
     flags: &JobFlags<'_>,
     source: ConfigSource<'_>,
     trust: &TrustArgs,
-) -> Result<Started, CliError> {
+) -> Result<Described, CliError> {
     let (mut config, folder, file) = CliRuntime::load_config(source)?;
     // What is wrong with the job itself is said first, so this waits until
     // the start has failed for want of a provider.
@@ -143,22 +149,49 @@ pub(super) async fn start(
         (_, None) => setup,
     };
 
-    let job = match Job::start(setup).await {
-        Ok(job) => job,
-        Err(error) => {
-            return Err(match (error.kind, no_provider) {
-                (JobErrorKind::Engine(_), Some(no_provider)) => no_provider,
-                (kind, _) => kind.into(),
-            })
-        }
-    };
-    // With `Type=notify`, systemd holds `systemctl start` open until this
-    // arrives. A no-op when nothing set $NOTIFY_SOCKET.
-    crate::introspection::sd_notify::notify_ready();
-    warn_of_left_out(&job.facts().instructions_left_out);
+    Ok(Described {
+        setup,
+        db_path,
+        record,
+        no_provider,
+    })
+}
+
+/// Reads the configuration and starts the job the flags describe.
+pub(super) async fn start(
+    flags: &JobFlags<'_>,
+    source: ConfigSource<'_>,
+    trust: &TrustArgs,
+) -> Result<Started, CliError> {
+    let Described {
+        setup,
+        db_path,
+        record,
+        no_provider,
+    } = set_up(flags, source, trust)?;
+    let job = Job::start(setup)
+        .await
+        .map_err(|error| did_not_start(error, no_provider))?;
+    has_started(&job.facts());
     Ok(Started {
         job,
         db_path,
         record,
     })
+}
+
+/// What to tell a person whose job did not start.
+pub(super) fn did_not_start(error: JobError, no_provider: Option<CliError>) -> CliError {
+    match (error.kind, no_provider) {
+        (JobErrorKind::Engine(_), Some(no_provider)) => no_provider,
+        (kind, _) => kind.into(),
+    }
+}
+
+/// Says that a job has started, to whoever has to know.
+pub(super) fn has_started(facts: &JobFacts) {
+    // With `Type=notify`, systemd holds `systemctl start` open until this
+    // arrives. A no-op when nothing set $NOTIFY_SOCKET.
+    crate::introspection::sd_notify::notify_ready();
+    warn_of_left_out(&facts.instructions_left_out);
 }
