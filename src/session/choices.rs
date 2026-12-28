@@ -241,7 +241,7 @@ impl Choices {
     /// The provider the chat is on.
     fn on(&self, setup: &Setup) -> Option<ProviderInfo> {
         let providers = setup.ai.providers();
-        let finds = setup.opening.finds(&providers);
+        let finds = setup.finds(&providers);
         finds.answering(&self.shown.provider)
     }
 
@@ -251,7 +251,7 @@ impl Choices {
     /// gone, which the chat goes back to when it is there again.
     fn keeps_what_answers(&mut self, setup: &Setup) -> bool {
         let has_none = match &self.shown.provider {
-            OpensOn::Instead { .. } => setup.opening.began_empty,
+            OpensOn::Instead { .. } => setup.is_empty(),
             _ => self.shown.own.provider_kept().is_none(),
         };
         let Some(provider) = self.on(setup).filter(|_| has_none) else {
@@ -265,7 +265,7 @@ impl Choices {
     /// Goes by `own` from here on, with the providers the runtime has now.
     fn holds(&mut self, own: ConversationSettings, setup: &Setup) {
         let providers = setup.ai.providers();
-        let mut finds = setup.opening.finds(&providers);
+        let mut finds = setup.finds(&providers);
         if self.shown.not_added.is_some() {
             finds = finds.with_every_model_listed();
         }

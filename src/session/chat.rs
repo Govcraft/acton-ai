@@ -419,7 +419,7 @@ pub(super) struct Setup {
 /// What a chat was opened with that says which provider answers in it.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Opening {
-    /// Whether nothing was said in it yet.
+    /// Whether nothing had been said in it when it was opened.
     pub(super) began_empty: bool,
     /// What answers in a chat with no provider of its own, when that is not
     /// the default.
@@ -429,13 +429,14 @@ pub(super) struct Opening {
 }
 
 impl Opening {
-    /// What there is to go on with the chat, of `providers`.
-    pub(super) fn finds<'a>(&'a self, providers: &'a [ProviderInfo]) -> Finds<'a> {
+    /// What there is to go on with the chat, of `providers`, while it is
+    /// `empty` or not.
+    pub(super) fn finds<'a>(&'a self, providers: &'a [ProviderInfo], empty: bool) -> Finds<'a> {
         let mut finds = Finds::new(providers);
         if let Some(name) = &self.standing_in {
             finds = finds.standing_in(name);
         }
-        if self.began_empty {
+        if empty {
             finds = finds.in_an_empty_chat();
         }
         if self.every_model_listed {
@@ -459,6 +460,19 @@ pub(super) enum Stage {
 impl Stage {
     pub(super) const fn is_open(self) -> bool {
         matches!(self, Self::Open)
+    }
+}
+
+impl Setup {
+    /// Whether nothing was ever said in the chat. What it was opened with
+    /// says that only until its first question.
+    pub(super) fn is_empty(&self) -> bool {
+        self.opening.began_empty && self.conversation.history().is_empty()
+    }
+
+    /// What there is to go on with the chat, of `providers`.
+    pub(super) fn finds<'a>(&'a self, providers: &'a [ProviderInfo]) -> Finds<'a> {
+        self.opening.finds(providers, self.is_empty())
     }
 }
 
@@ -2000,7 +2014,9 @@ mod tests {
     use super::super::row::Row;
     use super::super::view::{RunningTurn, Step};
     use super::*;
-    use crate::config::conversation::{ConversationChoice, NotChosen};
+    use crate::config::conversation::{
+        ConversationChoice, ConversationSettings, NotChosen, OpensOn,
+    };
     use crate::llm::ProviderConfig;
     use crate::messages::StopReason;
 
@@ -2024,6 +2040,32 @@ mod tests {
             carried: watch::Sender::new(Carried::new(Ledger::default(), None)),
             stage: watch::Sender::new(stage),
         })
+    }
+
+    #[tokio::test]
+    async fn a_chat_is_empty_only_until_something_was_said_in_it() {
+        let hosted = ProviderConfig::openai_compatible("http://models.example.com/v1", "small");
+        let ai = ActonAI::builder().app_name("chat-actor").provider(hosted);
+        let ai = ai.launch().await.expect("it launches");
+        let mut setup = at_nothing(&ai, View::default(), Stage::Open).await;
+        let gone = ConversationSettings::read(Some(r#"{"provider":"gone"}"#));
+        let providers = ai.providers();
+        {
+            let setup = Arc::get_mut(&mut setup).expect("nobody else has it");
+            setup.opening.began_empty = true;
+        }
+        let opens_on = gone.opens_on(&setup.finds(&providers));
+        assert!(matches!(opens_on, OpensOn::Instead { .. }), "{opens_on:?}");
+
+        // Its own model goes away while it is open. What was said may not
+        // go to another service without a question.
+        let said = ai.conversation().restore([Message::user("hello")]);
+        Arc::get_mut(&mut setup)
+            .expect("nobody else has it")
+            .conversation = said.build().await;
+        let opens_on = gone.opens_on(&setup.finds(&providers));
+        assert!(matches!(opens_on, OpensOn::AskFirst { .. }), "{opens_on:?}");
+        ai.shutdown().await.expect("it shuts down");
     }
 
     #[tokio::test]
