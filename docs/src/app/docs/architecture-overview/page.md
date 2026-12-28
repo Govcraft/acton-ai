@@ -185,6 +185,10 @@ Key types:
 - `ChatConfig` -- configuration for the interactive chat loop (`user_prompt`, `assistant_prompt`, `map_input`)
 - `StreamToken` -- individual streaming token message
 
+### `code` (`src/code.rs`)
+
+What each part of a line of code is, for a front end that colours the code in an answer. `CodeBlock::of("rust")` reads a block by the label of its fence, and each line gives `Part`s with a `Kind`, such as `Keyword` or `Comment`, and their place in it. The front end picks the colours. A line that is still arriving is read only as far as nothing can change it.
+
 ### `shell` (`src/shell.rs`)
 
 Commands the person runs themselves from a chat, such as the CLI's `!git status`. The `Shell` actor owns the one command that is running and reports to the front end's actor. It draws nothing.

@@ -82,6 +82,7 @@ pub mod checkpoint;
 #[doc(hidden)]
 pub mod cli;
 pub mod clock;
+pub mod code;
 pub mod config;
 pub mod conversation;
 pub mod ending;
@@ -104,6 +105,8 @@ pub mod memory;
 pub mod mention;
 pub mod messages;
 mod owner_only;
+#[cfg(feature = "pictures")]
+pub mod pictures;
 pub mod policy;
 pub mod project;
 pub mod prompt;

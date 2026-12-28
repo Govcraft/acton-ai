@@ -14,6 +14,7 @@ use crate::again::{
     Compared, Difference, NeedsYes, NotOnRecord, PassRate, PromptChange, PromptFrom, RateChange,
     Run, RunEnding, RunFinished, RunPlan, RunSet, RunsFinished, Tally, ToolsRun,
 };
+use crate::approval::{Change, Extent, Limits};
 use crate::case::CheckFailure;
 use crate::cli::commands::eval::doubted;
 use crate::cli::output::CUT_OFF_IN_CHAT;
@@ -176,15 +177,8 @@ fn prompt_change(change: &PromptChange) -> (String, String) {
         (_, "") => "taken out".to_string(),
         (from, to) if change.part == PromptFrom::Date => format!("{} → {}", day(from), day(to)),
         (from, to) => {
-            let changes = similar::TextDiff::from_lines(from, to);
-            let count = |tag| {
-                changes
-                    .iter_all_changes()
-                    .filter(|c| c.tag() == tag)
-                    .count()
-            };
-            let added = count(similar::ChangeTag::Insert);
-            let removed = count(similar::ChangeTag::Delete);
+            let change = Change::between(from, to, Extent::Whole, &Limits::default());
+            let (added, removed) = (change.added, change.removed);
             format!("changed: +{added} −{removed} lines")
         }
     };

@@ -70,9 +70,10 @@ otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", 
 ipc = []
 # Opens the pictures a person copied: BMP, TIFF and bare pixels are written as
 # PNG, and a small version can be made to show. The command also reads them off
-# the system's clipboard. Part of the default set so the released command takes
-# them. Pictures from files need none of this.
-pictures = ["dep:image", "dep:arboard", "dep:wl-clipboard-rs", "dep:x11rb"]
+# the system's clipboard. Also reads the pictures that an answer names, for a
+# front end that draws them. Part of the default set so the released command
+# takes copied ones. Attaching a picture from a file needs none of this.
+pictures = ["dep:image", "dep:arboard", "dep:wl-clipboard-rs", "dep:x11rb", "dep:markdown", "dep:percent-encoding"]
 # Selects the TLS stack. Exactly one of `tls-ring` and `fips` should be on:
 # both compile, but linking two crypto libraries into a build that exists to
 # claim it uses only one defeats the point of claiming it.
@@ -174,6 +175,11 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 # `tls-ring`, AWS-LC under `fips`. No second crypto library is added.
 rustls = { version = "0.23", default-features = false, features = ["std"], optional = true }
 base64 = "0.22"
+
+# Finds the pictures an answer names, as a front end that draws Markdown reads
+# it, and the file that a name in it stands for.
+markdown = { version = "1.0.0", optional = true }
+percent-encoding = { version = "2.3.2", optional = true }
 
 # Actor framework, and its bridge to Tokio's I/O and timers
 acton-reactive = "12.0.0"

@@ -537,6 +537,42 @@ pub struct Change {
     pub looks_the_same: bool,
 }
 
+impl Change {
+    /// What it takes to make `old` into `new`, line by line, as the question
+    /// before an edit shows it. For any two texts a front end has, such as a
+    /// file's content before and after a call.
+    ///
+    /// The rows are safe to show, like those of a question. Two long texts
+    /// with little in common are compared only for a moment, and more lines
+    /// can then come and go than have to.
+    ///
+    /// ```
+    /// use acton_ai::approval::{Change, ChangeKind, Extent, Limits};
+    ///
+    /// let old = "one\ntwo\n";
+    /// let new = "one\nthree\n";
+    /// let change = Change::between(old, new, Extent::Whole, &Limits::default());
+    /// let rows: Vec<_> = change
+    ///     .rows
+    ///     .iter()
+    ///     .map(|row| (row.kind, row.text.as_str()))
+    ///     .collect();
+    /// assert_eq!(
+    ///     rows,
+    ///     [
+    ///         (ChangeKind::Kept, "one"),
+    ///         (ChangeKind::Removed, "two"),
+    ///         (ChangeKind::Added, "three"),
+    ///     ]
+    /// );
+    /// assert_eq!((change.added, change.removed), (1, 1));
+    /// ```
+    #[must_use]
+    pub fn between(old: &str, new: &str, extent: Extent, limits: &Limits) -> Self {
+        compared(old, new, true, &mut Cutter::new(extent, *limits))
+    }
+}
+
 /// One line of a [`Change`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

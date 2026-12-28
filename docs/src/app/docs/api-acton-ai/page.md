@@ -904,6 +904,20 @@ conversation.send(ready.content).await?;
 - **A picture that arrives as the path of its file**, which is what a terminal pastes when one is dropped on it: `ReadPaste::new(pasted)` gives the question to ask `ProjectFiles`, or `None` for a paste that can't be a path. `PasteRead::put` then puts a mention in the place of the paste, and `Put::undo` takes that back. All of the paste has to be the full paths of pictures that are there, quoted, escaped, as `file://` addresses or as they are; anything else stays text. From then on a message may name these pictures wherever they are, and no other file beside them.
 - **Whether the model takes pictures** isn't known here. A provider refuses a message with a picture that its model can't take. Send it with `TurnOptions::leave_out_refused_images()` and the turn goes on without the refused ones; `CollectedResponse::images_left_out` names them, so tell the person.
 
+### Pictures in an answer
+
+`acton_ai::pictures`, behind the `pictures` feature, is the other way round: the model shows the person a picture that is a file in the folder its tools work in, with ordinary Markdown, `![what it is](path)`. Put `pictures::TOLD` in the system prompt of a front end that can draw one. `ChatPictures` is an actor that then has them ready:
+
+```rust
+use acton_ai::pictures::{ChatPictures, PicturesConfig, Standing};
+
+let config = PicturesConfig::of(session.watch()).in_folder(&folder, &files);
+let mut feed = config.feed();
+ChatPictures::start(&mut actors, config).await;
+```
+
+`files` is the `ProjectFiles` of that folder. It looks at the chat as the session publishes it, and `feed.latest().of(&row)` gives the pictures of the answer in that row: `Standing::Shown` with the bytes, `Standing::Awaited`, or `Standing::Not` with the reason. A picture is read when an answer first names it and once more when the answer is over, and never again. Only files the model's tools may read are shown, and nothing on the web is loaded.
+
 ## When to call a person back
 
 `acton_ai::attention` decides when someone who has gone to another window should hear that an answer is needed or that long work is over. The CLI's chat goes by the same rules. Start its actor once, and send it what happens in each conversation:
