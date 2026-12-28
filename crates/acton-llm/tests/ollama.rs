@@ -874,3 +874,25 @@ async fn a_stream_that_stops_without_saying_it_is_done_was_cut_off() {
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn a_call_that_was_cut_off_comes_with_what_the_reply_used() {
+    let error = stream_of(vec![
+        json!({"message": {"content": "", "tool_calls": [
+            {"function": {"name": "bash", "arguments": "{\"cmd\": "}}]}, "done": false}),
+        json!({"done": true, "done_reason": "length", "prompt_eval_count": 17, "eval_count": 5}),
+    ])
+    .await
+    .expect_err("half a call is no call");
+    let acton_llm::LLMErrorKind::BrokenToolCall {
+        call,
+        reached_limit: true,
+        usage,
+        ..
+    } = &error.kind
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!(call.arguments, "{\"cmd\": ");
+    assert_eq!((usage.input_tokens, usage.output_tokens), (17, 5));
+}

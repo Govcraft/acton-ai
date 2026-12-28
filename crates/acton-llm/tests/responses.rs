@@ -617,9 +617,11 @@ async fn a_reply_cut_at_its_length_limit_says_so() -> Result<(), LLMError> {
 async fn a_call_that_was_cut_off_says_whether_the_token_limit_did_it() {
     let incomplete = |reason: &str| {
         json!({"type": "response.incomplete",
-            "response": {"incomplete_details": {"reason": reason}}})
+            "response": {"incomplete_details": {"reason": reason},
+                "usage": {"input_tokens": 1, "output_tokens": 2}}})
     };
-    let completed = json!({"type": "response.completed", "response": {}});
+    let completed = json!({"type": "response.completed",
+        "response": {"usage": {"input_tokens": 1, "output_tokens": 2}}});
     for (end, limit) in [
         (incomplete("max_output_tokens"), true),
         (incomplete("content_filter"), false),
@@ -633,9 +635,14 @@ async fn a_call_that_was_cut_off_says_whether_the_token_limit_did_it() {
         let error = rig
             .events(ClientRequest::new(&[Message::user("Go")]))
             .await
-            .expect_err("half a call is no call")
-            .to_string();
+            .expect_err("half a call is no call");
+        let LLMErrorKind::BrokenToolCall { call, usage, .. } = &error.kind else {
+            panic!("{error:?}");
+        };
+        assert_eq!(call.arguments, "{\"command\":\"ec");
+        assert_eq!(usage.output_tokens, 2);
 
+        let error = error.to_string();
         assert_eq!(acton_llm::names_the_token_limit(&error), limit, "{error}");
         assert!(acton_llm::describes_model_tool_fault(&error), "{error}");
     }

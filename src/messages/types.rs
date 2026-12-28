@@ -559,6 +559,12 @@ pub struct LLMStreamEnd {
     /// out with this message: see [`acton_llm::ReasoningState`].
     #[serde(skip)]
     pub reasoning_state: Option<acton_llm::ReasoningState>,
+    /// The tool call the reply ended in the middle of, or whose arguments
+    /// are not valid JSON. It did not run.
+    ///
+    /// `Some` only alongside [`StopReason::Error`].
+    #[serde(default)]
+    pub broken_call: Option<acton_llm::BrokenToolCall>,
 }
 
 impl LLMStreamEnd {
@@ -581,6 +587,7 @@ impl LLMStreamEnd {
             user_after_tools_refused: false,
             request_refused: None,
             reasoning_state: None,
+            broken_call: None,
         }
     }
 }

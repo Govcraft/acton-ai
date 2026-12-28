@@ -674,6 +674,7 @@ fn refuse(
                 user_after_tools_refused: false,
                 request_refused: None,
                 reasoning_state: None,
+                broken_call: None,
             })
             .await;
     })
@@ -1897,6 +1898,8 @@ struct CameBack<'a> {
     reasoning_bytes: usize,
     /// The tool calls the model made.
     tool_calls: &'a [crate::messages::ToolCall],
+    /// The call whose arguments did not parse.
+    broken_call: Option<&'a crate::llm::BrokenToolCall>,
     /// The provider answered with an error, or the request never left.
     refused: bool,
 }
@@ -1909,10 +1912,14 @@ impl CameBack<'_> {
         } else {
             serde_json::to_vec(self.tool_calls).map_or(0, |json| json.len())
         };
+        let broken = self.broken_call.map_or(0, |call| {
+            call.name.len().saturating_add(call.arguments.len())
+        });
         self.text
             .len()
             .saturating_add(self.reasoning_bytes)
             .saturating_add(calls)
+            .saturating_add(broken)
     }
 }
 
@@ -2135,7 +2142,50 @@ fn failed_round(correlation_id: CorrelationId, model: String) -> LLMStreamEnd {
         user_after_tools_refused: false,
         request_refused: None,
         reasoning_state: None,
+        broken_call: None,
     }
+}
+
+/// The call a reply ended in the middle of, and what the provider reported
+/// for that reply. `None` for any other failure.
+fn broken_reply(error: &LLMError) -> Option<(&crate::llm::BrokenToolCall, Usage)> {
+    match &error.kind {
+        acton_llm::LLMErrorKind::BrokenToolCall { call, usage, .. } => Some((call, *usage)),
+        _ => None,
+    }
+}
+
+/// Ends a round whose whole reply arrived and held a call that does not
+/// parse. The provider did its work, so the reply counts like any other, and
+/// the model can be told what was wrong.
+async fn end_broken_reply(
+    ctx: &DispatchContext,
+    request: &LLMRequest,
+    error: &LLMError,
+    (call, usage): (&crate::llm::BrokenToolCall, Usage),
+) {
+    let came_back = CameBack {
+        broken_call: Some(call),
+        ..CameBack::default()
+    };
+    let (counted, estimated) = usage_or_estimate(request, usage, &came_back);
+    report_usage(ctx, request, counted, estimated).await;
+    settle_round(&ctx.broker, &request.correlation_id, RoundOutcome::Served).await;
+    ctx.provider
+        .send(RequestOutcome {
+            dispatch: ctx.dispatch,
+            succeeded: Some(true),
+        })
+        .await;
+    ctx.broker
+        .broadcast(LLMStreamEnd {
+            usage,
+            transient_error: Some(error.to_string()),
+            failure_reason: ctx.failure_reason(error),
+            broken_call: Some(call.clone()),
+            ..failed_round(request.correlation_id.clone(), ctx.model.clone())
+        })
+        .await;
 }
 
 /// What a caller is told about a reply that the provider could not make fit
@@ -2345,6 +2395,10 @@ fn failure_reason(error: &LLMError, model: &str) -> Option<String> {
         Kind::ParseError { .. } => "the provider's reply could not be read; check that its \
             address is an API of the kind this provider is configured as"
             .to_string(),
+        Kind::BrokenToolCall { .. } => {
+            "the model called a tool with arguments that are not whole or not valid JSON"
+                .to_string()
+        }
         Kind::PlanLimitReached { .. } => format!(
             "your ChatGPT plan has no usage left for now; see {} for when it resets",
             acton_llm::CHATGPT_USAGE_URL
@@ -2719,6 +2773,8 @@ async fn process_streaming_request(
             // its reply was whole, and could not be used.
             let mut answered = false;
             let mut reasoning_state = None;
+            // The call the reply ended in the middle of.
+            let mut broken_call = None;
             let mut was_cancelled = false;
             // For an estimate of what the round cost, should one be needed.
             let mut reasoning_bytes = 0usize;
@@ -2864,6 +2920,10 @@ async fn process_streaming_request(
                         user_after_tools_refused = wants_roles_in_turn(&e);
                         request_refused = request_refusal(&e);
                         refused = outcome_of_failure(&e) == RoundOutcome::NotServed;
+                        if let Some((call, reported)) = broken_reply(&e) {
+                            broken_call = Some(call.clone());
+                            usage = reported;
+                        }
                         stop_reason = StopReason::Error;
                         break;
                     }
@@ -2896,16 +2956,19 @@ async fn process_streaming_request(
                     text: &accumulated_text,
                     reasoning_bytes,
                     tool_calls: &tool_calls,
+                    broken_call: broken_call.as_ref(),
                     refused,
                 },
             );
             report_usage(ctx, request, counted, estimated).await;
             // A stream that was cut short may be billed for more than it
-            // reported, so only a clean end counts as a known cost.
-            let outcome = if stop_reason == StopReason::Error && !answered {
-                RoundOutcome::Unknown
-            } else {
+            // reported, so only a clean end counts as a known cost. A reply
+            // that ended in the middle of a call is one: it arrived whole.
+            let is_whole = stop_reason != StopReason::Error || answered || broken_call.is_some();
+            let outcome = if is_whole {
                 RoundOutcome::Served
+            } else {
+                RoundOutcome::Unknown
             };
             settle_round(broker, correlation_id, outcome).await;
             ctx.provider
@@ -2929,6 +2992,7 @@ async fn process_streaming_request(
                     request_refused,
                     reasoning_state: reasoning_state
                         .filter(|state| reasoning_is_wanted(state, stop_reason)),
+                    broken_call,
                 })
                 .await;
 
@@ -3042,6 +3106,7 @@ async fn process_non_streaming_request(
                     text: &response.content,
                     reasoning_bytes: response.reasoning.as_ref().map_or(0, String::len),
                     tool_calls: &response.tool_calls,
+                    broken_call: None,
                     refused: false,
                 },
             );
@@ -3085,6 +3150,7 @@ async fn process_non_streaming_request(
                     user_after_tools_refused: false,
                     request_refused: None,
                     reasoning_state,
+                    broken_call: None,
                 })
                 .await;
         }
@@ -3102,6 +3168,10 @@ async fn process_non_streaming_request(
                 error = %e,
                 "Non-streaming request failed"
             );
+            if let Some(broken) = broken_reply(&e) {
+                end_broken_reply(ctx, request, &e, broken).await;
+                return;
+            }
 
             // A retry keeps the round open, as for a streamed one.
             let will_retry = e.retry_after().is_some();

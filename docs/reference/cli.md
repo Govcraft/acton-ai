@@ -1045,7 +1045,8 @@ the last error if the answer still fails.
 
 With `--json`, single-shot chat and jobs report `schemaVersion: 2` and a
 final `stop_reason`. Check for `max_tokens` before forwarding prose. Without
-`--json`, a line on stderr says that the answer reached its token limit. A
+`--json`, a line on stderr says that the answer reached its token limit;
+`--quiet` leaves that line out, so nothing says it then. A
 schema job returns `value` in place of `text` and can finish with `tool_use`.
 Plain mode prints the checked JSON directly. `input_tokens`, `output_tokens`
 and `reasoning_tokens` cover all rounds. `input_tokens` is uncached input.
@@ -1083,7 +1084,7 @@ is reported in `session_error` beside the answer. The file holds:
 | --- | --- |
 | `meta` | The job, how the run ended, the answer, the provider and model, the workspace, approval and sandbox settings, the `AGENTS.md` files used, the job's stdin and params, the whole configuration in force, and the [setup](#the-setup-a-turn-was-made-with) the run was made with as one id. |
 | `messages` | The conversation as the model last saw it, then its final reply. |
-| `rounds` | One entry per request to a provider, retries and failovers included: the messages it added, the sampling settings it was sent with, under `context` the estimated size of the turn's history, its room, and what a summary replaced or what was left out before the request, for an `openai` provider the `api` it went to, the reply, the stop reason, tokens, cost and duration. |
+| `rounds` | One entry per request to a provider, retries and failovers included: the messages it added, the sampling settings it was sent with, under `context` the estimated size of the turn's history, its room, and what a summary replaced or what was left out before the request, for an `openai` provider the `api` it went to, the reply, under `broken_call` a tool call that was cut off or is not valid JSON, as far as it had arrived, the stop reason, tokens, cost and duration. |
 | `tool_calls` | One entry per call the model made: the arguments, whether it was approved or refused and by what, the full result and the duration. |
 | `tools` | Every tool the model was offered, with its schema. |
 | `usage`, `cost` | Tokens and cost across the run. `cost` is `null` unless the provider has a `[providers.NAME.pricing]` table, and when a request that did not fail reported no tokens. Each round has its own. |
@@ -1566,8 +1567,8 @@ the agent failed from one that never got a fair try.
 | 8 | `eval_failed` | `eval` ran, and the pass rate missed the bar it was held to. |
 | 9 | `no_progress` | The run was stopped because the model kept repeating the same tool calls and getting the same results. |
 | 10 | `sign_in_required` | A provider uses your ChatGPT plan and nobody is signed in, the sign-in ended while the run was going, or `login` did not finish. Run `acton-ai login chatgpt` at a terminal: only a person can fix this, in a browser. |
-| 129 | | Closing the terminal ended the run. The command it was running was stopped with it. A run started with `nohup` goes on instead. |
-| 130 | | Ctrl+C ended the run. The command it was running was stopped with it. `run-job` and `eval` first finish their records and results, which takes eight seconds at the most. A second Ctrl+C ends them at once. |
+| 129 | `interrupted` | Closing the terminal ended the run. The command it was running was stopped with it. A run started with `nohup` goes on instead. |
+| 130 | `interrupted` | Ctrl+C ended the run. The command it was running was stopped with it. `run-job` and `eval` first finish their records and results, which takes eight seconds at the most. A second Ctrl+C ends them at once. |
 
 With `--json`, a failed run prints one JSON object on stdout in place of the
 response. The same message still goes to stderr.

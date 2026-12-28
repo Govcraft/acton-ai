@@ -3231,6 +3231,9 @@ pub(crate) struct RoundResult {
     /// Reasoning to hand back with the round's calls; see
     /// [`crate::messages::LLMStreamEnd::reasoning_state`].
     pub(crate) reasoning_state: Option<acton_llm::ReasoningState>,
+    /// The call that did not parse; see
+    /// [`crate::messages::LLMStreamEnd::broken_call`].
+    pub(crate) broken_call: Option<acton_llm::BrokenToolCall>,
 }
 
 #[cfg(test)]

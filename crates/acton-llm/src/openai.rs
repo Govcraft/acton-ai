@@ -633,12 +633,12 @@ fn parse_tool_arguments(
     tool_name: &str,
     raw: &str,
     cut: bool,
-) -> Result<serde_json::Value, LLMError> {
+) -> Result<serde_json::Value, BrokenCall> {
     if raw.trim().is_empty() && !cut {
         return Ok(serde_json::Value::Object(serde_json::Map::new()));
     }
 
-    serde_json::from_str(raw).map_err(|e| BrokenCall::new(tool_name, e).error(cut))
+    serde_json::from_str(raw).map_err(|e| BrokenCall::new(tool_name, raw, e))
 }
 
 /// No server answered a probe: the connection failed or timed out.
@@ -1234,27 +1234,23 @@ impl LLMClient for OpenAIClient {
         // A call whose arguments will not parse is an error, not something to
         // quietly leave out: dropping it strands the model mid-plan and the
         // turn ends as though it had simply chosen to answer.
+        let usage = completion.usage.map(|u| u.to_usage()).unwrap_or_default();
+        let cut = choice.finish_reason.as_deref() == Some("length");
         let tool_calls = choice
             .message
             .tool_calls
-            .as_ref()
-            .map(|tcs| {
-                tcs.iter()
-                    .map(|tc| {
-                        Ok(ToolCall {
-                            id: tc.id.clone(),
-                            name: tc.function.name.clone(),
-                            arguments: parse_tool_arguments(
-                                &tc.function.name,
-                                &tc.function.arguments,
-                                choice.finish_reason.as_deref() == Some("length"),
-                            )?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, LLMError>>()
+            .iter()
+            .flatten()
+            .map(|tc| {
+                let (name, raw) = (&tc.function.name, &tc.function.arguments);
+                Ok(ToolCall {
+                    id: tc.id.clone(),
+                    name: name.clone(),
+                    arguments: parse_tool_arguments(name, raw, cut)
+                        .map_err(|broken| broken.error(cut, usage))?,
+                })
             })
-            .transpose()?
-            .unwrap_or_default();
+            .collect::<Result<Vec<_>, LLMError>>()?;
 
         // If tool calls are present, force ToolUse stop reason even if the
         // provider (e.g. Ollama) sent "stop" instead of "tool_calls".
@@ -1269,7 +1265,7 @@ impl LLMClient for OpenAIClient {
             reasoning,
             tool_calls,
             stop_reason,
-            usage: completion.usage.map(|u| u.to_usage()).unwrap_or_default(),
+            usage,
             reasoning_state,
         })
     }
@@ -1318,11 +1314,28 @@ impl LLMClient for OpenAIClient {
             /// `finish_reason`, so emitting `End` on sight of the finish
             /// reason would publish a round whose usage had not arrived yet.
             pending_end: Option<StopReason>,
+            /// A call that did not parse, held back for the usage as the stop
+            /// reason is. The round ends with it.
+            broken: Option<BrokenCall>,
+            /// Whether the reply reached its token limit.
+            cut: bool,
             /// Each network batch can repeat the same response ID.
             started: bool,
             /// Both [DONE] and EOF seal the stream. Drain pending events
             /// without polling the completed line stream again.
             finished: bool,
+        }
+
+        impl<S> StreamState<S> {
+            /// How the round ends, once its last chunk has arrived.
+            fn ended(&mut self) -> Option<Result<LLMStreamEvent, LLMError>> {
+                let stop_reason = self.pending_end.take()?;
+                let usage = self.usage;
+                Some(match self.broken.take() {
+                    Some(broken) => Err(broken.error(self.cut, usage)),
+                    None => Ok(LLMStreamEvent::End { stop_reason, usage }),
+                })
+            }
         }
 
         let event_stream = futures::stream::unfold(
@@ -1334,6 +1347,8 @@ impl LLMClient for OpenAIClient {
                 pending_events: VecDeque::new(),
                 usage: Usage::default(),
                 pending_end: None,
+                broken: None,
+                cut: false,
                 started: false,
                 finished: false,
             },
@@ -1352,9 +1367,8 @@ impl LLMClient for OpenAIClient {
                     // round, so flush any held terminal event first.
                     let Some(result) = state.stream.next().await else {
                         state.finished = true;
-                        let stop_reason = state.pending_end.take()?;
-                        let usage = state.usage;
-                        return Some((Ok(LLMStreamEvent::End { stop_reason, usage }), state));
+                        let end = state.ended()?;
+                        return Some((end, state));
                     };
 
                     match result {
@@ -1436,6 +1450,7 @@ impl LLMClient for OpenAIClient {
 
                                                 // Handle finish reason
                                                 if let Some(ref reason) = choice.finish_reason {
+                                                    state.cut = reason == "length";
                                                     // Emit any accumulated tool calls
                                                     let mut emitted_tool_calls = false;
                                                     for acc in
@@ -1454,13 +1469,13 @@ impl LLMClient for OpenAIClient {
                                                                 match parse_tool_arguments(
                                                                     &name,
                                                                     &acc.arguments,
-                                                                    reason == "length",
+                                                                    state.cut,
                                                                 ) {
                                                                     Ok(arguments) => arguments,
-                                                                    Err(e) => {
+                                                                    Err(broken) => {
                                                                         state
-                                                                            .pending_events
-                                                                            .push_back(Err(e));
+                                                                            .broken
+                                                                            .get_or_insert(broken);
                                                                         continue;
                                                                     }
                                                                 };
@@ -1527,11 +1542,8 @@ impl LLMClient for OpenAIClient {
                             // `[DONE]` is the last thing the server sends, so
                             // whatever usage was going to arrive has arrived.
                             if state.finished {
-                                if let Some(stop_reason) = state.pending_end.take() {
-                                    let usage = state.usage;
-                                    state
-                                        .pending_events
-                                        .push_back(Ok(LLMStreamEvent::End { stop_reason, usage }));
+                                if let Some(end) = state.ended() {
+                                    state.pending_events.push_back(end);
                                 }
                             }
 

@@ -70,7 +70,7 @@ use crate::accounting::{CostBreakdown, PricingTable};
 use crate::approval::desk::DecidedBy;
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
-use crate::llm::{OpenAiApi, SamplingParams};
+use crate::llm::{BrokenToolCall, OpenAiApi, SamplingParams};
 use crate::memory::{ContextWindow, ContextWindowSource, TruncationStrategy};
 use crate::messages::{
     LLMRequest, Message, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
@@ -413,6 +413,7 @@ pub(crate) enum RoundEnd {
     Answered {
         text: String,
         tool_calls: Vec<ToolCall>,
+        broken_call: Option<BrokenToolCall>,
         stop_reason: StopReason,
         usage: Usage,
         error: Option<String>,
@@ -587,6 +588,7 @@ impl Recording {
             context: self.noted.remove(&started.turn_id),
             text: String::new(),
             tool_calls: Vec::new(),
+            broken_call: None,
             stop_reason: None,
             usage: Usage::default(),
             cost: None,
@@ -634,12 +636,14 @@ impl Recording {
             RoundEnd::Answered {
                 text,
                 tool_calls,
+                broken_call,
                 stop_reason,
                 usage,
                 error,
             } => {
                 round.text.clone_from(text);
                 round.tool_calls.clone_from(tool_calls);
+                round.broken_call.clone_from(broken_call);
                 round.stop_reason = Some(*stop_reason);
                 round.usage = *usage;
                 round.cost = if usage.is_empty() {
@@ -956,6 +960,11 @@ pub struct RoundRecord {
     pub text: String,
     /// The tool calls the model made.
     pub tool_calls: Vec<ToolCall>,
+    /// A call whose arguments did not parse, with what arrived of them. It
+    /// did not run. Most often the token limit cut it off, which
+    /// [`error`](Self::error) says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broken_call: Option<BrokenToolCall>,
     /// Why the model stopped. Absent while the request is in flight, and when
     /// the run was stopped before the answer was complete.
     pub stop_reason: Option<StopReason>,
@@ -974,11 +983,12 @@ impl RoundRecord {
         self.stop_reason.is_none()
     }
 
-    /// Whether the request may have used tokens that nobody knows of: the
-    /// provider reported none, and the request did not fail. One that was
-    /// stopped before its answer was complete is such a request.
+    /// Whether the request used tokens, or may have, that nobody knows of:
+    /// the provider reported none, and the request did not fail. One that was
+    /// stopped before its answer was complete is such a request, and so is
+    /// one that failed only for a call that did not parse.
     pub(crate) fn is_unreported(&self) -> bool {
-        self.error.is_none() && self.usage.is_empty()
+        (self.error.is_none() || self.broken_call.is_some()) && self.usage.is_empty()
     }
 }
 
@@ -1280,6 +1290,7 @@ mod tests {
                 end: RoundEnd::Answered {
                     text: text.to_string(),
                     tool_calls: Vec::new(),
+                    broken_call: None,
                     stop_reason: StopReason::EndTurn,
                     usage,
                     error: None,

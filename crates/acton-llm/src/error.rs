@@ -6,6 +6,10 @@
 use std::fmt;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
+use crate::messages::Usage;
+
 /// Errors that can occur in the LLM provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LLMError {
@@ -75,6 +79,23 @@ pub enum LLMErrorKind {
     ParseError {
         /// Description of the parse error
         message: String,
+    },
+    /// The model called a tool with arguments that do not parse, most often
+    /// because the reply's token limit cut the call off.
+    ///
+    /// The provider worked and charges for the reply. Not transient: the
+    /// same request is likely to break in the same place.
+    BrokenToolCall {
+        /// What arrived of the call. The words of this error leave the
+        /// arguments out.
+        call: Box<BrokenToolCall>,
+        /// Why the arguments do not parse
+        reason: String,
+        /// Whether the provider said that the reply reached its token limit
+        reached_limit: bool,
+        /// What the provider reported for the reply, or [`Usage::default()`]
+        /// when it reported nothing
+        usage: Usage,
     },
     /// Provider is shutting down
     ShuttingDown,
@@ -171,35 +192,46 @@ pub fn names_the_token_limit(message: &str) -> bool {
     message.contains(AT_THE_LIMIT)
 }
 
-/// A tool call whose arguments do not parse. A client that hears later why
-/// the reply ended holds it until then.
+/// A tool call whose arguments do not parse, with what arrived of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct BrokenToolCall {
+    /// The tool the model called.
+    pub name: String,
+    /// The arguments as they arrived. Not JSON: often the first part of it.
+    pub arguments: String,
+}
+
+/// A [`BrokenToolCall`] and why it does not parse. A client that hears later
+/// why the reply ended, or what it used, holds it until then.
 #[cfg(feature = "transport")]
 #[derive(Debug)]
 pub(crate) struct BrokenCall {
-    tool: String,
+    call: BrokenToolCall,
     why: serde_json::Error,
 }
 
 #[cfg(feature = "transport")]
 impl BrokenCall {
-    pub(crate) fn new(tool: &str, why: serde_json::Error) -> Self {
+    pub(crate) fn new(name: &str, arguments: &str, why: serde_json::Error) -> Self {
         Self {
-            tool: tool.to_owned(),
+            call: BrokenToolCall {
+                name: name.to_owned(),
+                arguments: arguments.to_owned(),
+            },
             why,
         }
     }
 
-    /// The error it is, with whether the reply `reached_limit`.
-    pub(crate) fn error(self, reached_limit: bool) -> LLMError {
-        let Self { tool, why } = self;
-        let when = if reached_limit {
-            format!(" {AT_THE_LIMIT}")
-        } else {
-            String::new()
-        };
-        LLMError::parse_error(format!(
-            "tool call `{tool}` supplied unparseable arguments{when}: {why}"
-        ))
+    /// The error it is, with whether the reply `reached_limit` and what the
+    /// provider reported of it.
+    pub(crate) fn error(self, reached_limit: bool, usage: Usage) -> LLMError {
+        LLMError::new(LLMErrorKind::BrokenToolCall {
+            call: Box::new(self.call),
+            reason: self.why.to_string(),
+            reached_limit,
+            usage,
+        })
     }
 }
 
@@ -523,6 +555,22 @@ impl fmt::Display for LLMError {
             }
             LLMErrorKind::ParseError { message } => {
                 write!(f, "failed to parse API response: {}", message)
+            }
+            LLMErrorKind::BrokenToolCall {
+                call,
+                reason,
+                reached_limit,
+                ..
+            } => {
+                write!(
+                    f,
+                    "failed to parse API response: tool call `{}` supplied unparseable arguments",
+                    call.name
+                )?;
+                if *reached_limit {
+                    write!(f, " {AT_THE_LIMIT}")?;
+                }
+                write!(f, ": {reason}")
             }
             LLMErrorKind::ShuttingDown => {
                 write!(

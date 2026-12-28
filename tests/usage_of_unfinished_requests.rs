@@ -7,7 +7,7 @@
 
 mod mock_llm;
 
-use acton_ai::accounting::UsageSnapshot;
+use acton_ai::accounting::{ModelPricing, UsageSnapshot};
 use acton_ai::prelude::*;
 use mock_llm::{runtime_pointed_at, MockServer, RefusedAddress, Round};
 use std::time::Duration;
@@ -201,4 +201,67 @@ async fn a_request_the_provider_refused_is_not_counted() {
 
     let usage = last_usage(&ai).await;
     assert_eq!((usage.requests, usage.estimated_requests), (0, 0));
+}
+
+/// The model wrote until its token limit, in the middle of a tool call. Such
+/// a reply is charged for like any other, so the provider's own figures
+/// count, whether the reply is streamed or not.
+#[tokio::test]
+async fn a_reply_cut_off_in_a_tool_call_costs_what_the_provider_says() {
+    for streams in [true, false] {
+        let half = r#"{"expression":"1 +"#;
+        let server = MockServer::start(vec![
+            Round::cut_off_tool_call("call", "calculate", half).with_usage(1_000, 200),
+            Round::text("Shorter.").with_usage(2_000, 10),
+        ])
+        .await;
+        let mut provider = ProviderConfig::openai_compatible(server.base_url(), "mock-model");
+        if !streams {
+            provider = provider.without_streaming();
+        }
+        let ai = ActonAI::builder()
+            .app_name(format!("cut-off-{streams}"))
+            .provider(provider)
+            .pricing("default", ModelPricing::from_dollars_per_mtok(1.0, 10.0))
+            .launch()
+            .await
+            .expect("the runtime starts");
+        let recorder = ai.record_run().await;
+
+        let answer = ai.prompt("go").record(&recorder).collect().await;
+        assert_eq!(answer.expect("the model is told").text, "Shorter.");
+
+        let record = recorder.finish().await.expect("the recorder answers");
+        let [cut, _] = &record.rounds[..] else {
+            panic!("two requests: {:?}", record.rounds);
+        };
+        assert_eq!(cut.usage.output_tokens, 200, "streams: {streams}");
+        assert_eq!(cut.cost.expect("priced").total_microusd, 3_000);
+        let call = cut.broken_call.as_ref().expect("what arrived of the call");
+        assert_eq!((&*call.name, &*call.arguments), ("calculate", half));
+        assert_eq!(record.cost.expect("all known").total_microusd, 5_100);
+
+        let usage = last_usage(&ai).await;
+        assert_eq!((usage.requests, usage.estimated_requests), (2, 0));
+        assert_eq!(usage.totals.output_tokens, 210);
+    }
+}
+
+/// Nobody knows then what the run cost, and the words the model wrote count
+/// toward a cap by estimate.
+#[tokio::test]
+async fn a_reply_cut_off_in_a_tool_call_without_figures_is_counted_by_estimate() {
+    let long = format!(r#"{{"expression":"{}"#, "1 + ".repeat(300));
+    let server = MockServer::start(vec![
+        Round::cut_off_tool_call("call", "calculate", &long),
+        Round::text("Shorter.").with_usage(2_000, 10),
+    ])
+    .await;
+    let ai = runtime_pointed_at(&server, "cut-off-no-figures").await;
+
+    ai.prompt("go").collect().await.expect("the model is told");
+
+    let usage = last_usage(&ai).await;
+    assert_eq!((usage.requests, usage.estimated_requests), (2, 1));
+    assert!(usage.totals.output_tokens > 400, "{usage:?}");
 }

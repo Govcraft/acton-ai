@@ -1,7 +1,8 @@
 #![cfg(feature = "transport")]
 
 use acton_llm::{
-    build_client, ClientRequest, LLMError, LLMStreamEvent, Message, ProviderConfig, StopReason,
+    build_client, ClientRequest, LLMError, LLMErrorKind, LLMStreamEvent, Message, ProviderConfig,
+    StopReason,
 };
 use axum::{routing::post, Router};
 use futures::TryStreamExt;
@@ -79,4 +80,44 @@ async fn tool_calls_arrive_in_the_order_the_model_made_them() -> Result<(), LLME
     let expected: Vec<_> = (0..12).map(|index| format!("call-{index}")).collect();
     assert_eq!(ids, expected);
     Ok(())
+}
+
+/// The server says what the reply used after it says why it ended, and the
+/// error has to wait for that.
+#[tokio::test]
+async fn a_call_that_was_cut_off_comes_with_what_arrived_and_what_was_used() {
+    let body = |end: &str| {
+        let chunks = [
+            json!({"id":"completion","choices":[{"index":0,"delta":{"tool_calls":[{
+                "index":0,"id":"call-1","function":{"name":"echo","arguments":"{\"value\":"}
+            }]}}]}),
+            json!({"id":"completion","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}),
+            json!({"id":"completion","choices":[],
+                   "usage":{"prompt_tokens":8,"completion_tokens":200}}),
+        ]
+        .map(|chunk| format!("data: {chunk}"))
+        .join("\n\n");
+        format!("{chunks}\n\n{end}")
+    };
+    for end in ["data: [DONE]\n\n", ""] {
+        let error = events_from(body(end))
+            .await
+            .expect_err("half a call is no call");
+        let said = error.to_string();
+        let LLMErrorKind::BrokenToolCall {
+            call,
+            reached_limit,
+            usage,
+            ..
+        } = error.kind
+        else {
+            panic!("{said}");
+        };
+        assert_eq!((&*call.name, &*call.arguments), ("echo", "{\"value\":"));
+        assert!(reached_limit);
+        assert_eq!((usage.input_tokens, usage.output_tokens), (8, 200));
+        assert!(acton_llm::describes_model_tool_fault(&said), "{said}");
+        assert!(acton_llm::names_the_token_limit(&said), "{said}");
+        assert!(!said.contains("{\"value"), "{said}");
+    }
 }

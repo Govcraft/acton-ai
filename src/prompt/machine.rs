@@ -1753,6 +1753,7 @@ mod tests {
                 user_after_tools_refused: false,
                 request_refused: None,
                 reasoning_state: None,
+                broken_call: None,
             }),
         }
     }

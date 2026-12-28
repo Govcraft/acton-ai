@@ -542,6 +542,7 @@ impl TurnDriver {
                 Ok(round) => crate::record::RoundEnd::Answered {
                     text: round.text.clone(),
                     tool_calls: round.tool_calls.clone(),
+                    broken_call: round.broken_call.clone(),
                     stop_reason: round.stop_reason,
                     usage: round.usage,
                     error: round

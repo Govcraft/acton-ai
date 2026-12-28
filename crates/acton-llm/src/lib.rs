@@ -28,7 +28,9 @@ pub use effort::{
     takes_no_effort, thinking_from_lmstudio_models, thinking_from_model_list,
     thinking_from_ollama_show, thinking_from_prompts, ModelEfforts, ThinkingDefault, Unset,
 };
-pub use error::{describes_model_tool_fault, names_the_token_limit, LLMError, LLMErrorKind};
+pub use error::{
+    describes_model_tool_fault, names_the_token_limit, BrokenToolCall, LLMError, LLMErrorKind,
+};
 pub use extra_body::ExtraBody;
 pub use limits::{catalog_limits, ModelLimits};
 pub use messages::{
