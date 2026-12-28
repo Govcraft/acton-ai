@@ -28,6 +28,9 @@
 //! [`MOST_WORK`], the answer is Hoeffding's bound. That is too high as well:
 //! it can miss a difference and never makes one up.
 
+/// How rarely chance may bring about a difference that counts as shown.
+const RARELY: f64 = 0.05;
+
 /// How many standard deviations of the sum are followed.
 const REACH: f64 = 9.0;
 
@@ -37,6 +40,40 @@ const MOST_WORK: f64 = 1e9;
 
 /// The most sums that are held at once, eight bytes each.
 const MOST_SUMS: f64 = 4e6;
+
+/// Whether a difference that chance makes this often counts as shown.
+pub(super) fn is_ruled_out(chance: f64) -> bool {
+    chance <= RARELY
+}
+
+/// The fewest cases with which one of `pairs` pairs of runs can be shown to
+/// differ at all: every one of them has to come out the same way.
+pub(super) fn cases_needed(pairs: usize) -> usize {
+    let smallest = |cases: usize| 0.5_f64.powi(i32::try_from(cases).unwrap_or(i32::MAX) - 1);
+    let pairs = pairs.max(1) as f64;
+    (1..)
+        .find(|cases| is_ruled_out(smallest(*cases) * pairs))
+        .unwrap_or(usize::MAX)
+}
+
+/// `chances`, each of one pair of several, as high as they have to be for
+/// all of them to be read at once.
+///
+/// Among many pairs of equally good runs, some differ by chance. This is
+/// Holm's correction: a chance is multiplied by how many are no smaller than
+/// it, and is never put before a smaller one.
+pub(super) fn among_all(chances: &[f64]) -> Vec<f64> {
+    let mut order: Vec<usize> = (0..chances.len()).collect();
+    order.sort_by(|one, other| chances[*one].total_cmp(&chances[*other]));
+    let mut corrected = vec![1.0; chances.len()];
+    let mut least = 0.0_f64;
+    for (place, at) in order.into_iter().enumerate() {
+        let of = (chances.len() - place) as f64;
+        least = least.max(chances[at] * of).min(1.0);
+        corrected[at] = least;
+    }
+    corrected
+}
 
 /// How often two equally good runs would differ by as much as `pairs` do or
 /// more, from 0 to 1. Each pair is how many trials of one case passed in the
@@ -166,6 +203,27 @@ mod tests {
         let mut pairs = vec![(3, 3); 40];
         pairs.extend([(0, 1); 5]);
         assert_eq!(of_a_change_like(&pairs), 0.0625);
+    }
+
+    #[test]
+    fn the_cases_needed_grow_with_the_pairs() {
+        assert_eq!([1, 3, 6, 10].map(cases_needed), [6, 7, 8, 9]);
+        let all_better = |cases| of_a_change_like(&vec![(0, 1); cases]);
+        for pairs in [1, 3, 6, 10, 45] {
+            let needed = cases_needed(pairs);
+            let shown = |cases| is_ruled_out(all_better(cases) * pairs as f64);
+            assert!(shown(needed) && !shown(needed - 1), "{pairs}");
+        }
+    }
+
+    #[test]
+    fn chances_of_several_pairs_are_corrected_by_holms_rule() {
+        // 0.01 of three, 0.02 of the two left, and 0.03 alone, which is not
+        // put before the one ahead of it.
+        assert_eq!(among_all(&[0.03, 0.01, 0.02]), [0.04, 0.03, 0.04]);
+        assert_eq!(among_all(&[0.02]), [0.02]);
+        assert_eq!(among_all(&[0.6, 0.6]), [1.0, 1.0]);
+        assert_eq!(among_all(&[]), Vec::<f64>::new());
     }
 
     #[test]

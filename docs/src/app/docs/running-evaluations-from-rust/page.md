@@ -76,6 +76,35 @@ let setup = EvalSetup::new(dataset)
 
 A function that asks a model should return `Judgement::could_not_judge(why)` when that model is down. The trial then isn't taken for a wrong answer.
 
+## Compare several models
+
+`LineupResults::of` sets finished evaluations side by side, one for each model. They have to be of the same job, cases, grader and number of trials, and may have run on different days.
+
+```rust
+use acton_ai::eval::{EvalResults, LineupEntry, LineupResults};
+use std::path::Path;
+
+let mut entries = Vec::new();
+for name in ["gemma", "luna"] {
+    let file = format!("eval/{name}/results.json");
+    let results = EvalResults::read(Path::new(&file))?;
+    entries.push(LineupEntry::new(name, results).saved_as(file));
+}
+let lineup = LineupResults::of(entries)?;
+
+for pair in lineup.pairs.iter().filter(|pair| pair.is_shown()) {
+    println!("{} passes more often than {}", pair.better(), pair.worse());
+}
+```
+
+`finished` keeps the order you gave, so it is not a ranking. Ask a `Pair` whether two models differ: it holds an exact test over the cases, corrected for the number of pairs. `lineup.best()` is the model that is shown to be better than every other one, and is often `None`. That a difference is not shown does not mean that two models are equally good.
+
+- Two models need at least 6 cases before any difference can be shown, three need 7. `LineupResults::cases_needed` says how many.
+- Trials that failed at the provider, or that the grader could not judge, never show that a model is worse.
+- A model that was stopped, that a spending cap ended or that had no trial judged is under `not_finished`, with the reason and without a pass rate.
+
+The type serializes as `lineup.json`, which `LineupResults::read` opens. It holds no answers. With some thousand cases a pair can take about a second to compute, so an actor calls `of` through `spawn_blocking`.
+
 ## Show an evaluation as it goes
 
 An actor sends `StartEvaluation` to `evaluation.handle()` and is told at once whether it began. It then hears each trial, and one `EvaluationOver` at the end.

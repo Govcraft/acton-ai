@@ -490,7 +490,7 @@ impl EvalResults {
     }
 }
 
-/// Reads a results file as `T`. The layout is looked at first, so that a
+/// Reads a file of results as `T`. The layout is looked at first, so that a
 /// file of a later layout is named as that, whatever else is in it.
 pub(super) fn read_layout<T: DeserializeOwned>(
     file: EvalFile,
@@ -513,7 +513,7 @@ pub(super) fn read_layout<T: DeserializeOwned>(
         })
     })?;
     let layout: Layout = serde_json::from_str(&text).map_err(not_results)?;
-    if layout.schema_version != RESULTS_LAYOUT {
+    if layout.schema_version != file.layout() {
         return Err(wrong(EvalErrorKind::OtherLayout {
             found: layout.schema_version,
         }));
