@@ -18,6 +18,7 @@ use super::{
 };
 use crate::memory::{ListSessions, SessionDeleted};
 use crate::record::shelf::{self, OpenMark};
+use crate::tell;
 use crate::types::{ConversationId, TurnId};
 
 const MIB: u64 = 1024 * 1024;
@@ -753,7 +754,7 @@ fn take(actor: &mut Root, conversation: ConversationId, ask: Ask) -> BoxFuture<'
         Ask::LetGo(asked) => {
             close(actor, conversation.clone(), move |mark| async move {
                 let _ = off_thread(move || limit::leave(&folder.path, mark.as_deref())).await;
-                asked.send(KeptLetGone { conversation }).await;
+                tell::the_asker(&asked, KeptLetGone { conversation }).await;
             });
             Reply::ready()
         }
@@ -847,7 +848,7 @@ fn start_chat(actor: &mut Root, marked: Marked) {
             conversation: conversation.clone(),
             open,
         };
-        root.send(settled).await;
+        tell::while_running(&root, settled).await;
         let opened = KeptFilesOpened {
             conversation,
             result,
@@ -883,7 +884,7 @@ fn close<F>(
             conversation,
             open: None,
         };
-        root.send(settled).await;
+        tell::while_running(&root, settled).await;
     });
 }
 
@@ -924,7 +925,7 @@ fn make_room(actor: &mut Root) {
             going
         });
         let going = going.await.unwrap_or_default();
-        root.send(Swept { going }).await;
+        tell::while_running(&root, Swept { going }).await;
     });
 }
 

@@ -10,6 +10,7 @@ use acton_reactive::prelude::*;
 use crate::memory::SessionDeleted;
 use crate::owner_only;
 use crate::secrets::{SecretSource, Secrets};
+use crate::tell;
 use crate::types::ConversationId;
 
 /// How many typed messages come back when a conversation is opened. The
@@ -360,12 +361,11 @@ impl TypedMessages {
                 if let Err(error) = &result {
                     tracing::debug!(%error, "a typed message was not kept");
                 }
-                reply
-                    .send(TypedKept {
-                        conversation,
-                        result,
-                    })
-                    .await;
+                let kept = TypedKept {
+                    conversation,
+                    result,
+                };
+                tell::the_asker(&reply, kept).await;
             })
         });
         // It changes nothing, so what is typed meanwhile need not wait.
