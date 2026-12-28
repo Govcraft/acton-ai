@@ -906,7 +906,7 @@ conversation.send(ready.content).await?;
 
 ### Pictures in an answer
 
-`acton_ai::pictures` is the other way round: the model shows the person a picture that is a file in the folder its tools work in, with ordinary Markdown, `![what it is](path)`. Put `pictures::TOLD` in the system prompt of a front end that can draw one. `ChatPictures` is an actor that then has them ready:
+`acton_ai::pictures`, behind the `pictures` feature, is the other way round: the model shows the person a picture that is a file in the folder its tools work in, with ordinary Markdown, `![what it is](path)`. Put `pictures::TOLD` in the system prompt of a front end that can draw one. `ChatPictures` is an actor that then has them ready:
 
 ```rust
 use acton_ai::pictures::{ChatPictures, PicturesConfig, Standing};

@@ -105,6 +105,7 @@ pub mod memory;
 pub mod mention;
 pub mod messages;
 mod owner_only;
+#[cfg(feature = "pictures")]
 pub mod pictures;
 pub mod policy;
 pub mod project;
