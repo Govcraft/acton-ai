@@ -449,7 +449,9 @@ async fn a_yes_to_what_stands_in_for_a_model_that_is_gone_is_asked_for_once() {
         ],
     )
     .await;
+    // A long line is broken between words.
     let shown = words(&drawn);
+    let shown = shown.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(shown.contains("It is on 'far' now."), "{shown}");
 
     // The next default is not the chat's either.

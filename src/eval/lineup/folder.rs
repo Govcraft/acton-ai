@@ -17,7 +17,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::LineupResults;
-use crate::eval::place::{Kept, REPLACED, UNFINISHED};
+use crate::eval::place::{Kept, REPLACED, RESULTS_FILE, UNFINISHED};
 use crate::eval::written::{clear, folders_in, written_in, Moved};
 use crate::record::writer::write_whole;
 
@@ -46,6 +46,21 @@ impl Folder {
             out.clone()
         };
         Self { out, works_in }
+    }
+
+    /// The folder with results of an earlier line-up that this one leaves as
+    /// they are: one that was killed while it took the place of another.
+    pub(super) fn left_over(&self) -> Option<PathBuf> {
+        let folder = self.out.join(UNFINISHED);
+        if self.works_in == folder {
+            return None;
+        }
+        let of_models = folders_in(&folder);
+        let has_results = |model: &PathBuf| {
+            let mut files = written_in(model).into_iter();
+            files.any(|file| file.ends_with(RESULTS_FILE))
+        };
+        of_models.iter().any(has_results).then_some(folder)
     }
 
     /// Where the model with the folder `name` works.

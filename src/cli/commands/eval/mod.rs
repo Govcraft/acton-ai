@@ -21,7 +21,7 @@ pub(crate) use report::doubted;
 use super::job::{self, JobFlags};
 use super::sampling::SamplingArgs;
 use crate::cli::error::CliError;
-use crate::cli::output::{OutputMode, OutputWriter};
+use crate::cli::output::{fitted, room_on, OutputMode, OutputWriter};
 use crate::cli::{stopping, ConfigSource};
 use crate::error::ActonAIError;
 use crate::eval::{
@@ -223,7 +223,10 @@ pub async fn execute<'a>(
     let over = over?;
     let results = &over.results;
     let verdict = &results.verdict;
-    let reasons = verdict.reasons.iter().map(ToString::to_string).collect();
+    let reasons = verdict.reasons.iter();
+    let reasons = reasons
+        .map(|missed| report::of_the_bar(missed, results.comparison.as_ref()))
+        .collect();
     if results.summary.trials == 0 && over.ending != EvaluationEnding::Finished {
         say_what_is_there(&over, output);
         return Err(CliError::eval_undecided(reasons));
@@ -233,7 +236,9 @@ pub async fn execute<'a>(
         OutputMode::Json => output.write_json(results)?,
         OutputMode::Plain => {
             let file = over.file.as_ref().map(|path| path.display().to_string());
-            output.write_line(report::render(results, file.as_deref()).trim_end())?;
+            let text = report::render(results, file.as_deref());
+            let room = room_on(&std::io::stdout());
+            output.write_line(&fitted(text.trim_end(), room, 0))?;
         }
     }
     say_what_is_there(&over, output);

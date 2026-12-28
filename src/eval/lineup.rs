@@ -617,7 +617,7 @@ impl fmt::Display for LineupErrorKind {
         match self {
             Self::Empty => f.write_str("there is no evaluation to compare"),
             Self::SameName { name } => {
-                write!(f, "two candidates are called '{name}'")
+                write!(f, "two models are called '{name}'")
             }
             Self::NotAlike { one, other, what } => {
                 let what = match what {
@@ -639,13 +639,13 @@ impl fmt::Display for LineupErrorKind {
             Self::Candidate { name, why } => write!(f, "'{name}' can't run: {why}"),
             Self::NotInGit { workspace } => write!(
                 f,
-                "the job can change files, so each candidate needs a copy of them, and '{}' is \
+                "the job can change files, so each model needs a copy of them, and '{}' is \
                  not in a git repository; run it in one, or give the job only tools that read",
                 workspace.display()
             ),
             Self::LeftOutByGit { workspace } => write!(
                 f,
-                "the job can change files, so each candidate needs a copy of them, and git \
+                "the job can change files, so each model needs a copy of them, and git \
                  ignores '{}' or has no file in it; add a file there that git does not ignore, or \
                  give the job only tools that read",
                 workspace.display()

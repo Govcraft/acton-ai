@@ -336,6 +336,9 @@ async fn a_run_is_held_to_an_earlier_one_case_by_case() {
         "the pass rate fell 50.0 points from the baseline (100.0% to 50.0%), more than the \
          0.0 points allowed"
     );
+    let said = "(100.0% to 50.0%). It may be chance, but without --max-drop any fall fails.";
+    let stderr = String::from_utf8_lossy(&after.stderr);
+    assert!(stderr.contains(said), "{stderr}");
 
     // The same fall is fine when that much is allowed. With a baseline the
     // run is held to the comparison, not to every trial passing.

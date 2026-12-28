@@ -96,6 +96,12 @@ async fn the_table_keeps_the_order_and_a_sentence_says_which_is_better() {
     assert!(said[3].contains("no price"));
     let sentence = "'good-model' passes more often than 'bad'.";
     assert!(said.contains(&sentence), "{}", ran.stdout);
+    // Five of the six, and where the others are.
+    let failed = "'bad' failed 6 of 6 cases:\n  case-1  0/1  ";
+    assert!(ran.stdout.contains(failed), "{}", ran.stdout);
+    let results = Path::new("out").join("bad").join("results.json");
+    let more = format!("  and 1 more, in {}", results.display());
+    assert!(ran.stdout.contains(&more), "{}", ran.stdout);
     for line in [
         "'bad' and 'good-model' run one after another, because they are on this machine",
         "bad: 6 trials to run",
@@ -115,11 +121,22 @@ async fn the_table_keeps_the_order_and_a_sentence_says_which_is_better() {
     assert_eq!(ran.code, Some(8), "{}{}", ran.stdout, ran.stderr);
     let against = "  bad  -100.0 points over 6 shared cases, more than chance";
     assert!(ran.stdout.contains(against), "{}", ran.stdout);
-    assert!(
-        ran.stderr.contains("did not pass: 'bad': "),
-        "{}",
-        ran.stderr
+    let fell = "did not pass: 'bad': the pass rate fell 100.0 points from the baseline (100.0% to \
+                0.0%). Without --max-drop any fall fails.";
+    assert!(ran.stderr.contains(fell), "{}", ran.stderr);
+    let same = "  good  +0.0 points over 6 shared cases\n";
+    assert!(ran.stdout.contains(same), "{}", ran.stdout);
+
+    let flags = ["--baseline", "out/lineup.json"];
+    let ran = eval(dir.path(), &flags).await;
+    assert_eq!(ran.code, Some(4), "{}", ran.stderr);
+    let [one, other] = ["bad", "good-model"].map(|it| Path::new("out").join(it));
+    let says = format!(
+        "it is a comparison of several models. Give the results of one of them: '{}' or '{}'",
+        one.join("results.json").display(),
+        other.join("results.json").display()
     );
+    assert!(ran.stderr.contains(&says), "{}", ran.stderr);
 }
 
 #[tokio::test]
@@ -131,8 +148,8 @@ async fn a_bar_makes_it_a_gate() {
     let ran = eval(dir.path(), &models).await;
 
     assert_eq!(ran.code, Some(8), "{}", ran.stderr);
-    let few = "2 cases can't show a difference between these models, whatever they answer. It \
-               takes at least 6";
+    let few = "2 cases can't show a difference here, whatever the answers are. It takes at \
+               least 6";
     assert!(ran.stderr.contains(few), "{}", ran.stderr);
     assert!(ran.stdout.contains(few), "{}", ran.stdout);
     let missed = "'bad': the pass rate is 0.0%, under the 50.0% asked for";
