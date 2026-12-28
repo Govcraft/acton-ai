@@ -1453,7 +1453,7 @@ again
     .result?;
 ```
 
-`screen` is an actor of yours. It hears a `RunFinished` for each run, in the order they end, then one `RunsFinished` with all of them and, when there is a check, the pass rate and how far it can be trusted. `RunsFinished::tally` adds them up: how many answered, broke or were stopped, how many answers began alike, the tokens and the cost.
+`screen` is an actor of yours. It hears a `RunFinished` for each run, in the order they end, then one `RunsFinished` with all of them and, when there is a check, the pass rate and how far it can be trusted. `RunsFinished::tally` adds them up: how many answered, broke or were stopped, how many answers began alike, and the tokens and the cost of all of them. While `unreported` is not zero, a provider did not say what a request took, and both are the least it can have been.
 
 - **`PlanTurn` names a turn,** with `last` or `of`, and the rest is read: its record, the folder its tools worked in, and the check proposed or kept for it last. When the check is another one by the time you start the plan, `StartRuns` answers `AgainErrorKind::CheckChanged` and the plan is dropped. Plan again and show that, so that what runs is what the person saw.
 - **`PlanRuns`** takes a record, a workspace and a check of your own instead. Such a plan is not compared with anything.

@@ -658,12 +658,21 @@ impl RunsFinished {
     }
 
     fn tally_of<'a>(runs: impl Iterator<Item = &'a Run>) -> Tally {
-        let mut tally = Tally {
-            cost_microusd: Some(0),
-            ..Tally::default()
-        };
+        let mut tally = Tally::default();
+        // Set by a run that used tokens and has no price for them.
+        let mut unpriced = false;
         let mut starts: HashMap<&str, usize> = HashMap::new();
         for run in runs {
+            // Whatever came of it, it was paid for.
+            tally.usage += run.usage;
+            tally.unreported += usize::from(run.unreported);
+            match run.cost_microusd {
+                Some(cost) => {
+                    let sum = tally.cost_microusd.unwrap_or_default();
+                    tally.cost_microusd = Some(sum.saturating_add(cost));
+                }
+                None => unpriced |= !run.unreported && !run.usage.is_empty(),
+            }
             match run.ending {
                 RunEnding::Answered | RunEnding::Passed | RunEnding::Failed(_) => {}
                 RunEnding::Broke { .. } => {
@@ -682,11 +691,9 @@ impl RunsFinished {
                 *alike += 1;
                 tally.began_alike = tally.began_alike.max(*alike);
             }
-            tally.usage += run.usage;
-            tally.cost_microusd = tally
-                .cost_microusd
-                .zip(run.cost_microusd)
-                .map(|(sum, cost)| sum.saturating_add(cost));
+        }
+        if unpriced {
+            tally.cost_microusd = None;
         }
         tally
     }
@@ -695,8 +702,8 @@ impl RunsFinished {
 /// What the runs of a batch add up to: [`RunsFinished::tally`].
 ///
 /// A run that did not finish or was stopped says nothing about the answer,
-/// so it is counted apart, and what it used is in neither sum. It is on the
-/// runtime's books all the same.
+/// so it is counted apart. What it used was paid for, so it is in the tokens
+/// and the cost.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Tally {
@@ -711,11 +718,15 @@ pub struct Tally {
     /// The most answers that share their first line. Without a check, this
     /// is what can be said of how alike the runs were.
     pub began_alike: usize,
-    /// The tokens of the runs that answered.
+    /// The tokens of every run, however it ended.
     pub usage: Usage,
-    /// What those runs cost, in millionths of a dollar. `None` when one of
-    /// them could not be priced.
+    /// What they cost, in millionths of a dollar. `None` when one of them
+    /// could not be priced, and when none asked a model anything.
     pub cost_microusd: Option<u64>,
+    /// How many runs made a request whose tokens the provider did not
+    /// report, as when it was stopped halfway. With one of them, `usage` and
+    /// `cost_microusd` are the least it can have been.
+    pub unreported: usize,
 }
 
 /// Which set a run is of.
@@ -753,6 +764,9 @@ pub struct Run {
     /// What it cost, in millionths of a dollar, when every request in it
     /// could be priced.
     pub cost_microusd: Option<u64>,
+    /// Whether it made a request whose tokens the provider did not report,
+    /// so that `usage` is not all it used.
+    pub unreported: bool,
     /// Its record, when one was written.
     pub record: Option<PathBuf>,
 }
@@ -771,6 +785,7 @@ impl Run {
             took: Duration::ZERO,
             usage: Usage::default(),
             cost_microusd: None,
+            unreported: false,
             record: None,
         }
     }
@@ -1266,14 +1281,16 @@ mod tests {
             run(RunEnding::Passed, "\n 15 lines \nmore", Some(4)),
             run(RunEnding::Failed(Vec::new()), "16 lines", Some(4)),
             run(RunEnding::Answered, "15 lines", Some(2)),
-            run(RunEnding::Broke { why }, "15 lines", None),
+            run(RunEnding::Broke { why }, "15 lines", Some(7)),
             run(RunEnding::Stopped, "15 lines", Some(100)),
         ]);
         assert_eq!((all.answered, all.broke, all.stopped), (3, 1, 1));
         assert_eq!(all.began_alike, 2);
-        assert_eq!(all.cost_microusd, Some(10));
-        assert_eq!(all.usage.sent_tokens(), 45);
-        assert_eq!(all.usage.output_tokens, 3);
+        // What those used was paid for all the same.
+        assert_eq!(all.cost_microusd, Some(117));
+        assert_eq!(all.usage.sent_tokens(), 75);
+        assert_eq!(all.usage.output_tokens, 5);
+        assert_eq!(all.unreported, 0);
 
         // One without a price leaves the sum unknown, not smaller.
         let unpriced = tally(vec![
@@ -1281,5 +1298,22 @@ mod tests {
             run(RunEnding::Answered, "b", None),
         ]);
         assert_eq!(unpriced.cost_microusd, None);
+    }
+
+    #[test]
+    fn a_request_nobody_knows_the_tokens_of_leaves_the_sum_a_least() {
+        let halfway = Run {
+            unreported: true,
+            ..Run::new(2, RunEnding::Stopped)
+        };
+        // This one never asked a model anything.
+        let never = Run::new(3, RunEnding::Stopped);
+        let known = run(RunEnding::Answered, "a", Some(4));
+
+        let sum = tally(vec![known, halfway.clone(), never]);
+        assert_eq!((sum.cost_microusd, sum.unreported), (Some(4), 1));
+
+        // Without a price anywhere there is no cost to speak of.
+        assert_eq!(tally(vec![halfway]).cost_microusd, None);
     }
 }

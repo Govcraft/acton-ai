@@ -1189,3 +1189,71 @@ async fn nothing_is_compared_with_a_turn_that_cannot_run_as_it_was() {
         assert_eq!(planned.result.expect_err("no plan").kind, why);
     }
 }
+
+/// A model that thinks until its token limit and never answers. It is asked
+/// twice more before a run gives up.
+#[derive(Debug)]
+struct OnlyThinks;
+
+#[async_trait]
+impl LLMClient for OnlyThinks {
+    async fn send_request(&self, _: ClientRequest<'_>) -> Result<LLMClientResponse, LLMError> {
+        let usage = Usage {
+            input_tokens: 1_000,
+            output_tokens: 100,
+            ..Usage::default()
+        };
+        Ok(LLMClientResponse::new("", StopReason::MaxTokens).with_usage(usage))
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "small"
+    }
+}
+
+/// A run that did not finish was paid for like any other, so its tokens and
+/// its cost are in the sum, and on the chat's books.
+#[tokio::test]
+async fn what_runs_without_an_answer_used_is_in_the_sum_and_on_the_books() {
+    let adds = |builder: ActonAIBuilder| {
+        let config = ProviderConfig::custom("small").with_base_url(HERE);
+        builder
+            .provider_client("small", config, Arc::new(OnlyThinks))
+            .default_provider("small")
+    };
+    let ai = adds(ActonAI::builder().app_name("runs-again-unanswered"))
+        .pricing("small", ModelPricing::from_dollars_per_mtok(3.0, 15.0))
+        .launch()
+        .await
+        .expect("it launches");
+    let dir = tempfile::tempdir().expect("a folder");
+    let how = RunsConfig::new(dir.path().join("again"), unsandboxed()).building(adds);
+    let runs = RunsAgain::start(&ai, how).await;
+    let set = SentWith::new("small", half(), 10).with_system("Be kind.");
+    let (id, record) = sent_with("Be brief.", json!({}));
+    let ask = PlanRuns::new(ConversationId::new(), id, record, dir.path(), 2)
+        .checking(contains("ten"))
+        .compared_with(set.clone());
+    let plan = runs.ask(ask).await.expect("it is answered").result;
+    let plan = plan.expect("the runs can be made");
+
+    let (screen, mut heard) = front_end(&ai).await;
+    let start = StartRuns::new(plan.batch, &screen).agreeing_to(plan.needs_yes);
+    let started = runs.ask(start.set_as(set)).await.expect("answered");
+    assert_eq!(started.result, Ok(()));
+    let (_, over) = all_of(&mut heard).await;
+
+    for set in [RunSet::Recorded, RunSet::Now] {
+        let sum = over.tally_in(set);
+        assert_eq!((sum.answered, sum.broke), (0, 2), "{:?}", over.runs);
+        assert_eq!(
+            (sum.usage.input_tokens, sum.usage.output_tokens),
+            (6_000, 600)
+        );
+        assert_eq!((sum.cost_microusd, sum.unreported), (Some(27_000), 0));
+    }
+    assert_eq!(over.tally().cost_microusd, Some(54_000));
+    let books = ai.usage().await.expect("the books");
+    assert_eq!(books.requests, 12);
+    assert_eq!(books.cost.map(|cost| cost.total_microusd), Some(54_000));
+}
