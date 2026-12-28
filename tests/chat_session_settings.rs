@@ -510,6 +510,42 @@ async fn a_chat_adds_the_model_it_was_on_again_and_goes_on_with_it() {
     assert_eq!(settings.not_added, None);
 }
 
+/// `huge` became what `other` answers with, so there is nothing to add.
+#[tokio::test]
+async fn a_chat_finds_its_model_when_that_became_its_providers_own() {
+    let rounds = ["Hello.", "Large.", "Still."].map(Round::text);
+    let server = MockServer::start(rounds.to_vec()).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    on_a_model_nobody_saved(&server, &folder).await;
+
+    let config = two(&server, &server).replace("\"large\"", "\"huge\"");
+    assert_ne!(config, two(&server, &server));
+    let app = App::new(&config, &folder).await;
+    let session = app.open().await;
+    assert_eq!(
+        session.view().settings.provider,
+        OpensOn::Chosen("other".to_string())
+    );
+    say(&session, "hello").await;
+    let by = answered(&session, 4).await.answered_by;
+    let by = by.expect("it says so");
+    assert_eq!((by.provider.as_str(), by.model.as_str()), ("other", "huge"));
+
+    // What is chosen in the chat is for that provider.
+    let high = ConversationChoice::Effort(Some(ReasoningEffort::High));
+    assert_eq!(choose(&session, high).await, ChoiceMade::Kept);
+    let list = session.view().settings.list;
+    let list = list.expect("the configuration has answered");
+    let effort = list.get("providers.other.reasoning_effort");
+    assert_eq!(effort.expect("it is listed").shown, "high");
+    say(&session, "and now?").await;
+    answered(&session, 6).await;
+    assert!(last_request(&server).contains("high"));
+    // A later change of `other` does not move the chat: it asks for `huge`.
+    let own = session.view().settings.own;
+    assert_eq!(own.provider(), Some("other/huge"));
+}
+
 /// Under a cap in dollars a model without a price is refused.
 #[tokio::test]
 async fn a_model_that_cannot_be_added_again_is_gone_and_the_chat_says_why() {
