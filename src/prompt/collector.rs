@@ -10,6 +10,7 @@ use crate::messages::{
 use crate::providers::ProviderFacts;
 use crate::record::{BrokenOff, RunRecorder};
 use crate::stream::StreamContext;
+use crate::tell;
 use crate::types::{CorrelationId, TurnId};
 use acton_reactive::prelude::*;
 use std::collections::HashMap;
@@ -243,16 +244,8 @@ impl<'a> PendingRound<'a> {
 impl Drop for PendingRound<'_> {
     fn drop(&mut self) {
         if let Some(id) = self.id.take() {
-            // Drop can run on a thread outside Tokio. Acton's synchronous
-            // reply schedules delivery to the envelope's return address.
-            let _ = self
-                .collector
-                .create_envelope(None)
-                .reply(CancelRound(id.clone()));
-            let _ = self
-                .provider
-                .create_envelope(None)
-                .reply(CancelRequest { correlation_id: id });
+            tell::soon_while_running(self.collector, CancelRound(id.clone()));
+            tell::soon_while_running(self.provider, CancelRequest { correlation_id: id });
         }
     }
 }
