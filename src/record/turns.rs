@@ -434,7 +434,8 @@ pub struct Recorded {
 /// [`RecordKept`], at once when it already is.
 ///
 /// Only the conversation's last record is remembered. Ask about an older
-/// one with [`ReadRecord`].
+/// one with [`ReadRecord`]. It is still known once the conversation was let
+/// go of: a front end can ask while it closes the chat.
 #[acton_message]
 #[non_exhaustive]
 pub struct WhenKept {
@@ -832,6 +833,9 @@ struct Keeping {
     /// What removes the oldest records, when there is a limit.
     shelf: Option<ActorHandle>,
     kept: HashMap<ConversationId, Kept>,
+    /// How the last write went of each conversation that was let go of, for
+    /// whoever asks late.
+    last_of_gone: HashMap<ConversationId, RecordKept>,
 }
 
 /// The conversation's folder is marked and its last setup is read.
@@ -1201,6 +1205,7 @@ impl Keeping {
                 leaving: Vec::new(),
                 deleted: false,
             });
+        self.last_of_gone.remove(&conversation);
         let on_disk = kept.about.on_disk;
         kept.about = KeepConversation {
             on_disk,
@@ -1346,7 +1351,10 @@ impl Keeping {
         let WhenKept { conversation, turn } = about;
         let refused = |kind| RecordKept::not(conversation.clone(), turn.clone(), kind);
         let Some(kept) = self.kept.get_mut(conversation) else {
-            return Some(refused(RecordsErrorKind::ConversationNotKept));
+            let last = self.last_of_gone.get(conversation);
+            let last = last.filter(|last| last.turn == *turn).cloned();
+            let not_kept = || refused(RecordsErrorKind::ConversationNotKept);
+            return Some(last.unwrap_or_else(not_kept));
         };
         if let Some(turn) = kept.turns.get_mut(turn) {
             turn.waiting.push(asked.clone());
@@ -1382,6 +1390,7 @@ impl Keeping {
             kept.deleted = true;
             return self.leave_if_ready(conversation);
         }
+        self.last_of_gone.remove(conversation);
         Some(Left {
             conversation: conversation.clone(),
             folder: self.folder_of(conversation),
@@ -1408,6 +1417,9 @@ impl Keeping {
                     .any(|turn| matches!(turn.stage, Stage::Ending))
         })?;
         let kept = self.kept.remove(conversation)?;
+        if let Some(last) = kept.last_kept.filter(|_| !kept.deleted) {
+            self.last_of_gone.insert(conversation.clone(), last);
+        }
         Some(Left {
             conversation: conversation.clone(),
             folder: kept.folder,

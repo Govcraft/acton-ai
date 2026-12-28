@@ -26,6 +26,10 @@ pub(super) fn between(asked: EventTime, ended: EventTime) -> Duration {
         .unwrap_or_default()
 }
 
+fn millis(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// The receipt of an answer that used this much, before anybody was asked
 /// where the caps stand.
 pub(super) fn receipt(
@@ -35,7 +39,7 @@ pub(super) fn receipt(
     elapsed: Duration,
 ) -> Receipt {
     Receipt {
-        elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        elapsed_ms: millis(elapsed),
         input_tokens: sent(usage),
         cached_tokens: usage.cache_read_tokens,
         output_tokens: usage.output_tokens,
@@ -101,6 +105,21 @@ pub(super) fn from_the_record(ai: &ActonAI, receipt: Receipt, requests: &[RoundR
             _ => Paid::NotByTheToken,
         }
     })
+}
+
+/// The receipt of a turn that failed or was stopped, from its record. `None`
+/// when no provider reported tokens for it.
+pub(super) fn of_a_broken_turn(
+    ai: &ActonAI,
+    elapsed: Duration,
+    requests: &[RoundRecord],
+) -> Option<Receipt> {
+    let receipt = Receipt {
+        elapsed_ms: millis(elapsed),
+        ..Receipt::default()
+    };
+    let receipt = from_the_record(ai, receipt, requests);
+    (receipt.input_tokens > 0 || receipt.output_tokens > 0).then_some(receipt)
 }
 
 fn figures(receipt: Receipt, requests: &[RoundRecord], paid: impl Fn(&str) -> Paid) -> Receipt {
@@ -185,7 +204,7 @@ fn cost_of(requests: &[&RoundRecord], paid: impl Fn(&str) -> Paid) -> Cost {
     if counted.is_empty() || any(Paid::NotByTheToken) {
         return Cost::NotShown;
     }
-    if counted.iter().any(|request| request.usage.is_empty()) {
+    if counted.iter().any(|request| request.is_unreported()) {
         return Cost::NotReported;
     }
     // One whose provider got its price only afterwards has no cost.

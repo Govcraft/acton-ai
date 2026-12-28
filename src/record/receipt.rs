@@ -48,9 +48,15 @@ pub struct TurnReceipt {
     /// The tokens of all requests together.
     pub usage: Usage,
     /// What the turn cost in millionths of a dollar. `None` when a provider
-    /// that answered has no price, so a cost is never shown as less than it
-    /// was.
+    /// that answered has no price or a request reported no tokens, so a cost
+    /// is never shown as less than it was.
     pub cost_microusd: Option<u64>,
+    /// What the requests cost whose cost is known, in millionths of a dollar.
+    /// The turn cost at least this. `None` when that is known of none.
+    pub at_least_microusd: Option<u64>,
+    /// How many requests reported no tokens, though they did not fail. One
+    /// that was stopped before its answer was complete is among them.
+    pub unreported: usize,
     /// The setup of each provider the turn asked: the one first asked, then
     /// any that took over.
     pub setups: Vec<Setup>,
@@ -241,6 +247,9 @@ impl TurnReceipt {
                 answered_by.push(pair);
             }
         }
+        let rounds = record.rounds.iter();
+        let known = rounds.clone().filter_map(|round| round.cost);
+        let known = known.map(|cost| cost.total_microusd);
         Self {
             turn: turn.clone(),
             requests: record.rounds.len(),
@@ -249,6 +258,8 @@ impl TurnReceipt {
             calls: record.tool_calls.iter().map(DecidedCall::of).collect(),
             usage: record.usage,
             cost_microusd: record.cost.map(|cost| cost.total_microusd),
+            at_least_microusd: known.reduce(u64::saturating_add),
+            unreported: rounds.filter(|round| round.is_unreported()).count(),
             setups: Setup::of_record(record),
             sources: crate::tools::sources_recorded(&record.tool_calls),
         }
@@ -264,6 +275,8 @@ impl TurnReceipt {
             calls: Vec::new(),
             usage: Usage::default(),
             cost_microusd: None,
+            at_least_microusd: None,
+            unreported: 0,
             setups: Vec::new(),
             sources: Vec::new(),
         }

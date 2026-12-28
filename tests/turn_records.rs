@@ -588,6 +588,11 @@ async fn a_turns_setup_is_held_against_the_turn_before() {
         .ask(LetGo::new(chat.id().clone()))
         .await
         .expect("answered");
+    // Whoever asks late still hears how the last write went, and of no other.
+    assert!(kept(&records, &chat, &last).await.result.is_ok());
+    let older = kept(&records, &chat, &first.receipt.turn).await.result;
+    let refused = older.expect_err("only the last is remembered").kind;
+    assert_eq!(refused, RecordsErrorKind::ConversationNotKept);
     let again = TurnRecords::start(&ai, config).await;
     let about = KeepConversation::new(chat.id().clone(), "work");
     let kept = again.ask(about).await.expect("answered");

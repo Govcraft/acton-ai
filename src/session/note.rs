@@ -299,7 +299,7 @@ impl AnsweredBy {
     }
 }
 
-/// What a turn that ran to its end took. The tokens and the cost are those of
+/// What a turn took. The tokens and the cost are those of
 /// the whole turn, with the agents that worked for it, unless
 /// [`agents`](Self::agents) says that they may not be.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -526,9 +526,12 @@ pub struct Note {
     /// What answered, and where the turn was sent for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<AnsweredBy>,
-    /// What the turn took, when it ran to its end.
+    /// What the turn took, as far as that is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<Receipt>,
+    /// How long the turn took, for one without a receipt to say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
     /// The tools the answer called, in the order it called them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<Tool>,
@@ -1183,6 +1186,7 @@ mod tests {
                 model: "gemma3:27b".to_owned(),
                 place: Sent::Here,
             }),
+            elapsed_ms: None,
             receipt: Some(Receipt {
                 elapsed_ms: 4_210,
                 input_tokens: 1_200,

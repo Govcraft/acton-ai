@@ -719,12 +719,12 @@ impl Recording {
                 cost = Some(cost.map_or(round_cost, |total| total + round_cost));
             }
         }
-        // A total that leaves out an unpriced request would understate the
-        // spend while looking exact.
-        let unpriced = self
-            .rounds
-            .iter()
-            .any(|round| round.cost.is_none() && !round.usage.is_empty());
+        // A total that leaves out a request with no price, or one whose
+        // tokens nobody knows, would understate the spend while looking
+        // exact.
+        let is_partial = self.rounds.iter().any(|round| {
+            round.is_unreported() || (round.cost.is_none() && !round.usage.is_empty())
+        });
 
         // The conversation is the caller's own. What an agent was delegated
         // is in the rounds, and reads there as its own conversation.
@@ -753,7 +753,7 @@ impl Recording {
             duration_ms: millis(self.started.elapsed()),
             meta: serde_json::Value::Null,
             usage,
-            cost: if unpriced { None } else { cost },
+            cost: if is_partial { None } else { cost },
             tools: self.tools.clone(),
             sampling: self.sampling.clone(),
             messages,
@@ -816,8 +816,9 @@ pub struct RunRecord {
     pub meta: serde_json::Value,
     /// Tokens across every round.
     pub usage: Usage,
-    /// What the run cost. Absent unless every round that used tokens could
-    /// be priced; never a partial sum.
+    /// What the run cost. Absent unless every round said what it used and
+    /// could be priced; never a partial sum. A round that failed and reported
+    /// no tokens is passed over.
     pub cost: Option<CostBreakdown>,
     /// Every tool the model was offered, with the schema it was shown.
     pub tools: Vec<ToolDefinition>,
@@ -971,6 +972,13 @@ impl RoundRecord {
     /// Whether the request has not ended, as far as the record knows.
     pub(crate) const fn is_open(&self) -> bool {
         self.stop_reason.is_none()
+    }
+
+    /// Whether the request may have used tokens that nobody knows of: the
+    /// provider reported none, and the request did not fail. One that was
+    /// stopped before its answer was complete is such a request.
+    pub(crate) fn is_unreported(&self) -> bool {
+        self.error.is_none() && self.usage.is_empty()
     }
 }
 
@@ -1448,6 +1456,42 @@ mod tests {
         assert_eq!(mixed.rounds[1].cost, None);
         assert_eq!(mixed.cost, None);
         assert_eq!(mixed.usage.input_tokens, 1_000_010);
+    }
+
+    #[test]
+    fn a_request_that_reported_no_tokens_leaves_the_cost_open() {
+        let mut recording = Recording::default();
+        recording
+            .pricing
+            .insert("p", ModelPricing::from_dollars_per_mtok(1.0, 2.0));
+        let messages = [Message::user("u")];
+        let one = recording.ask("p", &messages);
+        recording.answer(&one, "a", tokens(1_000_000, 500_000));
+
+        // One that failed and reported nothing is passed over.
+        let failed = recording.ask("p", &messages);
+        recording.round_finished(&RoundFinished {
+            correlation_id: failed,
+            elapsed: Duration::from_millis(1),
+            served_by: None,
+            configured_model: String::new(),
+            end: RoundEnd::Failed {
+                error: "connection reset".to_string(),
+            },
+        });
+        let whole = recording.snapshot();
+        assert_eq!(whole.cost.expect("known").total_microusd, 2_000_000);
+
+        let two = recording.ask("p", &messages);
+        let under_way = recording.snapshot();
+        assert_eq!(under_way.cost, None, "nobody knows what it uses");
+        recording.answer(&two, "b", Usage::default());
+        let record = recording.snapshot();
+        assert_eq!(record.cost, None);
+        let receipt = TurnReceipt::of(&crate::types::TurnId::new(), &record);
+        assert_eq!(receipt.cost_microusd, None);
+        assert_eq!(receipt.at_least_microusd, Some(2_000_000));
+        assert_eq!((receipt.unreported, receipt.requests), (1, 3));
     }
 
     #[test]
