@@ -802,3 +802,32 @@ async fn a_case_with_earlier_tool_calls_is_sent_them_and_the_job_need_not_have_t
     let offered = request["tools"].as_array().expect("the job's own tool");
     assert_eq!(offered.len(), 1, "{offered:?}");
 }
+
+/// The checks judge the answer as it is, and the report says why it may
+/// have missed them.
+#[tokio::test]
+async fn an_answer_that_was_cut_off_is_checked_and_counted() {
+    let server = MockServer::start(vec![
+        Round::text("Your refund").with_finish_reason("length"),
+        Round::text("Your plan is cancelled."),
+    ])
+    .await;
+    let dir = project(&server, &refund_and_cancel());
+    let args = [
+        "eval",
+        "support",
+        "--dataset",
+        "cases.jsonl",
+        "--out",
+        "run",
+    ];
+    let output = acton(dir.path(), &args).await;
+
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(output.status.code(), Some(8), "{output:?}");
+    assert!(said.contains("1 trial's answer is not complete"), "{said}");
+    let results = read_json(&dir.path().join("run/results.json"));
+    assert_eq!(results["summary"]["cut_off"], 1);
+    assert_eq!(results["cases"][0]["trials"][0]["cut_off"], true);
+    assert_eq!(results["cases"][1]["trials"][0].get("cut_off"), None);
+}

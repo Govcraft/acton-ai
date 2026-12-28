@@ -97,6 +97,39 @@ async fn a_turn_is_printed_in_order_and_its_call_is_asked_about() {
     assert_eq!(made.expect("it was written"), "made");
 }
 
+/// At both prompts, and only under the answer that was cut off.
+#[tokio::test]
+async fn an_answer_that_was_cut_off_says_so_under_it() {
+    for screen in ["classic", "pinned"] {
+        let server = MockServer::start(vec![
+            Round::text("Half a").with_finish_reason("length"),
+            Round::text("All of it."),
+        ])
+        .await;
+        let dir = project(&server);
+        let mut command = chat(dir.path());
+        command.env("ACTON_AI_CHAT_UI", screen);
+        let drawn = if screen == "classic" {
+            let steps: &[(&[&str], Then)] = &[
+                (&[PROMPT], Then::Enter("go")),
+                (&["is not complete", PROMPT], Then::Enter("again")),
+                (&["All of it.", PROMPT], LEAVE),
+            ];
+            at_a_prompt(command, steps).await
+        } else {
+            let steps: &[(&[&str], Then)] = &[
+                (&["Message the model"], Then::Enter("go")),
+                (&["is not complete", "recorded"], Then::Enter("again")),
+                (&["All of it.", "recorded"], LEAVE),
+            ];
+            on_a_terminal(command, steps).await
+        };
+        let shown = words(&drawn);
+        in_order(&shown, &["Half a", "token limit", "All of it."]);
+        assert_eq!(shown.matches("token limit").count(), 1, "{shown}");
+    }
+}
+
 #[tokio::test]
 async fn ctrl_c_stops_the_turn_and_retry_takes_it_up_after_the_chat_was_left() {
     let server = MockServer::start(vec![

@@ -17,11 +17,12 @@ use super::super::agents_md::{AgentsDesk, FileQuestion};
 use super::super::receipt::{Plans, Receipt, Spends};
 use super::super::screen::{Latest, Over};
 use super::super::skills::Skills;
-use super::super::text::Line;
+use super::super::text::{Line, Tone};
 use super::super::{pictures, sources};
 use super::{failure_lines, word_about, Say, Seen};
 use crate::agreements::FileShown;
 use crate::cli::chat_records::ChatRecords;
+use crate::cli::output::CUT_OFF_IN_CHAT;
 use crate::cli::setup;
 use crate::facade::ActonAI;
 use crate::memory::{claims_a_change_it_did_not_make, MEMORY_UNCHANGED_NOTE};
@@ -29,6 +30,7 @@ use crate::record::{Recorded, TurnReceipt};
 use crate::session::row::RowId;
 use crate::session::sessions::Session;
 use crate::session::view::{EndedTurn, Step, View, Without};
+use crate::stream::CollectedResponse;
 use crate::types::TurnId;
 
 /// Whom to ask. The loop answers the chat's commands from the same.
@@ -171,6 +173,9 @@ impl Sources {
             .into_iter()
             .map(|said| Line::dim(format!("  {said}")))
             .collect();
+        if answered.is_some_and(CollectedResponse::is_truncated) {
+            notes.push(Line::of(Tone::Busy, format!("  {CUT_OFF_IN_CHAT}")));
+        }
         // What the turn did is known from its calls, whatever its answer
         // says of them.
         if self.memory && answered.is_some_and(claims_a_change_it_did_not_make) {
