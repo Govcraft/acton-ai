@@ -80,13 +80,13 @@ pub(super) struct Started {
 impl Started {
     /// Stops the job's runtime once its last run is over.
     pub(super) async fn stop(self) -> Result<(), CliError> {
-        stop(self.job).await
+        stop(&self.job).await
     }
 }
 
 /// Stops `job` once its last run is over.
-pub(super) async fn stop(job: Job) -> Result<(), CliError> {
-    Ok(job.shutdown(LONGEST_COUNT).await.stopped?)
+pub(super) async fn stop(job: &Job) -> Result<(), CliError> {
+    Ok(job.stop(LONGEST_COUNT).await.stopped?)
 }
 
 /// Reads the configuration and starts the job the flags describe.

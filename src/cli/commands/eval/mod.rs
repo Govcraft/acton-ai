@@ -216,7 +216,7 @@ pub async fn execute<'a>(
              one from its params",
             args.name
         ));
-        let _ = job::stop(job).await;
+        let _ = job::stop(&job).await;
         return Err(problem);
     }
 
@@ -259,9 +259,9 @@ pub async fn execute<'a>(
     )
     .await;
     let duration_ms = u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
-    // The trials are over either way, so the runtime comes down before
-    // anything is reported.
-    let stopped = engine.clone().shutdown().await.map_err(CliError::from);
+    // The trials are over either way, so the job comes down before anything
+    // is reported.
+    let stopped = job::stop(&work.job).await;
     let scored = scored
         .map_err(|error| CliError::request(format!("the evaluation did not finish: {error}")))?;
 

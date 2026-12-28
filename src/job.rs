@@ -327,6 +327,12 @@ impl Job {
     /// a job [beside](Self::start_beside) an engine the usage is the
     /// engine's.
     pub async fn shutdown(self, limit: Duration) -> FinalUsage {
+        self.stop(limit).await
+    }
+
+    /// What [`shutdown`](Self::shutdown) does, for a command that lends the
+    /// job to several tasks and so cannot give it up.
+    pub(crate) async fn stop(&self, limit: Duration) -> FinalUsage {
         let until = Instant::now() + limit;
         if let Some(runs) = self.handle() {
             if let Err(error) = runs.ask_with_timeout(EndRuns, limit).await {
