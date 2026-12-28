@@ -27,6 +27,7 @@ use crate::case::{Case, Observed, Said};
 use crate::config::scrub::scrub_extra_body;
 use crate::error::{ActonAIError, FailureClass};
 use crate::job::{Job, JobAnswer, JobEnding, JobInput};
+use crate::llm::SamplingParams;
 use crate::record::RunRecord;
 use crate::secrets::Secrets;
 use crate::stream::CollectedResponse;
@@ -109,6 +110,19 @@ pub(super) fn input_of(case: &Case) -> JobInput {
     input.said_before(case.history.iter().map(Said::to_message))
 }
 
+/// `sampling` as results hold it: with any credentials in the provider's own
+/// request fields taken out.
+pub(super) fn sampling_asked_for(sampling: &SamplingParams) -> serde_json::Value {
+    if sampling.is_empty() {
+        return serde_json::Value::Null;
+    }
+    let sampling = SamplingParams {
+        extra_body: scrub_extra_body(&sampling.extra_body),
+        ..sampling.clone()
+    };
+    serde_json::to_value(sampling).unwrap_or_default()
+}
+
 impl Plan {
     /// How many trials there are to run.
     pub(super) const fn planned(&self) -> usize {
@@ -120,15 +134,9 @@ impl Plan {
         self.cases.iter().map(|case| case.id.clone()).collect()
     }
 
-    /// The sampling settings the job was started with, with any credentials
-    /// in the provider's own request fields taken out.
+    /// The sampling settings the job was started with, as results hold them.
     pub(super) fn sampling_asked_for(&self) -> serde_json::Value {
-        let mut sampling = self.job.facts().sampling;
-        if sampling.is_empty() {
-            return serde_json::Value::Null;
-        }
-        sampling.extra_body = scrub_extra_body(&sampling.extra_body);
-        serde_json::to_value(sampling).unwrap_or_default()
+        sampling_asked_for(&self.job.facts().sampling)
     }
 
     /// Where a trial's record goes, relative to the results. Numbered by the

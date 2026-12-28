@@ -19,12 +19,12 @@ use std::time::Duration;
 
 use acton_ai::accounting::Budget;
 use acton_ai::eval::{
-    Candidate, CandidateOver, CandidateStarted, CandidateState, DatasetFile, EvalResults,
-    EvalSetup, Grader, Lineup, LineupErrorKind, LineupNotice, LineupOver, LineupResults,
-    LineupSetup, ReadLineup, StartLineup, StopLineup, TrialFinished, TrialStarted, WhyInTurn,
-    WhyNotFinished,
+    Candidate, CandidateOver, CandidateStarted, CandidateState, DatasetFile, EvalFolder,
+    EvalResults, EvalSetup, Evaluation, Grader, Lineup, LineupErrorKind, LineupNotice, LineupOver,
+    LineupResults, LineupSetup, ReadLineup, StartLineup, StopLineup, TrialFinished, TrialStarted,
+    WhyInTurn, WhyNotFinished,
 };
-use acton_ai::job::JobSetup;
+use acton_ai::job::{JobOverrides, JobSetup};
 use acton_ai::llm::SamplingParams;
 use acton_ai::prelude::*;
 use mock_llm::{MockServer, Round};
@@ -788,4 +788,59 @@ async fn a_line_up_beside_an_engine_is_on_its_books() {
     let usage = engine.usage().await.expect("the books");
     assert_eq!(usage.requests, 4);
     engine.shutdown().await.expect("the engine stops");
+}
+
+#[tokio::test]
+async fn the_last_results_of_a_model_are_found_alone_and_in_a_line_up() {
+    let server = MockServer::start_looping(vec![Round::text("yes")]).await;
+    let place = Place::new(&[&server, &server], "");
+    let all = place.home.path().join("all");
+    // A field with a key is not in the results as it was sent.
+    let extra = json!({ "api_key": "sk-not-a-real-key-0123456789", "tier": "slow" });
+    let warm = SamplingParams {
+        temperature: Some(0.7),
+        extra_body: serde_json::from_value(extra).expect("request fields"),
+        ..SamplingParams::default()
+    };
+    let cool = SamplingParams {
+        temperature: Some(0.1),
+        ..warm.clone()
+    };
+
+    let eval = place.eval(2).out(all.join("z-alone"));
+    let over = JobOverrides::default().sampling(warm.clone());
+    let job = place.job().overriding(over);
+    let alone = Evaluation::prepare(job, eval).await.expect("it is ready");
+    alone.run().await.expect("it runs");
+    let asked_alone = alone.facts();
+    alone.shutdown(LIMIT).await.usage.stopped.expect("it stops");
+
+    let eval = place.eval(2).out(all.join("a-line-up"));
+    let candidates = LineupSetup::new(eval)
+        .candidate(Candidate::new("cool").provider("a").sampling(cool))
+        .candidate(Candidate::new("b").provider("b").sampling(warm));
+    let lineup = Lineup::prepare(place.job(), candidates)
+        .await
+        .expect("it is ready");
+    lineup.run().await.expect("it runs");
+    let asked: Vec<_> = lineup.candidates().into_iter().map(|it| it.job).collect();
+    end(lineup).await;
+
+    let found = |asked, cases: [&str; 1]| {
+        let earlier = EvalFolder::at(&all).last_of(asked, cases)?;
+        let file = earlier.file.strip_prefix(&all).expect("it is in there");
+        Some(file.to_path_buf())
+    };
+    let file = |of: &str| Some(PathBuf::from(of).join("results.json"));
+    assert_eq!(found(&asked_alone, ["case-0"]), file("z-alone"));
+    assert_eq!(found(&asked[0], ["case-1"]), file("a-line-up/cool"));
+    assert_eq!(found(&asked[1], ["case-1"]), file("a-line-up/b"));
+    assert_eq!(found(&asked[1], ["another"]), None, "they share no case");
+
+    // Whichever model it asked, but not one of several.
+    let last = EvalFolder::at(&all).last("ask", ["case-0"]);
+    assert_eq!(
+        last.map(|last| last.file),
+        Some(all.join("z-alone/results.json"))
+    );
 }

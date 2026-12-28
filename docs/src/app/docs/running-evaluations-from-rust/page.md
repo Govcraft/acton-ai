@@ -151,6 +151,26 @@ for pair in lineup.pairs.iter().filter(|pair| pair.is_shown()) {
 
 The type serializes as `lineup.json`, which `LineupResults::read` opens. It holds no answers. With some thousand cases a pair can take about a second to compute, so an actor calls `of` through `spawn_blocking`.
 
+## Find the earlier results
+
+`EvalFolder` looks through a folder in which each evaluation and each line-up has a folder of its own, whatever those are called. It finds the newest results that the next evaluation can be compared with.
+
+```rust
+use acton_ai::eval::EvalFolder;
+
+let ids: Vec<&str> = dataset.dataset.cases.iter().map(|case| case.id.as_str()).collect();
+let folder = EvalFolder::at("evaluations");
+
+if let Some(last) = folder.last("triage", ids.iter().copied()) {
+    setup = setup.baseline(last.baseline().clone());
+}
+```
+
+- `last(job, cases)` finds the newest results of the job, whichever model it asked. Those of a line-up are left out.
+- `last_of(&evaluation.facts(), cases)` finds the newest of the same provider, model and sampling settings, from an evaluation or a line-up. They say what this model scored and cost last time.
+
+Both skip results with only a part of their trials, results that ended at a spending cap, results that share no case with yours and files that no evaluation wrote. Newest means begun last. Both read files, so an actor calls them through `spawn_blocking`.
+
 ## Show an evaluation as it goes
 
 An actor sends `StartEvaluation` to `evaluation.handle()` and is told at once whether it began. It then hears each trial, and one `EvaluationOver` at the end.
