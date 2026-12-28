@@ -7,11 +7,14 @@
 //!
 //! All of that is [`crate::eval`], which any program can do as well. The
 //! command's own parts are its flags, its files, what a person sees while the
-//! trials run ([`progress`]) and the [`report`] at the end.
+//! trials run ([`progress`]) and the [`report`] at the end. With several
+//! `--model`s ([`models`]) it runs a line-up instead ([`several`]).
 
 pub mod case;
+mod models;
 mod progress;
 mod report;
+mod several;
 
 pub(crate) use report::doubted;
 
@@ -39,6 +42,14 @@ pub struct EvalArgs {
     /// has to meet.
     #[arg(long, value_name = "FILE")]
     pub dataset: PathBuf,
+
+    /// A model to compare with others over the same cases. Give it once for
+    /// each: a provider of the config or the model it asks, and after it
+    /// `effort`, `temperature` or `max_tokens` of its own, such as
+    /// `luna,effort=high`. Without a bar the command then exits with 0
+    /// whatever the models passed.
+    #[arg(long = "model", value_name = "NAME[,SETTING=VALUE]")]
+    pub models: Vec<String>,
 
     /// How many times each case runs. More trials tell a case that fails
     /// now and then from one that always does.
@@ -154,6 +165,18 @@ pub async fn execute<'a>(
 ) -> Result<(), CliError> {
     // Everything that can be wrong before a model is called is found
     // first: a trial costs money and a typo should not.
+    if let (Some(provider), Some(_)) = (provider_override, args.models.first()) {
+        return Err(CliError::request(format!(
+            "--provider and --model can't be given together: add --model {provider} to compare \
+             that one too"
+        )));
+    }
+    if let [only] = args.models.as_slice() {
+        return Err(CliError::request(format!(
+            "--model compares models, so give it at least twice. To evaluate '{only}' alone, use \
+             --provider"
+        )));
+    }
     let setup = set_up(args)?;
     let ended = stopping::runs_are_ended();
     let flags = JobFlags {
@@ -170,6 +193,13 @@ pub async fn execute<'a>(
         at_once: args.concurrency,
     };
     let described = job::set_up(&flags, config_path.into(), trust)?;
+    if !args.models.is_empty() {
+        let models = args.models.iter();
+        let candidates: Result<Vec<_>, _> = models
+            .map(|text| models::candidate(text, &described.providers))
+            .collect();
+        return several::execute(args, output, described, setup, candidates?, &ended).await;
+    }
     let preparing = Evaluation::prepare(described.setup, setup);
     // Nothing has been asked of a model yet, so there is nothing to keep.
     let evaluation = stopping::unless(&ended, preparing)

@@ -45,14 +45,14 @@ pub struct SamplingArgs {
     pub reasoning_effort: Option<ReasoningEffort>,
 }
 
-fn finite_number(raw: &str) -> Result<f64, &'static str> {
+pub(super) fn finite_number(raw: &str) -> Result<f64, &'static str> {
     raw.parse::<f64>()
         .ok()
         .filter(|value| value.is_finite())
         .ok_or("expected a finite number")
 }
 
-fn parse_effort(raw: &str) -> Result<ReasoningEffort, Error> {
+pub(super) fn parse_effort(raw: &str) -> Result<ReasoningEffort, Error> {
     ReasoningEffort::deserialize(StrDeserializer::new(raw))
 }
 

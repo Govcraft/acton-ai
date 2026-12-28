@@ -14,6 +14,7 @@ use crate::cli::trust::TrustArgs;
 use crate::cli::ConfigSource;
 use crate::job::{Job, JobError, JobErrorKind, JobFacts, JobOverrides, JobSetup};
 use crate::memory::FactStoreConfig;
+use crate::providers::ProviderInfo;
 
 /// How long the end of a command waits for the last request to be counted.
 pub(super) const LONGEST_COUNT: Duration = Duration::from_secs(10);
@@ -75,6 +76,8 @@ pub(super) struct Described {
     pub(super) db_path: String,
     /// Where the configuration has records written.
     pub(super) record: Option<PathBuf>,
+    /// The providers the configuration has.
+    pub(super) providers: Vec<ProviderInfo>,
     /// Why no provider was found, when the configuration has none.
     pub(super) no_provider: Option<CliError>,
 }
@@ -121,6 +124,7 @@ pub(super) fn set_up(
         .then(crate::cli::chatgpt_app)
         .transpose()?;
 
+    let providers = config.provider_infos();
     let workspace = trust.workspace.as_deref().unwrap_or(Path::new("."));
     let mut setup = JobSetup::new(config, flags.name, workspace)
         .overriding(flags.overrides())
@@ -153,6 +157,7 @@ pub(super) fn set_up(
         setup,
         db_path,
         record,
+        providers,
         no_provider,
     })
 }
@@ -168,6 +173,7 @@ pub(super) async fn start(
         db_path,
         record,
         no_provider,
+        ..
     } = set_up(flags, source, trust)?;
     let job = Job::start(setup)
         .await
