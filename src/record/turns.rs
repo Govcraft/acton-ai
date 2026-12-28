@@ -23,6 +23,7 @@ use crate::record::meta::{
 use crate::record::shelf::{self, OpenMark, Tidied};
 use crate::record::writer::{write_whole, Files, LiveSecrets, Recording, Taken};
 use crate::record::{receipt, remover, setup, RunRecord, RunRecorder, Setup, TurnReceipt};
+use crate::tell;
 use crate::types::{ConversationId, TurnId};
 
 /// How long the last write of a record may take before it is given up on.
@@ -979,7 +980,7 @@ impl TurnRecords {
             Reply::pending(async move {
                 for who in let_go {
                     let conversation = answer.conversation.clone();
-                    who.send(LetGone { conversation }).await;
+                    tell::the_asker(&who, LetGone { conversation }).await;
                 }
                 opened.asked.send(answer).await;
             })
@@ -1186,10 +1187,8 @@ impl Left {
             let _ = off_thread(move || shelf::leave(&folder, &mark)).await;
         }
         for who in asked {
-            who.send(LetGone {
-                conversation: conversation.clone(),
-            })
-            .await;
+            let conversation = conversation.clone();
+            tell::the_asker(&who, LetGone { conversation }).await;
         }
     }
 }

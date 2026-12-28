@@ -32,6 +32,7 @@ use crate::memory::persistence::{
 };
 use crate::memory::session_claims::{Locked, NamedSlot, SessionClaim, SessionClaims, SessionLocks};
 use crate::messages::Message;
+use crate::tell;
 use crate::types::{AgentId, CheckpointId, ConversationId, MemoryId, MessageId};
 use acton_reactive::prelude::*;
 use libsql::{Connection, Database};
@@ -1888,7 +1889,7 @@ fn configure_session_claim_handlers(builder: &mut ManagedActor<Idle, MemoryStore
     builder.mutate_on::<ReleaseSession>(|actor, envelope| {
         let reply = envelope.reply_envelope();
         drop(actor.model.session_claims.take(&envelope.message().name));
-        reply_now(reply, SessionReleased)
+        Reply::pending(async move { tell::the_asker(&reply, SessionReleased).await })
     });
 
     builder.mutate_on::<DeleteSession>(|actor, envelope| {
