@@ -19,7 +19,10 @@ pub(crate) mod composer;
 mod context;
 mod editor;
 mod highlight;
+mod keyboard;
 mod line;
+#[cfg(all(target_os = "linux", feature = "pictures"))]
+mod linux_clipboard;
 mod live;
 mod markdown;
 mod painter;
@@ -35,6 +38,8 @@ pub mod slash;
 mod sources;
 pub mod spinner;
 pub mod style;
+#[cfg(all(unix, feature = "pictures"))]
+mod terminal_clipboard;
 mod text;
 pub mod tool_render;
 mod tool_view;

@@ -173,7 +173,8 @@ pub struct TakeBack {
 }
 
 /// To the session: send the next message that waits, although the answer
-/// before it failed.
+/// before it failed. While that answer is still being saved, the message goes
+/// right after.
 #[acton_message]
 pub struct SendNext;
 
@@ -182,7 +183,8 @@ pub struct SendNext;
 /// [`Pause`], when the model is about to be replaced. While a
 /// [choice](super::choices::ChatSettings::choosing) waits it waits too, and
 /// it is dropped when a move to another provider is refused: it was meant
-/// for that one.
+/// for that one. While the last answer is still being saved it waits for
+/// that.
 #[acton_message]
 pub struct TryAgain;
 
@@ -1012,6 +1014,10 @@ fn from_the_turn(chat: &mut ManagedActor<Idle, ChatSession>) {
         let Some(mut ended) = ended.take_if(|ended| ended.turn == turn) else {
             return Reply::ready();
         };
+        if let (Some(receipt), Ok(recorded)) = (&mut ended.receipt, &result) {
+            let ai = &actor.model.setup().ai;
+            *receipt = took::from_the_record(ai, *receipt, &recorded.record.rounds);
+        }
         ended.record = Some(result);
         turn_ended(actor, ended).all()
     });
@@ -1611,15 +1617,16 @@ fn turn_ended(actor: &mut Chat, ended: Ended) -> Doing {
 }
 
 /// The turn is over and has joined the history.
-fn turn_over(actor: &mut Chat, ended: Ended, doing: &mut Doing) {
+fn turn_over(actor: &mut Chat, mut ended: Ended, doing: &mut Doing) {
     let setup = actor.model.setup();
     let running = actor.model.rules.view().turn;
-    let Some(row) = running
-        .filter(|running| running.turn == ended.turn)
-        .map(|running| running.row)
-    else {
+    let Some(running) = running.filter(|running| running.turn == ended.turn) else {
         return;
     };
+    let row = running.row;
+    if let Some(receipt) = &mut ended.receipt {
+        took::without_a_record(receipt, &running.tools, &setup.conversation);
+    }
     let turn = &ended.turn;
     let carried = &mut actor.model.carried;
     carried.settled = false;

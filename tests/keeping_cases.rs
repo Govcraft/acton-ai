@@ -23,7 +23,7 @@ use acton_ai::prelude::*;
 use acton_ai::record::{
     KeepConversation, RecordsConfig, TurnBegan, TurnEnding, TurnOver, TurnRecords, WhenKept,
 };
-use acton_ai::types::CheckId;
+use acton_ai::types::{CheckId, CheckRequestId};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Semaphore};
 
@@ -380,6 +380,59 @@ async fn whoever_waits_is_told_when_it_is_skipped_or_replaced() {
     app.asked.recv().await.expect("asked");
     app.cases.stop().await.expect("it stops");
     assert_eq!(why(last.await.expect("it ends")), CasesErrorKind::Skipped);
+    app.stop().await;
+}
+
+/// A skip is on its way while the proposal it was meant for comes, or a newer
+/// one takes its place. The next request does not pay for it.
+#[tokio::test]
+async fn a_late_skip_leaves_the_next_request_alone() {
+    let mut app = App::start().await;
+    let (chat, quiet) = (app.chat().await, app.chat().await);
+    app.turn(&chat, "Say 15.").await;
+    app.turn(&quiet, "Say 42.").await;
+    let ask = || ProposeCheck::for_last(chat.id().clone());
+    let skip = |request: &CheckRequestId| SkipCheck::new(chat.id().clone()).only(request.clone());
+
+    let (came, replaced, last) = (ask(), ask(), ask());
+    app.go.add_permits(1);
+    let answer = app.cases.ask(came.clone()).await.expect("answered");
+    assert_eq!(answer.request, came.request);
+    answer.result.expect("a proposal");
+    app.asked.recv().await.expect("asked");
+
+    let waits = |asked: &ProposeCheck| {
+        let (cases, asked) = (app.cases.clone(), asked.clone());
+        tokio::spawn(async move { cases.ask(asked).await.expect("answered") })
+    };
+    let elsewhere = ProposeCheck::for_last(quiet.id().clone());
+    let stopped = waits(&elsewhere);
+    app.asked.recv().await.expect("asked");
+    let older = waits(&replaced);
+    app.asked.recv().await.expect("asked");
+    let newer = waits(&last);
+    app.asked.recv().await.expect("asked");
+    let older = older.await.expect("it ends");
+    assert_eq!(older.request, replaced.request);
+    assert_eq!(why(older.result), CasesErrorKind::Replaced);
+
+    app.cases.send(skip(&came.request)).await;
+    app.cases.send(skip(&replaced.request)).await;
+    // One that names what its conversation waits for stops that. It was sent
+    // after them, so they have had their effect.
+    let own = SkipCheck::new(quiet.id().clone()).only(elsewhere.request.clone());
+    app.cases.send(own).await;
+    let stopped = stopped.await.expect("it ends");
+    assert_eq!(stopped.request, elsewhere.request);
+    assert_eq!(why(stopped.result), CasesErrorKind::Skipped);
+    // Enough for the ones that were stopped too: the model may still be at
+    // them for a moment.
+    app.go.add_permits(3);
+    let answer = newer.await.expect("it ends");
+    assert_eq!(answer.request, last.request);
+    answer
+        .result
+        .expect("a proposal, though two others were skipped");
     app.stop().await;
 }
 

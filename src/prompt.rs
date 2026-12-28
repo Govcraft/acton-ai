@@ -452,6 +452,13 @@ impl std::fmt::Debug for SharedToolSpec {
 }
 
 impl SharedToolSpec {
+    /// The tool's name, when it hands work to an agent.
+    pub(crate) fn agent_tool(&self) -> Option<&str> {
+        self.executor
+            .delegate()
+            .map(|_| self.definition.name.as_str())
+    }
+
     /// Builds a spec from a definition and an async closure — the same
     /// wrapping [`PromptBuilder::with_tool`] performs.
     pub(crate) fn from_closure<F, Fut>(definition: ToolDefinition, executor: F) -> Self

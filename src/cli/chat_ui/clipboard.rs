@@ -58,12 +58,40 @@ pub(super) fn size_of(image: &Image) -> Option<u64> {
     Some((data.trim_end_matches('=').len() as u64) * 3 / 4)
 }
 
+/// The kinds of pictures there is a use for, the best first.
+#[cfg(all(unix, feature = "pictures"))]
+const KINDS: [&str; 7] = [
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/bmp",
+    "image/tiff",
+    "image/x-ms-bmp",
+];
+
+/// The best of the kinds that are on a clipboard.
+#[cfg(all(unix, feature = "pictures"))]
+pub(super) fn best_kind<'a>(
+    there: impl Iterator<Item = &'a str>,
+) -> Result<&'static str, NoPicture> {
+    let there: Vec<&str> = there.collect();
+    let best = KINDS.into_iter().find(|kind| there.contains(kind));
+    best.ok_or(if there.iter().any(|kind| kind.starts_with("image/")) {
+        NoPicture::OtherKind
+    } else {
+        NoPicture::NoneThere
+    })
+}
+
 /// Why there is no picture to send along.
-#[cfg_attr(not(feature = "pictures"), allow(dead_code))]
+#[cfg_attr(not(all(unix, feature = "pictures")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NoPicture {
     /// There is a clipboard, and no picture on it.
     NoneThere,
+    /// There is one, of a kind that no model is sent.
+    OtherKind,
     /// This machine has none, or none that this program can read.
     NoClipboard,
     /// The chat runs on another machine than the one the person sits at.
@@ -73,6 +101,12 @@ pub(super) enum NoPicture {
     TooLarge {
         bytes: u64,
     },
+    /// The terminal was asked, and it or the person said no.
+    NotHandedOver,
+    /// The terminal was asked and doesn't know the question.
+    NotAnswered,
+    /// The person did not want to wait any longer.
+    Stopped,
     /// It could not be made into one that a model is sent.
     Unreadable,
 }
@@ -89,6 +123,9 @@ impl NoPicture {
                 };
                 format!("No picture on the clipboard. {keys} pastes text.")
             }
+            Self::OtherKind => "The copied picture is of a kind that can't be sent. PNG, JPEG, \
+                                GIF and WebP can."
+                .to_string(),
             Self::NoClipboard if cfg!(not(feature = "pictures")) => {
                 "This build can't read pictures off the clipboard. Name the picture's file with @."
                     .to_string()
@@ -100,6 +137,11 @@ impl NoPicture {
                                 Copy the file there and name it with @."
                 .to_string(),
             Self::TookTooLong => "The clipboard did not hand over a picture in time.".to_string(),
+            Self::NotHandedOver => "Your terminal did not hand over the picture.".to_string(),
+            Self::NotAnswered => "This terminal can't hand over a picture. Name the picture's \
+                                  file with @."
+                .to_string(),
+            Self::Stopped => "The clipboard is not read any more.".to_string(),
             Self::TooLarge { bytes } => format!(
                 "The copied picture is too large to send: {}.",
                 tool_view::size(bytes)
@@ -107,6 +149,19 @@ impl NoPicture {
             Self::Unreadable => "The copied picture could not be read.".to_string(),
         }
     }
+}
+
+/// The picture whose file the terminal handed over.
+#[cfg(all(unix, feature = "pictures"))]
+pub(super) fn handed_over(data: &[u8]) -> Result<Copied, NoPicture> {
+    use crate::mention::{copied, measures, NotCopied};
+
+    let image = copied(data).map_err(|why| match why {
+        NotCopied::TooLarge { bytes } => NoPicture::TooLarge { bytes },
+        _ => NoPicture::Unreadable,
+    })?;
+    let measures = measures(&image);
+    Ok(Copied { image, measures })
 }
 
 /// Reads the picture on the clipboard. Answered with [`CopiedRead`].
@@ -176,14 +231,24 @@ fn is_elsewhere(variable: impl Fn(&str) -> Option<String>) -> bool {
     !forwarded || set("WAYLAND_DISPLAY").is_some()
 }
 
-#[cfg(feature = "pictures")]
 fn of_the_system() -> Result<Copied, NoPicture> {
+    if is_elsewhere(|name| std::env::var(name).ok()) {
+        Err(NoPicture::Elsewhere)
+    } else {
+        of_this_machine()
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "pictures"))]
+fn of_this_machine() -> Result<Copied, NoPicture> {
+    handed_over(&super::linux_clipboard::picture()?)
+}
+
+#[cfg(all(not(target_os = "linux"), feature = "pictures"))]
+fn of_this_machine() -> Result<Copied, NoPicture> {
     use crate::mention::{copied_pixels, NotCopied};
     use arboard::Error;
 
-    if is_elsewhere(|name| std::env::var(name).ok()) {
-        return Err(NoPicture::Elsewhere);
-    }
     let pixels = arboard::Clipboard::new()
         .and_then(|mut clipboard| clipboard.get_image())
         .map_err(|error| {
@@ -210,12 +275,8 @@ fn of_the_system() -> Result<Copied, NoPicture> {
 }
 
 #[cfg(not(feature = "pictures"))]
-fn of_the_system() -> Result<Copied, NoPicture> {
-    Err(if is_elsewhere(|name| std::env::var(name).ok()) {
-        NoPicture::Elsewhere
-    } else {
-        NoPicture::NoClipboard
-    })
+fn of_this_machine() -> Result<Copied, NoPicture> {
+    Err(NoPicture::NoClipboard)
 }
 
 #[cfg(test)]
@@ -242,6 +303,18 @@ pub(super) mod tests {
         assert_eq!(picture.line().text(), "  + copied picture · 20×10 · 300 B");
         picture.measures = None;
         assert_eq!(picture.line().text(), "  + copied picture · 300 B");
+    }
+
+    #[cfg(all(unix, feature = "pictures"))]
+    #[test]
+    fn the_best_kind_is_taken_and_one_of_no_use_is_said() {
+        let best = |there: &[&str]| best_kind(there.iter().copied());
+        assert_eq!(best(&["text/html", "image/jpeg"]), Ok("image/jpeg"));
+        let several = ["image/webp", "image/jpeg", "image/png"];
+        assert_eq!(best(&several), Ok("image/png"));
+        assert_eq!(best(&["image/svg+xml"]), Err(NoPicture::OtherKind));
+        assert_eq!(best(&["text/plain"]), Err(NoPicture::NoneThere));
+        assert_eq!(best(&[]), Err(NoPicture::NoneThere));
     }
 
     #[test]

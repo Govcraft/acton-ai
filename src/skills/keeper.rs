@@ -275,20 +275,29 @@ impl Looks {
             return found;
         };
         let answers = found.answers.clone();
-        for file in found.files.iter_mut().filter(|file| file.is_of_project()) {
-            let Some(shown) = file.shown() else { continue };
-            let standing = match before.standing_of(file, answers.as_ref()) {
-                Some(standing) => standing,
-                None => {
-                    let asked = agreements
-                        .ask_with_timeout(CheckAgreement { shown }, ANSWER_DEADLINE)
-                        .await;
-                    let said = asked.ok().and_then(|checked| checked.result.ok());
-                    Standing::by(said.as_ref())
-                }
-            };
-            file.standing = Some(standing);
-        }
+        // All at once: whoever knows the answers looks them up side by side,
+        // and one after the other each would wait for a round of its own.
+        let files = found.files.iter_mut();
+        let asked = files
+            .filter(|file| file.is_of_project())
+            .filter_map(|file| {
+                let shown = file.shown()?;
+                let known = before.standing_of(file, answers.as_ref());
+                Some(async move {
+                    let standing = match known {
+                        Some(standing) => standing,
+                        None => {
+                            let asked = agreements
+                                .ask_with_timeout(CheckAgreement { shown }, ANSWER_DEADLINE)
+                                .await;
+                            let said = asked.ok().and_then(|checked| checked.result.ok());
+                            Standing::by(said.as_ref())
+                        }
+                    };
+                    file.standing = Some(standing);
+                })
+            });
+        futures::future::join_all(asked).await;
         found
     }
 }
@@ -572,14 +581,19 @@ mod tests {
     #[tokio::test]
     async fn a_file_that_cannot_be_a_skill_is_passed_over_with_the_reason() {
         let mut place = place().await;
-        for name in ["Release Notes", "two\nlines", "-dash"] {
+        let mut names = vec!["Release Notes", "-dash"];
+        if !cfg!(windows) {
+            // No folder can have such a name there.
+            names.push("two\nlines");
+        }
+        for name in &names {
             place.write("own", name, "x");
             place.write(PROJECT, name, "x");
         }
         std::fs::create_dir_all(place.dir.path().join("own/empty")).expect("a folder");
         let now = place.read().await.now();
         assert!(now.is_empty() && now.waiting().next().is_none());
-        assert_eq!(now.skipped().len(), 6, "{:?}", now.skipped());
+        assert_eq!(now.skipped().len(), 2 * names.len(), "{:?}", now.skipped());
     }
 
     #[cfg(unix)]
@@ -694,6 +708,19 @@ mod tests {
             looked.expect("it looks");
             assert!(skills.now().get(&name).is_some(), "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_project_with_many_skills_is_looked_at_in_time_after_an_answer() {
+        let mut place = place().await;
+        for number in 0..250 {
+            place.write(PROJECT, &format!("skill-{number}"), "Ship it.");
+        }
+        let skills = place.read().await;
+        let about = shown(&skills.now());
+        skills.answer(about, Answer::Use).await.expect("kept");
+        let looked = skills.look().await.expect("it looks");
+        assert_eq!((looked.list().len(), looked.waiting().count()), (1, 249));
     }
 
     #[tokio::test]

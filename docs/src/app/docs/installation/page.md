@@ -2,7 +2,7 @@
 title: Installation
 ---
 
-Install the CLI to run jobs from a terminal, or add the library to a Rust project. For an existing project, see [Upgrading to 0.42](/docs/upgrading-to-0-42).
+Install the CLI to run jobs from a terminal, or add the library to a Rust project. For an existing project, see [Upgrading to 0.44](/docs/upgrading-to-0-44).
 
 ## Prerequisites
 
@@ -11,7 +11,7 @@ Use a current stable [Rust toolchain](https://rustup.rs) and choose a model prov
 ## Install the CLI
 
 ```bash
-cargo install acton-ai --version 0.42.0
+cargo install acton-ai --version 0.44.0
 acton-ai --version
 ```
 
@@ -48,7 +48,7 @@ For [tool proposals and per-call settings](/docs/running-jobs), use the CLI and 
 ## Add the library
 
 ```bash
-cargo add acton-ai@0.42.0
+cargo add acton-ai@0.44.0
 cargo add tokio --features macros,rt-multi-thread
 ```
 
@@ -70,7 +70,7 @@ To keep HTTPS and disable the other default features, use this dependency declar
 
 ```toml
 [dependencies]
-acton-ai = { version = "0.42", default-features = false, features = ["tls-ring"] }
+acton-ai = { version = "0.44", default-features = false, features = ["tls-ring"] }
 ```
 
 ## Provider setup

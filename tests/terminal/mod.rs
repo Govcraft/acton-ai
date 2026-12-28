@@ -150,8 +150,9 @@ pub async fn until_it_ends(
     play(chat, Look::Anywhere, steps).await
 }
 
-/// The same for a chat at its line prompt: what a step waits for has to
-/// come after the step before, in the order it is named.
+/// The same, where what a step waits for has to come after the step before,
+/// in the order it is named: at a line prompt, or in a chat that has to be
+/// back at its box before the person types.
 pub async fn at_a_prompt(
     chat: tokio::process::Command,
     steps: &'static [(&'static [&'static str], Then)],

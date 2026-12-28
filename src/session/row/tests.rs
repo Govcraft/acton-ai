@@ -193,6 +193,7 @@ fn a_turn_with_calls_reads_back_as_the_person_saw_it() {
                 Cost::Micros(42_100),
                 Some(Dollars::exact(420_000, Some(5_000_000))),
             ),
+            agents: Agents::NotSaid,
         }),
         ..Answer::complete(streamed)
     };
@@ -491,4 +492,24 @@ fn the_last_exchange_is_the_last_question_and_all_that_came_after() {
     assert_eq!(last.earlier, 3);
     assert_eq!(*last.rows, all[4..]);
     assert_eq!(last_exchange(&[]), None);
+}
+
+/// An older note does not say whether agents worked. Without a call, none did.
+#[test]
+fn an_older_receipt_is_whole_only_when_nothing_was_called() {
+    let agents = |tools: Vec<Tool>, dropped| {
+        let mut note = Note::ended(Ending::Complete);
+        note.receipt = Some(Receipt::default());
+        note.tools = tools;
+        note.tools_dropped = dropped;
+        let said = [Message::user("one"), Message::assistant("First.")];
+        match drawn(&said, &[kept(0, &note)]).pop() {
+            Some(What::Answer(answer)) => answer.receipt.expect("a receipt").agents,
+            other => panic!("not an answer: {other:?}"),
+        }
+    };
+    let call = Tool::new("call_1", "ask_scout", json!({}), Consent::NotAsked);
+    assert_eq!(agents(Vec::new(), None), Agents::NoneWorked);
+    assert_eq!(agents(vec![call], None), Agents::NotSaid);
+    assert_eq!(agents(Vec::new(), Some(3)), Agents::NotSaid);
 }
