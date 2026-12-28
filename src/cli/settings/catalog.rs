@@ -334,6 +334,11 @@ pub(crate) fn sheet(
         book.date_line(),
         book.agents_md(),
         book.tool_rounds(),
+        book.plain(
+            ["defaults", "max_repeated_rounds"],
+            Id::RepeatedRounds,
+            "repeats",
+        ),
         book.plain(["cli", "record_chat_max_mb"], Id::RecordsLimit, "records"),
         book.plain(["cli", "keep_changes"], Id::KeepChanges, "copies"),
         book.plain(

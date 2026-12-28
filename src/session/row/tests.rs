@@ -223,6 +223,38 @@ fn an_answer_the_messages_give_back_is_not_kept_twice() {
 }
 
 #[test]
+fn an_answer_that_the_token_limit_ended_says_so_when_it_is_read_again() {
+    let bill = Bill::of(Cost::NotReported, None).at_least(Some(42_100));
+    let given = Answer {
+        cut_at_limit: true,
+        elapsed: Some(Duration::from_millis(900)),
+        receipt: Some(Receipt {
+            elapsed_ms: 900,
+            bill,
+            agents: Agents::NoneWorked,
+            ..Receipt::default()
+        }),
+        ..Answer::complete("The three parts are the")
+    };
+    let said = [
+        Message::user("go on"),
+        Message::assistant("The three parts are the"),
+    ];
+
+    let note = given.note(&said[1..]);
+    let rows = drawn(&said, &[kept(0, &note)]);
+    assert_eq!(answer(&rows[1]), &in_turn(&given));
+
+    // A chat of 0.44 has neither, and nothing is said of what is not there.
+    let plain = Answer::complete("Third.").note(&[Message::assistant("Third.")]);
+    let written = serde_json::to_value(&plain).expect("it is written");
+    assert_eq!(written.get("cut_at_limit"), None);
+    let bill = Bill::of(Cost::NotReported, None);
+    let written = serde_json::to_value(bill).expect("it is written");
+    assert_eq!(written, json!({ "cost": "not_reported" }));
+}
+
+#[test]
 fn a_try_that_failed_keeps_its_text_and_why() {
     let given = Answer {
         ending: Ending::Failed,

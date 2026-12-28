@@ -331,6 +331,8 @@ pub struct Outcome {
     pub elapsed: Option<Duration>,
     /// What it took, as far as that is known.
     pub receipt: Option<Receipt>,
+    /// Whether the token limit for one answer ended it.
+    pub cut_at_limit: bool,
     /// The images the model was not shown.
     pub images_left_out: Option<Arc<ImagesLeftOut>>,
 }
@@ -643,6 +645,7 @@ impl LiveTurn {
             text,
             ending,
             why: outcome.why,
+            cut_at_limit: outcome.cut_at_limit,
             sources: Arc::new(sources(&tools)),
             tools,
             for_agents: Arc::from(self.for_agents),
