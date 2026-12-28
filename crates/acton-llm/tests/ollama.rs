@@ -887,7 +887,7 @@ async fn a_call_that_was_cut_off_comes_with_what_the_reply_used() {
     let acton_llm::LLMErrorKind::BrokenToolCall {
         call,
         reached_limit: true,
-        usage,
+        usage: Some(usage),
         ..
     } = &error.kind
     else {
@@ -895,4 +895,19 @@ async fn a_call_that_was_cut_off_comes_with_what_the_reply_used() {
     };
     assert_eq!(call.arguments, "{\"cmd\": ");
     assert_eq!((usage.input_tokens, usage.output_tokens), (17, 5));
+}
+
+#[tokio::test]
+async fn a_call_that_was_cut_off_with_the_stream_has_no_known_cost() {
+    let error = stream_of(vec![json!({"message": {"content": "", "tool_calls": [
+        {"function": {"name": "bash", "arguments": "{\"cmd\": "}}]}, "done": false})])
+    .await
+    .expect_err("half a call is no call");
+    assert!(
+        matches!(
+            error.kind,
+            acton_llm::LLMErrorKind::BrokenToolCall { usage: None, .. }
+        ),
+        "{error:?}"
+    );
 }

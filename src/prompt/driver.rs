@@ -279,12 +279,10 @@ impl TurnDriver {
         let Some(accountant) = &self.accountant else {
             return true;
         };
-        for (name, _) in &self.candidates {
-            if check_budget(accountant, name).await.is_ok() {
-                return true;
-            }
-        }
-        false
+        let providers = self.candidates.iter();
+        let asked = providers.map(|(name, _)| check_budget(accountant, name));
+        let answers = futures::future::join_all(asked).await;
+        answers.iter().any(Result::is_ok)
     }
 
     pub(super) async fn perform(&mut self, command: Command) -> Done {

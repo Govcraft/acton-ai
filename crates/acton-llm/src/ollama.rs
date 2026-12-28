@@ -1024,12 +1024,13 @@ impl LLMClient for OllamaClient {
                         // The last object of a reply says it is the last. A
                         // stream that stops without one was cut off.
                         state.finished = true;
-                        return Some((
-                            Err(LLMError::stream_error(
+                        let error = match state.broken.take() {
+                            Some(broken) => broken.error_without_an_end(),
+                            None => LLMError::stream_error(
                                 "the stream ended before the reply was complete",
-                            )),
-                            state,
-                        ));
+                            ),
+                        };
+                        return Some((Err(error), state));
                     };
                     let lines = match batch {
                         Ok(lines) => lines,

@@ -537,8 +537,9 @@ async fn look_at(chat: InstructionFilesConfig) -> Result<Found, Arc<str>> {
         .filter(|layer| layer.scope == InstructionScope::Project)
         .map(FileShown::from)
         .collect();
-    let mut said = Vec::with_capacity(files.len());
-    for shown in files {
+    // All at once: one after the other, each would wait for its own batch of
+    // the agreements' mailbox.
+    let answers = files.into_iter().map(|shown| async {
         let question = CheckAgreement {
             shown: shown.clone(),
         };
@@ -546,8 +547,9 @@ async fn look_at(chat: InstructionFilesConfig) -> Result<Found, Arc<str>> {
             Ok(checked) => checked.result.map_err(|error| Arc::from(error.to_string())),
             Err(error) => Err(Arc::from(error.to_string())),
         };
-        said.push((shown, answer));
-    }
+        (shown, answer)
+    });
+    let said = futures::future::join_all(answers).await;
     Ok(Found { read, said })
 }
 
@@ -711,9 +713,12 @@ mod tests {
             say(&files, &view.files[1].shown, Answer::Use),
         );
 
-        for told in [outer, inner, again] {
+        // The first may be told before the others are given, so each is only
+        // sure to show the file it is about.
+        for (told, file) in [(outer, 0), (inner, 1), (again, 1)] {
             let told = told.expect("it is kept");
-            assert_eq!(told.asking().count(), 0, "{told:?}");
+            let standing = &told.files[file].standing;
+            assert_eq!(*standing, Standing::Answered(Answer::Use), "{told:?}");
         }
         let given = in_force(&files).await;
         assert!(given.fragment.contains("Outer.") && given.fragment.contains("Inner."));

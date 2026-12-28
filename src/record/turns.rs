@@ -1,7 +1,7 @@
 //! The actor behind [`TurnRecords`], which keeps a record of every turn of
 //! the conversations it is asked to.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,6 +32,11 @@ const LONGEST_WRITE: Duration = Duration::from_secs(300);
 /// How many of a conversation's newest records are read for the setup of
 /// its last turn. A turn that asked no model names none.
 const RECORDS_READ_FOR_A_SETUP: usize = 4;
+
+/// How many conversations that were let go of are remembered, for whoever
+/// asks after their last write. The question comes right after, and a
+/// program that runs for long lets go of any number.
+const GONE_REMEMBERED: usize = 64;
 
 // -- What is asked ---------------------------------------------------------
 
@@ -833,9 +838,9 @@ struct Keeping {
     /// What removes the oldest records, when there is a limit.
     shelf: Option<ActorHandle>,
     kept: HashMap<ConversationId, Kept>,
-    /// How the last write went of each conversation that was let go of, for
-    /// whoever asks late.
-    last_of_gone: HashMap<ConversationId, RecordKept>,
+    /// How the last write went of the conversations let go of last, oldest
+    /// first, for whoever asks late.
+    last_of_gone: VecDeque<RecordKept>,
 }
 
 /// The conversation's folder is marked and its last setup is read.
@@ -1205,7 +1210,8 @@ impl Keeping {
                 leaving: Vec::new(),
                 deleted: false,
             });
-        self.last_of_gone.remove(&conversation);
+        self.last_of_gone
+            .retain(|last| last.conversation != conversation);
         let on_disk = kept.about.on_disk;
         kept.about = KeepConversation {
             on_disk,
@@ -1351,10 +1357,10 @@ impl Keeping {
         let WhenKept { conversation, turn } = about;
         let refused = |kind| RecordKept::not(conversation.clone(), turn.clone(), kind);
         let Some(kept) = self.kept.get_mut(conversation) else {
-            let last = self.last_of_gone.get(conversation);
-            let last = last.filter(|last| last.turn == *turn).cloned();
+            let mut gone = self.last_of_gone.iter();
+            let last = gone.find(|last| last.conversation == *conversation && last.turn == *turn);
             let not_kept = || refused(RecordsErrorKind::ConversationNotKept);
-            return Some(last.unwrap_or_else(not_kept));
+            return Some(last.cloned().unwrap_or_else(not_kept));
         };
         if let Some(turn) = kept.turns.get_mut(turn) {
             turn.waiting.push(asked.clone());
@@ -1390,7 +1396,8 @@ impl Keeping {
             kept.deleted = true;
             return self.leave_if_ready(conversation);
         }
-        self.last_of_gone.remove(conversation);
+        self.last_of_gone
+            .retain(|last| last.conversation != *conversation);
         Some(Left {
             conversation: conversation.clone(),
             folder: self.folder_of(conversation),
@@ -1418,7 +1425,7 @@ impl Keeping {
         })?;
         let kept = self.kept.remove(conversation)?;
         if let Some(last) = kept.last_kept.filter(|_| !kept.deleted) {
-            self.last_of_gone.insert(conversation.clone(), last);
+            remember(&mut self.last_of_gone, last);
         }
         Some(Left {
             conversation: conversation.clone(),
@@ -1733,6 +1740,15 @@ fn say_who_decided(
             receipt::by_rule(decider).or(program.then_some(DecidedBy::Program))
         });
     }
+}
+
+/// Adds how a conversation's last write went, in the place of the oldest
+/// once [`GONE_REMEMBERED`] are there.
+fn remember(gone: &mut VecDeque<RecordKept>, last: RecordKept) {
+    if gone.len() == GONE_REMEMBERED {
+        gone.pop_front();
+    }
+    gone.push_back(last);
 }
 
 // -- The files -------------------------------------------------------------
@@ -2087,5 +2103,23 @@ mod tests {
 
         let who: Vec<_> = record.tool_calls.iter().map(|call| call.answered).collect();
         assert_eq!(who, [Some(DecidedBy::Declined), Some(DecidedBy::Listed)]);
+    }
+
+    #[test]
+    fn only_the_conversations_let_go_of_last_are_remembered() {
+        let mut gone = VecDeque::new();
+        let written = |_| RecordKept {
+            conversation: ConversationId::new(),
+            turn: TurnId::new(),
+            result: Ok(None),
+            removed: 0,
+            removed_bytes: 0,
+        };
+        let all: Vec<_> = (0..GONE_REMEMBERED + 2).map(written).collect();
+        for last in &all {
+            remember(&mut gone, last.clone());
+        }
+        assert_eq!(gone.len(), GONE_REMEMBERED);
+        assert_eq!(gone[0].conversation, all[2].conversation);
     }
 }

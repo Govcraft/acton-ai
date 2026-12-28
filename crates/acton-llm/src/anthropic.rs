@@ -1279,11 +1279,10 @@ fn convert_anthropic_stream(
             // when an event happens to carry nothing worth emitting.
             let event = match result {
                 Some(result) => convert_one_event(state, result),
-                // What was reported so far is not all of it.
                 None => state
                     .broken
                     .take()
-                    .map(|broken| Err(broken.error(false, Usage::default()))),
+                    .map(|broken| Err(broken.error_without_an_end())),
             };
             let thought = match &event {
                 // Nothing of a discarded reply is kept.
@@ -2209,7 +2208,7 @@ mod tests {
 
     /// The one error that a call with half its arguments comes to, when the
     /// message goes on with `rest`.
-    fn error_of_half_a_call(rest: &[&str]) -> (String, Usage) {
+    fn error_of_half_a_call(rest: &[&str]) -> (String, Option<Usage>) {
         let half = [
             r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"bash","input":{}}}"#,
             r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ec"}}"#,
@@ -2235,12 +2234,14 @@ mod tests {
         };
 
         let (error, usage) = error_of_half_a_call(&[&end("max_tokens")]);
-        assert_eq!(usage.output_tokens, 8);
+        assert_eq!(usage.expect("the reply ended").output_tokens, 8);
         assert!(crate::names_the_token_limit(&error), "{error}");
         assert!(crate::describes_model_tool_fault(&error), "{error}");
 
-        for rest in [&[end("tool_use").as_str()][..], &[]] {
-            let (error, _) = error_of_half_a_call(rest);
+        // Without the end of the reply nobody knows what it costs.
+        for (rest, ended) in [(&[end("tool_use").as_str()][..], true), (&[], false)] {
+            let (error, usage) = error_of_half_a_call(rest);
+            assert_eq!(usage.is_some(), ended);
             assert!(!crate::names_the_token_limit(&error), "{error}");
             assert!(crate::describes_model_tool_fault(&error), "{error}");
         }
