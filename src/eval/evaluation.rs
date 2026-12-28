@@ -8,6 +8,7 @@ use acton_reactive::prelude::*;
 use runtime::sync::CancellationToken;
 use tokio::time::{timeout, Instant};
 
+use super::place::Place;
 use super::running::{self, EndEvaluation, EvaluationOver, RanToEnd, RunToEnd, Running};
 use super::setup::{notices, EvalNotice, EvalSetup, EvaluationError, EvaluationErrorKind};
 use super::trial::{input_of, Plan, RECORDS_DIR};
@@ -112,13 +113,19 @@ impl Evaluation {
         alone_on_a_machine: bool,
     ) -> Result<Self, EvaluationError> {
         setup.check()?;
-        if let Some(out) = &setup.out {
-            let path = out.join(RECORDS_DIR);
-            if let Err(error) = tokio::fs::create_dir_all(&path).await {
-                let why = error.to_string();
-                return Err(EvaluationErrorKind::NoFolder { path, why }.into());
+        let place = match setup.out.clone() {
+            None => None,
+            Some(out) => {
+                let path = out.join(RECORDS_DIR);
+                let no_folder = |why: String| EvaluationErrorKind::NoFolder { path, why };
+                let looking = tokio::task::spawn_blocking(move || {
+                    std::fs::create_dir_all(out.join(RECORDS_DIR)).map(|()| Place::look(out))
+                });
+                let looked = looking.await.map_err(std::io::Error::other);
+                let looked = looked.and_then(|looked| looked);
+                Some(looked.map_err(|error| no_folder(error.to_string()))?)
             }
-        }
+        };
         let job = job.at_once(setup.at_once).made_by("eval");
         let job = match beside {
             Some(engine) => Job::start_beside(job, engine).await?,
@@ -153,7 +160,7 @@ impl Evaluation {
             dataset: setup.dataset.info,
             trials: setup.trials,
             at_once: if alone { 1 } else { setup.at_once },
-            out: setup.out,
+            place,
             grader: setup.grader,
             baseline: setup.baseline,
             keys_at_start,

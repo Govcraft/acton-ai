@@ -17,17 +17,14 @@ use futures::future::BoxFuture;
 use futures::FutureExt as _;
 use runtime::sync::CancellationToken;
 
+use super::place::Place;
 use super::results::{by_case, CaseResult, EvalResults, RanAs, Scored, TrialResult};
 use super::setup::{EvaluationError, EvaluationErrorKind};
-use super::trial::{lost, Home, Plan};
+use super::trial::{lost, Home, Plan, RECORDS_DIR};
 use crate::again::bench::{schedule, Queue, Trial};
 use crate::error::ActonAIError;
-use crate::record::writer::write_whole;
 use crate::secrets::Secrets;
 use crate::types::{EvalId, TurnId};
-
-/// The file in the results' folder that holds them.
-const RESULTS_FILE: &str = "results.json";
 
 /// To an evaluation: run every trial, and tell this actor how it goes.
 ///
@@ -115,7 +112,9 @@ pub struct TrialStarted {
     /// The run of the job, which is also its turn's ID.
     pub run: TurnId,
     /// The file its record is written to while it runs, when records are
-    /// kept.
+    /// kept. Beside complete results of an earlier run it is in the folder
+    /// `unfinished`, and moves out of there with the results once every
+    /// trial is done.
     pub record: Option<PathBuf>,
 }
 
@@ -148,14 +147,19 @@ pub struct EvaluationOver {
     /// What it found. With fewer trials than were planned they are marked
     /// [interrupted](EvalResults::interrupted).
     pub results: EvalResults,
-    /// The `results.json` that was written.
+    /// The `results.json` that was written. It is in the folder
+    /// `unfinished` when it holds a part of the trials and complete results
+    /// were there before.
     pub file: Option<PathBuf>,
     /// Why that file could not be written, when it could not. The results
     /// stand: the trials were paid for.
     pub not_written: Option<String>,
-    /// The `results.json` of an earlier run that is still there, because
-    /// this one wrote none.
+    /// The `results.json` of an earlier run that is still there. This one
+    /// wrote none, or a part of the trials only, which never takes the place
+    /// of complete results.
     pub earlier_file: Option<PathBuf>,
+    /// The folder that holds the records of its trials.
+    pub records: Option<PathBuf>,
     /// The trials that began and are in no result: those the end of the
     /// evaluation cut short, and those a spending cap refused. The records
     /// they had begun are kept.
@@ -648,26 +652,33 @@ async fn close(
         EvaluationEnding::Stopped => done > 0,
         EvaluationEnding::Capped(_) => false,
     };
-    let file = plan.out.as_ref().filter(|_| kept);
-    let (file, not_written) = match file.map(|out| out.join(RESULTS_FILE)) {
+    let (file, not_written) = match plan.place.clone().filter(|_| kept) {
         None => (None, None),
-        Some(file) => {
-            let (path, whole) = (file.clone(), results.clone());
+        Some(place) => {
+            let found = results.clone();
             let written = runtime::task::spawn_blocking(move || {
-                write_whole(&path, "results", &whole, &keys.to_vec())
+                if found.interrupted {
+                    place.keep_part(&found, &keys.to_vec())
+                } else {
+                    place.keep_whole(&found, &keys.to_vec())
+                }
             });
             match written.await {
-                Ok(Ok(())) => (Some(file), None),
-                Ok(Err(error)) => (None, Some(error.to_string())),
+                Ok(Ok(file)) => (Some(file), None),
+                Ok(Err(why)) => (None, Some(why)),
                 Err(error) => (None, Some(format!("the results were not written: {error}"))),
             }
         }
     };
-    let place = plan.out.as_ref().map(|out| out.join(RESULTS_FILE));
-    let earlier_file = match place.filter(|_| file.is_none()) {
-        Some(place) if tokio::fs::try_exists(&place).await.unwrap_or(false) => Some(place),
+    let earlier = plan.place.as_ref().map(Place::earlier);
+    let earlier_file = match earlier.filter(|earlier| file.as_ref() != Some(earlier)) {
+        Some(earlier) if tokio::fs::try_exists(&earlier).await.unwrap_or(false) => Some(earlier),
         _ => None,
     };
+    let records = plan.place.as_ref().map(|place| match &file {
+        Some(file) => file.with_file_name(RECORDS_DIR),
+        None => place.record_file(RECORDS_DIR),
+    });
     let over = EvaluationOver {
         id: plan.id.clone(),
         ending,
@@ -675,6 +686,7 @@ async fn close(
         file,
         not_written,
         earlier_file,
+        records,
         cut_short,
     };
     let answer = |over| {

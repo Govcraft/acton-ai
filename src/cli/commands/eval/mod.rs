@@ -28,7 +28,7 @@ use crate::eval::{
     Bar, Baseline, DatasetFile, EvalNotice, EvalSetup, Evaluation, EvaluationEnding,
     EvaluationError, EvaluationErrorKind, EvaluationOver, Grader,
 };
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// Options for the eval command.
@@ -225,7 +225,7 @@ pub async fn execute<'a>(
     let verdict = &results.verdict;
     let reasons = verdict.reasons.iter().map(ToString::to_string).collect();
     if results.summary.trials == 0 && over.ending != EvaluationEnding::Finished {
-        say_what_is_there(&over, args.out.as_deref(), output);
+        say_what_is_there(&over, output);
         return Err(CliError::eval_undecided(reasons));
     }
 
@@ -236,7 +236,7 @@ pub async fn execute<'a>(
             output.write_line(report::render(results, file.as_deref()).trim_end())?;
         }
     }
-    say_what_is_there(&over, args.out.as_deref(), output);
+    say_what_is_there(&over, output);
 
     // The results are out. Whatever failed after this point fails the
     // command without taking them back.
@@ -252,20 +252,21 @@ pub async fn execute<'a>(
 }
 
 /// Tells the person what [`what_is_there`], unless the command is quiet.
-fn say_what_is_there(over: &EvaluationOver, out: Option<&Path>, output: &OutputWriter) {
+fn say_what_is_there(over: &EvaluationOver, output: &OutputWriter) {
     if output.is_quiet() {
         return;
     }
-    for said in what_is_there(over, out) {
+    for said in what_is_there(over) {
         let _ = output.status(&said);
     }
 }
 
-/// What a person has to know of the files in `out` after an evaluation that
-/// ended early. Nothing when it did not, or when no files are kept.
-fn what_is_there(over: &EvaluationOver, out: Option<&Path>) -> Vec<String> {
+/// What a person has to know of the files after an evaluation that ended
+/// early. Nothing when it did not, or when no files are kept.
+fn what_is_there(over: &EvaluationOver) -> Vec<String> {
     let mut says = Vec::new();
-    let Some(out) = out.filter(|_| over.ending != EvaluationEnding::Finished) else {
+    let ended_early = over.ending != EvaluationEnding::Finished;
+    let Some(records) = over.records.as_ref().filter(|_| ended_early) else {
         return says;
     };
     let finished = over.results.summary.trials;
@@ -280,8 +281,12 @@ fn what_is_there(over: &EvaluationOver, out: Option<&Path>) -> Vec<String> {
     }
     if let Some(earlier) = &over.earlier_file {
         says.push(format!(
-            "'{}' is of an earlier run and was left as it was",
-            earlier.display()
+            "'{}' is of an earlier run and was left as it was{}",
+            earlier.display(),
+            match &over.file {
+                Some(part) => format!(". What this one had done is in '{}'", part.display()),
+                None => String::new(),
+            }
         ));
     }
     let cut_short = over.cut_short.len();
@@ -306,10 +311,7 @@ fn what_is_there(over: &EvaluationOver, out: Option<&Path>) -> Vec<String> {
         (None, Some(ended)) => ended.replace("the one", "the trial"),
         (None, None) => return says,
     };
-    says.push(format!(
-        "'{}' holds a record of {of}",
-        out.join("records").display()
-    ));
+    says.push(format!("'{}' holds a record of {of}", records.display()));
     says
 }
 

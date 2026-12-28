@@ -449,26 +449,82 @@ pub(crate) fn brief(plan: &RunPlan, check: Option<&str>, cases: Option<&str>) ->
     lines
 }
 
+/// What stands around what a run said in its row.
+struct Frame {
+    /// The number, and the set when there are two.
+    head: String,
+    /// What the run took, at the right.
+    took: String,
+    /// The columns left for what it said.
+    room: usize,
+}
+
+impl Frame {
+    fn of(run: &Run, compared: bool) -> Self {
+        let mut took = vec![match run.tool_calls.len() {
+            1 => "1 tool call".to_string(),
+            calls => format!("{calls} tool calls"),
+        }];
+        took.push(elapsed(run.took.as_secs()));
+        match run.cost_microusd {
+            Some(cost) => took.push(usd(cost)),
+            // A run that asked no model took no tokens worth a column.
+            None if run.usage.is_empty() => {}
+            None => took.push(tokens_in_short(
+                run.usage.sent_tokens(),
+                run.usage.output_tokens,
+            )),
+        }
+        let took = took.join(" · ");
+        let head = match run.set {
+            RunSet::Now if compared => format!("    {:>2}  set now   ", run.number),
+            _ if compared => format!("    {:>2}  recorded  ", run.number),
+            _ => format!("    {:>2}  ", run.number),
+        };
+        // What it took keeps its place at the right; what it said gives way.
+        let room = ROW.saturating_sub(width(&head) + 2 + 2 + width(&took));
+        Self { head, took, room }
+    }
+}
+
+/// Whether two answers begin with other lines and look the same in their
+/// rows, which are cut before the difference.
+fn differ_unseen(runs: &[Run], compared: bool) -> bool {
+    let mut seen: Vec<(String, &str)> = Vec::new();
+    for run in runs.iter().filter(|run| run.ending == RunEnding::Answered) {
+        let Some(line) = run.first_line() else {
+            continue;
+        };
+        let shown = truncate(line, Frame::of(run, compared).room.max(8));
+        if seen
+            .iter()
+            .any(|(row, whole)| *row == shown && *whole != line)
+        {
+            return true;
+        }
+        seen.push((shown, line));
+    }
+    false
+}
+
+/// How many answers have the same first line.
+fn alike(tally: &Tally) -> String {
+    let of = tally.answered;
+    match tally.began_alike {
+        _ if of == 1 => "1 run answered".to_string(),
+        0 | 1 => format!("no two of {of} answers have the same first line"),
+        2 if of == 2 => "both answers have the same first line".to_string(),
+        same if same == of => format!("all {of} answers have the same first line"),
+        same => format!("{same} of {of} answers have the same first line"),
+    }
+}
+
 /// One run's row: its number, how it ended, and what it took. Why a run
 /// failed is never cut short: a reason too long for the row is given whole
 /// on the lines under it. `compared` says that there are two sets, so that
 /// each row names its own.
 pub(crate) fn row(run: &Run, compared: bool) -> Vec<Line> {
-    let mut took = vec![match run.tool_calls.len() {
-        1 => "1 tool call".to_string(),
-        calls => format!("{calls} tool calls"),
-    }];
-    took.push(elapsed(run.took.as_secs()));
-    match run.cost_microusd {
-        Some(cost) => took.push(usd(cost)),
-        // A run that asked no model took no tokens worth a column.
-        None if run.usage.is_empty() => {}
-        None => took.push(tokens_in_short(
-            run.usage.sent_tokens(),
-            run.usage.output_tokens,
-        )),
-    }
-    let took = took.join(" · ");
+    let Frame { head, took, room } = Frame::of(run, compared);
 
     let (mark, tone, mut said) = match &run.ending {
         RunEnding::Passed => ("✓", Tone::Good, "passed".to_string()),
@@ -481,13 +537,6 @@ pub(crate) fn row(run: &Run, compared: bool) -> Vec<Line> {
         RunEnding::Broke { why } => ("✗", Tone::Bad, format!("did not finish: {why}")),
         _ => ("·", Tone::Dim, "stopped".to_string()),
     };
-    let head = match run.set {
-        RunSet::Now if compared => format!("    {:>2}  set now   ", run.number),
-        _ if compared => format!("    {:>2}  recorded  ", run.number),
-        _ => format!("    {:>2}  ", run.number),
-    };
-    // What it took keeps its place at the right; what it said gives way.
-    let room = ROW.saturating_sub(width(&head) + 2 + 2 + width(&took));
     // Where a line under the row begins.
     let margin = width(&head) + 2;
     let mut under = Vec::new();
@@ -563,10 +612,7 @@ fn passed(rate: Option<PassRate>, tally: &Tally) -> Option<String> {
         ),
         Some(rate) => format!("{} of {} passed", rate.passed, rate.of),
         // Without a check, how alike the answers began is what can be said.
-        None => format!(
-            "{} of {} answers began the same way",
-            tally.began_alike, tally.answered
-        ),
+        None => alike(tally),
     };
     if tally.broke > 0 {
         said.push_str(&format!(" · {} did not finish", tally.broke));
@@ -700,6 +746,11 @@ pub(crate) fn summary(
         lines.extend(said.map(|said| Line::plain(format!("  {said}"))));
         lines.extend(not_complete(tally.cut_off, ""));
     }
+    if differ_unseen(&over.runs, compared) {
+        lines.push(Line::dim(
+            "  rows that look the same are cut before their answers differ",
+        ));
+    }
 
     lines.extend(spent(&tally));
     lines.push(Line::dim(format!(
@@ -773,6 +824,33 @@ mod tests {
             model: Some(model.to_string()),
             location,
         }
+    }
+
+    #[test]
+    fn answers_that_differ_past_their_rows_are_not_left_to_look_the_same() {
+        let long = "The parser drops the last field when a line ends in a comma, ";
+        let ends = |ends: &[&str]| -> Vec<String> {
+            let answer = |(at, end): (usize, &&str)| {
+                run(at + 1, RunEnding::Answered, &format!("{long}{end}"))
+            };
+            let runs: Vec<Run> = ends.iter().enumerate().map(answer).collect();
+            text(&summary(&over(&runs, Path::new("/x")), false, false, None))
+        };
+        let note = "  rows that look the same are cut before their answers differ";
+
+        let said = ends(&["always", "always", "at times"]);
+        assert_eq!(said[0], "  2 of 3 answers have the same first line");
+        assert_eq!(said[1], note);
+
+        let said = ends(&["always", "at times", "never"]);
+        assert_eq!(said[0], "  no two of 3 answers have the same first line");
+
+        let said = ends(&["always", "always", "always"]);
+        assert_eq!(said[0], "  all 3 answers have the same first line");
+        assert!(!said.contains(&note.to_string()), "{said:#?}");
+
+        let said = ends(&["always"]);
+        assert_eq!(said[0], "  1 run answered");
     }
 
     #[test]
@@ -1053,7 +1131,7 @@ mod tests {
             false,
             None,
         ));
-        assert!(unchecked[0].contains("2 of 3 answers began the same way"));
+        assert!(unchecked[0].contains("2 of 3 answers have the same first line"));
 
         let none = text(&summary(
             &over(&runs[3..], Path::new("/x")),

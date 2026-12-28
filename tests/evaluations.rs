@@ -386,6 +386,93 @@ async fn a_caller_that_gives_up_stops_the_trials_and_an_earlier_file_stays() {
     assert_eq!(read(&place.results_file()), "earlier");
 }
 
+/// Everything below `folder`, by its path from there.
+fn files_in(folder: &Path) -> std::collections::BTreeMap<PathBuf, String> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(at) = folders.pop() {
+        for entry in std::fs::read_dir(at).expect("it can be listed") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let name = path.strip_prefix(folder).expect("it is below");
+                found.insert(name.to_path_buf(), read(&path));
+            }
+        }
+    }
+    found
+}
+
+/// The results of a run that was stopped had replaced those of a whole one,
+/// and its records those that they name.
+#[tokio::test]
+async fn a_part_of_the_trials_never_replaces_complete_results() {
+    let said = |text: &str| Round::text(text);
+    let first = [said("yes, one"), said("yes, two")];
+    let second = [said("yes, three"), endless()];
+    let third = [said("yes, four"), said("yes, five")];
+    let script = first.into_iter().chain(second).chain(third).collect();
+    let server = MockServer::start(script).await;
+    let place = Place::new(&server, "");
+    let cases = [case("a"), case("b")];
+    let prepare = || {
+        let setup = EvalSetup::new(place.dataset(&cases)).out(place.out());
+        place.prepare(setup)
+    };
+
+    let evaluation = prepare().await;
+    let over = evaluation.run().await.expect("it runs");
+    assert_eq!(over.file, Some(place.results_file()));
+    assert_eq!(over.records, Some(place.out().join("records")));
+    end(evaluation).await;
+    let whole = files_in(&place.out());
+    assert_eq!(whole.len(), 3, "{:?}", whole.keys());
+
+    // Stopped with one of two done.
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let evaluation = prepare().await;
+    let (front_end, mut hears) = front_end(&mut runtime).await;
+    let start = StartEvaluation::new(&front_end);
+    evaluation.handle().send(start).await;
+    while server.request_count() < 4 {
+        tokio::task::yield_now().await;
+    }
+    evaluation.handle().send(StopEvaluation).await;
+    let (_, over) = until_over(&mut hears).await;
+    end(evaluation).await;
+    let apart = place.out().join("unfinished");
+    assert_eq!(over.ending, EvaluationEnding::Stopped);
+    assert_eq!(over.file, Some(apart.join("results.json")));
+    assert_eq!(over.earlier_file, Some(place.results_file()));
+    assert_eq!(over.records, Some(apart.join("records")));
+    let mut there = files_in(&place.out());
+    there.retain(|name, _| !name.starts_with("unfinished"));
+    assert_eq!(there, whole);
+    let part = EvalResults::read(&apart.join("results.json")).expect("it reads");
+    assert!(part.interrupted);
+    let record = part.cases[0].trials[0].record_beside(&apart.join("results.json"));
+    assert!(read(&record.expect("a record")).contains("yes, three"));
+
+    // One that finishes takes the place, and leaves nothing of its own aside.
+    let evaluation = prepare().await;
+    let over = evaluation.run().await.expect("it runs");
+    end(evaluation).await;
+    assert_eq!(over.file, Some(place.results_file()));
+    assert_eq!(over.earlier_file, None);
+    let now = files_in(&place.out());
+    assert_eq!(
+        now.keys().collect::<Vec<_>>(),
+        whole.keys().collect::<Vec<_>>()
+    );
+    assert!(!apart.exists());
+    for trial in over.results.cases.iter().flat_map(|case| &case.trials) {
+        let record = trial.record_beside(&place.results_file());
+        let answer = trial.answer.as_deref().expect("an answer");
+        assert!(read(&record.expect("a record")).contains(answer));
+    }
+}
+
 /// What a job capped at 1,000 tokens comes to over four cases, when the
 /// first answer is `first` and takes more than that.
 async fn capped(first: &str, bar: Bar) -> (EvaluationOver, bool, usize) {
