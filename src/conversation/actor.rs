@@ -20,7 +20,7 @@ use crate::llm::SamplingParams;
 use crate::memory::{CompactionRecord, ContextWindow};
 use crate::messages::{CancelTurn, Content, Message, MessageRole};
 use crate::prompt::{
-    kept_rounds, streamed, BackgroundTurn, KeptWork, PromptBuilder, SharedToolSpec,
+    kept_rounds, streamed, BackgroundTurn, KeptWork, PromptBuilder, SentBeside, SharedToolSpec,
 };
 use crate::record::HistoryWindow;
 use crate::stream::CollectedResponse;
@@ -136,6 +136,22 @@ pub(super) struct PersonStops {
 #[derive(Clone, Debug)]
 pub(super) struct Settled;
 
+/// Asks what the next turn would be sent with besides its messages. Only
+/// while no turn runs: what was asked for meanwhile is not in the answer.
+#[acton_message]
+pub(super) struct SentBesideNow {
+    /// The system prompt to go by. `None` for the conversation's own.
+    pub(super) system: Option<String>,
+}
+
+/// Reply to [`SentBesideNow`].
+#[acton_message]
+pub(super) struct SentBesideSaid(pub(super) SentBeside);
+
+impl Request for SentBesideNow {
+    type Response = SentBesideSaid;
+}
+
 impl Request for Settle {
     type Response = Settled;
 }
@@ -236,6 +252,18 @@ pub(super) async fn start(dialogue: Dialogue) -> ActorHandle {
     conversation.mutate_on::<Settle>(|actor, ctx| {
         let operation = Operation::Acknowledge(ctx.reply_envelope());
         step(actor, |dialogue| dialogue.waiting.push_back(operation))
+    });
+    conversation.act_on::<SentBesideNow>(|actor, ctx| {
+        let Some(dialogue) = &actor.model.dialogue else {
+            return Reply::ready();
+        };
+        let (mut next, _) = dialogue.prompt(None);
+        if let Some(system) = &ctx.message().system {
+            next = next.system(system);
+        }
+        let said = SentBesideSaid(next.sent_beside());
+        let asker = ctx.reply_envelope();
+        Reply::pending(async move { asker.send(said).await })
     });
     conversation.mutate_on::<TurnOver>(|actor, ctx| {
         let ended = ctx.message().clone();

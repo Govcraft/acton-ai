@@ -50,7 +50,7 @@ use tokio::sync::{mpsc, watch};
 mod actor;
 mod adding;
 pub(crate) use actor::{is_tool_work, was_sent_last, TurnTaken};
-use actor::{Asker, Dialogue, Operation, PersonStops, SendTurn, Settle, Settled};
+use actor::{Asker, Dialogue, Operation, PersonStops, SendTurn, SentBesideNow, Settle, Settled};
 
 pub use adding::{Added, AddedMessage, Adding, Addition, AnythingToAdd};
 
@@ -1220,6 +1220,17 @@ impl Conversation {
             .await
             .map(|Settled| ())
             .map_err(|e| ActonAIError::prompt_failed(format!("conversation sync failed: {e}")))
+    }
+
+    /// What the next turn would be sent with besides its messages, with
+    /// `system` in place of the conversation's own prompt when it is given.
+    /// Ask only while no turn runs.
+    pub(crate) async fn sent_beside(
+        &self,
+        system: Option<String>,
+    ) -> Result<crate::prompt::SentBeside, AskError> {
+        let said = self.handle.ask(SentBesideNow { system }).await;
+        said.map(|said| said.0)
     }
 
     /// Stops the turn `turn_id` of this conversation because the person

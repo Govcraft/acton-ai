@@ -21,6 +21,7 @@ use super::choices::{self, Choices};
 use super::companions::{About, Companions, FilesAsked, Prepared};
 use super::errand::{Errand, ErrandOver, YourTurn};
 use super::ledger::{self, is_missing, Held, Ledger, NotKept, Place};
+use super::next;
 use super::note::{self, AnsweredBy, Receipt, Returned};
 use super::row::{self, Command, Printed, Question, RowId, What};
 use super::rules::{Effect, Event, Outcome, Refusal, Rules};
@@ -683,6 +684,7 @@ pub(super) fn configure(
     from_the_records(chat);
     asked::handlers(chat);
     choices::handlers(chat);
+    next::handlers(chat);
     back::handlers(chat);
 
     chat.after_start(|actor| {

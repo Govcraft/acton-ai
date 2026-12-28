@@ -68,6 +68,7 @@ mod launch;
 mod plan;
 pub(crate) mod rate;
 mod runs;
+mod sent;
 mod whom;
 
 use std::collections::HashMap;
@@ -91,6 +92,7 @@ use crate::types::{BatchId, ConversationId, TurnId};
 
 pub use error::{AgainError, AgainErrorKind};
 pub use rate::{Doubt, PassRate};
+pub use sent::{PromptFrom, PromptPart, SentWith};
 pub use whom::TurnAsked;
 
 /// The most runs one plan can hold.

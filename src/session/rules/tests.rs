@@ -465,6 +465,7 @@ fn another_try_that_waits_stays_through_a_pause() {
     rules.apply(try_again());
     rules.apply(Event::Paused);
     assert_eq!(saved(&mut rules, row), []);
+    assert!(!rules.is_at_rest(), "a try waits");
 
     let effects = rules.apply(Event::Resumed { at: at(12) });
 

@@ -115,7 +115,7 @@ pub(super) async fn make(
     let mut launch = Launch {
         ai: ai.clone(),
         how: Arc::clone(how),
-        provider: provider.clone(),
+        provider: whom.asks.clone(),
         sent,
         system,
         offered,
