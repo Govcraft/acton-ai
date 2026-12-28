@@ -5,6 +5,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+## 0.44.1 - 2026-12-28
+
+### Fixed
+
+- **`/again` could overwrite or delete a file of yours outside the project.** It
+  works in a copy of the repository. When a symbolic link was committed and you
+  had replaced it with a file or a folder of the same name without committing
+  that, making the copy wrote your new content through the old link, into the
+  file or folder the link leads to. If you had staged the new folder and then
+  deleted a file in it, the file of that name behind the link was deleted. The
+  fault is in 0.44.0, on Linux and macOS. Now nothing is written or removed
+  through a link.
+- The copy that `/again` works in is made, and is right, when a file became a
+  folder, or a folder a link, since the last commit. It was refused before.
+
 ## 0.44.0 - 2026-12-27
 
 ### Breaking

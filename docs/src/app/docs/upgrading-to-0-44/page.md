@@ -246,7 +246,7 @@ If you use the `acton-mcp` crate directly: `TransportPlan::Stdio` has a new fiel
 Run the command for each crate your project uses directly, and update them together.
 
 ```bash
-cargo add acton-ai@0.44.0
+cargo add acton-ai@0.44.1
 cargo add acton-llm@0.6.0
 cargo add acton-inference-accounting@0.6.0
 cargo add acton-mcp@0.2.1
