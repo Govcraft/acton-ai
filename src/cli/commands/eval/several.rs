@@ -278,7 +278,9 @@ fn noticed(notice: &LineupNotice, job: &str) -> Option<String> {
             )
         }
         LineupNotice::WorkInCopies => "the job can change files, so each model works in a copy \
-                                       of the repository. Files that git ignores are not in it"
+                                       of the repository. All of its trials share that copy: a \
+                                       later one sees what earlier ones did to the files. Files \
+                                       that git ignores are not in it"
             .to_string(),
         LineupNotice::NotCopied { servers, folders } => {
             let mut what = Vec::new();
@@ -362,7 +364,7 @@ fn render(over: &LineupOver, ran: &[CandidateOver]) -> String {
             let earlier = earlier.display();
             let _ = writeln!(
                 text,
-                "'{earlier}' has a result of every model and was left as it was."
+                "'{earlier}' is of an earlier run and was left as it was, with its results."
             );
         }
     }

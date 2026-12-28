@@ -11,6 +11,7 @@
 
 mod mock_llm;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -384,7 +385,9 @@ async fn a_lineup_without_all_results_leaves_one_that_has_them() {
         (&over.file, &over.earlier_file),
         (&Some(file.clone()), &None)
     );
-    let whole = std::fs::read(&file).expect("it is there");
+    let out = place.home.path().join("out");
+    let before = files_in(&out);
+    let first = over.id.clone();
 
     // Stopped as the second model begins.
     let lineup = prepare().await;
@@ -395,15 +398,96 @@ async fn a_lineup_without_all_results_leaves_one_that_has_them() {
     let (_, over) = until_over(&mut hears).await;
     end(lineup).await;
 
-    assert_eq!(
-        over.file,
-        Some(file.with_file_name("lineup-unfinished.json"))
-    );
+    let unfinished = out.join("unfinished");
+    assert_eq!(over.file, Some(unfinished.join("lineup.json")));
     assert_eq!(over.earlier_file, Some(file.clone()));
-    assert_eq!(std::fs::read(&file).expect("it is there"), whole);
-    let b = place.home.path().join("out/b/results.json");
-    let b = EvalResults::read(&b).expect("the second model's from before");
-    assert!(!b.interrupted);
+    let mut now = files_in(&out);
+    now.retain(|name, _| !name.starts_with("unfinished"));
+    assert_eq!(now, before, "the earlier one and all it names");
+    let part = LineupResults::read(&unfinished.join("lineup.json")).expect("it reads");
+    fits(&part, &unfinished.join("lineup.json"));
+
+    // The next one that is complete takes the place of both.
+    let lineup = prepare().await;
+    let over = lineup.run().await.expect("it runs");
+    end(lineup).await;
+    assert_eq!(
+        (&over.file, &over.earlier_file),
+        (&Some(file.clone()), &None)
+    );
+    assert_ne!(over.id, first);
+    assert!(!unfinished.exists());
+    let saved = LineupResults::read(&file).expect("it reads");
+    assert_eq!(saved, over.results);
+    fits(&saved, &file);
+    let names = |files: &BTreeMap<PathBuf, String>| files.keys().cloned().collect::<Vec<_>>();
+    assert_eq!(names(&files_in(&out)), names(&before));
+}
+
+/// Every evaluation that `lineup`, read from `file`, names is there, and has
+/// its records.
+fn fits(lineup: &LineupResults, file: &Path) {
+    for candidate in &lineup.finished {
+        let of = candidate.file_beside(file).expect("a name");
+        let results = EvalResults::read(&of).expect("its results are there");
+        assert_eq!(results.id, candidate.id);
+        for trial in results.cases.iter().flat_map(|case| &case.trials) {
+            let record = trial.record.as_ref().expect("a record");
+            assert!(of.with_file_name("").join(record).exists());
+        }
+    }
+}
+
+/// Every file below `folder` by its name in there, with what it holds.
+fn files_in(folder: &Path) -> BTreeMap<PathBuf, String> {
+    let mut files = BTreeMap::new();
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(next) = folders.pop() {
+        for entry in std::fs::read_dir(next).expect("a folder").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let name = path.strip_prefix(folder).expect("in there").to_path_buf();
+                files.insert(name, std::fs::read_to_string(&path).expect("text"));
+            }
+        }
+    }
+    files
+}
+
+#[tokio::test]
+async fn a_lineup_that_cannot_take_the_place_of_the_earlier_leaves_it_whole() {
+    let server = MockServer::start_looping(vec![Round::text("yes")]).await;
+    let place = Place::new(&[&server, &server], "");
+    let run = || async {
+        let setup = setup(place.eval(1), &["a", "b"]);
+        let lineup = Lineup::prepare(place.job(), setup).await;
+        let lineup = lineup.expect("it is ready");
+        let over = lineup.run().await.expect("it runs");
+        end(lineup).await;
+        over
+    };
+    let first = run().await;
+    let file = first.file.expect("a file");
+    let mut before = files_in(&place.out());
+    // The last model's records can't come here.
+    std::fs::remove_dir_all(place.out().join("b/records")).expect("removed");
+    std::fs::write(place.out().join("b/records"), "mine").expect("written");
+    before.retain(|name, _| !name.starts_with("b/records"));
+    before.insert("b/records".into(), "mine".to_string());
+
+    let over = run().await;
+
+    let why = over.not_written.expect("it says why");
+    assert!(why.contains("did not take the place"), "{why}");
+    let unfinished = place.out().join("unfinished/lineup.json");
+    assert_eq!(over.file, Some(unfinished.clone()));
+    assert_eq!(over.earlier_file, Some(file));
+    fits(&over.results, &unfinished);
+    let mut now = files_in(&place.out());
+    now.retain(|name, _| !name.starts_with("unfinished"));
+    assert_eq!(now, before);
 }
 
 #[tokio::test]

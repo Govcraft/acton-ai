@@ -10,28 +10,23 @@
 //! twice by itself.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use acton_reactive::prelude::*;
 use futures::future::BoxFuture;
 use runtime::sync::CancellationToken;
 
+use super::folder::Folder;
 use super::{LineupEntry, LineupError, LineupErrorKind, LineupResults};
+use crate::eval::place::Kept;
 use crate::eval::running::{
     nothing_ran, EvaluationEnding, EvaluationOver, EvaluationStarted, Listener, StartEvaluation,
     StopEvaluation, TrialFinished, TrialStarted,
 };
 use crate::eval::trial::Plan;
 use crate::job::Out;
-use crate::record::writer::write_whole;
 use crate::types::{EvalId, LineupId};
-
-/// The file in the line-up's folder that holds its results.
-pub(super) const LINEUP_FILE: &str = "lineup.json";
-/// Where a line-up without all of its results goes when the file before has
-/// them.
-const UNFINISHED_FILE: &str = "lineup-unfinished.json";
 
 /// To a line-up: run every candidate, and tell this actor how it goes.
 ///
@@ -154,7 +149,10 @@ pub struct CandidateOver {
     pub id: LineupId,
     /// What the candidate is called.
     pub name: String,
-    /// How its evaluation ended, and what it found.
+    /// How its evaluation ended, and what it found. The files it names are
+    /// in the folder `unfinished` while an earlier line-up's are in the
+    /// place they are for, and move there when the line-up is over with a
+    /// result of every candidate.
     pub over: EvaluationOver,
 }
 
@@ -170,13 +168,17 @@ pub struct LineupOver {
     /// The candidates side by side.
     pub results: LineupResults,
     /// The `lineup.json` that was written. None is when no trial finished.
-    /// It is called `lineup-unfinished.json` when a candidate has no result
-    /// here and every one had in the `lineup.json` that was there before.
+    /// It is in the folder `unfinished`, with the files of all candidates,
+    /// when one of them has no result here and an earlier line-up left a
+    /// `lineup.json`.
     pub file: Option<PathBuf>,
-    /// The `lineup.json` of an earlier line-up that is still there.
+    /// The `lineup.json` of an earlier line-up that is still there. The
+    /// results it names are as they were.
     pub earlier_file: Option<PathBuf>,
-    /// Why that file could not be written, when it could not. The results
-    /// stand: the trials were paid for.
+    /// Why the results are not in the `lineup.json` they were for. They
+    /// stand all the same, since the trials were paid for: when they could
+    /// not take the place of earlier ones, [`file`](Self::file) says where
+    /// they are.
     pub not_written: Option<String>,
 }
 
@@ -243,7 +245,7 @@ pub(super) struct Table {
     /// The candidates that run one after another, by their place.
     pub(super) lanes: Vec<Vec<usize>>,
     /// Where the files go, when they are kept.
-    pub(super) out: Option<PathBuf>,
+    pub(super) folder: Option<Folder>,
 }
 
 impl Table {
@@ -514,7 +516,15 @@ fn begin(actor: &mut Actor, listener: Listener) -> Result<BoxFuture<'static, ()>
     let begins: Vec<Begins> = (0..lanes)
         .filter_map(|lane| let_next_begin(actor, lane))
         .collect();
+    let folder = actor
+        .model
+        .table
+        .as_ref()
+        .and_then(|table| table.folder.clone());
     Ok(Reply::pending(async move {
+        if let Some(folder) = folder {
+            folder.begins().await;
+        }
         for begins in begins {
             begins.go(&listener).await;
         }
@@ -699,17 +709,16 @@ async fn close(table: Arc<Table>, began: Began, places: Vec<Place>, stopped: boo
         let ran = |done: usize| done > 0;
         let any = results.finished.iter().any(|it| ran(it.summary.trials))
             || results.not_finished.iter().any(|it| ran(it.done));
-        let file = table.out.as_ref().filter(|_| any);
-        let (file, not_written) = match file.map(|out| place_of(out, &results)) {
-            None => (None, None),
-            Some(file) => match write_whole(&file, "line-up", &results, &secrets) {
-                Ok(()) => (Some(file), None),
-                Err(error) => (None, Some(error.to_string())),
+        let models: Vec<&str> = table.seats.iter().map(|it| it.folder.as_str()).collect();
+        let Kept { file, not_written } = match table.folder.as_ref().filter(|_| any) {
+            None => Kept {
+                file: None,
+                not_written: None,
             },
+            Some(folder) => folder.keep(&models, &results, &secrets),
         };
-        let earlier_file = table.out.as_ref().map(|out| out.join(LINEUP_FILE));
-        let earlier_file =
-            earlier_file.filter(|earlier| file.as_ref() != Some(earlier) && earlier.exists());
+        let earlier_file = table.folder.as_ref().and_then(Folder::earlier);
+        let earlier_file = earlier_file.filter(|earlier| file.as_ref() != Some(earlier));
         LineupOver {
             id: table.id.clone(),
             stopped,
@@ -732,19 +741,6 @@ async fn close(table: Arc<Table>, began: Began, places: Vec<Place>, stopped: boo
     }
 }
 
-/// The file in `out` for `results`. One that lacks a candidate's result does
-/// not take the place of one that has them all, nor of one that can't be
-/// read.
-fn place_of(out: &Path, results: &LineupResults) -> PathBuf {
-    let file = out.join(LINEUP_FILE);
-    let has_all = |lineup: &LineupResults| lineup.not_finished.is_empty();
-    let is_there = file.symlink_metadata().is_ok();
-    if has_all(results) || !is_there || LineupResults::read(&file).is_ok_and(|it| !has_all(&it)) {
-        return file;
-    }
-    out.join(UNFINISHED_FILE)
-}
-
 /// The candidates as `places` has them, in the table's order.
 fn side_by_side(table: &Table, places: Vec<Place>) -> LineupResults {
     // Of a candidate that still ran, no results are known, but how far it
@@ -761,8 +757,9 @@ fn side_by_side(table: &Table, places: Vec<Place>) -> LineupResults {
             }
         };
         let mut entry = LineupEntry::new(&seat.name, results);
-        if let Some(name) = file.as_ref().and_then(|file| file.file_name()) {
-            entry = entry.saved_as(format!("{}/{}", seat.folder, name.to_string_lossy()));
+        let name = file.zip(table.folder.as_ref());
+        if let Some(name) = name.and_then(|(file, folder)| folder.name_of(&file)) {
+            entry = entry.saved_as(name);
         }
         entries.push(entry);
     }

@@ -136,8 +136,8 @@ pub enum LineupNotice {
 
 /// A folder's name for each of `candidates`, in their order. Each is one
 /// that no other has, also where a disk does not tell `A` from `a`.
-pub(super) fn folder_names(candidates: &[Candidate], reserved: &str) -> Vec<String> {
-    let mut taken = vec![reserved.to_ascii_lowercase()];
+pub(super) fn folder_names(candidates: &[Candidate], taken: &[&str]) -> Vec<String> {
+    let mut taken: Vec<String> = taken.iter().map(|it| it.to_ascii_lowercase()).collect();
     let mut names = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         let mut plain = String::new();
@@ -176,11 +176,12 @@ mod tests {
             "qwen3:4b",
             "../..",
             "lineup.json",
+            "Unfinished",
             "模型",
         ];
         let candidates = names.map(Candidate::new);
         assert_eq!(
-            folder_names(&candidates, "lineup.json"),
+            folder_names(&candidates, &["lineup.json", "unfinished"]),
             [
                 "luna",
                 "luna-effort-high",
@@ -189,6 +190,7 @@ mod tests {
                 "qwen3-4b",
                 "model",
                 "lineup.json-2",
+                "Unfinished-2",
                 "model-2",
             ]
         );
