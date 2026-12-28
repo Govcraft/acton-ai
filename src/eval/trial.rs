@@ -15,6 +15,7 @@ use tokio::time::timeout;
 use super::compare::Baseline;
 use super::failure::{held_against, TrialFailure};
 use super::grader::{Graded, Grader};
+use super::place::Place;
 use super::results::{DatasetInfo, Scored, TrialError, TrialResult};
 use super::verdict::Bar;
 use crate::again::bench::Trial;
@@ -45,7 +46,7 @@ pub(super) struct Plan {
     pub(super) trials: usize,
     pub(super) at_once: usize,
     /// Where the files go, when they are kept.
-    pub(super) out: Option<PathBuf>,
+    pub(super) place: Option<Place>,
     pub(super) grader: Option<Grader>,
     pub(super) baseline: Option<Baseline>,
     pub(super) bar: Bar,
@@ -117,7 +118,7 @@ impl Plan {
     /// case's place in the dataset, so a listing reads in dataset order and
     /// two ids that differ only in punctuation cannot collide.
     fn record_name(&self, trial: Trial) -> Option<String> {
-        self.out.as_ref()?;
+        self.place.as_ref()?;
         let id: String = self.cases[trial.case]
             .id
             .chars()
@@ -139,7 +140,8 @@ impl Plan {
 
     /// The file a trial's record is written to, as the trial goes.
     pub(super) fn record_file(&self, trial: Trial) -> Option<PathBuf> {
-        Some(self.out.as_ref()?.join(self.record_name(trial)?))
+        let name = self.record_name(trial)?;
+        Some(self.place.as_ref()?.record_file(&name))
     }
 
     /// The keys that nothing that leaves the evaluation may hold.

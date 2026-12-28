@@ -94,6 +94,10 @@ impl EvalSetup {
 
     /// Writes `results.json` into this folder, and one run record for each
     /// trial into its folder `records`. Only their owner can read them.
+    ///
+    /// Complete results that are there already are replaced once every trial
+    /// is done. Until then, and for good when the evaluation ends early, this
+    /// one's files are in the folder `unfinished` beside them.
     pub fn out(mut self, folder: impl Into<PathBuf>) -> Self {
         self.out = Some(folder.into());
         self

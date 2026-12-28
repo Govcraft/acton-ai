@@ -186,7 +186,9 @@ evaluation.handle().send(StopEvaluation).await;
 
 After a cap the verdict is undecided. It is a missed bar only when the bar would be missed even with every other trial counted as passed. That reason then comes first in `verdict.reasons`.
 
-`cut_short` lists the trials that began and are in no result, with the records they had begun. `earlier_file` is the `results.json` of an earlier run that is still there because this one wrote none.
+`cut_short` lists the trials that began and are in no result, with the records they had begun. `earlier_file` is the `results.json` of an earlier run that is still there, because this one wrote none or did not finish. `records` is the folder with this run's records.
+
+A part of the trials never takes the place of complete results. When `out` holds such results already, the evaluation works in the folder `unfinished` beside them. Once every trial is done, its results and records move into their place. If it ends early they stay where they are, and `file` names them. A path you kept from `TrialStarted` is out of date after a finished evaluation: use `TrialResult::record_beside`.
 
 If the file can't be written, `not_written` says why and the results still arrive.
 
