@@ -12,7 +12,10 @@ use tokio::sync::mpsc;
 
 use super::progress::{end_the_line, line, of_a_cap, seconds};
 use super::report::{counted, judged};
-use super::{in_words, not_prepared, or_not_written, say_what_is_there, EvalArgs};
+use super::{
+    in_words, not_copied, not_prepared, or_not_written, say_copies_left, say_what_is_there,
+    EvalArgs,
+};
 use crate::accounting::pricing::Usd;
 use crate::accounting::BudgetEvent;
 use crate::cli::commands::job::{self, Described};
@@ -63,12 +66,7 @@ pub(super) async fn execute(
     let lines = (!output.is_quiet()).then(|| OutputWriter::new(output.mode()));
     let ran = until_over(&lineup, lines, ended).await;
     let used = lineup.shutdown(job::LONGEST_COUNT).await;
-    for folder in &used.copies_left {
-        let _ = output.status(&format!(
-            "a copy of the files could not be removed: '{}'",
-            folder.display()
-        ));
-    }
+    say_copies_left(&used.copies_left, output);
     let Ran { over, candidates } = ran?;
     let results = &over.results;
     match output.mode() {
@@ -280,19 +278,10 @@ fn noticed(notice: &LineupNotice, job: &str) -> Option<String> {
         LineupNotice::WorkInCopies => "the job can change files, so each model works in a copy \
                                        of the repository. Files that git ignores are not in it"
             .to_string(),
-        LineupNotice::NotCopied { servers, folders } => {
-            let mut what = Vec::new();
-            if !servers.is_empty() {
-                let one = servers.len() == 1;
-                let kind = if one { "MCP server" } else { "MCP servers" };
-                what.push(format!("the {kind} {}", quoted(servers)));
-            }
-            what.extend(folders.iter().map(|it| format!("'{}'", it.display())));
-            format!(
-                "{} can't be copied, so one model can find there what another did",
-                listed(&what)
-            )
-        }
+        LineupNotice::NotCopied { servers, folders } => format!(
+            "{} can't be copied, so one model can find there what another did",
+            not_copied(servers, folders)
+        ),
     })
 }
 
@@ -319,7 +308,7 @@ fn too_few(cases: usize, needed: usize) -> String {
 }
 
 /// `'a'`, `'a' and 'b'`, or `'a', 'b' and 'c'`.
-fn quoted(names: &[impl AsRef<str>]) -> String {
+pub(super) fn quoted(names: &[impl AsRef<str>]) -> String {
     let quoted: Vec<String> = names
         .iter()
         .map(|it| format!("'{}'", it.as_ref()))
@@ -327,7 +316,7 @@ fn quoted(names: &[impl AsRef<str>]) -> String {
     listed(&quoted)
 }
 
-fn listed(parts: &[String]) -> String {
+pub(super) fn listed(parts: &[String]) -> String {
     match parts {
         [] => String::new(),
         [only] => only.clone(),

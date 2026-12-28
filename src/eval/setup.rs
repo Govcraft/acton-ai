@@ -42,6 +42,7 @@ pub struct EvalSetup {
     pub(super) baseline: Option<Baseline>,
     pub(super) bar: Option<Bar>,
     pub(super) out: Option<PathBuf>,
+    pub(super) in_a_copy: bool,
 }
 
 impl EvalSetup {
@@ -56,6 +57,7 @@ impl EvalSetup {
             baseline: None,
             bar: None,
             out: None,
+            in_a_copy: false,
         }
     }
 
@@ -103,6 +105,27 @@ impl EvalSetup {
         self
     }
 
+    /// Has a job that can change files work in a copy of its git
+    /// repository, so that the trials leave the original as it is. A job
+    /// that only reads works in the original all the same.
+    ///
+    /// The copy has the files as they are at the start, changes that are not
+    /// committed included, without those that git ignores. All trials work
+    /// in the one copy. A grader command runs there, and a grader function
+    /// finds it in [`Graded::workspace`](super::Graded::workspace).
+    /// [`shutdown`](super::Evaluation::shutdown) removes it with everything
+    /// the job did there. What an MCP server does, and what a command does in
+    /// folders outside the workspace, is not in a copy: see
+    /// [`EvalNotice::NotCopied`].
+    ///
+    /// Outside a git repository such a job is
+    /// [refused](EvaluationErrorKind::NotInGit). A
+    /// [`Lineup`](super::Lineup) makes copies whether or not this is said.
+    pub const fn in_a_copy(mut self) -> Self {
+        self.in_a_copy = true;
+        self
+    }
+
     /// The bar the results are held to.
     pub(super) fn in_force(&self) -> Bar {
         match (self.bar, &self.baseline) {
@@ -136,8 +159,8 @@ impl EvalSetup {
     }
 }
 
-/// Something about the cases that a person should know before the trials
-/// are paid for. It keeps nothing from running.
+/// Something that a person should know before the trials are paid for. It
+/// keeps nothing from running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EvalNotice {
@@ -157,6 +180,17 @@ pub enum EvalNotice {
         cases: usize,
         /// The tools, each once.
         tools: Vec<String>,
+    },
+    /// The job can change files, so it works in a
+    /// [copy](EvalSetup::in_a_copy) of the repository.
+    WorksInACopy,
+    /// What the job can reach that is not in the copy.
+    NotCopied {
+        /// The MCP servers it has. What they do is up to them.
+        servers: Vec<String>,
+        /// The folders outside the workspace that its commands may write
+        /// in.
+        folders: Vec<PathBuf>,
     },
 }
 
@@ -218,6 +252,9 @@ fn lacking(cases: &[Case], lacks: impl Fn(&Case) -> Vec<String>) -> Option<(usiz
 pub struct EvaluationError {
     /// What is in the way.
     pub kind: EvaluationErrorKind,
+    /// The folder with the [copy](EvalSetup::in_a_copy) that was made of the
+    /// files, when it could not be removed.
+    pub copy_left: Option<PathBuf>,
 }
 
 /// What is in the way of an evaluation.
@@ -254,6 +291,23 @@ pub enum EvaluationErrorKind {
         /// The job.
         job: String,
     },
+    /// A [copy](EvalSetup::in_a_copy) was asked for, and the job's workspace
+    /// is in no git repository.
+    NotInGit {
+        /// The workspace.
+        workspace: PathBuf,
+    },
+    /// A copy was asked for, and git ignores the workspace or finds no file
+    /// in it, so the copy would be without it.
+    LeftOutByGit {
+        /// The workspace.
+        workspace: PathBuf,
+    },
+    /// The files could not be copied.
+    NoCopy {
+        /// Why.
+        why: String,
+    },
     /// It was started before. Another run is another
     /// [`Evaluation`](super::Evaluation).
     StartedAlready,
@@ -274,7 +328,10 @@ impl EvaluationError {
 
 impl From<EvaluationErrorKind> for EvaluationError {
     fn from(kind: EvaluationErrorKind) -> Self {
-        Self { kind }
+        Self {
+            kind,
+            copy_left: None,
+        }
     }
 }
 
@@ -312,6 +369,20 @@ impl fmt::Display for EvaluationErrorKind {
                 "case '{case}' has no input, and the job '{job}' has no message_template to make \
                  one from its params"
             ),
+            Self::NotInGit { workspace } => write!(
+                f,
+                "the job can change files and was to work in a copy of them, and '{}' is not in a \
+                 git repository; run it in one, or give the job only tools that read",
+                workspace.display()
+            ),
+            Self::LeftOutByGit { workspace } => write!(
+                f,
+                "the job can change files and was to work in a copy of them, and git ignores '{}' \
+                 or has no file in it; add a file there that git does not ignore, or give the job \
+                 only tools that read",
+                workspace.display()
+            ),
+            Self::NoCopy { why } => write!(f, "the files could not be copied: {why}"),
             Self::StartedAlready => f.write_str("the evaluation was started before"),
             Self::Stopped => f.write_str("the evaluation has stopped"),
         }

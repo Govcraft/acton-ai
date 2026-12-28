@@ -149,8 +149,9 @@ async fn until_over(
 
 async fn end(evaluation: Evaluation) {
     let used = evaluation.shutdown(LIMIT).await;
-    assert!(used.settled, "everything was over");
-    used.stopped.expect("it stops");
+    assert!(used.usage.settled, "everything was over");
+    used.usage.stopped.expect("it stops");
+    assert_eq!(used.copy_left, None);
 }
 
 fn read(path: &Path) -> String {

@@ -28,7 +28,7 @@ async fn evaluate() -> Result<bool, Box<dyn std::error::Error>> {
 
     let evaluation = Evaluation::prepare(job, setup).await?;
     let over = evaluation.run().await?;
-    evaluation.shutdown(Duration::from_secs(10)).await.stopped?;
+    evaluation.shutdown(Duration::from_secs(10)).await.usage.stopped?;
 
     for reason in &over.results.verdict.reasons {
         println!("{reason}");
@@ -53,6 +53,7 @@ The program has to call `run_if_sandbox_child()` first in `main`, as for any job
 | `baseline(…)` | Compares with an earlier run, case by case |
 | `bar(…)` | The lowest pass rate, and how far it may fall from the baseline |
 | `out("eval/main")` | Writes `results.json` and one record per trial into this folder |
+| `in_a_copy()` | A job that can change files works in a copy of its git repository. `shutdown` removes the copy, and `copy_left` names it if it could not |
 
 Without a bar every trial has to pass. With a baseline and no bar, the pass rate may not fall.
 

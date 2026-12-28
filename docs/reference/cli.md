@@ -1252,6 +1252,14 @@ jq '.summary, .verdict' eval/results.json
 jq -r '.cases[] | select(.pass_rate < 1) | .trials[] | select(.passed | not) | .record' eval/results.json
 ```
 
+`--copy` has a job that can change files work in a copy of its git repository, so
+your own files stay as they are. The copy holds the files as they are at the
+start, changes you have not committed included, but none that git ignores. All
+trials work in that one copy, a grader command runs in it, and it is removed at the
+end with what the job did there. An MCP server, and a command in a folder outside
+the project, can still change things: the command names them before it starts.
+Outside a repository such a job is refused. A job that only reads works in place.
+
 An answer that reached its token limit is checked like any other. The report
 counts such trials, and `results.json` marks each with `cut_off`: raise
 `max_tokens` before you judge the job by them.

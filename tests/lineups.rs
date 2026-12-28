@@ -18,10 +18,10 @@ use std::time::Duration;
 
 use acton_ai::accounting::Budget;
 use acton_ai::eval::{
-    Candidate, CandidateOver, CandidateStarted, CandidateState, DatasetFile, EvalResults,
-    EvalSetup, Grader, Lineup, LineupErrorKind, LineupNotice, LineupOver, LineupResults,
-    LineupSetup, ReadLineup, StartLineup, StopLineup, TrialFinished, TrialStarted, WhyInTurn,
-    WhyNotFinished,
+    Candidate, CandidateOver, CandidateStarted, CandidateState, DatasetFile, EvalNotice,
+    EvalResults, EvalSetup, Evaluation, EvaluationErrorKind, Grader, Lineup, LineupErrorKind,
+    LineupNotice, LineupOver, LineupResults, LineupSetup, ReadLineup, StartLineup, StopLineup,
+    TrialFinished, TrialStarted, WhyInTurn, WhyNotFinished,
 };
 use acton_ai::job::JobSetup;
 use acton_ai::llm::SamplingParams;
@@ -597,6 +597,52 @@ async fn a_grader_judges_the_files_of_the_model_it_is_asked_about() {
         assert_eq!(passed, [("a", 1), ("b", 0)], "{line}");
         end(lineup).await;
     }
+}
+
+/// The same for one model, when it is asked for.
+#[cfg(unix)]
+#[tokio::test]
+async fn one_evaluation_can_work_in_a_copy_too() {
+    let server = MockServer::start_looping(vec![
+        Round::tool_call("call_1", "write_file", note_tool()),
+        Round::text("yes"),
+    ])
+    .await;
+    let writes = "tools = [\"read_file\", \"write_file\"]\n";
+    let place = Place::new(&[&server], writes);
+    let eval = || {
+        let looks = Grader::command("grep -q 'a model was here' notes.txt");
+        place.eval(1).grader(looks).in_a_copy()
+    };
+    let refused = Evaluation::prepare(place.job(), eval()).await;
+    let refused = refused.expect_err("it is in no repository");
+    let not_in_git = matches!(refused.kind, EvaluationErrorKind::NotInGit { .. });
+    assert!(not_in_git, "{refused}");
+    assert_eq!(server.request_count(), 0);
+
+    place.committed();
+    let evaluation = Evaluation::prepare(place.job(), eval()).await;
+    let evaluation = evaluation.expect("it is ready");
+    assert_eq!(evaluation.notices(), [EvalNotice::WorksInACopy]);
+    let folder = evaluation.facts().workspace;
+    let over = evaluation.run().await.expect("it runs");
+    assert!(over.results.verdict.passed, "{:#?}", over.results.cases);
+    let note = |folder: &Path| std::fs::read_to_string(folder.join("notes.txt")).expect("read");
+    assert_eq!(note(&folder), "a model was here\n");
+    assert_eq!(note(&place.work()), "as it was\n");
+    let used = evaluation.shutdown(LIMIT).await;
+    assert_eq!(used.copy_left, None);
+    assert!(!folder.exists());
+
+    // A job that only reads needs none, in a repository or not.
+    let reads = Place::new(&[&server], "tools = [\"read_file\"]\n");
+    let setup = reads.eval(1).in_a_copy();
+    let evaluation = Evaluation::prepare(reads.job(), setup).await;
+    let evaluation = evaluation.expect("it is ready");
+    assert_eq!(evaluation.notices(), []);
+    let work = reads.work().canonicalize().expect("a folder");
+    assert_eq!(evaluation.facts().workspace, work);
+    evaluation.shutdown(LIMIT).await;
 }
 
 #[tokio::test]

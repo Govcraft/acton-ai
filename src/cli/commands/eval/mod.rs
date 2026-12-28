@@ -103,6 +103,13 @@ pub struct EvalArgs {
     )]
     pub grader_timeout: u64,
 
+    /// Have a job that can change files work in a copy of its git
+    /// repository, so that the trials leave your files as they are. The copy
+    /// is removed at the end, with what the job did there. With --model each
+    /// model has a copy in any case.
+    #[arg(long)]
+    pub copy: bool,
+
     /// Sampling settings that override the job and its provider.
     #[command(flatten)]
     pub sampling: SamplingArgs,
@@ -219,7 +226,9 @@ pub async fn execute<'a>(
     let over = progress::until_over(&evaluation, lines, &ended).await;
     // After the file, which has to be there however the job comes down when
     // a person has ended the evaluation.
-    let stopped = evaluation.shutdown(job::LONGEST_COUNT).await.stopped;
+    let used = evaluation.shutdown(job::LONGEST_COUNT).await;
+    say_copies_left(used.copy_left.as_slice(), output);
+    let stopped = used.usage.stopped;
     let over = over?;
     let results = &over.results;
     let verdict = &results.verdict;
@@ -264,6 +273,17 @@ fn or_not_written(
         let _ = output.status(&why);
     }
     failure
+}
+
+/// Names the copies of the files that could not be removed. They take room,
+/// so it is said to a quiet command too.
+fn say_copies_left(folders: &[PathBuf], output: &OutputWriter) {
+    for folder in folders {
+        let _ = output.status(&format!(
+            "a copy of the files could not be removed: '{}'",
+            folder.display()
+        ));
+    }
 }
 
 /// Tells the person what [`what_is_there`], unless the command is quiet.
@@ -355,11 +375,21 @@ fn set_up(args: &EvalArgs) -> Result<EvalSetup, CliError> {
     if let Some(out) = &args.out {
         setup = setup.out(out);
     }
+    if args.copy {
+        setup = setup.in_a_copy();
+    }
     Ok(setup)
 }
 
 /// What to tell a person whose evaluation did not start.
 fn not_prepared(error: EvaluationError, no_provider: Option<CliError>) -> CliError {
+    if let Some(folder) = error.copy_left {
+        let folder = folder.display();
+        let kind = error.kind;
+        return CliError::request(format!(
+            "{kind}. A copy of the files could not be removed: '{folder}'"
+        ));
+    }
     match error.kind {
         EvaluationErrorKind::Job(error) => job::did_not_start(error, no_provider),
         EvaluationErrorKind::NothingChecked { dataset, case } => CliError::request(format!(
@@ -371,8 +401,8 @@ fn not_prepared(error: EvaluationError, no_provider: Option<CliError>) -> CliErr
     }
 }
 
-/// What to say before the trials about cases that the job `job` can't run
-/// as they were recorded. `None` for a notice this version has no words for.
+/// What to say before the trials, such as about cases that the job `job`
+/// can't run as they were recorded. `None` for a notice this version has no words for.
 fn in_words(notice: &EvalNotice, job: &str) -> Option<String> {
     match notice {
         EvalNotice::LiveToolsMissing { cases, tools } => {
@@ -403,7 +433,30 @@ fn in_words(notice: &EvalNotice, job: &str) -> Option<String> {
                 if tools.len() == 1 { "it" } else { "them" },
             ))
         }
+        EvalNotice::WorksInACopy => Some(
+            "the job can change files, so it works in a copy of the repository, which is removed \
+             at the end. Files that git ignores are not in it"
+                .to_string(),
+        ),
+        EvalNotice::NotCopied { servers, folders } => Some(format!(
+            "{} can't be copied, so the job can change something there",
+            not_copied(servers, folders)
+        )),
     }
+}
+
+/// Names what a job reaches outside a copy of its files.
+fn not_copied(servers: &[String], folders: &[PathBuf]) -> String {
+    let mut what = Vec::new();
+    if !servers.is_empty() {
+        let kind = match servers {
+            [_] => "MCP server",
+            _ => "MCP servers",
+        };
+        what.push(format!("the {kind} {}", several::quoted(servers)));
+    }
+    what.extend(folders.iter().map(|it| format!("'{}'", it.display())));
+    several::listed(&what)
 }
 
 #[cfg(test)]

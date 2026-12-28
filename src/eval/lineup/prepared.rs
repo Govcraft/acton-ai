@@ -16,12 +16,12 @@ use super::lanes::{lanes, shares, Lane, WhyInTurn};
 use super::setup::{folder_names, LineupNotice, LineupSetup};
 use super::{LineupError, LineupErrorKind, LineupResults};
 use crate::accounting::BudgetStatus;
-use crate::again::files::{why_no_copy, FilesCopy, WhyNoCopy};
+use crate::again::files::FilesCopy;
+use crate::eval::copies::{self, NotCopied};
 use crate::eval::evaluation::Evaluation;
 use crate::eval::place::Place;
 use crate::eval::setup::{EvalSetup, EvaluationError};
 use crate::facade::{ActonAI, FinalUsage};
-use crate::job::ready::folder_at;
 use crate::job::{JobFacts, JobSetup, Out};
 use crate::llm::SamplingParams;
 use crate::types::{EvalId, LineupId};
@@ -219,22 +219,14 @@ impl Lineup {
         }
         let for_all = |why: EvaluationError| LineupErrorKind::Setup(Box::new(why));
         eval.check().map_err(|kind| for_all(kind.into()))?;
-        let copies = job
-            .may_change_files()
-            .await
-            .map_err(|error| for_all(error.into()))?;
+        let workspace = copies::to_copy(&job).await.map_err(|why| match why {
+            NotCopied::Job(error) => for_all(error.into()),
+            NotCopied::NotInGit(workspace) => LineupErrorKind::NotInGit { workspace },
+            NotCopied::LeftOutByGit(workspace) => LineupErrorKind::LeftOutByGit { workspace },
+        })?;
+        let in_copies = workspace.is_some();
         let mut jobs = Vec::with_capacity(candidates.len());
-        if copies {
-            let workspace = folder_at(job.workspace())
-                .await
-                .map_err(|error| for_all(error.into()))?;
-            match why_no_copy(&workspace).await {
-                None => {}
-                Some(WhyNoCopy::NotInGit) => return Err(LineupErrorKind::NotInGit { workspace }),
-                Some(WhyNoCopy::LeftOutByGit) => {
-                    return Err(LineupErrorKind::LeftOutByGit { workspace })
-                }
-            }
+        if let Some(workspace) = workspace {
             // All of them before the first job starts, so that each has the
             // files as they are now.
             for _ in &candidates {
@@ -246,8 +238,6 @@ impl Lineup {
             jobs.resize(candidates.len(), job.clone());
         }
 
-        // Where a grader's command runs when there are no copies.
-        let here = std::env::current_dir().ok();
         let folders = folder_names(&candidates, LINEUP_FILE);
         let out = eval.out.clone();
         let mut seats: Vec<Seat> = Vec::with_capacity(candidates.len());
@@ -258,21 +248,17 @@ impl Lineup {
             if let Some(out) = &out {
                 eval = eval.out(out.join(&folder));
             }
-            // A command that looks at the files has to see the candidate's.
             if let Some(copy) = begun.copies.get(at) {
-                let like = match &here {
-                    Some(here) => copy.folder_like(here).await,
-                    None => None,
-                };
-                let folder = like.unwrap_or_else(|| copy.workspace().to_path_buf());
-                eval.grader = eval.grader.map(|grader| grader.running_in(folder));
+                if let Some(grader) = eval.grader.take() {
+                    eval.grader = Some(copies::judging_in(grader, copy).await);
+                }
             }
             let job = job.further_overriding(candidate.over).no_stand_ins();
             // The first holds the books for the others.
             let first = begun.evaluations.first();
             let books = engine.or_else(|| first.map(|first| first.plan().job.engine()));
             let books = books.cloned();
-            let evaluation = Box::pin(Evaluation::preparing(job, eval, books.as_ref(), true))
+            let evaluation = Box::pin(Evaluation::starting(job, eval, books.as_ref(), true))
                 .await
                 .map_err(|why| LineupErrorKind::Candidate {
                     name: candidate.name.clone(),
@@ -287,9 +273,8 @@ impl Lineup {
             });
             begun.evaluations.push(evaluation);
             if let Some(copy) = begun.copies.get(at) {
-                let inner = &plan.job.engine().inner;
-                let closed = [&inner.kept_out[..], &inner.shielded[..]].concat();
-                copy.leave_out(&closed).await.map_err(no_copy)?;
+                let closed = copies::close(copy, plan.job.engine()).await;
+                closed.map_err(no_copy)?;
             }
             let asked = Asked {
                 provider: facts.provider,
@@ -310,7 +295,7 @@ impl Lineup {
             None => None,
         };
         let lanes = lanes(&shared_by(&begun.evaluations, caps.as_ref()));
-        let notices = notices(&begun.evaluations, &seats, &lanes, &eval, copies, &job);
+        let notices = notices(&begun.evaluations, &seats, &lanes, &eval, in_copies, &job);
         let table = Arc::new(Table {
             id: LineupId::new(),
             seats,
@@ -420,10 +405,10 @@ impl Lineup {
         let mut evaluations = self.evaluations.into_iter();
         let first = evaluations.next();
         for evaluation in evaluations.rev() {
-            settled &= evaluation.shutdown(left()).await.settled;
+            settled &= evaluation.shutdown(left()).await.usage.settled;
         }
         let mut usage = match first {
-            Some(first) => first.shutdown(left()).await,
+            Some(first) => first.shutdown(left()).await.usage,
             // There is always one: a line-up of none is refused.
             None => FinalUsage {
                 usage: None,
