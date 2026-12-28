@@ -190,7 +190,11 @@ After a cap the verdict is undecided. It is a missed bar only when the bar would
 
 A part of the trials never takes the place of complete results. When `out` holds such results already, the evaluation works in the folder `unfinished` beside them. Once every trial is done, its results and records move into their place. If it ends early they stay where they are, and `file` names them. A path you kept from `TrialStarted` is out of date after a finished evaluation: use `TrialResult::record_beside`.
 
-If the file can't be written, `not_written` says why and the results still arrive.
+A pass rate counts every trial, so a provider that was down lowers it. `TrialResult::outcome` tells `Wrong` from `NotJudged`. A model that said nothing, used up its rounds or went in circles is wrong. After any other error nothing is known of the answer. `answers()` on a case, on the results and on their summary counts the answers that were right, those that were judged, and the trials that were not judged. The bar still goes by the pass rate.
+
+`ToolCallRecord::had_nobody_to_ask` finds the calls in a trial's record that were refused because the job did not approve them in writing and nobody was there to ask.
+
+If the file can't be written, `not_written` says why and the results still arrive. When complete results can't take the place of earlier ones, such as when a record can't be moved, they are written to `unfinished`, `file` names them, and the earlier ones stay as they were.
 
 The API keys of the job's configuration are taken out of answers, failures and errors before anything leaves the evaluation. A grader gets the answer as the model wrote it.
 

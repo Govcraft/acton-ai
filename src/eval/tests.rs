@@ -612,7 +612,15 @@ fn a_saved_run_comes_to_the_same_numbers_when_judged_again() {
     let verdict = later.held_to(Bar::default().max_drop(0.05), Some(&before));
     assert!(verdict.undecided);
     assert_eq!(said(&verdict), said(&later.verdict));
-    assert_eq!(Summary::of(&later.cases), later.summary);
+    let summed = Summary::of(&later.cases);
+    // Nor did it count these.
+    assert_eq!((summed.not_judged, later.summary.not_judged), (2, 0));
+    assert_eq!(later.answers(), summed.answers());
+    let as_then = Summary {
+        not_judged: 0,
+        ..summed
+    };
+    assert_eq!(as_then, later.summary);
 }
 
 #[test]
@@ -950,4 +958,50 @@ fn results_with_trials_that_a_cap_kept_from_running_are_no_baseline() {
     let rounds = ActonAIError::tool_rounds_exceeded(10).to_string();
     let (_dir, path) = written(&saved(&rounds));
     assert_eq!(Baseline::read(&path).expect("it reads").cases.len(), 1);
+}
+
+#[test]
+fn only_what_the_model_did_makes_a_trial_without_an_answer_wrong() {
+    let ended_by = |kind: &str| failing_with(case("a", 0, 1), kind).trials[0].outcome();
+
+    assert_eq!(trial(1, true).outcome(), TrialOutcome::Right);
+    assert_eq!(trial(1, false).outcome(), TrialOutcome::Wrong);
+    for kind in ["no_answer", "limit_reached", "no_progress"] {
+        assert_eq!(ended_by(kind), TrialOutcome::Wrong, "{kind}");
+    }
+    for kind in ["provider", "sign_in_required", "grader", "runtime", "new"] {
+        assert_eq!(ended_by(kind), TrialOutcome::NotJudged, "{kind}");
+    }
+
+    // Before 0.45 a trial that a spending cap refused was in the results.
+    let mut refused = failing_with(case("a", 0, 1), "limit_reached");
+    let error = refused.trials[0].error.as_mut().expect("it failed");
+    error.message = "over budget: the request was refused before it was sent".to_string();
+    assert_eq!(refused.trials[0].outcome(), TrialOutcome::NotJudged);
+}
+
+#[test]
+fn trials_that_were_not_judged_are_counted_apart_from_the_answers() {
+    let cases = [
+        failing_with(case("a", 1, 3), "provider"),
+        failing_with(case("b", 1, 2), "no_answer"),
+        case("c", 0, 1),
+    ];
+    let counted = |right, judged, not_judged| Answers {
+        right,
+        judged,
+        not_judged,
+    };
+
+    assert_eq!(cases[0].answers(), counted(1, 1, 2));
+    assert_eq!(cases[1].answers(), counted(1, 2, 0));
+    let summary = judged(&cases, Bar::default(), None).summary;
+    assert_eq!(summary.answers(), counted(2, 4, 2));
+    assert_eq!(
+        summary.answers(),
+        Answers::of(cases.iter().flat_map(|it| &it.trials))
+    );
+    // The pass rate still counts every trial.
+    assert!(close(summary.pass_rate, (1.0 / 3.0 + 0.5) / 3.0));
+    assert_eq!((summary.errors, summary.not_judged), (3, 2));
 }

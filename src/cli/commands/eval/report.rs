@@ -3,7 +3,7 @@
 use super::progress::seconds;
 use crate::accounting::pricing::Usd;
 use crate::again::Doubt;
-use crate::eval::{percent, CaseResult, Comparison, EvalResults, Missed, Summary};
+use crate::eval::{percent, Answers, CaseResult, Comparison, EvalResults, Missed, Summary};
 use std::fmt::Write as _;
 
 /// How wide a failure reason may run before it is cut.
@@ -79,14 +79,17 @@ pub(super) fn render(results: &EvalResults, results_file: Option<&str>) -> Strin
         }
     }
     text.push('\n');
-    let trials = results.cases.iter().flat_map(|case| &case.trials);
-    // A trial with an answer finished. What went wrong came after it.
-    let not_judged = trials
-        .filter(|trial| trial.error.is_some() && trial.answer.is_some())
-        .count();
+    let answers = results.answers();
+    if let Some(judged) = judged(answers) {
+        let _ = writeln!(text, "{judged}");
+    }
+    // What is left of the errors ended without an answer to judge.
     for (count, what) in [
-        (summary.errors.saturating_sub(not_judged), "did not finish"),
-        (not_judged, "could not be judged"),
+        (answers.not_judged, "could not be judged"),
+        (
+            summary.errors.saturating_sub(answers.not_judged),
+            "did not finish",
+        ),
     ] {
         if count > 0 {
             let are = if count == 1 { "is" } else { "are" };
@@ -135,6 +138,20 @@ pub(super) fn render(results: &EvalResults, results_file: Option<&str>) -> Strin
         let _ = writeln!(text, "results: {file}");
     }
     text
+}
+
+/// How many of the judged answers passed. `None` when every trial could be
+/// judged, which the count of passed trials says already.
+pub(super) fn judged(answers: Answers) -> Option<String> {
+    let Answers { right, judged, .. } = answers;
+    match (answers.not_judged, judged) {
+        (0, _) => None,
+        (_, 0) => Some("no answer could be judged".to_string()),
+        (_, judged) => Some(format!(
+            "{right} of {} passed",
+            counted(judged, "judged answer")
+        )),
+    }
 }
 
 /// `1 trial`, `2 trials`.
@@ -409,17 +426,18 @@ mod tests {
     }
 
     #[test]
-    fn a_trial_the_grader_could_not_judge_is_not_said_to_have_stopped() {
+    fn a_model_that_gave_no_answer_is_judged_and_did_not_finish() {
         let mut results = results();
-        results.cases[1].trials[1].answer = Some("an answer".to_string());
+        let error = results.cases[1].trials[1].error.as_mut();
+        error.expect("it failed").kind = "no_answer".to_string();
 
         let text = render(&results, None);
 
         assert!(
-            text.contains("\n1 trial could not be judged and is counted"),
+            text.contains("\n1 trial did not finish and is counted as failed"),
             "{text}"
         );
-        assert!(!text.contains("did not finish"), "{text}");
+        assert!(!text.contains("judged"), "{text}");
     }
 
     #[test]
@@ -434,7 +452,8 @@ mod tests {
              \x20 FAIL  cancel  0/2  the answer does not contain \"cancelled\" (+1 more)\n\
              \n\
              2 of 4 trials passed, pass rate 50.0% (standard error 50.0 points)\n\
-             1 trial did not finish and is counted as failed\n\
+             2 of 3 judged answers passed\n\
+             1 trial could not be judged and is counted as failed\n\
              tokens 400 in, 80 out, cost $0.0060, trial time 1.2s median, 1.2s p95\n\
              baseline old/results.json: 100.0% then, 50.0% now over 2 shared cases, change \
              -50.0 points (95% interval -148.0 points to +48.0 points)\n\

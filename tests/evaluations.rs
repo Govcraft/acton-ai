@@ -473,6 +473,53 @@ async fn a_part_of_the_trials_never_replaces_complete_results() {
     }
 }
 
+/// Every trial was paid for, so finished results that can't take the place of
+/// earlier ones are kept beside them, and neither names the other's records.
+#[tokio::test]
+async fn results_that_cannot_take_the_place_of_earlier_ones_are_kept_beside_them() {
+    let answers = ["yes, one", "yes, two", "yes, three", "yes, four"];
+    let server = MockServer::start(answers.map(Round::text).to_vec()).await;
+    let place = Place::new(&server, "");
+    let cases = [case("a"), case("b")];
+    let prepare = || {
+        let setup = EvalSetup::new(place.dataset(&cases)).out(place.out());
+        place.prepare(setup)
+    };
+    let evaluation = prepare().await;
+    evaluation.run().await.expect("it runs");
+    end(evaluation).await;
+    // The first record can be moved. The second can't: a folder is in the
+    // way where the earlier one is put aside.
+    let second = place.out().join("records/0002-b-t1.json");
+    let blocks = place
+        .out()
+        .join("unfinished/replaced/records/0002-b-t1.json/held");
+    std::fs::create_dir_all(blocks).expect("a folder in the way");
+    assert!(second.exists());
+    let whole = files_in(&place.out());
+
+    let evaluation = prepare().await;
+    let over = evaluation.run().await.expect("it runs");
+    end(evaluation).await;
+
+    let why = over.not_written.expect("it says why");
+    assert!(why.contains("0002-b-t1.json"), "{why}");
+    assert!(!why.contains("moved back"), "{why}");
+    let beside = place.out().join("unfinished/results.json");
+    assert_eq!(over.file.as_deref(), Some(&*beside));
+    assert_eq!(over.earlier_file, Some(place.results_file()));
+    let mut there = files_in(&place.out());
+    there.retain(|name, _| !name.starts_with("unfinished"));
+    assert_eq!(there, whole);
+    let kept = EvalResults::read(&beside).expect("it reads");
+    assert!(!kept.interrupted);
+    for trial in kept.cases.iter().flat_map(|case| &case.trials) {
+        let record = trial.record_beside(&beside).expect("a record");
+        let answer = trial.answer.as_deref().expect("an answer");
+        assert!(read(&record).contains(answer));
+    }
+}
+
 /// What a job capped at 1,000 tokens comes to over four cases, when the
 /// first answer is `first` and takes more than that.
 async fn capped(first: &str, bar: Bar) -> (EvaluationOver, bool, usize) {

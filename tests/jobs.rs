@@ -146,6 +146,32 @@ async fn a_call_nobody_approved_is_refused_and_the_model_is_told_why() {
     assert!(told.contains("approv"), "{told}");
 }
 
+/// Whether each call of one run was refused for want of somebody to ask.
+async fn unasked(toml: &str) -> Vec<bool> {
+    let server = wants_a_change().await;
+    let place = Place::new();
+    place.write(&server, toml);
+    let job = Job::start(place.setup("do").building(Changes::default().added()))
+        .await
+        .expect("the job starts");
+    let done = job.run(JobInput::text("Go.")).await.expect("it runs");
+    job.shutdown(LIMIT).await.stopped.expect("it stops");
+    let record = done.record.expect("a record");
+    let calls = record.tool_calls.iter();
+    calls.map(|call| call.had_nobody_to_ask()).collect()
+}
+
+#[tokio::test]
+async fn a_record_tells_a_call_nobody_could_approve_from_one_that_was_forbidden() {
+    let forbidden = format!("[cli]\napproval = \"deny\"\n{PLAIN}");
+    let by_a_rule = format!("[tool_policy]\ndeny = [\"change_it\"]\n{PLAIN}");
+
+    assert_eq!(unasked(PLAIN).await, [true]);
+    assert_eq!(unasked(LISTED).await, [false]);
+    assert_eq!(unasked(&forbidden).await, [false]);
+    assert_eq!(unasked(&by_a_rule).await, [false]);
+}
+
 #[tokio::test]
 async fn a_tool_that_was_approved_in_writing_runs() {
     let server = wants_a_change().await;

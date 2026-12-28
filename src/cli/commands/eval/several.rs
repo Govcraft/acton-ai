@@ -11,7 +11,7 @@ use acton_reactive::prelude::*;
 use tokio::sync::mpsc;
 
 use super::progress::{end_the_line, line, of_a_cap, seconds};
-use super::report::counted;
+use super::report::{counted, judged};
 use super::{in_words, not_prepared, say_what_is_there, EvalArgs};
 use crate::accounting::pricing::Usd;
 use crate::accounting::BudgetEvent;
@@ -96,14 +96,17 @@ pub(super) async fn execute(
 /// without one any that has no result. Without a bar the command is a
 /// question and not a gate.
 fn fails(results: &LineupResults, ran: &[CandidateOver], has_a_bar: bool) -> Option<CliError> {
-    let reasons = |undecided: bool| -> Vec<String> {
+    // Each model's name goes beside what is said of it.
+    let reasons = |undecided: bool| -> Vec<(&String, String)> {
         let verdicts = ran.iter().map(|it| (&it.name, &it.over.results.verdict));
         verdicts
             .filter(|(_, verdict)| !verdict.passed && verdict.undecided == undecided)
-            .filter_map(|(name, verdict)| Some(format!("'{name}': {}", verdict.reasons.first()?)))
+            .filter_map(|(name, verdict)| {
+                Some((name, format!("'{name}': {}", verdict.reasons.first()?)))
+            })
             .collect()
     };
-    let missed = reasons(false);
+    let missed: Vec<String> = reasons(false).into_iter().map(|(_, said)| said).collect();
     if has_a_bar && !missed.is_empty() {
         return Some(CliError::eval_failed(missed));
     }
@@ -113,11 +116,13 @@ fn fails(results: &LineupResults, ran: &[CandidateOver], has_a_bar: bool) -> Opt
         .map(|it| format!("'{}' has no result: {}", it.name, why(it)))
         .collect();
     if has_a_bar {
-        let without = |said: &String| {
-            let named = |it: &NotFinished| said.starts_with(&format!("'{}':", it.name));
-            !results.not_finished.iter().any(named)
-        };
-        open.extend(reasons(true).into_iter().filter(without));
+        let has_a_result = |name: &String| results.not_finished.iter().all(|it| it.name != *name);
+        let undecided = reasons(true).into_iter();
+        open.extend(
+            undecided
+                .filter(|(name, _)| has_a_result(name))
+                .map(|(_, said)| said),
+        );
     }
     (!open.is_empty()).then(|| CliError::eval_undecided(open))
 }
@@ -404,8 +409,20 @@ fn table(text: &mut String, results: &LineupResults) {
     }
     for candidate in &results.finished {
         let summary = &candidate.summary;
+        let answers = summary.answers();
+        if let Some(judged) = judged(answers) {
+            let not_judged = answers.not_judged;
+            let _ = writeln!(
+                text,
+                "'{}': {judged}, {not_judged} could not be judged",
+                candidate.name
+            );
+        }
         for (count, what) in [
-            (summary.errors, "failed for another reason than its answer"),
+            (
+                summary.errors.saturating_sub(summary.not_judged),
+                "did not finish",
+            ),
             (summary.cut_off, "reached the token limit (max_tokens)"),
         ] {
             if count > 0 {

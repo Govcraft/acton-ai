@@ -190,6 +190,13 @@ pub mod refusal {
         format!("`{tool}`{UNANSWERED}")
     }
 
+    /// Whether `reason`, or a message that ends with it, says that the call
+    /// needed a yes and there was nobody to give one: [`not_approved`] or
+    /// [`unanswered`].
+    pub(crate) fn is_for_want_of_a_yes(reason: &str) -> bool {
+        reason.ends_with(NOT_APPROVED) || reason.ends_with(UNANSWERED)
+    }
+
     /// Whatever decides approvals could not be reached. Nothing runs
     /// unapproved because the approval machinery broke.
     #[must_use]

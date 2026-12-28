@@ -17,7 +17,7 @@ use futures::future::BoxFuture;
 use futures::FutureExt as _;
 use runtime::sync::CancellationToken;
 
-use super::place::Place;
+use super::place::{Kept, Place};
 use super::results::{by_case, CaseResult, EvalResults, RanAs, Scored, TrialResult};
 use super::setup::{EvaluationError, EvaluationErrorKind};
 use super::trial::{lost, Home, Plan, RECORDS_DIR};
@@ -151,8 +151,10 @@ pub struct EvaluationOver {
     /// `unfinished` when it holds a part of the trials and complete results
     /// were there before.
     pub file: Option<PathBuf>,
-    /// Why that file could not be written, when it could not. The results
-    /// stand: the trials were paid for.
+    /// Why the results are not in the `results.json` they were for. They
+    /// stand all the same, since the trials were paid for: when complete
+    /// ones could not take the place of earlier ones, [`file`](Self::file)
+    /// says where they are, and the earlier ones are as they were.
     pub not_written: Option<String>,
     /// The `results.json` of an earlier run that is still there. This one
     /// wrote none, or a part of the trials only, which never takes the place
@@ -652,22 +654,23 @@ async fn close(
         EvaluationEnding::Stopped => done > 0,
         EvaluationEnding::Capped(_) => false,
     };
-    let (file, not_written) = match plan.place.clone().filter(|_| kept) {
-        None => (None, None),
+    let Kept { file, not_written } = match plan.place.clone().filter(|_| kept) {
+        None => Kept {
+            file: None,
+            not_written: None,
+        },
         Some(place) => {
             let found = results.clone();
             let written = runtime::task::spawn_blocking(move || {
                 if found.interrupted {
-                    place.keep_part(&found, &keys.to_vec())
+                    Kept::of(place.keep_part(&found, &keys.to_vec()))
                 } else {
                     place.keep_whole(&found, &keys.to_vec())
                 }
             });
-            match written.await {
-                Ok(Ok(file)) => (Some(file), None),
-                Ok(Err(why)) => (None, Some(why)),
-                Err(error) => (None, Some(format!("the results were not written: {error}"))),
-            }
+            written.await.unwrap_or_else(|error| {
+                Kept::of(Err(format!("the results were not written: {error}")))
+            })
         }
     };
     let earlier = plan.place.as_ref().map(Place::earlier);

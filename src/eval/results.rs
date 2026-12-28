@@ -69,6 +69,60 @@ pub struct TrialResult {
     pub cut_off: bool,
 }
 
+/// How a finished trial counts. See [`TrialResult::outcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TrialOutcome {
+    /// Its answer met every check.
+    Right,
+    /// Its answer did not, or the model ended without one.
+    Wrong,
+    /// Nothing is known of the answer: something other than the model
+    /// ended the trial, or the grader could not tell.
+    NotJudged,
+}
+
+/// How many answers were right, of those that could be judged.
+///
+/// A pass rate counts every trial, so one that a provider's outage ended
+/// lowers it. These counts keep such trials apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct Answers {
+    /// How many were right.
+    pub right: usize,
+    /// How many were right or wrong.
+    pub judged: usize,
+    /// How many trials could not be judged. They are not in `judged`.
+    pub not_judged: usize,
+}
+
+impl Answers {
+    /// Counts these trials.
+    pub fn of<'a>(trials: impl IntoIterator<Item = &'a TrialResult>) -> Self {
+        let mut answers = Self::default();
+        for trial in trials {
+            match trial.outcome() {
+                TrialOutcome::Right => {
+                    answers.right += 1;
+                    answers.judged += 1;
+                }
+                TrialOutcome::Wrong => answers.judged += 1,
+                TrialOutcome::NotJudged => answers.not_judged += 1,
+            }
+        }
+        answers
+    }
+}
+
+/// The failures that are the model's doing: it said nothing, used up its
+/// rounds, or went in circles.
+const THE_MODELS_DOING: [FailureClass; 3] = [
+    FailureClass::NoAnswer,
+    FailureClass::LimitReached,
+    FailureClass::NoProgress,
+];
+
 /// Why a run did not finish, or was not judged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -87,6 +141,12 @@ impl TrialError {
             kind: class.name().to_string(),
             message,
         }
+    }
+
+    /// Whether the model ended the trial, by what it did or did not do.
+    fn is_the_models_doing(&self) -> bool {
+        let named = |class: &FailureClass| class.name() == self.kind;
+        THE_MODELS_DOING.iter().any(named) && !self.is_of_a_cap()
     }
 
     /// Whether the trial was refused a request at a spending cap.
@@ -120,6 +180,24 @@ impl TrialResult {
             tool_calls: Vec::new(),
             history_shortened: false,
             cut_off: false,
+        }
+    }
+
+    /// How the trial counts.
+    ///
+    /// A model that said nothing, used up its rounds or went in circles has
+    /// not answered, which is wrong. Any other [`error`](Self::error) says
+    /// nothing about the answer: a provider that was down, a missing
+    /// sign-in, a grader that could not tell.
+    ///
+    /// [`Summary::pass_rate`] and a [`Bar`] go by [`passed`](Self::passed)
+    /// alone, so there a trial that was not judged counts as not passed.
+    #[must_use]
+    pub fn outcome(&self) -> TrialOutcome {
+        match &self.error {
+            _ if self.passed => TrialOutcome::Right,
+            Some(error) if !error.is_the_models_doing() => TrialOutcome::NotJudged,
+            _ => TrialOutcome::Wrong,
         }
     }
 
@@ -179,6 +257,12 @@ impl CaseResult {
             trials,
         }
     }
+
+    /// How many of its answers were right, of those that could be judged.
+    #[must_use]
+    pub fn answers(&self) -> Answers {
+        Answers::of(&self.trials)
+    }
 }
 
 /// Groups finished trials under their cases, in dataset order.
@@ -211,6 +295,12 @@ pub struct Summary {
     /// Trials whose run did not finish or whose answer could not be judged.
     /// They are counted as not passed.
     pub errors: usize,
+    /// Trials that say nothing about the answer, as
+    /// [`TrialResult::outcome`] tells them apart. They are among `errors`.
+    /// Zero in a file from before version 0.45, whatever its trials say:
+    /// [`EvalResults::answers`] counts those.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub not_judged: usize,
     /// Trials that were not sent all of their case's earlier conversation.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub history_shortened: usize,
@@ -266,6 +356,7 @@ impl Summary {
             trials: trials().count(),
             passed: trials().filter(|trial| trial.passed).count(),
             errors: trials().filter(|trial| trial.error.is_some()).count(),
+            not_judged: Answers::of(trials()).not_judged,
             history_shortened: trials().filter(|trial| trial.history_shortened).count(),
             cut_off: trials().filter(|trial| trial.cut_off).count(),
             pass_rate: mean(&rates),
@@ -281,6 +372,16 @@ impl Summary {
 }
 
 impl Summary {
+    /// How many answers were right, of those that could be judged.
+    #[must_use]
+    pub const fn answers(&self) -> Answers {
+        Answers {
+            right: self.passed,
+            judged: self.trials.saturating_sub(self.not_judged),
+            not_judged: self.not_judged,
+        }
+    }
+
     /// How many trials passed and how far that can be trusted.
     ///
     /// Cases are the independent observations when there are several, so
@@ -467,6 +568,13 @@ impl EvalResults {
     /// [another layout](EvalErrorKind::OtherLayout).
     pub fn read(path: &Path) -> Result<Self, EvalError> {
         read_layout(EvalFile::Results, path)
+    }
+
+    /// How many answers were right, of those that could be judged, counted
+    /// from the trials themselves.
+    #[must_use]
+    pub fn answers(&self) -> Answers {
+        Answers::of(self.cases.iter().flat_map(|case| &case.trials))
     }
 
     /// Compares these results with an earlier run, over the cases both ran.
