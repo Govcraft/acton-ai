@@ -13,7 +13,7 @@
 //! Only files that an evaluation or a line-up wrote are removed. A line-up
 //! goes as a whole or not at all, so that no `lineup.json` names results
 //! that are gone. A link is not followed, and a folder with a `results.json`
-//! that is no evaluation's is left alone as a whole. Whoever runs an
+//! or a `lineup.json` that is somebody else's is left alone as a whole. Whoever runs an
 //! evaluation holds a [mark](Working) on its folder, and nothing goes from a
 //! folder in use.
 
@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::Deserialize;
 
 use super::lineup::LINEUP_FILE;
@@ -30,6 +31,7 @@ use super::place::{REPLACED, RESULTS_FILE, UNFINISHED};
 use super::trial::RECORDS_DIR;
 use super::written::{clear, folders_in, is_file, is_folder, written_in};
 use crate::record::shelf::{self, OpenMark, MARK};
+use crate::types::LineupId;
 
 /// A folder in which an evaluation or a line-up works, for as long as this
 /// is held.
@@ -204,9 +206,27 @@ struct Results {
     comparison: Option<ComparedWith>,
 }
 
+/// What is asked of a `lineup.json` here, to know that it is a line-up's.
+#[derive(Deserialize)]
+struct SideBySide {
+    #[serde(rename = "schemaVersion")]
+    _schema_version: u32,
+    #[serde(rename = "id")]
+    _id: LineupId,
+    #[serde(rename = "job")]
+    _job: String,
+    #[serde(rename = "pairs")]
+    _pairs: Vec<IgnoredAny>,
+}
+
 #[derive(Deserialize)]
 struct ComparedWith {
     baseline: String,
+}
+
+/// What `file` holds, when that is a `T`.
+fn read_as<T: DeserializeOwned>(file: &Path) -> Option<T> {
+    serde_json::from_slice(&std::fs::read(file).ok()?).ok()
 }
 
 /// The evaluations and line-ups that have a folder in `root`.
@@ -292,17 +312,20 @@ impl Kept {
         })
     }
 
-    /// Reads its results. `false` when one of the files is no evaluation's.
+    /// Reads its results. `false` when one of the files is no evaluation's
+    /// or line-up's: somebody else can have a file of the same name.
     fn read(&mut self) -> bool {
+        let mut lineups = self.files.iter().filter(|file| file.ends_with(LINEUP_FILE));
+        if !lineups.all(|file| read_as::<SideBySide>(file).is_some()) {
+            return false;
+        }
         let results = self
             .files
             .iter()
             .filter(|file| file.ends_with(RESULTS_FILE));
         let mut found = Vec::new();
         for file in results {
-            let read = std::fs::read(file).ok();
-            let Some(results) = read.and_then(|it| serde_json::from_slice::<Results>(&it).ok())
-            else {
+            let Some(results) = read_as::<Results>(file) else {
                 return false;
             };
             let within = file.strip_prefix(&self.folder).unwrap_or(file);
@@ -373,6 +396,15 @@ mod tests {
         let records = folder.join(RECORDS_DIR);
         std::fs::create_dir_all(&records).expect("a folder");
         std::fs::write(records.join("0001-refund-t1.json"), vec![b'x'; bytes]).expect("written");
+    }
+
+    /// The file that makes `folder` a line-up's.
+    fn side_by_side(folder: &Path) {
+        let results = serde_json::json!({
+            "schemaVersion": 1, "id": LineupId::new(), "job": "triage",
+            "finished": [], "pairs": [],
+        });
+        std::fs::write(folder.join(LINEUP_FILE), results.to_string()).expect("written");
     }
 
     /// Room for `n` evaluations of 10,000 bytes, their results included.
@@ -457,7 +489,7 @@ mod tests {
         let lineup = root.join("lineup");
         evaluation(&lineup.join("small"), "triage", 1, 10_000);
         evaluation(&lineup.join("large"), "triage", 2, 10_000);
-        std::fs::write(lineup.join(LINEUP_FILE), "{}").expect("written");
+        side_by_side(&lineup);
         let alone = evaluation(&root.join("alone"), "triage", 3, 10_000);
         let own = evaluation(&root.join("own"), "triage", 4, 10_000);
 
@@ -496,6 +528,31 @@ mod tests {
         assert!(source.join("main.rs").exists());
     }
 
+    #[test]
+    fn a_lineup_file_of_somebody_else_stays() {
+        let (_dir, root) = a_root();
+        let text = format!(
+            r#"{{"schemaVersion": 1, "players": "{}"}}"#,
+            "x".repeat(20_000)
+        );
+        let (alone, beside) = (root.join("team"), root.join("mixed"));
+        std::fs::create_dir(&alone).expect("a folder");
+        evaluation(&beside, "triage", 1, 10_000);
+        for folder in [&alone, &beside] {
+            std::fs::write(folder.join(LINEUP_FILE), &text).expect("written");
+        }
+        let old = evaluation(&root.join("old"), "triage", 2, 10_000);
+        let own = evaluation(&root.join("own"), "triage", 4, 10_000);
+
+        assert_eq!(make(&own, 0), vec![old]);
+
+        for folder in [&alone, &beside] {
+            let left = std::fs::read_to_string(folder.join(LINEUP_FILE));
+            assert_eq!(left.expect("still there"), text);
+        }
+        assert!(beside.join(RESULTS_FILE).exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_link_is_not_followed() {
@@ -526,7 +583,7 @@ mod tests {
         let replaced = unfinished.join(REPLACED);
         for place in [&lineup, &unfinished, &replaced] {
             evaluation(&place.join("small"), "triage", 1, 10_000);
-            std::fs::write(place.join(LINEUP_FILE), "{}").expect("written");
+            side_by_side(place);
         }
         let own = evaluation(&root.join("own"), "triage", 4, 10_000);
 
