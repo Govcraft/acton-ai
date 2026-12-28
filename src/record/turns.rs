@@ -977,13 +977,11 @@ impl TurnRecords {
         records.mutate_on::<Opened>(|actor, ctx| {
             let opened = ctx.message().clone();
             let (answer, let_go) = actor.model.opened(&opened);
-            Reply::pending(async move {
-                for who in let_go {
-                    let conversation = answer.conversation.clone();
-                    tell::the_asker(&who, LetGone { conversation }).await;
-                }
-                opened.asked.send(answer).await;
-            })
+            for who in let_go {
+                let conversation = answer.conversation.clone();
+                tell::the_asker_meanwhile(actor.handle(), who, LetGone { conversation });
+            }
+            Reply::pending(async move { opened.asked.send(answer).await })
         });
         records.mutate_on::<TurnBegan>(|actor, ctx| {
             let asked = ctx.reply_envelope();

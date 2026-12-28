@@ -1887,9 +1887,9 @@ fn configure_session_claim_handlers(builder: &mut ManagedActor<Idle, MemoryStore
     });
 
     builder.mutate_on::<ReleaseSession>(|actor, envelope| {
-        let reply = envelope.reply_envelope();
         drop(actor.model.session_claims.take(&envelope.message().name));
-        Reply::pending(async move { tell::the_asker(&reply, SessionReleased).await })
+        tell::the_asker_meanwhile(actor.handle(), envelope.reply_envelope(), SessionReleased);
+        Reply::ready()
     });
 
     builder.mutate_on::<DeleteSession>(|actor, envelope| {

@@ -37,6 +37,22 @@ pub(crate) async fn the_asker(asker: &OutboundEnvelope, answer: impl ActonMessag
     }
 }
 
+/// [`the_asker`], for a handler of `actor`, which goes on without waiting.
+///
+/// What was sent to `actor` with a plain `send` is answered to `actor` itself.
+/// A handler that waited for room in its own full mailbox would wait for good,
+/// since nothing is taken out of it meanwhile.
+pub(crate) fn the_asker_meanwhile(
+    actor: &ActorHandle,
+    asker: OutboundEnvelope,
+    answer: impl ActonMessage + 'static,
+) {
+    // Ends with the actor at the latest: that closes the mailbox waited for.
+    actor
+        .tracker()
+        .spawn(async move { the_asker(&asker, answer).await });
+}
+
 /// Sends `message` to `actor` in a moment, unless `actor` has stopped by then.
 ///
 /// For a `Drop`, which cannot wait and can run on a thread outside the
@@ -109,6 +125,42 @@ mod tests {
         for number in 0..ALL {
             assert_eq!(hears.recv().await, Some(number));
         }
+        app.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[acton_message]
+    struct Question(usize);
+
+    /// What a plain `send` asks is answered to the actor that was asked.
+    #[tokio::test]
+    async fn an_actor_with_a_full_mailbox_can_answer_itself() {
+        const ALL: usize = 6;
+        let (_host, mut app) = ActorHost::launch().await.expect("up");
+        let (heard, mut hears) = mpsc::unbounded_channel();
+        let config = ActorConfig::new_with_name("asked").expect("a name");
+        let config = config.with_inbox_capacity(1);
+        let mut asked = app.new_actor_with_config::<Asker>(config);
+        asked.mutate_on::<Question>(|actor, ctx| {
+            let (me, reply) = (actor.handle().clone(), ctx.reply_envelope());
+            let answer = Answer(ctx.message().0);
+            Reply::pending(async move { the_asker_meanwhile(&me, reply, answer) })
+        });
+        asked.mutate_on_sync::<Answer>(move |_, ctx| {
+            let _ = heard.send(ctx.message().0);
+        });
+        let asked = asked.start().await;
+        let all = async {
+            // At once, so that some wait for room while one is handled.
+            futures::future::join_all((0..ALL).map(|n| asked.send(Question(n)))).await;
+            let mut answered = Vec::new();
+            while answered.len() < ALL {
+                answered.extend(hears.recv().await);
+            }
+            answered.sort_unstable();
+            answered
+        };
+        let all = tokio::time::timeout(Duration::from_secs(20), all).await;
+        assert_eq!(all.expect("it waits for itself"), [0, 1, 2, 3, 4, 5]);
         app.shutdown_all().await.expect("a clean shutdown");
     }
 
