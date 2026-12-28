@@ -11,7 +11,9 @@ use super::companions::Prepared;
 use super::note::AnsweredBy;
 use super::open::STORE_REPLY;
 use super::rules::Event;
-use crate::config::conversation::{ConversationChoice, ConversationSettings, NotChosen, OpensOn};
+use crate::config::conversation::{
+    provider_called, ConversationChoice, ConversationSettings, NotChosen, OpensOn,
+};
 use crate::config::tool::{Proposable, ProposeSetting};
 use crate::config::Caller;
 use crate::config::{ConfigChanged, ConfigReloaded, ListSettings, SettingsList};
@@ -270,6 +272,10 @@ impl Choices {
             finds = finds.with_every_model_listed();
         }
         self.shown.provider = own.opens_on(&finds);
+        // It is there after all, as when the person saved it meanwhile.
+        if matches!(self.shown.provider, OpensOn::Chosen(_)) {
+            self.shown.not_added = None;
+        }
         self.shown.own = Arc::new(own);
         self.lists();
     }
@@ -313,13 +319,24 @@ pub(super) fn handlers(chat: &mut ManagedActor<Idle, ChatSession>) {
     });
     // The answer to what `go_where_it_belongs` asked for.
     chat.mutate_on::<ModelAdded>(|actor, ctx| {
+        let setup = actor.model.setup();
         let choices = &mut actor.model.choices;
         if !std::mem::take(&mut choices.adding) {
             return Reply::ready();
         }
-        if let ModelAdded::Refused { why } = ctx.message() {
+        let why = match ctx.message() {
+            ModelAdded::Refused { why } => Some(why.clone()),
+            ModelAdded::Added { name, .. } => {
+                let own = ConversationSettings::clone(&choices.shown.own);
+                choices.holds(own, &setup);
+                // It is never asked for twice in a row.
+                let is_missing = matches!(choices.shown.provider, OpensOn::ToAdd { .. });
+                is_missing.then(|| format!("It was added as '{name}', and is not there."))
+            }
+        };
+        if let Some(why) = why {
             tracing::warn!(%why, "the model a chat was on cannot be added again");
-            choices.shown.not_added = Some(Arc::from(why.as_str()));
+            choices.shown.not_added = Some(Arc::from(why));
         }
         let mut doing = Doing::default();
         go_where_it_belongs(actor, &mut doing);
@@ -577,7 +594,7 @@ fn chosen(
         }
     }
     let on = match own.provider() {
-        Some(name) => named(name).ok_or_else(|| NotChosen::NoProvider {
+        Some(name) => provider_called(name, providers).ok_or_else(|| NotChosen::NoProvider {
             name: name.to_string(),
         })?,
         None => {
@@ -607,7 +624,10 @@ fn in_force(actor: &mut Chat, doing: &mut Doing) {
         OpensOn::AskFirst { .. } | OpensOn::ToAdd { .. }
     );
     if let Some(proposals) = setup.proposals.clone() {
-        let told = shown.own.as_told(on.as_deref().unwrap_or_default());
+        let told = match on.as_deref() {
+            Some(on) => shown.own.as_told_on(on),
+            None => shown.own.as_told(""),
+        };
         doing.then(async move { proposals.send(told).await });
     }
     let conversation = setup.conversation.clone();

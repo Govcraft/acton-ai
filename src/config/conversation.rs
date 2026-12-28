@@ -320,6 +320,27 @@ impl<'a> Finds<'a> {
     }
 }
 
+/// The provider that a conversation calls `name`. That can be an entry of
+/// the configuration which a further model has become the own model of since
+/// the conversation was moved to it.
+pub(crate) fn provider_called<'a>(
+    name: &str,
+    providers: &'a [ProviderInfo],
+) -> Option<&'a ProviderInfo> {
+    let named = providers.iter().find(|provider| provider.name == name);
+    named.or_else(|| {
+        providers
+            .iter()
+            .find(|provider| is_the_entry_of(name, provider))
+    })
+}
+
+/// Whether `provider` is an entry of the configuration and `name` is what
+/// its own model would be called as a further one.
+fn is_the_entry_of(name: &str, provider: &ProviderInfo) -> bool {
+    provider.service == provider.name && model_name(&provider.name, &provider.model) == name
+}
+
 impl ConversationSettings {
     /// Reads what the store holds for a session.
     ///
@@ -520,9 +541,14 @@ impl ConversationSettings {
     /// `default` is the name of the runtime's default provider.
     #[must_use]
     pub fn as_told(&self, default: &str) -> ConversationOn {
+        self.as_told_on(self.provider().unwrap_or(default))
+    }
+
+    /// The same, for a front end that knows which provider answers.
+    pub(crate) fn as_told_on(&self, provider: &str) -> ConversationOn {
         let sampling = self.sampling();
         let effort = sampling.reasoning_effort.map(|level| level.to_string());
-        ConversationOn::provider(self.provider().unwrap_or(default))
+        ConversationOn::provider(provider)
             .effort(effort.as_deref())
             .temperature(sampling.temperature)
     }
@@ -548,8 +574,8 @@ impl ConversationSettings {
         let Some(own) = &self.kept.provider else {
             return OpensOn::Default;
         };
-        if finds.named(own).is_some() {
-            return OpensOn::Chosen(own.clone());
+        if let Some(there) = provider_called(own, finds.providers) {
+            return OpensOn::Chosen(there.name.clone());
         }
         if let Some(to_add) = finds.further_model(own) {
             return to_add;
@@ -594,7 +620,8 @@ impl ConversationSettings {
         if let Some(asked) = &self.asked_provider {
             return *asked == provider.name;
         }
-        if self.kept.provider.as_ref() != Some(&provider.name) {
+        let own = self.kept.provider.as_deref();
+        if !own.is_some_and(|own| provider.name == own || is_the_entry_of(own, provider)) {
             return false;
         }
         match &provider.location {
@@ -617,6 +644,7 @@ impl ConversationSettings {
         let Some(on) = self.on(&list) else {
             return list;
         };
+        let own = self.own_on(&list);
         let sampling = self.sampling();
         let effort = sampling.reasoning_effort.map(|level| level.to_string());
         for entry in &mut list.entries {
@@ -632,10 +660,13 @@ impl ConversationSettings {
                     .filter(|_| entry.key.len() == 1),
             };
             let own = match field {
-                Some(DEFAULT_PROVIDER) => self
-                    .provider()
-                    .filter(|name| *name == on)
-                    .map(|name| (name.into(), name.to_string(), self.asked_provider.is_some())),
+                Some(DEFAULT_PROVIDER) => own.as_ref().map(|name| {
+                    (
+                        name.as_str().into(),
+                        name.clone(),
+                        self.asked_provider.is_some(),
+                    )
+                }),
                 Some("reasoning_effort") => effort.as_ref().map(|level| {
                     let asked = self.asked.reasoning_effort.is_some();
                     (level.as_str().into(), level.clone(), asked)
@@ -666,11 +697,24 @@ impl ConversationSettings {
     /// The provider the conversation is on, by a list of the
     /// configuration's settings. One the list no longer has is passed over.
     fn on(&self, list: &SettingsList) -> Option<String> {
-        let entry = list.get(DEFAULT_PROVIDER)?;
-        self.provider()
-            .filter(|name| entry.kind.takes(&(*name).into()).is_ok())
-            .or(entry.value.as_ref().and_then(toml::Value::as_str))
-            .map(str::to_string)
+        let default = || list.get(DEFAULT_PROVIDER)?.value.as_ref()?.as_str();
+        self.own_on(list).or_else(|| default().map(str::to_string))
+    }
+
+    /// The conversation's own provider, as the list calls it.
+    fn own_on(&self, list: &SettingsList) -> Option<String> {
+        let name = self.provider()?;
+        if list.get(DEFAULT_PROVIDER)?.kind.takes(&name.into()).is_ok() {
+            return Some(name.to_string());
+        }
+        // A further model that has become its entry's own since.
+        list.entries.iter().find_map(|entry| {
+            let (of, [field]) = provider_of(&entry.key)? else {
+                return None;
+            };
+            let model = entry.value.as_ref()?.as_str()?;
+            (field == "model" && model_name(&of, model) == name).then(|| of.to_string())
+        })
     }
 
     /// The provider that is kept with the session.
@@ -1063,6 +1107,42 @@ mod tests {
             on("claudette/opus").opens_on(&finds),
             OpensOn::Instead { .. }
         ));
+    }
+
+    /// `claude-haiku-4-5` was a further model, and is what `claude` answers with
+    /// by now.
+    #[test]
+    fn a_further_model_that_became_its_providers_own_is_there() {
+        let mut claude = provider("claude", false, hosted());
+        claude.model = "claude-haiku-4-5".to_string();
+        let other = provider("claude/m", false, hosted());
+        let local = provider("local", true, ProviderLocation::ThisMachine);
+        let providers = [local, other.clone(), claude.clone()];
+        let kept = r#"{"provider":"claude/claude-haiku-4-5",
+            "provider_hosted_at":"api.example.com","temperature":0.2}"#;
+        let own = ConversationSettings::read(Some(kept));
+        for finds in [
+            Finds::new(&providers),
+            Finds::new(&providers).with_every_model_listed(),
+        ] {
+            let opens_on = own.opens_on(&finds);
+            assert_eq!(opens_on, OpensOn::Chosen("claude".to_string()));
+            assert_eq!(finds.answering(&opens_on), Some(claude.clone()));
+        }
+        // They agreed to it by the name it had.
+        assert!(own.agreed_to(&claude));
+        assert!(!own.agreed_to(&other));
+        claude.location = ProviderLocation::Hosted {
+            host: "elsewhere.example.com".to_string(),
+        };
+        assert!(!own.agreed_to(&claude));
+
+        let list = own.over(&list());
+        let on = list.get(DEFAULT_PROVIDER).expect("it is listed");
+        assert_eq!(on.shown, "claude");
+        assert_eq!(on.source, SettingSource::Conversation);
+        let temperature = list.get("providers.claude.temperature");
+        assert_eq!(temperature.expect("it is listed").shown, "0.2");
     }
 
     #[test]
