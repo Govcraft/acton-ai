@@ -458,6 +458,7 @@ impl CliRuntime {
 
     /// Gracefully shut down the runtime.
     pub async fn shutdown(self) -> Result<(), CliError> {
+        let _stopping = Stopping::begins();
         self.ai.shutdown().await?;
         Ok(())
     }
@@ -581,6 +582,50 @@ pub fn diverted_log_lines() -> u64 {
     DIVERTED_WRITES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// How many ends are under way in which actors stop one another.
+static STOPPING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Actors are being stopped, as they should be, while this is kept.
+///
+/// acton-reactive 12.0.1 logs an error for each child that ends after the
+/// actor that supervises it closed its mailbox, which is what every stop of a
+/// supervisor looks like, and for a broadcast to an actor that is stopping.
+/// Nothing went wrong and there is nothing for a person to look at, so those
+/// lines, and no others, are left out meanwhile. This can go once a release
+/// of acton-reactive no longer logs them.
+#[must_use = "the lines are left out while this is kept"]
+pub(crate) struct Stopping;
+
+impl Stopping {
+    pub(crate) fn begins() -> Self {
+        STOPPING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+
+    fn is_under_way() -> bool {
+        STOPPING.load(std::sync::atomic::Ordering::Relaxed) > 0
+    }
+}
+
+impl Drop for Stopping {
+    fn drop(&mut self) {
+        STOPPING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether `line` is acton-reactive's own word to an actor that has stopped.
+///
+/// What acton-ai sends in an envelope is logged from another module, and
+/// stays.
+fn is_word_to_a_stopped_actor(line: &[u8]) -> bool {
+    let line = without_colors(line);
+    let line = String::from_utf8_lossy(&line);
+    ["actor_handle", "broker"].into_iter().any(|by| {
+        let logged = format!(" acton_reactive::common::{by}: Message delivery failed ");
+        line.contains(&logged)
+    }) && line.trim_end().ends_with("Recipient channel is closed")
+}
+
 /// A log line without the colour codes it was formatted with for a
 /// terminal, which a file has no use for.
 fn without_colors(line: &[u8]) -> Vec<u8> {
@@ -607,6 +652,9 @@ struct LogSink;
 
 impl std::io::Write for LogSink {
     fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        if Stopping::is_under_way() && is_word_to_a_stopped_actor(line) {
+            return Ok(line.len());
+        }
         match DIVERTED.get() {
             None => std::io::stderr().write(line),
             Some(Some(file)) => {
@@ -677,5 +725,35 @@ pub fn init_tracing(verbosity: u8, quiet: bool, says_caps_itself: bool) {
 
     if result.is_ok() {
         crate::logging::mark_subscriber_installed();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TO_A_STOPPED_ACTOR: &str = "2026-12-28T13:43:32.753802Z \x1b[31mERROR\x1b[0m \
+        \x1b[2macton_reactive::common::actor_handle\x1b[0m\x1b[2m:\x1b[0m Message delivery failed \
+        \x1b[3msender\x1b[0m\x1b[2m=\x1b[0mern:acton:reactive:component:supervisor_01 \
+        \x1b[3merror\x1b[0m\x1b[2m=\x1b[0mRecipient channel is closed\n";
+
+    /// Only the framework's own word is left out. What acton-ai sends in an
+    /// envelope and what else goes wrong as actors stop is there to be seen.
+    #[test]
+    fn only_the_frameworks_word_to_a_stopped_actor_is_left_out() {
+        let is_left_out = |line: &str| is_word_to_a_stopped_actor(line.as_bytes());
+        assert!(is_left_out(TO_A_STOPPED_ACTOR));
+        assert!(is_left_out(
+            &TO_A_STOPPED_ACTOR.replace("actor_handle", "broker")
+        ));
+        for (this, that) in [
+            ("common::actor_handle", "message::outbound_envelope"),
+            ("acton_reactive", "acton_ai"),
+            ("Message delivery failed", "Panic in a handler"),
+            ("Recipient channel is closed", "Operation cancelled"),
+        ] {
+            let other = TO_A_STOPPED_ACTOR.replace(this, that);
+            assert!(!is_left_out(&other), "{other}");
+        }
     }
 }

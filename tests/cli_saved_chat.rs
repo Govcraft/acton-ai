@@ -72,6 +72,8 @@ async fn a_stopped_answer_is_there_when_the_chat_is_opened_again_and_can_be_retr
     .await;
     // What there was of the answer stays on one row, as it was written.
     let shown = words(&drawn);
+    // A chat that ended as it should has nothing in the log to look at.
+    assert!(!shown.contains("written to"), "{shown}");
     assert!(shown.contains("alpha beta gamma"), "{shown}");
     let requests = server.requests();
     assert_eq!(requests.len(), 2, "opening the chat sends nothing");
