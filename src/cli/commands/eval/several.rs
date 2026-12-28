@@ -467,8 +467,26 @@ fn shown(text: &mut String, results: &LineupResults) {
         let _ = writeln!(text, "{}.", too_few(results.dataset.cases, needed));
         return;
     }
+    not_compared(text, results);
     on_shared_cases(text, results);
     told_apart(text, results);
+}
+
+/// Whether there is a case that both models of `pair` have a judged answer
+/// for.
+const fn can_be_compared(pair: &Pair) -> bool {
+    pair.shared_cases > 0
+}
+
+/// Names the pairs with nothing to compare. No other sentence is about them.
+fn not_compared(text: &mut String, results: &LineupResults) {
+    for pair in results.pairs.iter().filter(|pair| !can_be_compared(pair)) {
+        let _ = writeln!(
+            text,
+            "'{}' and '{}' can't be compared: there is no case that both have a judged answer for.",
+            pair.one, pair.other
+        );
+    }
 }
 
 /// Which pairs are not on all of the cases, since one of the two has no
@@ -478,7 +496,7 @@ fn on_shared_cases(text: &mut String, results: &LineupResults) {
     let some: Vec<&Pair> = results
         .pairs
         .iter()
-        .filter(|pair| pair.shared_cases < cases)
+        .filter(|pair| can_be_compared(pair) && pair.shared_cases < cases)
         .collect();
     if some.len() > NAMED_PAIRS {
         text.push_str("Two models are compared on the cases that both have a judged answer for.\n");
@@ -525,8 +543,11 @@ fn once_judged<'a>(
 
 /// The sentences about each pair, or about all of them.
 fn told_apart(text: &mut String, results: &LineupResults) {
-    let (differ, open): (Vec<&Pair>, Vec<&Pair>) =
-        results.pairs.iter().partition(|pair| pair.is_shown());
+    let (differ, open): (Vec<&Pair>, Vec<&Pair>) = results
+        .pairs
+        .iter()
+        .filter(|pair| can_be_compared(pair))
+        .partition(|pair| pair.is_shown());
     let differs = |pair: &&Pair| is_a_change(pair.change);
     if differ.is_empty() {
         let open = once_judged(text, results, open);
@@ -708,6 +729,8 @@ fn why(candidate: &NotFinished) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
     use super::*;
     use crate::eval::{EvalResults, LineupEntry};
     use serde_json::json;
@@ -782,8 +805,13 @@ mod tests {
 
     /// `results`, with the provider down for the first `cases`.
     fn down_for(cases: usize, passed: &[bool]) -> LineupEntry {
+        LineupEntry::new("down", down_in(0..cases, passed))
+    }
+
+    /// `results`, with the provider down for `cases`.
+    fn down_in(cases: Range<usize>, passed: &[bool]) -> EvalResults {
         let mut results = results(passed);
-        for case in &mut results.cases[..cases] {
+        for case in &mut results.cases[cases] {
             case.passed = 0;
             let error = json!({"kind": "provider", "message": "no connection"});
             let trial = json!({
@@ -794,7 +822,7 @@ mod tests {
         }
         results.summary.passed = results.cases.iter().map(|case| case.passed).sum();
         results.summary.pass_rate = results.summary.passed as f64 / passed.len() as f64;
-        LineupEntry::new("down", results)
+        results
     }
 
     #[test]
@@ -813,6 +841,19 @@ mod tests {
         let apart = against(FIVE, down_for(1, FIVE));
         assert!(!apart.contains("Another run"), "{apart}");
         assert!(apart.contains("compared on 7 of 8 cases"), "{apart}");
+    }
+
+    #[test]
+    fn a_pair_that_shares_no_judged_case_is_not_compared() {
+        // The one was down where the other was not.
+        let late = LineupEntry::new("late", down_in(4..8, &[true; 8]));
+        let entries = [down_for(4, &[true; 8]), late];
+        let results = LineupResults::of(entries).expect("they are alike");
+        assert_eq!(results.pairs[0].shared_cases, 0);
+        assert_eq!(
+            said(&results),
+            "'down' and 'late' can't be compared: there is no case that both have a judged answer for."
+        );
     }
 
     #[test]
