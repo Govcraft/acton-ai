@@ -44,6 +44,7 @@ use crate::policy::{TurnCounts, TurnRefusals};
 use crate::stream::ExecutedToolCall;
 use crate::telemetry::metrics;
 use crate::telemetry::spans::TurnSpan;
+use crate::tell;
 use crate::types::{CorrelationId, TurnId};
 use acton_reactive::prelude::*;
 use futures::future::BoxFuture;
@@ -594,7 +595,7 @@ fn release_and_report(supervisor: &ActorHandle, child: &Ern) {
         if let Err(error) = handle.release(&child).await {
             tracing::debug!(%child, %error, "a stopped actor was not released");
         }
-        handle.send(Released).await;
+        tell::while_running(&handle, Released).await;
     });
 }
 
@@ -1009,7 +1010,7 @@ fn awaits(actor: &ManagedActor<Started, Turn, Supervising>, step: u64) -> bool {
 /// Ends an actor that has nothing left to do.
 fn stop(actor: &ManagedActor<Started, Turn, Supervising>) -> BoxFuture<'static, ()> {
     let turn = actor.handle().clone();
-    Reply::pending(async move { turn.send(SystemSignal::Terminate).await })
+    Reply::pending(async move { tell::while_running(&turn, SystemSignal::Terminate).await })
 }
 
 /// Ends a turn that has settled everything, once its tool calls have stopped.
@@ -1066,7 +1067,7 @@ fn begin(
         let turn = actor.handle().clone();
         return Reply::pending(async move {
             identity.refuse(admission).await;
-            turn.send(SystemSignal::Terminate).await;
+            tell::while_running(&turn, SystemSignal::Terminate).await;
         });
     }
 
@@ -1074,7 +1075,7 @@ fn begin(
         let (line, turn) = (identity.line.clone(), actor.handle().clone());
         let watch = async move {
             line.closed().await;
-            turn.send(CallerLeft).await;
+            tell::while_running(&turn, CallerLeft).await;
         };
         actor.handle().tracker().spawn(watch)
     };
@@ -1144,7 +1145,7 @@ fn launch(
                 .await
                 .unwrap_or_else(Report::Panicked);
             let report = Parcel::new(report);
-            turn.send(Reported { step, report }).await;
+            tell::while_running(&turn, Reported { step, report }).await;
         }
         .instrument(run.identity.log.clone()),
     );
@@ -1328,7 +1329,7 @@ fn ask(
             None => false,
         };
         if !asked {
-            turn.send(nothing).await;
+            tell::while_running(&turn, nothing).await;
         }
     });
 }
@@ -1532,7 +1533,7 @@ fn close(
             if AssertUnwindSafe(closing).catch_unwind().await.is_err() {
                 tracing::error!("a turn panicked while finishing");
             }
-            turn.send(Closed).await;
+            tell::while_running(&turn, Closed).await;
         }
         .instrument(log),
     );

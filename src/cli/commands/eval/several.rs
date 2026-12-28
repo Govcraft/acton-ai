@@ -1,0 +1,513 @@
+//! `eval` with more than one `--model`: what runs, what a person sees
+//! meanwhile, and the table at the end.
+//!
+//! Which model waits for which, and which two are shown to differ, is
+//! [`crate::eval::Lineup`]'s. Here are the words.
+
+use std::fmt::Write as _;
+
+use acton_reactive::prelude::runtime::sync::CancellationToken;
+use acton_reactive::prelude::*;
+use tokio::sync::mpsc;
+
+use super::progress::{end_the_line, line, of_a_cap, seconds};
+use super::report::counted;
+use super::{in_words, not_prepared, say_what_is_there, EvalArgs};
+use crate::accounting::pricing::Usd;
+use crate::accounting::BudgetEvent;
+use crate::cli::commands::job::{self, Described};
+use crate::cli::error::CliError;
+use crate::cli::output::{OutputMode, OutputWriter};
+use crate::cli::stopping;
+use crate::error::ActonAIError;
+use crate::eval::{
+    percent, Candidate, CandidateOver, CandidateStarted, EvalSetup, Lineup, LineupError,
+    LineupErrorKind, LineupNotice, LineupOver, LineupResults, LineupSetup, LineupStarted,
+    NotFinished, Pair, StartLineup, StopLineup, TrialFinished, WhyInTurn, WhyNotFinished,
+};
+use crate::types::EvalId;
+
+/// How many pairs without a difference are named one by one.
+const NAMED_PAIRS: usize = 3;
+
+/// Runs `setup` for each of `candidates`.
+pub(super) async fn execute(
+    args: &EvalArgs,
+    output: &OutputWriter,
+    described: Described,
+    setup: EvalSetup,
+    candidates: Vec<Candidate>,
+    ended: &CancellationToken,
+) -> Result<(), CliError> {
+    let mut lineup = LineupSetup::new(setup);
+    for candidate in candidates {
+        lineup = lineup.candidate(candidate);
+    }
+    let preparing = Lineup::prepare(described.setup, lineup);
+    let lineup = stopping::unless(ended, preparing)
+        .await
+        .ok_or_else(ActonAIError::turn_cancelled)?
+        .map_err(|error| did_not_start(error, described.no_provider))?;
+    let facts = lineup.candidates();
+    if let Some(first) = facts.first() {
+        job::has_started(&first.job);
+    }
+    if !output.is_quiet() {
+        for notice in lineup.notices() {
+            if let Some(said) = noticed(notice, &args.name) {
+                let _ = output.status(&said);
+            }
+        }
+    }
+
+    let lines = (!output.is_quiet()).then(|| OutputWriter::new(output.mode()));
+    let ran = until_over(&lineup, lines, ended).await;
+    let used = lineup.shutdown(job::LONGEST_COUNT).await;
+    for folder in &used.copies_left {
+        let _ = output.status(&format!(
+            "a copy of the files could not be removed: '{}'",
+            folder.display()
+        ));
+    }
+    let Ran { over, candidates } = ran?;
+    let results = &over.results;
+    match output.mode() {
+        OutputMode::Json => output.write_json(results)?,
+        OutputMode::Plain => output.write_line(render(&over, &candidates).trim_end())?,
+    }
+    for candidate in &candidates {
+        let facts = facts.iter().find(|facts| facts.name == candidate.name);
+        let out = facts.and_then(|facts| facts.out.as_deref());
+        say_what_is_there(&candidate.over, out, output);
+    }
+
+    // The results are out. Whatever failed after this point fails the
+    // command without taking them back.
+    let has_a_bar = args.fail_under.is_some() || args.baseline.is_some();
+    let failure = fails(results, &candidates, has_a_bar)
+        .or_else(|| over.not_written.clone().map(CliError::request))
+        .or_else(|| {
+            let mut each = candidates.iter();
+            each.find_map(|it| it.over.not_written.clone().map(CliError::request))
+        })
+        .or_else(|| used.usage.stopped.err().map(CliError::from));
+    failure.map_or(Ok(()), |failure| Err(CliError::after_answer(failure)))
+}
+
+/// What fails the command: with a bar any model that missed it, and with or
+/// without one any that has no result. Without a bar the command is a
+/// question and not a gate.
+fn fails(results: &LineupResults, ran: &[CandidateOver], has_a_bar: bool) -> Option<CliError> {
+    let reasons = |undecided: bool| -> Vec<String> {
+        let verdicts = ran.iter().map(|it| (&it.name, &it.over.results.verdict));
+        verdicts
+            .filter(|(_, verdict)| !verdict.passed && verdict.undecided == undecided)
+            .filter_map(|(name, verdict)| Some(format!("'{name}': {}", verdict.reasons.first()?)))
+            .collect()
+    };
+    let missed = reasons(false);
+    if has_a_bar && !missed.is_empty() {
+        return Some(CliError::eval_failed(missed));
+    }
+    let mut open: Vec<String> = results
+        .not_finished
+        .iter()
+        .map(|it| format!("'{}' has no result: {}", it.name, why(it)))
+        .collect();
+    if has_a_bar {
+        let without = |said: &String| {
+            let named = |it: &NotFinished| said.starts_with(&format!("'{}':", it.name));
+            !results.not_finished.iter().any(named)
+        };
+        open.extend(reasons(true).into_iter().filter(without));
+    }
+    (!open.is_empty()).then(|| CliError::eval_undecided(open))
+}
+
+/// What to tell a person whose models did not start.
+fn did_not_start(error: LineupError, no_provider: Option<CliError>) -> CliError {
+    let left = error.copies_left.clone();
+    let said = match error.kind {
+        LineupErrorKind::Setup(why) => not_prepared(*why, no_provider),
+        LineupErrorKind::Candidate { name, why } => {
+            let why = not_prepared(*why, no_provider);
+            // One with an exit code of its own names the provider already.
+            let usual = CliError::request("").exit_code();
+            if why.exit_code() == usual {
+                CliError::request(format!("the model '{name}' can't run: {why}"))
+            } else {
+                why
+            }
+        }
+        kind => CliError::request(kind.to_string()),
+    };
+    match left.first() {
+        None => said,
+        Some(folder) => CliError::request(format!(
+            "{said}. A copy of the files could not be removed: '{}'",
+            folder.display()
+        )),
+    }
+}
+
+/// What came of it: the whole, and each model that began.
+struct Ran {
+    over: LineupOver,
+    candidates: Vec<CandidateOver>,
+}
+
+/// Listens for the command.
+#[acton_actor]
+struct Progress {
+    lines: Option<OutputWriter>,
+    /// The models by their evaluations, which the trials name.
+    names: Vec<(EvalId, String)>,
+    candidates: Vec<CandidateOver>,
+    over: Option<mpsc::UnboundedSender<Ran>>,
+}
+
+impl Progress {
+    fn say(&self, line: &str) {
+        if let Some(lines) = &self.lines {
+            let _ = lines.status(line);
+        }
+    }
+}
+
+/// Runs the line-up to its end and prints a line for each trial. A person
+/// who ends it gets what there is.
+async fn until_over(
+    lineup: &Lineup,
+    lines: Option<OutputWriter>,
+    ended: &CancellationToken,
+) -> Result<Ran, CliError> {
+    let unfinished = |why: &dyn std::fmt::Display| {
+        CliError::request(format!("the evaluation did not finish: {why}"))
+    };
+    let (over, mut is_over) = mpsc::unbounded_channel();
+    let mut runtime = lineup.runtime();
+    let mut progress = runtime.new_actor_with_name::<Progress>("eval_progress".to_string());
+    progress.model.lines = lines;
+    progress.model.over = Some(over);
+    progress.mutate_on_sync::<CandidateStarted>(|actor, ctx| {
+        let CandidateStarted {
+            name,
+            evaluation,
+            trials,
+            ..
+        } = ctx.message();
+        let model = &mut actor.model;
+        model.names.push((evaluation.clone(), name.clone()));
+        model.say(&format!("{name}: {} to run", counted(*trials, "trial")));
+    });
+    progress.act_on_sync::<TrialFinished>(|actor, ctx| {
+        let finished = ctx.message();
+        let mut names = actor.model.names.iter();
+        if let Some((_, name)) = names.find(|(id, _)| *id == finished.id) {
+            actor.model.say(&format!("{name} {}", line(finished)));
+        }
+    });
+    progress.act_on_sync::<BudgetEvent>(|actor, ctx| {
+        if let Some(said) = of_a_cap(ctx.message()) {
+            actor.model.say(&said);
+        }
+    });
+    progress.mutate_on_sync::<CandidateOver>(|actor, ctx| {
+        actor.model.candidates.push(ctx.message().clone());
+    });
+    progress.mutate_on_sync::<LineupOver>(|actor, ctx| {
+        let candidates = std::mem::take(&mut actor.model.candidates);
+        if let Some(told) = actor.model.over.take() {
+            let over = ctx.message().clone();
+            let _ = told.send(Ran { over, candidates });
+        }
+    });
+    progress.handle().subscribe::<BudgetEvent>().await;
+    let progress = progress.start().await;
+
+    let LineupStarted { result, .. } = lineup
+        .handle()
+        .ask(StartLineup::new(&progress))
+        .await
+        .map_err(|error| unfinished(&error))?;
+    result.map_err(|error| unfinished(&error))?;
+    let over = tokio::select! {
+        over = is_over.recv() => over,
+        () = ended.cancelled() => {
+            end_the_line();
+            lineup.handle().send(StopLineup).await;
+            is_over.recv().await
+        }
+    };
+    let mut ran = over.ok_or_else(|| unfinished(&"its jobs stopped"))?;
+    // In the order they were asked for, not the one they ended in.
+    let order = lineup.candidates();
+    let place = |name: &str| order.iter().position(|it| it.name == name);
+    ran.candidates.sort_by_key(|it| place(&it.name));
+    Ok(ran)
+}
+
+/// What to say of the models before the trials. `None` for a notice this
+/// version has no words for.
+fn noticed(notice: &LineupNotice, job: &str) -> Option<String> {
+    Some(match notice {
+        LineupNotice::Cases(notice) => return in_words(notice, job),
+        LineupNotice::TooFewCases { cases, needed } => too_few(*cases, *needed),
+        LineupNotice::InTurn { candidates, why } => {
+            let why: Vec<String> = why.iter().filter_map(shared).collect();
+            let because = if why.is_empty() {
+                String::new()
+            } else {
+                format!(", because they {}", listed(&why))
+            };
+            format!("{} run one after another{because}", quoted(candidates))
+        }
+        LineupNotice::OneTrialAtATime { candidates } => {
+            let (runs, their) = match candidates.as_slice() {
+                [_] => ("runs", "its model is"),
+                _ => ("run", "their models are"),
+            };
+            format!(
+                "{} {runs} one trial at a time whatever --concurrency says, because {their} on a \
+                 machine of yours, where trials would wait for each other",
+                quoted(candidates)
+            )
+        }
+        LineupNotice::WorkInCopies => "the job can change files, so each model works in a copy \
+                                       of the repository. Files that git ignores are not in it"
+            .to_string(),
+        LineupNotice::NotCopied { servers, folders } => {
+            let mut what = Vec::new();
+            if !servers.is_empty() {
+                let one = servers.len() == 1;
+                let kind = if one { "MCP server" } else { "MCP servers" };
+                what.push(format!("the {kind} {}", quoted(servers)));
+            }
+            what.extend(folders.iter().map(|it| format!("'{}'", it.display())));
+            format!(
+                "{} can't be copied, so one model can find there what another did",
+                listed(&what)
+            )
+        }
+    })
+}
+
+/// What models share that makes them wait, to go after "they".
+fn shared(why: &WhyInTurn) -> Option<String> {
+    Some(match why {
+        WhyInTurn::ThisMachine => "are on this machine".to_string(),
+        WhyInTurn::OneHost { host } => format!("are on the machine {host}"),
+        WhyInTurn::OneProvider { name } => {
+            format!("are asked through the provider '{name}', which has one limit on requests")
+        }
+        WhyInTurn::OneCap { setting } => {
+            format!("spend under one cap, {}", setting.join("."))
+        }
+    })
+}
+
+fn too_few(cases: usize, needed: usize) -> String {
+    format!(
+        "{} can't show a difference between these models, whatever they answer. It takes at \
+         least {needed}",
+        counted(cases, "case")
+    )
+}
+
+/// `'a'`, `'a' and 'b'`, or `'a', 'b' and 'c'`.
+fn quoted(names: &[impl AsRef<str>]) -> String {
+    let quoted: Vec<String> = names
+        .iter()
+        .map(|it| format!("'{}'", it.as_ref()))
+        .collect();
+    listed(&quoted)
+}
+
+fn listed(parts: &[String]) -> String {
+    match parts {
+        [] => String::new(),
+        [only] => only.clone(),
+        [before @ .., last] => format!("{} and {last}", before.join(", ")),
+    }
+}
+
+/// The table, and what it shows.
+fn render(over: &LineupOver, ran: &[CandidateOver]) -> String {
+    let results = &over.results;
+    let mut text = format!(
+        "{} over {}: {}, {} each\n",
+        results.job,
+        results.dataset.path,
+        counted(results.dataset.cases, "case"),
+        counted(results.trials_per_case, "trial")
+    );
+    if !results.finished.is_empty() {
+        table(&mut text, results);
+        shown(&mut text, results);
+    }
+    if !results.not_finished.is_empty() {
+        text.push_str("\nNot finished, and not compared:\n");
+        for candidate in &results.not_finished {
+            let _ = writeln!(text, "  {}  {}", candidate.name, why(candidate));
+        }
+    }
+    against_the_baseline(&mut text, results, ran);
+    if let Some(file) = &over.file {
+        let _ = writeln!(text, "\nresults: {}", file.display());
+    }
+    text
+}
+
+fn table(text: &mut String, results: &LineupResults) {
+    let rows: Vec<[String; 4]> = results
+        .finished
+        .iter()
+        .map(|candidate| {
+            let summary = &candidate.summary;
+            let mut passed = percent(summary.pass_rate);
+            // Zero would read as certainty.
+            if let Some(error) = summary.pass_rate_stderr.filter(|error| *error > 0.0) {
+                let _ = write!(passed, " ± {:.1}", error * 100.0);
+            }
+            let cost = summary
+                .cost_usd
+                .map(|cost| Usd::from_dollars(cost).to_string());
+            [
+                candidate.name.clone(),
+                passed,
+                cost.unwrap_or_else(|| "no price".to_string()),
+                seconds(summary.duration_ms.p50),
+            ]
+        })
+        .collect();
+    let head = ["", "passed", "cost", "per trial"].map(ToString::to_string);
+    let width = |column: usize| {
+        let cells = rows
+            .iter()
+            .chain([&head])
+            .map(|row| row[column].chars().count());
+        cells.max().unwrap_or(0)
+    };
+    let widths = [width(0), width(1), width(2), width(3)];
+    text.push('\n');
+    for [name, passed, cost, time] in [&head].into_iter().chain(&rows) {
+        let _ = writeln!(
+            text,
+            "{name:<0$}  {passed:<1$}  {cost:>2$}  {time:>3$}",
+            widths[0], widths[1], widths[2], widths[3]
+        );
+    }
+    for candidate in &results.finished {
+        let summary = &candidate.summary;
+        for (count, what) in [
+            (summary.errors, "failed for another reason than its answer"),
+            (summary.cut_off, "reached the token limit (max_tokens)"),
+        ] {
+            if count > 0 {
+                let of = counted(summary.trials, "trial");
+                let _ = writeln!(text, "'{}': {count} of {of} {what}", candidate.name);
+            }
+        }
+    }
+}
+
+/// Which models are shown to differ, in sentences.
+fn shown(text: &mut String, results: &LineupResults) {
+    if results.finished.len() < 2 {
+        return;
+    }
+    text.push('\n');
+    let needed = LineupResults::cases_needed(results.finished.len());
+    if results.dataset.cases < needed {
+        let _ = writeln!(text, "{}.", too_few(results.dataset.cases, needed));
+        return;
+    }
+    let (differ, open): (Vec<&Pair>, Vec<&Pair>) =
+        results.pairs.iter().partition(|pair| pair.is_shown());
+    if differ.is_empty() {
+        text.push_str(
+            "This run shows no difference between these models. That does not mean that they \
+             are equally good.\n",
+        );
+        return;
+    }
+    if let Some(best) = results.best().filter(|_| results.finished.len() > 2) {
+        let _ = writeln!(
+            text,
+            "'{}' passes more often than every other model here.",
+            best.name
+        );
+    }
+    let best = results.best().filter(|_| results.finished.len() > 2);
+    for worse in &results.finished {
+        let better: Vec<&str> = differ
+            .iter()
+            .filter(|pair| pair.worse() == worse.name)
+            .map(|pair| pair.better())
+            .filter(|better| best.is_none_or(|best| best.name != *better))
+            .collect();
+        let pass = match better.as_slice() {
+            [] => continue,
+            [_] => "passes",
+            [_, _] => "both pass",
+            _ => "all pass",
+        };
+        let _ = writeln!(
+            text,
+            "{} {pass} more often than '{}'.",
+            quoted(&better),
+            worse.name
+        );
+    }
+    if open.len() > NAMED_PAIRS {
+        let _ = writeln!(text, "The other {} pairs show no difference.", open.len());
+        return;
+    }
+    for pair in open {
+        let _ = writeln!(
+            text,
+            "Between '{}' and '{}' this run shows no difference.",
+            pair.one, pair.other
+        );
+    }
+}
+
+/// How far each model is from the earlier run, when there is one.
+fn against_the_baseline(text: &mut String, results: &LineupResults, ran: &[CandidateOver]) {
+    let finished = |name: &str| results.finished.iter().any(|it| it.name == name);
+    let compared: Vec<_> = ran
+        .iter()
+        .filter(|it| finished(&it.name))
+        .filter_map(|it| Some((&it.name, it.over.results.comparison.as_ref()?)))
+        .collect();
+    let Some((_, first)) = compared.first() else {
+        return;
+    };
+    let _ = writeln!(text, "\nAgainst {}:", first.baseline);
+    for (name, comparison) in compared {
+        let sure = if comparison.is_shown() {
+            "more than chance"
+        } else {
+            "this may be chance"
+        };
+        let _ = writeln!(
+            text,
+            "  {name}  {:+.1} points over {}, {sure}",
+            comparison.change * 100.0,
+            counted(comparison.shared_cases, "shared case")
+        );
+    }
+}
+
+/// Why a model has no result.
+fn why(candidate: &NotFinished) -> String {
+    let NotFinished { done, of, .. } = candidate;
+    match &candidate.why {
+        WhyNotFinished::Stopped if *done == 0 => "stopped before a trial finished".to_string(),
+        WhyNotFinished::Stopped => format!("stopped after {done} of {of} trials"),
+        WhyNotFinished::Capped { cap } => format!("{done} of {of} trials, then {cap}"),
+        WhyNotFinished::NothingJudged { why } => {
+            format!("none of {of} trials could be judged: {why}")
+        }
+    }
+}

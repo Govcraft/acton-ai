@@ -26,6 +26,7 @@ use crate::policy::{Decider, DenialReason, GateOutcome, ToolPolicy, TurnCounts};
 use crate::stream::ExecutedToolCall;
 use crate::telemetry::metrics;
 use crate::telemetry::spans::{ToolSpan, TurnSpan};
+use crate::tell;
 use crate::tools::{MayChange, PersonSaid, ToolError};
 use crate::types::{ConversationId, CorrelationId, TaskId, TurnId};
 use acton_reactive::prelude::*;
@@ -457,7 +458,7 @@ fn decided(actor: &mut ManagedActor<Started, ToolCaller>) -> Option<ActorHandle>
 
 fn stop(actor: &ManagedActor<Started, ToolCaller>) -> BoxFuture<'static, ()> {
     let call = actor.handle().clone();
-    Reply::pending(async move { call.send(SystemSignal::Terminate).await })
+    Reply::pending(async move { tell::while_running(&call, SystemSignal::Terminate).await })
 }
 
 fn begin(actor: &mut ManagedActor<Started, ToolCaller>) -> BoxFuture<'static, ()> {
@@ -533,7 +534,7 @@ fn spawn(
             async move {
                 tokio::select! {
                     biased;
-                    _ = leash.changed() => call.send(SystemSignal::Terminate).await,
+                    _ = leash.changed() => tell::while_running(&call, SystemSignal::Terminate).await,
                     () = work => {}
                 }
             }
@@ -877,7 +878,7 @@ fn settle(
         match recipient {
             Recipient::Turn(turn) => {
                 let answer = Parcel::new(answer);
-                turn.send(ToolCallFinished { number, answer }).await;
+                tell::while_running(&turn, ToolCallFinished { number, answer }).await;
             }
             Recipient::Portable(reply) => {
                 if let Some(sender) = reply.take() {
@@ -885,7 +886,7 @@ fn settle(
                 }
             }
         }
-        call.send(SystemSignal::Terminate).await;
+        tell::while_running(&call, SystemSignal::Terminate).await;
     });
 }
 
@@ -1029,7 +1030,7 @@ impl ToolStep {
     /// Tells the turn the call got past its gate.
     async fn admitted(&self, recipient: &Recipient, number: u64) {
         if let Recipient::Turn(turn) = recipient {
-            turn.send(ToolCallAdmitted { number }).await;
+            tell::while_running(turn, ToolCallAdmitted { number }).await;
         }
     }
 

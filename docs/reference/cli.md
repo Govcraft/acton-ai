@@ -1278,6 +1278,72 @@ An API key of your configuration that turns up in an answer reads `[redacted]`
 in the report, in `--json` and in `results.json`. The grader still gets the
 answer as the model wrote it.
 
+### Compare several models
+
+Give `--model` once for each model to run the same cases with all of them. The
+figures here are made up.
+
+```bash
+acton-ai eval support --dataset cases.jsonl --trials 3 --out eval/december/ \
+    --model gemma --model luna --model luna,effort=high
+```
+
+```
+support over cases.jsonl: 40 cases, 3 trials each
+
+                   passed           cost  per trial
+gemma              80.0% ± 4.9  no price      21.4s
+luna               91.7% ± 3.1   $0.3100       6.2s
+luna, effort=high  93.3% ± 2.8   $0.8800      14.9s
+
+'luna' and 'luna, effort=high' both pass more often than 'gemma'.
+Between 'luna' and 'luna, effort=high' this run shows no difference.
+
+results: eval/december/lineup.json
+```
+
+**What `--model` takes.** The name of a provider in your configuration, a
+further model of one such as `anthropic/sonnet`, or the name of the model that
+one provider asks. A provider's name wins over a model's. After it can come
+`effort`, `temperature` and `max_tokens`, each after a comma. The other flags
+hold for every model. Commas and equals signs in a model's own name are fine:
+the longest name your configuration knows is the name. `--model` can't be used
+with `--provider`.
+
+**What the table says.** The rows keep your order and are no ranking. `±` is the
+standard error in points, and `per trial` is the median time. The sentences
+under the table go by an exact test over the cases, corrected for the number of
+pairs. "Shows no difference" does not mean that two models are equally good. Two
+models need at least 6 cases before any difference can be shown, three need 7,
+and the command tells you before it starts when there are too few. A trial that
+failed at the provider, or that the grader could not judge, never shows that a
+model is worse.
+
+**What runs at the same time.** Models on one machine, models of one provider
+entry and models under one spending cap run one after another. The others run side
+by side, and `--concurrency` counts for each. A model on your machine or your
+network gets one trial at a time. The command says before it starts which models
+wait and why.
+
+**Files.** When the job can change files, each model works in its own copy of
+the git repository, so that none finds the work of another. Files that git
+ignores are not in it. Outside a repository the command refuses such a job. A
+grader command runs in the copy of the model it judges, and
+`ACTON_EVAL_WORKSPACE` names the copied workspace. Don't give the grader a full
+path to the original files: they are the same for every model.
+
+**What is kept.** With `--out` each model has a folder of its own with the
+`results.json` and records of a single evaluation, so any of them serves as a
+later `--baseline`. `lineup.json` beside them holds the comparison and no answers,
+and `--json` prints the same.
+
+**How it ends.** Without `--fail-under` or `--baseline` the command exits with
+code 0 whatever the models passed. With one of them it exits with 8 when any
+model misses it. It exits with 5 when a model has no result: a spending cap
+ended it, or none of its trials could be judged. Such a model stands under the
+table, without a pass rate. Ctrl+C ends the command with 130, as it does with
+one model.
+
 ### Hold a run to an earlier one
 
 `--baseline FILE` compares this run with an earlier `results.json`, case by
