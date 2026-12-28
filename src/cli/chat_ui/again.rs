@@ -1073,9 +1073,9 @@ mod tests {
         ));
         assert_eq!(
             said,
-            vec![
+            [
                 "  None of the 1 runs finished.",
-                "  $0.09 · counted in what you have spent".to_string()
+                "  $0.09 · counted in what you have spent"
             ]
         );
     }
