@@ -1094,10 +1094,12 @@ impl Rules {
         self.running.is_some() || self.saving.is_some() || self.going_back != GoingBack::No
     }
 
-    /// Whether nothing runs, waits or closes.
+    /// Whether nothing runs, waits or closes. A row that is being saved is no
+    /// such thing: nothing the person sees hangs on it.
     pub(super) fn is_at_rest(&self) -> bool {
         let nothing_waits = self.queue.is_empty() && self.tries_again.is_none();
-        !self.is_busy() && nothing_waits && self.closing == Closing::Open
+        let nothing_runs = !self.is_busy() || self.is_only_saving();
+        nothing_runs && nothing_waits && self.closing == Closing::Open
     }
 
     /// Whether the store is all that is in the way. A person sees a chat at

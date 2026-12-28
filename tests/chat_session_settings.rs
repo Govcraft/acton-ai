@@ -14,6 +14,7 @@ use acton_ai::config::{
     from_str, Caller, ChangeSettings, SettingChange, SettingSource, SettingsOutcome,
 };
 use acton_ai::llm::{ReasoningEffort, SamplingParams};
+use acton_ai::memory::persistence::connect;
 use acton_ai::memory::{
     ContextWindow, ContextWindowConfig, InitMemoryStore, MemoryStore, PersistenceConfig,
     ReleaseSession,
@@ -23,6 +24,7 @@ use acton_ai::session::asked::{AnswerSetting, SettingAnswer};
 use acton_ai::session::back::GoBack;
 use acton_ai::session::chat::{Clear, SendNext, Submit, CLOSE_LIMIT};
 use acton_ai::session::choices::{ChoiceMade, ChooseForConversation};
+use acton_ai::session::next::{NextIsSentWith, NotSaid};
 use acton_ai::session::note::Sent;
 use acton_ai::session::open::OpenChat;
 use acton_ai::session::row::{Answer, Question, What};
@@ -697,6 +699,42 @@ async fn a_choice_the_store_does_not_keep_counts_until_the_chat_closes() {
     once(&session, there).await;
     assert_eq!(other.requests().len(), 1);
     session.close(CLOSE_LIMIT).await;
+}
+
+/// A person sees the chat at rest then, and what is saved is not part of
+/// what the next question is sent with.
+#[tokio::test]
+async fn a_chat_that_is_only_being_saved_says_what_comes_next() {
+    let slow = Round::text_by_word("This answer takes its time").paced(Duration::from_millis(100));
+    let one = MockServer::start(vec![slow]).await;
+    let other = MockServer::start(Vec::new()).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let app = App::new(&two(&one, &other), &folder).await;
+    let session = app.open().await;
+    let chat = session.running().await.expect("it runs");
+    let said = async || chat.ask(NextIsSentWith).await.expect("it answers").result;
+    say(&session, "who are you?").await;
+    once(&session, |view| view.turn.is_some()).await;
+    assert_eq!(said().await, Err(NotSaid::Busy));
+
+    // Another program writes to the file, and the store waits for it.
+    let file = folder.path().join("sessions.db");
+    let file = PersistenceConfig::new(file.to_string_lossy());
+    let (_db, writes) = connect(&file).await.expect("it opens");
+    writes
+        .execute("BEGIN IMMEDIATE", ())
+        .await
+        .expect("it is free");
+    let saving = |view: &View| view.turn.is_none() && !view.unsaved.rows.is_empty();
+    once(&session, saving).await;
+    let next = said().await.expect("nothing is in the way");
+    assert_eq!(next.provider, "one");
+    assert!(saving(&session.view()), "the store is held up");
+    writes.execute("ROLLBACK", ()).await.expect("it ends");
+    answered(&session, 2).await;
+
+    // It is what it says once everything is saved.
+    assert_eq!(said().await, Ok(next));
 }
 
 #[tokio::test]
