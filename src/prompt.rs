@@ -53,6 +53,7 @@ use crate::messages::{
     ToolCall, ToolDefinition, Usage,
 };
 use crate::stream::{CollectedResponse, StreamContext};
+use crate::tell;
 use crate::tools::{MayChange, PersonSaid, ToolError};
 use crate::types::{AgentId, CorrelationId, TurnId};
 use acton_reactive::prelude::*;
@@ -2984,12 +2985,7 @@ impl Hold {
 impl Drop for Hold {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
-            // Drop can run outside the runtime, and cannot wait. Acton's
-            // synchronous reply schedules the delivery.
-            let _ = self
-                .accountant
-                .create_envelope(None)
-                .reply(ReleaseBudget { key });
+            tell::soon_while_running(&self.accountant, ReleaseBudget { key });
         }
     }
 }

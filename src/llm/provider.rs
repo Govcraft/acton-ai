@@ -19,6 +19,7 @@ use crate::messages::{
 };
 use crate::prompt::RequestRefused;
 use crate::remedy::{ModelUnfit, Remedy};
+use crate::tell;
 use crate::types::CorrelationId;
 use acton_llm::breaker::{next_state, phase, BreakerPhase, BreakerState};
 use acton_llm::{
@@ -1753,7 +1754,7 @@ fn dispatch_request(
         }
         // Last, so a rate-limit report from this dispatch is handled while
         // the provider still knows whether the request was cancelled.
-        ctx.provider.send(DispatchEnded(ctx.dispatch)).await;
+        tell::while_running(&ctx.provider, DispatchEnded(ctx.dispatch)).await;
     });
 }
 
@@ -1841,12 +1842,14 @@ async fn report_failure(ctx: &DispatchContext, request: &LLMRequest, error: &LLM
     // A plan that has run out and a sign-in that has ended are answers the
     // service gave correctly about one person's account. They are no
     // evidence that the provider is failing, so its health hears nothing.
-    ctx.provider
-        .send(RequestOutcome {
+    tell::while_running(
+        &ctx.provider,
+        RequestOutcome {
             dispatch: ctx.dispatch,
             succeeded: (!error.is_account_state()).then_some(false),
-        })
-        .await;
+        },
+    )
+    .await;
 
     let Some(retry_after) = error.retry_after() else {
         return;
@@ -1859,14 +1862,16 @@ async fn report_failure(ctx: &DispatchContext, request: &LLMRequest, error: &LLM
         })
         .await;
 
-    ctx.provider
-        .send(RateLimitReported {
+    tell::while_running(
+        &ctx.provider,
+        RateLimitReported {
             retry_after,
             request: request.clone(),
             attempts: ctx.attempts,
             dispatch: ctx.dispatch,
-        })
-        .await;
+        },
+    )
+    .await;
 }
 
 /// Broadcasts what a request that is over cost.
@@ -2177,12 +2182,14 @@ async fn end_broken_reply(
     let (counted, estimated) = usage_or_estimate(request, usage, &came_back);
     report_usage(ctx, request, counted, estimated).await;
     settle_round(&ctx.broker, &request.correlation_id, outcome).await;
-    ctx.provider
-        .send(RequestOutcome {
+    tell::while_running(
+        &ctx.provider,
+        RequestOutcome {
             dispatch: ctx.dispatch,
             succeeded: Some(true),
-        })
-        .await;
+        },
+    )
+    .await;
     ctx.broker
         .broadcast(LLMStreamEnd {
             usage,
@@ -2980,12 +2987,14 @@ async fn process_streaming_request(
                 RoundOutcome::Unknown
             };
             settle_round(broker, correlation_id, outcome).await;
-            ctx.provider
-                .send(RequestOutcome {
+            tell::while_running(
+                &ctx.provider,
+                RequestOutcome {
                     dispatch: ctx.dispatch,
                     succeeded: (!was_cancelled).then_some(succeeded),
-                })
-                .await;
+                },
+            )
+            .await;
 
             broker
                 .broadcast(LLMStreamEnd {
@@ -3121,12 +3130,14 @@ async fn process_non_streaming_request(
             );
             report_usage(ctx, request, counted, estimated).await;
             settle_round(broker, correlation_id, RoundOutcome::Served).await;
-            ctx.provider
-                .send(RequestOutcome {
+            tell::while_running(
+                &ctx.provider,
+                RequestOutcome {
                     dispatch: ctx.dispatch,
                     succeeded: Some(true),
-                })
-                .await;
+                },
+            )
+            .await;
 
             let mut tool_calls = response.tool_calls;
             if request.own_call_ids {

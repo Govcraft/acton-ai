@@ -121,6 +121,7 @@ pub mod shell;
 pub use prompt::portable;
 pub mod stream;
 pub mod telemetry;
+mod tell;
 pub mod tools;
 pub mod types;
 
