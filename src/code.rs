@@ -1,20 +1,67 @@
-//! Code in an answer, coloured by what each part of it is.
+//! Code in an answer, split into parts by what each of them is.
 //!
-//! A code block names its language, and this gives its keywords, strings,
-//! numbers, comments and names a tone each. It reads a line at a time, as the
-//! answer arrives, and knows a handful of languages by a few facts: their
-//! keywords, how a comment starts, what quotes a string. That is far from a
-//! parser, and it does not need to be one. A reader finds their way through
-//! code by its strings and comments first, and those are what it gets right.
+//! A code block names its language, and this finds its keywords, strings,
+//! numbers, comments and names, for a front end that gives each a look of
+//! its own. It reads a line at a time, as the answer arrives, and knows a
+//! handful of languages by a few facts: their keywords, how a comment
+//! starts, what quotes a string. That is far from a parser, and it does not
+//! need to be one. A reader finds their way through code by its strings and
+//! comments first, and those are what it gets right.
 //!
-//! A line is also shown while it is still arriving, and text on the screen
-//! is never recoloured. So an unfinished line is coloured only as far as it
-//! is settled: `le` could become `let` or `length`, and waits for the
-//! character that says which.
+//! ```rust
+//! use acton_ai::code::{CodeBlock, Kind};
+//!
+//! // The label is what stands behind the fence, such as "```rust".
+//! let mut block = CodeBlock::of("rust").expect("a language known here");
+//! let line = "let answer = 42; // of course";
+//! let parts = block.line(line);
+//! assert_eq!((parts[0].kind, &line[parts[0].range.clone()]), (Kind::Keyword, "let"));
+//! assert_eq!(parts.last().map(|part| part.kind), Some(Kind::Comment));
+//! ```
+//!
+//! A line can also be shown while it is still arriving, by a front end that
+//! can't change what it has drawn. [`CodeBlock::preview`] reads such a line
+//! only as far as it is settled: `le` could become `let` or `length`, and
+//! waits for the character that says which.
 
-use super::text::{Line, Tone};
+use std::ops::Range;
 
-/// What a language's text is made of, as far as colouring needs to know.
+/// What a part of a line of code is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Kind {
+    /// Nothing in particular.
+    Plain,
+    /// A word of the language's own.
+    Keyword,
+    /// Text the program holds as data: a string or a character.
+    Quoted,
+    /// A number or a named constant, such as `true`.
+    Number,
+    /// A note for the reader.
+    Comment,
+    /// The name of a type, of a function being called, of a shell variable
+    /// or of a setting.
+    Name,
+    /// A line that a diff adds.
+    Added,
+    /// A line that a diff takes away.
+    Removed,
+    /// Where in the file a part of a diff belongs.
+    Position,
+}
+
+/// A part of a line of code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Part {
+    /// What it is.
+    pub kind: Kind,
+    /// Where it is in the line, in bytes, always between two characters.
+    pub range: Range<usize>,
+}
+
+/// What a language's text is made of, as far as telling its parts apart needs to know.
 #[derive(Debug)]
 struct Language {
     family: Family,
@@ -271,47 +318,53 @@ enum Inside {
     Text(&'static str),
 }
 
-/// One code block being read.
-#[derive(Debug)]
-pub(crate) struct Code {
+/// One code block being read, line by line. See the
+/// [module documentation](self).
+#[derive(Debug, Clone)]
+pub struct CodeBlock {
     language: &'static Language,
     inside: Inside,
 }
 
-impl Code {
+impl CodeBlock {
     /// A reader for the block whose fence carries `label`. `None` when the
     /// label names no language known here, and the block is shown as
     /// written.
-    pub(crate) fn of(label: &str) -> Option<Self> {
+    #[must_use]
+    pub fn of(label: &str) -> Option<Self> {
         language(label).map(|language| Self {
             language,
             inside: Inside::Code,
         })
     }
 
-    /// A finished line of the block.
-    pub(crate) fn line(&mut self, raw: &str) -> Line {
+    /// The parts of the block's next line, which is all there. They follow
+    /// each other from its first byte to its last.
+    pub fn line(&mut self, raw: &str) -> Vec<Part> {
         let (line, inside) = self.read(raw, true);
         self.inside = inside;
         line
     }
 
-    /// A line still arriving, as far as its colours are settled.
-    pub(crate) fn preview(&self, raw: &str) -> Line {
+    /// The parts of a line that is still arriving, as far as nothing that
+    /// follows can change them. What they leave out at its end is not settled
+    /// yet.
+    #[must_use]
+    pub fn preview(&self, raw: &str) -> Vec<Part> {
         self.read(raw, false).0
     }
 
-    fn read(&self, raw: &str, whole: bool) -> (Line, Inside) {
+    fn read(&self, raw: &str, whole: bool) -> (Vec<Part>, Inside) {
         let mut reader = Reader {
             language: self.language,
             chars: raw.chars().collect(),
             at: 0,
             whole,
-            line: Line::new(),
+            parts: Vec::new(),
             inside: self.inside,
         };
         reader.run();
-        (reader.line, reader.inside)
+        (reader.parts, reader.inside)
     }
 }
 
@@ -321,9 +374,9 @@ struct Reader {
     chars: Vec<char>,
     at: usize,
     /// Whether the line is finished. When it is not, reading stops at the
-    /// first text whose tone the next character could change.
+    /// first text whose kind the next character could change.
     whole: bool,
-    line: Line,
+    parts: Vec<Part>,
     inside: Inside,
 }
 
@@ -344,9 +397,9 @@ impl Reader {
             Inside::Code => {}
             Inside::Comment => {
                 let close = self.language.block_comment.map_or("", |(_, close)| close);
-                self.until(close, Tone::Comment);
+                self.until(close, Kind::Comment);
             }
-            Inside::Text(close) => self.until(close, Tone::Quoted),
+            Inside::Text(close) => self.until(close, Kind::Quoted),
         }
         if self.inside == Inside::Code && self.at == 0 && self.start() == Next::Stop {
             return;
@@ -358,15 +411,15 @@ impl Reader {
         }
     }
 
-    /// A line of a diff takes one tone from its first character.
+    /// A line of a diff takes one kind from its first character.
     fn diff(&mut self) {
-        let tone = match self.chars.first() {
-            Some('+') => Tone::Good,
-            Some('-') => Tone::Bad,
-            Some('@') => Tone::Accent,
-            _ => Tone::Plain,
+        let kind = match self.chars.first() {
+            Some('+') => Kind::Added,
+            Some('-') => Kind::Removed,
+            Some('@') => Kind::Position,
+            _ => Kind::Plain,
         };
-        self.take(self.chars.len(), tone);
+        self.take(self.chars.len(), kind);
     }
 
     /// What only the start of a line can be: a section header, or the name
@@ -378,7 +431,7 @@ impl Reader {
         if self.language.family == Family::Sections && self.chars.first() == Some(&'[') {
             // `[package]`, to the end of the line or a comment.
             let end = self.find("#").unwrap_or(self.chars.len());
-            self.take(end, Tone::Name);
+            self.take(end, Kind::Name);
             return Next::On;
         }
         // Indentation, and the dashes of a list of settings.
@@ -402,13 +455,13 @@ impl Reader {
         }
         match self.chars.get(after) {
             Some(':' | '=') => {
-                self.take(from, Tone::Plain);
-                self.take(end, Tone::Name);
+                self.take(from, Kind::Plain);
+                self.take(end, Kind::Name);
                 Next::On
             }
             // It may yet turn out to be a name.
             None if !self.whole => {
-                self.take(from, Tone::Plain);
+                self.take(from, Kind::Plain);
                 Next::Stop
             }
             _ => Next::On,
@@ -420,7 +473,7 @@ impl Reader {
         let language = self.language;
         let c = self.chars[self.at];
         if c.is_whitespace() {
-            self.take(self.at + 1, Tone::Plain);
+            self.take(self.at + 1, Kind::Plain);
             return Next::On;
         }
         // A comment to the end of the line.
@@ -429,16 +482,16 @@ impl Reader {
             .iter()
             .any(|mark| self.comment_begins(mark))
         {
-            self.take(self.chars.len(), Tone::Comment);
+            self.take(self.chars.len(), Kind::Comment);
             return Next::Stop;
         }
         // A comment that may run on.
         if let Some((open, _)) = language.block_comment {
             if self.begins(open) {
-                self.take(self.at + open.chars().count(), Tone::Comment);
+                self.take(self.at + open.chars().count(), Kind::Comment);
                 self.inside = Inside::Comment;
                 let close = language.block_comment.map_or("", |(_, close)| close);
-                self.until(close, Tone::Comment);
+                self.until(close, Kind::Comment);
                 return Next::On;
             }
         }
@@ -448,9 +501,9 @@ impl Reader {
         }
         // A string that may run on.
         if let Some(quote) = language.long_quotes.iter().find(|quote| self.begins(quote)) {
-            self.take(self.at + quote.chars().count(), Tone::Quoted);
+            self.take(self.at + quote.chars().count(), Kind::Quoted);
             self.inside = Inside::Text(quote);
-            self.until(quote, Tone::Quoted);
+            self.until(quote, Kind::Quoted);
             return Next::On;
         }
         if language.family == Family::Rust && c == '\'' {
@@ -468,7 +521,7 @@ impl Reader {
         if c.is_alphabetic() || c == '_' {
             return self.word();
         }
-        self.take(self.at + 1, Tone::Plain);
+        self.take(self.at + 1, Kind::Plain);
         Next::On
     }
 
@@ -496,14 +549,14 @@ impl Reader {
             }
             match self.chars.get(after) {
                 Some(':') if closed => {
-                    self.take(end, Tone::Name);
+                    self.take(end, Kind::Name);
                     return Next::On;
                 }
                 None if !self.whole => return Next::Stop,
                 _ => {}
             }
         }
-        self.take(end, Tone::Quoted);
+        self.take(end, Kind::Quoted);
         Next::On
     }
 
@@ -514,15 +567,15 @@ impl Reader {
         match (ahead(1), ahead(2)) {
             (Some('\\'), _) => self.string('\''),
             (Some(_), Some('\'')) => {
-                self.take(self.at + 3, Tone::Quoted);
+                self.take(self.at + 3, Kind::Quoted);
                 Next::On
             }
             (Some(_), Some(_)) => {
-                self.take(self.at + 1, Tone::Plain);
+                self.take(self.at + 1, Kind::Plain);
                 Next::On
             }
             _ if self.whole => {
-                self.take(self.at + 1, Tone::Plain);
+                self.take(self.at + 1, Kind::Plain);
                 Next::On
             }
             _ => Next::Stop,
@@ -537,20 +590,20 @@ impl Reader {
                 let end = self
                     .find_from(self.at, "}")
                     .map_or(self.chars.len(), |end| end + 1);
-                self.take(end, Tone::Name);
+                self.take(end, Kind::Name);
             }
             Some(c) if c.is_alphabetic() || *c == '_' => {
                 let mut end = self.at + 1;
                 while self.chars.get(end).is_some_and(word) {
                     end += 1;
                 }
-                self.take(end, Tone::Name);
+                self.take(end, Kind::Name);
             }
             Some(c) if c.is_ascii_digit() || matches!(c, '?' | '@' | '#' | '*' | '!' | '$') => {
-                self.take(self.at + 2, Tone::Name);
+                self.take(self.at + 2, Kind::Name);
             }
             None if !self.whole => return Next::Stop,
-            _ => self.take(self.at + 1, Tone::Plain),
+            _ => self.take(self.at + 1, Kind::Plain),
         }
         Next::On
     }
@@ -564,7 +617,7 @@ impl Reader {
                 Some('.') => match self.chars.get(end + 1) {
                     Some(c) if c.is_ascii_digit() => end += 1,
                     None if !self.whole => {
-                        self.take(end, Tone::Number);
+                        self.take(end, Kind::Number);
                         return Next::Stop;
                     }
                     _ => break,
@@ -572,7 +625,7 @@ impl Reader {
                 _ => break,
             }
         }
-        self.take(end, Tone::Number);
+        self.take(end, Kind::Number);
         Next::On
     }
 
@@ -601,35 +654,35 @@ impl Reader {
             })
         };
         let program = matches!(language.family, Family::Program | Family::Rust);
-        let tone = if is(language.keywords) {
-            Tone::Keyword
+        let kind = if is(language.keywords) {
+            Kind::Keyword
         } else if is(language.constants) {
-            Tone::Number
+            Kind::Number
         } else if program && self.chars.get(end) == Some(&'(') {
-            Tone::Name
+            Kind::Name
         } else if language.family == Family::Rust && self.chars.get(end) == Some(&'!') {
             // `name!(…)` is a macro, and `a != b` is not.
             match self.chars.get(end + 1) {
-                Some('(' | '[' | '{') => Tone::Name,
+                Some('(' | '[' | '{') => Kind::Name,
                 None if !self.whole => return Next::Stop,
-                _ => Tone::Plain,
+                _ => Kind::Plain,
             }
         } else if program
             && word.starts_with(char::is_uppercase)
             && word.contains(char::is_lowercase)
         {
-            Tone::Name
+            Kind::Name
         } else {
-            Tone::Plain
+            Kind::Plain
         };
-        self.take(end, tone);
+        self.take(end, kind);
         Next::On
     }
 
-    /// Takes text in `tone` up to and including `close`, or to the end of
+    /// Takes text as `kind` up to and including `close`, or to the end of
     /// the line when it does not close here.
-    fn until(&mut self, close: &str, tone: Tone) {
-        let escapes = tone == Tone::Quoted;
+    fn until(&mut self, close: &str, kind: Kind) {
+        let escapes = kind == Kind::Quoted;
         let mark: Vec<char> = close.chars().collect();
         let mut end = self.at;
         while end < self.chars.len() {
@@ -639,21 +692,28 @@ impl Reader {
             }
             if !mark.is_empty() && self.chars[end..].starts_with(&mark) {
                 self.inside = Inside::Code;
-                self.take(end + mark.len(), tone);
+                self.take(end + mark.len(), kind);
                 return;
             }
             end += 1;
         }
-        self.take(self.chars.len(), tone);
+        self.take(self.chars.len(), kind);
     }
 
-    /// Moves to `end`, giving the text passed over `tone`.
-    fn take(&mut self, end: usize, tone: Tone) {
+    /// Moves to `end`, giving the text passed over `kind`.
+    fn take(&mut self, end: usize, kind: Kind) {
         let end = end.min(self.chars.len());
         if end > self.at {
-            let text: String = self.chars[self.at..end].iter().collect();
-            self.line.push(tone, text);
+            let bytes: usize = self.chars[self.at..end].iter().map(|c| c.len_utf8()).sum();
             self.at = end;
+            match self.parts.last_mut() {
+                Some(last) if last.kind == kind => last.range.end += bytes,
+                last => {
+                    let from = last.map_or(0, |last| last.range.end);
+                    let range = from..from + bytes;
+                    self.parts.push(Part { kind, range });
+                }
+            }
         }
     }
 
@@ -707,21 +767,30 @@ impl Reader {
 mod tests {
     use super::*;
 
-    fn spans(line: &Line) -> Vec<(Tone, &str)> {
-        line.0
-            .iter()
-            .map(|span| (span.tone, span.text.as_str()))
-            .collect()
+    /// The parts of a line with their text, as far as they go.
+    fn spans(raw: &str, parts: Vec<Part>) -> Vec<(Kind, &str)> {
+        let parts = parts.into_iter();
+        parts.map(|part| (part.kind, &raw[part.range])).collect()
     }
 
-    /// The tones of one line, leaving out what is plain.
-    fn toned(label: &str, raw: &str) -> Vec<(Tone, String)> {
-        let line = Code::of(label).expect("a known language").line(raw);
-        assert_eq!(line.text(), raw, "no text is lost or added");
-        line.0
-            .into_iter()
-            .filter(|span| span.tone != Tone::Plain)
-            .map(|span| (span.tone, span.text))
+    fn next<'a>(block: &mut CodeBlock, raw: &'a str) -> Vec<(Kind, &'a str)> {
+        let parts = block.line(raw);
+        spans(raw, parts)
+    }
+
+    fn all_of(parts: &[(Kind, &str)]) -> String {
+        parts.iter().map(|(_, text)| *text).collect()
+    }
+
+    /// What the parts of one line are, leaving out what is plain.
+    fn toned(label: &str, raw: &str) -> Vec<(Kind, String)> {
+        let parts = CodeBlock::of(label).expect("a known language").line(raw);
+        let parts = spans(raw, parts);
+        assert_eq!(all_of(&parts), raw, "no text is lost or added");
+        let parts = parts.into_iter();
+        parts
+            .filter(|(kind, _)| *kind != Kind::Plain)
+            .map(|(kind, text)| (kind, text.to_string()))
             .collect()
     }
 
@@ -734,12 +803,12 @@ mod tests {
         assert_eq!(
             toned("rust", "let total: Vec<u32> = parse(\"1 2\", 0x10); // sum"),
             [
-                (Tone::Keyword, s("let")),
-                (Tone::Name, s("Vec")),
-                (Tone::Name, s("parse")),
-                (Tone::Quoted, s("\"1 2\"")),
-                (Tone::Number, s("0x10")),
-                (Tone::Comment, s("// sum")),
+                (Kind::Keyword, s("let")),
+                (Kind::Name, s("Vec")),
+                (Kind::Name, s("parse")),
+                (Kind::Quoted, s("\"1 2\"")),
+                (Kind::Number, s("0x10")),
+                (Kind::Comment, s("// sum")),
             ]
         );
     }
@@ -748,62 +817,62 @@ mod tests {
     fn a_rust_lifetime_is_not_the_start_of_a_string() {
         assert_eq!(
             toned("rs", "fn first<'a>(xs: &'a str) -> char { 'x' }"),
-            [(Tone::Keyword, s("fn")), (Tone::Quoted, s("'x'"))]
+            [(Kind::Keyword, s("fn")), (Kind::Quoted, s("'x'"))]
         );
         assert_eq!(
             toned("rust", "println!(\"{}\", '\\n'); a != b"),
             [
-                (Tone::Name, s("println")),
-                (Tone::Quoted, s("\"{}\"")),
-                (Tone::Quoted, s("'\\n'")),
+                (Kind::Name, s("println")),
+                (Kind::Quoted, s("\"{}\"")),
+                (Kind::Quoted, s("'\\n'")),
             ]
         );
     }
 
     #[test]
     fn python_with_a_string_that_spans_lines() {
-        let mut code = Code::of("python").expect("python");
-        let first = code.line("def mean(xs):  # average");
-        let second = code.line("    \"\"\"Return the");
-        let third = code.line("    mean.\"\"\"");
-        let fourth = code.line("    return sum(xs) / len(xs) if xs else None");
+        let mut code = CodeBlock::of("python").expect("python");
+        let first = next(&mut code, "def mean(xs):  # average");
+        let second = next(&mut code, "    \"\"\"Return the");
+        let third = next(&mut code, "    mean.\"\"\"");
+        let fourth = next(&mut code, "    return sum(xs) / len(xs) if xs else None");
         assert_eq!(
-            spans(&first),
+            first,
             [
-                (Tone::Keyword, "def"),
-                (Tone::Plain, " "),
-                (Tone::Name, "mean"),
-                (Tone::Plain, "(xs):  "),
-                (Tone::Comment, "# average"),
+                (Kind::Keyword, "def"),
+                (Kind::Plain, " "),
+                (Kind::Name, "mean"),
+                (Kind::Plain, "(xs):  "),
+                (Kind::Comment, "# average"),
             ]
         );
         assert_eq!(
-            spans(&second),
-            [(Tone::Plain, "    "), (Tone::Quoted, "\"\"\"Return the")]
+            second,
+            [(Kind::Plain, "    "), (Kind::Quoted, "\"\"\"Return the")]
         );
-        assert_eq!(spans(&third), [(Tone::Quoted, "    mean.\"\"\"")]);
-        assert_eq!(fourth.0[1].tone, Tone::Keyword);
-        assert_eq!(fourth.0.last().map(|span| span.tone), Some(Tone::Number));
+        assert_eq!(third, [(Kind::Quoted, "    mean.\"\"\"")]);
+        assert_eq!(fourth[1].0, Kind::Keyword);
+        assert_eq!(fourth.last().map(|part| part.0), Some(Kind::Number));
     }
 
     #[test]
     fn a_comment_that_spans_lines_ends_where_it_is_closed() {
-        let mut code = Code::of("ts").expect("typescript");
-        let first = code.line("const a = 1; /* begins");
-        let second = code.line("still */ const b = `x");
-        let third = code.line("y`;");
-        assert_eq!(first.0.last().map(|s| s.text.as_str()), Some("/* begins"));
+        let mut code = CodeBlock::of("ts").expect("typescript");
+        let first = next(&mut code, "const a = 1; /* begins");
+        let second = next(&mut code, "still */ const b = `x");
+        let third = next(&mut code, "y`;");
+        assert_eq!(first.last().map(|part| part.1), Some("/* begins"));
         assert_eq!(
-            spans(&second),
+            second,
             [
-                (Tone::Comment, "still */"),
-                (Tone::Plain, " "),
-                (Tone::Keyword, "const"),
-                (Tone::Plain, " b = "),
-                (Tone::Quoted, "`x"),
+                (Kind::Comment, "still */"),
+                (Kind::Plain, " "),
+                (Kind::Keyword, "const"),
+                (Kind::Plain, " b = "),
+                (Kind::Quoted, "`x"),
             ]
         );
-        assert_eq!(spans(&third), [(Tone::Quoted, "y`"), (Tone::Plain, ";")]);
+        assert_eq!(third, [(Kind::Quoted, "y`"), (Kind::Plain, ";")]);
     }
 
     #[test]
@@ -814,14 +883,14 @@ mod tests {
                 "for f in \"$dir\"/*; do echo ${#f} $1 a#b; done # all"
             ),
             [
-                (Tone::Keyword, s("for")),
-                (Tone::Keyword, s("in")),
-                (Tone::Quoted, s("\"$dir\"")),
-                (Tone::Keyword, s("do")),
-                (Tone::Name, s("${#f}")),
-                (Tone::Name, s("$1")),
-                (Tone::Keyword, s("done")),
-                (Tone::Comment, s("# all")),
+                (Kind::Keyword, s("for")),
+                (Kind::Keyword, s("in")),
+                (Kind::Quoted, s("\"$dir\"")),
+                (Kind::Keyword, s("do")),
+                (Kind::Name, s("${#f}")),
+                (Kind::Name, s("$1")),
+                (Kind::Keyword, s("done")),
+                (Kind::Comment, s("# all")),
             ]
         );
     }
@@ -831,30 +900,30 @@ mod tests {
         assert_eq!(
             toned("json", "  \"name\": \"acton\", \"size\": 3, \"ok\": true"),
             [
-                (Tone::Name, s("\"name\"")),
-                (Tone::Quoted, s("\"acton\"")),
-                (Tone::Name, s("\"size\"")),
-                (Tone::Number, s("3")),
-                (Tone::Name, s("\"ok\"")),
-                (Tone::Number, s("true")),
+                (Kind::Name, s("\"name\"")),
+                (Kind::Quoted, s("\"acton\"")),
+                (Kind::Name, s("\"size\"")),
+                (Kind::Number, s("3")),
+                (Kind::Name, s("\"ok\"")),
+                (Kind::Number, s("true")),
             ]
         );
         assert_eq!(
             toned("yaml", "  - base-url: http://host/#top # local"),
-            [(Tone::Name, s("base-url")), (Tone::Comment, s("# local"))]
+            [(Kind::Name, s("base-url")), (Kind::Comment, s("# local"))]
         );
         assert_eq!(
             toned("toml", "context_window_tokens = 16384"),
             [
-                (Tone::Name, s("context_window_tokens")),
-                (Tone::Number, s("16384")),
+                (Kind::Name, s("context_window_tokens")),
+                (Kind::Number, s("16384")),
             ]
         );
         assert_eq!(
             toned("toml", "[providers.ollama] # local"),
             [
-                (Tone::Name, s("[providers.ollama] ")),
-                (Tone::Comment, s("# local")),
+                (Kind::Name, s("[providers.ollama] ")),
+                (Kind::Comment, s("# local")),
             ]
         );
     }
@@ -864,48 +933,64 @@ mod tests {
         assert_eq!(
             toned("sql", "SELECT name from users WHERE id = 7 -- one"),
             [
-                (Tone::Keyword, s("SELECT")),
-                (Tone::Keyword, s("from")),
-                (Tone::Keyword, s("WHERE")),
-                (Tone::Number, s("7")),
-                (Tone::Comment, s("-- one")),
+                (Kind::Keyword, s("SELECT")),
+                (Kind::Keyword, s("from")),
+                (Kind::Keyword, s("WHERE")),
+                (Kind::Number, s("7")),
+                (Kind::Comment, s("-- one")),
             ]
         );
     }
 
     #[test]
-    fn a_diff_is_coloured_by_line() {
-        let mut code = Code::of("diff").expect("diff");
+    fn a_diff_is_told_apart_by_line() {
+        let mut code = CodeBlock::of("diff").expect("diff");
         assert_eq!(
-            spans(&code.line("@@ -1 +1 @@")),
-            [(Tone::Accent, "@@ -1 +1 @@")]
+            next(&mut code, "@@ -1 +1 @@"),
+            [(Kind::Position, "@@ -1 +1 @@")]
         );
-        assert_eq!(spans(&code.line("-old")), [(Tone::Bad, "-old")]);
-        assert_eq!(spans(&code.line("+new")), [(Tone::Good, "+new")]);
-        assert_eq!(spans(&code.line(" same")), [(Tone::Plain, " same")]);
+        assert_eq!(next(&mut code, "-old"), [(Kind::Removed, "-old")]);
+        assert_eq!(next(&mut code, "+new"), [(Kind::Added, "+new")]);
+        assert_eq!(next(&mut code, " same"), [(Kind::Plain, " same")]);
     }
 
     #[test]
     fn a_mark_that_may_be_arriving_is_told_by_its_first_characters_only() {
-        let code = Code::of("rust").expect("rust");
+        let code = CodeBlock::of("rust").expect("rust");
         // One slash may become `//` or `/*`, and waits.
-        assert_eq!(code.preview("a /").text(), "a ");
-        assert_eq!(code.preview("a / b ").text(), "a / b ");
+        let settled = |raw: &str| all_of(&spans(raw, code.preview(raw)));
+        assert_eq!(settled("a /"), "a ");
+        assert_eq!(settled("a / b "), "a / b ");
         // A long line is shown whole: nothing in it is mistaken for a mark.
         let long = format!("{} ", "x = y / z;".repeat(2_000));
-        assert_eq!(code.preview(&long).text(), long);
+        assert_eq!(settled(&long), long);
+    }
+
+    #[test]
+    fn a_part_lies_between_two_characters() {
+        let mut code = CodeBlock::of("python").expect("python");
+        let line = next(&mut code, "größe = \"été\"  # ü");
+        assert_eq!(
+            line,
+            [
+                (Kind::Plain, "größe = "),
+                (Kind::Quoted, "\"été\""),
+                (Kind::Plain, "  "),
+                (Kind::Comment, "# ü"),
+            ]
+        );
     }
 
     #[test]
     fn a_label_may_say_more_than_the_language() {
-        assert!(Code::of("rust,ignore").is_some());
-        assert!(Code::of("Python title=\"x.py\"").is_some());
-        assert!(Code::of("").is_none());
-        assert!(Code::of("text").is_none());
+        assert!(CodeBlock::of("rust,ignore").is_some());
+        assert!(CodeBlock::of("Python title=\"x.py\"").is_some());
+        assert!(CodeBlock::of("").is_none());
+        assert!(CodeBlock::of("text").is_none());
     }
 
     #[test]
-    fn a_line_shown_as_it_arrives_never_has_to_be_recoloured() {
+    fn a_part_that_was_shown_never_becomes_another() {
         for (label, lines) in [
             (
                 "rust",
@@ -958,24 +1043,20 @@ mod tests {
             ("ts", &["const a = x / 2; // half", "let s = `t"][..]),
             ("diff", &["@@ -1 +1 @@", "-old", "+new"][..]),
         ] {
-            let mut code = Code::of(label).expect("a known language");
+            let mut code = CodeBlock::of(label).expect("a known language");
             for raw in lines {
                 let chars: Vec<char> = raw.chars().collect();
                 let mut seen_before = 0;
-                let whole = code.read(raw, true).0;
-                let flat: Vec<(Tone, char)> = whole
-                    .0
-                    .iter()
-                    .flat_map(|span| span.text.chars().map(|c| (span.tone, c)))
-                    .collect();
+                let each = |raw: &str, parts: Vec<Part>| -> Vec<(Kind, char)> {
+                    let parts = spans(raw, parts).into_iter();
+                    parts
+                        .flat_map(|(kind, text)| text.chars().map(move |c| (kind, c)))
+                        .collect()
+                };
+                let flat = each(raw, code.read(raw, true).0);
                 for cut in 0..=chars.len() {
                     let part: String = chars[..cut].iter().collect();
-                    let seen: Vec<(Tone, char)> = code
-                        .preview(&part)
-                        .0
-                        .iter()
-                        .flat_map(|span| span.text.chars().map(|c| (span.tone, c)))
-                        .collect();
+                    let seen = each(&part, code.preview(&part));
                     assert!(
                         seen.len() <= flat.len() && seen[..] == flat[..seen.len()],
                         "{label}: after {part:?} the screen showed {seen:?}, \

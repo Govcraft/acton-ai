@@ -25,8 +25,8 @@
 //! code block. One still arriving is held back until it is whole.
 
 use super::ansi::{self, Shown};
-use super::highlight::Code;
 use super::text::{width, Line, Paint, Tone, QUOTE_BAR};
+use crate::code::{CodeBlock, Kind, Part};
 
 /// How far past a `[` its `]` may be for the two to be a link's text.
 const LINK_TEXT: usize = 80;
@@ -34,6 +34,24 @@ const LINK_TEXT: usize = 80;
 const LINK_ADDRESS: usize = 300;
 /// The rule drawn for `---`.
 const RULE: &str = "────────────────────────";
+
+/// A line of a code block in the tones of its parts.
+fn coloured(raw: &str, parts: Vec<Part>) -> Line {
+    parts.into_iter().fold(Line::new(), |line, part| {
+        let tone = match part.kind {
+            Kind::Keyword => Tone::Keyword,
+            Kind::Quoted => Tone::Quoted,
+            Kind::Number => Tone::Number,
+            Kind::Comment => Tone::Comment,
+            Kind::Name => Tone::Name,
+            Kind::Added => Tone::Good,
+            Kind::Removed => Tone::Bad,
+            Kind::Position => Tone::Accent,
+            Kind::Plain => Tone::Plain,
+        };
+        line.with(tone, &raw[part.range])
+    })
+}
 
 /// One row of the answer, ready to be shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +87,7 @@ pub(crate) struct Markdown {
     /// The fence that opened the code block the answer is inside, if any.
     fence: Option<Fence>,
     /// What colours that block's code, when its language is known.
-    code: Option<Code>,
+    code: Option<CodeBlock>,
     /// Whether that block has colour codes of its own. From its first one
     /// on, the block is shown in its own colours and not in ours.
     own: bool,
@@ -119,7 +137,7 @@ impl Markdown {
             self.own |= ansi::instructs(raw);
             let code = match &mut self.code {
                 _ if self.own => self.shown.written(raw, Tone::Plain),
-                Some(code) => code.line(raw),
+                Some(code) => coloured(raw, code.line(raw)),
                 None => Line::plain(raw),
             };
             return vec![Piece::text(indented(code), 2)];
@@ -138,7 +156,7 @@ impl Markdown {
             Block::Fence { fence, label } => {
                 self.leave_block();
                 self.fence = Some(fence);
-                self.code = Code::of(label);
+                self.code = CodeBlock::of(label);
                 if !label.is_empty() {
                     pieces.push(Piece::text(Line::dim(format!("  {label}")), 2));
                 }
@@ -189,7 +207,7 @@ impl Markdown {
                     _ if self.own || ansi::instructs(raw) => {
                         self.shown.clone().written(raw, Tone::Plain)
                     }
-                    Some(code) => code.preview(raw),
+                    Some(code) => coloured(raw, code.preview(raw)),
                     None => Line::plain(raw),
                 };
                 Piece::text(indented(code), 2)

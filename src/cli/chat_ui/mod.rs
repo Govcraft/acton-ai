@@ -18,7 +18,6 @@ mod clipboard;
 pub(crate) mod composer;
 mod context;
 mod editor;
-mod highlight;
 mod keyboard;
 mod line;
 #[cfg(all(target_os = "linux", feature = "pictures"))]

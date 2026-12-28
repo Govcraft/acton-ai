@@ -82,6 +82,7 @@ pub mod checkpoint;
 #[doc(hidden)]
 pub mod cli;
 pub mod clock;
+pub mod code;
 pub mod config;
 pub mod conversation;
 pub mod ending;
