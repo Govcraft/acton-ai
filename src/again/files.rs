@@ -265,12 +265,15 @@ async fn lay_over(theirs: &Path, ours: &Path, names: &BTreeSet<&str>) -> Result<
     }
     for (name, found) in to_write {
         let (from, to) = (theirs.join(name), ours.join(name));
-        let written = if found.is_symlink() {
-            link_like(&from, &to).await
-        } else {
-            copy_file(&from, &to).await
+        let written = async {
+            clear_way(ours, name).await?;
+            if found.is_symlink() {
+                link_like(&from, &to).await
+            } else {
+                tokio::fs::copy(&from, &to).await.map(drop)
+            }
         };
-        written.map_err(|error| not_copied(name, error))?;
+        written.await.map_err(|error| not_copied(name, error))?;
     }
     Ok(())
 }
@@ -293,17 +296,33 @@ async fn entry_at(top: &Path, name: &str) -> Option<std::fs::Metadata> {
     None
 }
 
-async fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    if let Some(parent) = to.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+/// Makes the folders that `name` lies in below `top`, and takes away a link
+/// or a file that is in the place of one, and a link at `name` itself.
+///
+/// This looks at what is there and not at what git listed, so that a write
+/// to `name` stays below `top` whatever the list left out.
+async fn clear_way(top: &Path, name: &str) -> std::io::Result<()> {
+    let mut at = top.to_path_buf();
+    let mut parts = Path::new(name).components().peekable();
+    while let Some(part) = parts.next() {
+        at.push(part);
+        let is_folder = parts.peek().is_some();
+        match tokio::fs::symlink_metadata(&at).await {
+            Ok(found) if found.is_symlink() || (is_folder && !found.is_dir()) => {
+                tokio::fs::remove_file(&at).await?;
+            }
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        if is_folder {
+            tokio::fs::create_dir(&at).await?;
+        }
     }
-    tokio::fs::copy(from, to).await.map(drop)
+    Ok(())
 }
 
 async fn link_like(from: &Path, to: &Path) -> std::io::Result<()> {
-    if let Some(parent) = to.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
     let target = tokio::fs::read_link(from).await?;
     let _ = tokio::fs::remove_file(to).await;
     #[cfg(unix)]
@@ -506,6 +525,40 @@ mod tests {
             read(copy.workspace().join("was-link/inner")),
             "a folder now"
         );
+    }
+
+    /// Taken up for the next commit, the folder is no news to git. Only what
+    /// changed in it since is, and the link is not on that list.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_replaced_for_the_next_commit_leads_nothing_out() {
+        let outside = tempfile::tempdir().expect("a folder");
+        for name in ["changed", "deleted"] {
+            std::fs::write(outside.path().join(name), "outside").expect("written");
+        }
+        let repository = repository().await;
+        let at = repository.path();
+        let was_link = at.join("was-link");
+        std::os::unix::fs::symlink(outside.path(), &was_link).expect("linked");
+        commit(at).await;
+        std::fs::remove_file(&was_link).expect("removed");
+        std::fs::create_dir(&was_link).expect("made");
+        std::fs::write(was_link.join("changed"), "at first").expect("written");
+        std::fs::write(was_link.join("deleted"), "at first").expect("written");
+        git(at, &["add", "."]).await.expect("git runs");
+        std::fs::write(was_link.join("changed"), "changed since").expect("written");
+        std::fs::remove_file(was_link.join("deleted")).expect("removed");
+
+        let copy = FilesCopy::of(at).await.expect("a copy is made");
+
+        for name in ["changed", "deleted"] {
+            let text = std::fs::read_to_string(outside.path().join(name));
+            assert_eq!(text.expect("it is still there"), "outside", "{name}");
+        }
+        let copied = copy.workspace().join("was-link");
+        let changed = std::fs::read_to_string(copied.join("changed"));
+        assert_eq!(changed.expect("copied"), "changed since");
+        assert!(!copied.join("deleted").exists());
     }
 
     #[cfg(unix)]
