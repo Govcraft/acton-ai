@@ -183,6 +183,7 @@ fn a_turn_with_calls_reads_back_as_the_person_saw_it() {
         ]
         .into(),
         answered_by: by("gemma3:27b"),
+        elapsed: Some(Duration::from_millis(4_210)),
         receipt: Some(Receipt {
             elapsed_ms: 4_210,
             input_tokens: 1_200,

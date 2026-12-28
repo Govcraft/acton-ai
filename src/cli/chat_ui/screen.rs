@@ -4490,6 +4490,7 @@ mod tests {
     fn brief(cost_microusd: Option<u64>) -> Brief {
         Brief {
             cost_microusd,
+            at_least_microusd: None,
             recorded: Some("9edd1r".to_string()),
         }
     }

@@ -33,6 +33,8 @@ pub(crate) struct Brief {
     /// What the turn cost in millionths of a dollar, when every request in
     /// it could be priced.
     pub cost_microusd: Option<u64>,
+    /// What it cost at the least, when a request reported no tokens.
+    pub at_least_microusd: Option<u64>,
     /// The end of the turn's id, when its record is on disk.
     pub recorded: Option<String>,
 }
@@ -42,9 +44,10 @@ impl Brief {
     /// `tokens` is said in place of a cost there is no price for.
     pub(crate) fn parts(&self, tokens: Option<String>) -> Vec<String> {
         let mut parts = Vec::new();
-        match self.cost_microusd {
-            Some(cost) => parts.push(usd(cost)),
-            None => parts.extend(tokens),
+        match (self.cost_microusd, self.at_least_microusd) {
+            (Some(cost), _) => parts.push(usd(cost)),
+            (None, Some(cost)) => parts.push(format!("at least {}", usd(cost))),
+            (None, None) => parts.extend(tokens),
         }
         if let Some(id) = &self.recorded {
             parts.push(format!("recorded …{id}"));
@@ -183,12 +186,21 @@ impl Receipt {
         self
     }
 
+    /// What the turn cost at the least, when it is only the tokens of some
+    /// requests that are not known.
+    fn at_least(&self) -> Option<u64> {
+        let took = &self.took;
+        let is_partial = took.cost_microusd.is_none() && took.unreported > 0;
+        took.at_least_microusd.filter(|_| is_partial)
+    }
+
     /// What the line under the turn says of it.
     pub(crate) fn brief(&self) -> Brief {
         let turn = self.took.turn.to_string();
         let tail = turn.len().saturating_sub(SHORT_ID);
         Brief {
             cost_microusd: self.took.cost_microusd,
+            at_least_microusd: self.at_least(),
             recorded: self
                 .record
                 .is_ok()
@@ -241,9 +253,14 @@ impl Receipt {
         if !self.took.usage.is_empty() {
             lines.push(row("tokens", Line::plain(tokens(&self.took.usage))));
         }
-        match (self.took.cost_microusd, self.took.usage.is_empty()) {
+        let at_least = self.at_least();
+        let known = self.took.cost_microusd.or(at_least);
+        match (known, self.took.usage.is_empty()) {
             (Some(cost), _) => {
-                let mut said = Line::plain(usd(cost));
+                let mut said = Line::plain(match at_least {
+                    Some(cost) => format!("at least {}", usd(cost)),
+                    None => usd(cost),
+                });
                 said.push(Tone::Dim, " at the prices in your config");
                 // The cap is the one that refuses the last provider first.
                 let last = self.took.answered_by.last();
@@ -257,6 +274,13 @@ impl Receipt {
                     said.push(Tone::Dim, total);
                 }
                 lines.push(row("cost", said));
+                if at_least.is_some() {
+                    let (unreported, all) = (self.took.unreported, self.took.requests);
+                    lines.push(row(
+                        "",
+                        Line::dim(format!("{unreported} of {all} requests reported no tokens")),
+                    ));
+                }
             }
             (None, false) => match self.took.on_plan(plans) {
                 // A plan has no price to be missing. What it has used in
@@ -605,6 +629,36 @@ mod tests {
         lost.record = Err("disk full".to_string());
         assert_eq!(lost.brief().parts(None), ["$0.04"]);
         assert_eq!(lost.record, Err("disk full".to_string()));
+    }
+
+    /// The known part looked like all of it.
+    #[test]
+    fn a_cost_that_is_not_known_in_full_says_so() {
+        let mut partly = receipt(&[]);
+        partly.took.cost_microusd = None;
+        partly.took.at_least_microusd = Some(2_900);
+        partly.took.unreported = 1;
+        assert_eq!(
+            partly.brief().parts(Some("14k tokens in".to_string())),
+            ["at least $0.0029", "recorded …9edd1r"]
+        );
+        let lines: Vec<String> = partly
+            .lines(&Spends::default(), &Plans::default())
+            .iter()
+            .map(Line::text)
+            .collect();
+        let at = lines
+            .iter()
+            .position(|line| line.contains("at least $0.0029"));
+        let next = &lines[at.expect("the cost") + 1];
+        assert!(
+            next.contains("1 of 4 requests reported no tokens"),
+            "{lines:?}"
+        );
+
+        // A provider without a price says nothing of a least cost.
+        partly.took.unreported = 0;
+        assert_eq!(partly.brief().at_least_microusd, None);
     }
 
     #[test]

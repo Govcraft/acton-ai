@@ -293,7 +293,12 @@ pub struct Answer {
     /// What answered, and where the turn was sent for it. The receipt is
     /// of this model.
     pub answered_by: Option<Arc<AnsweredBy>>,
-    /// What it took, for one that ran to its end.
+    /// How long it took, from the question to its end, however it ended.
+    /// `None` for one that was saved before this was kept, and for one the
+    /// application did not live to see the end of.
+    pub elapsed: Option<Duration>,
+    /// What it took. One that failed or was stopped has a receipt when it is
+    /// on record and a provider reported tokens for it.
     pub receipt: Option<Receipt>,
     /// The images the model was not shown because its provider had refused
     /// them. This is not saved: `None` in a chat that was opened again, and
@@ -382,6 +387,10 @@ impl Answer {
         note.shown_clipped = self.clipped.filter(|_| note.shown.is_some());
         note.answered_by = self.answered_by.as_deref().cloned();
         note.receipt = self.receipt;
+        note.elapsed_ms = self
+            .elapsed
+            .filter(|_| self.receipt.is_none())
+            .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
         note.tools = self.tools.to_vec();
         note.tools_dropped = self.tools_dropped;
         note.for_agents = self.for_agents.to_vec();
@@ -478,6 +487,10 @@ impl Answer {
             added,
             sources: Arc::new(sources),
             answered_by: note.answered_by.clone().map(Arc::new),
+            elapsed: receipt
+                .map(|receipt| receipt.elapsed_ms)
+                .or(note.elapsed_ms)
+                .map(Duration::from_millis),
             receipt,
             images_left_out: None,
             turn: Some(kept.turn_id.clone()),

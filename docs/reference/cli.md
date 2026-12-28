@@ -234,7 +234,7 @@ The interactive chat keeps a record of every turn and says so on the line under 
   3 tool calls, 1 you approved · 38s · $0.04 · recorded …9edd1r
 ```
 
-That is the turn's tool calls and how many of them you allowed when asked, how long it took, what it cost, and the end of the turn's id, which is also the name of its record. The cost is shown only when every provider that answered has a `[providers.NAME.pricing]` table. Without one the line shows the tokens instead, and never a dollar figure. A turn that failed, and one you stopped, are recorded too.
+That is the turn's tool calls and how many of them you allowed when asked, how long it took, what it cost, and the end of the turn's id, which is also the name of its record. The cost is shown only when every provider that answered has a `[providers.NAME.pricing]` table. Without one the line shows the tokens instead, and never a dollar figure. When a request reported no tokens, as one you stopped, the line says `at least $0.02`: what the other requests cost. A turn that failed, and one you stopped, are recorded too.
 
 `/receipt` shows the rest for the last turn:
 
@@ -1083,7 +1083,7 @@ is reported in `session_error` beside the answer. The file holds:
 | `rounds` | One entry per request to a provider, retries and failovers included: the messages it added, the sampling settings it was sent with, under `context` the estimated size of the turn's history, its room, and what a summary replaced or what was left out before the request, for an `openai` provider the `api` it went to, the reply, the stop reason, tokens, cost and duration. |
 | `tool_calls` | One entry per call the model made: the arguments, whether it was approved or refused and by what, the full result and the duration. |
 | `tools` | Every tool the model was offered, with its schema. |
-| `usage`, `cost` | Tokens and cost across the run. `cost` is `null` unless the provider has a `[providers.NAME.pricing]` table. |
+| `usage`, `cost` | Tokens and cost across the run. `cost` is `null` unless the provider has a `[providers.NAME.pricing]` table, and when a request that did not fail reported no tokens. Each round has its own. |
 
 The file is a [`RunRecord`](https://docs.rs/acton-ai/latest/acton_ai/record/struct.RunRecord.html),
 so Rust code can read it back with `serde_json`. A library caller records a

@@ -8,8 +8,8 @@ use std::time::Duration;
 use acton_ai::memory::{InitMemoryStore, MemoryStore, PersistenceConfig};
 use acton_ai::prelude::*;
 use acton_ai::record::{KeepConversation, RecordsConfig, TurnRecords};
-use acton_ai::session::chat::{Submit, CLOSE_LIMIT};
-use acton_ai::session::note::{Agents, Cost, Dollars, Receipt, TokenCap};
+use acton_ai::session::chat::{Stop, Submit, CLOSE_LIMIT};
+use acton_ai::session::note::{Agents, Cost, Dollars, Ending, Receipt, TokenCap};
 use acton_ai::session::open::OpenChat;
 use acton_ai::session::row::{Answer, Question, What};
 use acton_ai::session::sessions::{OpenSession, Session, Sessions};
@@ -287,5 +287,86 @@ async fn what_agents_used_is_in_the_receipt_or_said_to_be_missing() {
         session.close(CLOSE_LIMIT).await;
         let again = open(&ai, &store, &sessions).await;
         assert_eq!(receipt(&last_answer(&again.view().rows)), took);
+    }
+}
+
+/// A turn that did not run to its end had no figures, and nobody could say
+/// how long it took once the chat was opened again.
+#[tokio::test]
+async fn a_turn_that_broke_off_keeps_its_time_and_what_is_known_of_the_rest() {
+    let slow = Round::text_by_word("This is never read to its end").paced(PATIENCE);
+    let refused = Round::refused(400, "it does not want to");
+    for (is_recorded, second, ending) in [
+        (true, refused.clone(), Ending::Failed),
+        (true, slow.clone(), Ending::Stopped),
+        (false, refused, Ending::Failed),
+        (false, slow, Ending::Stopped),
+    ] {
+        let sum = json!({ "expression": "1 + 1" });
+        let first = Round::tool_call("call_1", "calculate", sum).with_usage(1_000, 100);
+        let server = MockServer::start(vec![first, second]).await;
+        let ai = launch(&server, |builder| {
+            builder
+                .with_builtin_tools(&["calculate"])
+                .pricing(PROVIDER, ModelPricing::from_dollars_per_mtok(3.0, 10.0))
+        })
+        .await;
+        let folder = tempfile::tempdir().expect("a folder");
+        let store = store(&ai, &folder).await;
+        let sessions = Sessions::start(&ai).await;
+        let opened = OpenChat::named("main").or_create().ask(&store).await;
+        let opened = opened.expect("it opens");
+        let conversation = opened.conversation(&ai).build().await;
+        let mut session = OpenSession::new(&ai, &conversation).saved_as(&opened, &store);
+        if is_recorded {
+            let records = TurnRecords::start(&ai, RecordsConfig::new(folder.path())).await;
+            let id = conversation.id().clone();
+            let keep = KeepConversation::new(id, folder.path()).in_memory();
+            records.ask(keep).await.expect("it is kept");
+            session = session.with_records(&records);
+        }
+        let session = session.ask(&sessions).await.expect("the session starts");
+
+        let chat = session.running().await.expect("it runs");
+        let submitted = chat.ask(Submit::new(Question::new("go on"))).await;
+        assert_eq!(submitted.expect("it answers").refused, None);
+        let mut watch = session.watch();
+        if ending == Ending::Stopped {
+            let writes = watch.wait_for(|view| {
+                let turn = view.turn.as_ref();
+                turn.is_some_and(|turn| !turn.tools.is_empty() && !turn.text.is_empty())
+            });
+            let view = timeout(PATIENCE, writes).await.expect("in time");
+            let row = view
+                .expect("it is there")
+                .turn
+                .as_ref()
+                .expect("one")
+                .row
+                .clone();
+            chat.send(Stop { row }).await;
+        }
+        let over = watch.wait_for(|view| view.rows.len() == 2 && view.unsaved.rows.is_empty());
+        let view = timeout(PATIENCE, over).await.expect("in time");
+        let kept = last_answer(&view.expect("it is there").rows);
+        assert_eq!(kept.ending, ending);
+        let elapsed = kept.elapsed.expect("how long it took");
+        assert_eq!(kept.receipt.is_some(), is_recorded);
+        if let Some(took) = kept.receipt {
+            assert_eq!((took.input_tokens, took.output_tokens), (1_000, 100));
+            assert_eq!(u128::from(took.elapsed_ms), elapsed.as_millis());
+            // Nobody knows what the request used that was stopped.
+            let cost = match ending {
+                Ending::Stopped => Cost::NotReported,
+                _ => Cost::Micros(4_000),
+            };
+            assert_eq!(took.bill.cost, cost);
+        }
+
+        session.close(CLOSE_LIMIT).await;
+        let again = last_answer(&open(&ai, &store, &sessions).await.view().rows);
+        assert_eq!(again.receipt, kept.receipt);
+        let again = again.elapsed.expect("it is kept");
+        assert_eq!(again.as_millis(), elapsed.as_millis());
     }
 }

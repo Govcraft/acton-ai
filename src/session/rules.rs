@@ -33,6 +33,7 @@ use crate::types::{ProposalId, TurnId};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Something that happened.
 #[derive(Clone, Debug, PartialEq)]
@@ -326,7 +327,9 @@ pub struct Outcome {
     pub text: Option<Arc<str>>,
     /// What answered, and where the turn was sent for it.
     pub answered_by: Option<Arc<AnsweredBy>>,
-    /// What it took, for one that ran to its end.
+    /// How long it took.
+    pub elapsed: Option<Duration>,
+    /// What it took, as far as that is known.
     pub receipt: Option<Receipt>,
     /// The images the model was not shown.
     pub images_left_out: Option<Arc<ImagesLeftOut>>,
@@ -645,6 +648,7 @@ impl LiveTurn {
             for_agents: Arc::from(self.for_agents),
             added: Arc::from(self.added),
             answered_by: outcome.answered_by,
+            elapsed: outcome.elapsed,
             receipt: outcome.receipt,
             images_left_out: outcome.images_left_out,
             turn: Some(self.turn),

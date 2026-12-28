@@ -453,7 +453,9 @@ struct Asking {
 struct Ended {
     turn: TurnId,
     result: Result<CollectedResponse, ActonAIError>,
-    /// What it took, for one that was answered.
+    /// How long it took. `None` when nobody saw it end.
+    elapsed: Option<Duration>,
+    /// What it took. For one that was not answered only its record says so.
     receipt: Option<Receipt>,
     /// What it took in.
     added: Vec<MessageId>,
@@ -472,6 +474,7 @@ impl Ended {
         Self {
             turn,
             result: Err(error),
+            elapsed: None,
             receipt: None,
             added: Vec::new(),
             heard: true,
@@ -482,14 +485,18 @@ impl Ended {
     }
 
     fn outcome(&self) -> Outcome {
-        match &self.result {
+        let outcome = match &self.result {
             Ok(response) => Outcome {
-                receipt: self.receipt,
                 images_left_out: response.images_left_out.clone().map(Arc::new),
                 ..Outcome::answered(response.text.as_str())
             },
             Err(error) if error.is_turn_cancelled() => Outcome::stopped(),
             Err(error) => Outcome::failed(error.to_string()),
+        };
+        Outcome {
+            elapsed: self.elapsed,
+            receipt: self.receipt,
+            ..outcome
         }
     }
 
@@ -918,9 +925,9 @@ fn from_the_turn(chat: &mut ManagedActor<Idle, ChatSession>) {
             return Reply::ready();
         };
         let setup = actor.model.setup();
+        let elapsed = took::between(running.since, setup.ai.now());
         let receipt = ended.result.as_ref().ok().map(|response| {
             let by = actor.model.carried.asked_of.as_ref();
-            let elapsed = took::between(running.since, setup.ai.now());
             took::receipt(&setup.ai, by, &response.usage, elapsed)
         });
         let begins_at = actor.model.carried.ledger.begins_at();
@@ -937,6 +944,7 @@ fn from_the_turn(chat: &mut ManagedActor<Idle, ChatSession>) {
         carried.ended = Some(Ended {
             turn: running.turn.clone(),
             result: ended.result.clone(),
+            elapsed: Some(elapsed),
             receipt,
             added: ended.added.clone(),
             heard,
@@ -1014,9 +1022,14 @@ fn from_the_turn(chat: &mut ManagedActor<Idle, ChatSession>) {
         let Some(mut ended) = ended.take_if(|ended| ended.turn == turn) else {
             return Reply::ready();
         };
-        if let (Some(receipt), Ok(recorded)) = (&mut ended.receipt, &result) {
+        if let Ok(recorded) = &result {
             let ai = &actor.model.setup().ai;
-            *receipt = took::from_the_record(ai, *receipt, &recorded.record.rounds);
+            let (receipt, rounds) = (ended.receipt, &recorded.record.rounds);
+            ended.receipt = match (receipt, ended.elapsed) {
+                (Some(receipt), _) => Some(took::from_the_record(ai, receipt, rounds)),
+                (None, Some(elapsed)) => took::of_a_broken_turn(ai, elapsed, rounds),
+                (None, None) => None,
+            };
         }
         ended.record = Some(result);
         turn_ended(actor, ended).all()
@@ -1624,6 +1637,9 @@ fn turn_over(actor: &mut Chat, mut ended: Ended, doing: &mut Doing) {
         return;
     };
     let row = running.row;
+    ended.elapsed = ended
+        .elapsed
+        .or_else(|| Some(took::between(running.since, setup.ai.now())));
     if let Some(receipt) = &mut ended.receipt {
         took::without_a_record(receipt, &running.tools, &setup.conversation);
     }
@@ -2056,6 +2072,7 @@ mod tests {
         carried.ended = Some(Ended {
             turn: running.turn.clone(),
             result: Ok(CollectedResponse::new("3 m".into(), StopReason::EndTurn, 0)),
+            elapsed: None,
             receipt: None,
             added: Vec::new(),
             heard: false,
