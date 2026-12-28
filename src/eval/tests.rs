@@ -8,7 +8,7 @@ use super::results::{
 };
 use super::verdict::Judged;
 use super::*;
-use crate::error::{ActonAIError, ActonAIErrorKind};
+use crate::error::{ActonAIError, ActonAIErrorKind, FailureClass};
 use crate::prelude::BudgetScope;
 use crate::types::EvalId;
 use serde_json::json;
@@ -552,19 +552,50 @@ fn a_run_that_got_better_passes_any_allowed_fall() {
 
 #[test]
 fn a_rate_is_trusted_by_its_cases_and_not_by_how_often_they_ran() {
-    let trusted = |cases: &[CaseResult]| Summary::of(cases).trust().expect("trials ran");
+    let interval = |cases: &[CaseResult]| {
+        let interval = Summary::of(cases).interval().expect("answers were judged");
+        (interval.low, interval.high)
+    };
 
     // Four trials of one case are four observations, of two cases two.
-    let one = trusted(&[case("a", 4, 4)]);
-    let two = trusted(&[case("a", 2, 2), case("b", 2, 2)]);
+    let one = interval(&[case("a", 4, 4)]);
+    let two = interval(&[case("a", 2, 2), case("b", 2, 2)]);
+    assert!(two.0 < one.0 && one.0 < 0.6);
+    assert_eq!((one.1, two.1), (1.0, 1.0));
 
-    assert_eq!((one.passed, one.of), (4, 4));
-    let as_low_as = |rate: crate::again::PassRate| match rate.doubt {
-        crate::again::Doubt::AsLowAs(low) => low,
-        other => panic!("every trial passed, and the doubt is {other:?}"),
+    // The cases are all alike here, which leaves no standard error.
+    let halves = [case("a", 1, 2), case("b", 1, 2)];
+    assert_eq!(Summary::of(&halves).pass_rate_stderr, Some(0.0));
+    let (low, high) = interval(&halves);
+    assert!(low < 0.1 && high > 0.9, "{low} to {high}");
+    assert_eq!(Summary::of(&[]).interval(), None);
+}
+
+#[test]
+fn an_outage_leaves_the_rate_of_the_judged_answers_as_it_is() {
+    let down = |case: CaseResult| {
+        let mut case = case;
+        for trial in case.trials.iter_mut().filter(|trial| !trial.passed) {
+            trial.error = Some(TrialError::of(FailureClass::Provider, "down".to_string()));
+        }
+        case
     };
-    assert!(as_low_as(two) < as_low_as(one));
-    assert_eq!(Summary::of(&[]).trust(), None);
+    // Two of three were judged for `a`, none for `b`, and `c` was wrong once.
+    let cases = [
+        down(case("a", 2, 3)),
+        down(case("b", 0, 3)),
+        case("c", 1, 2),
+    ];
+
+    let summary = Summary::of(&cases);
+
+    assert_eq!((summary.judged_rate, summary.judged_cases), (Some(0.75), 2));
+    assert_eq!(summary.rate_of_judged(), Some(0.75));
+    assert!(summary.pass_rate < 0.4, "the bar counts them as not passed");
+    let all = Summary::of(&[case("a", 1, 2), case("c", 1, 2)]);
+    assert_eq!((all.judged_rate, all.rate_of_judged()), (None, Some(0.5)));
+    let none = Summary::of(&cases[1..2]);
+    assert_eq!((none.rate_of_judged(), none.interval()), (None, None));
 }
 
 /// A results file the command wrote before its results were public.
@@ -618,6 +649,8 @@ fn a_saved_run_comes_to_the_same_numbers_when_judged_again() {
     assert_eq!(later.answers(), summed.answers());
     let as_then = Summary {
         not_judged: 0,
+        judged_rate: None,
+        judged_cases: 0,
         ..summed
     };
     assert_eq!(as_then, later.summary);

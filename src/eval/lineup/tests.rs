@@ -151,9 +151,20 @@ fn two_good_ones_that_beat_a_third_leave_no_best() {
 fn an_outage_never_shows_that_a_model_is_worse() {
     let good = evaluation(&[[Well, Well]; 10]);
     // One trial of each case failed at the provider, and the others passed.
-    let down = evaluation(&[[Down, Well]; 10]);
+    let mut down = evaluation(&[[Down, Well]; 10]);
+    // As a file from before version 0.45 has it.
+    let summary = &mut down.summary;
+    (
+        summary.not_judged,
+        summary.judged_rate,
+        summary.judged_cases,
+    ) = (0, None, 0);
     let same = lineup(vec![("good", good.clone()), ("down", down)]).expect("they are alike");
-    assert_eq!((same.pairs[0].change, same.pairs[0].chance), (-0.5, 1.0));
+    // What it did answer was as good, over all ten cases.
+    assert_eq!((same.pairs[0].change, same.pairs[0].chance), (0.0, 1.0));
+    assert_eq!(same.pairs[0].shared_cases, 10);
+    assert_eq!(same.finished[1].summary.pass_rate, 0.5);
+    assert_eq!(same.finished[1].summary.rate_of_judged(), Some(1.0));
 
     // The answers it did give were wrong, and enough to show it.
     let wrong = evaluation(&[[Down, Wrong]; 10]);
@@ -168,6 +179,82 @@ fn an_outage_never_shows_that_a_model_is_worse() {
     let mostly_down = evaluation(&mostly_down);
     let turned = lineup(vec![("some", some), ("down", mostly_down)]).expect("they are alike");
     assert_eq!(turned.pairs[0].chance, 1.0);
+}
+
+#[test]
+fn two_are_compared_on_the_cases_that_both_have_an_answer_for() {
+    // `lucky` was down for the four hard cases, which `steady` got wrong, and
+    // got one of the easy ones wrong that `steady` got right.
+    let hard = [[Wrong]; 4];
+    let steady = evaluation(&[&hard[..], &[[Well]; 4]].concat());
+    let down = [[Down]; 4];
+    let lucky = evaluation(&[&down[..], &[[Wrong], [Well], [Well], [Well]]].concat());
+
+    let lineup = lineup(vec![("steady", steady), ("lucky", lucky)]).expect("they are alike");
+
+    let rates: Vec<_> = lineup
+        .finished
+        .iter()
+        .map(|it| it.summary.rate_of_judged())
+        .collect();
+    assert_eq!(rates, [Some(0.5), Some(0.75)]);
+    let pair = &lineup.pairs[0];
+    assert_eq!((pair.shared_cases, pair.change), (4, -0.25));
+    assert_eq!(pair.better(), "steady");
+}
+
+#[test]
+fn a_pair_says_when_the_answers_nobody_judged_could_settle_it() {
+    let pair = |one: &[[Went; 1]], other: &[[Went; 1]]| {
+        let entries = vec![("one", evaluation(one)), ("other", evaluation(other))];
+        lineup(entries).expect("they are alike").pairs.remove(0)
+    };
+    // Six cases settle it, and one of them was not judged.
+    let but_one = [[Well], [Well], [Well], [Well], [Well], [Down]];
+    let open = pair(&[[Wrong]; 6], &but_one);
+    assert!(!open.is_shown() && open.may_be_shown_once_judged());
+    assert_eq!(open.chance_once_judged, Some(0.03125));
+
+    // Here nothing says yet which of the two would be ahead.
+    let half = [[Down], [Down], [Down], [Down], [Down], [Down], [Well]];
+    let level = pair(&[[Well]; 7], &half);
+    assert_eq!(level.change, 0.0);
+    assert!(level.may_be_shown_once_judged());
+
+    // It is shown without them.
+    let mut most = vec![[Well]; 9];
+    most.push([Down]);
+    let shown = pair(&[[Wrong]; 10], &most);
+    assert!(shown.is_shown() && !shown.may_be_shown_once_judged());
+
+    // All were judged, and there are too few cases.
+    let few = pair(&[[Wrong]; 5], &[[Well]; 5]);
+    assert_eq!(few.chance_once_judged, None);
+    assert!(!few.may_be_shown_once_judged());
+    // Nor would the one that is missing be enough.
+    let but_one = pair(&[[Wrong]; 5], &[[Well], [Well], [Well], [Well], [Down]]);
+    assert!(!but_one.may_be_shown_once_judged());
+}
+
+#[test]
+fn a_missing_sign_in_counts_against_no_model() {
+    let good = evaluation(&[[Well]; 8]);
+    let mut out = evaluation(&[[Down]; 8]);
+    for case in &mut out.cases[1..] {
+        case.trials[0].error = Some(TrialError {
+            kind: "configuration".to_string(),
+            message: "nobody is signed in".to_string(),
+        });
+    }
+    out.cases[0] = good.cases[0].clone();
+
+    let lineup = lineup(vec![("good", good), ("out", out)]).expect("they are alike");
+
+    assert!(!lineup.pairs[0].is_shown());
+    assert_eq!(
+        (lineup.pairs[0].shared_cases, lineup.pairs[0].change),
+        (1, 0.0)
+    );
 }
 
 #[test]

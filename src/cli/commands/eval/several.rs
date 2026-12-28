@@ -12,7 +12,7 @@ use acton_reactive::prelude::*;
 use tokio::sync::mpsc;
 
 use super::progress::{end_the_line, line, of_a_cap, seconds};
-use super::report::{counted, first_reason_in, judged, of_the_bar};
+use super::report::{between, counted, first_reason_in, for_the_bar, of_the_bar, passed};
 use super::{
     in_copies, in_words, not_copied, not_prepared, or_not_written, say_copies_left,
     say_what_is_there, EvalArgs,
@@ -373,17 +373,15 @@ fn render(over: &LineupOver, ran: &[CandidateOver], room: Option<usize>) -> Stri
 const GAP: usize = 2;
 
 fn table(text: &mut String, results: &LineupResults, room: Option<usize>) {
-    let mut scatters = false;
     let rows: Vec<[String; 4]> = results
         .finished
         .iter()
         .map(|candidate| {
             let summary = &candidate.summary;
-            let mut passed = percent(summary.pass_rate);
-            // Zero would read as certainty.
-            if let Some(error) = summary.pass_rate_stderr.filter(|error| *error > 0.0) {
-                scatters = true;
-                let _ = write!(passed, " ± {:.1}", error * 100.0);
+            let rate = summary.rate_of_judged();
+            let mut passed = rate.map_or_else(|| "not judged".to_string(), percent);
+            if let Some(interval) = between(summary) {
+                let _ = write!(passed, " ({interval})");
             }
             let cost = summary
                 .cost_usd
@@ -421,21 +419,21 @@ fn table(text: &mut String, results: &LineupResults, room: Option<usize>) {
             widths[1], widths[2], widths[3]
         );
     }
-    if scatters {
-        text.push_str(
-            "± is the standard error in points: other cases of the same kind would typically \
-             change the rate by about as much.\n",
-        );
-    }
+    text.push_str(
+        "In brackets is the 95% interval: with other cases of the same kind the rate would \
+         most likely be somewhere in it.\n",
+    );
     for candidate in &results.finished {
         let summary = &candidate.summary;
         let answers = summary.answers();
-        if let Some(judged) = judged(answers) {
-            let not_judged = answers.not_judged;
+        if answers.not_judged > 0 {
             let _ = writeln!(
                 text,
-                "'{}': {judged}, {not_judged} could not be judged",
-                candidate.name
+                "'{}': {}, {} could not be judged. {}",
+                candidate.name,
+                passed(answers),
+                answers.not_judged,
+                for_the_bar(summary)
             );
         }
         for (count, what) in [
@@ -458,16 +456,6 @@ fn is_a_change(change: f64) -> bool {
     change.abs() >= 0.0005
 }
 
-/// How far apart the pass rates of two that finished are.
-fn apart(results: &LineupResults, one: &str, other: &str) -> f64 {
-    let rate = |name: &str| {
-        let mut finished = results.finished.iter();
-        let found = finished.find(|it| it.name == name);
-        found.map_or(0.0, |it| it.summary.pass_rate)
-    };
-    (rate(one) - rate(other)).abs()
-}
-
 /// Which models are shown to differ, in sentences.
 fn shown(text: &mut String, results: &LineupResults) {
     if results.finished.len() < 2 {
@@ -479,10 +467,72 @@ fn shown(text: &mut String, results: &LineupResults) {
         let _ = writeln!(text, "{}.", too_few(results.dataset.cases, needed));
         return;
     }
+    on_shared_cases(text, results);
+    told_apart(text, results);
+}
+
+/// Which pairs are not on all of the cases, since one of the two has no
+/// judged answer for some.
+fn on_shared_cases(text: &mut String, results: &LineupResults) {
+    let cases = results.dataset.cases;
+    let some: Vec<&Pair> = results
+        .pairs
+        .iter()
+        .filter(|pair| pair.shared_cases < cases)
+        .collect();
+    if some.len() > NAMED_PAIRS {
+        text.push_str("Two models are compared on the cases that both have a judged answer for.\n");
+        return;
+    }
+    for pair in some {
+        let _ = writeln!(
+            text,
+            "'{}' and '{}' are compared on {} of {}: those that both have a judged answer for.",
+            pair.one,
+            pair.other,
+            pair.shared_cases,
+            counted(cases, "case")
+        );
+    }
+}
+
+/// Names the pairs that the trials nobody could judge may settle. Returns
+/// the others.
+fn once_judged<'a>(
+    text: &mut String,
+    results: &LineupResults,
+    open: Vec<&'a Pair>,
+) -> Vec<&'a Pair> {
+    let (settled, open): (Vec<&Pair>, Vec<&Pair>) = open
+        .into_iter()
+        .partition(|pair| pair.may_be_shown_once_judged());
+    let not_judged = |name: &str| -> usize {
+        let of = results.finished.iter().filter(|it| it.name == name);
+        of.map(|it| it.summary.not_judged).sum()
+    };
+    for pair in settled {
+        let _ = writeln!(
+            text,
+            "'{}' and '{}' can't be told apart because {} could not be judged. Another run may \
+             settle it.",
+            pair.one,
+            pair.other,
+            counted(not_judged(&pair.one) + not_judged(&pair.other), "trial")
+        );
+    }
+    open
+}
+
+/// The sentences about each pair, or about all of them.
+fn told_apart(text: &mut String, results: &LineupResults) {
     let (differ, open): (Vec<&Pair>, Vec<&Pair>) =
         results.pairs.iter().partition(|pair| pair.is_shown());
-    let differs = |pair: &&Pair| is_a_change(apart(results, &pair.one, &pair.other));
+    let differs = |pair: &&Pair| is_a_change(pair.change);
     if differ.is_empty() {
+        let open = once_judged(text, results, open);
+        if open.is_empty() {
+            return;
+        }
         if open.iter().any(differs) {
             let _ = writeln!(
                 text,
@@ -526,6 +576,7 @@ fn shown(text: &mut String, results: &LineupResults) {
             worse.name
         );
     }
+    let open = once_judged(text, results, open);
     if open.len() > NAMED_PAIRS {
         let _ = writeln!(
             text,
@@ -540,7 +591,7 @@ fn shown(text: &mut String, results: &LineupResults) {
             writeln!(
                 text,
                 "'{one}' and '{other}' are {:.1} points apart, which may be chance.",
-                apart(results, one, other) * 100.0
+                pair.change.abs() * 100.0
             )
         } else {
             writeln!(text, "'{one}' and '{other}' have the same pass rate.")
@@ -729,6 +780,56 @@ mod tests {
         );
     }
 
+    /// `results`, with the provider down for the first `cases`.
+    fn down_for(cases: usize, passed: &[bool]) -> LineupEntry {
+        let mut results = results(passed);
+        for case in &mut results.cases[..cases] {
+            case.passed = 0;
+            let error = json!({"kind": "provider", "message": "no connection"});
+            let trial = json!({
+                "trial": 1, "passed": false, "duration_ms": 1000, "error": error,
+                "input_tokens": 0, "output_tokens": 0,
+            });
+            case.trials = vec![serde_json::from_value(trial).expect("a trial")];
+        }
+        results.summary.passed = results.cases.iter().map(|case| case.passed).sum();
+        results.summary.pass_rate = results.summary.passed as f64 / passed.len() as f64;
+        LineupEntry::new("down", results)
+    }
+
+    #[test]
+    fn answers_that_nobody_judged_are_named_where_they_may_settle_it() {
+        let against = |passed: &[bool], down| {
+            let entries = [LineupEntry::new("a", results(passed)), down];
+            said(&LineupResults::of(entries).expect("they are alike"))
+        };
+        assert_eq!(
+            against(&[false; 8], down_for(3, &[true; 8])),
+            "'a' and 'down' are compared on 5 of 8 cases: those that both have a judged answer \
+             for.\n'a' and 'down' can't be told apart because 3 trials could not be judged. \
+             Another run may settle it."
+        );
+        // Nor would they be told apart with all of them.
+        let apart = against(FIVE, down_for(1, FIVE));
+        assert!(!apart.contains("Another run"), "{apart}");
+        assert!(apart.contains("compared on 7 of 8 cases"), "{apart}");
+    }
+
+    #[test]
+    fn the_table_goes_by_the_judged_answers_and_says_what_the_bar_does() {
+        let entries = [LineupEntry::new("a", results(ONE)), down_for(6, &[true; 8])];
+        let mut text = String::new();
+        table(
+            &mut text,
+            &LineupResults::of(entries).expect("they are alike"),
+            None,
+        );
+        assert!(text.contains("down  100.0% (34% to 100%)"), "{text}");
+        let said = "'down': 2 of 2 judged answers passed, 6 could not be judged. The bar counts \
+                    them as failed, which makes a pass rate of 25.0%";
+        assert!(text.contains(said), "{text}");
+    }
+
     #[test]
     fn figures_go_under_a_name_that_leaves_no_room() {
         let long = "gemma4-communication, temperature=0.2, max_tokens=1";
@@ -741,15 +842,15 @@ mod tests {
 
         let wide = drawn(None);
         assert!(
-            wide.contains(&format!("{long}  62.5% ± 18.3  no price")),
+            wide.contains(&format!("{long}  62.5% (31% to 86%)  no price")),
             "{wide}"
         );
         let narrow = drawn(Some(80));
         assert!(
-            narrow.contains(&format!("\n{long}\n  62.5% ± 18.3  no price")),
+            narrow.contains(&format!("\n{long}\n  62.5% (31% to 86%)  no price")),
             "{narrow}"
         );
-        assert_eq!(narrow.matches("standard error in points").count(), 1);
+        assert_eq!(narrow.matches("In brackets is").count(), 1);
         for line in fitted(&narrow, Some(80), 0).lines() {
             assert!(width(line) <= 80, "{line}");
         }

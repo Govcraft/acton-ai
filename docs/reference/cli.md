@@ -1172,7 +1172,7 @@ eval support: 2 cases x 3 trials on local (qwen3:4b)
   PASS  refund  3/3
   FAIL  cancel  1/3  the answer does not contain "cancelled" (+1 more)
 
-4 of 6 trials passed, pass rate 66.7% (standard error 33.3 points)
+4 of 6 trials passed, pass rate 66.7% (95% interval 16% to 95%)
 tokens 1840 in, 392 out, cost $0.0031, trial time 1.2s median, 2.9s p95
 results: eval/results.json
 ```
@@ -1232,9 +1232,13 @@ then from one that always does. `--concurrency N` runs N trials at once. A
 trial whose run fails, a provider error for instance, counts as a failed
 trial and the evaluation goes on.
 
-The pass rate is the mean of the cases' pass rates. Its standard error takes
-each case as one observation, so more trials of the same few cases do not
-make it look more certain than it is. When every trial passed, or none did, the standard error is not printed: it would be zero, and zero reads as certainty. The line says instead how far off the true rate can still be, as the 95% Wilson bound over the cases (over the trials when there is one case): `(12 cases: the true rate may be as low as 76%)`.
+The pass rate is the mean of the cases' pass rates. Beside it stands its 95%
+interval, by Wilson's formula: about 95 times in 100, the true rate over cases of
+this kind is in it. It takes each case as one observation, so more trials of the
+same few cases do not make the rate look more certain than it is. With one case its
+trials are the observations, and the interval says nothing about other cases. It
+never shrinks to a point: twelve passes of twelve cases are `100.0% (95% interval 76%
+to 100%)`. `results.json` still has the standard error, as `pass_rate_stderr`.
 
 The tokens line counts input as the run record does. `in` is uncached input.
 When the provider's prompt cache served or stored input, `cache read` and
@@ -1326,11 +1330,11 @@ acton-ai eval support --dataset cases.jsonl --trials 3 --out eval/december/ \
 ```
 support over cases.jsonl: 40 cases, 3 trials each
 
-                   passed           cost  per trial
-gemma              80.0% ± 4.9  no price      21.4s
-luna               91.7% ± 3.1   $0.3100       6.2s
-luna, effort=high  93.3% ± 2.8   $0.8800      14.9s
-± is the standard error in points: other cases of the same kind would typically change the rate by about as much.
+                   passed                  cost  per trial
+gemma              80.0% (65% to 90%)  no price      21.4s
+luna               91.7% (79% to 97%)   $0.3100       6.2s
+luna, effort=high  93.3% (81% to 98%)   $0.8800      14.9s
+In brackets is the 95% interval: with other cases of the same kind the rate would most likely be somewhere in it.
 
 'luna' and 'luna, effort=high' both pass more often than 'gemma'.
 'luna' and 'luna, effort=high' are 1.6 points apart, which may be chance.
@@ -1351,14 +1355,19 @@ hold for every model. Commas and equals signs in a model's own name are fine:
 the longest name your configuration knows is the name. `--model` can't be used
 with `--provider`.
 
-**What the table says.** The rows keep your order and are no ranking. `±` is the
-standard error in points, and `per trial` is the median time. The sentences
+**What the table says.** The rows keep your order and are no ranking. The rate is
+over the answers that could be judged, in brackets is its 95% interval, and `per
+trial` is the median time. The sentences
 under the table go by an exact test over the cases, corrected for the number of
 pairs. "May be chance" does not mean that two models are equally good. Two
 models need at least 6 cases before any difference can be shown, three need 7,
 and the command tells you before it starts when there are too few. A trial that
 failed at the provider, or that the grader could not judge, never shows that a
-model is worse. Below come the first five cases that each model failed, with a
+model is worse. When such trials may be all that keeps a difference from being shown,
+the command says so, and another run can settle it. Two models are compared on the
+cases that both have a judged answer for, since one that was down for the hard cases
+would look better than it is. When those are not all cases, the command says how many
+they are, and the two rates in the table can then be in another order. Below come the first five cases that each model failed, with a
 reason, and apart from them those that could not be judged. On a narrow terminal the figures of a long name go on a line under it.
 
 **What runs at the same time.** Models on one machine, models of one provider
@@ -1427,11 +1436,14 @@ no part in what fails the command.
 The report also lists cases only one of the runs
 has, and says when the dataset file itself has changed.
 
-When a trial's provider failed or its grader could not tell, the report also
-says how many of the judged answers passed, such as `8 of 12 judged answers
-passed`. A model that gave no answer, used up its rounds or went in circles is
-judged: it was wrong. The pass rate, and what fails the command, count every
-trial.
+When a trial's provider failed or its grader could not tell, the report counts the
+judged answers alone, such as `8 of 12 judged answers passed`, and the pass rate and
+its interval are over those. A model that gave no answer, used up its rounds or went
+in circles is judged: it was wrong. What fails the command counts every trial, one
+that could not be judged as failed. The report gives that pass rate too, in the line
+that says how many could not be judged. In `results.json` it is
+`summary.pass_rate`, and the other is `summary.judged_rate`, which is there only when
+the two can differ.
 
 What fails the command:
 
