@@ -229,6 +229,7 @@ impl Runs {
                 } else {
                     RunEnding::Failed(failures)
                 };
+                run.cut_off = response.is_truncated();
                 run.answer = Some(response.text);
             }
             Ending::Failed(error) => {

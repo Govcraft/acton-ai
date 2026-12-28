@@ -16,6 +16,7 @@ use acton_ai::again::{
     RunEnding, RunFinished, RunPlan, RunSet, RunsAgain, RunsConfig, RunsFinished, SentWith,
     StartRuns, StopRuns, ToolsRun, MOST_RUNS,
 };
+use acton_ai::agreements::FileShown;
 use acton_ai::case::{Cases, CasesConfig, Expect, KeepWritten};
 use acton_ai::config::{ActonAIConfig, SandboxFileConfig};
 use acton_ai::memory::{
@@ -1148,8 +1149,18 @@ async fn nothing_is_compared_with_a_turn_that_cannot_run_as_it_was() {
     let other = || same().with_system("Be kind.");
     let model = "older".to_string();
     let prompt = vec![NotOnRecord::SystemPrompt];
+    let file = std::path::PathBuf::from("/project/AGENTS.md");
+    let mut unanswered = other();
+    unanswered.waiting = vec![FileShown::new(&file, "Be kind.")];
     for (more, now, times, why) in [
         (json!({}), same(), 1, AgainErrorKind::NothingDiffers),
+        // What it would be sent is not known before the person answers.
+        (
+            json!({}),
+            unanswered,
+            1,
+            AgainErrorKind::FilesWait { files: vec![file] },
+        ),
         (
             json!({ "model": "older" }),
             other(),

@@ -1228,7 +1228,7 @@ fn typing(terminal: &OwnedFd, steps: &[(&str, &[u8])]) -> Vec<u8> {
         }
         if let Some((seen, typed)) = next {
             if contains(&drawn[since..], seen.as_bytes()) {
-                if *seen == ALLOW {
+                if [ALLOW, USE_IT].contains(seen) {
                     // A key pressed before a person can have read the
                     // question is not taken for an answer.
                     std::thread::sleep(Duration::from_millis(1500));
@@ -1244,6 +1244,9 @@ fn typing(terminal: &OwnedFd, steps: &[(&str, &[u8])]) -> Vec<u8> {
 
 /// What the chat draws when it asks before a tool runs.
 const ALLOW: &str = "Allow ";
+
+/// What it draws when it asks about an instruction file.
+const USE_IT: &str = "yes, until it changes";
 
 /// Everything under `folder` that is named after a conversation, as the
 /// name of the folder it is in and the conversation's ID.
@@ -1357,6 +1360,61 @@ async fn runs_whose_check_changed_since_they_were_described_are_described_again(
     assert_eq!(server.requests().len(), 2, "the turn and one run");
 }
 
+/// An `AGENTS.md` that was edited is asked about before the plan, so that the
+/// runs as set now are sent it. An answer that the token limit cut off is
+/// marked, by its run and in the sum.
+#[tokio::test]
+async fn an_edited_file_is_asked_about_before_runs_are_compared_with_it() {
+    let server = MockServer::start(vec![
+        Round::text("Arr, 15 lines.").with_usage(900, 12),
+        Round::text("Arr, 15 lines.").with_usage(900, 12),
+        Round::text("Ahoy, it")
+            .with_usage(900, 12)
+            .with_finish_reason("length"),
+    ])
+    .await;
+    let dir = project(&server, "");
+    std::fs::write(dir.path().join("AGENTS.md"), "Say arr.\n").expect("written");
+    let shown = on_a_terminal(dir.path(), |terminal| {
+        typing(
+            terminal,
+            &[
+                (USE_IT, b"y"),
+                ("used in chats here", b"how many lines?\r"),
+                ("recorded ", b"/case {\"contains\": \"15\"}\r"),
+                (
+                    "added case",
+                    b"!echo Say ahoy. > AGENTS.md && echo writ\"\"ten",
+                ),
+                // Typed at once, it is taken for pasted text.
+                ("own command", b"\r"),
+                ("written", b"/again 1 now\r"),
+                (USE_IT, b"y"),
+                ("Start with", b"/again go\r"),
+                ("records in", b"\x04"),
+            ],
+        )
+    })
+    .await
+    .left;
+    for said in [
+        "has changed since you agreed to it",
+        "AGENTS.md  changed: +1 −1 lines",
+        "a run as recorded that opens AGENTS.md finds it as it is now",
+        "This answer is not complete: it reached its token limit (max_tokens).",
+        "complete: the token limit (max_tokens) was reached",
+    ] {
+        assert!(shown.contains(said), "{said}: {shown}");
+    }
+    let requests = server.requests();
+    let system = |at: usize| requests[at]["messages"][0]["content"].to_string();
+    assert_eq!(requests.len(), 3, "the turn and two runs");
+    assert!(system(0).contains("Say arr."), "{}", system(0));
+    // The two runs can go out in either order.
+    let ahoy = [1, 2].map(|at| system(at).contains("Say ahoy."));
+    assert!(ahoy[0] != ahoy[1], "{ahoy:?}");
+}
+
 /// A turn is run as it was and as the chat is set now. What starts is what
 /// the person was shown, also of the chat's own settings.
 #[tokio::test]
@@ -1396,9 +1454,12 @@ async fn a_turn_is_compared_with_the_same_turn_as_the_chat_is_set_now() {
         "as recorded   1 of 1 passed",
         "as set now    1 of 1 passed",
         "no difference is shown",
+        "a run can open cases.jsonl, with the check in it",
     ] {
         assert!(shown.contains(said), "{said}: {shown}");
     }
+    // Said of the start that was not refused, and of no other.
+    assert_eq!(shown.matches("Running, ").count(), 1, "{shown}");
     let requests = server.requests();
     assert_eq!(requests.len(), 3, "the turn and two runs");
     let (turn, runs) = requests.split_first().expect("three requests");

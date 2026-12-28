@@ -51,6 +51,14 @@ pub enum AgainErrorKind {
     /// Runs as the chat is set now would be sent the same as runs as the
     /// turn is recorded.
     NothingDiffers,
+    /// The person is yet to be asked about instruction files, such as an
+    /// `AGENTS.md` that was edited. Runs as the chat is set now would go
+    /// without them, and that is not what the next question is sent with
+    /// once they have answered. Ask first.
+    FilesWait {
+        /// The files.
+        files: Vec<PathBuf>,
+    },
     /// The model that answered the turn is not to be had any more, so runs
     /// as recorded cannot be compared with others.
     ModelGone {
@@ -128,6 +136,16 @@ impl fmt::Display for AgainErrorKind {
                 f.write_str("the chat is set differently since the runs were planned")
             }
             Self::NothingDiffers => f.write_str("the chat is set as it was for the turn"),
+            Self::FilesWait { files } => {
+                f.write_str("nobody has said yet whether to use ")?;
+                for (at, file) in files.iter().enumerate() {
+                    if at > 0 {
+                        f.write_str(" or ")?;
+                    }
+                    file.display().fmt(f)?;
+                }
+                Ok(())
+            }
             Self::ModelGone { model } => write!(
                 f,
                 "the model that answered the turn, {model}, is not set up any more, so there is \

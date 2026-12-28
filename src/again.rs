@@ -676,6 +676,7 @@ impl RunsFinished {
                 }
             }
             tally.answered += 1;
+            tally.cut_off += usize::from(run.cut_off);
             if let Some(line) = run.first_line() {
                 let alike = starts.entry(line).or_default();
                 *alike += 1;
@@ -701,6 +702,8 @@ impl RunsFinished {
 pub struct Tally {
     /// How many runs answered, whatever the check said.
     pub answered: usize,
+    /// How many of those answers the token limit (`max_tokens`) cut off.
+    pub cut_off: usize,
     /// How many did not finish.
     pub broke: usize,
     /// How many were stopped.
@@ -738,6 +741,9 @@ pub struct Run {
     pub ending: RunEnding,
     /// What it answered, when it did.
     pub answer: Option<String>,
+    /// Whether the token limit (`max_tokens`) cut the answer off, so that a
+    /// check may have failed for want of room.
+    pub cut_off: bool,
     /// The tools it called, in order.
     pub tool_calls: Vec<String>,
     /// How long it took, with making its copy of the files.
@@ -760,6 +766,7 @@ impl Run {
             number,
             ending,
             answer: None,
+            cut_off: false,
             tool_calls: Vec::new(),
             took: Duration::ZERO,
             usage: Usage::default(),

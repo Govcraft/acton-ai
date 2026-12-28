@@ -429,7 +429,10 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
 
 - **What differs** is listed before anything is sent, and nothing else does. The question, what was said and read before it, the check, the files and the rules for tools are the same for both, and the runs alternate. When nothing differs there is nothing to compare, and it says so.
 - **What it can't compare**: a change to a skill, an MCP server or web search, because no run has those. Saved facts are the ones in the chat's prompt. A fact that changed while the chat was open was told to the model in a note, and is not in it.
-- **An `AGENTS.md` that waits for your answer** is not sent. The screen names it, and `/agents` asks.
+- **An `AGENTS.md` that waits for your answer**, because you edited it for instance, is asked about first, as it is before a message. With "later" it is left out of this chat, so the runs as set now go without it.
+- **The files are today's for both.** Only what the model is sent can be as it was. A run as recorded that opens `AGENTS.md` finds it as it is now, and any run can open `cases.jsonl`, with the check in it, unless git ignores the file. The screen says so where it applies.
+- **More effort can take much longer**, minutes a run where it was seconds. The screen says so when the effort goes up.
+- **An answer that the token limit cut off** (`max_tokens`) is marked under its run and counted at the end, with or without `now`: a check can fail on it for want of room, not because the model did worse.
 - **The change** comes with the 95% interval that such few runs allow (Newcombe's, from the Wilson bounds of both rates). While zero is in it, the line says that no difference is shown, whichever rate is higher. With five of each that is the usual end: 5 passed against 3 shows no difference, and 5 against 2 does.
 - **It starts with what you were shown.** When you change a setting between the plan and `/again go`, nothing starts and the new plan is shown.
 - **The cost** for the other model is a guess: what the turn's tokens would cost at its price. Models count tokens differently.

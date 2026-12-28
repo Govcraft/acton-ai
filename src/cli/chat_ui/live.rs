@@ -1815,9 +1815,19 @@ fn as_json(expect: &Expect) -> String {
     serde_json::to_string(expect).unwrap_or_default()
 }
 
-/// What `plan` would do, with the check as a person writes it.
-fn brief_of(plan: &RunPlan) -> Vec<Line> {
-    super::again::brief(plan, plan.expect.as_ref().map(as_json).as_deref())
+/// What `plan` would do, with the check as a person writes it. `dataset` is
+/// the file the chat adds its cases to.
+fn brief_of(plan: &RunPlan, dataset: &std::path::Path) -> Vec<Line> {
+    let check = plan.expect.as_ref().map(as_json);
+    let found = dataset
+        .canonicalize()
+        .is_ok_and(|file| match plan.workspace.canonicalize() {
+            Ok(workspace) => file.starts_with(workspace),
+            Err(_) => false,
+        });
+    let cases = found.then(|| dataset.file_name()).flatten();
+    let cases = cases.map(|name| name.to_string_lossy());
+    super::again::brief(plan, check.as_deref(), cases.as_deref())
 }
 
 /// How many of the tool calls a case carries are listed.
@@ -2169,20 +2179,19 @@ impl Chat<'_> {
                 Err(why) => return vec![refused(why)],
             },
         };
-        let brief = brief_of(&plan);
+        let brief = brief_of(&plan, &self.cases.dataset);
         if !described && !plan.needs_yes.is_empty() {
             carried.again = Some(plan);
             return brief;
         }
-        if described {
-            self.say(vec![Line::dim(format!(
+        let begins = if described {
+            vec![Line::dim(format!(
                 "  Running, {} at a time. Ctrl+C stops the runs.",
                 plan.at_once
-            ))])
-            .await;
+            ))]
         } else {
-            self.say(brief).await;
-        }
+            brief
+        };
 
         // From here Ctrl+C stops the runs, and does not leave the chat.
         self.sources.screen.send(Working).await;
@@ -2192,6 +2201,8 @@ impl Chat<'_> {
         start.set_as = now;
         let over = match runs.ask(start).await {
             Ok(RunsStarted { result: Ok(()), .. }) => {
+                // Not before: a start can be refused.
+                self.say(begins).await;
                 self.until_over(runs, &plan, &mut reports, heard, leaving)
                     .await
             }
@@ -2213,7 +2224,7 @@ impl Chat<'_> {
                         let mut lines = vec![Line::dim(format!(
                             "  {changed} since, so nothing was started. This is what would run now:"
                         ))];
-                        lines.extend(brief_of(&plan));
+                        lines.extend(brief_of(&plan, &self.cases.dataset));
                         carried.again = Some(plan);
                         lines
                     }
@@ -2254,7 +2265,10 @@ impl Chat<'_> {
     }
 
     /// How this chat is set now, for runs that are sent the turn that way.
+    /// A file that waits for the person's word is asked about first, as it is
+    /// before a message: their answer decides what is sent.
     async fn set_now(&self) -> Result<SentWith, String> {
+        self.sources.settle_files().await;
         let unsaid = |why: String| format!("The chat's settings could not be read: {why}");
         let chat = self.sources.chat.running().await;
         let chat = chat.ok_or_else(|| unsaid("the chat has ended".to_string()))?;
@@ -2280,6 +2294,10 @@ impl Chat<'_> {
                                                        so there is nothing to compare. /again \
                                                        runs the turn as it was."
                     .to_string(),
+                // It changed after the question about it.
+                AgainErrorKind::FilesWait { .. } => {
+                    format!("Nothing was planned: {why}. The same command asks.")
+                }
                 _ => format!("This turn cannot be run again: {why}"),
             }),
             Err(why) => Err(format!("The runs could not be planned: {why}")),
