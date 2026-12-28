@@ -138,9 +138,9 @@ async fn escape_at_a_question_says_no_and_the_next_call_is_asked_about() {
         &[
             (&["Message the model"], Then::Enter("make one")),
             // A key counts once the question has been there for a moment.
-            (&["one.txt", " 1s"], Then::Press(b"\x1b")),
+            (&["one.txt"], Then::Answer(b"\x1b")),
             (&["Not written."], Then::Enter("make two")),
-            (&["two.txt", " 2s"], Then::Press(b"y")),
+            (&["two.txt"], Then::Answer(b"y")),
             (&["It is there."], CTRL_D),
         ],
     )

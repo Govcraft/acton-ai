@@ -688,6 +688,10 @@ async fn a_turn_names_the_window_it_began_with_until_it_ends() {
     let change = async {
         running.acquire().await.expect("it stays open").forget();
         set_window_and_be_heard(&ai, &mut changed, 16_000).await;
+        // The window moves once the server has loaded the model with it.
+        // The turn asks again only after that, and so does the next one.
+        let heard = changed.recv().await.expect("the window changed");
+        assert_eq!(heard.windows, ["local"]);
         changed_meanwhile.add_permits(1);
     };
     let (answer, ()) = tokio::join!(turn, change);
