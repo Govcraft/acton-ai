@@ -19,6 +19,7 @@ use super::folders::{Seen, SkillFolders};
 use super::{SkillRegistry, SkillsError};
 use crate::agreements::{Agreements, Answer, CheckAgreement, FileShown, RecordAnswer};
 use crate::instructions::{AnswerError, Standing};
+use crate::tell;
 
 /// How long the file with the person's answers gets.
 const ANSWER_DEADLINE: Duration = Duration::from_secs(5);
@@ -397,7 +398,7 @@ fn handle_messages(keeper: &mut ManagedActor<Idle, SkillKeeper>) {
             let now = works_with.now();
             for asker in asked {
                 let now = Arc::clone(&now);
-                asker.send(SkillsLooked { now }).await;
+                tell::the_asker(&asker, SkillsLooked { now }).await;
             }
         })
     });

@@ -18,6 +18,25 @@ pub(crate) async fn while_running(actor: &ActorHandle, message: impl ActonMessag
     }
 }
 
+/// Answers whoever asked, unless they have stopped listening.
+///
+/// For an answer that its asker may not wait for. Somebody can give up on a
+/// question, and what a closing chat sends without waiting is answered to the
+/// very actor it was sent to, which by then may have stopped with the runtime.
+///
+/// Whoever does listen gets the answer: with a full mailbox `try_send` waits
+/// for room, as `send` does. It fails only when the mailbox is closed, or when
+/// the runtime called the send off. The second is logged as `send` logs it.
+pub(crate) async fn the_asker(asker: &OutboundEnvelope, answer: impl ActonMessage + 'static) {
+    match asker.try_send(answer).await.map_err(AskError::from) {
+        Ok(()) => {}
+        Err(AskError::Undeliverable) => {
+            tracing::debug!("whoever asked had stopped listening before the answer");
+        }
+        Err(error) => tracing::error!(%error, "an answer was not delivered"),
+    }
+}
+
 /// Sends `message` to `actor` in a moment, unless `actor` has stopped by then.
 ///
 /// For a `Drop`, which cannot wait and can run on a thread outside the
@@ -28,4 +47,79 @@ pub(crate) fn soon_while_running(actor: &ActorHandle, message: impl ActonMessage
     drop(runtime::spawn(async move {
         while_running(&actor, message).await;
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prelude::ActorHost;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::{mpsc, Semaphore};
+
+    #[acton_message]
+    struct Answer(usize);
+
+    #[acton_actor]
+    struct Asker;
+
+    /// An asker that takes in an answer whenever `takes` lets it, and has
+    /// room for one more meanwhile.
+    async fn slow(
+        app: &mut ActorRuntime,
+        takes: &Arc<Semaphore>,
+    ) -> (ActorHandle, mpsc::UnboundedReceiver<usize>) {
+        let (heard, hears) = mpsc::unbounded_channel();
+        let config = ActorConfig::new_with_name("asker").expect("a name");
+        let config = config.with_inbox_capacity(1);
+        let mut asker = app.new_actor_with_config::<Asker>(config);
+        let takes = Arc::clone(takes);
+        asker.mutate_on::<Answer>(move |_, ctx| {
+            let (number, heard, takes) = (ctx.message().0, heard.clone(), Arc::clone(&takes));
+            Reply::pending(async move {
+                takes.acquire().await.expect("it stays open").forget();
+                let _ = heard.send(number);
+            })
+        });
+        (asker.start().await, hears)
+    }
+
+    #[tokio::test]
+    async fn an_asker_with_a_full_mailbox_still_gets_its_answer() {
+        const ALL: usize = 6;
+        let (_host, mut app) = ActorHost::launch().await.expect("up");
+        let takes = Arc::new(Semaphore::new(0));
+        let (asker, mut hears) = slow(&mut app, &takes).await;
+        let to = asker.create_envelope(Some(asker.reply_address()));
+        let answering = tokio::spawn(async move {
+            for number in 0..ALL {
+                the_asker(&to, Answer(number)).await;
+            }
+        });
+        // It has no room for so many, so whoever answers has to wait.
+        let early = tokio::time::timeout(Duration::from_millis(200), async {
+            while !answering.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        });
+        assert!(early.await.is_err(), "nothing was waited for");
+
+        takes.add_permits(ALL);
+        answering.await.expect("all is answered");
+        for number in 0..ALL {
+            assert_eq!(hears.recv().await, Some(number));
+        }
+        app.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn an_asker_that_has_stopped_is_not_waited_for() {
+        let (_host, mut app) = ActorHost::launch().await.expect("up");
+        let (asker, mut hears) = slow(&mut app, &Arc::new(Semaphore::new(0))).await;
+        let to = asker.create_envelope(Some(asker.reply_address()));
+        asker.stop().await.expect("it stops");
+        the_asker(&to, Answer(1)).await;
+        assert_eq!(hears.recv().await, None);
+        app.shutdown_all().await.expect("a clean shutdown");
+    }
 }
