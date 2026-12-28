@@ -84,6 +84,41 @@ async fn nothing_is_changed_before_the_yes_to_the_plan() {
     assert_eq!(written.expect("the work was done"), "warm");
 }
 
+/// A small model takes `update_plan` for the way to show its plan, so the
+/// note says that it is not. A model without that tool hears nothing of it.
+#[tokio::test]
+async fn the_note_names_update_plan_only_to_a_model_that_has_it() {
+    for (policy, has_it) in [
+        ("", true),
+        ("[tool_policy]\ndeny = [\"update_plan\"]\n", false),
+    ] {
+        let server = MockServer::start(vec![Round::text("Nothing to change.")]).await;
+        let dir = project(&server);
+        let file = dir.path().join("acton-ai.toml");
+        let config = std::fs::read_to_string(&file).expect("the config is there");
+        std::fs::write(&file, format!("{config}{policy}")).expect("config is written");
+        on_a_terminal(
+            chat(dir.path(), "pinned"),
+            &[
+                (&["Message the model"], SHIFT_TAB),
+                (&["plan first"], Then::Enter("what is here?")),
+                (&["Nothing to change.", "recorded"], CTRL_D),
+            ],
+        )
+        .await;
+        let request = &server.requests()[0];
+        let told = request["messages"].to_string();
+        assert!(
+            told.contains("wants to read a plan before anything"),
+            "{told}"
+        );
+        let named = told.contains("do not send it to `update_plan`");
+        assert_eq!(named, has_it, "{told}");
+        let offered = request["tools"].to_string();
+        assert_eq!(offered.contains("\"update_plan\""), has_it, "{offered}");
+    }
+}
+
 #[tokio::test]
 async fn a_plan_that_is_the_answer_is_agreed_to_with_go() {
     for (screen, awaited) in [

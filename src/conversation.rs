@@ -728,6 +728,8 @@ pub struct Conversation {
     keeps_tool_rounds: bool,
     /// The tools that hand work to an agent, by name. Decided at build.
     agent_tools: Arc<[String]>,
+    /// The names of its own tools. Decided at build.
+    own_tools: Arc<[String]>,
 }
 
 // Compile-time assertion: Conversation is Clone + Send + 'static.
@@ -753,6 +755,7 @@ impl Clone for Conversation {
             history_len: self.history_len.clone(),
             system_prompt_rx: self.system_prompt_rx.clone(),
             agent_tools: Arc::clone(&self.agent_tools),
+            own_tools: Arc::clone(&self.own_tools),
             keeps_tool_rounds: self.keeps_tool_rounds,
         }
     }
@@ -762,6 +765,19 @@ impl Conversation {
     /// Whether the tool `name` of this conversation hands work to an agent.
     pub(crate) fn hands_to_an_agent(&self, name: &str) -> bool {
         self.agent_tools.iter().any(|tool| tool == name)
+    }
+
+    /// Whether the model is offered the tool `name` in this conversation: one
+    /// of its own or a built-in, which the runtime's policy lets it call.
+    pub(crate) fn has_tool(&self, name: &str) -> bool {
+        let is_built_in = || {
+            let builtins = self.runtime.builtins();
+            self.runtime.is_auto_builtins()
+                && builtins.is_some_and(|builtins| builtins.get_config(name).is_some())
+        };
+        let policy = self.runtime.tool_policy();
+        (self.own_tools.iter().any(|tool| tool == name) || is_built_in())
+            && policy.is_none_or(|policy| policy.permits_name(name))
     }
 
     /// This conversation's identity.
@@ -1933,6 +1949,8 @@ impl ConversationBuilder {
             .unwrap_or_else(|| self.runtime.keeps_tool_rounds());
         let agent_tools = self.tools.iter().filter_map(SharedToolSpec::agent_tool);
         let agent_tools = agent_tools.map(str::to_string).collect();
+        let own_tools = self.tools.iter().map(|tool| tool.name().to_string());
+        let own_tools = own_tools.collect();
         let handle = actor::start(Dialogue {
             runtime: self.runtime.clone(),
             sampling: self.sampling,
@@ -1971,6 +1989,7 @@ impl ConversationBuilder {
             system_prompt_rx,
             keeps_tool_rounds,
             agent_tools,
+            own_tools,
         }
     }
 

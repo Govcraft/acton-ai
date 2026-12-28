@@ -46,6 +46,7 @@
 //! }
 //! ```
 
+mod chance;
 mod compare;
 mod dataset;
 mod error;

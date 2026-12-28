@@ -52,7 +52,8 @@ use crate::shell::{
 };
 use crate::skills::{skills_noted, SkillRegistry, SkillsTold};
 use crate::stream::CollectedResponse;
-use crate::tools::present_plan::PLAN_NOTE;
+use crate::tools::plan::UPDATE_PLAN_TOOL;
+use crate::tools::present_plan::{PLAN_NOTE, PLAN_NOTE_BESIDE_UPDATE_PLAN};
 use crate::types::{CommandId, ConversationId, MessageId, TurnId};
 use acton_reactive::prelude::*;
 use futures::future::BoxFuture;
@@ -1460,11 +1461,17 @@ fn ask(actor: &mut Chat, turn: TurnId, said: &Question, again: bool, doing: &mut
     // no note may follow it. The model was told then, or hears it from the
     // first call that is refused.
     if actor.model.asking_person.guard == Guard::PlanFirst && !again {
+        // It names no tool that the model does not have.
+        let note = if setup.conversation.has_tool(UPDATE_PLAN_TOOL) {
+            PLAN_NOTE_BESIDE_UPDATE_PLAN
+        } else {
+            PLAN_NOTE
+        };
         actor.model.rules.apply(Event::Told {
-            note: Arc::from(PLAN_NOTE),
+            note: Arc::from(note),
         });
         let conversation = setup.conversation.clone();
-        doing.then(async move { conversation.note_for_the_next(PLAN_NOTE).await });
+        doing.then(async move { conversation.note_for_the_next(note).await });
     }
     choices::stays_with_what_answers(actor, doing);
     actor.model.carried.asked_of = actor.model.choices.answers(&setup);
