@@ -19,7 +19,7 @@ pub(super) fn render(results: &Results, results_file: Option<&str>) -> String {
     let _ = writeln!(
         text,
         "eval {}: {} cases x {} trials on {provider} ({model})\n",
-        results.job, summary.cases, results.trials_per_case
+        results.job, results.dataset.cases, results.trials_per_case
     );
 
     let width = results
@@ -48,6 +48,12 @@ pub(super) fn render(results: &Results, results_file: Option<&str>) -> String {
         text.push('\n');
     }
 
+    if results.interrupted {
+        let _ = writeln!(
+            text,
+            "\nStopped early. These are the trials that had finished, not a full run."
+        );
+    }
     let _ = write!(
         text,
         "\n{} of {} trials passed, pass rate {}",
@@ -254,6 +260,7 @@ mod tests {
         };
         let baseline = Baseline {
             schema_version: RESULTS_SCHEMA_VERSION,
+            interrupted: false,
             dataset: DatasetInfo {
                 blake3: "then".to_string(),
                 ..dataset.clone()
@@ -280,6 +287,7 @@ mod tests {
         );
         Results {
             schema_version: RESULTS_SCHEMA_VERSION,
+            interrupted: false,
             acton_ai_version: "0.0.0",
             job: "support".to_string(),
             started_at: "2026-12-25T00:00:00Z".to_string(),

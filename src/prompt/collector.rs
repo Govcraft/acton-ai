@@ -8,11 +8,12 @@ use crate::messages::{
     LLMStreamToolCall, Message, RequestSent, ToolCall,
 };
 use crate::providers::ProviderFacts;
-use crate::record::RunRecorder;
+use crate::record::{BrokenOff, RunRecorder};
 use crate::stream::StreamContext;
 use crate::types::{CorrelationId, TurnId};
 use acton_reactive::prelude::*;
 use std::collections::HashMap;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 #[acton_actor]
@@ -38,6 +39,51 @@ struct RegisterRound {
 
 #[acton_message]
 struct CancelRound(CorrelationId);
+
+/// Asks what has arrived of the answers to these requests.
+#[acton_message]
+struct WrittenSoFar(Vec<String>);
+
+/// Reply to [`WrittenSoFar`], without the requests that are not open.
+#[acton_message]
+struct Written(Vec<BrokenOff>);
+
+impl Request for WrittenSoFar {
+    type Response = Written;
+}
+
+/// Puts into `recorder` what the model has written in the requests that are
+/// still open.
+///
+/// For a turn that is about to be let go of, and with it what was collected.
+/// Call it before that. It waits for `limit` at the most.
+pub(crate) async fn note_what_is_written(
+    collector: &ActorHandle,
+    recorder: &RunRecorder,
+    limit: Duration,
+) {
+    let noting = async {
+        let Ok(record) = recorder.snapshot().await else {
+            return;
+        };
+        let open = record.rounds.iter().filter(|round| round.is_open());
+        let open: Vec<String> = open.map(|round| round.correlation_id.clone()).collect();
+        if open.is_empty() {
+            return;
+        }
+        match collector.ask_with_timeout(WrittenSoFar(open), limit).await {
+            Ok(Written(rounds)) => {
+                for round in rounds {
+                    recorder.broken_off(round).await;
+                }
+            }
+            Err(error) => tracing::debug!(%error, "what a stopped turn had written"),
+        }
+    };
+    if tokio::time::timeout(limit, noting).await.is_err() {
+        tracing::debug!("what a stopped turn had written was not noted in time");
+    }
+}
 
 enum RoundEvent {
     /// The request goes out to this model.
@@ -67,6 +113,20 @@ pub(crate) async fn start_stream_collector(runtime: &mut ActorRuntime) -> ActorH
     });
     collector.mutate_on_sync::<CancelRound>(|actor, ctx| {
         actor.model.rounds.remove(&ctx.message().0);
+    });
+    collector.act_on::<WrittenSoFar>(|actor, ctx| {
+        let asked = &ctx.message().0;
+        let open = actor.model.rounds.iter();
+        let written = open
+            .filter(|(id, _)| asked.contains(&id.to_string()))
+            .map(|(id, round)| BrokenOff {
+                correlation_id: id.to_string(),
+                text: round.text.clone(),
+                tool_calls: round.tool_calls.clone(),
+            })
+            .collect();
+        let asker = ctx.reply_envelope();
+        Reply::pending(async move { asker.send(Written(written)).await })
     });
     collector.mutate_on_sync::<RequestSent>(|actor, ctx| {
         let sent = ctx.message();
@@ -302,7 +362,7 @@ mod tests {
     use super::*;
     use crate::actor_host::ActorHost;
     use crate::messages::{StopReason, Usage};
-    use tokio::time::{timeout, Duration};
+    use tokio::time::timeout;
 
     #[tokio::test]
     async fn cancelled_round_releases_its_sender_without_waiting_for_more_events() {

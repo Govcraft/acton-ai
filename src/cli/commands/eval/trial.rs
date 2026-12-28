@@ -9,18 +9,25 @@ use crate::again::bench::{Trial, Trials};
 use crate::case::{Case, Observed, Said};
 use crate::cli::error::CliError;
 use crate::cli::output::OutputWriter;
+use crate::cli::stopping::unless;
 use crate::error::ActonAIError;
 use crate::job::{Job, JobAnswer, JobEnding, JobInput};
 use crate::record::RunRecord;
+use acton_reactive::prelude::runtime::sync::CancellationToken;
 use futures::future::BoxFuture;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt as _;
+use tokio::time::timeout;
 
 /// The directory under `--out` that holds one record per trial.
 pub(super) const RECORDS_DIR: &str = "records";
+
+/// How long after a grader's failure Ctrl+C may still be heard. Both come
+/// from the same key press.
+const LONGEST_NEWS: Duration = Duration::from_millis(50);
 
 /// Everything the trials of one evaluation share.
 pub(super) struct Work {
@@ -34,6 +41,9 @@ pub(super) struct Work {
     pub(super) grader: Option<Grader>,
     /// Where a line goes as each trial comes in, unless the run is quiet.
     pub(super) progress: Option<OutputWriter>,
+    /// Cancelled when a person ends the evaluation. The runs that are out
+    /// stop, and no other begins.
+    pub(super) ended: CancellationToken,
 }
 
 /// A program that judges answers.
@@ -45,18 +55,22 @@ pub(super) struct Grader {
 }
 
 impl Trials for Work {
-    type Score = Scored;
+    /// `None` for a trial that the evaluation's end kept from finishing.
+    type Score = Option<Scored>;
 
-    fn run(self: Arc<Self>, trial: Trial) -> BoxFuture<'static, Scored> {
+    fn run(self: Arc<Self>, trial: Trial) -> BoxFuture<'static, Option<Scored>> {
         Box::pin(async move { self.score(trial).await })
     }
 
-    fn lost(&self, trial: Trial) -> Scored {
-        lost(trial)
+    fn lost(&self, trial: Trial) -> Option<Scored> {
+        Some(lost(trial))
     }
 
-    fn came_in(&self, scored: &Scored, done: usize, of: usize) {
-        let (Some(progress), Some(case)) = (&self.progress, self.cases.get(scored.case)) else {
+    fn came_in(&self, scored: &Option<Scored>, done: usize, of: usize) {
+        let (Some(progress), Some(scored)) = (&self.progress, scored) else {
+            return;
+        };
+        let Some(case) = self.cases.get(scored.case) else {
             return;
         };
         let result = &scored.result;
@@ -113,8 +127,12 @@ impl Work {
         ))
     }
 
-    /// Runs one trial and checks its answer.
-    pub(super) async fn score(&self, trial: Trial) -> Scored {
+    /// Runs one trial and checks its answer. `None` when the evaluation
+    /// was ended before both were done.
+    pub(super) async fn score(&self, trial: Trial) -> Option<Scored> {
+        if self.ended.is_cancelled() {
+            return None;
+        }
         let case = &self.cases[trial.case];
         let started = Instant::now();
         let record_name = self.record_name(trial);
@@ -130,9 +148,9 @@ impl Work {
             // evaluation that is stopped leaves the trials it was in.
             input = input.record_to(path);
         }
-        let ran = match self.job.run(input).await {
+        let ran = match self.job.run_until(input, &self.ended).await {
             Ok(ran) => ran,
-            Err(error) => return unfinished(trial, &error.into(), started),
+            Err(error) => return Some(unfinished(trial, &error.into(), started)),
         };
         let duration_ms = millis(started);
 
@@ -168,13 +186,13 @@ impl Work {
         let unread = ran.record_error.map(CliError::request);
         match (ran.ending, ran.record, unread) {
             (JobEnding::Failed(error), ..) => result.error = Some(describe(&error.into())),
+            (JobEnding::Stopped, ..) if self.ended.is_cancelled() => return None,
             (JobEnding::Stopped, ..) => {
                 result.error = Some(describe(&ActonAIError::turn_cancelled().into()));
             }
             (JobEnding::Answered(answer), Some(record), None) => {
-                result.failures = self
-                    .judge(trial, &answer, &record, record_path.as_deref())
-                    .await;
+                let judging = self.judge(trial, &answer, &record, record_path.as_deref());
+                result.failures = unless(&self.ended, judging).await?;
                 result.passed = result.failures.is_empty();
                 result.answer = Some(answer.text().into_owned());
             }
@@ -183,10 +201,10 @@ impl Work {
                 result.error = Some(describe(&unread));
             }
         }
-        Scored {
+        Some(Scored {
             case: trial.case,
             result,
-        }
+        })
     }
 
     /// Every way a finished run's answer falls short of its case.
@@ -220,6 +238,9 @@ impl Work {
             )
             .await;
             if let Err(reason) = graded {
+                // Ctrl+C reaches a grader as well, and what it says then is
+                // no verdict. Its end can be seen before the signal is.
+                let _ = timeout(LONGEST_NEWS, self.ended.cancelled()).await;
                 failures.push(reason);
             }
         }
@@ -333,7 +354,7 @@ async fn grade(grader: &Grader, graded: &Graded<'_>) -> Result<(), String> {
     // The child is killed when it is dropped, which the time limit does by
     // dropping the wait.
     let judged = async { tokio::join!(child.wait_with_output(), feed).0 };
-    let output = match tokio::time::timeout(grader.limit, judged).await {
+    let output = match timeout(grader.limit, judged).await {
         Ok(output) => {
             output.map_err(|error| format!("the grader could not be waited for: {error}"))?
         }

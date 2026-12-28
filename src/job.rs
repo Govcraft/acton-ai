@@ -266,9 +266,20 @@ impl Job {
     /// When no run was made: there is [no input](JobErrorKind::NoInput), the
     /// job is [busy](JobErrorKind::Busy) or [stopping](JobErrorKind::Stopping).
     pub async fn run(&self, input: JobInput) -> Result<JobFinished, JobError> {
+        self.run_until(input, &CancellationToken::new()).await
+    }
+
+    /// The same, for a caller that stops its runs together: each still ends
+    /// with its [`JobFinished`] once `ended` is cancelled.
+    pub(crate) async fn run_until(
+        &self,
+        input: JobInput,
+        ended: &CancellationToken,
+    ) -> Result<JobFinished, JobError> {
         let stopping = || JobError::from(JobErrorKind::Stopping);
         let runs = self.running().await.ok_or_else(stopping)?;
-        let stop = CancellationToken::new();
+        // Its own, because it is cancelled when this run is over.
+        let stop = ended.child_token();
         let _stops_when_dropped = Out(stop.clone());
         match runs
             .ask_with_timeout(RunToEnd { input, stop }, PATIENCE)

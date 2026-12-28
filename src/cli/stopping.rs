@@ -8,6 +8,7 @@
 use super::Cli;
 #[cfg(unix)]
 use super::{output::OutputWriter, Commands};
+use acton_reactive::prelude::runtime::sync::CancellationToken;
 use std::time::Duration;
 #[cfg(unix)]
 use tokio::signal::unix::SignalKind;
@@ -26,6 +27,12 @@ pub(crate) const CHAT_SAVES_WITHIN: Duration = Duration::from_secs(4);
 #[cfg(unix)]
 const CHAT_GRACE: Duration = Duration::from_secs(5);
 
+/// How long a job's run or an evaluation may take to end after a signal: a
+/// tool that is slow to let go has five seconds, and what the command keeps
+/// is written after that. A second signal ends the program at once.
+#[cfg(unix)]
+const RUNS_GRACE: Duration = Duration::from_secs(8);
+
 /// Runs the command line and returns the exit code: the command's own, or
 /// 128 plus the signal's number if one ended it first. A signal the program
 /// was started to ignore, as `nohup` does with a hangup, stays ignored.
@@ -33,14 +40,15 @@ pub async fn run(cli: Cli) -> i32 {
     #[cfg(unix)]
     {
         let is_chat = is_interactive_chat(&cli.command, OutputWriter::stdin_is_tty());
-        let (signals, grace) = if is_chat {
-            (ENDING_A_CHAT, CHAT_GRACE)
-        } else {
-            (ENDING_A_COMMAND, GRACE)
+        let has_runs = matches!(cli.command, Commands::RunJob(_) | Commands::Eval(_));
+        let (signals, grace) = match (is_chat, has_runs) {
+            (true, _) => (ENDING_A_CHAT, CHAT_GRACE),
+            (_, true) => (ENDING_A_COMMAND, RUNS_GRACE),
+            _ => (ENDING_A_COMMAND, GRACE),
         };
         let (ended, mut end) = tokio::sync::mpsc::channel(1);
         for signal in signals.iter().filter(|signal| !ignored::at_start(**signal)) {
-            listen(*signal, grace, ended.clone());
+            listen(*signal, grace, has_runs, ended.clone());
         }
         drop(ended);
         let mut command = super::on_heap(|| super::run(cli));
@@ -48,9 +56,9 @@ pub async fn run(cli: Cli) -> i32 {
             code = &mut command => return end.try_recv().unwrap_or(code),
             Some(code) = end.recv() => code,
         };
-        if is_chat {
-            // It heard the signal too. One that is not open yet has nothing
-            // to save, and one that takes too long is ended by `listen`.
+        if is_chat || has_runs {
+            // It heard the signal too, and ends by itself once it has saved
+            // what it keeps. One that takes too long is ended by `listen`.
             command.await;
         }
         code
@@ -91,14 +99,53 @@ fn is_interactive_chat(command: &Commands, stdin_is_tty: bool) -> bool {
 /// runs. An actor's task can wait for what it gives back, but cannot call it.
 pub(crate) fn chat_is_ended() -> impl std::future::Future<Output = ()> + Send + 'static {
     #[cfg(unix)]
-    let mut heard: futures::stream::FuturesUnordered<_> = ENDING_A_CHAT
+    return heard(ENDING_A_CHAT);
+    #[cfg(not(unix))]
+    std::future::pending()
+}
+
+/// Is cancelled once a signal ends a command that has runs of a job, for the
+/// command to stop them and keep what they came to.
+///
+/// It listens from the call on. Call it where Tokio runs.
+pub(crate) fn runs_are_ended() -> CancellationToken {
+    let ended = CancellationToken::new();
+    #[cfg(unix)]
+    {
+        let (signal, ended) = (heard(ENDING_A_COMMAND), ended.clone());
+        // Until the program ends: the command looks at the token between
+        // its steps, and nothing would ask the signal itself then.
+        tokio::spawn(async move {
+            signal.await;
+            ended.cancel();
+        });
+    }
+    ended
+}
+
+/// What `work` comes to, or `None` when `ended` was cancelled first. The
+/// work is let go of then.
+pub(crate) async fn unless<T>(
+    ended: &CancellationToken,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = ended.cancelled() => None,
+        done = work => Some(done),
+    }
+}
+
+/// Comes back once one of `signals` arrives, listening from the call on.
+#[cfg(unix)]
+fn heard(signals: &[SignalKind]) -> impl std::future::Future<Output = ()> + Send + 'static {
+    let mut heard: futures::stream::FuturesUnordered<_> = signals
         .iter()
         .filter(|signal| !ignored::at_start(**signal))
         .filter_map(|signal| tokio::signal::unix::signal(*signal).ok())
         .map(|mut signals| async move { signals.recv().await })
         .collect();
     async move {
-        #[cfg(unix)]
         while let Some(heard) = futures::StreamExt::next(&mut heard).await {
             if heard.is_some() {
                 return;
@@ -108,10 +155,11 @@ pub(crate) fn chat_is_ended() -> impl std::future::Future<Output = ()> + Send + 
     }
 }
 
-/// Sends the exit code to `ended` when `signal` arrives. A signal that
-/// cannot be listened for keeps its default effect.
+/// Sends the exit code to `ended` when `signal` arrives, and ends the
+/// program `grace` later, or as soon as it arrives `again` where that is
+/// asked for. A signal that cannot be listened for keeps its default effect.
 #[cfg(unix)]
-fn listen(signal: SignalKind, grace: Duration, ended: tokio::sync::mpsc::Sender<i32>) {
+fn listen(signal: SignalKind, grace: Duration, again: bool, ended: tokio::sync::mpsc::Sender<i32>) {
     let Ok(mut signals) = tokio::signal::unix::signal(signal) else {
         return;
     };
@@ -122,12 +170,18 @@ fn listen(signal: SignalKind, grace: Duration, ended: tokio::sync::mpsc::Sender<
         if signals.recv().await.is_none() {
             return;
         }
-        std::thread::spawn(move || {
-            std::thread::sleep(grace);
+        let end_now = move || {
             stop_commands();
             std::process::exit(code);
+        };
+        std::thread::spawn(move || {
+            std::thread::sleep(grace);
+            end_now();
         });
         let _ = ended.send(code).await;
+        if again && signals.recv().await.is_some() {
+            end_now();
+        }
     });
 }
 

@@ -25,7 +25,8 @@ use crate::again::bench;
 use crate::case::{Case, Dataset};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
-use crate::cli::ConfigSource;
+use crate::cli::{stopping, ConfigSource};
+use crate::error::ActonAIError;
 use crate::job::Job;
 use crate::record::writer::write_whole;
 use results::{Bar, Baseline, Comparison, DatasetInfo, Results, Summary, Verdict};
@@ -187,26 +188,27 @@ pub async fn execute<'a>(
         })?;
     }
 
-    let job = job::start(
-        &JobFlags {
-            name: &args.name,
-            command: "eval",
-            provider: provider_override,
-            sampling: &args.sampling,
-            extra_body: args.extra_body.as_ref(),
-            max_rounds: args.max_rounds,
-            schema: args.schema.as_deref(),
-            tools: args.tools.as_deref(),
-            memory: args.memory,
-            date: args.date,
-            // The bench gives out no more than this many trials.
-            at_once: args.concurrency,
-        },
-        config_path.into(),
-        trust,
-    )
-    .await?
-    .job;
+    let ended = stopping::runs_are_ended();
+    let flags = JobFlags {
+        name: &args.name,
+        command: "eval",
+        provider: provider_override,
+        sampling: &args.sampling,
+        extra_body: args.extra_body.as_ref(),
+        max_rounds: args.max_rounds,
+        schema: args.schema.as_deref(),
+        tools: args.tools.as_deref(),
+        memory: args.memory,
+        date: args.date,
+        // The bench gives out no more than this many trials.
+        at_once: args.concurrency,
+    };
+    let starting = job::start(&flags, config_path.into(), trust);
+    // Nothing has been asked of a model yet, so there is nothing to keep.
+    let job = stopping::unless(&ended, starting)
+        .await
+        .ok_or_else(ActonAIError::turn_cancelled)??
+        .job;
     let unusable = cases
         .iter()
         .find_map(|case| job.message(&trial::input_of(case)).err().map(|_| &case.id));
@@ -235,6 +237,7 @@ pub async fn execute<'a>(
     let sampling = sampling_asked_for(&job);
     let ids: Vec<String> = cases.iter().map(|case| case.id.clone()).collect();
     let trials = bench::schedule(cases.len(), args.trials);
+    let planned = trials.len();
     let engine = job.engine().clone();
     let secrets_at_start = engine.secrets().await.to_vec();
     let work = Arc::new(Work {
@@ -247,6 +250,7 @@ pub async fn execute<'a>(
         }),
         progress: (!output.is_quiet())
             .then(|| OutputWriter::new(output.mode()).with_quiet(output.is_quiet())),
+        ended,
     });
 
     let started_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -259,16 +263,34 @@ pub async fn execute<'a>(
     )
     .await;
     let duration_ms = u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
-    // The trials are over either way, so the job comes down before anything
-    // is reported.
-    let stopped = job::stop(&work.job).await;
-    let scored = scored
-        .map_err(|error| CliError::request(format!("the evaluation did not finish: {error}")))?;
+    let scored = match scored {
+        Ok(scored) => scored.into_iter().flatten().collect::<Vec<_>>(),
+        Err(error) => {
+            let _ = job::stop(&work.job).await;
+            let why = format!("the evaluation did not finish: {error}");
+            return Err(CliError::request(why));
+        }
+    };
+    let done = scored.len();
+    // A trial comes home without a score only when the evaluation was ended.
+    let interrupted = done < planned;
+    if done == 0 && interrupted {
+        // Results of an earlier run in the same place are left as they are.
+        let _ = job::stop(&work.job).await;
+        return Err(CliError::eval_undecided(
+            Verdict::interrupted(done, planned).reasons,
+        ));
+    }
 
-    let cases = results::by_case(&ids, scored);
+    let mut cases = results::by_case(&ids, scored);
+    if interrupted {
+        // A case nothing is known of would read as one that failed.
+        cases.retain(|case| !case.trials.is_empty());
+    }
     let summary = Summary::of(&cases);
     let compared = |cases: &[results::CaseResult]| match (&args.baseline, &baseline) {
-        (Some(path), Some(baseline)) => {
+        // A part of the cases says nothing about all of them.
+        (Some(path), Some(baseline)) if !interrupted => {
             Comparison::between(&path.display().to_string(), baseline, &dataset, cases)
         }
         _ => None,
@@ -282,11 +304,17 @@ pub async fn execute<'a>(
         max_drop: args.max_drop,
     };
     let verdict = Verdict::of(&summary, comparison.as_ref(), bar);
+    let verdict = if interrupted {
+        Verdict::interrupted(done, planned)
+    } else {
+        verdict
+    };
     // A missed bar is the job's doing only if it is still missed with the
     // runs the provider failed counted as passes.
     let verdict = match results::had_the_provider_held(&cases) {
         Some((best, lost))
-            if !verdict.passed
+            if !interrupted
+                && !verdict.passed
                 && Verdict::of(&Summary::of(&best), compared(&best).as_ref(), bar).passed =>
         {
             verdict.left_undecided(lost)
@@ -299,6 +327,7 @@ pub async fn execute<'a>(
         job: args.name.clone(),
         started_at,
         duration_ms,
+        interrupted,
         dataset,
         trials_per_case: args.trials,
         concurrency: args.concurrency,
@@ -322,6 +351,9 @@ pub async fn execute<'a>(
         .as_deref()
         .map(|path| write_whole(path, "results", &results, &secrets))
         .transpose();
+    // After the file, which has to be there however the job comes down when
+    // a person has ended the evaluation.
+    let stopped = job::stop(&work.job).await;
 
     match output.mode() {
         OutputMode::Json => output.write_json(&results)?,
@@ -465,6 +497,11 @@ fn read_baseline(path: &Path, cases: &[Case]) -> Result<Baseline, CliError> {
             baseline.schema_version,
             results::RESULTS_SCHEMA_VERSION
         )));
+    }
+    if baseline.interrupted {
+        return Err(unusable(
+            &"that evaluation was stopped before it was done, so it is no measure for this one",
+        ));
     }
     let shares_a_case = baseline
         .cases

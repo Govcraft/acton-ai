@@ -131,6 +131,10 @@ impl ActonAI {
             let changed = actor.model.changed();
             Reply::pending(async move { tell(changed).await })
         });
+        recording.mutate_on::<BrokenOff>(|actor, ctx| {
+            actor.model.broken_off(ctx.message());
+            Reply::pending(tell(actor.model.changed()))
+        });
         recording.mutate_on::<ToolCallFinished>(|actor, ctx| {
             actor.model.tool_call_finished(ctx.message());
             let changed = actor.model.changed();
@@ -281,6 +285,11 @@ impl RunRecorder {
         self.actor.send(finished).await;
     }
 
+    /// Notes what a request had come to when its turn was stopped.
+    pub(crate) async fn broken_off(&self, round: BrokenOff) {
+        self.actor.send(round).await;
+    }
+
     /// Notes a tool call, however it ended.
     pub(crate) async fn tool_call_finished(&self, finished: ToolCallFinished) {
         self.actor.send(finished).await;
@@ -386,6 +395,15 @@ pub(crate) struct RoundFinished {
     /// The model the provider is configured with.
     pub(crate) configured_model: String,
     pub(crate) end: RoundEnd,
+}
+
+/// A request that is let go of while its answer still arrives.
+#[acton_message]
+pub(crate) struct BrokenOff {
+    pub(crate) correlation_id: String,
+    /// What the model had written.
+    pub(crate) text: String,
+    pub(crate) tool_calls: Vec<ToolCall>,
 }
 
 /// How a request ended.
@@ -641,6 +659,16 @@ impl Recording {
                 round.stop_reason = Some(StopReason::Error);
                 round.error = Some(error.clone());
             }
+        }
+    }
+
+    fn broken_off(&mut self, broken: &BrokenOff) {
+        let mut open = self.rounds.iter_mut().rev();
+        let round = open.find(|round| round.correlation_id == broken.correlation_id);
+        // One that has ended meanwhile says more than this does.
+        if let Some(round) = round.filter(|round| round.is_open()) {
+            round.text.clone_from(&broken.text);
+            round.tool_calls.clone_from(&broken.tool_calls);
         }
     }
 
@@ -927,7 +955,8 @@ pub struct RoundRecord {
     pub text: String,
     /// The tool calls the model made.
     pub tool_calls: Vec<ToolCall>,
-    /// Why the model stopped. Absent only while the request is in flight.
+    /// Why the model stopped. Absent while the request is in flight, and when
+    /// the run was stopped before the answer was complete.
     pub stop_reason: Option<StopReason>,
     /// Tokens the provider reported. All zeros means it reported nothing.
     pub usage: Usage,
@@ -936,6 +965,13 @@ pub struct RoundRecord {
     /// What went wrong, when the request failed. The provider's own words
     /// for a failure worth retrying; a plain statement otherwise.
     pub error: Option<String>,
+}
+
+impl RoundRecord {
+    /// Whether the request has not ended, as far as the record knows.
+    pub(crate) const fn is_open(&self) -> bool {
+        self.stop_reason.is_none()
+    }
 }
 
 /// The limits a turn holds one of its requests to.
