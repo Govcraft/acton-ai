@@ -3,6 +3,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use super::lineup::LINEUP_LAYOUT;
 use super::results::RESULTS_LAYOUT;
 use crate::case::CaseError;
 
@@ -28,6 +29,18 @@ pub enum EvalFile {
     Baseline,
     /// The results of a run, to look at.
     Results,
+    /// The results of a line-up, to look at.
+    Lineup,
+}
+
+impl EvalFile {
+    /// The layout this version reads such a file in.
+    pub(super) const fn layout(self) -> u32 {
+        match self {
+            Self::Lineup => LINEUP_LAYOUT,
+            _ => RESULTS_LAYOUT,
+        }
+    }
 }
 
 /// What is wrong with a file of an evaluation.
@@ -59,7 +72,8 @@ pub enum EvalErrorKind {
     /// wrote such files. Its pass rate is too low to be a measure for
     /// another.
     ReachedACap,
-    /// It has another layout than [`RESULTS_LAYOUT`]. A higher number was
+    /// It has another layout than this version reads, which is
+    /// [`RESULTS_LAYOUT`], or [`LINEUP_LAYOUT`] for a line-up. A higher number was
     /// written by a later version of acton-ai.
     OtherLayout {
         /// The layout it says it has.
@@ -88,13 +102,18 @@ impl fmt::Display for EvalError {
             (EvalFile::Dataset, _) => write!(f, "dataset '{path}': ")?,
             (EvalFile::Baseline, _) => write!(f, "baseline '{path}': ")?,
             (EvalFile::Results, _) => write!(f, "results '{path}': ")?,
+            (EvalFile::Lineup, _) => write!(f, "line-up '{path}': ")?,
         }
         match &self.kind {
             EvalErrorKind::NotRead { why } => f.write_str(why),
             EvalErrorKind::NotText { why } => write!(f, "is not UTF-8 text: {why}"),
             EvalErrorKind::NotADataset(problem) => write!(f, "{problem}"),
             EvalErrorKind::NotResults { why } => {
-                write!(f, "it is not an eval results file: {why}")
+                let what = match self.file {
+                    EvalFile::Lineup => "a line-up's results file",
+                    _ => "an eval results file",
+                };
+                write!(f, "it is not {what}: {why}")
             }
             EvalErrorKind::Interrupted => f.write_str(
                 "that evaluation was stopped before it was done, so it is no measure for this one",
@@ -105,12 +124,13 @@ impl fmt::Display for EvalError {
                  higher cap",
             ),
             EvalErrorKind::OtherLayout { found } => {
-                if *found > RESULTS_LAYOUT {
+                let reads = self.file.layout();
+                if *found > reads {
                     f.write_str("it was written by a later version of acton-ai: ")?;
                 }
                 write!(
                     f,
-                    "its schemaVersion is {found}, and this version reads {RESULTS_LAYOUT}"
+                    "its schemaVersion is {found}, and this version reads {reads}"
                 )
             }
         }
