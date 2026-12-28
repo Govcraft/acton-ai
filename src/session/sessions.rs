@@ -65,6 +65,8 @@ pub struct Sessions {
     /// The sessions that are being let go of, by their number. The same chat
     /// can be open again meanwhile, and closing again.
     leaving: HashMap<usize, BackgroundTurn>,
+    /// Who waits until a session is gone, by its number.
+    waiting: Vec<(usize, OutboundEnvelope)>,
 }
 
 /// A chat that is open.
@@ -79,6 +81,8 @@ pub struct Session {
     conversation: ConversationId,
     name: Option<String>,
     chat: SupervisedChild,
+    /// Who lets go of it once it has closed.
+    sessions: ActorHandle,
     view: watch::Receiver<View>,
     stage: watch::Receiver<Stage>,
     /// Each [`Presence`] listens to it, which is how they are counted.
@@ -169,26 +173,55 @@ impl Session {
 
     async fn closed_by(&self, close: Close, limit: Duration) -> View {
         let mut stage = self.stage.clone();
-        let left = stage.wait_for(|stage| *stage == Stage::Left);
-        let left = runtime::time::timeout(limit + ANSWERING, left);
+        // Its actors have stopped by then too. A program that ends its
+        // runtime earlier would close the mailbox that hears of it.
+        let gone = async {
+            let left = stage.wait_for(|stage| *stage == Stage::Left);
+            match runtime::time::timeout(limit + ANSWERING, left).await {
+                Ok(_) => self.gone().await,
+                Err(_) => tracing::debug!("a session did not say that it has closed"),
+            }
+        };
         let Some(chat) = self.running().await else {
             // Somebody else closes it, or has. One that could not go on
             // lets go of nothing.
-            if !self.is_open() && left.await.is_err() {
-                tracing::debug!("a session did not say that it has closed");
+            if !self.is_open() {
+                gone.await;
             }
             return self.view();
         };
-        let closed = chat.ask_with_timeout(close, limit + ANSWERING);
+        let closed = async {
+            match chat.ask_with_timeout(close, limit + ANSWERING).await {
+                Ok(closed) => Some(closed.view),
+                Err(error) => {
+                    tracing::debug!(%error, "a session had closed already");
+                    None
+                }
+            }
+        };
+        // Somebody else may have closed it a moment before, and then nobody
+        // answers. Whoever asked in time is answered before the chat is gone,
+        // so that is what to wait for.
+        tokio::pin!(gone);
         tokio::select! {
-            closed = closed => match closed {
-                Ok(closed) => return closed.view,
-                Err(error) => tracing::debug!(%error, "a session had closed already"),
-            },
-            // Somebody else closed it a moment before.
-            _ = left => {}
+            biased;
+            Some(view) = closed => {
+                gone.await;
+                view
+            }
+            () = &mut gone => self.view(),
         }
-        self.view()
+    }
+
+    /// Waits until nothing is left of the session, which has closed.
+    async fn gone(&self) {
+        let number = self.number;
+        let gone = self
+            .sessions
+            .ask_with_timeout(WhenGone { number }, ANSWERING);
+        if let Err(error) = gone.await {
+            tracing::debug!(%error, "a session that closed was not seen to go");
+        }
     }
 
     /// The chat at this moment and each time it changes. A reader that is
@@ -636,7 +669,26 @@ struct Left {
     number: usize,
 }
 
+/// To the [`Sessions`]: say when nothing is left of this session.
+#[acton_message]
+struct WhenGone {
+    number: usize,
+}
+
+/// Reply to [`WhenGone`].
+#[acton_message]
+struct Gone;
+
+impl Request for WhenGone {
+    type Response = Gone;
+}
+
 impl Sessions {
+    fn is_gone(&self, number: usize) -> bool {
+        let mut open = self.open.values();
+        !self.leaving.contains_key(&number) && !open.any(|session| session.number == number)
+    }
+
     /// Starts it, with no chat open. It stops with the runtime, and every
     /// session with it: [close](Session::close) them first, or what is
     /// not saved is lost.
@@ -710,6 +762,7 @@ impl Sessions {
                 conversation: conversation.clone(),
                 name: name.clone(),
                 chat,
+                sessions: actor.handle().clone(),
                 view,
                 stage,
                 people,
@@ -757,8 +810,25 @@ impl Sessions {
             let leaving = BackgroundTurn::start(actor.handle(), leaving);
             actor.model.leaving.insert(number, leaving);
         });
-        sessions.mutate_on_sync::<Left>(|actor, ctx| {
-            actor.model.leaving.remove(&ctx.message().number);
+        sessions.mutate_on::<Left>(|actor, ctx| {
+            let number = ctx.message().number;
+            actor.model.leaving.remove(&number);
+            let waiting = actor.model.waiting.extract_if(.., |(of, _)| *of == number);
+            let waiting: Vec<_> = waiting.map(|(_, asker)| asker).collect();
+            Reply::pending(async move {
+                for asker in waiting {
+                    asker.send(Gone).await;
+                }
+            })
+        });
+        sessions.mutate_on::<WhenGone>(|actor, ctx| {
+            let number = ctx.message().number;
+            let asker = ctx.reply_envelope();
+            if actor.model.is_gone(number) {
+                return Reply::pending(async move { asker.send(Gone).await });
+            }
+            actor.model.waiting.push((number, asker));
+            Reply::ready()
         });
         sessions.start().await.into()
     }
