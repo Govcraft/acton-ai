@@ -392,19 +392,19 @@ async fn assemble(snapshot: ModelSnapshot, sources: StatusSources) -> StatusRepo
     }
 }
 
-/// Asks every provider for its breaker health, in name order.
+/// Asks every provider for its breaker health, all at once, and gives the
+/// answers in name order.
 async fn provider_statuses(sources: &StatusSources) -> Vec<ProviderStatus> {
     let Some(roster) = sources.roster.as_ref().map(RosterView::now) else {
         return Vec::new();
     };
-    let mut statuses = Vec::with_capacity(roster.len());
-    for (name, one) in roster.iter() {
+    let statuses = roster.iter().map(|(name, one)| async move {
         let health: Option<ProviderHealth> = one
             .handle
             .ask_with_timeout(CheckHealth, COLLABORATOR_TIMEOUT)
             .await
             .ok();
-        statuses.push(ProviderStatus {
+        ProviderStatus {
             name: name.clone(),
             model: one.model.clone(),
             health: health.as_ref().map_or_else(
@@ -415,9 +415,9 @@ async fn provider_statuses(sources: &StatusSources) -> Vec<ProviderStatus> {
             ),
             circuit_open: health.is_some_and(|health| health.is_open()),
             failover: one.failover.clone(),
-        });
-    }
-    statuses
+        }
+    });
+    futures::future::join_all(statuses).await
 }
 
 /// Reads each MCP server's supervision snapshot, in name order.

@@ -537,8 +537,9 @@ async fn look_at(chat: InstructionFilesConfig) -> Result<Found, Arc<str>> {
         .filter(|layer| layer.scope == InstructionScope::Project)
         .map(FileShown::from)
         .collect();
-    let mut said = Vec::with_capacity(files.len());
-    for shown in files {
+    // All at once: one after the other, each would wait for its own batch of
+    // the agreements' mailbox.
+    let answers = files.into_iter().map(|shown| async {
         let question = CheckAgreement {
             shown: shown.clone(),
         };
@@ -546,8 +547,9 @@ async fn look_at(chat: InstructionFilesConfig) -> Result<Found, Arc<str>> {
             Ok(checked) => checked.result.map_err(|error| Arc::from(error.to_string())),
             Err(error) => Err(Arc::from(error.to_string())),
         };
-        said.push((shown, answer));
-    }
+        (shown, answer)
+    });
+    let said = futures::future::join_all(answers).await;
     Ok(Found { read, said })
 }
 
