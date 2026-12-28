@@ -21,6 +21,8 @@
 //!   versions of a dataset apart.
 //! - [`Grader`] judges an answer that a case's own checks cannot, by a
 //!   command or by a function of the program's.
+//! - [`Lineup`] runs one dataset over several models, and
+//!   [`LineupResults`] sets finished evaluations side by side.
 //!
 //! Reading, comparing and holding against a bar are plain functions of
 //! finished trials. None of them runs a model.
@@ -70,8 +72,10 @@ pub use evaluation::Evaluation;
 pub use failure::TrialFailure;
 pub use grader::{Graded, Grader, GraderFailure, Judgement, COULD_NOT_JUDGE, USUAL_LIMIT};
 pub use lineup::{
-    CandidateResults, LineupDiffers, LineupEntry, LineupError, LineupErrorKind, LineupResults,
-    NotFinished, Pair, WhyNotFinished, LINEUP_LAYOUT,
+    Candidate, CandidateFacts, CandidateOver, CandidateResults, CandidateSoFar, CandidateStarted,
+    CandidateState, Lineup, LineupDiffers, LineupEntry, LineupError, LineupErrorKind, LineupNotice,
+    LineupOver, LineupResults, LineupSetup, LineupSoFar, LineupStarted, LineupUsage, NotFinished,
+    Pair, ReadLineup, StartLineup, StopLineup, WhyInTurn, WhyNotFinished, LINEUP_LAYOUT,
 };
 pub use results::{
     CaseResult, DatasetInfo, EvalResults, Spread, Summary, TrialError, TrialResult, RESULTS_LAYOUT,

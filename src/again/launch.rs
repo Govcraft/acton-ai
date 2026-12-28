@@ -247,6 +247,11 @@ impl Launch {
             let copy = FilesCopy::of(&self.workspace)
                 .await
                 .map_err(|why| format!("no copy of the files: {why}"))?;
+            let inner = &self.ai.inner;
+            let closed = [&inner.kept_out[..], &inner.shielded[..]].concat();
+            copy.leave_out(&closed)
+                .await
+                .map_err(|why| format!("no copy of the files: {why}"))?;
             Some(copy)
         } else {
             None

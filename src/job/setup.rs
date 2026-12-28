@@ -4,9 +4,15 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::rules::JobOverrides;
+use super::error::JobError;
+use super::rules::{JobOverrides, Rules};
+use crate::approval::needs_approval;
 use crate::config::{ActonAIConfig, ApprovalMode};
-use crate::facade::ActonAIBuilder;
+use crate::facade::{ActonAI, ActonAIBuilder};
+
+/// A built-in tool that needs a yes because of what it can send, and does
+/// nothing to a file.
+const CHANGES_NO_FILE: &str = "web_fetch";
 
 /// What a program adds to the builder of the job's runtime.
 type Adds = dyn Fn(ActonAIBuilder) -> ActonAIBuilder + Send + Sync;
@@ -47,6 +53,10 @@ pub struct JobSetup {
     pub(super) approval: Option<ApprovalMode>,
     pub(super) date: bool,
     pub(super) facts: bool,
+    /// The folder whose project's facts the job is told, where that is not
+    /// the workspace.
+    pub(super) facts_of: Option<PathBuf>,
+    pub(super) stand_ins: bool,
     pub(super) own_files: Vec<PathBuf>,
     pub(super) sign_ins: Vec<PathBuf>,
     pub(super) adds: Option<Arc<Adds>>,
@@ -80,6 +90,8 @@ impl JobSetup {
             approval: None,
             date: false,
             facts: false,
+            facts_of: None,
+            stand_ins: true,
             own_files: Vec::new(),
             sign_ins: Vec::new(),
             adds: None,
@@ -185,6 +197,77 @@ impl JobSetup {
     {
         self.adds = Some(Arc::new(adds));
         self
+    }
+
+    /// Has the tools work in `copy`, a copy of the workspace. The job is
+    /// still one of the project it was copied from.
+    pub(crate) fn working_in(mut self, copy: impl Into<PathBuf>) -> Self {
+        let original = std::mem::replace(&mut self.workspace, copy.into());
+        self.facts_of = Some(original);
+        self
+    }
+
+    /// Has no other provider and no other model answer in place of the one
+    /// that is asked, whatever the configuration says.
+    pub(crate) const fn no_stand_ins(mut self) -> Self {
+        self.stand_ins = false;
+        self
+    }
+
+    /// The folder the tools work in.
+    pub(crate) fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    /// Lays what `over` says over what the setup says already, setting by
+    /// setting.
+    pub(crate) fn further_overriding(mut self, over: JobOverrides) -> Self {
+        self.over = self.over.with(over);
+        self
+    }
+
+    /// Whether a run of the job may do something to the files of its
+    /// workspace, as far as can be said before it starts. A tool that is not
+    /// known counts as one that does.
+    pub(crate) async fn may_change_files(&self) -> Result<bool, JobError> {
+        let mut config = self.config.clone();
+        let rules = Rules::settle(
+            &mut config,
+            &self.folder,
+            &self.name,
+            self.over.clone(),
+            self.date,
+        )
+        .await?;
+        let policy = config.tool_policy.unwrap_or_default();
+        let changes = |names: &[String]| {
+            names.iter().any(|name| {
+                needs_approval(name) && name != CHANGES_NO_FILE && !policy.deny.contains(name)
+            })
+        };
+        if let Some(listed) = &rules.tools {
+            return Ok(changes(listed));
+        }
+        if policy.allow.as_deref().is_some_and(changes) {
+            return Ok(true);
+        }
+        let mode = self
+            .approval
+            .or_else(|| config.cli.as_ref().and_then(|cli| cli.approval));
+        let unasked = self.follows_auto && mode == Some(ApprovalMode::Auto);
+        // A hook of the program's rules in place of all that.
+        let asks = |adds: &Arc<Adds>| adds(ActonAI::builder()).rules_on_calls();
+        Ok(unasked || self.adds.as_ref().is_some_and(asks))
+    }
+
+    /// The MCP servers the job has, and the folders beside its workspace
+    /// that its commands may write in, each by name.
+    pub(crate) fn reaches_besides(&self) -> (Vec<String>, Vec<PathBuf>) {
+        let mut servers: Vec<String> = self.config.mcp_servers.keys().cloned().collect();
+        servers.sort();
+        let sandbox = self.config.sandbox.as_ref();
+        let folders = sandbox.map(|sandbox| sandbox.to_process_config().read_write_paths);
+        (servers, folders.unwrap_or_default())
     }
 
     /// Has the records say that `command` made the runs.

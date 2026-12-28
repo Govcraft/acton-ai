@@ -13,6 +13,7 @@ use super::setup::{notices, EvalNotice, EvalSetup, EvaluationError, EvaluationEr
 use super::trial::{input_of, Plan, RECORDS_DIR};
 use crate::facade::{ActonAI, FinalUsage};
 use crate::job::{Job, JobFacts, JobSetup, Out};
+use crate::providers::ProviderLocation;
 use crate::types::EvalId;
 
 /// How long a caller waits for the end: as long as the trials take.
@@ -62,6 +63,15 @@ impl fmt::Debug for Evaluation {
     }
 }
 
+/// Whether a model there shares one machine with whatever else is asked of
+/// it.
+const fn is_a_machine_of_theirs(location: &ProviderLocation) -> bool {
+    matches!(
+        location,
+        ProviderLocation::ThisMachine | ProviderLocation::PrivateNetwork { .. }
+    )
+}
+
 impl Evaluation {
     /// Starts `job` and looks for whatever would be wrong with every trial,
     /// before any of them is paid for.
@@ -74,7 +84,7 @@ impl Evaluation {
     /// [`EvaluationErrorKind`] says what is in the way. Nothing is left
     /// running then.
     pub async fn prepare(job: JobSetup, setup: EvalSetup) -> Result<Self, EvaluationError> {
-        Self::preparing(job, setup, None).await
+        Self::preparing(job, setup, None, false).await
     }
 
     /// The same beside an engine the program has already, on that engine's
@@ -89,13 +99,16 @@ impl Evaluation {
         setup: EvalSetup,
         engine: &ActonAI,
     ) -> Result<Self, EvaluationError> {
-        Self::preparing(job, setup, Some(engine)).await
+        Self::preparing(job, setup, Some(engine), false).await
     }
 
-    async fn preparing(
+    /// With `alone_on_a_machine`, a model on this machine or this network
+    /// has one trial at a time, whatever `setup` says.
+    pub(super) async fn preparing(
         job: JobSetup,
         setup: EvalSetup,
         beside: Option<&ActonAI>,
+        alone_on_a_machine: bool,
     ) -> Result<Self, EvaluationError> {
         setup.check()?;
         if let Some(out) = &setup.out {
@@ -124,6 +137,11 @@ impl Evaluation {
             return Err(kind.into());
         }
 
+        let alone = alone_on_a_machine
+            && job
+                .engine()
+                .provider_info(&job.facts().provider)
+                .is_some_and(|provider| is_a_machine_of_theirs(&provider.location));
         let mut runtime = job.engine().runtime().clone();
         let keys_at_start = job.engine().secrets().await;
         let plan = Arc::new(Plan {
@@ -133,7 +151,7 @@ impl Evaluation {
             cases: setup.dataset.dataset.cases,
             dataset: setup.dataset.info,
             trials: setup.trials,
-            at_once: setup.at_once,
+            at_once: if alone { 1 } else { setup.at_once },
             out: setup.out,
             grader: setup.grader,
             baseline: setup.baseline,
@@ -177,6 +195,11 @@ impl Evaluation {
     #[must_use]
     pub const fn handle(&self) -> &ActorHandle {
         &self.actor
+    }
+
+    /// What its trials share.
+    pub(super) const fn plan(&self) -> &Arc<Plan> {
+        &self.plan
     }
 
     /// The runtime of its job, for an actor of the command that listens.

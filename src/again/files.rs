@@ -23,7 +23,11 @@ use tokio::process::Command;
 #[derive(Debug)]
 pub(crate) struct FilesCopy {
     /// Holds the temporary folder for as long as the copy is in use.
-    _kept: tempfile::TempDir,
+    kept: tempfile::TempDir,
+    /// The top of the repository that was copied, by where it really is.
+    top: PathBuf,
+    /// The copy of that.
+    clone: PathBuf,
     /// The copy of the workspace itself, which is a folder inside the
     /// clone when the workspace is one inside its repository.
     workspace: PathBuf,
@@ -65,11 +69,13 @@ impl FilesCopy {
             Ok(top) => PathBuf::from(top.trim_end_matches(['\n', '\r'])),
             Err(_) => return Err(NoCopy::NotARepository),
         };
+        let really = tokio::fs::canonicalize(&top)
+            .await
+            .unwrap_or_else(|_| top.clone());
         let inside = tokio::fs::canonicalize(workspace)
             .await
             .ok()
-            .zip(tokio::fs::canonicalize(&top).await.ok())
-            .and_then(|(workspace, top)| workspace.strip_prefix(&top).map(Path::to_path_buf).ok())
+            .and_then(|workspace| workspace.strip_prefix(&really).map(Path::to_path_buf).ok())
             .unwrap_or_default();
 
         let kept = tempfile::Builder::new()
@@ -113,13 +119,57 @@ impl FilesCopy {
 
         Ok(Self {
             workspace: clone.join(inside),
-            _kept: kept,
+            kept,
+            top: really,
+            clone,
         })
     }
 
     /// The copy of the workspace: where a run's tools work.
     pub(crate) fn workspace(&self) -> &Path {
         &self.workspace
+    }
+
+    /// Takes out of the copy what lies at `closed` in the original: files
+    /// and folders the tools are kept out of there. Where a home folder is
+    /// the repository, a saved sign-in can be among what was copied, and
+    /// nobody keeps the tools out of its copy.
+    pub(crate) async fn leave_out(&self, closed: &[PathBuf]) -> std::io::Result<()> {
+        for path in closed {
+            let really = tokio::fs::canonicalize(path).await;
+            let inside = [really.as_deref().ok(), Some(path)]
+                .into_iter()
+                .flatten()
+                .find_map(|path| path.strip_prefix(&self.top).ok());
+            let Some(inside) = inside.filter(|inside| !inside.as_os_str().is_empty()) else {
+                continue;
+            };
+            let copied = self.clone.join(inside);
+            let removed = match tokio::fs::symlink_metadata(&copied).await {
+                Err(_) => continue,
+                Ok(found) if found.is_dir() => tokio::fs::remove_dir_all(&copied).await,
+                Ok(_) => tokio::fs::remove_file(&copied).await,
+            };
+            removed?;
+        }
+        Ok(())
+    }
+
+    /// Removes the copy, and returns its folder when that is still there
+    /// afterwards.
+    pub(crate) async fn remove(self) -> Result<(), PathBuf> {
+        let folder = self.kept.path().to_path_buf();
+        let removed = tokio::task::spawn_blocking(move || self.kept.close()).await;
+        let why = match removed {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(error)) => error.to_string(),
+            Err(error) => error.to_string(),
+        };
+        if tokio::fs::try_exists(&folder).await.unwrap_or(true) {
+            tracing::warn!(folder = %folder.display(), why, "a copy of the files was left behind");
+            return Err(folder);
+        }
+        Ok(())
     }
 }
 
@@ -292,6 +342,35 @@ mod tests {
 
         assert!(copy.workspace().ends_with("files/crate"));
         assert!(copy.workspace().join("lib.rs").exists());
+    }
+
+    #[tokio::test]
+    async fn what_the_tools_are_kept_out_of_is_not_in_the_copy() {
+        let repository = repository().await;
+        let at = repository.path();
+        std::fs::create_dir_all(at.join("config/sign-in")).expect("made");
+        std::fs::write(at.join("config/sign-in/token"), "secret").expect("written");
+        std::fs::write(at.join("config/other"), "kept").expect("written");
+        let elsewhere = tempfile::tempdir().expect("a folder");
+
+        let copy = FilesCopy::of(at).await.expect("a copy is made");
+        let inside = copy.workspace().to_path_buf();
+        assert!(inside.join("config/sign-in/token").exists());
+        let closed = [
+            at.join("config/sign-in"),
+            at.join("kept.txt"),
+            at.join("was/never/there"),
+            elsewhere.path().to_path_buf(),
+        ];
+        copy.leave_out(&closed).await.expect("they are taken out");
+
+        assert!(!inside.join("config/sign-in").exists());
+        assert!(!inside.join("kept.txt").exists());
+        assert!(inside.join("config/other").exists());
+        assert!(at.join("config/sign-in/token").exists() && elsewhere.path().exists());
+
+        copy.remove().await.expect("it is removed");
+        assert!(!inside.exists());
     }
 
     #[tokio::test]

@@ -78,6 +78,43 @@ A function that asks a model should return `Judgement::could_not_judge(why)` whe
 
 ## Compare several models
 
+`Lineup` runs the same cases for several models and sets the results side by side.
+
+```rust
+use acton_ai::eval::{Candidate, DatasetFile, EvalSetup, Lineup, LineupSetup};
+use acton_ai::job::JobSetup;
+use std::path::Path;
+use std::time::Duration;
+
+let file = Path::new("/work/acton-ai.toml");
+let config = acton_ai::config::from_path(file)?;
+let job = JobSetup::new(config, "support", "/work/project").settings_file(file);
+let cases = DatasetFile::read(Path::new("cases.jsonl"))?;
+
+let setup = LineupSetup::new(EvalSetup::new(cases).trials(3).out("eval/december"))
+    .candidate(Candidate::new("gemma").provider("gemma"))
+    .candidate(Candidate::new("luna").provider("luna"));
+let lineup = Lineup::prepare(job, setup).await?;
+for notice in lineup.notices() {
+    println!("{notice:?}");
+}
+let over = lineup.run().await?;
+lineup.shutdown(Duration::from_secs(10)).await;
+```
+
+A candidate is a name and what it changes in the job: its provider, sampling settings or token limit. Every other setting is the job's own. No fallback model stands in for a candidate that fails.
+
+- Models that share a machine, a provider entry or a spending cap run one after another. The others run side by side. `lineup.notices()` says which wait and why.
+- A model on your machine or your network gets one trial at a time.
+- A job that can change files works in a copy of the repository for each candidate, so that none finds the work of another. Outside a git repository such a job is refused. What an MCP server does, and folders outside the workspace, are not copied, and a notice says so.
+- `prepare` starts the job once for each candidate, before any trial is paid for. An error names the candidate.
+
+`out` gives each candidate a folder of its own, with the `results.json` and records of a single evaluation, beside one `lineup.json`. Always call `shutdown`: it removes the copies, and `copies_left` names any it could not remove.
+
+An actor sends `StartLineup` to `lineup.handle()`. It hears `CandidateStarted` and `CandidateOver` for each model, the `TrialStarted` and `TrialFinished` of each evaluation between them, and one `LineupOver` at the end. `StopLineup` and `ReadLineup` work as they do for one evaluation.
+
+### From results you have already
+
 `LineupResults::of` sets finished evaluations side by side, one for each model. They have to be of the same job, cases, grader and number of trials, and may have run on different days.
 
 ```rust
@@ -97,7 +134,9 @@ for pair in lineup.pairs.iter().filter(|pair| pair.is_shown()) {
 }
 ```
 
-`finished` keeps the order you gave, so it is not a ranking. Ask a `Pair` whether two models differ: it holds an exact test over the cases, corrected for the number of pairs. `lineup.best()` is the model that is shown to be better than every other one, and is often `None`. That a difference is not shown does not mean that two models are equally good.
+### What the results say
+
+`over.results` and `LineupResults::of` give the same type. `finished` keeps the order you gave, so it is not a ranking. Ask a `Pair` whether two models differ: it holds an exact test over the cases, corrected for the number of pairs. `lineup.best()` is the model that is shown to be better than every other one, and is often `None`. That a difference is not shown does not mean that two models are equally good.
 
 - Two models need at least 6 cases before any difference can be shown, three need 7. `LineupResults::cases_needed` says how many.
 - Trials that failed at the provider, or that the grader could not judge, never show that a model is worse.
