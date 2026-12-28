@@ -66,7 +66,7 @@ async fn the_chat_goes_on_from_the_earlier_message_with_the_files_as_they_were()
         new_chat(dir.path()),
         &[
             (&["Message the model"], Then::Enter("make one")),
-            (&["one.txt", " 1s"], Then::Press(b"y")),
+            (&["one.txt"], Then::Answer(b"y")),
             (&["Written.", "recorded"], Then::Enter("and then two")),
             (
                 &["Second answer."],
@@ -132,7 +132,7 @@ async fn escape_twice_opens_the_list_and_files_that_went_back_can_be_had_again()
         new_chat(dir.path()),
         &[
             (&["Message the model"], Then::Enter("make one")),
-            (&["one.txt", " 1s"], Then::Press(b"y")),
+            (&["one.txt"], Then::Answer(b"y")),
             (&["Written.", "recorded"], ESC),
             (&["Press Esc again"], ESC),
             (&["Go back to before", "make one"], ENTER),
@@ -158,7 +158,7 @@ async fn files_that_went_back_with_the_conversation_can_be_had_again() {
         new_chat(dir.path()),
         &[
             (&["Message the model"], Then::Enter("make one")),
-            (&["one.txt", " 1s"], Then::Press(b"y")),
+            (&["one.txt"], Then::Answer(b"y")),
             (&["Written.", "recorded"], Then::Enter("/back")),
             (&["Go back to before", "make one"], ENTER),
             (&["both"], Then::Press(b"\x1b[B\x1b[B")),
@@ -201,7 +201,7 @@ async fn after_going_back_the_model_still_reads_the_settings_and_proposes_a_chan
             (&["Go back to before"], ENTER),
             (&["comes back into the box"], ENTER),
             (&["The conversation went back."], Then::Enter(" harder")),
-            (&["It is hard.", " 1s"], Then::Press(b"y")),
+            (&["It is hard."], Then::Answer(b"y")),
             (&["Changed."], Then::Enter("and now")),
             (&["With care."], CTRL_D),
         ],

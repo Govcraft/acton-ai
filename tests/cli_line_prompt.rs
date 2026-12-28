@@ -317,7 +317,7 @@ async fn a_no_to_a_proposed_setting_can_say_what_to_do_instead() {
         } else {
             let steps: &[(&[&str], Then)] = &[
                 (&["Message the model"], Then::Enter("think")),
-                (&["It is hard.", " 1s"], Then::Press(b"\t")),
+                (&["It is hard."], Then::Answer(b"\t")),
                 (&["do instead?"], Then::Enter("medium is enough")),
                 (&["As you said."], Then::Answer(b"y")),
                 (&["Medium it is.", "recorded"], LEAVE),
