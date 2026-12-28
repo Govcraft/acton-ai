@@ -189,8 +189,7 @@ fn say_what_was_taken_out(
     saved: &Fact,
     output: &OutputWriter,
 ) -> Result<(), CliError> {
-    let marks = |text: &str| text.matches(REDACTED).count();
-    if marks(&saved.content) > marks(typed) {
+    if saved.lost_a_secret_of(typed) {
         output.status(&format!(
             "It held a key or token of yours, which is saved as {REDACTED}."
         ))?;
@@ -365,6 +364,7 @@ async fn add(
                 "Already saved as [{}]. Nothing changed.",
                 saved.fact.handle()
             ))?;
+            say_what_was_taken_out(text, &saved.fact, output)?;
         }
     }
     Ok(())
@@ -379,7 +379,7 @@ async fn edit(
     let request = UpdateFact {
         project: desk.project.clone(),
         reference: id.to_string(),
-        change,
+        change: change.clone(),
         // The person typed what it should say, whatever it says now. What
         // it said is in its history.
         expected_revision: None,
@@ -394,6 +394,9 @@ async fn edit(
         OutputMode::Plain => {
             output.status(&format!("[{}] now reads:", fact.handle()))?;
             output.write_line(&shown(&told(&fact)))?;
+            if let Some(typed) = &change.content {
+                say_what_was_taken_out(typed, &fact, output)?;
+            }
         }
     }
     Ok(())

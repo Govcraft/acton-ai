@@ -676,7 +676,7 @@ impl Keeper {
         let host = match &live {
             Some(Live::Provider(name)) => {
                 let moved = sheet.context.providers.iter().find(|p| &p.name == name);
-                moved.and_then(|provider| provider.hosted_at.clone())
+                moved.and_then(|provider| provider.location.hosted_host().map(str::to_string))
             }
             _ => None,
         };
@@ -2168,11 +2168,11 @@ pub(crate) mod tests {
         assert!(changed.in_effect && changed.remembered);
         assert_eq!(
             changed.note.as_deref(),
-            Some("From your next message this conversation is sent to the anthropic service.")
+            Some("From your next message this conversation is sent to api.anthropic.com.")
         );
         assert_eq!(
             kept_by(&store).await.as_deref(),
-            Some(r#"{"provider":"claude","provider_hosted_at":"the anthropic service"}"#)
+            Some(r#"{"provider":"claude","provider_hosted_at":"api.anthropic.com"}"#)
         );
 
         let sheet = keeper.ask(Look).await.expect("the keeper answers");
@@ -3090,7 +3090,7 @@ api_key = "sk-ant-not-a-real-key"
         let note = changed.note.expect("it says both");
         assert!(note.starts_with("The model was added to "), "{note}");
         assert!(
-            note.contains("this conversation is sent to the anthropic service"),
+            note.contains("this conversation is sent to api.anthropic.com"),
             "{note}"
         );
         let config = crate::config::from_str(&written(&file)).expect("it can be read");

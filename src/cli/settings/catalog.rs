@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::propose::{Context, ProviderFacts};
+use super::propose::Context;
 use super::{Choice, ConversationSettings, Entry, Group, Id, Kind, Sheet, Source, When};
 use crate::cli::overrides::Origins;
 use crate::cli::trust::SANDBOX_BY_DEFAULT;
@@ -57,8 +57,9 @@ pub(crate) struct Running {
     pub(crate) session_source: Source,
     /// What the session remembers of the settings changed in it.
     pub(crate) remembered: ConversationSettings,
-    /// The size of each provider's context window, where it is known.
-    pub(crate) windows: Vec<(String, usize)>,
+    /// The size of each provider's context window and how it was found,
+    /// where it is known.
+    pub(crate) windows: Vec<(String, (usize, ContextWindowSource))>,
     /// Whether someone is signed in with ChatGPT, in a chat one of whose
     /// providers uses a ChatGPT plan. `None` in any other chat.
     pub(crate) signed_in: Option<bool>,
@@ -116,7 +117,7 @@ impl Relist {
         running.windows = self
             .ready
             .iter()
-            .filter_map(|ready| Some((ready.name.clone(), ready.window?.0)))
+            .filter_map(|ready| Some((ready.name.clone(), ready.window?)))
             .collect();
         running
     }
@@ -452,22 +453,12 @@ pub(crate) fn sheet(
             saved_price: file_price,
             saved_token_cap: file_token_cap,
             providers: running.map_or_else(Vec::new, |running| {
-                names
-                    .iter()
-                    .filter_map(|name| Some((name, all.get(name)?)))
-                    .map(|(name, held)| ProviderFacts {
-                        name: name.clone(),
-                        model: held.model.clone(),
-                        window: running
-                            .windows
-                            .iter()
-                            .find(|(of, _)| of == name)
-                            .map(|(_, size)| *size),
-                        hosted_at: hosted_at(held),
-                        efforts: held.reasoning_efforts(),
-                        takes_temperature: !held.uses_chatgpt_plan(),
-                    })
-                    .collect()
+                let mut providers = config.provider_infos();
+                for provider in &mut providers {
+                    let sized = running.windows.iter().find(|(of, _)| *of == provider.name);
+                    provider.context_window = sized.map(|(_, window)| *window);
+                }
+                providers
             }),
             started_with: chosen
                 .filter(|_| running.is_some())
@@ -482,18 +473,6 @@ pub(crate) fn sheet(
                 .unwrap_or_default(),
         },
     })
-}
-
-/// Where a provider's requests go, when that is somewhere other than this
-/// machine or a private network. A provider with no address of its own is
-/// its maker's service.
-pub(crate) fn hosted_at(provider: &NamedProviderConfig) -> Option<String> {
-    let Some(address) = provider.base_url.as_deref() else {
-        return Some(format!("the {} service", provider.provider_type));
-    };
-    crate::providers::ProviderLocation::at(address)
-        .hosted_host()
-        .map(str::to_string)
 }
 
 /// What the entries are read from.
@@ -1232,40 +1211,6 @@ approval = "ask"
                 },
             ],
         }
-    }
-
-    #[test]
-    fn a_provider_on_this_machine_or_network_is_not_hosted() {
-        let at = |address: Option<&str>| {
-            let text = match address {
-                Some(address) => format!(
-                    "[providers.p]\ntype = \"openai-compatible\"\nmodel = \"m\"\nbase_url = \"{address}\"\n"
-                ),
-                None => "[providers.p]\ntype = \"openai\"\nmodel = \"m\"\n".to_string(),
-            };
-            let config = crate::config::from_str(&text).expect("a configuration");
-            hosted_at(&config.providers["p"])
-        };
-        for near in [
-            "http://127.0.0.1:18892/v1",
-            "http://localhost:11434",
-            "http://[::1]:8080/v1",
-            "http://192.168.1.20:8080/v1",
-            "http://10.0.0.5/v1",
-            "http://archie:8080/v1",
-            "http://archie.local:8080/v1",
-        ] {
-            assert_eq!(at(Some(near)), None, "{near}");
-        }
-        assert_eq!(
-            at(Some("https://api.example.com/v1")).as_deref(),
-            Some("api.example.com")
-        );
-        assert_eq!(
-            at(Some("https://user:key@8.8.8.8:443/v1")).as_deref(),
-            Some("8.8.8.8")
-        );
-        assert_eq!(at(None).as_deref(), Some("the openai service"));
     }
 
     /// What a session remembers comes under a flag and over the file.

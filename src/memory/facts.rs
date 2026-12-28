@@ -18,6 +18,7 @@
 //! one writer in its process.
 
 use crate::clock::EventTime;
+use crate::config::redact::REDACTED;
 use crate::memory::error::PersistenceError;
 use crate::memory::persistence::failed;
 use crate::types::{MemoryChangeId, MemoryId};
@@ -206,6 +207,17 @@ impl Fact {
     #[must_use]
     pub fn last_written(&self) -> &str {
         self.updated_at.as_deref().unwrap_or(&self.created_at)
+    }
+
+    /// Whether a key or token was taken out of `given`, the text this fact
+    /// was just saved or changed with. The store does that by itself, and
+    /// the person who typed the text should be told.
+    ///
+    /// The fact holds `[redacted]` in the place of each.
+    #[must_use]
+    pub fn lost_a_secret_of(&self, given: &str) -> bool {
+        let marks = |text: &str| text.matches(REDACTED).count();
+        marks(&self.content) > marks(given)
     }
 }
 
