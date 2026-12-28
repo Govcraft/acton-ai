@@ -3,7 +3,9 @@
 use super::progress::seconds;
 use crate::accounting::pricing::Usd;
 use crate::again::Doubt;
-use crate::eval::{percent, Answers, CaseResult, Comparison, EvalResults, Missed, Summary};
+use crate::eval::{
+    percent, Answers, CaseResult, Comparison, EvalResults, Missed, Summary, TrialResult,
+};
 use std::fmt::Write as _;
 
 /// How wide a failure reason may run before it is cut.
@@ -212,8 +214,13 @@ fn tokens(summary: &Summary) -> String {
 }
 
 /// The first thing that went wrong in a case, with a count of the rest.
-pub(super) fn first_reason(case: &CaseResult) -> Option<String> {
-    let mut reasons = case.trials.iter().flat_map(|trial| {
+fn first_reason(case: &CaseResult) -> Option<String> {
+    first_reason_in(case.trials.iter())
+}
+
+/// The first thing that went wrong in `trials`, with a count of the rest.
+pub(super) fn first_reason_in<'a>(trials: impl Iterator<Item = &'a TrialResult>) -> Option<String> {
+    let mut reasons = trials.flat_map(|trial| {
         trial
             .error
             .iter()

@@ -5,14 +5,18 @@
 //! [`crate::eval::Lineup`]'s. Here are the words.
 
 use std::fmt::Write as _;
+use std::path::Path;
 
 use acton_reactive::prelude::runtime::sync::CancellationToken;
 use acton_reactive::prelude::*;
 use tokio::sync::mpsc;
 
 use super::progress::{end_the_line, line, of_a_cap, seconds};
-use super::report::{counted, first_reason, judged, of_the_bar};
-use super::{in_words, not_prepared, or_not_written, say_what_is_there, EvalArgs};
+use super::report::{counted, first_reason_in, judged, of_the_bar};
+use super::{
+    in_copies, in_words, not_copied, not_prepared, or_not_written, say_copies_left,
+    say_what_is_there, EvalArgs,
+};
 use crate::accounting::pricing::Usd;
 use crate::accounting::BudgetEvent;
 use crate::cli::chat_ui::text::width;
@@ -21,10 +25,12 @@ use crate::cli::error::CliError;
 use crate::cli::output::{fitted, room_on, OutputMode, OutputWriter};
 use crate::cli::stopping;
 use crate::error::ActonAIError;
+use crate::eval::TrialOutcome::{NotJudged, Wrong};
 use crate::eval::{
-    percent, Candidate, CandidateOver, CandidateStarted, EvalSetup, Lineup, LineupError,
-    LineupErrorKind, LineupNotice, LineupOver, LineupResults, LineupSetup, LineupStarted,
-    NotFinished, Pair, StartLineup, StopLineup, TrialFinished, WhyInTurn, WhyNotFinished,
+    percent, Candidate, CandidateOver, CandidateStarted, CaseResult, EvalSetup, Lineup,
+    LineupError, LineupErrorKind, LineupNotice, LineupOver, LineupResults, LineupSetup,
+    LineupStarted, NotFinished, Pair, StartLineup, StopLineup, TrialFinished, TrialOutcome,
+    WhyInTurn, WhyNotFinished,
 };
 use crate::types::EvalId;
 
@@ -64,12 +70,7 @@ pub(super) async fn execute(
     let lines = (!output.is_quiet()).then(|| OutputWriter::new(output.mode()));
     let ran = until_over(&lineup, lines, ended).await;
     let used = lineup.shutdown(job::LONGEST_COUNT).await;
-    for folder in &used.copies_left {
-        let _ = output.status(&format!(
-            "a copy of the files could not be removed: '{}'",
-            folder.display()
-        ));
-    }
+    say_copies_left(used.copies_left.as_deref(), output);
     let Ran { over, candidates } = ran?;
     let results = &over.results;
     match output.mode() {
@@ -150,10 +151,10 @@ fn did_not_start(error: LineupError, no_provider: Option<CliError>) -> CliError 
         }
         kind => CliError::request(kind.to_string()),
     };
-    match left.first() {
+    match left {
         None => said,
         Some(folder) => CliError::request(format!(
-            "{said}. A copy of the files could not be removed: '{}'",
+            "{said}. The copies of the files could not be removed: '{}'",
             folder.display()
         )),
     }
@@ -282,24 +283,11 @@ fn noticed(notice: &LineupNotice, job: &str) -> Option<String> {
                 quoted(candidates)
             )
         }
-        LineupNotice::WorkInCopies => "the job can change files, so each model works in a copy \
-                                       of the repository. All of its trials share that copy: a \
-                                       later one sees what earlier ones did to the files. Files \
-                                       that git ignores are not in it"
-            .to_string(),
-        LineupNotice::NotCopied { servers, folders } => {
-            let mut what = Vec::new();
-            if !servers.is_empty() {
-                let one = servers.len() == 1;
-                let kind = if one { "MCP server" } else { "MCP servers" };
-                what.push(format!("the {kind} {}", quoted(servers)));
-            }
-            what.extend(folders.iter().map(|it| format!("'{}'", it.display())));
-            format!(
-                "{} can't be copied, so one model can find there what another did",
-                listed(&what)
-            )
-        }
+        LineupNotice::WorkInCopies { each, shared } => in_copies(*each, *shared),
+        LineupNotice::NotCopied { servers, folders } => format!(
+            "{} can't be copied, so one trial can find there what another did",
+            not_copied(servers, folders)
+        ),
         LineupNotice::LeftOver { folder } => format!(
             "'{}' holds results of an earlier run that was ended while they were put in place. \
              This run does not use them",
@@ -330,7 +318,7 @@ fn too_few(cases: usize, needed: usize) -> String {
 }
 
 /// `'a'`, `'a' and 'b'`, or `'a', 'b' and 'c'`.
-fn quoted(names: &[impl AsRef<str>]) -> String {
+pub(super) fn quoted(names: &[impl AsRef<str>]) -> String {
     let quoted: Vec<String> = names
         .iter()
         .map(|it| format!("'{}'", it.as_ref()))
@@ -338,7 +326,7 @@ fn quoted(names: &[impl AsRef<str>]) -> String {
     listed(&quoted)
 }
 
-fn listed(parts: &[String]) -> String {
+pub(super) fn listed(parts: &[String]) -> String {
     match parts {
         [] => String::new(),
         [only] => only.clone(),
@@ -563,46 +551,66 @@ fn shown(text: &mut String, results: &LineupResults) {
 /// How many failed cases of a model are listed.
 const NAMED_CASES: usize = 5;
 
-/// The cases that each model failed, with the first reason.
+/// The cases that each model failed, and apart from them those that say
+/// nothing about it because an answer was not judged. Each with the first
+/// reason.
 fn failed_cases(text: &mut String, over: &LineupOver, ran: &[CandidateOver]) {
     for candidate in &over.results.finished {
         let Some(ran) = ran.iter().find(|it| it.name == candidate.name) else {
             continue;
         };
         let cases = &ran.over.results.cases;
-        let failed: Vec<_> = cases
-            .iter()
-            .filter(|case| case.passed < case.trials.len())
-            .collect();
-        if failed.is_empty() {
-            continue;
+        let short = cases.iter().filter(|case| case.passed < case.trials.len());
+        let (failed, open): (Vec<_>, Vec<_>) = short.partition(|case| came_out(case, Wrong));
+        let file = over.file.as_ref();
+        let file = file.and_then(|file| candidate.file_beside(file));
+        if !failed.is_empty() {
+            let of = counted(cases.len(), "case");
+            let _ = writeln!(text, "\n'{}' failed {} of {of}:", ran.name, failed.len());
+            list_cases(text, &failed, Wrong, file.as_deref());
         }
-        let of = counted(cases.len(), "case");
-        let _ = writeln!(text, "\n'{}' failed {} of {of}:", ran.name, failed.len());
-        let width = failed.iter().take(NAMED_CASES).map(|case| width(&case.id));
-        let width = width.max().unwrap_or(0).min(40);
-        for case in failed.iter().take(NAMED_CASES) {
-            let _ = writeln!(
-                text,
-                "  {:<width$}  {}/{}  {}",
-                case.id,
-                case.passed,
-                case.trials.len(),
-                first_reason(case).unwrap_or_default()
-            );
-        }
-        let more = failed.len().saturating_sub(NAMED_CASES);
-        let lineup = over.file.as_ref();
-        match lineup.and_then(|file| candidate.file_beside(file)) {
-            Some(file) if more > 0 => {
-                let _ = writeln!(text, "  and {more} more, in {}", file.display());
-            }
-            None if more > 0 => {
-                let _ = writeln!(text, "  and {more} more. --out keeps them all");
-            }
-            _ => {}
+        if !open.is_empty() {
+            let count = counted(open.len(), "case");
+            let _ = writeln!(text, "\n{count} of '{}' could not be judged:", ran.name);
+            list_cases(text, &open, NotJudged, file.as_deref());
         }
     }
+}
+
+/// Whether a trial of `case` came out like that.
+fn came_out(case: &CaseResult, outcome: TrialOutcome) -> bool {
+    case.trials.iter().any(|trial| trial.outcome() == outcome)
+}
+
+/// Lists the first of `cases`, each with the reason of its first trial with
+/// `outcome`, and says where the others are.
+fn list_cases(
+    text: &mut String,
+    cases: &[&CaseResult],
+    outcome: TrialOutcome,
+    file: Option<&Path>,
+) {
+    let width = cases.iter().take(NAMED_CASES).map(|case| width(&case.id));
+    let width = width.max().unwrap_or(0).min(40);
+    for case in cases.iter().take(NAMED_CASES) {
+        let these = case.trials.iter().filter(|it| it.outcome() == outcome);
+        let _ = writeln!(
+            text,
+            "  {:<width$}  {}/{}  {}",
+            case.id,
+            case.passed,
+            case.trials.len(),
+            first_reason_in(these).unwrap_or_default()
+        );
+    }
+    let more = cases.len().saturating_sub(NAMED_CASES);
+    if more == 0 {
+        return;
+    }
+    let _ = match file {
+        Some(file) => writeln!(text, "  and {more} more, in {}", file.display()),
+        None => writeln!(text, "  and {more} more. --out keeps them all"),
+    };
 }
 
 /// How far each model is from the earlier run, when there is one.

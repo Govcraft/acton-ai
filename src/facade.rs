@@ -2872,6 +2872,8 @@ pub struct ActonAIBuilder {
     /// [`spend_on`](Self::spend_on). This runtime then keeps no books of
     /// its own.
     shared_spend: Option<SharedSpend>,
+    /// The registry of the runtime whose rate limits this one counts on.
+    shared_limits: Option<ActorHandle>,
     spend_carried: crate::accounting::SpendCarried,
     /// Callback registered with [`on_budget_event`](Self::on_budget_event).
     budget_event_callback: Option<Arc<dyn Fn(BudgetEvent) + Send + Sync>>,
@@ -3427,6 +3429,14 @@ impl ActonAIBuilder {
                 budget: other.inner.budget.clone(),
                 asks_before_requests: other.inner.asks_before_requests,
             });
+        self
+    }
+
+    /// Counts this runtime's requests with `other`'s, where both ask the same
+    /// provider under the same `requests_per_minute`: the limit is the
+    /// provider's and not a runtime's. `other` must outlive this runtime.
+    pub(crate) fn paced_with(mut self, other: &ActonAI) -> Self {
+        self.shared_limits = Some(other.inner.registry.clone());
         self
     }
 
@@ -5487,18 +5497,40 @@ impl ActonAIBuilder {
             .filter(|(name, _)| !supplied.contains(*name))
             .map(|(name, config)| (name.clone(), config.clone()))
             .collect();
+        // The limits this runtime shares with the one it works beside.
+        let mut lent = match self.shared_limits.take() {
+            Some(registry) => match registry.ask(registry::LendLimits).await {
+                Ok(said) => said.limits,
+                Err(error) => {
+                    tracing::debug!(%error, "a runtime lent no rate limits");
+                    HashMap::new()
+                }
+            },
+            None => HashMap::new(),
+        };
         // A provider that can have several models shares its rate limit among
-        // them. One with a single model counts its own until there is another.
+        // them. One with a single model counts its own until there is another
+        // or a runtime beside this one.
         let mut pacers = HashMap::new();
         let mut shared = std::collections::BTreeSet::new();
-        for (name, config) in &entries {
+        for (name, config) in &self.providers {
             let per_minute = config.rate_limit.requests_per_minute;
             if self.services.get(name).is_some_and(|entry| entry != name) || per_minute == 0 {
                 continue;
             }
+            if let Some(lent) = lent.remove(name).filter(|lent| lent.is_for(config)) {
+                pacers.insert(name.clone(), lent);
+                shared.insert(name.clone());
+                continue;
+            }
             let clock = Arc::new(SystemClock);
             let pacer = RequestPacer::spawn(&mut runtime, per_minute, clock).await;
-            pacers.insert(name.clone(), pacer);
+            let own = registry::Lent {
+                service: config.provider_type.clone(),
+                per_minute,
+                pacer,
+            };
+            pacers.insert(name.clone(), own);
             if self
                 .services
                 .iter()
@@ -5538,8 +5570,8 @@ impl ActonAIBuilder {
             // nothing, so the actor is the client's only owner on this side.
             let mut init = crate::llm::InitLLMProvider::new(name.clone(), config);
             let entry = self.services.get(&name).unwrap_or(&name);
-            if let (Some(pacer), true) = (pacers.get(entry), shared.contains(entry)) {
-                init = init.with_pacer(pacer.clone());
+            if let (Some(lent), true) = (pacers.get(entry), shared.contains(entry)) {
+                init = init.with_pacer(lent.pacer.clone());
             }
             if let Some(service) = self.services.get(&name) {
                 init = init.with_service(service);

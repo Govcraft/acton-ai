@@ -22,13 +22,14 @@ use super::job::{self, JobFlags};
 use super::sampling::SamplingArgs;
 use crate::cli::error::CliError;
 use crate::cli::output::{fitted, room_on, OutputMode, OutputWriter};
+use crate::cli::turn_shelf::megabytes;
 use crate::cli::{stopping, ConfigSource};
 use crate::error::ActonAIError;
 use crate::eval::{
     Bar, Baseline, DatasetFile, EvalNotice, EvalSetup, Evaluation, EvaluationEnding,
     EvaluationError, EvaluationErrorKind, EvaluationOver, Grader,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Options for the eval command.
@@ -102,6 +103,13 @@ pub struct EvalArgs {
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     pub grader_timeout: u64,
+
+    /// Give each trial of a job that can change files a fresh copy of its git
+    /// repository, so that all start from the same files and yours stay as
+    /// they are. A copy is removed after its trial, with what the job did
+    /// there. --model does this in any case.
+    #[arg(long)]
+    pub copy: bool,
 
     /// Sampling settings that override the job and its provider.
     #[command(flatten)]
@@ -219,7 +227,9 @@ pub async fn execute<'a>(
     let over = progress::until_over(&evaluation, lines, &ended).await;
     // After the file, which has to be there however the job comes down when
     // a person has ended the evaluation.
-    let stopped = evaluation.shutdown(job::LONGEST_COUNT).await.stopped;
+    let used = evaluation.shutdown(job::LONGEST_COUNT).await;
+    say_copies_left(used.copy_left.as_deref(), output);
+    let stopped = used.usage.stopped;
     let over = over?;
     let results = &over.results;
     let verdict = &results.verdict;
@@ -269,6 +279,17 @@ fn or_not_written(
         let _ = output.status(&why);
     }
     failure
+}
+
+/// Names the folder with copies of the files that could not be removed. They
+/// take room, so it is said to a quiet command too.
+fn say_copies_left(folder: Option<&Path>, output: &OutputWriter) {
+    if let Some(folder) = folder {
+        let _ = output.status(&format!(
+            "the copies of the files could not be removed: '{}'",
+            folder.display()
+        ));
+    }
 }
 
 /// Tells the person what [`what_is_there`], unless the command is quiet.
@@ -360,11 +381,21 @@ fn set_up(args: &EvalArgs) -> Result<EvalSetup, CliError> {
     if let Some(out) = &args.out {
         setup = setup.out(out);
     }
+    if args.copy {
+        setup = setup.in_a_copy();
+    }
     Ok(setup)
 }
 
 /// What to tell a person whose evaluation did not start.
 fn not_prepared(error: EvaluationError, no_provider: Option<CliError>) -> CliError {
+    if let Some(folder) = error.copy_left {
+        let folder = folder.display();
+        let kind = error.kind;
+        return CliError::request(format!(
+            "{kind}. The copies of the files could not be removed: '{folder}'"
+        ));
+    }
     match error.kind {
         EvaluationErrorKind::Job(error) => job::did_not_start(error, no_provider),
         EvaluationErrorKind::NothingChecked { dataset, case } => CliError::request(format!(
@@ -376,8 +407,8 @@ fn not_prepared(error: EvaluationError, no_provider: Option<CliError>) -> CliErr
     }
 }
 
-/// What to say before the trials about cases that the job `job` can't run
-/// as they were recorded. `None` for a notice this version has no words for.
+/// What to say before the trials, such as about cases that the job `job`
+/// can't run as they were recorded. `None` for a notice this version has no words for.
 fn in_words(notice: &EvalNotice, job: &str) -> Option<String> {
     match notice {
         EvalNotice::LiveToolsMissing { cases, tools } => {
@@ -408,7 +439,51 @@ fn in_words(notice: &EvalNotice, job: &str) -> Option<String> {
                 if tools.len() == 1 { "it" } else { "them" },
             ))
         }
+        EvalNotice::WorksInPlace => Some(
+            "the trials work in your own files and see what earlier ones did there. With --copy \
+             each starts from the same files"
+                .to_string(),
+        ),
+        EvalNotice::WorksInCopies { each, shared } => Some(in_copies(*each, *shared)),
+        EvalNotice::NotCopied { servers, folders } => Some(format!(
+            "{} can't be copied, so one trial can find there what another did",
+            not_copied(servers, folders)
+        )),
     }
+}
+
+/// How large the copies are before a person is told, in bytes. Fewer are made
+/// and gone before anyone misses the room.
+const LARGE: u64 = 100 * 1024 * 1024;
+
+/// What to say of trials that work in copies, where one takes `each` bytes
+/// and all of them share `shared` bytes of git's history.
+fn in_copies(each: u64, shared: u64) -> String {
+    let mut said = "the job can change files, so each trial works in a fresh copy of the \
+                    repository, which is removed after it. Files that git ignores are not in it"
+        .to_string();
+    if each.max(shared) >= LARGE {
+        said.push_str(&format!(
+            ". A copy takes {}, and git's history {} once for all of them",
+            megabytes(each),
+            megabytes(shared)
+        ));
+    }
+    said
+}
+
+/// Names what a job reaches outside a copy of its files.
+fn not_copied(servers: &[String], folders: &[PathBuf]) -> String {
+    let mut what = Vec::new();
+    if !servers.is_empty() {
+        let kind = match servers {
+            [_] => "MCP server",
+            _ => "MCP servers",
+        };
+        what.push(format!("the {kind} {}", several::quoted(servers)));
+    }
+    what.extend(folders.iter().map(|it| format!("'{}'", it.display())));
+    several::listed(&what)
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! What an evaluation is asked to do, and what is looked at before it does.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::compare::Baseline;
 use super::dataset::DatasetFile;
@@ -42,6 +42,10 @@ pub struct EvalSetup {
     pub(super) baseline: Option<Baseline>,
     pub(super) bar: Option<Bar>,
     pub(super) out: Option<PathBuf>,
+    pub(super) in_a_copy: bool,
+    /// Has a model on this machine or this network do one trial at a time,
+    /// whatever `at_once` says.
+    pub(super) alone_on_a_machine: bool,
 }
 
 impl EvalSetup {
@@ -56,6 +60,8 @@ impl EvalSetup {
             baseline: None,
             bar: None,
             out: None,
+            in_a_copy: false,
+            alone_on_a_machine: false,
         }
     }
 
@@ -67,7 +73,8 @@ impl EvalSetup {
     }
 
     /// Lets this many trials go at once, and never fewer than one. They
-    /// work in the same folder.
+    /// work in the same folder, unless each has a
+    /// [copy](Self::in_a_copy).
     pub fn at_once(mut self, trials: usize) -> Self {
         self.at_once = trials.max(1);
         self
@@ -100,6 +107,43 @@ impl EvalSetup {
     /// one's files are in the folder `unfinished` beside them.
     pub fn out(mut self, folder: impl Into<PathBuf>) -> Self {
         self.out = Some(folder.into());
+        self
+    }
+
+    /// Gives each trial of a job that can change files a copy of its git
+    /// repository to work in. So every trial starts from the same files, and
+    /// the original stays as it is. A job that only reads works in the
+    /// original all the same.
+    ///
+    /// The files are copied once, as the evaluation is prepared, with changes
+    /// that are not committed and without what git ignores. The copy of a
+    /// trial is made from that as it begins, and removed once its answer was
+    /// judged. A grader command runs in it, and a grader function finds it in
+    /// [`Graded::workspace`](super::Graded::workspace). The instruction files
+    /// and everything else the job is given are read once, for all trials.
+    ///
+    /// The trials share the files git keeps its history in, `.git/objects`,
+    /// and nothing with the original. Git never changes such a file once it
+    /// is written. A command that makes one writable and writes to it changes
+    /// it for the other trials too.
+    ///
+    /// Each trial has a runtime of its own, with MCP servers of its own, on
+    /// one set of books and under one rate limit. What a server keeps
+    /// elsewhere, and what a command does in folders outside the workspace,
+    /// is not in a copy: see [`EvalNotice::NotCopied`].
+    ///
+    /// The copies are in the folder for temporary files, which a sandboxed
+    /// command may use. So a command that goes looking there can reach the
+    /// copies of other trials that run at that moment. Always
+    /// [shut the evaluation down](super::Evaluation::shutdown): that removes
+    /// them. When the program is killed, the next evaluation that makes
+    /// copies removes what is left.
+    ///
+    /// Outside a git repository such a job is
+    /// [refused](EvaluationErrorKind::NotInGit). A
+    /// [`Lineup`](super::Lineup) makes copies whether or not this is said.
+    pub const fn in_a_copy(mut self) -> Self {
+        self.in_a_copy = true;
         self
     }
 
@@ -136,8 +180,8 @@ impl EvalSetup {
     }
 }
 
-/// Something about the cases that a person should know before the trials
-/// are paid for. It keeps nothing from running.
+/// Something that a person should know before the trials are paid for. It
+/// keeps nothing from running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EvalNotice {
@@ -157,6 +201,29 @@ pub enum EvalNotice {
         cases: usize,
         /// The tools, each once.
         tools: Vec<String>,
+    },
+    /// The job can change files, and its trials work in the original: a
+    /// later one sees what earlier ones did there. With
+    /// [`in_a_copy`](EvalSetup::in_a_copy) each starts from the same files.
+    WorksInPlace,
+    /// The job can change files, so each trial works in a
+    /// [copy](EvalSetup::in_a_copy) of the repository.
+    WorksInCopies {
+        /// How many bytes the copy of one trial takes. As many copies are
+        /// there at once as trials run, and one more that they are made
+        /// from.
+        each: u64,
+        /// How many bytes git's history takes, which is there once for all
+        /// of them.
+        shared: u64,
+    },
+    /// What the job can reach that is not in the copies.
+    NotCopied {
+        /// The MCP servers it has. What they do is up to them.
+        servers: Vec<String>,
+        /// The folders outside the workspace that its commands may write
+        /// in.
+        folders: Vec<PathBuf>,
     },
 }
 
@@ -218,6 +285,9 @@ fn lacking(cases: &[Case], lacks: impl Fn(&Case) -> Vec<String>) -> Option<(usiz
 pub struct EvaluationError {
     /// What is in the way.
     pub kind: EvaluationErrorKind,
+    /// The folder with [copies](EvalSetup::in_a_copy) of the files, when it
+    /// could not be removed.
+    pub copy_left: Option<Box<Path>>,
 }
 
 /// What is in the way of an evaluation.
@@ -254,6 +324,23 @@ pub enum EvaluationErrorKind {
         /// The job.
         job: String,
     },
+    /// A [copy](EvalSetup::in_a_copy) was asked for, and the job's workspace
+    /// is in no git repository.
+    NotInGit {
+        /// The workspace.
+        workspace: PathBuf,
+    },
+    /// A copy was asked for, and git ignores the workspace or finds no file
+    /// in it, so the copy would be without it.
+    LeftOutByGit {
+        /// The workspace.
+        workspace: PathBuf,
+    },
+    /// The files could not be copied.
+    NoCopy {
+        /// Why.
+        why: String,
+    },
     /// It was started before. Another run is another
     /// [`Evaluation`](super::Evaluation).
     StartedAlready,
@@ -274,7 +361,10 @@ impl EvaluationError {
 
 impl From<EvaluationErrorKind> for EvaluationError {
     fn from(kind: EvaluationErrorKind) -> Self {
-        Self { kind }
+        Self {
+            kind,
+            copy_left: None,
+        }
     }
 }
 
@@ -312,6 +402,20 @@ impl fmt::Display for EvaluationErrorKind {
                 "case '{case}' has no input, and the job '{job}' has no message_template to make \
                  one from its params"
             ),
+            Self::NotInGit { workspace } => write!(
+                f,
+                "the job can change files and was to work in a copy of them, and '{}' is not in a \
+                 git repository; run it in one, or give the job only tools that read",
+                workspace.display()
+            ),
+            Self::LeftOutByGit { workspace } => write!(
+                f,
+                "the job can change files and was to work in a copy of them, and git ignores '{}' \
+                 or has no file in it; add a file there that git does not ignore, or give the job \
+                 only tools that read",
+                workspace.display()
+            ),
+            Self::NoCopy { why } => write!(f, "the files could not be copied: {why}"),
             Self::StartedAlready => f.write_str("the evaluation was started before"),
             Self::Stopped => f.write_str("the evaluation has stopped"),
         }

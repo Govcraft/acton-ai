@@ -1,6 +1,7 @@
 //! An evaluation that is ready to run.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,6 +9,7 @@ use acton_reactive::prelude::*;
 use runtime::sync::CancellationToken;
 use tokio::time::{timeout, Instant};
 
+use super::copies::{self, Copies, NotCopied, Snapshot};
 use super::place::Place;
 use super::running::{self, EndEvaluation, EvaluationOver, RanToEnd, RunToEnd, Running};
 use super::setup::{notices, EvalNotice, EvalSetup, EvaluationError, EvaluationErrorKind};
@@ -54,6 +56,22 @@ const LONGEST_GOODBYE: Duration = Duration::from_secs(1);
 pub struct Evaluation {
     plan: Arc<Plan>,
     actor: ActorHandle,
+    /// The files its trials start from, when each works in a copy.
+    copies: Option<Copies>,
+    /// What its job can do to files, for whoever shows it.
+    about_files: Vec<EvalNotice>,
+}
+
+/// What an evaluation used, and what it left behind.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct EvaluationUsage {
+    /// What the job used. For an evaluation
+    /// [beside](Evaluation::prepare_beside) an engine it is the engine's.
+    pub usage: FinalUsage,
+    /// The folder with [copies](EvalSetup::in_a_copy) of the files, when it
+    /// could not be removed.
+    pub copy_left: Option<PathBuf>,
 }
 
 impl fmt::Debug for Evaluation {
@@ -86,7 +104,7 @@ impl Evaluation {
     /// [`EvaluationErrorKind`] says what is in the way. Nothing is left
     /// running then.
     pub async fn prepare(job: JobSetup, setup: EvalSetup) -> Result<Self, EvaluationError> {
-        on_heap(|| Self::preparing(job, setup, None, false)).await
+        on_heap(|| Self::preparing(job, setup, None)).await
     }
 
     /// The same beside an engine the program has already, on that engine's
@@ -101,16 +119,64 @@ impl Evaluation {
         setup: EvalSetup,
         engine: &ActonAI,
     ) -> Result<Self, EvaluationError> {
-        on_heap(|| Self::preparing(job, setup, Some(engine), false)).await
+        on_heap(|| Self::preparing(job, setup, Some(engine))).await
     }
 
-    /// With `alone_on_a_machine`, a model on this machine or this network
-    /// has one trial at a time, whatever `setup` says.
-    pub(super) async fn preparing(
+    async fn preparing(
         job: JobSetup,
         setup: EvalSetup,
         beside: Option<&ActonAI>,
-        alone_on_a_machine: bool,
+    ) -> Result<Self, EvaluationError> {
+        // Before anything is made for it.
+        setup.check()?;
+        if !setup.in_a_copy {
+            let changes = job.may_change_files().await?;
+            let mut evaluation = on_heap(|| Self::starting(job, setup, beside, None)).await?;
+            if changes {
+                evaluation.about_files.push(EvalNotice::WorksInPlace);
+            }
+            return Ok(evaluation);
+        }
+        let workspace = copies::to_copy(&job).await.map_err(|why| match why {
+            NotCopied::Job(error) => EvaluationErrorKind::Job(error),
+            NotCopied::NotInGit(workspace) => EvaluationErrorKind::NotInGit { workspace },
+            NotCopied::LeftOutByGit(workspace) => EvaluationErrorKind::LeftOutByGit { workspace },
+        })?;
+        let Some(workspace) = workspace else {
+            return on_heap(|| Self::starting(job, setup, beside, None)).await;
+        };
+        let no_copy = |why: String| EvaluationErrorKind::NoCopy { why };
+        let copies = Copies::of(&workspace).await.map_err(no_copy)?;
+        let (servers, folders) = job.reaches_besides();
+        let snapshot = Some(copies.snapshot());
+        match on_heap(|| Self::starting(job, setup, beside, snapshot)).await {
+            Ok(mut evaluation) => {
+                let room = copies.room();
+                evaluation.copies = Some(copies);
+                evaluation.about_files.push(EvalNotice::WorksInCopies {
+                    each: room.files,
+                    shared: room.history,
+                });
+                if !(servers.is_empty() && folders.is_empty()) {
+                    let not_copied = EvalNotice::NotCopied { servers, folders };
+                    evaluation.about_files.push(not_copied);
+                }
+                Ok(evaluation)
+            }
+            Err(error) => Err(EvaluationError {
+                copy_left: copies.remove().await.map(PathBuf::into_boxed_path),
+                ..error
+            }),
+        }
+    }
+
+    /// Starts `job`, in `snapshot` when each trial is to have a copy of
+    /// that.
+    pub(super) async fn starting(
+        job: JobSetup,
+        setup: EvalSetup,
+        beside: Option<&ActonAI>,
+        snapshot: Option<&Arc<Snapshot>>,
     ) -> Result<Self, EvaluationError> {
         setup.check()?;
         let place = match setup.out.clone() {
@@ -127,10 +193,21 @@ impl Evaluation {
             }
         };
         let job = job.at_once(setup.at_once).made_by("eval");
+        let job = match snapshot {
+            Some(snapshot) => job.working_in(snapshot.workspace()),
+            None => job,
+        };
         let job = match beside {
             Some(engine) => Job::start_beside(job, engine).await?,
             None => Job::start(job).await?,
         };
+        if let Some(snapshot) = snapshot {
+            if let Err(error) = snapshot.close(job.engine()).await {
+                let _usage = job.shutdown(LONGEST_GOODBYE).await;
+                let why = error.to_string();
+                return Err(EvaluationErrorKind::NoCopy { why }.into());
+            }
+        }
         let cases = &setup.dataset.dataset.cases;
         let unusable = cases
             .iter()
@@ -145,7 +222,7 @@ impl Evaluation {
             return Err(kind.into());
         }
 
-        let alone = alone_on_a_machine
+        let alone = setup.alone_on_a_machine
             && job
                 .engine()
                 .provider_info(&job.facts().provider)
@@ -155,6 +232,7 @@ impl Evaluation {
         let plan = Arc::new(Plan {
             id: EvalId::new(),
             job,
+            snapshot: snapshot.cloned(),
             bar: setup.in_force(),
             cases: setup.dataset.dataset.cases,
             dataset: setup.dataset.info,
@@ -168,7 +246,12 @@ impl Evaluation {
         let mut actor = runtime.new_actor_with_name::<Running>("evaluation".to_string());
         running::configure(&mut actor, &plan);
         let actor = actor.start().await;
-        Ok(Self { plan, actor })
+        Ok(Self {
+            plan,
+            actor,
+            copies: None,
+            about_files: Vec::new(),
+        })
     }
 
     /// Its ID, as its messages and its results name it.
@@ -183,12 +266,13 @@ impl Evaluation {
         self.plan.job.facts()
     }
 
-    /// What a person should know of the cases before the trials are paid
-    /// for.
+    /// What a person should know before the trials are paid for.
     #[must_use]
     pub fn notices(&self) -> Vec<EvalNotice> {
         let facts = self.plan.job.facts();
-        notices(&self.plan.cases, &facts.live_tools, &facts.tools)
+        let mut notices = notices(&self.plan.cases, &facts.live_tools, &facts.tools);
+        notices.extend(self.about_files.iter().cloned());
+        notices
     }
 
     /// How many trials there are to run.
@@ -237,14 +321,13 @@ impl Evaluation {
         }
     }
 
-    /// Stops the trials that run, waits for whoever listens to be told, and
-    /// stops the job. Returns what the job used.
+    /// Stops the trials that run, waits for whoever listens to be told,
+    /// stops the job and removes the copies of the files, when there are any.
     ///
-    /// It takes about `limit` at the most.
-    /// [`FinalUsage::settled`] says whether everything was over by then. For
-    /// an evaluation [beside](Self::prepare_beside) an engine the usage is
-    /// the engine's.
-    pub async fn shutdown(self, limit: Duration) -> FinalUsage {
+    /// It takes about `limit` at the most, and then the time it takes to
+    /// remove the copies. [`FinalUsage::settled`] says whether everything was
+    /// over by then.
+    pub async fn shutdown(self, limit: Duration) -> EvaluationUsage {
         let until = Instant::now() + limit;
         if let Err(error) = self.actor.ask_with_timeout(EndEvaluation, limit).await {
             tracing::warn!(%error, id = %self.plan.id, "not every trial was over");
@@ -257,6 +340,11 @@ impl Evaluation {
             Err(_) => tracing::debug!("an evaluation was left to its runtime to stop"),
         }
         let left = until.saturating_duration_since(Instant::now());
-        self.plan.job.stop(left).await
+        let usage = self.plan.job.stop(left).await;
+        let copy_left = match self.copies {
+            Some(copies) => copies.remove().await,
+            None => None,
+        };
+        EvaluationUsage { usage, copy_left }
     }
 }

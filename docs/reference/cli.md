@@ -1254,6 +1254,36 @@ jq '.summary, .verdict' eval/results.json
 jq -r '.cases[] | select(.pass_rate < 1) | .trials[] | select(.passed | not) | .record' eval/results.json
 ```
 
+**Files.** A job that can change files works in your own files, and a later trial
+sees what earlier ones did there. The command says so before it starts. With
+`--copy` each trial gets a fresh copy of the git repository, so all of them start
+from the same files and yours stay as they are:
+
+- The copies hold the files as they are when the command starts, changes you have
+  not committed included, but none that git ignores, such as `.env` or
+  `node_modules`. What you change meanwhile, `AGENTS.md` included, does not reach
+  the trials.
+- A grader command runs in the copy of the trial it judges. Then the copy is
+  removed, with what the job did there.
+- The trials have files of their own, but share the files git keeps its history
+  in (`.git/objects`), which git itself never changes once they are written. A
+  command that makes one of them writable and writes to it changes it for the
+  other trials of this evaluation too. Your own repository shares nothing with
+  the copies.
+- As many copies are there at once as trials run. The command says how large one
+  is when that is 100 MB or more. They are in your folder for temporary files,
+  and only you can open them. A sandboxed command may use that folder too, so one
+  that goes looking there can reach the copies of other trials that run at that
+  moment. If the command is killed, the next `eval` that makes copies removes what
+  is left.
+- Each trial starts the job's MCP servers anew. An MCP server, and a command in a
+  folder outside the project, can still change things that a later trial finds:
+  the command names them before it starts.
+- With `[audit]` on, each trial keeps a trail of its own beside the file you
+  named, because a trail has one writer.
+- Outside a repository such a job is refused. A job that only reads works in
+  place.
+
 An answer that reached its token limit is checked like any other. The report
 counts such trials, and `results.json` marks each with `cut_off`: raise
 `max_tokens` before you judge the job by them.
@@ -1329,7 +1359,7 @@ models need at least 6 cases before any difference can be shown, three need 7,
 and the command tells you before it starts when there are too few. A trial that
 failed at the provider, or that the grader could not judge, never shows that a
 model is worse. Below come the first five cases that each model failed, with a
-reason. On a narrow terminal the figures of a long name go on a line under it.
+reason, and apart from them those that could not be judged. On a narrow terminal the figures of a long name go on a line under it.
 
 **What runs at the same time.** Models on one machine, models of one provider
 entry and models under one spending cap run one after another. The others run side
@@ -1337,13 +1367,12 @@ by side, and `--concurrency` counts for each. A model on your machine or your
 network gets one trial at a time. The command says before it starts which models
 wait and why.
 
-**Files.** When the job can change files, each model works in its own copy of
-the git repository, so that none finds the work of another. All trials of a model
-share that copy: a later one sees what earlier ones did to the files. Files that
-git ignores are not in it. Outside a repository the command refuses such a job. A
-grader command runs in the copy of the model it judges, and
-`ACTON_EVAL_WORKSPACE` names the copied workspace. Don't give the grader a full
-path to the original files: they are the same for every model.
+**Files.** When the job can change files, each trial works in a fresh copy of the
+git repository, as with `--copy`, and all trials of all models start from the same
+files. Outside a repository the command refuses such a job. A grader command runs
+in the copy of the trial it judges, and `ACTON_EVAL_WORKSPACE` names the copied
+workspace. Don't give the grader a full path to the original files: they are the
+same for every trial.
 
 **What is kept.** With `--out` each model has a folder of its own with the
 `results.json` and records of a single evaluation, so any of them serves as a

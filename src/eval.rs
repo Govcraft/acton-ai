@@ -50,6 +50,7 @@
 
 mod chance;
 mod compare;
+mod copies;
 mod dataset;
 mod error;
 mod evaluation;
@@ -70,7 +71,7 @@ mod written;
 pub use compare::{Baseline, BaselineCase, CaseChange, Comparison};
 pub use dataset::DatasetFile;
 pub use error::{EvalError, EvalErrorKind, EvalFile};
-pub use evaluation::Evaluation;
+pub use evaluation::{Evaluation, EvaluationUsage};
 pub use failure::TrialFailure;
 pub use grader::{Graded, Grader, GraderFailure, Judgement, COULD_NOT_JUDGE, USUAL_LIMIT};
 pub use lineup::{

@@ -498,9 +498,9 @@ fn between(one: &[CaseResult], other: &[CaseResult]) -> (f64, f64) {
 pub struct LineupError {
     /// What is in the way.
     pub kind: LineupErrorKind,
-    /// The folders with copies of the files that could not be removed after
-    /// it.
-    pub copies_left: Vec<PathBuf>,
+    /// The folder with copies of the files, when it could not be removed
+    /// after it.
+    pub copies_left: Option<PathBuf>,
 }
 
 /// What is in the way of a line-up.
@@ -541,8 +541,8 @@ pub enum LineupErrorKind {
         why: Box<EvaluationError>,
     },
     /// The job can change files and its workspace is in no git repository,
-    /// so there is no copy of it for each candidate. In one folder a
-    /// candidate would find the work of the one before it already done.
+    /// so there is no copy of it for each trial. In one folder a trial
+    /// would find the work of the one before it already done.
     NotInGit {
         /// The workspace.
         workspace: PathBuf,
@@ -593,7 +593,7 @@ impl From<LineupErrorKind> for LineupError {
     fn from(kind: LineupErrorKind) -> Self {
         Self {
             kind,
-            copies_left: Vec::new(),
+            copies_left: None,
         }
     }
 }
@@ -601,10 +601,10 @@ impl From<LineupErrorKind> for LineupError {
 impl fmt::Display for LineupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.kind.fmt(f)?;
-        for folder in &self.copies_left {
+        if let Some(folder) = &self.copies_left {
             write!(
                 f,
-                "; the copy of the files in '{}' could not be removed",
+                "; the copies of the files in '{}' could not be removed",
                 folder.display()
             )?;
         }
@@ -639,13 +639,13 @@ impl fmt::Display for LineupErrorKind {
             Self::Candidate { name, why } => write!(f, "'{name}' can't run: {why}"),
             Self::NotInGit { workspace } => write!(
                 f,
-                "the job can change files, so each model needs a copy of them, and '{}' is \
+                "the job can change files, so each trial needs a copy of them, and '{}' is \
                  not in a git repository; run it in one, or give the job only tools that read",
                 workspace.display()
             ),
             Self::LeftOutByGit { workspace } => write!(
                 f,
-                "the job can change files, so each model needs a copy of them, and git \
+                "the job can change files, so each trial needs a copy of them, and git \
                  ignores '{}' or has no file in it; add a file there that git does not ignore, or \
                  give the job only tools that read",
                 workspace.display()

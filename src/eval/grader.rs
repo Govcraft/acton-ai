@@ -78,8 +78,9 @@ pub struct Graded {
     pub record: Option<Arc<RunRecord>>,
     /// The file the record is in, when one is kept.
     pub record_file: Option<PathBuf>,
-    /// The folder the run's tools worked in. In a [`Lineup`](super::Lineup)
-    /// of a job that changes files it is the candidate's own copy.
+    /// The folder the run's tools worked in. For a job that changes files it
+    /// is the [copy](super::EvalSetup::in_a_copy) of this trial, in a
+    /// [`Lineup`](super::Lineup) always. It is removed once this is judged.
     pub workspace: Option<PathBuf>,
 }
 

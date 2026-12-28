@@ -140,6 +140,20 @@ async fn the_table_keeps_the_order_and_a_sentence_says_which_is_better() {
 }
 
 #[tokio::test]
+async fn a_case_without_a_judged_answer_is_not_called_failed() {
+    let good = answering("yes").await;
+    let rounds = vec![Round::text("no"), Round::refused(400, "not today")];
+    let bad = MockServer::start_looping(rounds).await;
+    let dir = project(&good, &bad, 2, "");
+    let ran = eval(dir.path(), &["--model", "good", "--model", "bad"]).await;
+    let failed = "'bad' failed 1 of 2 cases:\n  case-1  0/1  ";
+    assert!(ran.stdout.contains(failed), "{}{}", ran.stdout, ran.stderr);
+    let open = "1 case of 'bad' could not be judged:\n  case-2  0/1  ";
+    assert!(ran.stdout.contains(open), "{}", ran.stdout);
+    assert!(ran.stdout.contains("HTTP 400"), "{}", ran.stdout);
+}
+
+#[tokio::test]
 async fn a_bar_makes_it_a_gate() {
     let (good, bad) = (answering("yes").await, answering("no").await);
     let dir = project(&good, &bad, 2, "");

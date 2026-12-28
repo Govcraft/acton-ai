@@ -3,7 +3,7 @@
 //! Under test here: what [`Lineup`] promises. Candidates that share a
 //! machine or a cap run in turn and others side by side, an actor hears each
 //! candidate and one end, a cap ends only those it covers, a job that can
-//! change files gives each candidate its own copy of them, no copy is left
+//! change files gives each trial its own copy of them, no copy is left
 //! behind, and what cannot work is said before any model is asked.
 //!
 //! Nothing sleeps. A test that waits for good fails by the runner's time
@@ -28,7 +28,7 @@ use acton_ai::job::JobSetup;
 use acton_ai::llm::SamplingParams;
 use acton_ai::prelude::*;
 use mock_llm::{MockServer, Round};
-use serde_json::{json, Value};
+use serde_json::json;
 use tokio::sync::{mpsc, Barrier};
 
 const LIMIT: Duration = Duration::from_secs(20);
@@ -125,7 +125,7 @@ async fn end(lineup: Lineup) {
     let used = lineup.shutdown(LIMIT).await;
     assert!(used.usage.settled, "everything was over");
     used.usage.stopped.expect("it stops");
-    assert_eq!(used.copies_left, Vec::<PathBuf>::new());
+    assert_eq!(used.copies_left, None);
 }
 
 fn names(results: &LineupResults) -> (Vec<&str>, Vec<&str>) {
@@ -618,49 +618,6 @@ async fn a_cap_ends_the_models_it_covers_and_the_others_finish() {
     assert_eq!(requests, 3);
 }
 
-/// What the model writes over a file that is committed.
-fn note_tool() -> Value {
-    json!({ "path": "notes.txt", "content": "a model was here\n" })
-}
-
-#[tokio::test]
-async fn each_model_works_in_its_own_copy_and_no_copy_is_left() {
-    let round = || {
-        vec![
-            Round::tool_call("call_1", "write_file", note_tool()),
-            Round::text("yes"),
-        ]
-    };
-    let (one, other) = (
-        MockServer::start_looping(round()).await,
-        MockServer::start_looping(round()).await,
-    );
-    let place = Place::new(&[&one, &other], "tools = [\"read_file\", \"write_file\"]\n");
-    place.committed();
-    let lineup = Lineup::prepare(place.job(), setup(place.eval(1), &["a", "b"]))
-        .await
-        .expect("it is ready");
-    assert!(lineup.notices().contains(&LineupNotice::WorkInCopies));
-    let folders: Vec<PathBuf> = lineup
-        .candidates()
-        .into_iter()
-        .map(|candidate| candidate.job.workspace)
-        .collect();
-    assert_ne!(folders[0], folders[1]);
-    let note = |folder: &Path| std::fs::read_to_string(folder.join("notes.txt")).expect("read");
-    assert_eq!(note(&folders[0]), "as it was\n");
-
-    let over = lineup.run().await.expect("it runs");
-
-    assert_eq!(over.results.finished.len(), 2);
-    for folder in &folders {
-        assert_eq!(note(folder), "a model was here\n");
-    }
-    assert_eq!(note(&place.work()), "as it was\n");
-    end(lineup).await;
-    assert!(folders.iter().all(|folder| !folder.exists()));
-}
-
 /// The command that judges looks at the files, so it has to be shown those
 /// of the model it judges.
 #[cfg(unix)]
@@ -707,7 +664,7 @@ async fn what_cannot_work_is_said_before_any_model_is_asked() {
     let refused = async |place: &Place, setup: LineupSetup| {
         let error = Lineup::prepare(place.job(), setup).await;
         let error = error.expect_err("it can't run");
-        assert_eq!(error.copies_left, Vec::<PathBuf>::new());
+        assert_eq!(error.copies_left, None);
         error
     };
     let plain = Place::new(&servers, "");

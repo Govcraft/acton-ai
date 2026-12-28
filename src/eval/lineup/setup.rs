@@ -120,12 +120,20 @@ pub enum LineupNotice {
         /// Their names.
         candidates: Vec<String>,
     },
-    /// The job can change files, so each candidate works in a copy of the
-    /// repository. Files that git ignores are not in it, such as `.env` and
-    /// what a build made.
-    WorkInCopies,
+    /// The job can change files, so each trial works in a copy of the
+    /// repository, and all of them start from the same files. Files that git
+    /// ignores are not in it, such as `.env` and what a build made.
+    WorkInCopies {
+        /// How many bytes the copy of one trial takes. As many copies are
+        /// there at once as trials run, and one more that they are made
+        /// from.
+        each: u64,
+        /// How many bytes git's history takes, which is there once for all
+        /// of them.
+        shared: u64,
+    },
     /// The job can change files, and what it reaches here is not copied:
-    /// one candidate can find what another did.
+    /// one trial can find what another did.
     NotCopied {
         /// The job's MCP servers.
         servers: Vec<String>,
