@@ -190,12 +190,15 @@ enum Paid {
 /// What these requests cost together. There is no figure when the cost of
 /// any of them is not known.
 ///
-/// A request that failed and reported no usage is passed over:
-/// nothing is known of what it cost, if it cost anything.
+/// A request that failed and reported no usage is passed over: nothing is
+/// known of what it cost, if it cost anything. One that failed only for a
+/// call that did not parse was answered, so it is not.
 fn cost_of(requests: &[&RoundRecord], paid: impl Fn(&str) -> Paid) -> Cost {
     let counted: Vec<_> = requests
         .iter()
-        .filter(|request| request.error.is_none() || !request.usage.is_empty())
+        .filter(|request| {
+            request.error.is_none() || request.broken_call.is_some() || !request.usage.is_empty()
+        })
         .collect();
     let any = |how| counted.iter().any(|request| paid(&request.provider) == how);
     if any(Paid::Unpriced) {

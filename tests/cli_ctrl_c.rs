@@ -129,6 +129,22 @@ async fn a_run_that_is_stopped_finishes_its_record_with_the_text_so_far() {
     assert!(stderr.contains("record.json"), "{stderr}");
 }
 
+/// The code in the error is the one the program exits with.
+#[tokio::test]
+async fn the_json_error_of_a_stopped_run_names_the_signals_exit_code() {
+    let server = MockServer::start(vec![slow_answer()]).await;
+    let dir = project(&server);
+    let run = given(dir.path(), &["run-job", "work", "--json"], "Go.");
+    until("the model is asked", || server.request_count() == 1).await;
+
+    ctrl_c(&run);
+    let output = over(run).await;
+
+    let error: Value = serde_json::from_slice(&output.stdout).expect("one JSON object");
+    assert_eq!(error["error"]["exit_code"], 130, "{error}");
+    assert_eq!(error["error"]["kind"], "interrupted", "{error}");
+}
+
 #[tokio::test]
 async fn a_run_that_waits_for_its_input_can_be_stopped() {
     let server = MockServer::start(vec![]).await;

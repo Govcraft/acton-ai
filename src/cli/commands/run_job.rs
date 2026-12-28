@@ -9,8 +9,8 @@ use crate::cli::chat_session;
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
 use crate::cli::run_record::RecordTo;
-use crate::cli::{stopping, ConfigSource};
-use crate::error::ActonAIError;
+use crate::cli::stopping::{self, RunsEnded};
+use crate::cli::ConfigSource;
 use crate::facade::ActonAI;
 use crate::job::once::Answer;
 use crate::job::{Job, JobAnswer, JobEnding, JobFiles, JobFinished, JobInput};
@@ -18,7 +18,6 @@ use crate::memory::persistence::{self, PersistenceConfig};
 use crate::messages::Content;
 use crate::stream::CollectedResponse;
 use crate::types::TurnId;
-use acton_reactive::prelude::runtime::sync::CancellationToken;
 use serde::Serialize;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
@@ -140,7 +139,7 @@ pub async fn execute<'a>(
 ) -> Result<(), CliError> {
     // Read before anything is launched: a mistyped path should cost nothing.
     let images = super::attached(&args.images)?;
-    let ended = stopping::runs_are_ended();
+    let ended = stopping::runs_end();
 
     let flags = JobFlags {
         name: &args.name,
@@ -157,9 +156,9 @@ pub async fn execute<'a>(
     };
     let starting = job::start(&flags, config_path.into(), trust);
     // Nothing has been asked of a model yet, so there is nothing to keep.
-    let started = stopping::unless(&ended, starting)
+    let started = stopping::unless(&ended.token, starting)
         .await
-        .ok_or_else(ActonAIError::turn_cancelled)??;
+        .ok_or_else(|| ended.error())??;
     let result = run(args, images, output, &started, &ended).await;
     // A failed run still needs to drain the runtime. Its own failure is the
     // one to report if the shutdown fails as well.
@@ -172,16 +171,16 @@ async fn run(
     images: Vec<crate::messages::Image>,
     output: &OutputWriter,
     started: &job::Started,
-    ended: &CancellationToken,
+    ended: &RunsEnded,
 ) -> Result<(), CliError> {
     let job = &started.job;
     let id = TurnId::new();
     // On a thread of its own: whoever writes to the pipe may take their
     // time, and Ctrl+C has to be heard meanwhile.
     let reading = tokio::task::spawn_blocking(piped);
-    let piped = stopping::unless(ended, reading)
+    let piped = stopping::unless(&ended.token, reading)
         .await
-        .ok_or_else(ActonAIError::turn_cancelled)?
+        .ok_or_else(|| ended.error())?
         .map_err(io::Error::from)??;
     let mut input = piped
         .map_or_else(JobInput::new, JobInput::text)
@@ -209,7 +208,7 @@ async fn run(
         &args.name,
         &id,
     );
-    let ran = job.run_until(to.laid_on(input), ended).await?;
+    let ran = job.run_until(to.laid_on(input), &ended.token).await?;
 
     let JobFinished {
         ending,
@@ -224,9 +223,7 @@ async fn run(
     let answered = match (ending, response) {
         (JobEnding::Answered(answer), Some(response)) => Ok((answer, response)),
         (JobEnding::Failed(error), _) => Err(error.into()),
-        (JobEnding::Stopped | JobEnding::Answered(_), _) => {
-            Err(CliError::from(ActonAIError::turn_cancelled()))
-        }
+        (JobEnding::Stopped | JobEnding::Answered(_), _) => Err(ended.error()),
     };
     let (answer, response) = match answered {
         Ok(answered) => answered,

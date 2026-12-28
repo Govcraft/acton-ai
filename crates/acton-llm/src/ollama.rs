@@ -36,7 +36,7 @@ use crate::client::{
 };
 use crate::config::{ProviderConfig, ReasoningEffort, ResponseFormat};
 use crate::content::ImageSource;
-use crate::error::LLMError;
+use crate::error::{BrokenCall, LLMError};
 use crate::limits::{self, ModelLimits};
 use crate::messages::{Message, MessageRole, StopReason, ToolCall, ToolChoice, Usage};
 use crate::models::{not_listed, read_models, ListedModel, LIST_TIMEOUT};
@@ -155,10 +155,16 @@ impl ChatChunk {
         if called_a_tool {
             return StopReason::ToolUse;
         }
-        match self.done_reason.as_deref() {
-            Some("length") => StopReason::MaxTokens,
-            _ => StopReason::EndTurn,
+        if self.reached_limit() {
+            StopReason::MaxTokens
+        } else {
+            StopReason::EndTurn
         }
+    }
+
+    /// Whether the reply's token limit ended it.
+    fn reached_limit(&self) -> bool {
+        self.done_reason.as_deref() == Some("length")
     }
 }
 
@@ -170,16 +176,14 @@ impl WireToolCall {
     /// as a string of JSON is read too. The server names each call; one that
     /// does not gets a name here, since a result is matched to its call by
     /// it.
-    fn into_tool_call(self) -> Result<ToolCall, LLMError> {
+    fn into_tool_call(self) -> Result<ToolCall, BrokenCall> {
         let name = self.function.name;
         let arguments = match self.function.arguments {
             Value::Null => Value::Object(Map::new()),
             Value::String(raw) if raw.trim().is_empty() => Value::Object(Map::new()),
-            Value::String(raw) => serde_json::from_str(&raw).map_err(|e| {
-                LLMError::parse_error(format!(
-                    "tool call `{name}` supplied unparseable arguments: {e}"
-                ))
-            })?,
+            Value::String(raw) => {
+                serde_json::from_str(&raw).map_err(|why| BrokenCall::new(&name, &raw, why))?
+            }
             arguments => arguments,
         };
         let id = self
@@ -968,7 +972,8 @@ impl LLMClient for OllamaClient {
             .unwrap_or_default()
             .into_iter()
             .map(WireToolCall::into_tool_call)
-            .collect::<Result<Vec<_>, LLMError>>()?;
+            .collect::<Result<Vec<_>, BrokenCall>>()
+            .map_err(|broken| broken.error(chunk.reached_limit(), chunk.usage()))?;
 
         Ok(LLMClientResponse {
             reasoning_state: None,
@@ -993,6 +998,8 @@ impl LLMClient for OllamaClient {
         struct StreamState<S> {
             lines: S,
             pending: VecDeque<Result<LLMStreamEvent, LLMError>>,
+            /// A call that did not parse. The reply ends with it.
+            broken: Option<BrokenCall>,
             called_a_tool: bool,
             finished: bool,
         }
@@ -1001,6 +1008,7 @@ impl LLMClient for OllamaClient {
             StreamState {
                 lines: crate::sse::lines(response.bytes_stream()),
                 pending: VecDeque::new(),
+                broken: None,
                 called_a_tool: false,
                 finished: false,
             },
@@ -1048,18 +1056,29 @@ impl LLMClient for OllamaClient {
                             state.pending.push_back(Ok(LLMStreamEvent::Token { text }));
                         }
                         for call in message.tool_calls.unwrap_or_default() {
-                            state.pending.push_back(
-                                call.into_tool_call()
-                                    .map(|tool_call| LLMStreamEvent::ToolCall { tool_call }),
-                            );
+                            match call.into_tool_call() {
+                                Ok(tool_call) => state
+                                    .pending
+                                    .push_back(Ok(LLMStreamEvent::ToolCall { tool_call })),
+                                // Held until the last object says what the
+                                // reply used.
+                                Err(broken) => {
+                                    state.broken.get_or_insert(broken);
+                                }
+                            }
                             state.called_a_tool = true;
                         }
                         if chunk.done {
                             state.finished = true;
-                            state.pending.push_back(Ok(LLMStreamEvent::End {
-                                stop_reason: chunk.stop_reason(state.called_a_tool),
-                                usage: chunk.usage(),
-                            }));
+                            state.pending.push_back(match state.broken.take() {
+                                Some(broken) => {
+                                    Err(broken.error(chunk.reached_limit(), chunk.usage()))
+                                }
+                                None => Ok(LLMStreamEvent::End {
+                                    stop_reason: chunk.stop_reason(state.called_a_tool),
+                                    usage: chunk.usage(),
+                                }),
+                            });
                         }
                     }
                 }
@@ -1468,7 +1487,8 @@ mod tests {
         )
         .unwrap()
         .into_tool_call()
-        .unwrap_err();
+        .unwrap_err()
+        .error(false, Usage::default());
         assert!(
             error.to_string().contains("unparseable arguments"),
             "{error}"

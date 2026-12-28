@@ -55,6 +55,7 @@ pub mod exit_code {
 /// because of the agent from one that failed because of what it ran on. The
 /// class decides the exit code and is named in the `--json` error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FailureClass {
     /// Not one of the others.
     Runtime,
@@ -75,6 +76,9 @@ pub enum FailureClass {
     NoProgress,
     /// A person has to sign in with ChatGPT first.
     SignInRequired,
+    /// A signal, such as Ctrl+C, ended the run. It holds the exit code: 128
+    /// and the signal's number.
+    Interrupted(i32),
 }
 
 impl FailureClass {
@@ -91,6 +95,7 @@ impl FailureClass {
             Self::EvalFailed => exit_code::EVAL_FAILED,
             Self::NoProgress => exit_code::NO_PROGRESS,
             Self::SignInRequired => exit_code::SIGN_IN_REQUIRED,
+            Self::Interrupted(code) => code,
         }
     }
 
@@ -107,6 +112,7 @@ impl FailureClass {
             Self::EvalFailed => "eval_failed",
             Self::NoProgress => "no_progress",
             Self::SignInRequired => "sign_in_required",
+            Self::Interrupted(_) => "interrupted",
         }
     }
 }
@@ -159,6 +165,11 @@ pub enum CliErrorKind {
     SignInRequired {
         /// What is in the way, as a sentence.
         reason: String,
+    },
+    /// A signal ended the run before it was done.
+    Interrupted {
+        /// The exit code: 128 and the signal's number.
+        code: i32,
     },
     /// I/O error (stdin read failure, etc.).
     Io(std::io::Error),
@@ -242,6 +253,7 @@ impl CliError {
                 FailureClass::Provider
             }
             CliErrorKind::SignInRequired { .. } => FailureClass::SignInRequired,
+            CliErrorKind::Interrupted { code } => FailureClass::Interrupted(*code),
             CliErrorKind::Framework(error) => match &error.kind {
                 Kind::Configuration { .. } => FailureClass::Configuration,
                 Kind::SignInRequired { .. } => FailureClass::SignInRequired,
@@ -521,6 +533,9 @@ impl fmt::Display for CliError {
                 write!(f, "provider unavailable: {reason}")
             }
             CliErrorKind::SignInRequired { reason } => write!(f, "{reason}"),
+            CliErrorKind::Interrupted { .. } => {
+                write!(f, "{}", ActonAIError::turn_cancelled())
+            }
             CliErrorKind::Io(err) => write!(f, "I/O error: {err}"),
             CliErrorKind::Persistence(msg) => write!(f, "persistence error: {msg}"),
             CliErrorKind::Framework(err) => write!(f, "{err}"),

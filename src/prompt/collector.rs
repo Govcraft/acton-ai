@@ -187,6 +187,7 @@ pub(crate) async fn start_stream_collector(runtime: &mut ActorRuntime) -> ActorH
                 user_after_tools_refused: end.user_after_tools_refused,
                 request_refused: end.request_refused,
                 reasoning_state: end.reasoning_state.clone(),
+                broken_call: end.broken_call.clone(),
             })));
         }
     });
@@ -413,6 +414,7 @@ mod tests {
                 user_after_tools_refused: false,
                 request_refused: None,
                 reasoning_state: None,
+                broken_call: None,
             })
             .await;
         let Some(RoundEvent::End(result)) = events.recv().await else {

@@ -5,10 +5,13 @@
 //! would leave it running. Here the signal lets the program end the ordinary
 //! way instead, through [`stop_commands`].
 
+use super::error::{CliError, CliErrorKind};
 use super::Cli;
 #[cfg(unix)]
 use super::{output::OutputWriter, Commands};
+use crate::error::ActonAIError;
 use acton_reactive::prelude::runtime::sync::CancellationToken;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 #[cfg(unix)]
 use tokio::signal::unix::SignalKind;
@@ -99,28 +102,56 @@ fn is_interactive_chat(command: &Commands, stdin_is_tty: bool) -> bool {
 /// runs. An actor's task can wait for what it gives back, but cannot call it.
 pub(crate) fn chat_is_ended() -> impl std::future::Future<Output = ()> + Send + 'static {
     #[cfg(unix)]
-    return heard(ENDING_A_CHAT);
+    return futures::FutureExt::map(heard(ENDING_A_CHAT), drop);
     #[cfg(not(unix))]
     std::future::pending()
 }
 
-/// Is cancelled once a signal ends a command that has runs of a job, for the
-/// command to stop them and keep what they came to.
-///
-/// It listens from the call on. Call it where Tokio runs.
-pub(crate) fn runs_are_ended() -> CancellationToken {
-    let ended = CancellationToken::new();
+/// A signal that ends a command that has runs of a job, for the command to
+/// stop them and keep what they came to.
+pub(crate) struct RunsEnded {
+    /// Is cancelled once the signal is there.
+    pub(crate) token: CancellationToken,
+    /// The exit code the signal gives, known before the token is cancelled.
+    code: Arc<OnceLock<i32>>,
+}
+
+impl RunsEnded {
+    /// The error of a run that was stopped: the signal's, when one did it.
+    pub(crate) fn error(&self) -> CliError {
+        self.code.get().map_or_else(
+            || ActonAIError::turn_cancelled().into(),
+            |code| CliError {
+                kind: CliErrorKind::Interrupted { code: *code },
+            },
+        )
+    }
+}
+
+/// Listens from the call on for a signal that ends the runs of a job. Call
+/// it where Tokio runs.
+pub(crate) fn runs_end() -> RunsEnded {
+    let ended = RunsEnded {
+        token: CancellationToken::new(),
+        code: Arc::default(),
+    };
     #[cfg(unix)]
     {
-        let (signal, ended) = (heard(ENDING_A_COMMAND), ended.clone());
+        let (signal, token) = (heard(ENDING_A_COMMAND), ended.token.clone());
+        let code = ended.code.clone();
         // Until the program ends: the command looks at the token between
         // its steps, and nothing would ask the signal itself then.
         tokio::spawn(async move {
-            signal.await;
-            ended.cancel();
+            let _ = code.set(128 + signal.await.as_raw_value());
+            token.cancel();
         });
     }
     ended
+}
+
+/// Is cancelled once a signal ends the runs, as [`runs_end`] says it.
+pub(crate) fn runs_are_ended() -> CancellationToken {
+    runs_end().token
 }
 
 /// What `work` comes to, or `None` when `ended` was cancelled first. The
@@ -136,19 +167,19 @@ pub(crate) async fn unless<T>(
     }
 }
 
-/// Comes back once one of `signals` arrives, listening from the call on.
+/// The first of `signals` that arrives, listening from the call on.
 #[cfg(unix)]
-fn heard(signals: &[SignalKind]) -> impl std::future::Future<Output = ()> + Send + 'static {
+fn heard(signals: &[SignalKind]) -> impl std::future::Future<Output = SignalKind> + Send + 'static {
     let mut heard: futures::stream::FuturesUnordered<_> = signals
         .iter()
         .filter(|signal| !ignored::at_start(**signal))
-        .filter_map(|signal| tokio::signal::unix::signal(*signal).ok())
-        .map(|mut signals| async move { signals.recv().await })
+        .filter_map(|signal| Some((*signal, tokio::signal::unix::signal(*signal).ok()?)))
+        .map(|(kind, mut signals)| async move { signals.recv().await.map(|()| kind) })
         .collect();
     async move {
         while let Some(heard) = futures::StreamExt::next(&mut heard).await {
-            if heard.is_some() {
-                return;
+            if let Some(kind) = heard {
+                return kind;
             }
         }
         std::future::pending().await

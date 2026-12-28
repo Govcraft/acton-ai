@@ -1279,7 +1279,11 @@ fn convert_anthropic_stream(
             // when an event happens to carry nothing worth emitting.
             let event = match result {
                 Some(result) => convert_one_event(state, result),
-                None => state.broken.take().map(|broken| Err(broken.error(false))),
+                // What was reported so far is not all of it.
+                None => state
+                    .broken
+                    .take()
+                    .map(|broken| Err(broken.error(false, Usage::default()))),
             };
             let thought = match &event {
                 // Nothing of a discarded reply is kept.
@@ -1469,7 +1473,7 @@ fn convert_one_event(
                     Err(why) => {
                         state
                             .broken
-                            .get_or_insert_with(|| BrokenCall::new(&block.name, why));
+                            .get_or_insert_with(|| BrokenCall::new(&block.name, &block.json, why));
                         return None;
                     }
                 }
@@ -1488,7 +1492,7 @@ fn convert_one_event(
             let stop_reason = parse_stop_reason(&stop_reason?);
             if let Some(broken) = state.broken.take() {
                 let reached_limit = stop_reason == StopReason::MaxTokens;
-                return Some(Err(broken.error(reached_limit)));
+                return Some(Err(broken.error(reached_limit, total)));
             }
             Some(Ok(LLMStreamEvent::End {
                 stop_reason,
@@ -1496,7 +1500,7 @@ fn convert_one_event(
             }))
         }
         StreamEvent::MessageStop => Some(match state.broken.take() {
-            Some(broken) => Err(broken.error(false)),
+            Some(broken) => Err(broken.error(false, state.usage)),
             None => Ok(LLMStreamEvent::End {
                 stop_reason: StopReason::EndTurn,
                 usage: state.usage,
@@ -2205,7 +2209,7 @@ mod tests {
 
     /// The one error that a call with half its arguments comes to, when the
     /// message goes on with `rest`.
-    fn error_of_half_a_call(rest: &[&str]) -> String {
+    fn error_of_half_a_call(rest: &[&str]) -> (String, Usage) {
         let half = [
             r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"bash","input":{}}}"#,
             r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ec"}}"#,
@@ -2215,7 +2219,11 @@ mod tests {
         let [Err(error)] = &read[..] else {
             panic!("one error and nothing else: {read:?}");
         };
-        error.to_string()
+        let LLMErrorKind::BrokenToolCall { call, usage, .. } = &error.kind else {
+            panic!("{error:?}");
+        };
+        assert_eq!(call.arguments, r#"{"command":"ec"#);
+        (error.to_string(), *usage)
     }
 
     #[test]
@@ -2226,12 +2234,13 @@ mod tests {
             )
         };
 
-        let error = error_of_half_a_call(&[&end("max_tokens")]);
+        let (error, usage) = error_of_half_a_call(&[&end("max_tokens")]);
+        assert_eq!(usage.output_tokens, 8);
         assert!(crate::names_the_token_limit(&error), "{error}");
         assert!(crate::describes_model_tool_fault(&error), "{error}");
 
         for rest in [&[end("tool_use").as_str()][..], &[]] {
-            let error = error_of_half_a_call(rest);
+            let (error, _) = error_of_half_a_call(rest);
             assert!(!crate::names_the_token_limit(&error), "{error}");
             assert!(crate::describes_model_tool_fault(&error), "{error}");
         }

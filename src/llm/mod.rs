@@ -11,11 +11,12 @@ mod provider;
 mod streaming;
 
 pub use acton_llm::{
-    async_trait, AnthropicClient, CircuitBreakerConfig, ClientRequest, ExtraBody, JsonSchemaFormat,
-    LLMClient, LLMClientResponse, LLMError, LLMErrorKind, LLMEventStream, LLMStreamEvent,
-    ListedModel, ModelLimits, OllamaClient, OpenAIClient, OpenAiApi, ProviderConfig, ProviderType,
-    RateLimitConfig, ReasoningEffort, ReasoningField, ResponseFormat, RetryConfig, SamplingParams,
-    ThinkingDefault, Unset, WindowSettlement, DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
+    async_trait, AnthropicClient, BrokenToolCall, CircuitBreakerConfig, ClientRequest, ExtraBody,
+    JsonSchemaFormat, LLMClient, LLMClientResponse, LLMError, LLMErrorKind, LLMEventStream,
+    LLMStreamEvent, ListedModel, ModelLimits, OllamaClient, OpenAIClient, OpenAiApi,
+    ProviderConfig, ProviderType, RateLimitConfig, ReasoningEffort, ReasoningField, ResponseFormat,
+    RetryConfig, SamplingParams, ThinkingDefault, Unset, WindowSettlement, DEFAULT_COOLDOWN,
+    DEFAULT_FAILURE_THRESHOLD,
 };
 pub(crate) use acton_llm::{describes_model_tool_fault, names_the_token_limit, sanitize};
 pub(crate) use describe::{AskThinking, TakeSampling, ThinkingLearned};

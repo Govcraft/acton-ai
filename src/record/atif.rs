@@ -326,6 +326,9 @@ impl RunRecord {
         if let Some(error) = &round.error {
             fields.push(("error", json!(error)));
         }
+        if let Some(call) = &round.broken_call {
+            fields.push(("broken_call", json!(call)));
+        }
 
         Step {
             step_id: 0,
@@ -549,6 +552,7 @@ mod tests {
             context: None,
             text: text.to_string(),
             tool_calls: Vec::new(),
+            broken_call: None,
             stop_reason: Some(StopReason::EndTurn),
             usage: Usage {
                 input_tokens: 100,

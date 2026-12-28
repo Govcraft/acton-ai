@@ -166,7 +166,7 @@ impl Reply {
         // A response that failed has a reason of its own.
         let broken = self.broken.take().filter(|_| status != "failed");
         if let Some(broken) = broken {
-            return vec![Err(broken.error(reached_limit))];
+            return vec![Err(broken.error(reached_limit, usage_of(response)))];
         }
         match status {
             "completed" => {
@@ -286,7 +286,7 @@ impl Reply {
             Ok(arguments) => arguments,
             Err(why) => {
                 self.broken
-                    .get_or_insert_with(|| BrokenCall::new(name, why));
+                    .get_or_insert_with(|| BrokenCall::new(name, raw, why));
                 return Vec::new();
             }
         };
@@ -308,7 +308,7 @@ impl Reply {
         }
         self.over = true;
         if let Some(broken) = self.broken.take() {
-            return Some(Err(broken.error(false)));
+            return Some(Err(broken.error(false, Usage::default())));
         }
         Some(Err(LLMError::stream_error(
             "the stream ended before the reply was complete",
