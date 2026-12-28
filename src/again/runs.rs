@@ -22,6 +22,7 @@ use crate::messages::Message;
 use crate::prompt::PromptBuilder;
 use crate::record::meta::{ConfigMeta, EvalRef, Input, Platform, ProviderMeta, RunMeta, Settings};
 use crate::record::writer::{Files, LiveSecrets, Recording};
+use crate::record::RoundRecord;
 use crate::types::TurnId;
 
 /// The sets, as the bench counts its cases.
@@ -213,6 +214,7 @@ impl Runs {
         run.record = written.record;
         run.usage = record.usage;
         run.cost_microusd = record.cost.as_ref().map(|cost| cost.total_microusd);
+        run.unreported = record.rounds.iter().any(RoundRecord::is_unreported);
         run.tool_calls = record
             .tool_calls
             .iter()

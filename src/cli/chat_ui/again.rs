@@ -638,6 +638,38 @@ fn both(over: &RunsFinished, checked: bool) -> Vec<Line> {
     lines
 }
 
+/// What every run took together, those that did not finish too. Nothing when
+/// none of them asked a model anything.
+fn spent(tally: &Tally) -> Vec<Line> {
+    let least = if tally.unreported > 0 {
+        "at least "
+    } else {
+        ""
+    };
+    let mut lines = Vec::new();
+    match tally.cost_microusd {
+        Some(cost) => lines.push(format!(
+            "  {least}{} · counted in what you have spent",
+            usd(cost)
+        )),
+        None if tally.usage.is_empty() => {}
+        None => {
+            let (sent, received) = (tally.usage.sent_tokens(), tally.usage.output_tokens);
+            lines.push(format!("  {least}{}", tokens_in_short(sent, received)));
+        }
+    }
+    if tally.stopped > 0 && tally.unreported > 0 && !lines.is_empty() {
+        // A request cut off may have been served, so the books keep the
+        // most it could have cost rather than nothing.
+        lines.push(
+            "  a stopped run's request counts at the most it could have cost, since the \
+             provider may bill it"
+                .to_string(),
+        );
+    }
+    lines.into_iter().map(Line::dim).collect()
+}
+
 /// What the runs add up to. `compared` says that there are two sets.
 pub(crate) fn summary(
     over: &RunsFinished,
@@ -650,8 +682,6 @@ pub(crate) fn summary(
         answered,
         broke: errored,
         stopped,
-        usage,
-        cost_microusd,
         ..
     } = tally;
     let mut lines = Vec::new();
@@ -663,6 +693,7 @@ pub(crate) fn summary(
                 format!("  No run finished: {errored} failed to and {stopped} stopped.")
             }
         }));
+        lines.extend(spent(&tally));
         return lines;
     }
     if compared {
@@ -673,19 +704,7 @@ pub(crate) fn summary(
         lines.extend(not_complete(tally.cut_off, ""));
     }
 
-    let spent = match cost_microusd {
-        Some(cost) => format!("{} · counted in what you have spent", usd(cost)),
-        None => tokens_in_short(usage.sent_tokens(), usage.output_tokens),
-    };
-    lines.push(Line::dim(format!("  {spent}")));
-    if stopped > 0 {
-        // A request cut off may have been served, so the books keep the
-        // most it could have cost rather than nothing.
-        lines.push(Line::dim(
-            "  a stopped run's request counts at the most it could have cost, since the \
-             provider may bill it",
-        ));
-    }
+    lines.extend(spent(&tally));
     lines.push(Line::dim(format!(
         "  records in {}",
         super::receipt::from_home(&over.folder, home)
@@ -961,12 +980,35 @@ mod tests {
     }
 
     #[test]
+    fn the_sum_holds_what_runs_that_did_not_finish_used() {
+        let used = |number, ending| {
+            let mut run = run(number, ending, "");
+            run.cost_microusd = None;
+            run
+        };
+        let broke = || RunEnding::Broke { why: "x".into() };
+        let some = [used(1, RunEnding::Passed), used(2, broke())];
+        let said = text(&summary(&over(&some, Path::new("/x")), true, false, None));
+        assert!(said[0].ends_with("1 did not finish"), "{said:#?}");
+        assert_eq!(said[1].trim(), tokens_in_short(2_000, 24), "{said:#?}");
+
+        // Also when that is all of them.
+        let none = [used(1, broke())];
+        let said = text(&summary(&over(&none, Path::new("/x")), true, false, None));
+        assert_eq!(said[1].trim(), tokens_in_short(1_000, 12), "{said:#?}");
+    }
+
+    #[test]
     fn the_summary_is_a_pass_rate_with_a_check_and_a_likeness_without() {
         let runs = vec![
             run(1, RunEnding::Passed, "16"),
             run(2, missing_text("no"), "15"),
             run(3, RunEnding::Passed, "16"),
-            run(4, RunEnding::Stopped, ""),
+            // Its one request was cut off, and nobody knows what it used.
+            Run {
+                unreported: true,
+                ..Run::new(4, RunEnding::Stopped)
+            },
         ];
         let home = Some(Path::new("/data"));
         // Joined, so the folder is written the way this system writes one.
@@ -977,7 +1019,7 @@ mod tests {
             "{checked:#?}"
         );
         assert!(checked[0].ends_with("1 stopped"));
-        assert!(checked[1].contains("$0.27 · counted in what you have spent"));
+        assert!(checked[1].contains("at least $0.27 · counted in what you have spent"));
         assert!(
             checked[2].contains("a stopped run's request counts at the most it could have cost"),
             "{checked:#?}"
@@ -1029,7 +1071,13 @@ mod tests {
             false,
             None,
         ));
-        assert_eq!(said, vec!["  None of the 1 runs finished.".to_string()]);
+        assert_eq!(
+            said,
+            vec![
+                "  None of the 1 runs finished.",
+                "  $0.09 · counted in what you have spent".to_string()
+            ]
+        );
     }
 
     /// The runs of a turn that a small model here answered, and as many with
