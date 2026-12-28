@@ -6,17 +6,18 @@
 //! and [`View::settings`](super::view::View::settings) shows what is in
 //! force and where each value came from.
 
-use super::chat::{apply, close, publish, Chat, ChatSession, Doing};
+use super::chat::{apply, close, publish, Chat, ChatSession, Doing, Setup};
 use super::companions::Prepared;
 use super::note::AnsweredBy;
 use super::open::STORE_REPLY;
 use super::rules::Event;
 use crate::config::conversation::{
-    ConversationChoice, ConversationSettings, Finds, NotChosen, OpensOn,
+    provider_called, ConversationChoice, ConversationSettings, NotChosen, OpensOn,
 };
 use crate::config::tool::{Proposable, ProposeSetting};
+use crate::config::Caller;
 use crate::config::{ConfigChanged, ConfigReloaded, ListSettings, SettingsList};
-use crate::facade::{ActonAI, ProvidersChanged};
+use crate::facade::{AddModel, ModelAdded, ProvidersChanged};
 use crate::memory::SaveSessionSettings;
 use crate::prompt::BackgroundTurn;
 use crate::providers::ProviderInfo;
@@ -33,8 +34,13 @@ pub struct ChatSettings {
     pub own: Arc<ConversationSettings>,
     /// The provider that answers. While it is
     /// [`AskFirst`](OpensOn::AskFirst), nothing is sent: what the person
-    /// says waits until they have chosen a provider.
+    /// says waits until they have chosen a provider. While it is
+    /// [`ToAdd`](OpensOn::ToAdd) it waits until the chat has added its model
+    /// again, which it does by itself.
     pub provider: OpensOn,
+    /// Why the chat's own model could not be added again. It counts as gone
+    /// then, and [`provider`](Self::provider) says what comes of that.
+    pub not_added: Option<Arc<str>>,
     /// Every setting as it stands for this chat, with where its value came
     /// from. `None` for the moment until the configuration has answered.
     pub list: Option<Arc<SettingsList>>,
@@ -93,8 +99,9 @@ impl ChooseForConversation {
     }
 
     /// Uses a value that was just saved as the configuration's. The chat
-    /// keeps nothing of its own for it, and follows the configuration when
-    /// it is next opened.
+    /// keeps no effort or temperature of its own for it, and follows the
+    /// configuration when it is next opened. It stays with a provider: see
+    /// [`ConversationSettings::follow`].
     #[must_use]
     pub const fn as_configured(choice: ConversationChoice) -> Self {
         Self {
@@ -166,6 +173,8 @@ pub(super) struct Choices {
     /// A question the chat's companions are done with. It goes once it is
     /// known where to.
     prepared: Option<Prepared>,
+    /// Whether the registry is adding the chat's model again.
+    adding: bool,
     /// Those who hear when the choices are saved the next time.
     next: Vec<OutboundEnvelope>,
     saving: Option<Saving>,
@@ -227,13 +236,46 @@ impl Choices {
     }
 
     /// What answers the next question.
-    pub(super) fn answers(&self, ai: &ActonAI) -> Option<AnsweredBy> {
-        let on = on(&self.shown.provider, ai);
-        ai.provider_info(&on).as_ref().map(AnsweredBy::of)
+    pub(super) fn answers(&self, setup: &Setup) -> Option<AnsweredBy> {
+        self.on(setup).as_ref().map(AnsweredBy::of)
     }
 
-    fn holds(&mut self, own: ConversationSettings, finds: &Finds<'_>) {
-        self.shown.provider = own.opens_on(finds);
+    /// The provider the chat is on.
+    fn on(&self, setup: &Setup) -> Option<ProviderInfo> {
+        let providers = setup.ai.providers();
+        let finds = setup.finds(&providers);
+        finds.answering(&self.shown.provider)
+    }
+
+    /// A question goes to what answers now, and from here on that is the
+    /// chat's own provider: a changed default moves only chats that are
+    /// still to begin. Not so while another stands in for a model that is
+    /// gone, which the chat goes back to when it is there again.
+    fn keeps_what_answers(&mut self, setup: &Setup) -> bool {
+        let has_none = match &self.shown.provider {
+            OpensOn::Instead { .. } => setup.is_empty(),
+            _ => self.shown.own.provider_kept().is_none(),
+        };
+        let Some(provider) = self.on(setup).filter(|_| has_none) else {
+            return false;
+        };
+        let own = ConversationSettings::clone(&self.shown.own);
+        self.holds(own.starting_on(&provider, None), setup);
+        true
+    }
+
+    /// Goes by `own` from here on, with the providers the runtime has now.
+    fn holds(&mut self, own: ConversationSettings, setup: &Setup) {
+        let providers = setup.ai.providers();
+        let mut finds = setup.finds(&providers);
+        if self.shown.not_added.is_some() {
+            finds = finds.with_every_model_listed();
+        }
+        self.shown.provider = own.opens_on(&finds);
+        // It is there after all, as when the person saved it meanwhile.
+        if matches!(self.shown.provider, OpensOn::Chosen(_)) {
+            self.shown.not_added = None;
+        }
         self.shown.own = Arc::new(own);
         self.lists();
     }
@@ -241,14 +283,6 @@ impl Choices {
     fn lists(&mut self) {
         let own = &self.shown.own;
         self.shown.list = self.list.as_ref().map(|list| Arc::new(own.over(list)));
-    }
-}
-
-/// The provider that a chat is sent to which opens on `opens_on`.
-fn on(opens_on: &OpensOn, ai: &ActonAI) -> String {
-    match opens_on {
-        OpensOn::Chosen(name) => name.clone(),
-        _ => ai.default_provider_name().to_string(),
     }
 }
 
@@ -281,6 +315,32 @@ pub(super) fn handlers(chat: &mut ManagedActor<Idle, ChatSession>) {
         go_where_it_belongs(actor, &mut doing);
         let list = ask_for_the_list(actor);
         doing.then(list);
+        doing.all()
+    });
+    // The answer to what `go_where_it_belongs` asked for.
+    chat.mutate_on::<ModelAdded>(|actor, ctx| {
+        let setup = actor.model.setup();
+        let choices = &mut actor.model.choices;
+        if !std::mem::take(&mut choices.adding) {
+            return Reply::ready();
+        }
+        let why = match ctx.message() {
+            ModelAdded::Refused { why } => Some(why.clone()),
+            ModelAdded::Added { name, .. } => {
+                let own = ConversationSettings::clone(&choices.shown.own);
+                choices.holds(own, &setup);
+                // It is never asked for twice in a row.
+                let is_missing = matches!(choices.shown.provider, OpensOn::ToAdd { .. });
+                is_missing.then(|| format!("It was added as '{name}', and is not there."))
+            }
+        };
+        if let Some(why) = why {
+            tracing::warn!(%why, "the model a chat was on cannot be added again");
+            choices.shown.not_added = Some(Arc::from(why));
+        }
+        let mut doing = Doing::default();
+        go_where_it_belongs(actor, &mut doing);
+        publish(&mut actor.model);
         doing.all()
     });
     chat.mutate_on::<SettingsList>(|actor, ctx| {
@@ -356,13 +416,35 @@ pub(super) fn take_up(actor: &mut Chat, doing: &mut Doing) {
     save(actor);
 }
 
-/// Finds the chat's provider among those the runtime has now.
+/// Finds the chat's provider among those the runtime has now. A model that
+/// was picked and never saved is added again, and what the person says waits
+/// for it.
 fn go_where_it_belongs(actor: &mut Chat, doing: &mut Doing) {
     let setup = actor.model.setup();
-    let providers = setup.ai.providers();
-    let own = ConversationSettings::clone(&actor.model.choices.shown.own);
-    actor.model.choices.holds(own, &setup.finds(&providers));
+    let choices = &mut actor.model.choices;
+    let own = ConversationSettings::clone(&choices.shown.own);
+    choices.holds(own, &setup);
+    if let (OpensOn::ToAdd { provider, model }, false) = (&choices.shown.provider, choices.adding) {
+        // Whether the person said so was settled when they picked it.
+        let add = AddModel::new(provider, model, Caller::Person);
+        choices.adding = true;
+        let registry = setup.ai.provider_registry().reply_address();
+        let to_the_registry = actor.handle().create_envelope(Some(registry));
+        doing.then(async move { to_the_registry.send(add).await });
+    }
     in_force(actor, doing);
+}
+
+/// The chat stays with what answers this question.
+pub(super) fn stays_with_what_answers(actor: &mut Chat, doing: &mut Doing) {
+    let setup = actor.model.setup();
+    if actor.model.choices.keeps_what_answers(&setup) {
+        save(actor);
+        let conversation = setup.conversation.id().clone();
+        let broker = actor.broker().clone();
+        let changed = ConversationChoicesChanged { conversation };
+        doing.then(async move { broker.broadcast(changed).await });
+    }
 }
 
 /// Asks for the configuration's settings. They come back as a message.
@@ -469,7 +551,7 @@ fn take(
     let list = choices.list.as_ref().ok_or(NotChosen::NotListed)?;
     let own = chosen(&choices.shown.own, choose, list, &providers)?;
     let is_new = *choices.shown.own != own;
-    choices.holds(own, &setup.finds(&providers));
+    choices.holds(own, &setup);
     if is_new {
         in_force(actor, doing);
         let conversation = setup.conversation.id().clone();
@@ -490,7 +572,12 @@ fn chosen(
     let mut own = own.clone();
     let named = |name: &str| providers.iter().find(|provider| provider.name == name);
     if choose.follows {
-        own.follow(choose.choice);
+        // The runtime knows where a provider sends to.
+        let known = match &choose.choice {
+            ConversationChoice::Provider(Some(to)) if to.hosted_at.is_none() => named(&to.name),
+            _ => None,
+        };
+        own.follow(known.map_or(choose.choice, ConversationChoice::provider));
     } else {
         match &choose.choice {
             // The list has the file's providers, and the runtime can have
@@ -507,7 +594,7 @@ fn chosen(
         }
     }
     let on = match own.provider() {
-        Some(name) => named(name).ok_or_else(|| NotChosen::NoProvider {
+        Some(name) => provider_called(name, providers).ok_or_else(|| NotChosen::NoProvider {
             name: name.to_string(),
         })?,
         None => {
@@ -530,18 +617,27 @@ fn chosen(
 fn in_force(actor: &mut Chat, doing: &mut Doing) {
     let setup = actor.model.setup();
     let shown = &actor.model.choices.shown;
-    let on = on(&shown.provider, &setup.ai);
+    let on = actor.model.choices.on(&setup).map(|provider| provider.name);
     let sampling = shown.own.sampling();
-    let may_ask = !matches!(shown.provider, OpensOn::AskFirst { .. });
+    let may_ask = !matches!(
+        shown.provider,
+        OpensOn::AskFirst { .. } | OpensOn::ToAdd { .. }
+    );
     if let Some(proposals) = setup.proposals.clone() {
-        let told = shown.own.as_told(&on);
+        let told = match on.as_deref() {
+            Some(on) => shown.own.as_told_on(on),
+            None => shown.own.as_told(""),
+        };
         doing.then(async move { proposals.send(told).await });
     }
     let conversation = setup.conversation.clone();
     // Before the question that may go now.
     doing.then(async move {
-        if let Err(error) = conversation.set_provider(on).await {
-            tracing::warn!(%error, "a chat stays with the provider it was on");
+        // One that is still to be added cannot be set, and nothing is sent.
+        if let Some(on) = on.filter(|_| may_ask) {
+            if let Err(error) = conversation.set_provider(on).await {
+                tracing::warn!(%error, "a chat stays with the provider it was on");
+            }
         }
         conversation.set_sampling(sampling).await;
     });

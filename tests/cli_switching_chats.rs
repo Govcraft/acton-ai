@@ -5,7 +5,9 @@ mod mock_llm;
 mod terminal;
 
 use acton_ai::clock::EventTime;
-use acton_ai::memory::persistence::{connect, create_heartbeat_entry, create_session};
+use acton_ai::memory::persistence::{
+    connect, create_heartbeat_entry, create_session, update_session_settings,
+};
 use acton_ai::memory::{
     ClaimSession, InitMemoryStore, MemoryStore, PersistenceConfig, SessionClaim,
 };
@@ -200,6 +202,7 @@ async fn a_chat_that_would_go_to_somebody_new_is_asked_about() {
     )
     .await;
     // Another provider answers by now, in a chat that has none of its own.
+    as_0_44_left_it(&dir).await;
     configure(&server, &dir, "far", FAR);
     let drawn = at_a_prompt(
         chat(&dir, "pinned", "other"),
@@ -340,6 +343,19 @@ async fn the_line_prompt_lists_the_chats_and_changes_to_one() {
     assert!(!back.contains("something else"), "{back}");
 }
 
+/// Leaves the chat "saved" as 0.44 did, which kept no model with a chat.
+async fn as_0_44_left_it(dir: &Path) {
+    keep_with_the_chat(dir, None).await;
+}
+
+/// Has the chat "saved" keep these settings.
+async fn keep_with_the_chat(dir: &Path, settings: Option<&str>) {
+    let database = PersistenceConfig::new(dir.join("chats.db").to_string_lossy());
+    let (_db, conn) = connect(&database).await.expect("it opens");
+    let kept = update_session_settings(&conn, "saved", settings).await;
+    kept.expect("the chat is there");
+}
+
 /// Has the chat "saved" answered on this machine, and then another provider
 /// take the place of the one that did.
 async fn moved_away(server: &MockServer) -> (TempDir, PathBuf) {
@@ -352,6 +368,7 @@ async fn moved_away(server: &MockServer) -> (TempDir, PathBuf) {
         ],
     )
     .await;
+    as_0_44_left_it(&dir).await;
     configure(server, &dir, "far", FAR);
     (scratch, dir)
 }
@@ -643,4 +660,52 @@ async fn the_bottom_row_names_the_provider_when_two_serve_the_same_model() {
     )
     .await;
     assert!(words(&drawn).contains("from twin"));
+}
+
+/// A chat was moved to a further model that nobody saved, and that model is
+/// what its provider answers with by now. It is there, and it was agreed to.
+#[tokio::test]
+async fn a_chat_finds_its_model_when_that_became_its_providers_own() {
+    let rounds = ["Near answer.", "Second answer."].map(Round::text);
+    let server = MockServer::start(rounds.to_vec()).await;
+    let (_scratch, dir) = project(&server);
+    let providers = format!("\n{}{FAR}", server.provider_toml("second", "huge"));
+    configure(&server, &dir, "local", &providers);
+    on_a_terminal(
+        chat(&dir, "pinned", "saved"),
+        &[
+            (&["Message the model"], Then::Enter("a secret")),
+            (&["Near answer.", "recorded"], CTRL_D),
+        ],
+    )
+    .await;
+
+    keep_with_the_chat(&dir, Some(r#"{"provider":"second/huge"}"#)).await;
+    let drawn = on_a_terminal(
+        chat(&dir, "pinned", "saved"),
+        &[
+            (
+                &["This session is on 'second' (huge)", "Message the model"],
+                Then::Enter("and more"),
+            ),
+            (&["Second answer.", "recorded"], CTRL_D),
+        ],
+    )
+    .await;
+    let shown = words(&drawn);
+    assert!(!shown.contains("This session was on"), "{shown}");
+    assert_eq!(server.requests()[1]["model"], "huge");
+
+    let far = r#"{"provider":"far/far-model","provider_hosted_at":"far.example.com"}"#;
+    keep_with_the_chat(&dir, Some(far)).await;
+    let drawn = on_a_terminal(
+        chat(&dir, "pinned", "saved"),
+        &[(
+            &["This session is on 'far' (far-model)", "Message the model"],
+            CTRL_D,
+        )],
+    )
+    .await;
+    assert!(!words(&drawn).contains("Open it?"));
+    assert_eq!(server.requests().len(), 2);
 }

@@ -397,8 +397,8 @@ pub(super) struct Setup {
     pub(super) shell: Option<ActorHandle>,
     /// `None` for a chat that is not saved.
     pub(super) place: Option<Place>,
-    /// Whether nothing was said in it yet when it was opened.
-    pub(super) began_empty: bool,
+    /// How it finds what answers in it.
+    pub(super) opening: Opening,
     /// Whom it asks before each question.
     pub(super) companions: Companions,
     /// Whether a turn fails when an image is refused.
@@ -417,20 +417,32 @@ pub(super) struct Setup {
     pub(super) stage: watch::Sender<Stage>,
 }
 
-impl Setup {
-    /// What there is to go on with this chat, of `providers`.
-    pub(super) const fn finds<'a>(&self, providers: &'a [ProviderInfo]) -> Finds<'a> {
-        finds(providers, self.began_empty)
-    }
+/// What a chat was opened with that says which provider answers in it.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Opening {
+    /// Whether nothing had been said in it when it was opened.
+    pub(super) began_empty: bool,
+    /// What answers in a chat with no provider of its own, when that is not
+    /// the default.
+    pub(super) standing_in: Option<String>,
+    /// Whether a model that is not among the providers is gone.
+    pub(super) every_model_listed: bool,
 }
 
-/// What there is to go on with a chat, of `providers`. A model that nobody
-/// saved is not added again here, so it counts as gone.
-pub(super) const fn finds(providers: &[ProviderInfo], began_empty: bool) -> Finds<'_> {
-    let finds = Finds::new(providers).with_every_model_listed();
-    if began_empty {
-        finds.in_an_empty_chat()
-    } else {
+impl Opening {
+    /// What there is to go on with the chat, of `providers`, while it is
+    /// `empty` or not.
+    pub(super) fn finds<'a>(&'a self, providers: &'a [ProviderInfo], empty: bool) -> Finds<'a> {
+        let mut finds = Finds::new(providers);
+        if let Some(name) = &self.standing_in {
+            finds = finds.standing_in(name);
+        }
+        if empty {
+            finds = finds.in_an_empty_chat();
+        }
+        if self.every_model_listed {
+            finds = finds.with_every_model_listed();
+        }
         finds
     }
 }
@@ -449,6 +461,19 @@ pub(super) enum Stage {
 impl Stage {
     pub(super) const fn is_open(self) -> bool {
         matches!(self, Self::Open)
+    }
+}
+
+impl Setup {
+    /// Whether nothing was ever said in the chat. What it was opened with
+    /// says that only until its first question.
+    pub(super) fn is_empty(&self) -> bool {
+        self.opening.began_empty && self.conversation.history().is_empty()
+    }
+
+    /// What there is to go on with the chat, of `providers`.
+    pub(super) fn finds<'a>(&'a self, providers: &'a [ProviderInfo]) -> Finds<'a> {
+        self.opening.finds(providers, self.is_empty())
     }
 }
 
@@ -918,8 +943,8 @@ fn from_the_turn(chat: &mut ManagedActor<Idle, ChatSession>) {
         let asked = ctx.message();
         // The turn stays with the provider it began with. What is sent once
         // the chat has moved to another is for that one.
-        let ai = &actor.model.setup().ai;
-        let has_moved = actor.model.choices.answers(ai) != actor.model.carried.asked_of;
+        let setup = actor.model.setup();
+        let has_moved = actor.model.choices.answers(&setup) != actor.model.carried.asked_of;
         // An answer to what the turn asked is for this one all the same.
         let handed = if has_moved {
             actor.model.rules.hand_in_answers(&asked.turn_id)
@@ -1131,7 +1156,7 @@ fn from_the_rest(chat: &mut ManagedActor<Idle, ChatSession>) {
             doing.then(async move { conversation.note(news).await });
         }
         // The person may have moved the chat while it was prepared.
-        actor.model.carried.asked_of = actor.model.choices.answers(&setup.ai);
+        actor.model.carried.asked_of = actor.model.choices.answers(&setup);
         begin(&setup, asking, &mut doing);
         doing.all()
     });
@@ -1447,7 +1472,8 @@ fn ask(actor: &mut Chat, turn: TurnId, said: &Question, again: bool, doing: &mut
         let conversation = setup.conversation.clone();
         doing.then(async move { conversation.note_for_the_next(note).await });
     }
-    actor.model.carried.asked_of = actor.model.choices.answers(&setup.ai);
+    choices::stays_with_what_answers(actor, doing);
+    actor.model.carried.asked_of = actor.model.choices.answers(&setup);
     // Another try starts from the question.
     let unfinished = (!again)
         .then(|| Unfinished::of(&actor.model.rules.view().rows, &history))
@@ -1994,7 +2020,9 @@ mod tests {
     use super::super::row::Row;
     use super::super::view::{RunningTurn, Step};
     use super::*;
-    use crate::config::conversation::{ConversationChoice, NotChosen};
+    use crate::config::conversation::{
+        ConversationChoice, ConversationSettings, NotChosen, OpensOn,
+    };
     use crate::llm::ProviderConfig;
     use crate::messages::StopReason;
 
@@ -2008,7 +2036,7 @@ mod tests {
             ai: ai.clone(),
             shell: None,
             place: None,
-            began_empty: true,
+            opening: Opening::default(),
             companions: Companions::default(),
             every_image: false,
             proposals: None,
@@ -2018,6 +2046,32 @@ mod tests {
             carried: watch::Sender::new(Carried::new(Ledger::default(), None)),
             stage: watch::Sender::new(stage),
         })
+    }
+
+    #[tokio::test]
+    async fn a_chat_is_empty_only_until_something_was_said_in_it() {
+        let hosted = ProviderConfig::openai_compatible("http://models.example.com/v1", "small");
+        let ai = ActonAI::builder().app_name("chat-actor").provider(hosted);
+        let ai = ai.launch().await.expect("it launches");
+        let mut setup = at_nothing(&ai, View::default(), Stage::Open).await;
+        let gone = ConversationSettings::read(Some(r#"{"provider":"gone"}"#));
+        let providers = ai.providers();
+        {
+            let setup = Arc::get_mut(&mut setup).expect("nobody else has it");
+            setup.opening.began_empty = true;
+        }
+        let opens_on = gone.opens_on(&setup.finds(&providers));
+        assert!(matches!(opens_on, OpensOn::Instead { .. }), "{opens_on:?}");
+
+        // Its own model goes away while it is open. What was said may not
+        // go to another service without a question.
+        let said = ai.conversation().restore([Message::user("hello")]);
+        Arc::get_mut(&mut setup)
+            .expect("nobody else has it")
+            .conversation = said.build().await;
+        let opens_on = gone.opens_on(&setup.finds(&providers));
+        assert!(matches!(opens_on, OpensOn::AskFirst { .. }), "{opens_on:?}");
+        ai.shutdown().await.expect("it shuts down");
     }
 
     #[tokio::test]
@@ -2115,7 +2169,7 @@ mod tests {
             ai,
             shell: None,
             place: None,
-            began_empty: true,
+            opening: Opening::default(),
             companions: Companions::default(),
             every_image: false,
             proposals: None,

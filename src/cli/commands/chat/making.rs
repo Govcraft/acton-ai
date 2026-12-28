@@ -297,8 +297,8 @@ impl Going {
             let model = self.ai.provider_model(own);
             let model = model.unwrap_or_else(|| own.to_string());
             Some(format!(
-                "This session is on '{own}' ({model}), where /model put it. Your configuration's \
-                 default is '{default}'."
+                "This session is on '{own}' ({model}) and stays there. Your configuration's \
+                 default is '{default}'. /model moves it."
             ))
         });
         let provider = own_provider.unwrap_or_else(|| default.to_string());

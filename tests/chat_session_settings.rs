@@ -14,7 +14,7 @@ use acton_ai::config::{
     from_str, Caller, ChangeSettings, SettingChange, SettingSource, SettingsOutcome,
 };
 use acton_ai::llm::{ReasoningEffort, SamplingParams};
-use acton_ai::memory::{InitMemoryStore, MemoryStore, PersistenceConfig};
+use acton_ai::memory::{InitMemoryStore, MemoryStore, PersistenceConfig, ReleaseSession};
 use acton_ai::prelude::*;
 use acton_ai::session::asked::{AnswerSetting, SettingAnswer};
 use acton_ai::session::back::GoBack;
@@ -479,28 +479,199 @@ async fn a_chat_whose_model_is_gone_waits_to_be_told_where_to_go() {
     assert_eq!(answer.answered_by.expect("it says so").provider, "one");
 }
 
-#[tokio::test]
-async fn a_chat_whose_model_is_added_goes_on_with_it() {
-    let server = MockServer::start(vec![Round::text("Large.")]).await;
-    let folder = tempfile::tempdir().expect("a folder");
-    let app = App::new(&two(&server, &server), &folder).await;
+/// Has the chat `main` on `other/huge`, which nobody saved, with one answer
+/// in it.
+async fn on_a_model_nobody_saved(server: &MockServer, folder: &tempfile::TempDir) {
+    let app = App::new(&two(server, server), folder).await;
     let added = app.ai.add_model("other", "huge").await;
     let huge = ConversationChoice::provider(&added.expect("it is added"));
     let session = app.open().await;
     assert_eq!(choose(&session, huge).await, ChoiceMade::Kept);
+    say(&session, "hi").await;
+    answered(&session, 2).await;
     session.close(CLOSE_LIMIT).await;
     app.ai.shutdown().await.expect("it shuts down");
+}
+
+#[tokio::test]
+async fn a_chat_adds_the_model_it_was_on_again_and_goes_on_with_it() {
+    let server = MockServer::start(vec![Round::text("Hello."), Round::text("Large.")]).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    on_a_model_nobody_saved(&server, &folder).await;
 
     let app = App::new(&two(&server, &server), &folder).await;
     let session = app.open().await;
-    let chosen = OpensOn::Chosen("other/huge".to_string());
-    assert_ne!(session.view().settings.provider, chosen);
-    let added = app.ai.add_model("other", "huge").await;
-    added.expect("it is added");
-    once(&session, |view| view.settings.provider == chosen).await;
+    // At once, whether or not the model is there by now.
     say(&session, "hello").await;
-    let answer = answered(&session, 2).await;
+    let answer = answered(&session, 4).await;
     assert_eq!(answer.answered_by.expect("it says so").model, "huge");
+    let settings = session.view().settings;
+    assert_eq!(settings.provider, OpensOn::Chosen("other/huge".to_string()));
+    assert_eq!(settings.not_added, None);
+}
+
+/// `huge` became what `other` answers with, so there is nothing to add.
+#[tokio::test]
+async fn a_chat_finds_its_model_when_that_became_its_providers_own() {
+    let rounds = ["Hello.", "Large.", "Still."].map(Round::text);
+    let server = MockServer::start(rounds.to_vec()).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    on_a_model_nobody_saved(&server, &folder).await;
+
+    let config = two(&server, &server).replace("\"large\"", "\"huge\"");
+    assert_ne!(config, two(&server, &server));
+    let app = App::new(&config, &folder).await;
+    let session = app.open().await;
+    assert_eq!(
+        session.view().settings.provider,
+        OpensOn::Chosen("other".to_string())
+    );
+    say(&session, "hello").await;
+    let by = answered(&session, 4).await.answered_by;
+    let by = by.expect("it says so");
+    assert_eq!((by.provider.as_str(), by.model.as_str()), ("other", "huge"));
+
+    // What is chosen in the chat is for that provider.
+    let high = ConversationChoice::Effort(Some(ReasoningEffort::High));
+    assert_eq!(choose(&session, high).await, ChoiceMade::Kept);
+    let list = session.view().settings.list;
+    let list = list.expect("the configuration has answered");
+    let effort = list.get("providers.other.reasoning_effort");
+    assert_eq!(effort.expect("it is listed").shown, "high");
+    say(&session, "and now?").await;
+    answered(&session, 6).await;
+    assert!(last_request(&server).contains("high"));
+    // A later change of `other` does not move the chat: it asks for `huge`.
+    let own = session.view().settings.own;
+    assert_eq!(own.provider(), Some("other/huge"));
+}
+
+/// Under a cap in dollars a model without a price is refused.
+#[tokio::test]
+async fn a_model_that_cannot_be_added_again_is_gone_and_the_chat_says_why() {
+    let server = MockServer::start(vec![Round::text("Hello."), Round::text("Small.")]).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    on_a_model_nobody_saved(&server, &folder).await;
+
+    let price = |name: &str| {
+        format!("\n[providers.{name}.pricing]\ninput_per_mtok = 1.0\noutput_per_mtok = 1.0\n")
+    };
+    let config = format!(
+        "{}{}{}\n[budget]\ntotal_usd = 5.0\n",
+        two(&server, &server),
+        price("one"),
+        price("other")
+    );
+    let app = App::new(&config, &folder).await;
+    let session = app.open().await;
+    say(&session, "hello").await;
+    let answer = answered(&session, 4).await;
+    assert_eq!(answer.answered_by.expect("it says so").provider, "one");
+    let settings = session.view().settings;
+    let instead = OpensOn::Instead {
+        gone: "other/huge".to_string(),
+        by: "one".to_string(),
+    };
+    assert_eq!(settings.provider, instead);
+    assert!(settings.not_added.is_some());
+    // The chat goes back to its model when that can be had again.
+    let own = settings.own;
+    assert_eq!(own.provider(), Some("other/huge"));
+}
+
+/// What is kept with the chat `main`, which nobody has open.
+async fn kept(app: &App) -> Option<String> {
+    let chat = OpenChat::named("main").ask(&app.store).await;
+    chat.expect("it is there").settings.written()
+}
+
+/// The next default moves only chats that are still to begin.
+#[tokio::test]
+async fn a_chat_keeps_the_model_that_answers_its_first_question() {
+    let one = MockServer::start(vec![Round::text("I am small."), Round::text("Still.")]).await;
+    let other = MockServer::start(Vec::new()).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let app = App::new(&two(&one, &other), &folder).await;
+    let session = app.open().await;
+    assert_eq!(session.view().settings.own.written(), None);
+    session.close(CLOSE_LIMIT).await;
+    assert_eq!(kept(&app).await, None, "nothing was said");
+    let release = ReleaseSession {
+        name: "main".to_string(),
+    };
+    app.store.ask(release).await.expect("it answers");
+
+    let session = app.open().await;
+    say(&session, "who are you?").await;
+    answered(&session, 2).await;
+    session.close(CLOSE_LIMIT).await;
+    app.ai.shutdown().await.expect("it shuts down");
+
+    let config = two(&one, &other).replace("= \"one\"\n", "= \"other\"\n");
+    assert_ne!(config, two(&one, &other));
+    let app = App::new(&config, &folder).await;
+    let session = app.open().await;
+    say(&session, "and now?").await;
+    let answer = answered(&session, 4).await;
+    assert_eq!(answer.answered_by.expect("it says so").provider, "one");
+    let own = session.view().settings.own;
+    assert_eq!(own.written().as_deref(), Some(r#"{"provider":"one"}"#));
+
+    // Saving another as the default is a choice for this chat as well.
+    let chat = session.running().await.expect("it runs");
+    let to_other = ChooseForConversation::as_configured(provider(&app.ai, "other"));
+    let made = chat.ask(to_other).await.expect("it answers");
+    assert_eq!(made, ChoiceMade::Kept);
+    session.close(CLOSE_LIMIT).await;
+    let kept = kept(&app).await;
+    assert_eq!(kept.as_deref(), Some(r#"{"provider":"other"}"#));
+}
+
+/// Closing does not wait for an answer that never comes.
+#[tokio::test]
+async fn a_chat_that_waits_to_be_told_where_to_go_closes_and_keeps_its_model() {
+    let server = MockServer::start(vec![Round::text("Hello.")]).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    on_a_model_nobody_saved(&server, &folder).await;
+    let away = "default_provider = \"away\"\n[providers.away]\ntype = \"openai-compatible\"\n\
+                base_url = \"http://api.example.com/v1\"\nmodel = \"theirs\"\n";
+    let app = App::new(away, &folder).await;
+    let session = app.open().await;
+    say(&session, "hello?").await;
+    let view = once(&session, |view| !view.queue.is_empty()).await;
+    assert!(matches!(view.settings.provider, OpensOn::AskFirst { .. }));
+    timeout(PATIENCE, session.close(CLOSE_LIMIT))
+        .await
+        .expect("it closes");
+    let chat = OpenChat::named("main").ask(&app.store).await;
+    let chat = chat.expect("nobody has it open");
+    assert_eq!(chat.settings.provider(), Some("other/huge"));
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_front_end_says_what_answers_in_a_chat_without_a_model() {
+    let one = MockServer::start(Vec::new()).await;
+    let other = MockServer::start(vec![Round::text("I am large.")]).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let app = App::new(&two(&one, &other), &folder).await;
+    let conversation = app.ai.conversation().build().await;
+    let open = |name: &str| {
+        let open = OpenSession::new(&app.ai, &conversation);
+        open.standing_in(name).ask(&app.sessions)
+    };
+    let refused = open("nobody").await.map(|_| ());
+    let nobody = SessionError::NoProvider {
+        name: "nobody".to_string(),
+    };
+    assert_eq!(refused, Err(nobody));
+    let session = open("other").await.expect("it starts");
+    assert_eq!(session.view().settings.provider, OpensOn::Default);
+    say(&session, "who are you?").await;
+    once(&session, |view| view.turn.is_none() && view.rows.len() == 2).await;
+    assert_eq!(other.requests().len(), 1);
+    let chosen = OpensOn::Chosen("other".to_string());
+    assert_eq!(session.view().settings.provider, chosen);
 }
 
 #[tokio::test]
@@ -655,7 +826,9 @@ async fn a_no_to_a_proposal_reaches_the_model_and_holds_until_the_person_speaks(
     assert_eq!(answered(&session, 4).await.text.as_ref(), "Saved.");
     let file = std::fs::read_to_string(folder.path().join("config.toml")).expect("a file");
     assert!(file.contains("reasoning_effort = \"high\""), "{file}");
-    assert_eq!(session.view().settings.own.written(), None);
+    // The chat keeps its model, and no effort of its own.
+    let own = session.view().settings.own.written();
+    assert_eq!(own.as_deref(), Some(r#"{"provider":"one"}"#));
     let shown = |view: &View| {
         let list = view.settings.list.as_ref();
         let effort = list.and_then(|list| list.get("providers.one.reasoning_effort"));

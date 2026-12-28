@@ -26,7 +26,7 @@
 //! the session that runs.
 
 use super::asked::{Attend, Presence};
-use super::chat::{configure, finds, Carried, ChatSession, Close, Setup, Stage};
+use super::chat::{configure, Carried, ChatSession, Close, Opening, Setup, Stage};
 use super::choices::ChatSettings;
 use super::companions::Companions;
 use super::ledger::{Ledger, Place};
@@ -250,6 +250,7 @@ pub struct OpenSession {
     companions: Companions,
     settings_tool: Option<StartedSettingsTool>,
     settings: Option<ConversationSettings>,
+    opening: Opening,
     every_image: bool,
 }
 
@@ -268,6 +269,7 @@ impl OpenSession {
             companions: Companions::default(),
             settings_tool: None,
             settings: None,
+            opening: Opening::default(),
             every_image: false,
         }
     }
@@ -418,6 +420,28 @@ impl OpenSession {
         self
     }
 
+    /// Has `provider` answer while the chat has no provider of its own, or
+    /// that one is gone. Without this it is the configuration's default. The
+    /// chat keeps what answers its first question.
+    ///
+    /// It is for a front end that starts new chats on, say, the model that
+    /// was picked last.
+    #[must_use]
+    pub fn standing_in(mut self, provider: impl Into<String>) -> Self {
+        self.opening.standing_in = Some(provider.into());
+        self
+    }
+
+    /// Every model the front end uses is among the runtime's providers, so
+    /// one that is not was taken out. Without this the session
+    /// [adds](OpensOn::ToAdd) a further model again when its provider is
+    /// there.
+    #[must_use]
+    pub fn with_every_model_listed(mut self) -> Self {
+        self.opening.every_model_listed = true;
+        self
+    }
+
     /// Opens it under `sessions`. A conversation that has a session already
     /// keeps that one, and this gives it back.
     ///
@@ -444,8 +468,16 @@ impl OpenSession {
             .unwrap_or_default();
         let written = kept.written();
         let settings = self.settings.unwrap_or(kept);
-        let began_empty = self.conversation.history().is_empty();
-        let provider = settings.opens_on(&finds(&self.ai.providers(), began_empty));
+        let stands_in = self.opening.standing_in.as_ref();
+        if let Some(name) = stands_in.filter(|name| !self.ai.has_provider(name)) {
+            let name = name.clone();
+            return Err(SessionError::NoProvider { name });
+        }
+        let opening = Opening {
+            began_empty: self.conversation.history().is_empty(),
+            ..self.opening
+        };
+        let provider = settings.opens_on(&opening.finds(&self.ai.providers(), opening.began_empty));
         if let OpensOn::Chosen(name) = &provider {
             if !self.ai.has_provider(name) {
                 let name = name.clone();
@@ -494,7 +526,7 @@ impl OpenSession {
             conversation: self.conversation,
             shell,
             place,
-            began_empty,
+            opening,
             companions,
             every_image: self.every_image,
             proposals: self.settings_tool.map(|tool| tool.proposals().clone()),

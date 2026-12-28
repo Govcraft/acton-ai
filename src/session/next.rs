@@ -87,7 +87,12 @@ fn refused(actor: &Chat) -> Option<NotSaid> {
     if !setup.stage.borrow().is_open() || !may_say || settings.choosing {
         return Some(NotSaid::Busy);
     }
-    matches!(settings.provider, OpensOn::AskFirst { .. }).then_some(NotSaid::NobodyToAsk)
+    match settings.provider {
+        OpensOn::AskFirst { .. } => Some(NotSaid::NobodyToAsk),
+        // The model is about to be there again.
+        OpensOn::ToAdd { .. } => Some(NotSaid::Busy),
+        _ => None,
+    }
 }
 
 async fn next(chat: &Conversation, companions: &Companions) -> Result<SentWith, NotSaid> {
