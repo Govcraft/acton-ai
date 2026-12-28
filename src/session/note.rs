@@ -1186,6 +1186,7 @@ mod tests {
             why: None,
             shown: Some("First this.Then that.".to_owned()),
             shown_clipped: None,
+            cut_at_limit: false,
             answered_by: Some(AnsweredBy {
                 provider: "local".to_owned(),
                 model: "gemma3:27b".to_owned(),

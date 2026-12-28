@@ -27,7 +27,7 @@
 use super::types::{finite_sample, ActonAIConfig, NamedProviderConfig, PricingFileConfig};
 use crate::error::ActonAIError;
 use crate::llm::{ExtraBody, ReasoningEffort, SamplingParams};
-use crate::providers::{sort_for_a_picker, ProviderFacts, ProviderInfo};
+use crate::providers::{sort_for_a_picker, ProviderInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

@@ -5,6 +5,7 @@ use super::{hang_of, Block, Effect, Kept, Line, Screen, Tone};
 use crate::approval::{headline, make_safe};
 use crate::cli::chat_ui::clipboard::name_of;
 use crate::cli::chat_ui::text::count;
+use crate::cli::output::CUT_OFF_IN_CHAT;
 use crate::policy::Refused;
 use crate::session::note::{Consent, Ending, Tool};
 use crate::session::row::{Answer, Command, LastExchange, Question, What};
@@ -93,6 +94,10 @@ impl Screen {
             if answer.ending == Ending::CutOff {
                 self.called_before(tool);
             }
+        }
+        if answer.cut_at_limit {
+            let line = Line::of(Tone::Busy, format!("  {CUT_OFF_IN_CHAT}"));
+            self.print(Block::Note, line, 2);
         }
         let ending = match (answer.ending, answer.why.as_deref()) {
             (Ending::Complete, _) => return,
@@ -318,6 +323,21 @@ mod tests {
         );
         assert!(!shown[4].contains('\x1b'));
         assert_eq!(shown[5], "  You stopped this answer.");
+    }
+
+    #[test]
+    fn an_answer_that_the_token_limit_ended_still_says_so() {
+        let mut answer = Answer::complete("The three parts are the");
+        answer.cut_at_limit = true;
+        let turn = [
+            Row::new(What::Question(Question::new("name them"))),
+            Row::new(What::Answer(answer.into())),
+        ];
+
+        let (_, shown) = reopened(&turn);
+
+        let shown: Vec<_> = shown.iter().filter(|row| !row.is_empty()).collect();
+        assert_eq!(shown[2].trim(), CUT_OFF_IN_CHAT);
     }
 
     #[test]

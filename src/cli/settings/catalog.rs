@@ -1313,6 +1313,7 @@ approval = "ask"
         );
         assert_eq!(said(Id::Session), pair("stats", "this project"));
         assert_eq!(said(Id::ToolRounds), pair("50 a turn", "default"));
+        assert_eq!(said(Id::RepeatedRounds), pair("6 in a row", "default"));
         assert_eq!(said(Id::RecordsLimit), pair("1,024 MB", "default"));
         assert_eq!(said(Id::KeepChanges), pair("on", "default"));
         assert_eq!(said(Id::ChangesLimit), pair("200 MB", "default"));
