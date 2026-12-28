@@ -5,6 +5,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::chance;
 use super::error::{EvalError, EvalErrorKind, EvalFile};
 use super::results::{read_layout, CaseResult, DatasetInfo, EvalResults, TrialError};
 use super::stats::{mean, standard_error, TOLERANCE};
@@ -138,9 +139,16 @@ pub struct Comparison {
     /// The standard error of `change`, from the case-by-case differences.
     /// Absent with fewer than two shared cases.
     pub change_stderr: Option<f64>,
-    /// A 95% interval for `change`. A run is not shown to be better or
-    /// worse while this holds zero.
+    /// A 95% interval for `change`, made from `change_stderr`. With few
+    /// cases it is narrower than it should be, so it does not say whether
+    /// the change is more than chance. [`is_shown`](Self::is_shown) does.
     pub change_interval_95: Option<[f64; 2]>,
+    /// How often two equally good runs would differ by as much as this or
+    /// more, from 0 to 1. It comes from an exact test over the shared cases,
+    /// which holds for a handful of them too. `None` in files written before
+    /// version 0.45.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_by_chance: Option<f64>,
     /// Cases whose pass rate fell, largest fall first.
     pub regressed: Vec<CaseChange>,
     /// Cases whose pass rate rose, largest rise first.
@@ -165,7 +173,20 @@ pub struct CaseChange {
     pub now: f64,
 }
 
+/// How rarely chance may bring about a change that counts as shown.
+const RARELY: f64 = 0.05;
+
 impl Comparison {
+    /// Whether one run is shown to be better than the other: two equally
+    /// good ones would differ by this much in at most 5 of 100 times.
+    ///
+    /// It takes six cases at the least, all changed the same way. `false`
+    /// does not mean that the runs are equally good.
+    #[must_use]
+    pub fn is_shown(&self) -> bool {
+        self.change_by_chance.is_some_and(|chance| chance <= RARELY)
+    }
+
     /// Compares `cases` with `baseline`. `None` when the two runs share no
     /// case, which leaves nothing to compare.
     pub(super) fn between(
@@ -200,6 +221,10 @@ impl Comparison {
         let differences: Vec<f64> = shared.iter().map(|case| case.now - case.baseline).collect();
         let change = mean(&differences);
         let change_stderr = standard_error(&differences);
+        let pairs: Vec<(f64, f64)> = shared
+            .iter()
+            .map(|case| (case.baseline, case.now))
+            .collect();
 
         let moved = |worse: bool| {
             let mut moved: Vec<CaseChange> = shared
@@ -230,6 +255,7 @@ impl Comparison {
             change_stderr,
             change_interval_95: change_stderr
                 .map(|error| [change - Z_95 * error, change + Z_95 * error]),
+            change_by_chance: Some(chance::of_a_change_like(&pairs)),
             regressed: moved(true),
             improved: moved(false),
             only_in_baseline: baseline

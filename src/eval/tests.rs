@@ -219,6 +219,34 @@ fn a_comparison_pairs_the_cases_both_runs_have() {
 }
 
 #[test]
+fn a_change_is_shown_only_when_enough_cases_changed_the_same_way() {
+    // Every case got better, so the interval has no width: it leaves out
+    // zero with two cases as it does with six.
+    let compared = |cases: usize, before: f64| {
+        let ids: Vec<String> = (0..cases).map(|id| id.to_string()).collect();
+        let earlier: Vec<(&str, f64)> = ids.iter().map(|id| (id.as_str(), before)).collect();
+        let now: Vec<CaseResult> = ids.iter().map(|id| case(id, 4, 4)).collect();
+        Comparison::between(&baseline(&earlier), &dataset("same"), &now).expect("they share cases")
+    };
+    let few = compared(5, 0.0);
+    assert_eq!(few.change_interval_95, Some([1.0, 1.0]));
+    assert_eq!(few.change_by_chance, Some(0.0625));
+    assert!(!few.is_shown());
+    assert!(compared(6, 0.0).is_shown());
+    // The earlier run had three trials of each case, and this one four.
+    assert!(compared(6, 2.0 / 3.0).is_shown());
+    assert!(!compared(6, 1.0).is_shown());
+
+    // Files written before 0.45 have no such field and claim nothing.
+    let mut older = serde_json::to_value(compared(6, 0.0)).expect("it serializes");
+    let fields = older.as_object_mut().expect("an object");
+    fields.remove("change_by_chance").expect("it was there");
+    let older: Comparison = serde_json::from_value(older).expect("it reads");
+    assert_eq!(older.change_by_chance, None);
+    assert!(!older.is_shown());
+}
+
+#[test]
 fn runs_with_no_case_in_common_cannot_be_compared() {
     let before = baseline(&[("x", 1.0)]);
 
@@ -488,7 +516,10 @@ fn a_saved_run_comes_to_the_same_numbers_when_judged_again() {
     let later = EvalResults::read(&saved("later.json")).expect("the results read");
     let before = Baseline::of("out/main/results.json", &earlier).expect("it ran whole");
 
-    assert_eq!(later.compared_with(&before), later.comparison);
+    let mut again = later.compared_with(&before).expect("they share cases");
+    // Version 0.44, which wrote the file, had no exact test.
+    assert_eq!(again.change_by_chance.take(), Some(1.0));
+    assert_eq!(Some(again), later.comparison);
     let verdict = later.held_to(Bar::default().max_drop(0.05), Some(&before));
     assert!(verdict.undecided);
     assert_eq!(said(&verdict), said(&later.verdict));
