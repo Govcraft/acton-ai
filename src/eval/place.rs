@@ -24,6 +24,9 @@ use crate::record::writer::write_whole;
 
 pub(super) const RESULTS_FILE: &str = "results.json";
 const UNFINISHED: &str = "unfinished";
+/// Where the earlier records wait, in `unfinished`, while the new ones are
+/// moved into their place.
+const REPLACED: &str = "replaced";
 
 /// The folder of one evaluation.
 #[derive(Debug, Clone)]
@@ -64,24 +67,43 @@ impl Place {
 
     /// Writes the results of every trial in the place of what was there, and
     /// says where they are.
-    pub(super) fn keep_whole(
-        &self,
-        results: &EvalResults,
-        secrets: &[String],
-    ) -> Result<PathBuf, String> {
-        if self.works_in != self.out {
-            self.bring_records(results)
-                .map_err(|error| format!("the records were not moved into place: {error}"))?;
+    ///
+    /// When they can't take that place, what was there stays as it was and
+    /// they are written where the evaluation worked: every trial was paid
+    /// for.
+    pub(super) fn keep_whole(&self, results: &EvalResults, secrets: &[String]) -> Kept {
+        if self.works_in == self.out {
+            return Kept::of(write(&self.out, results, secrets));
         }
-        let file = write(&self.out, results, secrets)?;
-        if self.works_in != self.out {
-            // Of an earlier evaluation, whose records these have replaced.
-            let _ = std::fs::remove_file(self.works_in.join(RESULTS_FILE));
-            // Only when nothing else is left in them.
-            let _ = std::fs::remove_dir(self.works_in.join(RECORDS_DIR));
-            let _ = std::fs::remove_dir(&self.works_in);
+        let mut moved = Moved::default();
+        let placed = self
+            .bring_records(results, &mut moved)
+            .and_then(|()| write(&self.out, results, secrets));
+        let why = match placed {
+            Ok(file) => {
+                self.clear(&moved);
+                return Kept::of(Ok(file));
+            }
+            Err(why) => why,
+        };
+        let mut why = format!("the results did not take the place of the earlier ones: {why}");
+        for (from, to, error) in moved.undo() {
+            why.push_str(&format!(
+                ". '{}' belongs in '{}' and could not be moved back: {error}",
+                from.display(),
+                to.display()
+            ));
         }
-        Ok(file)
+        let kept = Kept::of(self.keep_part(results, secrets));
+        if let Some(neither) = &kept.not_written {
+            why.push_str(&format!(
+                ". They were not written elsewhere either: {neither}"
+            ));
+        }
+        Kept {
+            not_written: Some(why),
+            ..kept
+        }
     }
 
     /// Writes the results of a part of the trials, and says where they are.
@@ -93,13 +115,96 @@ impl Place {
         write(&self.works_in, results, secrets)
     }
 
-    /// Moves the records that `results` name to where they name them.
-    fn bring_records(&self, results: &EvalResults) -> io::Result<()> {
+    /// Moves the records that `results` name to where they name them, and
+    /// those of the earlier results aside. `moved` lists every step.
+    fn bring_records(&self, results: &EvalResults, moved: &mut Moved) -> Result<(), String> {
+        let aside = self.works_in.join(REPLACED);
         let trials = results.cases.iter().flat_map(|case| &case.trials);
         for name in trials.filter_map(|trial| trial.record.as_ref()) {
-            std::fs::rename(self.works_in.join(name), self.out.join(name))?;
+            let (new, place) = (self.works_in.join(name), self.out.join(name));
+            let failed =
+                |error: io::Error| format!("'{}' could not be replaced: {error}", place.display());
+            if place.symlink_metadata().is_ok() {
+                let earlier = aside.join(name);
+                if let Some(folder) = earlier.parent() {
+                    std::fs::create_dir_all(folder).map_err(failed)?;
+                }
+                moved.step(&place, earlier).map_err(failed)?;
+            }
+            moved.step(&new, place.clone()).map_err(failed)?;
         }
         Ok(())
+    }
+
+    /// Removes what the new results have replaced, and the folders that this
+    /// leaves empty.
+    fn clear(&self, moved: &Moved) {
+        let aside = self.works_in.join(REPLACED);
+        for (_, now) in &moved.steps {
+            if now.starts_with(&aside) {
+                let _ = std::fs::remove_file(now);
+            }
+        }
+        // Of an earlier evaluation, whose records these have replaced.
+        let _ = std::fs::remove_file(self.works_in.join(RESULTS_FILE));
+        for folder in [
+            aside.join(RECORDS_DIR),
+            aside,
+            self.works_in.join(RECORDS_DIR),
+            self.works_in.clone(),
+        ] {
+            // Only when nothing else is left in it.
+            let _ = std::fs::remove_dir(folder);
+        }
+    }
+}
+
+/// What became of the results.
+#[derive(Debug)]
+pub(super) struct Kept {
+    /// Where they are.
+    pub(super) file: Option<PathBuf>,
+    /// Why they are not where they were to be.
+    pub(super) not_written: Option<String>,
+}
+
+impl Kept {
+    pub(super) fn of(written: Result<PathBuf, String>) -> Self {
+        match written {
+            Ok(file) => Self {
+                file: Some(file),
+                not_written: None,
+            },
+            Err(why) => Self {
+                file: None,
+                not_written: Some(why),
+            },
+        }
+    }
+}
+
+/// The files that were moved, each from where to where, in order.
+#[derive(Debug, Default)]
+struct Moved {
+    steps: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Moved {
+    fn step(&mut self, from: &Path, to: PathBuf) -> io::Result<()> {
+        std::fs::rename(from, &to)?;
+        self.steps.push((from.to_path_buf(), to));
+        Ok(())
+    }
+
+    /// Moves every file back, the last one first. Returns those that stayed:
+    /// where each is, where it belongs, and why.
+    fn undo(self) -> Vec<(PathBuf, PathBuf, io::Error)> {
+        let back = self.steps.into_iter().rev();
+        back.filter_map(|(from, to)| {
+            let error = std::fs::rename(&to, &from).err()?;
+            Some((to, from, error))
+        })
+        .collect()
     }
 }
 

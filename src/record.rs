@@ -1237,6 +1237,24 @@ pub struct ToolCallRecord {
     pub in_words: Option<String>,
 }
 
+impl ToolCallRecord {
+    /// Whether the call was refused because it needed a yes and there was
+    /// nobody to give one.
+    ///
+    /// So are the calls that a job or an evaluation did not approve in
+    /// writing. A person's no, an approval mode of `deny`, a rule of
+    /// `[tool_policy]` and the no of a program's own approval hook are
+    /// decisions, and not counted here.
+    #[must_use]
+    pub fn had_nobody_to_ask(&self) -> bool {
+        self.decision == ToolDecision::Refused
+            && match &self.result {
+                ToolResult::Error(told) => crate::approval::refusal::is_for_want_of_a_yes(told),
+                _ => self.answered == Some(DecidedBy::Unanswered),
+            }
+    }
+}
+
 fn now() -> String {
     timestamp(chrono::Utc::now())
 }

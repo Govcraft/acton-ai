@@ -1387,6 +1387,12 @@ no part in what fails the command.
 The report also lists cases only one of the runs
 has, and says when the dataset file itself has changed.
 
+When a trial's provider failed or its grader could not tell, the report also
+says how many of the judged answers passed, such as `8 of 12 judged answers
+passed`. A model that gave no answer, used up its rounds or went in circles is
+judged: it was wrong. The pass rate, and what fails the command, count every
+trial.
+
 What fails the command:
 
 - With neither `--fail-under` nor `--baseline`, any failed trial.
