@@ -1427,12 +1427,17 @@ cases that all changed the same way. "This may be chance" does not mean that
 the runs are equally good: more cases can still show a difference. When the two
 runs had different numbers of trials, the test takes only the first trials of
 each case, as many as both runs have, and the line says how many. Give both runs
-the same `--trials` to use them all. Trials that failed at the provider or could
-not be judged count for the weaker run in this test, so an outage is never called
-more than chance. A baseline that lists no trials gets no such
+the same `--trials` to use them all. The rates, their change and the cases that got
+worse or better go by the answers that could be judged. A case without one in either
+run is left out, and the line then says `4 of 6 shared cases`. The bar counts those
+answers as failed, so when that makes a difference the report adds the rates it goes
+by. In the exact test such trials count for the weaker run, so an outage is never
+called more than chance. A baseline that lists no trials gets no such
 line. In
 `results.json` the figure is `comparison.change_by_chance`, from 0 to 1. It has
-no part in what fails the command.
+no part in what fails the command. `comparison.judged_cases` is how many cases are
+compared when not all are, and `comparison.counted_as_failed` has the bar's rates when
+they are others.
 The report also lists cases only one of the runs
 has, and says when the dataset file itself has changed.
 

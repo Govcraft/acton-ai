@@ -151,6 +151,11 @@ impl TrialError {
         THE_MODELS_DOING.iter().any(named) && !self.is_of_a_cap()
     }
 
+    /// Whether a trial that ended so says nothing about its answer.
+    pub(super) fn says_nothing(&self) -> bool {
+        !self.is_the_models_doing()
+    }
+
     /// Whether the trial was refused a request at a spending cap.
     ///
     /// Up to version 0.44 an evaluation went on after a cap, and every trial
@@ -199,7 +204,7 @@ impl TrialResult {
     pub fn outcome(&self) -> TrialOutcome {
         match &self.error {
             _ if self.passed => TrialOutcome::Right,
-            Some(error) if !error.is_the_models_doing() => TrialOutcome::NotJudged,
+            Some(error) if error.says_nothing() => TrialOutcome::NotJudged,
             _ => TrialOutcome::Wrong,
         }
     }

@@ -13,8 +13,8 @@ use tokio::sync::mpsc;
 
 use super::progress::{end_the_line, line, of_a_cap, seconds};
 use super::report::{
-    between, counted, first_reason_in, for_the_bar, not_judged_of, of_the_bar, passed, plainly,
-    the_one_reason,
+    between, counted, first_reason_in, for_the_bar, not_judged_of, of_the_bar, over_cases, passed,
+    plainly, the_one_reason, NOTHING_COMPARED,
 };
 use super::{
     has_a_bar, in_copies, in_words, not_copied, not_prepared, or_not_written, say_copies_left,
@@ -775,6 +775,10 @@ fn against_the_baseline(text: &mut String, results: &LineupResults, ran: &[Candi
     };
     let _ = writeln!(text, "\nAgainst {}:", first.baseline);
     for (name, comparison) in compared {
+        if comparison.compared_cases() == 0 {
+            let _ = writeln!(text, "  {name}  {NOTHING_COMPARED}");
+            continue;
+        }
         let sure = if !is_a_change(comparison.change) {
             ""
         } else if comparison.is_shown() {
@@ -786,7 +790,7 @@ fn against_the_baseline(text: &mut String, results: &LineupResults, ran: &[Candi
             text,
             "  {name}  {:+.1} points over {}{sure}",
             comparison.change * 100.0,
-            counted(comparison.shared_cases, "shared case")
+            over_cases(comparison)
         );
     }
 }

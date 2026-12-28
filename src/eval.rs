@@ -72,7 +72,7 @@ mod trial;
 mod verdict;
 mod written;
 
-pub use compare::{Baseline, BaselineCase, CaseChange, Comparison};
+pub use compare::{Baseline, BaselineCase, CaseChange, Comparison, CountedChange};
 pub use dataset::DatasetFile;
 pub use earlier::{EarlierResults, EvalFolder};
 pub use error::{EvalError, EvalErrorKind, EvalFile};
