@@ -53,6 +53,7 @@ fn baseline(cases: &[(&str, f64)]) -> Baseline {
             .map(|(id, pass_rate)| BaselineCase {
                 id: (*id).to_string(),
                 pass_rate: *pass_rate,
+                trials_passed: Vec::new(),
             })
             .collect(),
     }
@@ -216,34 +217,89 @@ fn a_comparison_pairs_the_cases_both_runs_have() {
     assert_eq!(comparison.only_in_baseline, ["gone"]);
     assert_eq!(comparison.only_in_this_run, ["new"]);
     assert!(comparison.dataset_changed);
+    // The baseline has rates and no trials, so nobody can say.
+    assert_eq!(comparison.change_by_chance, None);
+    assert!(!comparison.is_shown());
+}
+
+/// Compares runs of the same cases. Each case is how many of its trials
+/// passed, the first ones, out of how many: in the earlier run, then now.
+fn change_of(cases: &[[(usize, usize); 2]]) -> Comparison {
+    let run = |at: usize| -> Vec<CaseResult> {
+        let numbered = cases.iter().enumerate();
+        numbered
+            .map(|(id, runs)| case(&id.to_string(), runs[at].0, runs[at].1))
+            .collect()
+    };
+    let mut before = EvalResults::read(&saved("later.json")).expect("the results read");
+    before.cases = run(0);
+    let before = Baseline::of("old.json", &before).expect("it ran whole");
+    Comparison::between(&before, &dataset("same"), &run(1)).expect("they share cases")
 }
 
 #[test]
 fn a_change_is_shown_only_when_enough_cases_changed_the_same_way() {
     // Every case got better, so the interval has no width: it leaves out
-    // zero with two cases as it does with six.
-    let compared = |cases: usize, before: f64| {
-        let ids: Vec<String> = (0..cases).map(|id| id.to_string()).collect();
-        let earlier: Vec<(&str, f64)> = ids.iter().map(|id| (id.as_str(), before)).collect();
-        let now: Vec<CaseResult> = ids.iter().map(|id| case(id, 4, 4)).collect();
-        Comparison::between(&baseline(&earlier), &dataset("same"), &now).expect("they share cases")
-    };
-    let few = compared(5, 0.0);
+    // zero with five cases as it does with six.
+    let few = change_of(&[[(0, 4), (4, 4)]; 5]);
     assert_eq!(few.change_interval_95, Some([1.0, 1.0]));
     assert_eq!(few.change_by_chance, Some(0.0625));
     assert!(!few.is_shown());
-    assert!(compared(6, 0.0).is_shown());
-    // The earlier run had three trials of each case, and this one four.
-    assert!(compared(6, 2.0 / 3.0).is_shown());
-    assert!(!compared(6, 1.0).is_shown());
+    let enough = change_of(&[[(0, 4), (4, 4)]; 6]);
+    assert_eq!(enough.change_by_chance, Some(0.03125));
+    assert_eq!(enough.trials_compared, None);
+    assert!(enough.is_shown());
+    assert!(!change_of(&[[(4, 4), (4, 4)]; 6]).is_shown());
 
     // Files written before 0.45 have no such field and claim nothing.
-    let mut older = serde_json::to_value(compared(6, 0.0)).expect("it serializes");
+    let mut older = serde_json::to_value(enough).expect("it serializes");
     let fields = older.as_object_mut().expect("an object");
     fields.remove("change_by_chance").expect("it was there");
     let older: Comparison = serde_json::from_value(older).expect("it reads");
     assert_eq!(older.change_by_chance, None);
     assert!(!older.is_shown());
+}
+
+#[test]
+fn runs_with_other_numbers_of_trials_are_held_to_as_many_of_each() {
+    // One trial that passed says as much as ten of which nine did: the
+    // first of them passed too. Over all trials every case got worse.
+    let one_against_ten = change_of(&[[(1, 1), (9, 10)]; 12]);
+    assert!(one_against_ten.change < 0.0);
+    assert_eq!(one_against_ten.change_by_chance, Some(1.0));
+    assert_eq!(one_against_ten.trials_compared, Some(1));
+    assert!(!one_against_ten.is_shown());
+
+    // Where the first trials differ as well, they show it.
+    assert!(change_of(&[[(1, 1), (0, 10)]; 6]).is_shown());
+    assert!(change_of(&[[(0, 10), (1, 1)]; 6]).is_shown());
+
+    // Eight cases got better in their first two trials and worse over all
+    // five. The first two don't show that they got worse.
+    let turned = change_of(&[[(1, 2), (2, 5)]; 8]);
+    assert!(turned.change < 0.0);
+    assert_eq!(turned.change_by_chance, Some(1.0));
+}
+
+#[test]
+fn a_baseline_file_says_which_trials_passed_when_it_lists_them() {
+    let listed = Baseline::read(&saved("earlier.json")).expect("the baseline reads");
+    let whole = EvalResults::read(&saved("earlier.json")).expect("the results read");
+    let name = listed.name.clone();
+    assert_eq!(Some(listed), Baseline::of(name, &whole));
+
+    let read = |trials: &str| {
+        let (_dir, path) = written(&format!(
+            r#"{{"schemaVersion": 1, "dataset": {{"path": "c", "blake3": "x", "cases": 1}},
+                "cases": [{{"id": "a", "pass_rate": 0.5, "trials": {trials}}}]}}"#
+        ));
+        let mut read = Baseline::read(&path).expect("the baseline reads");
+        read.cases.remove(0).trials_passed
+    };
+    assert_eq!(read(r#"[{"trial": 1}]"#), Vec::<bool>::new());
+    // In the order of their numbers, whatever the order in the file.
+    let turned = r#"[{"trial": 2, "passed": false}, {"trial": 1, "passed": true}]"#;
+    assert_eq!(read(turned), [true, false]);
 }
 
 #[test]

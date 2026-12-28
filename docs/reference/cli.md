@@ -1298,7 +1298,11 @@ the line after it does not go by it. It comes from an exact test: if the two
 runs were equally good, how often would they still differ this much? At 5% or
 less the report calls the change more than chance. That takes at least six
 cases that all changed the same way. "This may be chance" does not mean that
-the runs are equally good: more cases can still show a difference. In
+the runs are equally good: more cases can still show a difference. When the two
+runs had different numbers of trials, the test takes only the first trials of
+each case, as many as both runs have, and the line says how many. Give both runs
+the same `--trials` to use them all. A baseline that lists no trials gets no such
+line. In
 `results.json` the figure is `comparison.change_by_chance`, from 0 to 1. It has
 no part in what fails the command.
 The report also lists cases only one of the runs

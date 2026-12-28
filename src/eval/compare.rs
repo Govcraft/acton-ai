@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::chance;
 use super::error::{EvalError, EvalErrorKind, EvalFile};
-use super::results::{read_layout, CaseResult, DatasetInfo, EvalResults, TrialError};
+use super::results::{read_layout, CaseResult, DatasetInfo, EvalResults, TrialError, TrialResult};
 use super::stats::{mean, standard_error, TOLERANCE};
 
 /// The z value for a two-sided 95% interval.
@@ -34,6 +34,10 @@ pub struct BaselineCase {
     pub id: String,
     /// How often it passed, from 0 to 1.
     pub pass_rate: f64,
+    /// Whether each of its trials passed, in the order they were numbered.
+    /// Empty when the file does not say.
+    #[serde(skip)]
+    pub trials_passed: Vec<bool>,
 }
 
 impl Baseline {
@@ -67,6 +71,10 @@ impl Baseline {
         #[derive(Deserialize)]
         struct SavedTrial {
             #[serde(default)]
+            trial: usize,
+            #[serde(default)]
+            passed: Option<bool>,
+            #[serde(default)]
             error: Option<TrialError>,
         }
 
@@ -86,7 +94,18 @@ impl Baseline {
         Ok(Self {
             name: path.display().to_string(),
             dataset: saved.dataset,
-            cases: saved.cases.into_iter().map(|saved| saved.case).collect(),
+            cases: saved
+                .cases
+                .into_iter()
+                .map(|mut saved| {
+                    saved.trials.sort_by_key(|trial| trial.trial);
+                    let passed: Option<_> = saved.trials.iter().map(|trial| trial.passed).collect();
+                    BaselineCase {
+                        trials_passed: passed.unwrap_or_default(),
+                        ..saved.case
+                    }
+                })
+                .collect(),
         })
     }
 
@@ -109,6 +128,7 @@ impl Baseline {
                 .map(|case| BaselineCase {
                     id: case.id.clone(),
                     pass_rate: case.pass_rate,
+                    trials_passed: case.trials.iter().map(|trial| trial.passed).collect(),
                 })
                 .collect(),
         })
@@ -145,10 +165,17 @@ pub struct Comparison {
     pub change_interval_95: Option<[f64; 2]>,
     /// How often two equally good runs would differ by as much as this or
     /// more, from 0 to 1. It comes from an exact test over the shared cases,
-    /// which holds for a handful of them too. `None` in files written before
-    /// version 0.45.
+    /// which holds for a handful of them too.
+    ///
+    /// `None` in files written before version 0.45, and when the baseline
+    /// does not say which trials passed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_by_chance: Option<f64>,
+    /// How many trials of each case `change_by_chance` goes by, when a run
+    /// had more. The test holds only for equally many, so it takes the first
+    /// ones of the other run, whatever came of them. `change` is over all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trials_compared: Option<usize>,
     /// Cases whose pass rate fell, largest fall first.
     pub regressed: Vec<CaseChange>,
     /// Cases whose pass rate rose, largest rise first.
@@ -221,10 +248,7 @@ impl Comparison {
         let differences: Vec<f64> = shared.iter().map(|case| case.now - case.baseline).collect();
         let change = mean(&differences);
         let change_stderr = standard_error(&differences);
-        let pairs: Vec<(f64, f64)> = shared
-            .iter()
-            .map(|case| (case.baseline, case.now))
-            .collect();
+        let by_chance = ByChance::of(baseline, cases, change);
 
         let moved = |worse: bool| {
             let mut moved: Vec<CaseChange> = shared
@@ -255,7 +279,8 @@ impl Comparison {
             change_stderr,
             change_interval_95: change_stderr
                 .map(|error| [change - Z_95 * error, change + Z_95 * error]),
-            change_by_chance: Some(chance::of_a_change_like(&pairs)),
+            change_by_chance: by_chance.map(|it| it.chance),
+            trials_compared: by_chance.and_then(|it| it.trials),
             regressed: moved(true),
             improved: moved(false),
             only_in_baseline: baseline
@@ -271,5 +296,55 @@ impl Comparison {
                 .collect(),
             dataset_changed: baseline.dataset.blake3 != dataset.blake3,
         })
+    }
+}
+
+/// How often chance alone would make as large a change.
+#[derive(Debug, Clone, Copy)]
+struct ByChance {
+    chance: f64,
+    /// How many trials of each case it goes by, when a run had more.
+    trials: Option<usize>,
+}
+
+impl ByChance {
+    /// Of a `change` between `baseline` and `cases`. `None` when nobody can
+    /// say, because the baseline does not list its trials.
+    fn of(baseline: &Baseline, cases: &[CaseResult], change: f64) -> Option<Self> {
+        let before: BTreeMap<&str, &[bool]> = baseline
+            .cases
+            .iter()
+            .map(|case| (case.id.as_str(), case.trials_passed.as_slice()))
+            .collect();
+        let shared: Vec<(&[bool], &[TrialResult])> = cases
+            .iter()
+            .filter_map(|case| Some((*before.get(case.id.as_str())?, case.trials.as_slice())))
+            .collect();
+        let counts = || {
+            let both = shared.iter().map(|(before, now)| [before.len(), now.len()]);
+            both.flatten()
+        };
+        let fewest = counts().min().filter(|fewest| *fewest > 0)?;
+        let trials = counts().any(|count| count > fewest).then_some(fewest);
+
+        // The first of each, by their number and not by what came of them.
+        let pairs: Vec<(usize, usize)> = shared
+            .iter()
+            .map(|(before, now)| {
+                let before = before[..fewest].iter().filter(|passed| **passed);
+                let now = now[..fewest].iter().filter(|trial| trial.passed);
+                (before.count(), now.count())
+            })
+            .collect();
+        let sum_before: usize = pairs.iter().map(|(before, _)| before).sum();
+        let sum_now: usize = pairs.iter().map(|(_, now)| now).sum();
+        // With trials left out, the others can point the other way than the
+        // change over all of them. They don't show that change then.
+        let chance = if (sum_now > sum_before) == (change > 0.0) {
+            chance::of_a_change_like(&pairs)
+        } else {
+            1.0
+        };
+        Some(Self { chance, trials })
     }
 }

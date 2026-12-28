@@ -9,13 +9,15 @@
 //! made from a standard error does not: with a handful of cases it is too
 //! narrow, and with cases that all changed alike it has no width at all.
 //!
-//! # Whole numbers
+//! # As many trials of each
 //!
-//! A results file holds rates, not counts, and the two runs may have had
-//! different numbers of trials. A rate is a fraction of two counts, and the
-//! fraction with the smallest denominator can be read back from it. All
-//! rates are then brought to one denominator, so that sums are compared as
-//! whole numbers and never as rounded ones.
+//! Turning a case around is fair only when both runs tried it equally often.
+//! One trial comes out as 0 or 1, while ten come close to the true rate. On
+//! easy cases that alone makes one run look better: in a simulation of 20
+//! cases that pass 95 times in 100, one trial against ten passed for a
+//! difference in 31 of 100 tries. So the caller takes as many trials of a
+//! case from each run as both have, and gives their passes. Those are whole
+//! numbers, and sums of them are compared without rounding.
 //!
 //! # Time and memory
 //!
@@ -23,17 +25,8 @@
 //! Sums farther out than [`REACH`] standard deviations are not followed:
 //! together they are about one way in 10^17, and they are added to the
 //! answer, so it can only be too high. Should the work still pass
-//! [`MOST_WORK`], or a rate be no such fraction, the answer is Hoeffding's
-//! bound. That is too high as well: it can miss a difference and never makes
-//! one up.
-
-/// The most trials of a case that a rate is read back as.
-const MOST_TRIALS: u32 = 1_000;
-
-/// How far a rate may be from a fraction and still be it. Two different
-/// fractions of up to [`MOST_TRIALS`] are at least a thousand times as
-/// far apart.
-const SAME_RATE: f64 = 1e-9;
+//! [`MOST_WORK`], the answer is Hoeffding's bound. That is too high as well:
+//! it can miss a difference and never makes one up.
 
 /// How many standard deviations of the sum are followed.
 const REACH: f64 = 9.0;
@@ -46,22 +39,33 @@ const MOST_WORK: f64 = 1e9;
 const MOST_SUMS: f64 = 4e6;
 
 /// How often two equally good runs would differ by as much as `pairs` do or
-/// more, from 0 to 1. Each pair is one case's rate in the one run and in the
-/// other. 1 when nothing differs.
-pub(super) fn of_a_change_like(pairs: &[(f64, f64)]) -> f64 {
-    let Some(differences) = in_whole_numbers(pairs) else {
-        let differences: Vec<f64> = pairs.iter().map(|(one, other)| other - one).collect();
-        return at_most(&differences);
-    };
-    let as_floats: Vec<f64> = differences.iter().map(|d| *d as f64).collect();
-    let spread = REACH * as_floats.iter().map(|d| d * d).sum::<f64>().sqrt();
-    let farthest: f64 = as_floats.iter().map(|d| d.abs()).sum();
-    let followed = spread.ceil().min(farthest);
+/// more, from 0 to 1. Each pair is how many trials of one case passed in the
+/// one run and in the other, out of equally many. 1 when nothing differs.
+pub(super) fn of_a_change_like(pairs: &[(usize, usize)]) -> f64 {
+    // A case that came out the same is the same turned around.
+    let mut differences: Vec<i64> = pairs
+        .iter()
+        .map(|(one, other)| whole(*other) - whole(*one))
+        .filter(|difference| *difference != 0)
+        .collect();
+    // In steps as large as they all allow, so that there are fewer sums.
+    let step = differences.iter().fold(0, |step, d| divisor(step, d.abs()));
+    for difference in &mut differences {
+        *difference /= step;
+    }
+
+    let squares: f64 = differences.iter().map(|d| (*d as f64).powi(2)).sum();
+    let farthest: f64 = differences.iter().map(|d| d.abs() as f64).sum();
+    let followed = (REACH * squares.sqrt()).ceil().min(farthest);
     let sums = 2.0 * followed + 1.0;
-    if sums > MOST_SUMS || sums * as_floats.len() as f64 > MOST_WORK {
-        return at_most(&as_floats);
+    if sums > MOST_SUMS || sums * differences.len() as f64 > MOST_WORK {
+        return at_most(squares, differences.iter().sum::<i64>() as f64);
     }
     counted(&differences, followed as usize)
+}
+
+fn whole(count: usize) -> i64 {
+    i64::try_from(count).unwrap_or(i64::MAX)
 }
 
 /// The share of the ways to turn `differences` around whose sum is at least
@@ -92,60 +96,10 @@ fn counted(differences: &[i64], farthest: usize) -> f64 {
     (as_far.map(|(_, share)| share).sum::<f64>() + lost).min(1.0)
 }
 
-/// Hoeffding's bound on the same share: it is never higher than this.
-fn at_most(differences: &[f64]) -> f64 {
-    let squares: f64 = differences.iter().map(|d| d * d).sum();
-    let sum: f64 = differences.iter().sum();
-    if squares <= 0.0 {
-        return 1.0;
-    }
+/// Hoeffding's bound on the same share, for differences that add up to
+/// `sum` and whose squares add up to `squares`. The share is never higher.
+fn at_most(squares: f64, sum: f64) -> f64 {
     (2.0 * (-sum * sum / (2.0 * squares)).exp()).min(1.0)
-}
-
-/// The differences between the rates of `pairs`, as multiples of the
-/// largest fraction they all are multiples of. Pairs that are alike are left
-/// out: turning them around changes nothing. `None` when a rate is no
-/// fraction of two counts, or when there is no common denominator of a
-/// workable size.
-fn in_whole_numbers(pairs: &[(f64, f64)]) -> Option<Vec<i64>> {
-    let mut fractions = Vec::with_capacity(pairs.len());
-    let mut common = 1;
-    for (one, other) in pairs {
-        let (one, other) = (fraction(*one)?, fraction(*other)?);
-        for (_, of) in [one, other] {
-            common = common / divisor(common, of) * of;
-            if common > i64::from(MOST_TRIALS) * i64::from(MOST_TRIALS) {
-                return None;
-            }
-        }
-        fractions.push((one, other));
-    }
-    let mut differences: Vec<i64> = fractions
-        .into_iter()
-        .map(|((one, of_one), (other, of_other))| {
-            other * (common / of_other) - one * (common / of_one)
-        })
-        .filter(|difference| *difference != 0)
-        .collect();
-    let shared = differences
-        .iter()
-        .fold(0, |shared, d| divisor(shared, d.abs()));
-    for difference in &mut differences {
-        *difference /= shared;
-    }
-    Some(differences)
-}
-
-/// `rate` as passed trials over trials, in lowest terms.
-fn fraction(rate: f64) -> Option<(i64, i64)> {
-    if !(0.0..=1.0).contains(&rate) {
-        return None;
-    }
-    (1..=MOST_TRIALS).find_map(|of| {
-        let passed = (rate * f64::from(of)).round();
-        let same = (rate - passed / f64::from(of)).abs() <= SAME_RATE;
-        same.then_some((passed as i64, i64::from(of)))
-    })
 }
 
 /// The greatest common divisor. That of a number and zero is the number.
@@ -162,36 +116,38 @@ mod tests {
     use std::time::{Duration, Instant};
 
     /// Every way to turn the differences around, one by one.
-    fn listed(pairs: &[(f64, f64)]) -> f64 {
-        let differences: Vec<f64> = pairs.iter().map(|(one, other)| other - one).collect();
-        let seen = differences.iter().sum::<f64>().abs();
+    fn listed(pairs: &[(usize, usize)]) -> f64 {
+        let differences: Vec<i64> = pairs
+            .iter()
+            .map(|(one, other)| whole(*other) - whole(*one))
+            .collect();
+        let seen = differences.iter().sum::<i64>().abs();
         let ways = 1_u32 << differences.len();
         let as_far = (0..ways).filter(|way| {
             let turned = differences.iter().enumerate();
-            let sum: f64 = turned
+            let sum: i64 = turned
                 .map(|(at, d)| if way >> at & 1 == 1 { -d } else { *d })
                 .sum();
-            sum.abs() >= seen - 1e-9
+            sum.abs() >= seen
         });
         as_far.count() as f64 / f64::from(ways)
     }
 
-    /// `cases` pairs of rates that look scattered and are the same each
-    /// time, of `before` and `after` trials.
-    fn scattered(cases: u32, before: u32, after: u32) -> Vec<(f64, f64)> {
-        let rate = |mixed: u32, of: u32| f64::from(mixed % (of + 1)) / f64::from(of);
+    /// `cases` pairs of counts out of `trials` that look scattered and are
+    /// the same each time.
+    fn scattered(cases: usize, trials: usize) -> Vec<(usize, usize)> {
         (0..cases)
             .map(|case| {
-                let mixed = case.wrapping_mul(2_654_435_761) >> 7;
-                (rate(mixed, before), rate(mixed / 97, after))
+                let mixed = (case * 2_654_435 + 7_919) >> 3;
+                (mixed % (trials + 1), mixed / 97 % (trials + 1))
             })
             .collect()
     }
 
     #[test]
     fn it_is_the_share_of_all_ways_to_turn_the_differences_around() {
-        for (cases, before, after) in [(1, 1, 1), (5, 3, 3), (12, 3, 3), (13, 2, 5), (14, 7, 10)] {
-            let pairs = scattered(cases, before, after);
+        for (cases, trials) in [(1, 1), (5, 3), (12, 3), (13, 5), (14, 10)] {
+            let pairs = scattered(cases, trials);
             let (exact, listed) = (of_a_change_like(&pairs), listed(&pairs));
             assert!(
                 (exact - listed).abs() < 1e-12,
@@ -202,19 +158,19 @@ mod tests {
 
     #[test]
     fn six_cases_that_all_changed_alike_are_the_fewest_that_show_anything() {
-        let all_better = |cases| of_a_change_like(&vec![(0.0, 1.0); cases]);
+        let all_better = |cases| of_a_change_like(&vec![(0, 3); cases]);
         assert_eq!(all_better(2), 0.5);
         assert_eq!(all_better(5), 0.0625);
         assert_eq!(all_better(6), 0.03125);
         // Cases that did not change say nothing either way.
-        let mut pairs = vec![(1.0, 1.0); 40];
-        pairs.extend([(0.0, 1.0); 5]);
+        let mut pairs = vec![(3, 3); 40];
+        pairs.extend([(0, 1); 5]);
         assert_eq!(of_a_change_like(&pairs), 0.0625);
     }
 
     #[test]
     fn it_is_the_same_whichever_run_came_first() {
-        let pairs = scattered(30, 3, 4);
+        let pairs = scattered(30, 4);
         let turned: Vec<_> = pairs.iter().map(|(one, other)| (*other, *one)).collect();
         assert_eq!(of_a_change_like(&pairs), of_a_change_like(&turned));
     }
@@ -222,50 +178,43 @@ mod tests {
     #[test]
     fn nothing_that_differs_is_certainly_chance() {
         assert_eq!(of_a_change_like(&[]), 1.0);
-        assert_eq!(of_a_change_like(&[(0.5, 0.5), (1.0, 1.0)]), 1.0);
+        assert_eq!(of_a_change_like(&[(2, 2), (0, 0)]), 1.0);
         // They differ, and cancel out.
-        assert_eq!(of_a_change_like(&[(0.0, 1.0), (1.0, 0.0)]), 1.0);
+        assert_eq!(of_a_change_like(&[(0, 1), (1, 0)]), 1.0);
     }
 
     #[test]
-    fn rates_of_different_numbers_of_trials_are_compared_as_whole_numbers() {
-        // A third less is as far as a sixth and a sixth: a tie that rounded
-        // sums can miss.
-        let pairs = [(1.0 / 3.0, 0.0), (0.5, 1.0 / 3.0), (0.5, 1.0 / 3.0)];
-        assert_eq!(in_whole_numbers(&pairs), Some(vec![-2, -1, -1]));
-        assert_eq!(of_a_change_like(&pairs), 0.25);
-        assert_eq!(fraction(2.0 / 3.0), Some((2, 3)));
-        assert_eq!(fraction(997.0 / 1_000.0), Some((997, 1_000)));
-    }
-
-    #[test]
-    fn a_rate_nobody_counted_is_held_to_the_higher_bound() {
-        let odd = std::f64::consts::FRAC_1_PI;
-        let pairs = vec![(odd, 1.0); 8];
-        assert_eq!(in_whole_numbers(&pairs), None);
-        let bound = of_a_change_like(&pairs);
-        let exact = of_a_change_like(&vec![(0.0, 1.0); 8]);
-        assert!(exact < bound && bound < 0.05, "{exact}, {bound}");
-        assert_eq!(of_a_change_like(&[(f64::NAN, 1.0)]).min(1.0), 1.0);
+    fn a_difference_as_far_off_as_what_was_seen_counts() {
+        // Two less is as far as one less and one less.
+        assert_eq!(of_a_change_like(&[(2, 0), (3, 2), (3, 2)]), 0.25);
     }
 
     #[test]
     fn some_thousand_cases_take_no_time_to_speak_of() {
-        for (cases, before, after) in [(5_000, 3, 5), (5_000, 10, 10), (3_000, 997, 1_000)] {
-            let pairs = scattered(cases, before, after);
+        for (cases, trials) in [(5_000, 3), (5_000, 10), (3_000, 1_000)] {
+            let pairs = scattered(cases, trials);
             let began = Instant::now();
             let chance = of_a_change_like(&pairs);
             assert!(
                 began.elapsed() < Duration::from_secs(20),
-                "{cases}, {before}"
+                "{cases}, {trials}"
             );
             assert!((0.0..=1.0).contains(&chance), "{chance}");
         }
-        // Where most sums are left out, what is left out is counted in.
+    }
+
+    #[test]
+    fn what_is_left_out_is_counted_in() {
         let differences = vec![1; 400];
         let whole = counted(&differences[..100], 100);
         let most_of_it = counted(&differences[..100], 90);
         assert!(whole <= most_of_it && most_of_it < 1e-17, "{most_of_it}");
         assert!(counted(&differences, 20) >= counted(&differences, 400));
+        for sum in [0.0, 8.0, 20.0, 60.0] {
+            let least = (200.0 + sum / 2.0) as usize;
+            let differences: Vec<i64> =
+                (0..400).map(|at| if at < least { 1 } else { -1 }).collect();
+            assert!(counted(&differences, 400) <= at_most(400.0, sum), "{sum}");
+        }
     }
 }
