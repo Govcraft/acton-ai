@@ -87,7 +87,12 @@ pub(super) async fn make(
             .map_err(|error| AgainErrorKind::SettingRefused(error.to_string()))?;
     }
     let not_on_record = sent.missing();
-    if next.is_some() {
+    if let Some(next) = &next {
+        if !next.waiting.is_empty() {
+            let files = next.waiting.iter().map(|file| file.path.clone());
+            let files = files.collect();
+            return Err(AgainErrorKind::FilesWait { files }.into());
+        }
         can_be_compared(&whom, &not_on_record)?;
     }
     let credential_replaced = sent
@@ -239,7 +244,6 @@ async fn compare(
         location: asks.location.clone(),
         priced: ai.is_priced(name),
         cost_microusd: cost.map(|cost| cost.total_microusd),
-        waiting: next.waiting.clone(),
     };
     Ok((now, compared))
 }

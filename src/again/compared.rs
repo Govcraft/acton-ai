@@ -8,9 +8,8 @@ use serde_json::Value;
 use super::launch::Side;
 use super::sent::by_heading;
 use super::{PromptFrom, SentWith};
-use crate::agreements::FileShown;
 use crate::config::scrub::scrub_extra_body;
-use crate::llm::SamplingParams;
+use crate::llm::{ReasoningEffort, SamplingParams};
 use crate::prompt::today::without_date;
 use crate::providers::ProviderLocation;
 use crate::secrets::Secrets;
@@ -35,9 +34,27 @@ pub struct Compared {
     /// dollar. It is a guess at what one run costs, since models count
     /// tokens differently. `None` without a price.
     pub cost_microusd: Option<u64>,
-    /// The instruction files that the second set is not sent, because the
-    /// person is yet to be asked about them.
-    pub waiting: Vec<FileShown>,
+}
+
+impl Compared {
+    /// Whether the second set reasons with more effort than the first, so
+    /// that its runs can take much longer.
+    ///
+    /// Where a set names no effort its service decides, and that counts as
+    /// medium.
+    #[must_use]
+    pub fn raises_effort(&self) -> bool {
+        let level = |name: &Option<String>| match name {
+            Some(name) => ReasoningEffort::from_name(name),
+            None => Some(ReasoningEffort::Medium),
+        };
+        self.differs.iter().any(|difference| match difference {
+            Difference::Setting { name, from, to } if name == "reasoning_effort" => {
+                matches!((level(from), level(to)), (Some(from), Some(to)) if from < to)
+            }
+            _ => false,
+        })
+    }
 }
 
 /// One thing that the two sets of runs are sent differently.
@@ -246,6 +263,36 @@ mod tests {
             other => panic!("{other:?}"),
         });
         changes.collect()
+    }
+
+    #[test]
+    fn effort_goes_up_only_from_a_lower_level() {
+        let raises = |from: Option<&str>, to: Option<&str>| {
+            let setting = Difference::Setting {
+                name: "reasoning_effort".to_string(),
+                from: from.map(str::to_string),
+                to: to.map(str::to_string),
+            };
+            let compared = Compared {
+                differs: vec![setting],
+                provider: "local".to_string(),
+                model: "small".to_string(),
+                location: ProviderLocation::ThisMachine,
+                priced: false,
+                cost_microusd: None,
+            };
+            compared.raises_effort()
+        };
+        assert!(raises(Some("low"), Some("high")) && raises(None, Some("high")));
+        assert!(raises(Some("low"), None));
+        for (from, to) in [
+            (Some("high"), Some("low")),
+            (None, Some("low")),
+            (Some("high"), None),
+            (Some("low"), Some("its own")),
+        ] {
+            assert!(!raises(from, to), "{from:?} {to:?}");
+        }
     }
 
     #[test]

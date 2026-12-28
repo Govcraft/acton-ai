@@ -242,7 +242,7 @@ impl Sources {
     }
 
     /// Asks about each instruction file that waits for the person's word.
-    async fn settle_files(&self) {
+    pub(super) async fn settle_files(&self) {
         let Some(desk) = &self.agents else { return };
         let _one = self.asking.lock().await;
         while let Some((shown, question)) = desk.next().await {
