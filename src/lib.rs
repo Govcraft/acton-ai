@@ -105,6 +105,7 @@ pub mod memory;
 pub mod mention;
 pub mod messages;
 mod owner_only;
+#[cfg(feature = "pictures")]
 pub mod pictures;
 pub mod plain_math;
 pub mod policy;
