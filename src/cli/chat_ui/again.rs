@@ -599,10 +599,13 @@ fn wrapped(text: &str, room: usize) -> Vec<String> {
 }
 
 /// How often the runs of a set passed, and how far to trust that. `None`
-/// where `tally` holds no answer.
-fn passed(rate: Option<PassRate>, tally: &Tally) -> Option<String> {
-    let mut said = match rate {
+/// where `tally` holds no answer. `checked` says that the answers were held
+/// to a check.
+fn passed(rate: Option<PassRate>, tally: &Tally, checked: bool) -> Option<String> {
+    let mut said = match rate.filter(|_| checked) {
         _ if tally.answered == 0 => return None,
+        // The rate leaves out what the token limit cut off.
+        None if checked => "no answer is complete".to_string(),
         Some(rate) if rate.of > 1 => format!(
             "{} of {} passed, pass rate {:.1}% ({})",
             rate.passed,
@@ -647,16 +650,21 @@ fn change(change: &RateChange) -> Line {
 
 /// That the token limit cut off `count` answers of the runs `set`, in the
 /// words `eval` uses. A check that fails on such an answer may have failed
-/// for want of room.
-fn not_complete(count: usize, set: &str) -> Option<Line> {
+/// for want of room, so the pass rate leaves it out.
+fn not_complete(count: usize, set: &str, checked: bool) -> Option<Line> {
     let answers = match count {
         0 => return None,
         1 => format!("1 run's answer{set} is not"),
         count => format!("{count} runs' answers{set} are not"),
     };
+    let left_out = match count {
+        _ if !checked => "",
+        1 => ". The pass rate leaves it out",
+        _ => ". The pass rate leaves them out",
+    };
     Some(Line::of(
         Tone::Busy,
-        format!("  {answers} complete: the token limit (max_tokens) was reached"),
+        format!("  {answers} complete: the token limit (max_tokens) was reached{left_out}"),
     ))
 }
 
@@ -667,7 +675,7 @@ fn both(over: &RunsFinished, checked: bool) -> Vec<Line> {
         (RunSet::Recorded, "as recorded", over.rate),
         (RunSet::Now, "as set now ", over.rate_now),
     ] {
-        let said = passed(rate.filter(|_| checked), &over.tally_in(set));
+        let said = passed(rate, &over.tally_in(set), checked);
         let said = said.unwrap_or_else(|| "no run finished".to_string());
         lines.push(Line::plain(format!("  {name}   {said}")));
     }
@@ -675,7 +683,7 @@ fn both(over: &RunsFinished, checked: bool) -> Vec<Line> {
         (RunSet::Recorded, " as recorded"),
         (RunSet::Now, " as set now"),
     ] {
-        lines.extend(not_complete(over.tally_in(set).cut_off, name));
+        lines.extend(not_complete(over.tally_in(set).cut_off, name, checked));
     }
     lines.extend(over.change.as_ref().map(change));
     lines
@@ -742,9 +750,9 @@ pub(crate) fn summary(
     if compared {
         lines.append(&mut both(over, checked));
     } else {
-        let said = passed(over.rate.filter(|_| checked), &tally);
+        let said = passed(over.rate, &tally, checked);
         lines.extend(said.map(|said| Line::plain(format!("  {said}"))));
-        lines.extend(not_complete(tally.cut_off, ""));
+        lines.extend(not_complete(tally.cut_off, "", checked));
     }
     if differ_unseen(&over.runs, compared) {
         lines.push(Line::dim(
@@ -1311,12 +1319,16 @@ mod tests {
         assert_eq!(
             said[2],
             "  1 run's answer as recorded is not complete: the token limit (max_tokens) was \
-             reached"
+             reached. The pass rate leaves it out"
         );
         let marked = text(&row(&short.runs[4], true));
         assert!(marked
             .last()
             .is_some_and(|line| line.trim() == CUT_OFF_IN_CHAT));
+        short.runs.iter_mut().for_each(|run| run.cut_off = true);
+        (short.rate, short.rate_now, short.change) = (None, None, None);
+        let said = text(&summary(&short, true, true, None));
+        assert_eq!(said[0], "  as recorded   no answer is complete");
 
         // A row says which set it is of, and is as wide as any other.
         let mut now = run(2, RunEnding::Passed, "16 lines");

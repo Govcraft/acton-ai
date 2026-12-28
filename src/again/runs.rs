@@ -87,10 +87,11 @@ pub(super) async fn all(
     }
 }
 
-/// How many of the runs of `set` that answered passed. A run that did not finish
-/// says nothing about the answer, so it is not counted.
+/// How many of the runs of `set` that answered in full passed. A run that did
+/// not finish says nothing about the answer, and one that the token limit cut
+/// off can miss a check for want of room, so neither is counted.
 fn rate(runs: &[Run], set: RunSet) -> Option<PassRate> {
-    let of_set = || runs.iter().filter(|run| run.set == set);
+    let of_set = || runs.iter().filter(|run| run.set == set && !run.cut_off);
     let count = |holds: fn(&RunEnding) -> bool| of_set().filter(|r| holds(&r.ending)).count();
     let passed = count(|ending| matches!(ending, RunEnding::Passed));
     let failed = count(|ending| matches!(ending, RunEnding::Failed(_)));
@@ -339,5 +340,35 @@ impl Runs {
             },
             platform: Platform::current(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::case::CheckFailure;
+
+    #[test]
+    fn an_answer_the_token_limit_cut_off_is_in_no_rate() {
+        let run = |number, passes, cut_off| {
+            let ending = if passes {
+                RunEnding::Passed
+            } else {
+                RunEnding::Failed(vec![CheckFailure::NotJson])
+            };
+            let mut run = Run::new(number, ending);
+            run.cut_off = cut_off;
+            run
+        };
+        let runs = [
+            run(1, true, false),
+            run(2, false, false),
+            run(3, false, true),
+            run(4, true, true),
+        ];
+
+        let counted = |runs| rate(runs, RunSet::Recorded).map(|rate| (rate.passed, rate.of));
+        assert_eq!(counted(&runs), Some((1, 2)));
+        assert_eq!(counted(&runs[2..]), None);
     }
 }

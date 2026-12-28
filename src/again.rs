@@ -634,7 +634,9 @@ pub struct RunsFinished {
     /// down under them.
     pub runs: Vec<Run>,
     /// How many of the runs as recorded that answered passed the check.
-    /// `None` without a check, and when no run answered.
+    /// An answer that the token limit [cut off](Run::cut_off) is left out:
+    /// it can miss a check for want of room. `None` without a check, and
+    /// when no run answered in full.
     pub rate: Option<PassRate>,
     /// The same of the runs as set now.
     pub rate_now: Option<PassRate>,

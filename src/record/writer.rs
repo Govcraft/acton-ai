@@ -538,28 +538,24 @@ pub(crate) fn write_whole(
         })
 }
 
-/// Writes a file that only its owner can read.
+/// Writes a new file that only its owner can read.
 ///
 /// A record holds everything the run saw: prompts, file contents, command
 /// output. On a shared machine that is not for other accounts to read, so
 /// the file does not take the looser mode a new file usually gets.
+///
+/// What an earlier attempt left under that name is removed first, and the
+/// file is always a new one: a link of that name, which a repository or a
+/// tool can have put there, is never followed.
 fn write_private(path: &Path, body: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
 
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
     }
-    let mut file = options.open(path)?;
-    // A file left behind by an earlier attempt keeps the mode it had.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
+    let mut options = crate::owner_only::options();
+    let mut file = options.write(true).create_new(true).open(path)?;
     file.write_all(body)
 }
 
@@ -686,5 +682,28 @@ mod tests {
             assert!(!text.contains(key), "{text}");
             assert!(text.contains("use the key [redacted]"), "{text}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_under_the_name_it_writes_to_first_is_not_followed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let folder = tempfile::tempdir().expect("a folder");
+        let path = folder.path().join("run.json");
+        let first = format!("run.json.{}.partial", std::process::id());
+        let first = folder.path().join(first);
+        let elsewhere = folder.path().join("elsewhere");
+        std::fs::write(&elsewhere, "theirs").expect("a file");
+        std::os::unix::fs::symlink(&elsewhere, &first).expect("a link");
+
+        write_whole(&path, "run record", &record(1), &[]).expect("written");
+
+        let text = std::fs::read_to_string(&elsewhere).expect("it is there");
+        assert_eq!(text, "theirs");
+        assert!(first.symlink_metadata().is_err(), "the link is gone");
+        let written = path.symlink_metadata().expect("the record");
+        assert!(written.is_file());
+        assert_eq!(written.permissions().mode() & 0o777, 0o600);
     }
 }

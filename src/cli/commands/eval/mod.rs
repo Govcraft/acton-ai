@@ -240,15 +240,30 @@ pub async fn execute<'a>(
 
     // The results are out. Whatever failed after this point fails the
     // command without taking them back.
-    let failure = if verdict.passed {
-        let written = over.not_written.map(CliError::request);
-        written.or(stopped.err().map(CliError::from))
-    } else if verdict.undecided {
-        Some(CliError::eval_undecided(reasons))
-    } else {
-        Some(CliError::eval_failed(reasons))
+    let judged = match verdict {
+        verdict if verdict.passed => None,
+        verdict if verdict.undecided => Some(CliError::eval_undecided(reasons)),
+        _ => Some(CliError::eval_failed(reasons)),
     };
+    let failure = or_not_written(judged, over.not_written, output)
+        .or_else(|| stopped.err().map(CliError::from));
     failure.map_or(Ok(()), |failure| Err(CliError::after_answer(failure)))
+}
+
+/// What fails the command: `failure`, or else the first of the reasons why
+/// results are not where they were to be. The other reasons are said here.
+/// The person looks for these files, so it is said to a quiet command too.
+fn or_not_written(
+    failure: Option<CliError>,
+    not_written: impl IntoIterator<Item = String>,
+    output: &OutputWriter,
+) -> Option<CliError> {
+    let mut reasons = not_written.into_iter();
+    let failure = failure.or_else(|| reasons.next().map(CliError::request));
+    for why in reasons {
+        let _ = output.status(&why);
+    }
+    failure
 }
 
 /// Tells the person what [`what_is_there`], unless the command is quiet.
