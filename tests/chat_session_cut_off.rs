@@ -24,7 +24,7 @@ use acton_ai::session::open::{OpenChat, OpenErrorKind, OpenedChat};
 use acton_ai::session::row::{Answer, Question, Row, What};
 use acton_ai::session::sessions::{OpenSession, Session, Sessions};
 use acton_ai::session::view::{Retry, View};
-use acton_ai::tools::present_plan::PLAN_NOTE;
+use acton_ai::tools::present_plan::PLAN_NOTE_BESIDE_UPDATE_PLAN;
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -449,7 +449,7 @@ async fn a_chat_held_to_a_plan_comes_back_with_the_note_before_the_message() {
     let [note, question, cut] = &*view.rows else {
         panic!("a note, a question and an answer: {:#?}", view.rows);
     };
-    assert!(matches!(&note.what, What::Noted(told) if **told == *PLAN_NOTE));
+    assert!(matches!(&note.what, What::Noted(told) if **told == *PLAN_NOTE_BESIDE_UPDATE_PLAN));
     assert!(matches!(&question.what, What::Question(asked) if &*asked.text == "wait"));
     assert_eq!(answer(cut).ending, Ending::CutOff);
     assert_eq!(view.retry(), Some(Retry::TryAgain));
@@ -465,7 +465,13 @@ async fn a_chat_held_to_a_plan_comes_back_with_the_note_before_the_message() {
         assert_eq!(said.matches(wanted).count(), 1, "{wanted}: {said}");
         said.find(wanted)
     };
-    let places = [PLAN_NOTE, "\nwait", "because the program ended", "\nhello"].map(place);
+    let places = [
+        PLAN_NOTE_BESIDE_UPDATE_PLAN,
+        "\nwait",
+        "because the program ended",
+        "\nhello",
+    ]
+    .map(place);
     assert!(places.is_sorted(), "{said}");
     app.close(session).await;
     let rows = app.opened().await.rows(&app.store).await;
