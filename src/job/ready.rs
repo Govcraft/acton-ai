@@ -17,7 +17,7 @@ use crate::audit::ContextSource;
 use crate::config::{ActonAIConfig, ApprovalMode};
 use crate::error::ActonAIError;
 use crate::facade::{ActonAI, ActonAIBuilder};
-use crate::instructions::AgentInstructions;
+use crate::instructions::{AgentInstructions, InForce, LeftOutInstructions};
 use crate::introspection::AdmissionState;
 use crate::memory::{
     FactStore, FactStoreConfig, MemoryTold, ProjectMemory, ProjectMemoryConfig, WhatWasTold,
@@ -49,7 +49,10 @@ pub(crate) struct Ready {
     workspace: PathBuf,
     /// What happens to a call nobody approved in writing.
     approval: ApprovalMode,
-    instructions: Option<AgentInstructions>,
+    /// What the model is given of instruction files.
+    instructions: InForce,
+    /// The files that are there and could not be used.
+    left_out: Vec<LeftOutInstructions>,
     memory: Option<MemoryTold>,
     /// The runtime the job was started beside.
     beside: Option<ActonAI>,
@@ -84,6 +87,7 @@ impl Ready {
             date,
             facts,
             facts_of,
+            instructions,
             stand_ins,
             own_files,
             sign_ins,
@@ -102,10 +106,10 @@ impl Ready {
         let effective = crate::config::scrub::scrub_secrets(config.clone().expanded());
         let fact_store = facts.then(|| FactStoreConfig::shared(&config, named_file.as_deref()));
         let cli = config.cli.clone().unwrap_or_default();
-        let instructions = if cli.agents_md.unwrap_or(true) {
-            instructions_in(&workspace)
-        } else {
-            None
+        let (instructions, left_out) = match instructions {
+            Some(agreed) => (agreed, Vec::new()),
+            None if cli.agents_md.unwrap_or(true) => instructions_in(&workspace),
+            None => Default::default(),
         };
 
         // Nobody is there to say yes. A mode of `auto` stands for a yes to
@@ -174,6 +178,7 @@ impl Ready {
             workspace,
             approval: mode,
             instructions,
+            left_out,
             memory: None,
             beside,
             command,
@@ -292,7 +297,6 @@ impl Ready {
 
     /// What was settled at the start, for whoever shows it.
     pub(super) fn facts(&self) -> JobFacts {
-        let instructions = self.instructions.as_ref();
         let provider = self.provider();
         JobFacts {
             job: self.rules.name.clone(),
@@ -309,9 +313,7 @@ impl Ready {
             workspace: self.workspace.clone(),
             approval: self.approval,
             instruction_files: self.context_sources(),
-            instructions_left_out: instructions
-                .map(|found| found.left_out().to_vec())
-                .unwrap_or_default(),
+            instructions_left_out: self.left_out.clone(),
             memory: self.memory.as_ref().map(MemoryUse::of),
             audit: self
                 .ai
@@ -322,20 +324,13 @@ impl Ready {
     }
 
     fn context_sources(&self) -> Vec<ContextSource> {
-        self.instructions
-            .as_ref()
-            .map(AgentInstructions::context_sources)
-            .unwrap_or_default()
+        self.instructions.sources.clone()
     }
 
     /// The system prompt the model is sent, but for the date: the job's,
     /// then the instruction files, then the project's facts.
     pub(crate) fn system_prompt(&self) -> String {
-        let written = &self.rules.system_prompt;
-        let instructed = self
-            .instructions
-            .as_ref()
-            .map_or_else(|| written.clone(), |found| found.after(written));
+        let instructed = self.instructions.after(&self.rules.system_prompt);
         match &self.memory {
             Some(memory) => memory.after(&instructed),
             None => instructed,
@@ -490,10 +485,14 @@ pub(crate) async fn folder_at(path: &Path) -> Result<PathBuf, JobError> {
 
 /// The `AGENTS.md` files that apply to `workspace`. One that cannot be used
 /// is kept with its reason and stops nothing: it is advice to the model.
-fn instructions_in(workspace: &Path) -> Option<AgentInstructions> {
-    AgentInstructions::discover(workspace)
-        .inspect_err(|error| tracing::warn!("skipping AGENTS.md instructions: {error}"))
-        .ok()
+fn instructions_in(workspace: &Path) -> (InForce, Vec<LeftOutInstructions>) {
+    match AgentInstructions::discover(workspace) {
+        Ok(found) => (InForce::of(&found), found.left_out().to_vec()),
+        Err(error) => {
+            tracing::warn!("skipping AGENTS.md instructions: {error}");
+            Default::default()
+        }
+    }
 }
 
 /// Takes out of `config` what a runtime cannot have beside `other`: what

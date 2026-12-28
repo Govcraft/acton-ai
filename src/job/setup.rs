@@ -9,6 +9,7 @@ use super::rules::{JobOverrides, Rules};
 use crate::approval::needs_approval;
 use crate::config::{ActonAIConfig, ApprovalMode};
 use crate::facade::{ActonAI, ActonAIBuilder};
+use crate::instructions::InForce;
 
 /// A built-in tool that needs a yes because of what it can send, and does
 /// nothing to a file.
@@ -56,6 +57,8 @@ pub struct JobSetup {
     /// The folder whose project's facts the job is told, where that is not
     /// the workspace.
     pub(super) facts_of: Option<PathBuf>,
+    /// What the job is given of instruction files, when the program says.
+    pub(super) instructions: Option<InForce>,
     pub(super) stand_ins: bool,
     pub(super) own_files: Vec<PathBuf>,
     pub(super) sign_ins: Vec<PathBuf>,
@@ -91,6 +94,7 @@ impl JobSetup {
             date: false,
             facts: false,
             facts_of: None,
+            instructions: None,
             stand_ins: true,
             own_files: Vec::new(),
             sign_ins: Vec::new(),
@@ -166,6 +170,24 @@ impl JobSetup {
     /// them.
     pub const fn telling_project_facts(mut self, tells: bool) -> Self {
         self.facts = tells;
+        self
+    }
+
+    /// Gives the job these instruction files, and reads none itself.
+    ///
+    /// Without this the job reads the `AGENTS.md` files of its workspace and
+    /// the person's own as it starts, unless the configuration says
+    /// `agents_md = false`, and sends them to its provider with nobody
+    /// asked. A front end that asks its person about a project's file hands
+    /// over what they agreed to: the
+    /// [`InForceSaid`](crate::instructions::InForceSaid) that
+    /// [`InstructionFiles`](crate::instructions::InstructionFiles) answers
+    /// holds it. With `InForce::default()` the job has none.
+    ///
+    /// This is the text as it was agreed. It is not read again, so an edit
+    /// made since does not get in. It counts whatever the configuration says.
+    pub fn instructed_by(mut self, agreed: InForce) -> Self {
+        self.instructions = Some(agreed);
         self
     }
 
