@@ -523,9 +523,34 @@ fn raised(text: &str) -> Option<String> {
             '9' => '⁹',
             '+' => '⁺',
             '-' => '⁻',
+            '=' => '⁼',
             '(' => '⁽',
             ')' => '⁾',
+            'a' => 'ᵃ',
+            'b' => 'ᵇ',
+            'c' => 'ᶜ',
+            'd' => 'ᵈ',
+            'e' => 'ᵉ',
+            'f' => 'ᶠ',
+            'g' => 'ᵍ',
+            'h' => 'ʰ',
+            'i' => 'ⁱ',
+            'j' => 'ʲ',
+            'k' => 'ᵏ',
+            'l' => 'ˡ',
+            'm' => 'ᵐ',
             'n' => 'ⁿ',
+            'o' => 'ᵒ',
+            'p' => 'ᵖ',
+            'r' => 'ʳ',
+            's' => 'ˢ',
+            't' => 'ᵗ',
+            'u' => 'ᵘ',
+            'v' => 'ᵛ',
+            'w' => 'ʷ',
+            'x' => 'ˣ',
+            'y' => 'ʸ',
+            'z' => 'ᶻ',
             _ => return None,
         })
     };
@@ -535,14 +560,42 @@ fn raised(text: &str) -> Option<String> {
 /// `text` as an index, where each of its characters has such a form.
 fn lowered(text: &str) -> Option<String> {
     let down = |c: char| {
-        let digit = c.to_digit(10)?;
-        char::from_u32('₀' as u32 + digit)
+        if let Some(digit) = c.to_digit(10) {
+            return char::from_u32('₀' as u32 + digit);
+        }
+        Some(match c {
+            '+' => '₊',
+            '-' => '₋',
+            '=' => '₌',
+            '(' => '₍',
+            ')' => '₎',
+            'a' => 'ₐ',
+            'e' => 'ₑ',
+            'h' => 'ₕ',
+            'i' => 'ᵢ',
+            'j' => 'ⱼ',
+            'k' => 'ₖ',
+            'l' => 'ₗ',
+            'm' => 'ₘ',
+            'n' => 'ₙ',
+            'o' => 'ₒ',
+            'p' => 'ₚ',
+            'r' => 'ᵣ',
+            's' => 'ₛ',
+            't' => 'ₜ',
+            'u' => 'ᵤ',
+            'v' => 'ᵥ',
+            'x' => 'ₓ',
+            _ => return None,
+        })
     };
     each(text.trim(), down)
 }
 
 fn each(text: &str, form: impl Fn(char) -> Option<char>) -> Option<String> {
-    let text: String = text.chars().map(form).collect::<Option<_>>()?;
+    // Room between small signs would tear them apart.
+    let signs = text.chars().filter(|c| !c.is_whitespace());
+    let text: String = signs.map(form).collect::<Option<_>>()?;
     (!text.is_empty()).then_some(text)
 }
 
@@ -667,6 +720,9 @@ mod tests {
             (r"\(x \approx 3\)", "x ≈ 3"),
             ("$x$ and $y$", "x and y"),
             ("$f'$", "f′"),
+            (r"$\sum_{i=1}^{n} i^2$", "∑ᵢ₌₁ⁿ i²"),
+            (r"$\prod_{k = 0}^{n - 1} a_k$", "∏ₖ₌₀ⁿ⁻¹ aₖ"),
+            ("$x^y$ and $T_{max}$", "xʸ and Tₘₐₓ"),
         ]);
     }
 
@@ -684,8 +740,9 @@ mod tests {
         stay(&[
             r"$\oint_C f$",
             r"$\begin{matrix} a & b \end{matrix}$",
-            "$x^y$",
-            "$T_{max}$",
+            "$x^q$",
+            "$T_{total, b}$",
+            r"$\sum_{i \in S} i$",
             r"$\sqrt[3]{8}$",
             r"$\frac{1}$",
             "$x^{2$",

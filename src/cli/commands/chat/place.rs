@@ -44,17 +44,19 @@ pub(super) fn refuse(name: &str, place: &NewPlace) -> Result<(), CliError> {
         return Ok(());
     }
     let [was, _] = place_said(name, place);
-    Err(CliError::configuration(format!(
+    Err(CliError::request(format!(
         "{was} This message would take the whole chat to {}. Nothing was sent. {}",
         who_answers(place),
         another(name)
     )))
 }
 
-/// How the person says which provider they want.
-fn another(name: &str) -> String {
+/// How the person says which provider they want, and keeps it: the flag
+/// holds for one run only.
+pub(super) fn another(name: &str) -> String {
     format!(
-        "Name the provider to use: `{} chat --session {name} --provider NAME`.",
+        "Name the provider to use: `{} chat --session {name} --provider NAME`. `/model NAME` in \
+         the chat then keeps the session there.",
         crate::cli::program_name()
     )
 }

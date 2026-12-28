@@ -606,6 +606,7 @@ mod in_a_chat {
         let first = MockServer::start(vec![
             Round::text("from the first"),
             Round::text("from the first again"),
+            Round::text("from the first once more"),
         ])
         .await;
         let second = MockServer::start(vec![
@@ -684,7 +685,25 @@ mod in_a_chat {
             why.contains("api.example.invalid") && why.contains("Nothing was sent"),
             "{why}"
         );
+        // It says how to keep another choice, and nothing of where a
+        // configuration file is looked for.
+        assert!(
+            why.contains("`/model NAME`") && !why.contains("search paths"),
+            "{why}"
+        );
         assert_eq!(first.requests().len(), 2);
+
+        // Naming a provider answers for this run. The next one would find
+        // the session's own gone again, so it is said here too.
+        std::fs::write(dir.path().join("acton-ai.toml"), &one).expect("config is written");
+        let named = ["--provider", "local", "chat", "--session", "settings"];
+        let named = invoke(dir.path(), &[&named[..], &["-m", "six"]].concat()).await;
+        assert!(named.status.success(), "{named:?}");
+        let noted = String::from_utf8_lossy(&named.stderr);
+        assert!(
+            noted.contains("was on the provider 'second'") && noted.contains("`/model local`"),
+            "{noted}"
+        );
     }
 
     /// What was written after `/model` was meant for the model it names.

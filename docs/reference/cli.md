@@ -189,6 +189,8 @@ Without `--session`, `chat` opens the chat of the project it is started in and c
 
 **A turn that fails stays in the chat**, with the tool work it had done. Send the same message again, with `chat -m` as well, and the model takes it up where it stopped; the chat holds the message once. Another message follows the unanswered one, and the model reads both.
 
+**`chat -m` on a terminal shows the answer as it is written.** What the model says before it uses a tool is a paragraph of its own. Ctrl+C stops it, keeps the answer so far in the chat, says so on standard error and ends with 130. Output to a file or a pipe is the last answer alone, once it is whole and saved, and nothing when you stop it.
+
 **Closing the terminal keeps the answer so far.** When the window of an interactive chat is closed, its connection drops, or the system stops the program with `SIGTERM`, the chat stops its turn and saves your message, the calls that ran and the text written so far. It takes at most five seconds, and the exit code is 128 plus the signal's number. The next time you open the chat, it says that the answer was cut off. `/retry` asks again, and with your next message the model reads what happened.
 
 A chat that is opened again shows where it stopped: your last message and its answer, and how many messages came before them. Of a long message you see the start and of a long answer the end; Ctrl+O opens all of it. With `--quiet` nothing is shown.
