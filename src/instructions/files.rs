@@ -713,9 +713,12 @@ mod tests {
             say(&files, &view.files[1].shown, Answer::Use),
         );
 
-        for told in [outer, inner, again] {
+        // The first may be told before the others are given, so each is only
+        // sure to show the file it is about.
+        for (told, file) in [(outer, 0), (inner, 1), (again, 1)] {
             let told = told.expect("it is kept");
-            assert_eq!(told.asking().count(), 0, "{told:?}");
+            let standing = &told.files[file].standing;
+            assert_eq!(*standing, Standing::Answered(Answer::Use), "{told:?}");
         }
         let given = in_force(&files).await;
         assert!(given.fragment.contains("Outer.") && given.fragment.contains("Inner."));
