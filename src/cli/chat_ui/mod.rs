@@ -389,6 +389,7 @@ pub(crate) async fn run(
     let earlier = earlier.unwrap_or_default();
     let skills = Skills::of(ai);
     let mut editor = editor::build(earlier, skills.clone());
+    let _pastes = editor::WholePastes::ask_for();
     let left_prompt = DefaultPrompt::new(
         DefaultPromptSegment::Basic(theme.user_prompt_label.clone()),
         DefaultPromptSegment::Empty,
@@ -421,9 +422,10 @@ pub(crate) async fn run(
         // so it doesn't pin a tokio worker. We pass ownership in and back so
         // history state persists across turns.
         let prompt = left_prompt.clone();
+        let is_asked = awaiting_word.is_some() || others.asks();
         let read = tokio::task::spawn_blocking(move || {
             let typed_ahead = stayed && crossterm::event::poll(Duration::ZERO).unwrap_or(false);
-            let (editor, sig) = editor::read(editor, &prompt);
+            let (editor, sig) = editor::read(editor, &prompt, is_asked);
             (editor, sig, typed_ahead)
         });
         let Some(read) = unless(signal.clone(), read).await else {
