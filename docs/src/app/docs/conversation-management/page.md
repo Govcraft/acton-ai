@@ -449,9 +449,11 @@ A saved chat can be opened under another configuration than the one it was left 
 
 ```rust
 let settings = chat.settings.clone();
-if let Some(new) = chat.new_place(&store, &settings, &runtime.providers()).await? {
+let providers = runtime.providers();
+if let Some(new) = chat.new_place(&store, &settings, &Finds::new(&providers)).await? {
     // `new.answering` is the provider, the model and the place. `new.last`
-    // is where the last question went, when the chat says.
+    // is where the last question went, when the chat says. `new.instead_of`
+    // names the chat's own model when that is gone.
     if !screen.may_be_sent_to(&new).await {
         store.ask(ReleaseSession { name: chat.session.name.clone() }).await?;
         return Ok(());
@@ -569,7 +571,7 @@ if let ChoiceMade::Refused(why) = chat.ask(choice).await? {
 
 Nothing overtakes a choice. While `view.settings.choosing` is true, nothing goes to a model, and what the person sends waits in the queue. If a move to another provider is refused, the messages that waited stay in the queue. `view.settings.not_made` says why, and `SendNext` sends the first one to the provider the chat is still on. A turn that is running when the chat moves finishes on the provider it started with, and messages sent after the move go to the new one.
 
-A saved chat can name a provider that the configuration no longer has. When the default provider would send a chat away that never left the person's machine or network, `view.settings.provider` is `OpensOn::AskFirst`, and nothing is sent until they have chosen one.
+A saved chat can name a provider that the configuration no longer has. When something was said in the chat and the default provider is not on this machine, `view.settings.provider` is `OpensOn::AskFirst`, and nothing is sent until they have chosen one. With a default on this machine it is `OpensOn::Instead`, and the chat goes on.
 
 **Settings the model proposes.** Start a `SettingsTool` with `Asker::of_the_chat()`, install it in the conversation, and pass it to `OpenSession::with_settings_tool`. What the model proposes is then in `view.asked_settings`, and `AnswerSetting` answers it: no, for this chat, or saved as the default. The session makes the change. Add `.saying(words)` to a no when the person wrote something with it: the session adds the words to the running turn as their next message, so the model acts on them, and they are shown and saved as theirs.
 

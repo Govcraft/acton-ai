@@ -26,7 +26,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::list::{number, NextValue, SettingEntry, SettingSource, SettingsList, Untaken};
-use super::models::provider_of;
+use super::models::{model_name, provider_of};
 use super::tool::ConversationOn;
 use crate::llm::{ReasoningEffort, SamplingParams};
 use crate::providers::{ProviderInfo, ProviderLocation};
@@ -167,31 +167,157 @@ impl fmt::Display for NotChosen {
 
 impl std::error::Error for NotChosen {}
 
-/// Which provider answers in a conversation that is opened again.
+/// Which provider answers in a conversation that is opened again. See
+/// [`ConversationSettings::opens_on`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OpensOn {
     /// This one, which the conversation chose or the front end asked for.
     Chosen(String),
-    /// The configuration's default. The conversation chose none.
+    /// Whichever answers in a conversation that chose none.
     #[default]
     Default,
-    /// The configuration's default, because the provider the conversation
-    /// was on is gone. The person should be told.
-    DefaultInstead {
+    /// The conversation's own, once it is added: the provider is there and
+    /// this further model of it is not, as when it was picked and never
+    /// saved. Add it with [`ActonAI::add_model`]. When that is refused the
+    /// model is gone: ask again, with
+    /// [`Finds::with_every_model_listed`].
+    ///
+    /// [`ActonAI::add_model`]: crate::facade::ActonAI::add_model
+    ToAdd {
+        /// The provider that has the model.
+        provider: String,
+        /// The model, as the provider calls it.
+        model: String,
+    },
+    /// Another one, because the conversation's own is gone. It is on this
+    /// machine, or there is nothing yet to send. Tell the person.
+    Instead {
         /// The provider that is gone.
         gone: String,
+        /// The one that answers.
+        by: String,
     },
-    /// None yet. The provider the conversation was on is gone, the
-    /// conversation never left this machine or the person's own network,
-    /// and the default would send it elsewhere. Send nothing until the
-    /// person has named a provider.
+    /// None yet. The conversation's own is gone, and what would answer
+    /// instead is not on this machine. Nobody has picked that for this
+    /// conversation, so send nothing until the person has. Their yes is kept
+    /// with [`ConversationSettings::starting_on`], or in an open
+    /// [chat session](crate::session) by choosing the provider.
     AskFirst {
         /// The provider that is gone.
         gone: String,
-        /// Where the default provider would send the conversation.
-        host: String,
+        /// The one that would answer. Empty when there is none.
+        by: String,
+        /// Where that one would send the conversation.
+        at: ProviderLocation,
     },
+}
+
+/// What a conversation finds when it is opened, for
+/// [`ConversationSettings::opens_on`].
+///
+/// ```rust,ignore
+/// let providers = runtime.providers();
+/// let finds = Finds::new(&providers).standing_in(&last_pick);
+/// let opens_on = settings.opens_on(&finds);
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct Finds<'a> {
+    providers: &'a [ProviderInfo],
+    standing_in: Option<&'a str>,
+    empty: bool,
+    every_model_listed: bool,
+}
+
+impl<'a> Finds<'a> {
+    /// The providers of a runtime, as
+    /// [`ActonAI::providers`](crate::facade::ActonAI::providers) lists them.
+    #[must_use]
+    pub const fn new(providers: &'a [ProviderInfo]) -> Self {
+        Self {
+            providers,
+            standing_in: None,
+            empty: false,
+            every_model_listed: false,
+        }
+    }
+
+    /// The provider that answers in a conversation with none of its own, by
+    /// its name. Without this it is the configuration's default.
+    #[must_use]
+    pub const fn standing_in(mut self, provider: &'a str) -> Self {
+        self.standing_in = Some(provider);
+        self
+    }
+
+    /// Nothing was said in the conversation yet. There is nothing to send
+    /// anywhere, so nobody has to be asked.
+    #[must_use]
+    pub const fn in_an_empty_chat(mut self) -> Self {
+        self.empty = true;
+        self
+    }
+
+    /// Every model there is to go on with is among the providers, so one
+    /// that is not is gone. For a front end that lists each model it uses,
+    /// and after [adding](OpensOn::ToAdd) one was refused.
+    #[must_use]
+    pub const fn with_every_model_listed(mut self) -> Self {
+        self.every_model_listed = true;
+        self
+    }
+
+    /// The provider that answers when a conversation opens on `opens_on`, or
+    /// would answer if the person agrees. `None` when there is none.
+    ///
+    /// A model that is still [to add](OpensOn::ToAdd) is described by the
+    /// provider that has it.
+    #[must_use]
+    pub fn answering(&self, opens_on: &OpensOn) -> Option<ProviderInfo> {
+        match opens_on {
+            OpensOn::Chosen(name) => self.named(name).cloned(),
+            OpensOn::ToAdd { provider, model } => {
+                let mut info = self.named(provider)?.clone();
+                info.name = model_name(provider, model);
+                info.model.clone_from(model);
+                info.is_default = false;
+                Some(info)
+            }
+            _ => self.stand_in().cloned(),
+        }
+    }
+
+    fn named(&self, name: &str) -> Option<&'a ProviderInfo> {
+        self.providers.iter().find(|provider| provider.name == name)
+    }
+
+    fn stand_in(&self) -> Option<&'a ProviderInfo> {
+        match self.standing_in {
+            Some(name) => self.named(name),
+            None => self.providers.iter().find(|provider| provider.is_default),
+        }
+    }
+
+    /// The provider and its model that `gone` names, when the provider is
+    /// there and can be asked for a further model.
+    fn further_model(&self, gone: &str) -> Option<OpensOn> {
+        if self.every_model_listed {
+            return None;
+        }
+        // An entry's name can have a slash in it too, so the longest counts.
+        let entries = self.providers.iter().map(|provider| &provider.service);
+        let (provider, model) = entries
+            .filter_map(|entry| {
+                let model = gone.strip_prefix(entry.as_str())?.strip_prefix('/')?;
+                Some((entry, model))
+            })
+            .filter(|(_, model)| !model.is_empty())
+            .max_by_key(|(entry, _)| entry.len())?;
+        Some(OpensOn::ToAdd {
+            provider: provider.clone(),
+            model: model.to_string(),
+        })
+    }
 }
 
 impl ConversationSettings {
@@ -390,33 +516,57 @@ impl ConversationSettings {
             .temperature(sampling.temperature)
     }
 
-    /// The provider that answers when this conversation is opened in a
-    /// runtime that has `providers`, as
-    /// [`ActonAI::providers`](crate::facade::ActonAI::providers) lists
-    /// them.
+    /// The provider that answers when this conversation is opened, given
+    /// what it finds there.
+    ///
+    /// A conversation whose own provider is gone goes on by itself with one
+    /// on this machine. Before any other gets it the person is asked, and it
+    /// makes no difference where the conversation was before: they picked
+    /// another model for it. A machine on their own network counts as
+    /// elsewhere, and so does a place that nobody can name.
+    ///
+    /// Whether a provider that *is* there sends the conversation to somebody
+    /// new is another question, which
+    /// [`OpenedChat::new_place`](crate::session::open::OpenedChat::new_place)
+    /// answers.
     #[must_use]
-    pub fn opens_on(&self, providers: &[ProviderInfo]) -> OpensOn {
+    pub fn opens_on(&self, finds: &Finds<'_>) -> OpensOn {
         if let Some(asked) = &self.asked_provider {
             return OpensOn::Chosen(asked.clone());
         }
         let Some(own) = &self.kept.provider else {
             return OpensOn::Default;
         };
-        if providers.iter().any(|provider| &provider.name == own) {
+        if finds.named(own).is_some() {
             return OpensOn::Chosen(own.clone());
         }
-        let default = providers.iter().find(|provider| provider.is_default);
-        let elsewhere = match default.map(|provider| &provider.location) {
-            Some(ProviderLocation::ThisMachine | ProviderLocation::PrivateNetwork { .. }) => None,
-            Some(ProviderLocation::Hosted { host }) => Some(host.clone()),
-            // Nobody can say that it stays here.
-            Some(ProviderLocation::Unknown) | None => Some("a hosted service".to_string()),
-        };
-        let gone = own.clone();
-        match (elsewhere, &self.kept.provider_hosted_at) {
-            (Some(host), None) => OpensOn::AskFirst { gone, host },
-            _ => OpensOn::DefaultInstead { gone },
+        if let Some(to_add) = finds.further_model(own) {
+            return to_add;
         }
+        let gone = own.clone();
+        let (by, at) = finds.stand_in().map_or_else(
+            || (String::new(), ProviderLocation::Unknown),
+            |stand_in| (stand_in.name.clone(), stand_in.location.clone()),
+        );
+        if finds.empty || at == ProviderLocation::ThisMachine {
+            OpensOn::Instead { gone, by }
+        } else {
+            OpensOn::AskFirst { gone, by, at }
+        }
+    }
+
+    /// The same settings with `provider` as the conversation's own, to be
+    /// kept with it: for a conversation that is not open yet and starts on
+    /// this provider, and for one whose person agreed to what
+    /// [stands in](OpensOn::AskFirst).
+    ///
+    /// `effort` is what it starts with. An effort that the conversation has
+    /// already stays.
+    #[must_use]
+    pub fn starting_on(mut self, provider: &ProviderInfo, effort: Option<ReasoningEffort>) -> Self {
+        self.keep(ConversationChoice::provider(provider));
+        self.kept.reasoning_effort = self.kept.reasoning_effort.or(effort);
+        self
     }
 
     /// Whether the person has said that this conversation goes to
@@ -776,50 +926,157 @@ mod tests {
         assert!(named("near").agreed_to(&network));
     }
 
+    /// Wherever the conversation was before.
     #[test]
-    fn a_conversation_that_never_left_is_not_sent_away_on_a_default() {
-        let stayed = ConversationSettings::read(Some(r#"{"provider":"gone"}"#));
-        let left = ConversationSettings::read(Some(
-            r#"{"provider":"gone","provider_hosted_at":"api.example.com"}"#,
-        ));
-        let gone = || "gone".to_string();
-        let away = [provider("claude", true, hosted())];
-        assert_eq!(
-            stayed.opens_on(&away),
-            OpensOn::AskFirst {
-                gone: gone(),
-                host: "api.example.com".to_string()
-            }
-        );
-        assert_eq!(
-            left.opens_on(&away),
-            OpensOn::DefaultInstead { gone: gone() }
-        );
-        // Nobody knows where the application's own client sends it.
-        let unknown = [provider("own", true, ProviderLocation::Unknown)];
-        assert!(matches!(
-            stayed.opens_on(&unknown),
-            OpensOn::AskFirst { .. }
-        ));
-
-        let near = [
-            provider("local", true, ProviderLocation::ThisMachine),
-            provider("gone", false, hosted()),
+    fn what_stands_in_for_a_provider_that_is_gone_is_asked_about_unless_it_is_here() {
+        let network = ProviderLocation::PrivateNetwork {
+            host: "archie".to_string(),
+        };
+        let places = [
+            (ProviderLocation::ThisMachine, false),
+            (network, true),
+            (hosted(), true),
+            (ProviderLocation::Unknown, true),
         ];
+        let before = [
+            r#"{"provider":"gone"}"#,
+            r#"{"provider":"gone","provider_hosted_at":"api.example.com"}"#,
+        ];
+        let gone = || "gone".to_string();
+        let by = || "other".to_string();
+        for (at, asks) in places {
+            let providers = [
+                provider("default", true, ProviderLocation::ThisMachine),
+                provider("other", false, at.clone()),
+            ];
+            let finds = Finds::new(&providers).standing_in("other");
+            for before in before {
+                let settings = ConversationSettings::read(Some(before));
+                let instead = OpensOn::Instead {
+                    gone: gone(),
+                    by: by(),
+                };
+                let expected = if asks {
+                    OpensOn::AskFirst {
+                        gone: gone(),
+                        by: by(),
+                        at: at.clone(),
+                    }
+                } else {
+                    instead.clone()
+                };
+                assert_eq!(settings.opens_on(&finds), expected, "{at:?}");
+                // Nothing was said, so nothing would go there.
+                let empty = settings.opens_on(&finds.in_an_empty_chat());
+                assert_eq!(empty, instead, "{at:?}");
+                let answers = finds.answering(&expected).expect("it is there");
+                assert_eq!(answers.name, "other");
+            }
+        }
+    }
+
+    #[test]
+    fn a_provider_that_is_there_needs_no_stand_in() {
+        let providers = [
+            provider("local", true, ProviderLocation::ThisMachine),
+            provider("own", false, hosted()),
+        ];
+        let finds = Finds::new(&providers);
+        let own = ConversationSettings::read(Some(r#"{"provider":"own"}"#));
+        assert_eq!(own.opens_on(&finds), OpensOn::Chosen("own".to_string()));
+        let none = ConversationSettings::default().opens_on(&finds);
+        assert_eq!(none, OpensOn::Default);
+        let answers = finds.answering(&none).expect("the default is there");
+        assert_eq!(answers.name, "local");
+
+        // The front end named one, whatever is there.
+        let gone = ConversationSettings::read(Some(r#"{"provider":"gone"}"#));
+        let named = gone
+            .clone()
+            .asked_for(Some("local".to_string()), SamplingParams::default());
+        assert_eq!(named.opens_on(&finds), OpensOn::Chosen("local".to_string()));
+
+        // With nothing at all to go on with, nobody can say that it stays.
+        let nothing = Finds::new(&[]);
+        let opens_on = gone.opens_on(&nothing);
+        assert!(matches!(&opens_on, OpensOn::AskFirst { by, .. } if by.is_empty()));
+        assert_eq!(nothing.answering(&opens_on), None);
+    }
+
+    #[test]
+    fn a_model_of_a_provider_that_is_there_is_to_be_added() {
+        let mut further = provider("claude/sonnet", false, hosted());
+        further.service = "claude".to_string();
+        let providers = [
+            provider("local", true, ProviderLocation::ThisMachine),
+            provider("claude", false, hosted()),
+            provider("claude/eu", false, hosted()),
+            further,
+        ];
+        let finds = Finds::new(&providers);
+        let on = |name: &str| {
+            let kept = format!(r#"{{"provider":"{name}"}}"#);
+            ConversationSettings::read(Some(&kept))
+        };
+        let to_add = |provider: &str, model: &str| OpensOn::ToAdd {
+            provider: provider.to_string(),
+            model: model.to_string(),
+        };
+        let opus = on("claude/opus").opens_on(&finds);
+        assert_eq!(opus, to_add("claude", "opus"));
+        let answers = finds.answering(&opus).expect("its provider is there");
         assert_eq!(
-            stayed.opens_on(&near[..1]),
-            OpensOn::DefaultInstead { gone: gone() }
+            (answers.name.as_str(), answers.model.as_str()),
+            ("claude/opus", "opus")
         );
-        assert_eq!(stayed.opens_on(&near), OpensOn::Chosen(gone()));
+        assert_eq!(answers.location, hosted());
+        // A model can have a slash in its name, and an entry too.
         assert_eq!(
-            ConversationSettings::default().opens_on(&near),
-            OpensOn::Default
+            on("claude/org/m").opens_on(&finds),
+            to_add("claude", "org/m")
         );
-        let named = stayed.asked_for(Some("local".to_string()), SamplingParams::default());
         assert_eq!(
-            named.opens_on(&away),
-            OpensOn::Chosen("local".to_string()),
-            "the front end named one"
+            on("claude/eu/opus").opens_on(&finds),
+            to_add("claude/eu", "opus")
         );
+
+        let every = finds.with_every_model_listed();
+        for gone in ["claude/opus", "claudette/opus", "claude/"] {
+            let instead = OpensOn::Instead {
+                gone: gone.to_string(),
+                by: "local".to_string(),
+            };
+            assert_eq!(on(gone).opens_on(&every), instead);
+        }
+        assert!(matches!(
+            on("claudette/opus").opens_on(&finds),
+            OpensOn::Instead { .. }
+        ));
+    }
+
+    #[test]
+    fn a_conversation_that_starts_on_a_provider_keeps_it() {
+        let far = provider("far", false, hosted());
+        let low = Some(ReasoningEffort::Low);
+        let started = ConversationSettings::default().starting_on(&far, low);
+        assert_eq!(
+            started.written().as_deref(),
+            Some(
+                r#"{"provider":"far","provider_hosted_at":"api.example.com","reasoning_effort":"low"}"#
+            )
+        );
+        assert!(started.agreed_to(&far));
+
+        // What the person chose before stays, and what stood in is agreed to.
+        let gone = ConversationSettings::read(Some(
+            r#"{"provider":"gone","reasoning_effort":"high","temperature":0.2}"#,
+        ));
+        let agreed = gone.starting_on(&far, low);
+        assert_eq!(agreed.provider(), Some("far"));
+        assert_eq!(
+            agreed.sampling().reasoning_effort,
+            Some(ReasoningEffort::High)
+        );
+        assert_eq!(agreed.sampling().temperature, Some(0.2));
     }
 }

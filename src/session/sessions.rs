@@ -26,7 +26,7 @@
 //! the session that runs.
 
 use super::asked::{Attend, Presence};
-use super::chat::{configure, Carried, ChatSession, Close, Setup, Stage};
+use super::chat::{configure, finds, Carried, ChatSession, Close, Setup, Stage};
 use super::choices::ChatSettings;
 use super::companions::Companions;
 use super::ledger::{Ledger, Place};
@@ -444,7 +444,8 @@ impl OpenSession {
             .unwrap_or_default();
         let written = kept.written();
         let settings = self.settings.unwrap_or(kept);
-        let provider = settings.opens_on(&self.ai.providers());
+        let began_empty = self.conversation.history().is_empty();
+        let provider = settings.opens_on(&finds(&self.ai.providers(), began_empty));
         if let OpensOn::Chosen(name) = &provider {
             if !self.ai.has_provider(name) {
                 let name = name.clone();
@@ -493,6 +494,7 @@ impl OpenSession {
             conversation: self.conversation,
             shell,
             place,
+            began_empty,
             companions,
             every_image: self.every_image,
             proposals: self.settings_tool.map(|tool| tool.proposals().clone()),

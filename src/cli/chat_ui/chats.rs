@@ -382,13 +382,13 @@ impl Finding {
         }
         // As if the person had said yes. What is wrong besides is found out
         // before they are asked.
-        let standing = self.going.standing().await;
+        let standing = self.going.standing(chat).await;
         self.going
             .settle(chat, &standing, true)
             .map_err(|error| error.to_string())?;
         let settings = self.going.own(chat);
-        let providers = standing.providers;
-        let new_place = chat.new_place(&self.store, &settings, &providers).await;
+        let finds = standing.finds(chat);
+        let new_place = chat.new_place(&self.store, &settings, &finds).await;
         Ok(Ready {
             name,
             new_place: new_place.map_err(|error| error.to_string())?,

@@ -18,6 +18,10 @@ pub struct NewPlace {
     /// exchange that was kept in the chat with no note, it is that of an
     /// earlier question, once [`knowing`](Self::knowing) has the notes.
     pub known: Option<Sent>,
+    /// The chat's own provider, when that is gone and what answers stands in
+    /// for it. Nobody has picked that for this chat, so the person is asked
+    /// also when it is where the latest question went.
+    pub instead_of: Option<String>,
 }
 
 impl NewPlace {
@@ -76,6 +80,7 @@ pub fn new_place(answering: &AnsweredBy, last: Option<&Sent>) -> Option<NewPlace
         answering: answering.clone(),
         last: last.cloned(),
         known: last.cloned(),
+        instead_of: None,
     })
 }
 

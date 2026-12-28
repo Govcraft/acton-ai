@@ -388,6 +388,69 @@ async fn at_the_start_the_person_says_whether_a_chat_may_go_to_somebody_new() {
     assert_eq!(server.requests().len(), 1);
 }
 
+/// The model a chat was moved to is gone, and what answers now is somewhere
+/// else. A yes is kept with the chat, so it is asked once.
+#[tokio::test]
+async fn a_yes_to_what_stands_in_for_a_model_that_is_gone_is_asked_for_once() {
+    let server = MockServer::start(vec![Round::text("Near answer.")]).await;
+    let (_scratch, dir) = project(&server);
+    let second = format!("\n{}", server.provider_toml("second", "other"));
+    configure(&server, &dir, "local", &second);
+    on_a_terminal(
+        chat(&dir, "pinned", "saved"),
+        &[
+            (&["Message the model"], Then::Enter("/model second")),
+            (&["local → second"], Then::Enter("a secret")),
+            (&["Near answer.", "recorded"], CTRL_D),
+        ],
+    )
+    .await;
+    configure(&server, &dir, "far", FAR);
+
+    let mut alone = chat(&dir, "pinned", "saved");
+    alone
+        .args(["-m", "and more"])
+        .stdin(std::process::Stdio::null());
+    let refused = alone.output().await.expect("it runs");
+    assert_eq!(refused.status.code(), Some(4));
+    let why = String::from_utf8_lossy(&refused.stderr);
+    for wanted in ["'second'", "far.example.com", "--provider NAME"] {
+        assert!(why.contains(wanted), "{wanted}: {why}");
+    }
+
+    let drawn = on_a_terminal(
+        chat(&dir, "pinned", "saved"),
+        &[
+            (
+                &[
+                    "was on 'second', which is not there any more",
+                    "Open it? [y/N]",
+                ],
+                Then::Enter("y"),
+            ),
+            (&["Message the model"], CTRL_D),
+        ],
+    )
+    .await;
+    let shown = words(&drawn);
+    assert!(shown.contains("It is on 'far' now."), "{shown}");
+
+    // The next default is not the chat's either.
+    configure(&server, &dir, "local", FAR);
+    let drawn = on_a_terminal(
+        chat(&dir, "pinned", "saved"),
+        &[(&["Message the model"], CTRL_D)],
+    )
+    .await;
+    let shown = words(&drawn);
+    assert!(!shown.contains("Open it?"), "{shown}");
+    assert!(
+        shown.contains("This session is on 'far' (far-model)"),
+        "{shown}"
+    );
+    assert_eq!(server.requests().len(), 1);
+}
+
 #[tokio::test]
 async fn a_single_message_does_not_take_a_chat_to_somebody_new() {
     let server = MockServer::start(vec![

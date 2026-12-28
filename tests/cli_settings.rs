@@ -784,6 +784,8 @@ mod in_a_chat {
         let rounds = vec![
             Round::text("from the bigger"),
             Round::text("from the bigger again"),
+            Round::text("and once more"),
+            Round::text("from the default"),
         ];
         let models = ["scripted", "text-embedding-small", "bigger"];
         let server = MockServer::start_with_models(rounds, &models).await;
@@ -800,23 +802,41 @@ mod in_a_chat {
         assert!(later.status.success(), "{later:?}");
         assert_eq!(server.models_requested(), ["bigger", "bigger"]);
 
-        // Out of the file again, it is not there to go back to.
+        // Out of the file again, it is added for the run: the provider is
+        // still there, and the person moved the chat to this model.
         let without: String = after
             .lines()
             .filter(|line| !line.contains("bigger"))
             .map(|line| format!("{line}\n"))
             .collect();
-        std::fs::write(dir.path().join("acton-ai.toml"), without).expect("config is written");
-        let gone = invoke(
+        std::fs::write(dir.path().join("acton-ai.toml"), &without).expect("config is written");
+        let again = invoke(
             dir.path(),
             &["chat", "--session", "settings", "-m", "three"],
         )
         .await;
-        let noted = String::from_utf8_lossy(&gone.stderr);
+        let noted = String::from_utf8_lossy(&again.stderr);
         assert!(
-            noted.contains("was on the model 'bigger', which is not in your configuration"),
+            noted.contains("This session is on 'local/bigger' (bigger)"),
             "{noted}"
         );
+        assert_eq!(server.models_requested(), ["bigger", "bigger", "bigger"]);
+        assert_eq!(config(dir.path()), without, "nothing was saved to the file");
+
+        // Under a cap in dollars a model without a price is not added, and
+        // the default on this machine goes on.
+        let capped = without.clone()
+            + "\n[providers.local.pricing]\ninput_per_mtok = 3.0\noutput_per_mtok = 15.0\n\
+               \n[budget]\ntotal_usd = 5.0\n";
+        std::fs::write(dir.path().join("acton-ai.toml"), capped).expect("config is written");
+        let gone = invoke(dir.path(), &["chat", "--session", "settings", "-m", "four"]).await;
+        let noted = String::from_utf8_lossy(&gone.stderr);
+        assert!(
+            noted.contains("was on the model 'local/bigger', which cannot be used now (")
+                && noted.contains("It is on 'local' now."),
+            "{noted}"
+        );
+        assert_eq!(server.models_requested().last().unwrap(), "scripted");
     }
 
     /// A chat started with `--config` in a folder that has a config file of
