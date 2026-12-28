@@ -437,6 +437,29 @@ impl Approvals {
         Self::under(ApprovalRules::new(ApprovalMode::Deny).preapprove(preapproved))
     }
 
+    /// The approvals a run needs, or `None` when nothing would ever be
+    /// refused or asked about, so that its turns ask nobody at all.
+    ///
+    /// `named` is the mode somebody named for the run, and `mode` the one it
+    /// has either way. `settled` says that every call the run can make was
+    /// approved in writing: by the mode, by a list of tools in force, or
+    /// because it is offered only such tools. A run that was told to refuse
+    /// keeps its approvals all the same, since that comes before any list.
+    pub(crate) fn unless_settled(
+        named: Option<ApprovalMode>,
+        mode: ApprovalMode,
+        settled: bool,
+    ) -> Option<Self> {
+        if settled && named != Some(ApprovalMode::Deny) {
+            return None;
+        }
+        Some(match named {
+            Some(mode) => Self::new(ApprovalRules::new(mode)),
+            None if mode == ApprovalMode::Deny => Self::refusing_by_default(Vec::<String>::new()),
+            None => Self::as_configured(),
+        })
+    }
+
     /// Asks even where the mode would let every call run. `deny` still
     /// refuses, and a tool approved in writing still runs.
     ///

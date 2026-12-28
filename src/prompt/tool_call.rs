@@ -890,7 +890,7 @@ fn settle(
 }
 
 /// The text a panic was raised with.
-pub(super) fn panic_message(payload: &PanicPayload) -> &str {
+pub(crate) fn panic_message(payload: &PanicPayload) -> &str {
     payload
         .downcast_ref::<&str>()
         .copied()

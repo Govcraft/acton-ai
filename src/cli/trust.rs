@@ -18,7 +18,7 @@
 
 use std::path::PathBuf;
 
-use crate::approval::desk::{ApprovalRules, Approvals};
+use crate::approval::desk::Approvals;
 use crate::cli::error::CliError;
 use crate::config::{ApprovalMode, CliFileConfig};
 
@@ -65,15 +65,6 @@ pub struct Trust {
     pub approval_named: bool,
     /// Whether `AGENTS.md` files join the system prompt.
     pub agents_md: bool,
-    /// Tool names the operator approved for this run, beyond the config's
-    /// allowlist. A job's `tools` list lands here.
-    pub preapproved: Vec<String>,
-    /// Whether the run offers the model the approved tools and no others.
-    ///
-    /// A job that lists its tools is such a run. Every tool that can execute
-    /// was approved in writing, so no gate is installed, and a call to
-    /// anything else gets the loop's own "not found" answer.
-    pub only_preapproved: bool,
     /// Whether the approval mode can change while the run is going, as it
     /// can in a chat with a person at the keyboard. Such a run keeps its
     /// approvals even while the mode is `auto`, so that `ask` has somewhere
@@ -129,8 +120,6 @@ impl Trust {
             approval,
             approval_named: named.is_some(),
             agents_md: cli.and_then(|cli| cli.agents_md).unwrap_or(true),
-            preapproved: Vec::new(),
-            only_preapproved: false,
             adjustable: false,
         })
     }
@@ -142,55 +131,22 @@ impl Trust {
         self
     }
 
-    /// Approves these tool names for this run.
-    #[must_use]
-    pub fn with_preapproved<I, S>(mut self, names: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.preapproved.extend(names.into_iter().map(Into::into));
-        self
-    }
-
-    /// Approves these tool names and records that the run offers no others.
-    #[must_use]
-    pub fn with_only<I, S>(mut self, names: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.only_preapproved = true;
-        self.with_preapproved(names)
-    }
-
     /// The approvals this run needs, to be opened once the runtime is up.
     ///
     /// `None` when nothing would ever be refused or asked about, so the
     /// prompt loop keeps its no-policy fast path: the mode is `auto`, the
     /// config carries an allowlist and every call that reaches the hook has
-    /// therefore already been approved in writing, or the run offers only
-    /// tools its definition approved. Two runs keep their approvals all the
-    /// same: one whose mode can change, and one that was told to refuse,
-    /// which comes before any list.
+    /// therefore already been approved in writing. Two runs keep their
+    /// approvals all the same: one whose mode can change, and one that was
+    /// told to refuse, which comes before any list.
     #[must_use]
     pub fn approvals(&self, config_has_allowlist: bool) -> Option<Approvals> {
-        let told_to_refuse = self.approval_named && self.approval == ApprovalMode::Deny;
-        let nothing_to_ask =
-            self.approval == ApprovalMode::Auto || config_has_allowlist || self.only_preapproved;
-        if nothing_to_ask && !told_to_refuse && !self.adjustable {
-            return None;
-        }
-        Some(if self.approval_named {
-            Approvals::new(ApprovalRules {
-                mode: self.approval,
-                preapproved: self.preapproved.clone(),
-            })
-        } else if self.approval == ApprovalMode::Deny {
-            Approvals::refusing_by_default(self.preapproved.iter().cloned())
-        } else {
-            Approvals::as_configured()
-        })
+        let nothing_to_ask = self.approval == ApprovalMode::Auto || config_has_allowlist;
+        Approvals::unless_settled(
+            self.approval_named.then_some(self.approval),
+            self.approval,
+            nothing_to_ask && !self.adjustable,
+        )
     }
 }
 
@@ -208,8 +164,6 @@ mod tests {
             approval: mode,
             approval_named: false,
             agents_md: true,
-            preapproved: Vec::new(),
-            only_preapproved: false,
             adjustable: false,
         }
     }
@@ -280,10 +234,6 @@ mod tests {
         assert!(trust(ApprovalMode::Auto).approvals(false).is_none());
         assert!(trust(ApprovalMode::Deny).approvals(true).is_none());
         assert!(trust(ApprovalMode::Deny).approvals(false).is_some());
-        assert!(trust(ApprovalMode::Deny)
-            .with_only(["bash"])
-            .approvals(false)
-            .is_none());
     }
 
     #[test]
@@ -301,7 +251,6 @@ mod tests {
             ..trust(ApprovalMode::Deny)
         };
         assert!(told.approvals(true).is_some());
-        assert!(told.with_only(["bash"]).approvals(false).is_some());
     }
 
     /// The profile has to be one the sandbox accepts on the platform it is

@@ -348,6 +348,20 @@ impl AgentInstructions {
             .collect()
     }
 
+    /// A system prompt with these instructions after it, so that the prompt
+    /// stays the frame and the files fill it in. `prompt` itself where
+    /// there are none.
+    #[must_use]
+    pub(crate) fn after(&self, prompt: &str) -> String {
+        if self.is_empty() {
+            prompt.to_string()
+        } else if prompt.trim().is_empty() {
+            self.context_fragment()
+        } else {
+            format!("{prompt}\n\n{}", self.context_fragment())
+        }
+    }
+
     /// Renders a context fragment suitable for insertion at turn start.
     ///
     /// Later documents have higher precedence. An empty discovery result

@@ -47,9 +47,6 @@ pub struct CliRuntime {
     /// The workspace's `AGENTS.md` files, when the run uses them and any
     /// exist, those that were left out among them.
     instructions: Option<crate::instructions::AgentInstructions>,
-    /// The configuration the runtime was launched from, credentials
-    /// removed. What a run record stores as the run's exact settings.
-    effective: config::ActonAIConfig,
     /// The provider the person named for this run.
     named_provider: Option<String>,
 }
@@ -79,7 +76,6 @@ impl CliRuntime {
             source.explicit,
             provider_override,
             skill_paths,
-            None,
             &trust,
         )
         .await
@@ -101,13 +97,12 @@ impl CliRuntime {
         Ok((config, config_dir, Some(path)))
     }
 
-    /// Launch with an optional list of the exact tool names a job requested.
+    /// Launch from a configuration that was read before.
     pub(super) async fn from_config(
         config: config::ActonAIConfig,
         config_path: Option<&PathBuf>,
         provider_override: Option<&str>,
         skill_paths: &[PathBuf],
-        tools: Option<&[&str]>,
         trust: &Trust,
     ) -> Result<Self, CliError> {
         Self::from_config_with(
@@ -115,7 +110,6 @@ impl CliRuntime {
             config_path,
             provider_override,
             skill_paths,
-            tools,
             trust,
             |builder| builder,
         )
@@ -143,7 +137,6 @@ impl CliRuntime {
             source.explicit,
             provider_override,
             skill_paths,
-            None,
             &trust,
             customize,
         )
@@ -157,7 +150,6 @@ impl CliRuntime {
         config_path: Option<&PathBuf>,
         provider_override: Option<&str>,
         skill_paths: &[PathBuf],
-        tools: Option<&[&str]>,
         trust: &Trust,
         customize: impl FnOnce(ActonAIBuilder) -> ActonAIBuilder,
     ) -> Result<Self, CliError> {
@@ -196,19 +188,12 @@ impl CliRuntime {
         // The command tells the model what day it is unless the config says
         // not to: the people it talks to ask about the present. A program
         // that embeds the library decides that for itself, so the library's
-        // own default is off. `run-job` and `eval` settle it before they get
-        // here.
+        // own default is off, and so is a job's.
         config
             .defaults
             .get_or_insert_with(Default::default)
             .date_in_prompt
             .get_or_insert(true);
-
-        // Taken after the first-run provider is in, so it describes the
-        // runtime that launches rather than the file that was read.
-        // A further model is a provider in the runtime, so a turn that ran
-        // on one finds it there by its name.
-        let effective = crate::config::scrub::scrub_secrets(config.clone().expanded());
 
         #[cfg(any(feature = "tls-ring", feature = "fips"))]
         let chatgpt_providers: Vec<String> = config
@@ -251,13 +236,10 @@ impl CliRuntime {
         let mut start = SafeStart::new(&trust.workspace).follow_auto();
         start = match &approvals {
             Some(approvals) => start.ask_through(approvals),
-            // Approved in writing: by `--approval auto`, an allowlist in the
-            // config, or a job's own list of tools.
+            // Approved in writing: by `--approval auto` or an allowlist in
+            // the config.
             None => start.approve_everything(),
         };
-        if let Some(names) = tools {
-            start = start.builtin_tools(names.iter().copied());
-        }
         if !trust.adjustable {
             start = start.unattended();
         }
@@ -300,9 +282,8 @@ impl CliRuntime {
 
         // A run that would use a ChatGPT plan with nobody signed in stops
         // here, before any work, and says how to sign in. Nothing but
-        // `login` opens a browser: a job or an eval has nobody to finish
-        // a sign-in. A chat with a person at the keyboard starts, says so
-        // and takes `/login`.
+        // `login` opens a browser. A chat with a person at the keyboard
+        // starts, says so and takes `/login`.
         #[cfg(any(feature = "tls-ring", feature = "fips"))]
         if !trust.adjustable
             && chatgpt_providers
@@ -314,22 +295,6 @@ impl CliRuntime {
                 ai.shutdown().await?;
                 return Err(CliError::sign_in_required(format!(
                     "provider '{provider}' uses your ChatGPT plan, and {reason}"
-                )));
-            }
-        }
-
-        // Skill and MCP tool names are only known after discovery. An
-        // unavailable name must never silently widen the job's tool set.
-        if let Some(names) = tools {
-            let available = ai.injected_tool_names();
-            if let Some(name) = names
-                .iter()
-                .copied()
-                .find(|&name| !available.iter().any(|tool| tool == name))
-            {
-                ai.shutdown().await?;
-                return Err(CliError::configuration(format!(
-                    "unknown job tool '{name}'"
                 )));
             }
         }
@@ -363,7 +328,6 @@ impl CliRuntime {
             db_path,
             fact_store,
             instructions: discover_instructions(trust),
-            effective,
             named_provider: provider_override.map(ToString::to_string),
         })
     }
@@ -383,13 +347,6 @@ impl CliRuntime {
         self.ai.approvals()
     }
 
-    /// The configuration this runtime was launched from, with every
-    /// credential replaced by a marker.
-    #[must_use]
-    pub fn effective_config(&self) -> &config::ActonAIConfig {
-        &self.effective
-    }
-
     /// Adds the workspace's `AGENTS.md` instructions to a system prompt.
     ///
     /// The instructions follow the prompt the operator wrote, so that prompt
@@ -397,11 +354,9 @@ impl CliRuntime {
     /// unchanged when the run uses no instruction files.
     #[must_use]
     pub fn system_prompt(&self, base: &str) -> String {
-        match self.instructions.as_ref().filter(|found| !found.is_empty()) {
-            None => base.to_string(),
-            Some(instructions) if base.trim().is_empty() => instructions.context_fragment(),
-            Some(instructions) => format!("{base}\n\n{}", instructions.context_fragment()),
-        }
+        self.instructions
+            .as_ref()
+            .map_or_else(|| base.to_string(), |found| found.after(base))
     }
 
     /// Fingerprints of the instruction files in play, for a turn's audit
@@ -414,31 +369,12 @@ impl CliRuntime {
             .unwrap_or_default()
     }
 
-    /// One line for the person about each `AGENTS.md` file that is there and
-    /// was not used, with the reason.
-    #[must_use]
-    fn instructions_left_out(&self) -> Vec<String> {
-        self.instructions
-            .iter()
-            .flat_map(crate::instructions::AgentInstructions::left_out)
-            .map(crate::cli::chat_ui::left_out)
-            .collect()
-    }
-
     /// Warns of each `AGENTS.md` file that was left out, for a run with no
     /// screen of its own to say it on.
     pub(crate) fn warn_of_instructions_left_out(&self) {
-        for note in self.instructions_left_out() {
-            tracing::warn!("{note}");
+        if let Some(found) = &self.instructions {
+            warn_of_left_out(found.left_out());
         }
-    }
-
-    /// Everything that must not be written into a record that is started
-    /// now: the API keys, and the tokens of a ChatGPT sign-in as they are
-    /// at this moment. Those are replaced about once an hour, so this is
-    /// asked for each record and not once for the run.
-    pub(crate) async fn record_secrets(&self) -> Vec<String> {
-        self.ai.secrets().await.to_vec()
     }
 
     /// Where what is kept of the chats lies.
@@ -525,12 +461,13 @@ impl CliRuntime {
         self.ai.shutdown().await?;
         Ok(())
     }
+}
 
-    /// Shuts the runtime down through a shared reference, for a command
-    /// whose tasks each held the runtime and have all finished.
-    pub async fn shutdown_shared(&self) -> Result<(), CliError> {
-        self.ai.clone().shutdown().await?;
-        Ok(())
+/// Warns of each of these `AGENTS.md` files, which are there and were not
+/// used, with the reason.
+pub(crate) fn warn_of_left_out(files: &[crate::instructions::LeftOutInstructions]) {
+    for file in files {
+        tracing::warn!("{}", crate::cli::chat_ui::left_out(file));
     }
 }
 
@@ -581,8 +518,7 @@ fn discover_instructions(trust: &Trust) -> Option<crate::instructions::AgentInst
 /// Why the ChatGPT plan cannot be used right now, or `None` when it can.
 #[cfg(any(feature = "tls-ring", feature = "fips"))]
 pub(crate) async fn chatgpt_not_ready(ai: &ActonAI) -> Option<String> {
-    let status = ai.chatgpt()?.status().await.ok()?;
-    status.plan_unavailable().map(|why| why.to_string())
+    ai.plan_unavailable().await.map(|why| why.to_string())
 }
 
 /// Resolve the database path from config or XDG data directory.

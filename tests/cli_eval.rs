@@ -42,7 +42,7 @@ fn write_cases(dir: &Path, name: &str, cases: &[Value]) {
 }
 
 async fn acton(dir: &Path, args: &[&str]) -> Output {
-    tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"))
         .current_dir(dir)
         .args(args)
         .env_remove("ACTON_SESSION")
@@ -60,7 +60,14 @@ async fn acton(dir: &Path, args: &[&str]) -> Output {
         .kill_on_drop(true)
         .output()
         .await
-        .expect("the binary runs")
+        .expect("the binary runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // However the trials went, the evaluation itself ended as it should.
+    assert!(
+        args[0] != "eval" || !stderr.contains("Message delivery failed"),
+        "{stderr}"
+    );
+    output
 }
 
 /// The one JSON object `eval --json` prints on stdout.

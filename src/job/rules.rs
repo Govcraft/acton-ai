@@ -8,6 +8,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use super::error::{AnswerFileHolds, JobError, JobErrorKind};
 use crate::config::{ActonAIConfig, JobConfig};
 use crate::extract::{AnswerSpec, StructuredSpec};
 use crate::llm::SamplingParams;
@@ -18,22 +19,60 @@ use crate::tools::builtins::{BuiltinTools, CHANGES_BY_THE_DAY};
 /// `meta.job`, so the cases made from chat turns run as this job.
 const CHAT_JOB: &str = "chat";
 
-/// What a run asks for in place of what the job's definition says.
+/// What a program asks for in place of what the job's definition says.
+///
+/// What is not named here is as the job has it, and what the job does not
+/// say is as its provider has it.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct LaidOver {
-    /// The provider to ask.
+#[must_use]
+pub struct JobOverrides {
     pub(crate) provider: Option<String>,
-    /// Settings laid over the job's own, one by one.
     pub(crate) sampling: SamplingParams,
-    /// The most tokens to generate per model call.
     pub(crate) max_tokens: Option<u32>,
-    /// The most tool rounds.
     pub(crate) max_rounds: Option<usize>,
-    /// The file that says what shape the answer has, in place of the job's
-    /// whole answer mode.
     pub(crate) answer: Option<AnswerFile>,
-    /// Whether the job, and any agent it hands work to, is told the date.
-    pub(crate) date: bool,
+}
+
+impl JobOverrides {
+    /// Asks the provider of this name.
+    pub fn provider(mut self, name: impl Into<String>) -> Self {
+        self.provider = Some(name.into());
+        self
+    }
+
+    /// Lays these settings over the job's own, one by one.
+    pub fn sampling(mut self, sampling: SamplingParams) -> Self {
+        self.sampling = sampling;
+        self
+    }
+
+    /// Generates at most this many tokens in each model call.
+    pub const fn max_tokens(mut self, most: u32) -> Self {
+        self.max_tokens = Some(most);
+        self
+    }
+
+    /// Takes at most this many tool rounds.
+    pub const fn max_rounds(mut self, most: usize) -> Self {
+        self.max_rounds = Some(most);
+        self
+    }
+
+    /// Has the answer satisfy the JSON Schema in `file`, whatever shape the
+    /// job asks for itself. A relative path starts in the current folder.
+    pub fn schema(mut self, file: impl Into<PathBuf>) -> Self {
+        self.answer = Some(AnswerFile::Schema(file.into()));
+        self
+    }
+
+    /// Has the answer propose to call one of the tools in `file`, a JSON
+    /// array of them, whatever shape the job asks for itself. Nothing runs
+    /// the call, and the job has no other tools. A relative path starts in
+    /// the current folder.
+    pub fn proposals(mut self, file: impl Into<PathBuf>) -> Self {
+        self.answer = Some(AnswerFile::Proposals(file.into()));
+        self
+    }
 }
 
 /// A file that says what shape an answer has.
@@ -73,6 +112,8 @@ impl Rules {
     /// Settles the rules of the job `name` in `config`, with `over` laid
     /// over its definition. Relative paths in the definition start in
     /// `folder`; one that `over` brings starts in the current directory.
+    /// `date` says whether the job, and any agent it hands work to, is told
+    /// what day it is.
     ///
     /// What only holds when it is set before the runtime starts is written
     /// into `config`, from which the runtime is then to be launched: the
@@ -82,8 +123,9 @@ impl Rules {
         config: &mut ActonAIConfig,
         folder: &Path,
         name: &str,
-        over: LaidOver,
-    ) -> Result<Self, RulesError> {
+        over: JobOverrides,
+        date: bool,
+    ) -> Result<Self, JobError> {
         let job = definition(config, name)?;
         let answer = match over.answer.or_else(|| own_answer_file(&job, folder)) {
             Some(file) => Some(file.read().await?),
@@ -95,7 +137,7 @@ impl Rules {
             Some(file) => {
                 let path = folder.join(file);
                 tokio::fs::read_to_string(&path).await.map_err(|error| {
-                    RulesErrorKind::PromptNotRead {
+                    JobErrorKind::PromptNotRead {
                         job: name.to_string(),
                         path,
                         why: error.to_string(),
@@ -129,7 +171,7 @@ impl Rules {
         config
             .defaults
             .get_or_insert_with(Default::default)
-            .date_in_prompt = Some(over.date);
+            .date_in_prompt = Some(date);
 
         Ok(Self {
             name: name.to_string(),
@@ -160,14 +202,14 @@ impl Rules {
 }
 
 /// The definition of the job `name`.
-fn definition(config: &ActonAIConfig, name: &str) -> Result<JobConfig, RulesError> {
+fn definition(config: &ActonAIConfig, name: &str) -> Result<JobConfig, JobError> {
     let jobs = config.jobs.as_ref();
     match jobs.and_then(|jobs| jobs.get(name)) {
         Some(job) => Ok(job.clone()),
         // The interactive chat is no job in the config, and a case made
         // from one of its turns still has to run.
         None if name == CHAT_JOB => Ok(chat_job(config)),
-        None => Err(RulesErrorKind::NoSuchJob {
+        None => Err(JobErrorKind::NoSuchJob {
             name: name.to_string(),
             available: jobs
                 .map(|jobs| jobs.keys().cloned().collect())
@@ -222,29 +264,29 @@ fn own_answer_file(job: &JobConfig, folder: &Path) -> Option<AnswerFile> {
 }
 
 impl AnswerFile {
-    /// What the file holds, in the reader's words.
-    const fn holds(&self) -> &'static str {
+    /// What the file is to hold.
+    const fn holds(&self) -> AnswerFileHolds {
         match self {
-            Self::Schema(_) => "output schema",
-            Self::Proposals(_) => "proposal tools",
+            Self::Schema(_) => AnswerFileHolds::Schema,
+            Self::Proposals(_) => AnswerFileHolds::Proposals,
         }
     }
 
     /// Reads and checks the file, before the runtime can start tools or
     /// issue a model request.
-    async fn read(self) -> Result<AnswerSpec, RulesError> {
+    async fn read(self) -> Result<AnswerSpec, JobError> {
         let holds = self.holds();
         let (Self::Schema(path) | Self::Proposals(path)) = &self;
         let bytes =
             tokio::fs::read(path)
                 .await
-                .map_err(|error| RulesErrorKind::AnswerFileNotRead {
+                .map_err(|error| JobErrorKind::AnswerFileNotRead {
                     holds,
                     path: path.clone(),
                     why: error.to_string(),
                 })?;
         let unusable = |at: Option<String>, why: &dyn fmt::Display| {
-            RulesError::from(RulesErrorKind::AnswerFileInvalid {
+            JobError::from(JobErrorKind::AnswerFileInvalid {
                 holds,
                 path: path.clone(),
                 at,
@@ -302,86 +344,6 @@ fn apply_template(template: &str, input: Option<&str>, params: &[(String, String
     filled.push_str(rest);
     filled
 }
-
-/// Why a job's rules could not be settled.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RulesError {
-    pub(crate) kind: RulesErrorKind,
-}
-
-/// What is wrong with a job's definition, or with asking for it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RulesErrorKind {
-    /// The configuration defines no job of that name.
-    NoSuchJob {
-        name: String,
-        /// The jobs there are.
-        available: Vec<String>,
-    },
-    /// The file with the job's system prompt could not be read.
-    PromptNotRead {
-        job: String,
-        path: PathBuf,
-        why: String,
-    },
-    /// The file that says what shape the answer has could not be read.
-    AnswerFileNotRead {
-        holds: &'static str,
-        path: PathBuf,
-        why: String,
-    },
-    /// That file does not hold what it should.
-    AnswerFileInvalid {
-        holds: &'static str,
-        path: PathBuf,
-        /// Where in the file, as a JSON pointer, when that is known.
-        at: Option<String>,
-        why: String,
-    },
-}
-
-impl From<RulesErrorKind> for RulesError {
-    fn from(kind: RulesErrorKind) -> Self {
-        Self { kind }
-    }
-}
-
-impl fmt::Display for RulesError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.kind {
-            RulesErrorKind::NoSuchJob { name, available } if available.is_empty() => {
-                write!(f, "job '{name}' not found; no jobs are defined")
-            }
-            RulesErrorKind::NoSuchJob { name, available } => write!(
-                f,
-                "job '{name}' not found; available jobs: {}",
-                available.join(", ")
-            ),
-            RulesErrorKind::PromptNotRead { job, path, why } => write!(
-                f,
-                "job '{job}' failed to read system_prompt_file '{}': {why}",
-                path.display()
-            ),
-            RulesErrorKind::AnswerFileNotRead { holds, path, why } => {
-                write!(f, "cannot read {holds} {}: {why}", path.display())
-            }
-            RulesErrorKind::AnswerFileInvalid {
-                holds,
-                path,
-                at,
-                why,
-            } => {
-                write!(f, "invalid {holds} {}", path.display())?;
-                if let Some(at) = at {
-                    write!(f, " at #{at}")?;
-                }
-                write!(f, ": {why}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for RulesError {}
 
 #[cfg(test)]
 mod tests {
@@ -467,8 +429,8 @@ mod tests {
             .expect("the configuration parses")
     }
 
-    async fn settled(config: &mut ActonAIConfig, name: &str) -> Result<Rules, RulesError> {
-        Rules::settle(config, Path::new(""), name, LaidOver::default()).await
+    async fn settled(config: &mut ActonAIConfig, name: &str) -> Result<Rules, JobError> {
+        Rules::settle(config, Path::new(""), name, JobOverrides::default(), false).await
     }
 
     fn denied(config: &ActonAIConfig) -> Vec<String> {
@@ -510,11 +472,8 @@ mod tests {
         let told = |config: &ActonAIConfig| config.defaults.as_ref().unwrap().date_in_prompt;
         assert_eq!(told(&config), Some(false));
 
-        let over = LaidOver {
-            date: true,
-            ..LaidOver::default()
-        };
-        let rules = Rules::settle(&mut config, Path::new(""), "it", over).await;
+        let over = JobOverrides::default();
+        let rules = Rules::settle(&mut config, Path::new(""), "it", over, true).await;
         rules.expect("it settles");
         assert_eq!(told(&config), Some(true));
     }
@@ -532,7 +491,14 @@ mod tests {
         );
         assert!(!config.mcp_servers.is_empty() && config.skills.is_some());
 
-        let rules = Rules::settle(&mut config, folder.path(), "it", LaidOver::default()).await;
+        let rules = Rules::settle(
+            &mut config,
+            folder.path(),
+            "it",
+            JobOverrides::default(),
+            false,
+        )
+        .await;
 
         let rules = rules.expect("it settles");
         assert_eq!(rules.tools, Some(Vec::new()));
@@ -549,19 +515,17 @@ mod tests {
         let folder = tempfile::tempdir().expect("a folder");
         let schema = folder.path().join("schema.json");
         std::fs::write(&schema, r#"{"type": "object"}"#).expect("written");
-        let over = LaidOver {
-            provider: Some("other".to_string()),
-            sampling: SamplingParams {
+        let over = JobOverrides::default()
+            .provider("other")
+            .sampling(SamplingParams {
                 temperature: Some(0.0),
                 ..SamplingParams::default()
-            },
-            max_rounds: Some(2),
+            })
+            .max_rounds(2)
             // Takes the place of the job's file, which is never opened.
-            answer: Some(AnswerFile::Schema(schema)),
-            ..LaidOver::default()
-        };
+            .schema(schema);
 
-        let rules = Rules::settle(&mut config, Path::new("/nowhere"), "it", over).await;
+        let rules = Rules::settle(&mut config, Path::new("/nowhere"), "it", over, false).await;
 
         let rules = rules.expect("it settles");
         assert_eq!(rules.provider.as_deref(), Some("other"));
@@ -577,7 +541,7 @@ mod tests {
         let missing = settled(&mut config, "other").await.unwrap_err();
         assert_eq!(
             missing.kind,
-            RulesErrorKind::NoSuchJob {
+            JobErrorKind::NoSuchJob {
                 name: "other".to_string(),
                 available: vec!["it".to_string()],
             }

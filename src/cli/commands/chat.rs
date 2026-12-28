@@ -253,7 +253,6 @@ pub async fn execute<'a>(
         source.explicit,
         provider_override,
         &args.skill_dirs,
-        None,
         &trust,
         |mut builder| {
             let mut folders = SkillFolders::new().with_own();

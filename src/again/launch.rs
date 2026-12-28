@@ -9,7 +9,6 @@ use serde_json::Value;
 
 use super::files::FilesCopy;
 use super::{RunsConfig, ToolsRun};
-use crate::audit::AuditConfig;
 use crate::case::text_of;
 use crate::config::{redact, ActonAIConfig, ApprovalMode, ToolPolicyFileConfig};
 use crate::facade::ActonAI;
@@ -246,15 +245,8 @@ impl Launch {
             .sampling_stays()
             // The person was told whom the runs ask.
             .no_stand_ins()
-            .spend_on(parent);
-        // The prices in force in the conversation, so that a record says
-        // what its run was counted at.
-        let prices = parent.pricing();
-        for name in parent.provider_names() {
-            if let Some(price) = prices.get(&name) {
-                builder = builder.pricing(name, *price);
-            }
-        }
+            .spend_on(parent)
+            .with_prices_of(parent);
         if let Some(file) = &self.how.file {
             builder = builder.config_file(file);
         }
@@ -282,13 +274,7 @@ impl Launch {
         // run's calls go in a trail of its own, beside its record.
         if let (Some(trail), Some(number)) = (parent.audit_config(), number) {
             let file = self.folder.join("audit").join(format!("t{number}.jsonl"));
-            let mut own = AuditConfig::new(file)
-                .with_durability(trail.durability())
-                .with_redactor(trail.redactor().clone());
-            if let Some(user) = trail.user() {
-                own = own.with_user(user);
-            }
-            builder = builder.audit(own);
+            builder = builder.audit(trail.moved_to(file));
         }
         let ai = builder.launch().await.map_err(|error| error.to_string())?;
         if !self.asks_as_planned(&ai) {
@@ -339,16 +325,7 @@ impl Launch {
         // means anything here. It refuses what is on a list too.
         config.cli.get_or_insert_with(Default::default).approval =
             refuses.then_some(ApprovalMode::Deny);
-        for (name, provider) in &mut config.providers {
-            if !self.ai.is_priced(name) {
-                provider.pricing = None;
-            }
-            for (model, own) in &mut provider.models {
-                if !self.ai.is_priced(&crate::config::model_name(name, model)) {
-                    own.pricing = None;
-                }
-            }
-        }
+        config.priced_as_in(&self.ai);
         if self.sent.sampling.is_some() {
             // The record's settings are all the turn was sent with. A
             // default the provider has got since, or that the person had

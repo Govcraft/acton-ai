@@ -93,6 +93,7 @@ pub(crate) use kept::{
 };
 use machine::{CompactionPass, ToolRound, TurnConfig, TurnMachine, TurnSeed};
 pub(crate) use origin::{Delegation, Origin};
+pub(crate) use tool_call::panic_message;
 use tool_call::ToolOutcome;
 use turn::Prepared;
 pub(crate) use turn::{
@@ -2051,7 +2052,7 @@ impl PromptBuilder {
                 .catch_unwind()
                 .await
                 .unwrap_or_else(|payload| {
-                    let message = tool_call::panic_message(&payload);
+                    let message = panic_message(&payload);
                     Err(ActonAIError::prompt_failed(format!(
                         "the turn panicked: {message}"
                     )))
