@@ -33,7 +33,7 @@ use crate::shell::{self, Ending, Shared};
 use crate::skills::StartedSkill;
 use crate::tools::builtins::{setup_hint, SetupHint, WEB_SEARCH_TOOL};
 use crate::tools::plan::{Plan, PlanStepStatus};
-use crate::tools::present_plan::{self, PRESENT_PLAN_TOOL};
+use crate::tools::present_plan::{plan_in, PRESENT_PLAN_TOOL};
 use crate::types::{ProposalId, TurnId};
 
 use super::composer::Composer;
@@ -58,7 +58,7 @@ mod settings;
 pub(crate) use chats::ForChats;
 pub(crate) use files::FILES_SHOWN;
 use files::{is_typing, FileList};
-pub(super) use plan::{GO_AHEAD, NOT_HELD, NO_PLAN, NO_PLAN_YET};
+pub(super) use plan::{NOT_HELD, NO_PLAN, NO_PLAN_YET};
 pub(crate) use seen::{went_without, Happened, Latest, Over};
 
 /// How long what the person entered may take to reach the chat before it is
@@ -361,7 +361,11 @@ struct Shelling {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum About {
     /// A call that needs the person's OK.
-    Call,
+    Call {
+        /// The person is asked about every such call, so there is no
+        /// "always".
+        each_time: bool,
+    },
     /// The plan that the person asked for.
     Plan,
     /// A change the model proposes to a setting.
@@ -1402,8 +1406,7 @@ impl Screen {
             .with(Tone::Busy, "?")
             .with(Tone::Plain, " ");
         let tool_name = make_safe(&call.tool).replace('\n', " ");
-        let plan = (call.tool == PRESENT_PLAN_TOOL).then_some(&call.arguments);
-        let plan = plan.and_then(|arguments| present_plan::read(arguments).ok());
+        let plan = plan_in(&call.tool, &call.arguments);
         let mut opens = None;
         let mut whole_edit = None;
         if let Some(plan) = plan {
@@ -1442,7 +1445,9 @@ impl Screen {
             about: if plan.is_some() {
                 About::Plan
             } else {
-                About::Call
+                About::Call {
+                    each_time: call.each_time,
+                }
             },
             opens,
             saying: false,
@@ -1645,7 +1650,7 @@ impl Screen {
         };
         self.answered_with(asking.ticket, answer, words);
         // A proposal is not a call, and is not counted as one approved.
-        if asking.about == About::Call && answer != Answer::No {
+        if matches!(asking.about, About::Call { .. }) && answer != Answer::No {
             self.approved += 1;
         }
         // The call's own time starts now, not when it began to wait. One
@@ -1861,13 +1866,16 @@ impl Screen {
                 KeyCode::Char('c' | 'd') if control => Some(Answer::No),
                 KeyCode::Char(_) if control || alt => None,
                 KeyCode::Char('y' | 'Y') => Some(Answer::Yes),
-                // A proposal that cannot be saved has no third answer, and
-                // a file's yes stands anyway.
+                // A call that is asked about every time and a proposal that
+                // cannot be saved have no third answer, and a file's yes
+                // stands anyway.
                 KeyCode::Char('a' | 'A') => match asking.about {
-                    About::Call | About::Plan | About::Setting { can_save: true } => {
-                        Some(Answer::Always)
-                    }
-                    About::Setting { can_save: false } | About::File { .. } => None,
+                    About::Call { each_time: false }
+                    | About::Plan
+                    | About::Setting { can_save: true } => Some(Answer::Always),
+                    About::Call { each_time: true }
+                    | About::Setting { can_save: false }
+                    | About::File { .. } => None,
                 },
                 KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(Answer::No),
                 _ => None,
@@ -2614,11 +2622,11 @@ impl Screen {
                     .with(Tone::Strong, truncate(&asking.tool, name_room))
                     .with(Tone::Plain, "?   ")
                     .with(Tone::Accent, "y")
-                    .with(Tone::Plain, " yes   ")
-                    .with(Tone::Accent, "a")
-                    .with(Tone::Plain, always)
-                    .with(Tone::Accent, "n")
-                    .with(Tone::Plain, " no");
+                    .with(Tone::Plain, " yes   ");
+                if asking.about != (About::Call { each_time: true }) {
+                    row = row.with(Tone::Accent, "a").with(Tone::Plain, always);
+                }
+                row = row.with(Tone::Accent, "n").with(Tone::Plain, " no");
                 push_say_why(&mut row, room);
                 rows.push(row);
             }
@@ -2760,8 +2768,12 @@ impl Screen {
                 "What should the model do instead?".to_string()
             } else if let Some(asking) = self.asking.front() {
                 let keys = match asking.about {
-                    About::File { .. } | About::Setting { can_save: false } => "y or n",
-                    About::Call | About::Plan | About::Setting { can_save: true } => "y, a or n",
+                    About::Call { each_time: true }
+                    | About::File { .. }
+                    | About::Setting { can_save: false } => "y or n",
+                    About::Call { each_time: false }
+                    | About::Plan
+                    | About::Setting { can_save: true } => "y, a or n",
                 };
                 match asking.opens {
                     Some(whole) => format!("Answer {keys}; Ctrl+O opens {whole}"),
@@ -3356,6 +3368,7 @@ mod tests {
             agent: None,
             delegated_by: None,
             begun_by: None,
+            each_time: false,
         }
     }
 
@@ -5265,6 +5278,34 @@ mod tests {
         }));
         assert_eq!(printed(&effects), ["      ✗ no, nothing changes"]);
         assert!(!screen.is_asking() && screen.composer.is_empty());
+    }
+
+    #[test]
+    fn a_call_that_is_asked_about_every_time_has_no_always() {
+        let now = Instant::now();
+        let mut screen = screen();
+        screen.turn_began(None, now);
+        let question = AskedCall {
+            each_time: true,
+            ..call_to_ask(7, "bash")
+        };
+        screen.asked(&question, now);
+        let row = shown(&screen, now)
+            .into_iter()
+            .find(|row| row.contains("Allow bash?"))
+            .expect("the question's row");
+        assert!(row.contains("y yes   n no"), "{row}");
+        assert!(!row.contains("always"), "{row}");
+
+        // The key for it is no answer.
+        screen.take_effects();
+        screen.key(press(KeyCode::Char('a')), now + Duration::from_secs(1));
+        settle(&mut screen, now + Duration::from_secs(9));
+        assert!(screen.take_effects().is_empty());
+        screen.key(press(KeyCode::Char('y')), now + Duration::from_secs(10));
+        settle(&mut screen, now + Duration::from_secs(19));
+        let answered = |effect: &Effect| matches!(effect, Effect::Answer { ticket: 7, .. });
+        assert!(screen.take_effects().iter().any(answered));
     }
 
     #[test]

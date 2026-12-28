@@ -345,6 +345,33 @@ pub struct FactEvent {
     pub at: String,
 }
 
+/// Everything kept about one project's facts, as `memory export` writes it.
+///
+/// It is read back with `serde_json::from_str`. A front end gets one from a
+/// [`FactStore`](super::FactStore) with [`ExportFacts`](super::ExportFacts).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct FactExport {
+    /// The project's root directory.
+    pub project: String,
+    /// The facts saved now, oldest first.
+    pub facts: Vec<Fact>,
+    /// Every save, change and forget, oldest first, including those of
+    /// facts that are gone.
+    pub history: Vec<FactEvent>,
+}
+
+impl FactExport {
+    /// The text of a file that holds it: indented JSON that ends its line.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be written as JSON.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self).map(|json| json + "\n")
+    }
+}
+
 /// Why a fact could not be saved, found or changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1201,6 +1228,25 @@ pub async fn list_fact_events(
         events.push(parse_event(&row)?);
     }
     Ok(events)
+}
+
+/// Reads a project's facts and their history as they stood at one moment,
+/// whatever another program writes meanwhile.
+pub(super) async fn export_facts(
+    conn: &Connection,
+    project: &str,
+) -> Result<FactExport, PersistenceError> {
+    let tx = conn
+        .transaction_with_behavior(libsql::TransactionBehavior::Deferred)
+        .await
+        .map_err(failed("export_facts"))?;
+    let export = FactExport {
+        project: project.to_string(),
+        facts: list_facts(&tx, project).await?,
+        history: list_fact_events(&tx, project).await?,
+    };
+    tx.commit().await.map_err(failed("export_facts"))?;
+    Ok(export)
 }
 
 /// Every change to a project's facts after `position`, oldest first, and how

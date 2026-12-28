@@ -52,9 +52,14 @@ pub const PLAN_NOTE_BESIDE_UPDATE_PLAN: &str =
 
 /// Whether `note` is what a model was told before a message for which the
 /// person wants a plan first.
-pub(crate) fn is_plan_note(note: &str) -> bool {
+#[must_use]
+pub fn is_plan_note(note: &str) -> bool {
     [PLAN_NOTE, PLAN_NOTE_BESIDE_UPDATE_PLAN].contains(&note)
 }
+
+/// What a front end sends the model once the person agreed to a plan that
+/// stands in its answer.
+pub const GO_AHEAD: &str = "Go ahead with the plan.";
 
 /// What the model hears once the person agreed. It is as true of a plan that
 /// nobody waited for.
@@ -76,6 +81,26 @@ const YES: [&str; 9] = [
 pub fn is_bare_yes(text: &str) -> bool {
     let text = text.trim().trim_end_matches(['.', '!']).to_lowercase();
     YES.contains(&text.as_str())
+}
+
+/// The plan in a call of `tool`. `None` for every other tool, and for a call
+/// with no plan in it.
+#[must_use]
+pub fn plan_in<'a>(tool: &str, arguments: &'a Value) -> Option<&'a str> {
+    (tool == PRESENT_PLAN_TOOL)
+        .then(|| read(arguments).ok())
+        .flatten()
+}
+
+/// The first line of a plan that says something, without the marks of a
+/// heading or a list, to name the plan by.
+#[must_use]
+pub fn first_line(plan: &str) -> &str {
+    let marks = |mark: char| mark.is_whitespace() || matches!(mark, '#' | '*' | '-' | '>');
+    plan.lines()
+        .map(|line| line.trim_start_matches(marks).trim_end_matches(marks))
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
 }
 
 /// The tool, to give to a conversation.
@@ -135,4 +160,30 @@ pub(crate) fn read(args: &Value) -> Result<&str, ToolError> {
             "`plan` must hold the whole plan as text, so the user has something to read",
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plan_is_read_from_the_call_that_shows_one() {
+        let plan = json!({ "plan": " 1. Look.\n2. Write. " });
+        assert_eq!(
+            plan_in(PRESENT_PLAN_TOOL, &plan),
+            Some("1. Look.\n2. Write.")
+        );
+        assert_eq!(plan_in("bash", &plan), None);
+        for empty in [json!({}), json!({ "plan": " " }), json!({ "plan": 3 })] {
+            assert_eq!(plan_in(PRESENT_PLAN_TOOL, &empty), None);
+        }
+    }
+
+    #[test]
+    fn a_plan_is_named_by_its_first_line() {
+        assert_eq!(first_line("\n## Tidy up\n\n1. Look"), "Tidy up");
+        assert_eq!(first_line("**The plan**\n- one"), "The plan");
+        assert_eq!(first_line("1. Look at a.txt"), "1. Look at a.txt");
+        assert_eq!(first_line("---\n"), "");
+    }
 }

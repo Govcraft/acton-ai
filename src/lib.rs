@@ -84,6 +84,7 @@ pub mod cli;
 pub mod clock;
 pub mod config;
 pub mod conversation;
+pub mod ending;
 pub mod error;
 pub mod eval;
 pub mod extract;

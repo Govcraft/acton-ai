@@ -19,9 +19,9 @@ use crate::cli::trust::{Trust, TrustArgs};
 use crate::cli::ConfigSource;
 use crate::config::redact::REDACTED;
 use crate::memory::{
-    EraseFactHistory, Fact, FactAction, FactAuthor, FactChange, FactError, FactEvent, FactOrigin,
-    FactStore, FactStoreConfig, ForgetFact, ListFactEvents, ListFactProjects, ListFacts, NewFact,
-    SaveFact, UpdateFact,
+    EraseFactHistory, ExportFacts, Fact, FactAction, FactAuthor, FactChange, FactError, FactEvent,
+    FactOrigin, FactStore, FactStoreConfig, ForgetFact, ListFactEvents, ListFactProjects,
+    ListFacts, NewFact, SaveFact, UpdateFact,
 };
 use crate::prelude::ActorHost;
 use crate::secrets::SecretSource;
@@ -91,18 +91,6 @@ pub enum MemoryCommand {
         #[arg(short, long, value_name = "FILE")]
         output: Option<PathBuf>,
     },
-}
-
-/// What `memory export` writes.
-#[derive(Debug, Serialize)]
-struct Export {
-    /// The project's root directory.
-    project: String,
-    /// The facts saved now, oldest first.
-    facts: Vec<Fact>,
-    /// Every save, change and forget, oldest first, including those of
-    /// facts that are gone.
-    history: Vec<FactEvent>,
 }
 
 /// One project in `memory list --all`.
@@ -511,17 +499,19 @@ async fn export(
     file: Option<&std::path::Path>,
     output: &OutputWriter,
 ) -> Result<(), CliError> {
-    let export = Export {
+    let request = ExportFacts {
         project: desk.project.clone(),
-        facts: desk.facts().await?,
-        history: desk.events().await?,
     };
+    let export = ask(&desk.store, request, "read the facts and their history")
+        .await?
+        .result
+        .map_err(|e| refused(&e))?;
     match file {
         None => output.write_json(&export)?,
         Some(path) => {
-            let mut text = serde_json::to_string_pretty(&export)
+            let text = export
+                .to_json()
                 .map_err(|e| CliError::request(format!("cannot write the export: {e}")))?;
-            text.push('\n');
             std::fs::write(path, text).map_err(|e| {
                 CliError::request(format!("cannot write '{}': {e}", path.display()))
             })?;
