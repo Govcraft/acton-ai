@@ -5,7 +5,9 @@ mod mock_llm;
 mod terminal;
 
 use acton_ai::clock::EventTime;
-use acton_ai::memory::persistence::{connect, create_heartbeat_entry, create_session};
+use acton_ai::memory::persistence::{
+    connect, create_heartbeat_entry, create_session, update_session_settings,
+};
 use acton_ai::memory::{
     ClaimSession, InitMemoryStore, MemoryStore, PersistenceConfig, SessionClaim,
 };
@@ -200,6 +202,7 @@ async fn a_chat_that_would_go_to_somebody_new_is_asked_about() {
     )
     .await;
     // Another provider answers by now, in a chat that has none of its own.
+    as_0_44_left_it(&dir).await;
     configure(&server, &dir, "far", FAR);
     let drawn = at_a_prompt(
         chat(&dir, "pinned", "other"),
@@ -340,6 +343,14 @@ async fn the_line_prompt_lists_the_chats_and_changes_to_one() {
     assert!(!back.contains("something else"), "{back}");
 }
 
+/// Leaves the chat "saved" as 0.44 did, which kept no model with a chat.
+async fn as_0_44_left_it(dir: &Path) {
+    let database = PersistenceConfig::new(dir.join("chats.db").to_string_lossy());
+    let (_db, conn) = connect(&database).await.expect("it opens");
+    let forgotten = update_session_settings(&conn, "saved", None).await;
+    forgotten.expect("the chat is there");
+}
+
 /// Has the chat "saved" answered on this machine, and then another provider
 /// take the place of the one that did.
 async fn moved_away(server: &MockServer) -> (TempDir, PathBuf) {
@@ -352,6 +363,7 @@ async fn moved_away(server: &MockServer) -> (TempDir, PathBuf) {
         ],
     )
     .await;
+    as_0_44_left_it(&dir).await;
     configure(server, &dir, "far", FAR);
     (scratch, dir)
 }

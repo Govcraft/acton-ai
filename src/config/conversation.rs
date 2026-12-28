@@ -388,13 +388,19 @@ impl ConversationSettings {
 
     /// Takes a value that has become the configuration's: saved to the
     /// file, or the file's own again. The conversation sends it from now
-    /// on and keeps nothing of its own, so that it follows the
-    /// configuration when it is next opened.
+    /// on and keeps no effort or temperature of its own, so that it follows
+    /// the configuration when it is next opened.
+    ///
+    /// A conversation that keeps a provider keeps this one instead. One that
+    /// is going stays with its model, whatever the default becomes later.
     ///
     /// Answers whether [`written`](Self::written) is another text now.
     pub fn follow(&mut self, choice: ConversationChoice) -> bool {
         let before = self.kept.clone();
         match choice {
+            ConversationChoice::Provider(Some(_)) if self.kept.provider.is_some() => {
+                return self.keep(choice);
+            }
             ConversationChoice::Provider(provider) => {
                 self.kept.provider = None;
                 self.kept.provider_hosted_at = None;
@@ -493,6 +499,11 @@ impl ConversationSettings {
         self.asked_provider
             .as_deref()
             .or(self.kept.provider.as_deref())
+    }
+
+    /// The provider that is kept with the conversation.
+    pub(crate) fn provider_kept(&self) -> Option<&str> {
+        self.kept.provider.as_deref()
     }
 
     /// What the conversation's next message is sent with. A value that is

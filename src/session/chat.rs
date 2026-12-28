@@ -396,8 +396,8 @@ pub(super) struct Setup {
     pub(super) shell: Option<ActorHandle>,
     /// `None` for a chat that is not saved.
     pub(super) place: Option<Place>,
-    /// Whether nothing was said in it yet when it was opened.
-    pub(super) began_empty: bool,
+    /// How it finds what answers in it.
+    pub(super) opening: Opening,
     /// Whom it asks before each question.
     pub(super) companions: Companions,
     /// Whether a turn fails when an image is refused.
@@ -416,20 +416,31 @@ pub(super) struct Setup {
     pub(super) stage: watch::Sender<Stage>,
 }
 
-impl Setup {
-    /// What there is to go on with this chat, of `providers`.
-    pub(super) const fn finds<'a>(&self, providers: &'a [ProviderInfo]) -> Finds<'a> {
-        finds(providers, self.began_empty)
-    }
+/// What a chat was opened with that says which provider answers in it.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Opening {
+    /// Whether nothing was said in it yet.
+    pub(super) began_empty: bool,
+    /// What answers in a chat with no provider of its own, when that is not
+    /// the default.
+    pub(super) standing_in: Option<String>,
+    /// Whether a model that is not among the providers is gone.
+    pub(super) every_model_listed: bool,
 }
 
-/// What there is to go on with a chat, of `providers`. A model that nobody
-/// saved is not added again here, so it counts as gone.
-pub(super) const fn finds(providers: &[ProviderInfo], began_empty: bool) -> Finds<'_> {
-    let finds = Finds::new(providers).with_every_model_listed();
-    if began_empty {
-        finds.in_an_empty_chat()
-    } else {
+impl Opening {
+    /// What there is to go on with the chat, of `providers`.
+    pub(super) fn finds<'a>(&'a self, providers: &'a [ProviderInfo]) -> Finds<'a> {
+        let mut finds = Finds::new(providers);
+        if let Some(name) = &self.standing_in {
+            finds = finds.standing_in(name);
+        }
+        if self.began_empty {
+            finds = finds.in_an_empty_chat();
+        }
+        if self.every_model_listed {
+            finds = finds.with_every_model_listed();
+        }
         finds
     }
 }
@@ -917,8 +928,8 @@ fn from_the_turn(chat: &mut ManagedActor<Idle, ChatSession>) {
         let asked = ctx.message();
         // The turn stays with the provider it began with. What is sent once
         // the chat has moved to another is for that one.
-        let ai = &actor.model.setup().ai;
-        let has_moved = actor.model.choices.answers(ai) != actor.model.carried.asked_of;
+        let setup = actor.model.setup();
+        let has_moved = actor.model.choices.answers(&setup) != actor.model.carried.asked_of;
         // An answer to what the turn asked is for this one all the same.
         let handed = if has_moved {
             actor.model.rules.hand_in_answers(&asked.turn_id)
@@ -1130,7 +1141,7 @@ fn from_the_rest(chat: &mut ManagedActor<Idle, ChatSession>) {
             doing.then(async move { conversation.note(news).await });
         }
         // The person may have moved the chat while it was prepared.
-        actor.model.carried.asked_of = actor.model.choices.answers(&setup.ai);
+        actor.model.carried.asked_of = actor.model.choices.answers(&setup);
         begin(&setup, asking, &mut doing);
         doing.all()
     });
@@ -1440,7 +1451,8 @@ fn ask(actor: &mut Chat, turn: TurnId, said: &Question, again: bool, doing: &mut
         let conversation = setup.conversation.clone();
         doing.then(async move { conversation.note_for_the_next(PLAN_NOTE).await });
     }
-    actor.model.carried.asked_of = actor.model.choices.answers(&setup.ai);
+    choices::stays_with_what_answers(actor, doing);
+    actor.model.carried.asked_of = actor.model.choices.answers(&setup);
     // Another try starts from the question.
     let unfinished = (!again)
         .then(|| Unfinished::of(&actor.model.rules.view().rows, &history))
@@ -2001,7 +2013,7 @@ mod tests {
             ai: ai.clone(),
             shell: None,
             place: None,
-            began_empty: true,
+            opening: Opening::default(),
             companions: Companions::default(),
             every_image: false,
             proposals: None,
@@ -2108,7 +2120,7 @@ mod tests {
             ai,
             shell: None,
             place: None,
-            began_empty: true,
+            opening: Opening::default(),
             companions: Companions::default(),
             every_image: false,
             proposals: None,
