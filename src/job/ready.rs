@@ -83,6 +83,8 @@ impl Ready {
             approval,
             date,
             facts,
+            facts_of,
+            stand_ins,
             own_files,
             sign_ins,
             adds,
@@ -90,6 +92,10 @@ impl Ready {
         } = setup;
         let rules = Rules::settle(&mut config, &folder, &name, over, date).await?;
         let workspace = folder_at(&workspace).await?;
+        let facts_of = match facts_of {
+            Some(folder) => folder_at(&folder).await?,
+            None => workspace.clone(),
+        };
         if let Some(other) = &beside {
             stand_beside(&mut config, other);
         }
@@ -147,6 +153,9 @@ impl Ready {
             // A job is what it was started as: its runs go by one set of
             // rules, whatever happens to the file.
             .follow_config_file(false);
+        if !stand_ins {
+            builder = builder.no_stand_ins();
+        }
         if let Some(file) = named_file {
             builder = builder.config_file(file);
         }
@@ -169,7 +178,7 @@ impl Ready {
             beside,
             command,
         };
-        match ready.check(fact_store.as_ref()).await {
+        match ready.check(fact_store.as_ref(), &facts_of).await {
             Ok(memory) => {
                 ready.memory = memory;
                 Ok(ready)
@@ -186,7 +195,11 @@ impl Ready {
 
     /// Looks, before any input is taken, for what would fail every run, and
     /// reads the facts the job is told.
-    async fn check(&self, facts: Option<&FactStoreConfig>) -> Result<Option<MemoryTold>, JobError> {
+    async fn check(
+        &self,
+        facts: Option<&FactStoreConfig>,
+        facts_of: &Path,
+    ) -> Result<Option<MemoryTold>, JobError> {
         let provider = self.provider();
         // Nothing here opens a browser, and nobody is there to finish a
         // sign-in.
@@ -210,14 +223,14 @@ impl Ready {
         }
         self.ai.check_sampling(provider, &self.rules.sampling)?;
         match facts {
-            Some(facts) => self.told(facts).await.map(Some),
+            Some(facts) => self.told(facts, facts_of).await.map(Some),
             None => Ok(None),
         }
     }
 
-    /// Reads what earlier chats saved about the project. The store is
-    /// needed for that one question and stopped after it.
-    async fn told(&self, facts: &FactStoreConfig) -> Result<MemoryTold, JobError> {
+    /// Reads what earlier chats saved about the project `folder` is in. The
+    /// store is needed for that one question and stopped after it.
+    async fn told(&self, facts: &FactStoreConfig, folder: &Path) -> Result<MemoryTold, JobError> {
         let failed = |why: &dyn fmt::Display| {
             JobError::from(JobErrorKind::FactsNotRead {
                 why: why.to_string(),
@@ -229,7 +242,7 @@ impl Ready {
         let store = FactStore::start_with_time_source(&mut runtime, facts, secrets, time)
             .await
             .map_err(|error| failed(&error))?;
-        let project = Project::containing(&self.workspace);
+        let project = Project::containing(folder);
         let config = ProjectMemoryConfig::new(store.clone(), project.key())
             .within(self.ai.context_window_for(self.provider()))
             .read_only();
@@ -260,6 +273,12 @@ impl Ready {
     /// What the provider is, for a record.
     pub(crate) fn provider_meta(&self) -> ProviderMeta {
         ProviderMeta::from_config(&self.ai, &self.effective, self.provider())
+    }
+
+    /// The most tokens an answer of its provider may have, where the
+    /// configuration or the job says.
+    pub(crate) fn answer_limit(&self) -> Option<u32> {
+        self.effective.providers.get(self.provider())?.max_tokens
     }
 
     /// Every tool a run of this job is offered.
@@ -451,7 +470,7 @@ impl Ready {
 }
 
 /// The folder at `path`, by where it really is.
-async fn folder_at(path: &Path) -> Result<PathBuf, JobError> {
+pub(crate) async fn folder_at(path: &Path) -> Result<PathBuf, JobError> {
     let unusable = |why: String| {
         JobError::from(JobErrorKind::NoWorkspace {
             path: path.to_path_buf(),

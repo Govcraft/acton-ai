@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use crate::again::{
     Compared, Difference, NeedsYes, NotOnRecord, PassRate, PromptChange, PromptFrom, RateChange,
-    Run, RunEnding, RunFinished, RunPlan, RunSet, RunsFinished, Tally, ToolsRun,
+    Run, RunEnding, RunFinished, RunPlan, RunSet, RunsFinished, Tally, ToolsRun, WhyNoCopy,
 };
 use crate::approval::{Change, Extent, Limits};
 use crate::case::CheckFailure;
@@ -322,9 +322,12 @@ pub(crate) fn brief(plan: &RunPlan, check: Option<&str>, cases: Option<&str>) ->
             ),
         }
     } else {
-        note(format!(
-            "{folder} is not in a git repository, so there is no copy to make"
-        ));
+        note(match plan.no_copy {
+            Some(WhyNoCopy::LeftOutByGit) => {
+                format!("git ignores {folder} or has no file in it, so a copy would be without it")
+            }
+            _ => format!("{folder} is not in a git repository, so there is no copy to make"),
+        });
         note("a tool call that could change something is refused".to_string());
     }
     if let Some(now) = &plan.compared {
@@ -825,6 +828,7 @@ mod tests {
             at_once: 1,
             workspace: PathBuf::from("/work/shop"),
             copies: false,
+            no_copy: Some(WhyNoCopy::NotInGit),
             tools: ToolsRun::NoSandbox,
             needs_yes: Vec::new(),
             expect: None,
@@ -856,6 +860,7 @@ mod tests {
             times: 5,
             at_once: 3,
             copies: true,
+            no_copy: None,
             tools: ToolsRun::Unasked,
             needs_yes: vec![NeedsYes::Cost, NeedsYes::UnaskedCommands],
             turn_cost_microusd: Some(140_000),
@@ -937,6 +942,14 @@ mod tests {
         assert!(shown
             .iter()
             .any(|l| l.contains("/work/shop is not in a git repository")));
+        let left_out = RunPlan {
+            no_copy: Some(WhyNoCopy::LeftOutByGit),
+            ..plan()
+        };
+        let left_out = text(&brief(&left_out, None, None));
+        assert!(left_out
+            .iter()
+            .any(|l| l.contains("git ignores /work/shop or has no file in it")));
         assert!(shown
             .iter()
             .any(|l| l.contains("could change something is refused")));

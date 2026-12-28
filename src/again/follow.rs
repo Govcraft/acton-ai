@@ -311,6 +311,7 @@ mod tests {
             at_once: 1,
             workspace: PathBuf::from("/work/shop"),
             copies: true,
+            no_copy: None,
             tools: ToolsRun::NoSandbox,
             needs_yes: Vec::new(),
             expect: None,

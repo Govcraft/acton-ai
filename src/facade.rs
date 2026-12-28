@@ -4281,6 +4281,11 @@ impl ActonAIBuilder {
         self
     }
 
+    /// Whether a hook or a desk of the application's rules on tool calls.
+    pub(crate) fn rules_on_calls(&self) -> bool {
+        self.tool_approval_hook.is_some() || self.safe_approval.is_some()
+    }
+
     /// Has no other provider and no other model stand in for the one that is
     /// asked, whatever a configuration or an application says. For a program
     /// that told its person whom it asks.

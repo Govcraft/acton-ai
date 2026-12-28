@@ -23,6 +23,7 @@ use super::trial::{lost, Home, Plan};
 use crate::again::bench::{schedule, Queue, Trial};
 use crate::error::ActonAIError;
 use crate::record::writer::write_whole;
+use crate::secrets::Secrets;
 use crate::types::{EvalId, TurnId};
 
 /// The file in the results' folder that holds them.
@@ -214,7 +215,7 @@ struct CameHome {
 
 /// Who hears how the evaluation goes.
 #[derive(Debug, Clone)]
-enum Listener {
+pub(super) enum Listener {
     /// An actor that hears it as it goes.
     FrontEnd(ActorHandle),
     /// Whoever waits for its end.
@@ -223,19 +224,36 @@ enum Listener {
 
 impl Listener {
     /// Tells a front end how it goes.
-    async fn hears(&self, message: impl ActonMessage) {
+    pub(super) async fn hears(&self, message: impl ActonMessage) {
         if let Self::FrontEnd(front_end) = self {
             front_end.send(message).await;
         }
     }
 
-    async fn hears_the_end(self, over: EvaluationOver) {
+    /// Tells it the end: a front end `over`, and a caller what `answer`
+    /// makes of it.
+    pub(super) async fn hears_the_end<O, A>(self, over: O, answer: fn(O) -> A)
+    where
+        O: ActonMessage,
+        A: ActonMessage,
+    {
         match self {
             Self::FrontEnd(front_end) => front_end.send(over).await,
-            Self::Caller(asker) => {
-                let result = Ok(Box::new(over));
-                asker.send(RanToEnd { result }).await;
-            }
+            Self::Caller(asker) => asker.send(answer(over)).await,
+        }
+    }
+
+    /// Runs until it has gone, when it is a front end, or `ended` is
+    /// cancelled.
+    pub(super) async fn has_gone(&self, ended: &CancellationToken) -> bool {
+        let Self::FrontEnd(front_end) = self else {
+            ended.cancelled().await;
+            return false;
+        };
+        let tracker = front_end.tracker();
+        tokio::select! {
+            () = tracker.wait() => true,
+            () = ended.cancelled() => false,
         }
     }
 }
@@ -412,16 +430,13 @@ fn begin(
         listener: listener.clone(),
         stop: stop.clone(),
     });
-    if let Listener::FrontEnd(front_end) = &listener {
-        let (tracker, stop) = (front_end.tracker(), stop.clone());
-        actor.handle().tracker().spawn(async move {
-            tokio::select! {
-                // It has stopped, and nobody hears of the trials any more.
-                () = tracker.wait() => stop.cancel(),
-                () = stop.cancelled() => {}
-            }
-        });
-    }
+    let (hears, watched) = (listener.clone(), stop.clone());
+    actor.handle().tracker().spawn(async move {
+        if hears.has_gone(&watched).await {
+            // Nobody hears of the trials any more.
+            watched.cancel();
+        }
+    });
     let first = actor
         .model
         .queue
@@ -553,6 +568,41 @@ async fn tell_ended(waiting: Vec<OutboundEnvelope>) {
     }
 }
 
+/// What `plan` ran under. `keys` are taken out of it.
+fn ran_as(
+    plan: &Plan,
+    keys: &Secrets,
+    started_at: String,
+    duration_ms: u64,
+    capped: Option<String>,
+) -> RanAs {
+    let grader = plan.grader.as_ref().map(|grader| {
+        let name = grader.name();
+        keys.taken_out_of(name).unwrap_or_else(|| name.to_string())
+    });
+    RanAs {
+        id: plan.id.clone(),
+        job: plan.job.facts().job,
+        started_at,
+        duration_ms,
+        dataset: plan.dataset.clone(),
+        trials_per_case: plan.trials,
+        concurrency: plan.at_once,
+        provider: serde_json::to_value(plan.job.provider_meta()).unwrap_or_default(),
+        sampling: plan.sampling_asked_for(),
+        grader,
+        capped,
+    }
+}
+
+/// The results of an evaluation of which nothing is known.
+pub(super) fn nothing_ran(plan: &Plan) -> EvalResults {
+    let now = plan.job.engine().time_source().now().as_utc();
+    let now = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let ran = ran_as(plan, &plan.keys_at_start, now, 0, None);
+    EvalResults::of(ran, Vec::new(), plan.bar, None)
+}
+
 /// Adds up `scored`, writes the file and tells whoever listens.
 async fn close(
     plan: Arc<Plan>,
@@ -569,30 +619,30 @@ async fn close(
         None => EvaluationEnding::Stopped,
     };
     let keys = plan.keys().await;
-    let grader = plan.grader.as_ref().map(|grader| {
-        let name = grader.name();
-        keys.taken_out_of(name).unwrap_or_else(|| name.to_string())
-    });
-    let ran = RanAs {
-        id: plan.id.clone(),
-        job: plan.job.facts().job,
-        started_at: began.at,
-        duration_ms,
-        dataset: plan.dataset.clone(),
-        trials_per_case: plan.trials,
-        concurrency: plan.at_once,
-        provider: serde_json::to_value(plan.job.provider_meta()).unwrap_or_default(),
-        sampling: plan.sampling_asked_for(),
-        grader,
-        capped: match &ending {
-            EvaluationEnding::Capped(cap) => Some(cap.to_string()),
-            _ => None,
-        },
+    let capped = match &ending {
+        EvaluationEnding::Capped(cap) => Some(cap.to_string()),
+        _ => None,
     };
-    let cases = by_case(&plan.ids(), scored);
-    let results = EvalResults::of(ran, cases, plan.bar, plan.baseline.as_ref());
+    let ran = ran_as(&plan, &keys, began.at, duration_ms, capped);
+    let adding_up = {
+        let plan = Arc::clone(&plan);
+        // With some thousand cases the comparison takes a while.
+        runtime::task::spawn_blocking(move || {
+            let cases = by_case(&plan.ids(), scored);
+            EvalResults::of(ran, cases, plan.bar, plan.baseline.as_ref())
+        })
+    };
+    let (results, added_up) = match adding_up.await {
+        Ok(results) => (results, true),
+        Err(error) => {
+            // It is a fault of the program's: nothing in it can fail.
+            tracing::error!(%error, "the results were not added up");
+            (nothing_ran(&plan), false)
+        }
+    };
 
     let kept = match ending {
+        _ if !added_up => false,
         EvaluationEnding::Finished => true,
         // Results of an earlier run in the same place are left as they are.
         EvaluationEnding::Stopped => done > 0,
@@ -627,5 +677,9 @@ async fn close(
         earlier_file,
         cut_short,
     };
-    began.listener.hears_the_end(over).await;
+    let answer = |over| {
+        let result = Ok(Box::new(over));
+        RanToEnd { result }
+    };
+    began.listener.hears_the_end(over, answer).await;
 }

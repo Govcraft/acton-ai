@@ -5,7 +5,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::panic::AssertUnwindSafe;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,6 +54,8 @@ pub struct Grader {
     name: String,
     how: How,
     limit: Duration,
+    /// Where a command runs, when that is not the program's own folder.
+    folder: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -76,6 +78,9 @@ pub struct Graded {
     pub record: Option<Arc<RunRecord>>,
     /// The file the record is in, when one is kept.
     pub record_file: Option<PathBuf>,
+    /// The folder the run's tools worked in. In a [`Lineup`](super::Lineup)
+    /// of a job that changes files it is the candidate's own copy.
+    pub workspace: Option<PathBuf>,
 }
 
 impl Graded {
@@ -88,6 +93,7 @@ impl Graded {
             answer: answer.into(),
             record: None,
             record_file: None,
+            workspace: None,
         }
     }
 
@@ -102,6 +108,13 @@ impl Graded {
     #[must_use]
     pub fn kept_at(mut self, file: Option<PathBuf>) -> Self {
         self.record_file = file;
+        self
+    }
+
+    /// With the folder the run's tools worked in.
+    #[must_use]
+    pub fn worked_in(mut self, workspace: impl Into<PathBuf>) -> Self {
+        self.workspace = Some(workspace.into());
         self
     }
 }
@@ -209,9 +222,13 @@ impl Grader {
     ///
     /// It reads the answer on standard input and finds the case as JSON in
     /// `ACTON_EVAL_CASE`, its ID in `ACTON_EVAL_CASE_ID`, the trial's number
-    /// in `ACTON_EVAL_TRIAL` and, when one is kept, the file of the run's
+    /// in `ACTON_EVAL_TRIAL`, the folder the run's tools worked in in
+    /// `ACTON_EVAL_WORKSPACE` and, when one is kept, the file of the run's
     /// record in `ACTON_EVAL_RECORD`. It runs in the program's own folder,
-    /// with the rest of its environment.
+    /// with the rest of its environment. In a [`Lineup`](super::Lineup) of a
+    /// job that changes files it runs at the same place in the candidate's
+    /// copy of them, or in the copied workspace when the program runs
+    /// outside the repository.
     ///
     /// Exit code 0 passes the answer and [`COULD_NOT_JUDGE`] says that it
     /// cannot tell. Anything else fails it, and the first line it printed
@@ -241,7 +258,14 @@ impl Grader {
             name,
             how,
             limit: USUAL_LIMIT,
+            folder: None,
         }
+    }
+
+    /// Runs the command in `folder` and not in the program's own.
+    pub(super) fn running_in(mut self, folder: PathBuf) -> Self {
+        self.folder = Some(folder);
+        self
     }
 
     /// With `limit` for each answer, in place of [`USUAL_LIMIT`]. A grader
@@ -266,7 +290,7 @@ impl Grader {
     pub async fn judge(&self, graded: Graded) -> Judgement {
         let judged = async {
             match &self.how {
-                How::Command => by_command(&self.name, &graded).await,
+                How::Command => by_command(&self.name, self.folder.as_deref(), &graded).await,
                 How::Function(judge) => AssertUnwindSafe(async { judge(graded).await })
                     .catch_unwind()
                     .await
@@ -292,8 +316,8 @@ impl fmt::Debug for Grader {
 }
 
 /// Hands an answer to a command and reads its exit code.
-async fn by_command(line: &str, graded: &Graded) -> Judgement {
-    let running = match RunningCommand::spawn(&mut command(line, graded)) {
+async fn by_command(line: &str, folder: Option<&Path>, graded: &Graded) -> Judgement {
+    let running = match RunningCommand::spawn(&mut command(line, folder, graded)) {
         Ok(running) => running,
         Err(error) => {
             return Judgement::CouldNotJudge(format!("the grader could not be started: {error}"))
@@ -309,7 +333,7 @@ async fn by_command(line: &str, graded: &Graded) -> Judgement {
 }
 
 /// The command, ready to start.
-fn command(line: &str, graded: &Graded) -> tokio::process::Command {
+fn command(line: &str, folder: Option<&Path>, graded: &Graded) -> tokio::process::Command {
     let mut command = shell(line);
     command
         .env("ACTON_EVAL_CASE", graded.case.written().to_string())
@@ -321,6 +345,12 @@ fn command(line: &str, graded: &Graded) -> tokio::process::Command {
     if let Some(record) = &graded.record_file {
         let record = std::path::absolute(record).unwrap_or_else(|_| record.clone());
         command.env("ACTON_EVAL_RECORD", record);
+    }
+    if let Some(workspace) = &graded.workspace {
+        command.env("ACTON_EVAL_WORKSPACE", workspace);
+    }
+    if let Some(folder) = folder {
+        command.current_dir(folder);
     }
     command
 }
@@ -507,6 +537,25 @@ mod tests {
             .await;
 
             assert_eq!(told, Judgement::Passed);
+        }
+
+        #[tokio::test]
+        async fn a_grader_is_told_where_the_run_worked_and_runs_where_it_is_sent() {
+            let folders = [(); 2].map(|()| tempfile::tempdir().expect("a temp dir"));
+            let [worked, sent] = folders.each_ref().map(|it| {
+                let folder = it.path().canonicalize().expect("it is there");
+                std::fs::write(folder.join("mark"), "").expect("written");
+                folder
+            });
+            let line = r#"test -e "$ACTON_EVAL_WORKSPACE/mark" && test -e mark \
+                          && test "$ACTON_EVAL_WORKSPACE" != "$PWD""#;
+            let grader = Grader::command(line);
+
+            let there = grader.clone().running_in(sent);
+            let told = there.judge(graded("x").worked_in(&worked)).await;
+            assert_eq!(told, Judgement::Passed);
+            let here = grader.judge(graded("x").worked_in(&worked)).await;
+            assert_ne!(here, Judgement::Passed);
         }
 
         #[tokio::test]

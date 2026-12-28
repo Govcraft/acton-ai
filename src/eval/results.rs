@@ -131,12 +131,18 @@ impl TrialResult {
     /// is opened.
     #[must_use]
     pub fn record_beside(&self, results_file: &Path) -> Option<PathBuf> {
-        let record = Path::new(self.record.as_ref()?);
-        let inside = record
-            .components()
-            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
-        inside.then(|| results_file.with_file_name(record))
+        beside(results_file, self.record.as_ref()?)
     }
+}
+
+/// Where `name`, which `file` names, lies. `None` when that is not in the
+/// folder of `file`.
+pub(super) fn beside(file: &Path, name: &str) -> Option<PathBuf> {
+    let name = Path::new(name);
+    let inside = name
+        .components()
+        .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
+    inside.then(|| file.with_file_name(name))
 }
 
 /// A finished trial and the case it belongs to, by position in the dataset.

@@ -6,15 +6,32 @@
 //! is better.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use super::chance;
 use super::error::{EvalError, EvalFile};
-use super::results::{read_layout, CaseResult, DatasetInfo, EvalResults, Summary, TrialError};
+use super::results::{
+    beside, read_layout, CaseResult, DatasetInfo, EvalResults, Summary, TrialError,
+};
+use super::setup::EvaluationError;
 use super::verdict::{excused, Missed};
+use crate::error::FailureClass;
 use crate::types::{EvalId, LineupId};
+
+mod actor;
+mod lanes;
+mod prepared;
+mod setup;
+
+pub use actor::{
+    CandidateOver, CandidateSoFar, CandidateStarted, CandidateState, LineupOver, LineupSoFar,
+    LineupStarted, ReadLineup, StartLineup, StopLineup,
+};
+pub use lanes::WhyInTurn;
+pub use prepared::{CandidateFacts, Lineup, LineupUsage};
+pub use setup::{Candidate, LineupNotice, LineupSetup};
 
 /// The layout of `lineup.json` that this version writes and reads.
 pub const LINEUP_LAYOUT: u32 = 1;
@@ -110,12 +127,28 @@ pub struct CandidateResults {
     /// The sampling settings that were asked for.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub sampling: serde_json::Value,
-    /// Its `results.json`, when one is known. It serves as a
-    /// [baseline](super::Baseline::read) as it is.
+    /// Its `results.json`, when one is known, as whoever set the line-up
+    /// side by side [named it](LineupEntry::saved_as). It serves as a
+    /// [baseline](super::Baseline::read) as it is. In the file that a
+    /// [`Lineup`] writes it starts in that file's folder: see
+    /// [`file_beside`](Self::file_beside).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     /// The whole in a few numbers.
     pub summary: Summary,
+}
+
+impl CandidateResults {
+    /// Where its `results.json` lies, when `lineup_file` is the
+    /// `lineup.json` that a [`Lineup`] wrote.
+    ///
+    /// `None` when none was kept, and when the name leads out of the
+    /// line-up's folder: a file someone sent is not to choose what is
+    /// opened.
+    #[must_use]
+    pub fn file_beside(&self, lineup_file: &Path) -> Option<PathBuf> {
+        beside(lineup_file, self.file.as_ref()?)
+    }
 }
 
 /// A candidate without a result. It has no pass rate here, because one over
@@ -246,10 +279,16 @@ impl LineupResults {
             }
         }
 
-        let results = &first.results;
+        let like = first.results.clone();
+        Ok(Self::side_by_side(LineupId::new(), &like, entries))
+    }
+
+    /// The same for entries that are known to be alike: each is of the job,
+    /// the cases and the grader that `results` name.
+    fn side_by_side(id: LineupId, results: &EvalResults, entries: Vec<LineupEntry>) -> Self {
         let mut lineup = Self {
             schema_version: LINEUP_LAYOUT,
-            id: LineupId::new(),
+            id,
             acton_ai_version: env!("CARGO_PKG_VERSION").to_string(),
             job: results.job.clone(),
             dataset: results.dataset.clone(),
@@ -289,7 +328,7 @@ impl LineupResults {
             });
         }
         lineup.pairs = in_pairs(&compared);
-        Ok(lineup)
+        lineup
     }
 
     /// Reads a `lineup.json`.
@@ -452,15 +491,18 @@ fn between(one: &[CaseResult], other: &[CaseResult]) -> (f64, f64) {
     (change, chance::of_a_change_like(&pairs))
 }
 
-/// Why evaluations cannot be set side by side.
+/// Why evaluations cannot be set side by side, or a line-up not be run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LineupError {
     /// What is in the way.
     pub kind: LineupErrorKind,
+    /// The folders with copies of the files that could not be removed after
+    /// it.
+    pub copies_left: Vec<PathBuf>,
 }
 
-/// What keeps evaluations from being set side by side.
+/// What is in the way of a line-up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LineupErrorKind {
@@ -481,6 +523,55 @@ pub enum LineupErrorKind {
         /// In what.
         what: LineupDiffers,
     },
+    /// Two would ask the same model with the same settings.
+    SameCandidate {
+        /// The name of the first.
+        one: String,
+        /// The name of the other.
+        other: String,
+    },
+    /// What is asked of all of them cannot work.
+    Setup(Box<EvaluationError>),
+    /// One of them cannot run. No model was asked anything.
+    Candidate {
+        /// Its name.
+        name: String,
+        /// Why it cannot.
+        why: Box<EvaluationError>,
+    },
+    /// The job can change files and its workspace is in no git repository,
+    /// so there is no copy of it for each candidate. In one folder a
+    /// candidate would find the work of the one before it already done.
+    NotInGit {
+        /// The workspace.
+        workspace: PathBuf,
+    },
+    /// The job can change files, and git ignores its workspace or finds no
+    /// file in it, so a copy of the repository would be without it.
+    LeftOutByGit {
+        /// The workspace.
+        workspace: PathBuf,
+    },
+    /// The files could not be copied.
+    NoCopy {
+        /// Why.
+        why: String,
+    },
+    /// It was started before. Another run is another [`Lineup`].
+    StartedAlready,
+    /// It has stopped, or its runtime is stopping.
+    Stopped,
+}
+
+impl LineupError {
+    /// What kind of failure this is.
+    #[must_use]
+    pub fn class(&self) -> FailureClass {
+        match &self.kind {
+            LineupErrorKind::Setup(why) | LineupErrorKind::Candidate { why, .. } => why.class(),
+            _ => FailureClass::Configuration,
+        }
+    }
 }
 
 /// What has to be the same for every candidate and is not.
@@ -499,18 +590,35 @@ pub enum LineupDiffers {
 
 impl From<LineupErrorKind> for LineupError {
     fn from(kind: LineupErrorKind) -> Self {
-        Self { kind }
+        Self {
+            kind,
+            copies_left: Vec::new(),
+        }
     }
 }
 
 impl fmt::Display for LineupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.kind {
-            LineupErrorKind::Empty => f.write_str("there is no evaluation to compare"),
-            LineupErrorKind::SameName { name } => {
+        self.kind.fmt(f)?;
+        for folder in &self.copies_left {
+            write!(
+                f,
+                "; the copy of the files in '{}' could not be removed",
+                folder.display()
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for LineupErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("there is no evaluation to compare"),
+            Self::SameName { name } => {
                 write!(f, "two candidates are called '{name}'")
             }
-            LineupErrorKind::NotAlike { one, other, what } => {
+            Self::NotAlike { one, other, what } => {
                 let what = match what {
                     LineupDiffers::Job => "ran different jobs",
                     LineupDiffers::Dataset => "ran different cases",
@@ -522,11 +630,42 @@ impl fmt::Display for LineupError {
                     "'{one}' and '{other}' {what}, so they can't be set side by side"
                 )
             }
+            Self::SameCandidate { one, other } => write!(
+                f,
+                "'{one}' and '{other}' ask the same model with the same settings"
+            ),
+            Self::Setup(why) => why.fmt(f),
+            Self::Candidate { name, why } => write!(f, "'{name}' can't run: {why}"),
+            Self::NotInGit { workspace } => write!(
+                f,
+                "the job can change files, so each candidate needs a copy of them, and '{}' is \
+                 not in a git repository; run it in one, or give the job only tools that read",
+                workspace.display()
+            ),
+            Self::LeftOutByGit { workspace } => write!(
+                f,
+                "the job can change files, so each candidate needs a copy of them, and git \
+                 ignores '{}' or has no file in it; add a file there that git does not ignore, or \
+                 give the job only tools that read",
+                workspace.display()
+            ),
+            Self::NoCopy { why } => write!(f, "the files could not be copied: {why}"),
+            Self::StartedAlready => f.write_str("the line-up was started before"),
+            Self::Stopped => f.write_str("the line-up has stopped"),
         }
     }
 }
 
-impl std::error::Error for LineupError {}
+impl std::error::Error for LineupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.kind {
+            LineupErrorKind::Setup(why) | LineupErrorKind::Candidate { why, .. } => {
+                Some(why.as_ref())
+            }
+            _ => None,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests;

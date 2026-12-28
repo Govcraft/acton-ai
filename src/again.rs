@@ -18,8 +18,8 @@
 //!
 //! - It works on its own copy of the files: a separate clone of the
 //!   workspace's git repository with no remote, removed when the run ends.
-//!   A workspace that is not in a git repository has no copy; its runs work
-//!   in place, and every call that could change something is refused.
+//!   A workspace that is not in a git repository, or that git ignores, has
+//!   no copy; its runs work in place, and every call that could change something is refused.
 //! - It starts no MCP server and no skill. Those act outside the copy, so
 //!   five runs would do a real thing five times.
 //! - It has no session, no project memory and nobody to ask. Commands and
@@ -105,6 +105,7 @@ use crate::types::{BatchId, ConversationId, TurnId};
 
 pub use compared::{Compared, Difference, PromptChange};
 pub use error::{AgainError, AgainErrorKind};
+pub use files::WhyNoCopy;
 pub use rate::{Doubt, PassRate, RateChange};
 pub use sent::{PromptFrom, PromptPart, SentWith};
 pub use whom::TurnAsked;
@@ -389,6 +390,8 @@ pub struct RunPlan {
     pub workspace: PathBuf,
     /// Whether each run has its own copy of the files.
     pub copies: bool,
+    /// Why not, when it has none.
+    pub no_copy: Option<WhyNoCopy>,
     /// How the runs' tools are ruled on.
     pub tools: ToolsRun,
     /// What the person has to agree to before the runs start. Empty when

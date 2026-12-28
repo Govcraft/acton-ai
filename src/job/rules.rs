@@ -73,6 +73,17 @@ impl JobOverrides {
         self.answer = Some(AnswerFile::Proposals(file.into()));
         self
     }
+
+    /// These with `over` laid over them, setting by setting.
+    pub(crate) fn with(self, over: Self) -> Self {
+        Self {
+            provider: over.provider.or(self.provider),
+            sampling: self.sampling.merge_with(&over.sampling),
+            max_tokens: over.max_tokens.or(self.max_tokens),
+            max_rounds: over.max_rounds.or(self.max_rounds),
+            answer: over.answer.or(self.answer),
+        }
+    }
 }
 
 /// A file that says what shape an answer has.

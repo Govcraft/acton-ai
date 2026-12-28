@@ -373,6 +373,11 @@ impl Job {
         &self.ready.ai
     }
 
+    /// The most tokens an answer may have, where one is set.
+    pub(crate) fn answer_limit(&self) -> Option<u32> {
+        self.ready.answer_limit()
+    }
+
     /// What its provider is, as a record says it.
     pub(crate) fn provider_meta(&self) -> crate::record::meta::ProviderMeta {
         self.ready.provider_meta()
