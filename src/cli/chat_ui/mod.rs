@@ -8,7 +8,7 @@
 
 mod again;
 mod agents_md;
-mod ansi;
+pub(crate) mod ansi;
 mod back_view;
 pub mod banner;
 mod calling;

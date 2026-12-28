@@ -438,8 +438,9 @@ pub struct Recorded {
 /// Asks to hear when the record of a turn has been written. Answered with
 /// [`RecordKept`], at once when it already is.
 ///
-/// Only the conversation's last record is remembered. Ask about an older
-/// one with [`ReadRecord`]. It is still known once the conversation was let
+/// Only the record of the turn that began last is remembered. About an older
+/// one that is written the answer is [`RecordsErrorKind::NotBegun`]: read it
+/// with [`ReadRecord`]. The last is still known once the conversation was let
 /// go of: a front end can ask while it closes the chat.
 #[acton_message]
 #[non_exhaustive]
@@ -797,8 +798,11 @@ struct Kept {
     last_setup: Option<Setup>,
     /// The turns whose record is not on disk yet.
     turns: HashMap<TurnId, Turn>,
-    /// How the last write went that is over.
-    last_kept: Option<RecordKept>,
+    /// How many turns have begun.
+    begun: u64,
+    /// How the write went of the last turn whose write is over, with that
+    /// turn's number.
+    last_kept: Option<(u64, RecordKept)>,
     /// Who asked to let go, once nothing is being written.
     leaving: Vec<OutboundEnvelope>,
     /// Whether its session was deleted, and its records go with it.
@@ -809,6 +813,8 @@ struct Kept {
 #[derive(Debug)]
 struct Turn {
     began: TurnBegan,
+    /// Which of its conversation's turns it is, counted as they begin.
+    number: u64,
     stage: Stage,
     /// Who decided each of its calls, by the call's ID, as the approval
     /// desk said.
@@ -1206,6 +1212,7 @@ impl Keeping {
                 mark: None,
                 last_setup: opened.last_setup.clone(),
                 turns: HashMap::new(),
+                begun: 0,
                 last_kept: None,
                 leaving: Vec::new(),
                 deleted: false,
@@ -1239,8 +1246,10 @@ impl Keeping {
         if kept.turns.contains_key(&began.turn) {
             return Err(RecordsError::new(RecordsErrorKind::AlreadyBegun));
         }
+        kept.begun += 1;
         let turn = Turn {
             began: began.clone(),
+            number: kept.begun,
             stage: Stage::Preparing,
             answered: HashMap::new(),
             waiting: Vec::new(),
@@ -1343,12 +1352,16 @@ impl Keeping {
         let Some(kept) = self.kept.get_mut(&finished.conversation) else {
             return (Vec::new(), None);
         };
-        kept.last_kept = Some(finished.clone());
-        let asked = kept
-            .turns
-            .remove(&finished.turn)
-            .map(|turn| turn.waiting)
-            .unwrap_or_default();
+        let mut asked = Vec::new();
+        if let Some(turn) = kept.turns.remove(&finished.turn) {
+            asked = turn.waiting;
+            // Each turn has its own writer, so an earlier turn can be on
+            // disk after a later one. It is not the last for that.
+            let last = kept.last_kept.as_ref().map_or(0, |(number, _)| *number);
+            if turn.number > last {
+                kept.last_kept = Some((turn.number, finished.clone()));
+            }
+        }
         (asked, self.leave_if_ready(&finished.conversation))
     }
 
@@ -1368,7 +1381,8 @@ impl Keeping {
         }
         Some(
             kept.last_kept
-                .clone()
+                .as_ref()
+                .map(|(_, kept)| kept.clone())
                 .filter(|kept| kept.turn == *turn)
                 .unwrap_or_else(|| refused(RecordsErrorKind::NotBegun)),
         )
@@ -1424,7 +1438,7 @@ impl Keeping {
                     .any(|turn| matches!(turn.stage, Stage::Ending))
         })?;
         let kept = self.kept.remove(conversation)?;
-        if let Some(last) = kept.last_kept.filter(|_| !kept.deleted) {
+        if let Some((_, last)) = kept.last_kept.filter(|_| !kept.deleted) {
             remember(&mut self.last_of_gone, last);
         }
         Some(Left {
@@ -2103,6 +2117,42 @@ mod tests {
 
         let who: Vec<_> = record.tool_calls.iter().map(|call| call.answered).collect();
         assert_eq!(who, [Some(DecidedBy::Declined), Some(DecidedBy::Listed)]);
+    }
+
+    /// Each turn has its own writer, so the disk can finish them in any
+    /// order. The last is the one that began last.
+    #[test]
+    fn a_turn_written_late_does_not_take_the_place_of_the_last() {
+        let chat = ConversationId::new();
+        let mut keeping = Keeping::default();
+        let kept = Kept {
+            about: KeepConversation::new(chat.clone(), "work"),
+            folder: PathBuf::new(),
+            mark: None,
+            last_setup: None,
+            turns: HashMap::new(),
+            begun: 0,
+            last_kept: None,
+            leaving: Vec::new(),
+            deleted: false,
+        };
+        keeping.kept.insert(chat.clone(), kept);
+        let [first, last] = [TurnId::new(), TurnId::new()];
+        for turn in [&first, &last] {
+            let began = TurnBegan::new(chat.clone(), turn.clone(), "hello");
+            keeping.begin(&began).expect("it begins");
+        }
+        for turn in [&last, &first] {
+            keeping.finished(&RecordKept {
+                conversation: chat.clone(),
+                turn: turn.clone(),
+                result: Ok(None),
+                removed: 0,
+                removed_bytes: 0,
+            });
+        }
+        let kept = keeping.kept[&chat].last_kept.as_ref();
+        assert_eq!(kept.map(|(_, kept)| &kept.turn), Some(&last));
     }
 
     #[test]

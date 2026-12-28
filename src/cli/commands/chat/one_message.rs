@@ -5,22 +5,25 @@
 //! saves and records. Here is what only the command knows: what is written
 //! to which stream, and which error ends the program.
 
+use super::arriving::Arriving;
 use super::ChatResponse;
 use crate::cli::chat_changes::ChatChanges;
 use crate::cli::chat_records::ChatRecords;
 use crate::cli::error::{CliError, CliErrorKind};
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
+use crate::cli::stopping::{answer_ends, CHAT_SAVES_WITHIN};
 use crate::config::conversation::ConversationSettings;
 use crate::conversation::Conversation;
 use crate::facade::ActonAI;
 use crate::memory::MemoryTold;
 use crate::session::chat::{Submit, TryAgain, CLOSE_LIMIT};
 use crate::session::open::OpenedChat;
-use crate::session::row::{Question, Row, What};
+use crate::session::row::{Answer, Question, Row, What};
 use crate::session::rules::Refusal;
 use crate::session::sessions::{OpenSession, Session, Sessions};
 use crate::session::view::{EndedTurn, Retry, View, Without};
 use acton_reactive::prelude::{ActorHandle, ActorHandleInterface as _};
+use std::io::Stdout;
 use std::sync::Arc;
 
 /// The chat a message goes to.
@@ -42,7 +45,9 @@ impl Chat<'_> {
     /// Sends `asked`, writes the answer, and closes the chat.
     ///
     /// The answer is written once it is saved, and before the last of its
-    /// record is, which can wait on a slow disk.
+    /// record is, which can wait on a slow disk. A person at a terminal
+    /// reads it as it arrives. A signal stops it, and what there is of it is
+    /// saved.
     ///
     /// # Errors
     ///
@@ -54,9 +59,29 @@ impl Chat<'_> {
         output: &OutputWriter,
     ) -> Result<(), CliError> {
         let session = self.open().await?;
-        let ended = ask(&session, asked).await;
+        let is_read = output.mode() == OutputMode::Plain && OutputWriter::stdout_is_tty();
+        let mut arriving = is_read.then(|| Arriving::on(std::io::stdout()));
+        let stopped = answer_ends();
+        let ended = tokio::select! {
+            biased;
+            () = stopped.token.cancelled() => None,
+            ended = ask(&session, asked, arriving.as_mut()) => Some(ended),
+        };
+        let Some(ended) = ended else {
+            let left = session.cut_off(CHAT_SAVES_WITHIN).await;
+            if let Some(arriving) = &mut arriving {
+                arriving.end_line()?;
+            }
+            if output.mode() == OutputMode::Json {
+                return Err(stopped.error());
+            }
+            if !output.is_quiet() {
+                output.status(&stopped_as(&left, &self.opened.session.name))?;
+            }
+            return Ok(());
+        };
         let written = match &ended {
-            Ok((last, view)) => self.write(last, view, output),
+            Ok((last, view)) => self.write(last, view, arriving, output),
             Err(_) => Ok(()),
         };
         if let Ok((last, view)) = &ended {
@@ -103,8 +128,26 @@ impl Chat<'_> {
 
     /// Writes the answer. That it could not be saved comes before it: a
     /// script that reads an answer can count on the chat holding it.
-    fn write(&self, last: &EndedTurn, view: &View, output: &OutputWriter) -> Result<(), CliError> {
+    fn write(
+        &self,
+        last: &EndedTurn,
+        view: &View,
+        arriving: Option<Arriving<Stdout>>,
+        output: &OutputWriter,
+    ) -> Result<(), CliError> {
         let unsaved = view.unsaved.why.as_deref();
+        let answer = answer_in(view, last).filter(|_| last.result.is_ok() && unsaved.is_none());
+        let is_written = match (arriving, answer) {
+            (Some(mut arriving), Some(answer)) => {
+                arriving.end(answer)?;
+                true
+            }
+            (Some(mut arriving), None) => {
+                arriving.end_line()?;
+                false
+            }
+            (None, _) => false,
+        };
         match &last.result {
             Ok(response) => {
                 if let Some(why) = unsaved {
@@ -118,6 +161,7 @@ impl Chat<'_> {
                         text: response.text.clone(),
                         token_count: response.token_count,
                     }),
+                    OutputMode::Plain if is_written => output.say_if_cut_off(response),
                     OutputMode::Plain => output.write_answer(response),
                 };
                 written.map_err(CliError::from)
@@ -135,11 +179,15 @@ impl Chat<'_> {
 }
 
 /// Puts `asked` to the model, and waits until its answer is saved or can't
-/// be.
+/// be. Meanwhile what there is of it is written to `arriving`.
 ///
 /// A question whose turn failed stands in the chat with no answer. The same
 /// one again is answered where it stands.
-async fn ask(session: &Session, asked: Question) -> Result<(Arc<EndedTurn>, View), CliError> {
+async fn ask(
+    session: &Session,
+    asked: Question,
+    mut arriving: Option<&mut Arriving<Stdout>>,
+) -> Result<(Arc<EndedTurn>, View), CliError> {
     let Some(chat) = session.running().await else {
         return Err(gone());
     };
@@ -160,7 +208,16 @@ async fn ask(session: &Session, asked: Question) -> Result<(Arc<EndedTurn>, View
         let kept = view.unsaved.rows.is_empty() || view.unsaved.why.is_some();
         view.last_turn.is_some() && view.turn.is_none() && kept
     };
-    let view = views.wait_for(ended).await.map_err(|_| gone())?.clone();
+    let view = loop {
+        let view = views.borrow_and_update().clone();
+        if ended(&view) {
+            break view;
+        }
+        if let (Some(arriving), Some(turn)) = (&mut arriving, &view.turn) {
+            arriving.show(turn)?;
+        }
+        views.changed().await.map_err(|_| gone())?;
+    };
     let last = view.last_turn.clone().ok_or_else(gone)?;
     Ok((last, view))
 }
@@ -170,6 +227,28 @@ fn last_question(rows: &[Row]) -> Option<&Question> {
         What::Question(asked) => Some(asked),
         _ => None,
     })
+}
+
+fn answer_in<'a>(view: &'a View, last: &EndedTurn) -> Option<&'a Answer> {
+    view.rows.iter().rev().find_map(|row| match &row.what {
+        What::Answer(answer) if row.id == last.row => Some(&**answer),
+        _ => None,
+    })
+}
+
+/// What to say of a message that a signal stopped, in the session `name`
+/// that was `left` like this.
+fn stopped_as(left: &View, name: &str) -> String {
+    if let Some(why) = &left.unsaved.why {
+        return format!("Stopped. What there was of the answer was not saved: {why}");
+    }
+    let answer = left.last_turn.as_ref();
+    match answer.and_then(|last| answer_in(left, last)) {
+        Some(answer) if !answer.text.trim().is_empty() => {
+            format!("Stopped. The answer so far is saved in session '{name}'.")
+        }
+        _ => "Stopped before there was an answer.".to_string(),
+    }
 }
 
 /// What there is to tell the person of the turn's record: that it could not

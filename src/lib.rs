@@ -92,6 +92,7 @@ pub mod extract;
 pub mod facade;
 pub mod fips;
 pub mod first_model;
+mod heap;
 pub mod input;
 pub mod instructions;
 pub mod introspection;

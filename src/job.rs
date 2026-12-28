@@ -129,6 +129,7 @@ use crate::audit::ContextSource;
 use crate::config::ApprovalMode;
 use crate::error::ActonAIError;
 use crate::facade::{ActonAI, FinalUsage};
+use crate::heap::on_heap;
 use crate::instructions::LeftOutInstructions;
 use crate::llm::SamplingParams;
 use crate::messages::Content;
@@ -220,7 +221,7 @@ impl Job {
     /// When the job cannot run as it was written: [`JobErrorKind`] says
     /// what is in the way. A start that fails leaves nothing running.
     pub async fn start(setup: JobSetup) -> Result<Self, JobError> {
-        Self::starting(setup, None).await
+        on_heap(|| Self::starting(setup, None)).await
     }
 
     /// The same beside an engine the program has already.
@@ -239,7 +240,7 @@ impl Job {
     ///
     /// As [`start`](Self::start).
     pub async fn start_beside(setup: JobSetup, engine: &ActonAI) -> Result<Self, JobError> {
-        Self::starting(setup, Some(engine.clone())).await
+        on_heap(|| Self::starting(setup, Some(engine.clone()))).await
     }
 
     async fn starting(setup: JobSetup, beside: Option<ActonAI>) -> Result<Self, JobError> {

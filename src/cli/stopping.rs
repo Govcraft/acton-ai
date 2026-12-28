@@ -13,6 +13,7 @@ use super::{output::OutputWriter, Commands};
 use crate::ending::{EndSignal, EndSignals};
 use crate::error::ActonAIError;
 use acton_reactive::prelude::runtime::sync::CancellationToken;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -21,12 +22,12 @@ use std::time::Duration;
 #[cfg(unix)]
 const GRACE: Duration = Duration::from_secs(1);
 
-/// How long the interactive chat may take to save the answer so far, and
+/// How long a chat may take to save the answer so far, and
 /// let go of the chat, once a signal ends it.
 pub(crate) const CHAT_SAVES_WITHIN: Duration = Duration::from_secs(4);
 
-/// How long the program may take to end after a signal in the interactive
-/// chat, which [closes the chat](CHAT_SAVES_WITHIN) first.
+/// How long the program may take to end after a signal in a chat, or while
+/// a message is answered. The [chat is closed](CHAT_SAVES_WITHIN) first.
 #[cfg(unix)]
 const CHAT_GRACE: Duration = Duration::from_secs(5);
 
@@ -44,22 +45,26 @@ pub async fn run(cli: Cli) -> i32 {
     {
         let is_chat = is_interactive_chat(&cli.command, OutputWriter::stdin_is_tty());
         let has_runs = matches!(cli.command, Commands::RunJob(_) | Commands::Eval(_));
+        let is_message = !is_chat && matches!(cli.command, Commands::Chat(_));
+        let says_so = is_message && !cli.quiet && !cli.json;
         let (signals, grace) = match (is_chat, has_runs) {
             (true, _) => (ENDING_A_CHAT, CHAT_GRACE),
             (_, true) => (ENDING_A_COMMAND, RUNS_GRACE),
             _ => (ENDING_A_COMMAND, GRACE),
         };
         let (ended, mut end) = tokio::sync::mpsc::channel(1);
-        listen(signals, grace, has_runs, ended);
+        listen(signals, grace, has_runs || is_message, ended);
         let mut command = super::on_heap(|| super::run(cli));
         let code = tokio::select! {
             code = &mut command => return end.try_recv().unwrap_or(code),
             Some(code) = end.recv() => code,
         };
-        if is_chat || has_runs {
+        if is_chat || has_runs || ANSWERS.load(Ordering::Relaxed) {
             // It heard the signal too, and ends by itself once it has saved
             // what it keeps. One that takes too long is ended by `listen`.
             command.await;
+        } else if says_so {
+            eprintln!("Stopped before the message was sent.");
         }
         code
     }
@@ -151,6 +156,18 @@ pub(crate) fn runs_end() -> RunsEnded {
     ended
 }
 
+/// Whether a message is being answered whose answer is kept as far as it got.
+static ANSWERS: AtomicBool = AtomicBool::new(false);
+
+/// Listens from the call on for a signal that ends a message's answer. The
+/// program then waits for the command, which keeps what there is of it.
+pub(crate) fn answer_ends() -> RunsEnded {
+    let ended = runs_end();
+    // After it listens: a command that is waited for has heard the signal.
+    ANSWERS.store(true, Ordering::Relaxed);
+    ended
+}
+
 /// Is cancelled once a signal ends the runs, as [`runs_end`] says it.
 pub(crate) fn runs_are_ended() -> CancellationToken {
     runs_end().token
@@ -190,6 +207,10 @@ fn listen(
         };
         std::thread::spawn(move || {
             std::thread::sleep(grace);
+            // An answer that is being kept has as long as a chat has.
+            if ANSWERS.load(Ordering::Relaxed) {
+                std::thread::sleep(CHAT_GRACE.saturating_sub(grace));
+            }
             end_now();
         });
         let _ = ended.send(code).await;

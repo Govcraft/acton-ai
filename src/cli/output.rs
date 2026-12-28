@@ -185,6 +185,11 @@ impl OutputWriter {
     /// at the end of a sentence too.
     pub(super) fn write_answer(&self, response: &CollectedResponse) -> io::Result<()> {
         self.write_line(&response.text)?;
+        self.say_if_cut_off(response)
+    }
+
+    /// Says on stderr that an answer that is written was cut off, if it was.
+    pub(super) fn say_if_cut_off(&self, response: &CollectedResponse) -> io::Result<()> {
         if response.is_truncated() && !self.is_quiet() {
             self.status(CUT_OFF)?;
         }
