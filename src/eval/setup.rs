@@ -132,7 +132,9 @@ impl EvalSetup {
     /// elsewhere, and what a command does in folders outside the workspace,
     /// is not in a copy: see [`EvalNotice::NotCopied`].
     ///
-    /// The copies are among the temporary files. Always
+    /// The copies are in the folder for temporary files, which a sandboxed
+    /// command may use. So a command that goes looking there can reach the
+    /// copies of other trials that run at that moment. Always
     /// [shut the evaluation down](super::Evaluation::shutdown): that removes
     /// them. When the program is killed, the next evaluation that makes
     /// copies removes what is left.

@@ -1272,8 +1272,10 @@ from the same files and yours stay as they are:
   the copies.
 - As many copies are there at once as trials run. The command says how large one
   is when that is 100 MB or more. They are in your folder for temporary files,
-  and only you can open them. If the command is killed, the next `eval` that makes
-  copies removes what is left.
+  and only you can open them. A sandboxed command may use that folder too, so one
+  that goes looking there can reach the copies of other trials that run at that
+  moment. If the command is killed, the next `eval` that makes copies removes what
+  is left.
 - Each trial starts the job's MCP servers anew. An MCP server, and a command in a
   folder outside the project, can still change things that a later trial finds:
   the command names them before it starts.
