@@ -136,7 +136,7 @@ fn more_candidates_need_a_clearer_difference() {
 
 #[test]
 fn two_good_ones_that_beat_a_third_leave_no_best() {
-    let of = |went| evaluation(&vec![&[went][..]; 12]);
+    let of = |went| evaluation(&[&[went][..]; 12]);
     let entries = vec![("a", of(Well)), ("b", of(Wrong)), ("c", of(Well))];
 
     let lineup = lineup(entries).expect("they are alike");
