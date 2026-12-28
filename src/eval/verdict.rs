@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::compare::{Baseline, Comparison};
 use super::failure::GRADER;
-use super::results::{rate, CaseResult, DatasetInfo, Summary};
+use super::results::{rate, CaseResult, DatasetInfo, Summary, TrialError};
 use super::stats::TOLERANCE;
 
 /// The [`kind`](super::TrialError::kind) of a trial whose provider failed.
@@ -59,7 +59,7 @@ pub struct Verdict {
     /// finished had put the bar out of reach.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub undecided: bool,
-    /// Why it was not met.
+    /// Why it was not met. What settles it comes first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasons: Vec<Missed>,
 }
@@ -124,6 +124,12 @@ pub enum Missed {
 impl fmt::Display for Missed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            // The highest floor there is, asked for or not.
+            Self::UnderFloor { rate, floor } if *floor >= 1.0 => write!(
+                f,
+                "the pass rate is {}, and every trial has to pass",
+                percent(*rate)
+            ),
             Self::UnderFloor { rate, floor } => write!(
                 f,
                 "the pass rate is {}, under the {} asked for",
@@ -282,13 +288,16 @@ impl Judged {
             baseline.and_then(|(baseline, dataset)| Comparison::between(baseline, dataset, &best));
         let at_best = Verdict::of(&Summary::of(&best), comparison.as_ref(), bar);
 
-        let mut reasons = vec![Missed::Capped {
+        // What settles the verdict comes first, where something does.
+        let missed = at_best.reasons.into_iter();
+        let mut reasons: Vec<Missed> = missed
+            .map(|missed| Missed::EvenAtBest(Box::new(missed)))
+            .collect();
+        reasons.push(Missed::Capped {
             done: summary.trials,
             planned: cases.len().saturating_mul(per_case),
             cap,
-        }];
-        let missed = at_best.reasons.into_iter();
-        reasons.extend(missed.map(|missed| Missed::EvenAtBest(Box::new(missed))));
+        });
         Self {
             summary,
             comparison: None,
@@ -299,6 +308,12 @@ impl Judged {
             },
         }
     }
+}
+
+/// Whether a trial that ended in `error` says nothing about its answer: the
+/// provider failed, or the grader could not judge.
+pub(super) fn is_excused(error: Option<&TrialError>) -> bool {
+    error.is_some_and(|error| error.kind == PROVIDER || error.kind == GRADER)
 }
 
 /// How many trials of `case` say nothing about their answers: the provider

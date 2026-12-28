@@ -152,6 +152,13 @@ pub struct EvaluationOver {
     /// Why that file could not be written, when it could not. The results
     /// stand: the trials were paid for.
     pub not_written: Option<String>,
+    /// The `results.json` of an earlier run that is still there, because
+    /// this one wrote none.
+    pub earlier_file: Option<PathBuf>,
+    /// The trials that began and are in no result: those the end of the
+    /// evaluation cut short, and those a spending cap refused. The records
+    /// they had begun are kept.
+    pub cut_short: Vec<TrialStarted>,
 }
 
 /// How an evaluation ended.
@@ -250,6 +257,8 @@ pub(super) struct Running {
     plan: Option<Arc<Plan>>,
     queue: Queue<Scored>,
     out: BTreeMap<(usize, usize), TrialStarted>,
+    /// Those that came home without a result.
+    cut_short: Vec<TrialStarted>,
     began: Option<Began>,
     /// The cap that was reached.
     capped: Option<ActonAIError>,
@@ -335,7 +344,9 @@ pub(super) fn configure(actor: &mut ManagedActor<Idle, Running>, plan: &Arc<Plan
         let running = model.plan.clone().zip(model.began.clone());
         let ending = running.filter(|_| model.runs()).map(|(plan, began)| {
             let scored = model.queue.scores().to_vec();
-            close(plan, began, scored, model.capped.clone())
+            let mut cut_short = model.cut_short.clone();
+            cut_short.extend(model.out.values().cloned());
+            close(plan, began, scored, model.capped.clone(), cut_short)
         });
         let waiting = model.waiting.clone();
         Reply::pending(async move {
@@ -432,7 +443,10 @@ fn came_home(actor: &mut Actor, trial: Trial, home: Home) -> BoxFuture<'static, 
         return Reply::ready();
     };
     let Began { listener, stop, .. } = began;
-    model.out.remove(&(trial.case, trial.number));
+    let started = model.out.remove(&(trial.case, trial.number));
+    if !matches!(home, Home::Scored(_)) {
+        model.cut_short.extend(started);
+    }
     let mut finished = None;
     if stop.is_cancelled() {
         model.queue.let_none_wait();
@@ -524,6 +538,7 @@ fn finish(actor: &mut Actor) -> BoxFuture<'static, ()> {
         began.clone(),
         model.queue.scores().to_vec(),
         model.capped.clone(),
+        model.cut_short.clone(),
     );
     let waiting = std::mem::take(&mut model.waiting);
     Reply::pending(async move {
@@ -539,7 +554,13 @@ async fn tell_ended(waiting: Vec<OutboundEnvelope>) {
 }
 
 /// Adds up `scored`, writes the file and tells whoever listens.
-async fn close(plan: Arc<Plan>, began: Began, scored: Vec<Scored>, capped: Option<ActonAIError>) {
+async fn close(
+    plan: Arc<Plan>,
+    began: Began,
+    scored: Vec<Scored>,
+    capped: Option<ActonAIError>,
+    cut_short: Vec<TrialStarted>,
+) {
     let duration_ms = u64::try_from(began.clock.elapsed().as_millis()).unwrap_or(u64::MAX);
     let done = scored.len();
     let ending = match capped {
@@ -592,12 +613,19 @@ async fn close(plan: Arc<Plan>, began: Began, scored: Vec<Scored>, capped: Optio
             }
         }
     };
+    let place = plan.out.as_ref().map(|out| out.join(RESULTS_FILE));
+    let earlier_file = match place.filter(|_| file.is_none()) {
+        Some(place) if tokio::fs::try_exists(&place).await.unwrap_or(false) => Some(place),
+        _ => None,
+    };
     let over = EvaluationOver {
         id: plan.id.clone(),
         ending,
         results,
         file,
         not_written,
+        earlier_file,
+        cut_short,
     };
     began.listener.hears_the_end(over).await;
 }

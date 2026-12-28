@@ -144,7 +144,9 @@ evaluation.handle().send(StopEvaluation).await;
 | `Stopped` | The trials that had finished, undecided | Written and marked `interrupted`, if any trial had finished |
 | `Capped` | The trials that had finished when a spending cap was reached | Not written |
 
-After a cap the verdict is undecided. It is a missed bar only when the bar would be missed even with every other trial counted as passed.
+After a cap the verdict is undecided. It is a missed bar only when the bar would be missed even with every other trial counted as passed. That reason then comes first in `verdict.reasons`.
+
+`cut_short` lists the trials that began and are in no result, with the records they had begun. `earlier_file` is the `results.json` of an earlier run that is still there because this one wrote none.
 
 If the file can't be written, `not_written` says why and the results still arrive.
 

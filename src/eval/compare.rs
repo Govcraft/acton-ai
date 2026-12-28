@@ -9,6 +9,7 @@ use super::chance;
 use super::error::{EvalError, EvalErrorKind, EvalFile};
 use super::results::{read_layout, CaseResult, DatasetInfo, EvalResults, TrialError, TrialResult};
 use super::stats::{mean, standard_error, TOLERANCE};
+use super::verdict::is_excused;
 
 /// The z value for a two-sided 95% interval.
 const Z_95: f64 = 1.96;
@@ -38,6 +39,10 @@ pub struct BaselineCase {
     /// Empty when the file does not say.
     #[serde(skip)]
     pub trials_passed: Vec<bool>,
+    /// Whether each of them says nothing about its answer, because the
+    /// provider failed or the grader could not judge.
+    #[serde(skip)]
+    pub trials_excused: Vec<bool>,
 }
 
 impl Baseline {
@@ -102,6 +107,11 @@ impl Baseline {
                     let passed: Option<_> = saved.trials.iter().map(|trial| trial.passed).collect();
                     BaselineCase {
                         trials_passed: passed.unwrap_or_default(),
+                        trials_excused: saved
+                            .trials
+                            .iter()
+                            .map(|trial| is_excused(trial.error.as_ref()))
+                            .collect(),
                         ..saved.case
                     }
                 })
@@ -129,6 +139,11 @@ impl Baseline {
                     id: case.id.clone(),
                     pass_rate: case.pass_rate,
                     trials_passed: case.trials.iter().map(|trial| trial.passed).collect(),
+                    trials_excused: case
+                        .trials
+                        .iter()
+                        .map(|trial| is_excused(trial.error.as_ref()))
+                        .collect(),
                 })
                 .collect(),
         })
@@ -165,7 +180,9 @@ pub struct Comparison {
     pub change_interval_95: Option<[f64; 2]>,
     /// How often two equally good runs would differ by as much as this or
     /// more, from 0 to 1. It comes from an exact test over the shared cases,
-    /// which holds for a handful of them too.
+    /// which holds for a handful of them too. Trials that failed at the
+    /// provider or could not be judged count for the weaker run here, so an
+    /// outage never shows that a run is worse.
     ///
     /// `None` in files written before version 0.45, and when the baseline
     /// does not say which trials passed.
@@ -308,36 +325,48 @@ impl ByChance {
     /// Of a `change` between `baseline` and `cases`. `None` when nobody can
     /// say, because the baseline does not list its trials.
     fn of(baseline: &Baseline, cases: &[CaseResult], change: f64) -> Option<Self> {
-        let before: BTreeMap<&str, &[bool]> = baseline
+        let before: BTreeMap<&str, &BaselineCase> = baseline
             .cases
             .iter()
-            .map(|case| (case.id.as_str(), case.trials_passed.as_slice()))
+            .map(|case| (case.id.as_str(), case))
             .collect();
-        let shared: Vec<(&[bool], &[TrialResult])> = cases
+        let shared: Vec<(&BaselineCase, &[TrialResult])> = cases
             .iter()
             .filter_map(|case| Some((*before.get(case.id.as_str())?, case.trials.as_slice())))
             .collect();
         let counts = || {
-            let both = shared.iter().map(|(before, now)| [before.len(), now.len()]);
+            let both = shared
+                .iter()
+                .map(|(before, now)| [before.trials_passed.len(), now.len()]);
             both.flatten()
         };
         let fewest = counts().min().filter(|fewest| *fewest > 0)?;
         let trials = counts().any(|count| count > fewest).then_some(fewest);
 
         // The first of each, by their number and not by what came of them.
+        // The weaker run gets those that say nothing about its answers.
+        let fell = change < 0.0;
         let pairs: Vec<(usize, usize)> = shared
             .iter()
             .map(|(before, now)| {
-                let before = before[..fewest].iter().filter(|passed| **passed);
-                let now = now[..fewest].iter().filter(|trial| trial.passed);
+                let excused = before.trials_excused.iter().copied();
+                let excused = excused.chain(std::iter::repeat(false));
+                let before = before.trials_passed[..fewest].iter().zip(excused);
+                let before = before.filter(|(passed, excused)| **passed || (*excused && !fell));
+                let now = now[..fewest]
+                    .iter()
+                    .filter(|trial| trial.passed || (is_excused(trial.error.as_ref()) && fell));
                 (before.count(), now.count())
             })
             .collect();
         let sum_before: usize = pairs.iter().map(|(before, _)| before).sum();
         let sum_now: usize = pairs.iter().map(|(_, now)| now).sum();
-        // With trials left out, the others can point the other way than the
-        // change over all of them. They don't show that change then.
-        let chance = if (sum_now > sum_before) == (change > 0.0) {
+        // With trials left out or excused, the others can point the other
+        // way than the change over all of them, or no way at all. They don't
+        // show that change then.
+        let shows_it =
+            (change > 0.0 && sum_now > sum_before) || (change < 0.0 && sum_now < sum_before);
+        let chance = if shows_it {
             chance::of_a_change_like(&pairs)
         } else {
             1.0
