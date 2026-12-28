@@ -61,6 +61,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// What the log calls the lines about a cap that comes near or is reached,
+/// so that a program that shows a [`BudgetEvent`] itself can leave them out.
+pub(crate) const BUDGET_EVENTS: &str = "acton_ai::budget_events";
+
 /// Asks the accountant for a snapshot of everything tallied so far.
 #[acton_message]
 #[derive(Serialize, Deserialize)]
@@ -1192,7 +1196,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
                 journal.send(batch).await;
             }
             for event in events {
-                tracing::warn!(%event, "budget event");
+                tracing::warn!(target: BUDGET_EVENTS, %event, "budget event");
                 broker.broadcast(event).await;
             }
         })
@@ -1220,7 +1224,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
                 journal.send(batch).await;
             }
             for event in events {
-                tracing::warn!(%event, "budget event");
+                tracing::warn!(target: BUDGET_EVENTS, %event, "budget event");
                 broker.broadcast(event).await;
             }
         })

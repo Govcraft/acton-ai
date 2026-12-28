@@ -556,7 +556,7 @@ fn passed(rate: Option<PassRate>, tally: &Tally) -> Option<String> {
             rate.passed,
             rate.of,
             rate.rate * 100.0,
-            doubted(rate.doubt, (rate.of, "runs"))
+            doubted(rate.doubt, (rate.of, "run"))
         ),
         Some(rate) => format!("{} of {} passed", rate.passed, rate.of),
         // Without a check, how alike the answers began is what can be said.

@@ -19,8 +19,10 @@ pub(super) fn render(results: &EvalResults, results_file: Option<&str>) -> Strin
     let provider = results.provider["name"].as_str().unwrap_or("default");
     let _ = writeln!(
         text,
-        "eval {}: {} cases x {} trials on {provider} ({model})\n",
-        results.job, results.dataset.cases, results.trials_per_case
+        "eval {}: {} x {} on {provider} ({model})\n",
+        results.job,
+        counted(results.dataset.cases, "case"),
+        counted(results.trials_per_case, "trial")
     );
 
     let width = results
@@ -64,13 +66,17 @@ pub(super) fn render(results: &EvalResults, results_file: Option<&str>) -> Strin
     }
     let _ = write!(
         text,
-        "\n{} of {} trials passed, pass rate {}",
+        "\n{} of {} passed",
         summary.passed,
-        summary.trials,
-        percent(summary.pass_rate)
+        counted(summary.trials, "trial")
     );
-    if let Some(trust) = trust(summary) {
-        let _ = write!(text, " ({trust})");
+    // The rate is the mean over the cases. Where some have fewer trials it
+    // is not that of the count beside it, and it is no measure anyway.
+    if !results.interrupted {
+        let _ = write!(text, ", pass rate {}", percent(summary.pass_rate));
+        if let Some(trust) = trust(summary) {
+            let _ = write!(text, " ({trust})");
+        }
     }
     text.push('\n');
     let trials = results.cases.iter().flat_map(|case| &case.trials);
@@ -83,7 +89,12 @@ pub(super) fn render(results: &EvalResults, results_file: Option<&str>) -> Strin
         (not_judged, "could not be judged"),
     ] {
         if count > 0 {
-            let _ = writeln!(text, "{count} trials {what} and are counted as failed");
+            let are = if count == 1 { "is" } else { "are" };
+            let _ = writeln!(
+                text,
+                "{} {what} and {are} counted as failed",
+                counted(count, "trial")
+            );
         }
     }
     if summary.history_shortened > 0 {
@@ -126,14 +137,20 @@ pub(super) fn render(results: &EvalResults, results_file: Option<&str>) -> Strin
     text
 }
 
+/// `1 trial`, `2 trials`.
+pub(super) fn counted(count: usize, what: &str) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {what}{plural}")
+}
+
 /// How far the pass rate can be trusted, in words. `None` when nothing can
 /// be said: the scatter of one case's trials is not that of the job.
 fn trust(summary: &Summary) -> Option<String> {
     let doubt = summary.trust()?.doubt;
     let units = match (summary.cases, doubt) {
         (0 | 1, Doubt::StandardError(_)) => return None,
-        (0 | 1, _) => (summary.trials, "trials"),
-        (cases, _) => (cases, "cases"),
+        (0 | 1, _) => (summary.trials, "trial"),
+        (cases, _) => (cases, "case"),
     };
     Some(doubted(doubt, units))
 }
@@ -145,15 +162,17 @@ fn trust(summary: &Summary) -> Option<String> {
 /// points" after five runs reads as certainty. What is said there is how
 /// far from the end the true rate can still be: five passes of five are
 /// consistent with a true rate of 57%.
+/// `unit` is what one of them is called.
 pub(crate) fn doubted(doubt: Doubt, (units, unit): (usize, &str)) -> String {
+    let units = counted(units, unit);
     match doubt {
         Doubt::StandardError(error) => format!("standard error {:.1} points", error * 100.0),
         Doubt::AsLowAs(low) => format!(
-            "{units} {unit}: the true rate may be as low as {:.0}%",
+            "{units}: the true rate may be as low as {:.0}%",
             low * 100.0
         ),
         Doubt::AsHighAs(high) => format!(
-            "{units} {unit}: the true rate may be as high as {:.0}%",
+            "{units}: the true rate may be as high as {:.0}%",
             high * 100.0
         ),
     }
@@ -397,7 +416,7 @@ mod tests {
         let text = render(&results, None);
 
         assert!(
-            text.contains("\n1 trials could not be judged and are counted"),
+            text.contains("\n1 trial could not be judged and is counted"),
             "{text}"
         );
         assert!(!text.contains("did not finish"), "{text}");
@@ -415,7 +434,7 @@ mod tests {
              \x20 FAIL  cancel  0/2  the answer does not contain \"cancelled\" (+1 more)\n\
              \n\
              2 of 4 trials passed, pass rate 50.0% (standard error 50.0 points)\n\
-             1 trials did not finish and are counted as failed\n\
+             1 trial did not finish and is counted as failed\n\
              tokens 400 in, 80 out, cost $0.0060, trial time 1.2s median, 1.2s p95\n\
              baseline old/results.json: 100.0% then, 50.0% now over 2 shared cases, change \
              -50.0 points (95% interval -148.0 points to +48.0 points)\n\

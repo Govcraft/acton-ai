@@ -67,7 +67,9 @@ pub(crate) mod prices;
 pub use acton_inference_accounting::ledger;
 pub use acton_inference_accounting::pricing;
 
-pub(crate) use actor::{stop_in_order, BudgetEventListener, DurableLedger, Follows, SpendRelay};
+pub(crate) use actor::{
+    stop_in_order, BudgetEventListener, DurableLedger, Follows, SpendRelay, BUDGET_EVENTS,
+};
 pub use actor::{
     CostAccountant, GetUsage, ModelUsage, ProviderUsage, SpendCarried, SpendSoFar, UsageSnapshot,
 };
