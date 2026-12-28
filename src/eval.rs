@@ -53,6 +53,7 @@ mod error;
 mod evaluation;
 mod failure;
 mod grader;
+mod lineup;
 mod results;
 mod running;
 mod setup;
@@ -68,6 +69,10 @@ pub use error::{EvalError, EvalErrorKind, EvalFile};
 pub use evaluation::Evaluation;
 pub use failure::TrialFailure;
 pub use grader::{Graded, Grader, GraderFailure, Judgement, COULD_NOT_JUDGE, USUAL_LIMIT};
+pub use lineup::{
+    CandidateResults, LineupDiffers, LineupEntry, LineupError, LineupErrorKind, LineupResults,
+    NotFinished, Pair, WhyNotFinished, LINEUP_LAYOUT,
+};
 pub use results::{
     CaseResult, DatasetInfo, EvalResults, Spread, Summary, TrialError, TrialResult, RESULTS_LAYOUT,
 };

@@ -270,8 +270,7 @@ impl Judged {
             .iter()
             .map(|case| {
                 let never_ran = per_case.saturating_sub(case.trials.len());
-                let excused = ended_by(case, PROVIDER) + ended_by(case, GRADER);
-                let passed = case.passed + never_ran + excused;
+                let passed = case.passed + never_ran + excused(case);
                 CaseResult {
                     passed,
                     pass_rate: rate(passed, per_case),
@@ -302,6 +301,12 @@ impl Judged {
     }
 }
 
+/// How many trials of `case` say nothing about their answers: the provider
+/// failed, or the grader could not judge.
+pub(super) fn excused(case: &CaseResult) -> usize {
+    ended_by(case, PROVIDER) + ended_by(case, GRADER)
+}
+
 /// How many trials of `case` ended in an error of this kind.
 fn ended_by(case: &CaseResult, kind: &str) -> usize {
     let errors = case.trials.iter().filter_map(|trial| trial.error.as_ref());
@@ -322,7 +327,7 @@ fn at_best(cases: &[CaseResult]) -> Option<(Vec<CaseResult>, Missed)> {
     let best = cases
         .iter()
         .map(|case| {
-            let passed = case.passed + ended_by(case, PROVIDER) + ended_by(case, GRADER);
+            let passed = case.passed + excused(case);
             CaseResult {
                 passed,
                 pass_rate: rate(passed, case.trials.len()),

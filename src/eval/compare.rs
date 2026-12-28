@@ -200,9 +200,6 @@ pub struct CaseChange {
     pub now: f64,
 }
 
-/// How rarely chance may bring about a change that counts as shown.
-const RARELY: f64 = 0.05;
-
 impl Comparison {
     /// Whether one run is shown to be better than the other: two equally
     /// good ones would differ by this much in at most 5 of 100 times.
@@ -211,7 +208,7 @@ impl Comparison {
     /// does not mean that the runs are equally good.
     #[must_use]
     pub fn is_shown(&self) -> bool {
-        self.change_by_chance.is_some_and(|chance| chance <= RARELY)
+        self.change_by_chance.is_some_and(chance::is_ruled_out)
     }
 
     /// Compares `cases` with `baseline`. `None` when the two runs share no
