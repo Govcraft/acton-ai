@@ -623,14 +623,17 @@ async fn a_call_that_was_cut_off_says_whether_the_token_limit_did_it() {
     let completed = json!({"type": "response.completed",
         "response": {"usage": {"input_tokens": 1, "output_tokens": 2}}});
     for (end, limit) in [
-        (incomplete("max_output_tokens"), true),
-        (incomplete("content_filter"), false),
-        (completed, false),
+        (Some(incomplete("max_output_tokens")), true),
+        (Some(incomplete("content_filter")), false),
+        (Some(completed), false),
+        // The stream just ends: nobody knows what the reply costs.
+        (None, false),
     ] {
         let half = json!({"type": "response.output_item.done", "item": {
             "type": "function_call", "call_id": "call_1", "name": "bash",
             "arguments": "{\"command\":\"ec"}});
-        let rig = Rig::streaming(vec![half, end]).await;
+        let used = end.is_some().then_some(2);
+        let rig = Rig::streaming([Some(half), end].into_iter().flatten().collect()).await;
 
         let error = rig
             .events(ClientRequest::new(&[Message::user("Go")]))
@@ -640,7 +643,7 @@ async fn a_call_that_was_cut_off_says_whether_the_token_limit_did_it() {
             panic!("{error:?}");
         };
         assert_eq!(call.arguments, "{\"command\":\"ec");
-        assert_eq!(usage.output_tokens, 2);
+        assert_eq!(usage.map(|usage| usage.output_tokens), used);
 
         let error = error.to_string();
         assert_eq!(acton_llm::names_the_token_limit(&error), limit, "{error}");

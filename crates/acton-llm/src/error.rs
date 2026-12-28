@@ -94,8 +94,10 @@ pub enum LLMErrorKind {
         /// Whether the provider said that the reply reached its token limit
         reached_limit: bool,
         /// What the provider reported for the reply, or [`Usage::default()`]
-        /// when it reported nothing
-        usage: Usage,
+        /// when it reported nothing. `None` when the stream ended before the
+        /// provider said that the reply was over: what it charges for such a
+        /// reply is not known.
+        usage: Option<Usage>,
     },
     /// Provider is shutting down
     ShuttingDown,
@@ -223,9 +225,18 @@ impl BrokenCall {
         }
     }
 
-    /// The error it is, with whether the reply `reached_limit` and what the
-    /// provider reported of it.
+    /// The error it is in a reply that ended, with whether the reply
+    /// `reached_limit` and what the provider reported of it.
     pub(crate) fn error(self, reached_limit: bool, usage: Usage) -> LLMError {
+        self.into_error(reached_limit, Some(usage))
+    }
+
+    /// The error it is when the stream ended before the reply did.
+    pub(crate) fn error_without_an_end(self) -> LLMError {
+        self.into_error(false, None)
+    }
+
+    fn into_error(self, reached_limit: bool, usage: Option<Usage>) -> LLMError {
         LLMError::new(LLMErrorKind::BrokenToolCall {
             call: Box::new(self.call),
             reason: self.why.to_string(),

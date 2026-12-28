@@ -25,7 +25,21 @@ enum Then {
     OnlyReason,
     /// Closes the connection.
     HangUp,
+    /// Sends half a tool call as Anthropic does and ends the stream there,
+    /// before it said how the reply ended.
+    EndInACall,
 }
+
+/// Half a tool call in Anthropic's events.
+const HALF_A_CALL: &str = r#"data: {"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":25,"output_tokens":1}}}
+
+data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"calculate","input":{}}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"expression\":\"1 +"}}
+
+data: {"type":"content_block_stop","index":0}
+
+"#;
 
 /// Starts a server for one request to the model. The receiver hears when the request has
 /// been read and what the server does about it has been done.
@@ -56,6 +70,16 @@ async fn server_that(then: Then) -> (String, oneshot::Receiver<()>) {
             Then::HoldTheHeaders => {
                 let _ = done.send(());
                 until_closed(&mut socket).await;
+            }
+            Then::EndInACall => {
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                     connection: close\r\n\r\n";
+                socket
+                    .write_all(format!("{head}{HALF_A_CALL}").as_bytes())
+                    .await
+                    .expect("the half is sent");
+                drop(socket);
+                let _ = done.send(());
             }
             Then::OnlyReason => {
                 let piece = "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\
@@ -264,4 +288,30 @@ async fn a_reply_cut_off_in_a_tool_call_without_figures_is_counted_by_estimate()
     let usage = last_usage(&ai).await;
     assert_eq!((usage.requests, usage.estimated_requests), (2, 1));
     assert!(usage.totals.output_tokens > 400, "{usage:?}");
+}
+
+/// The provider may charge for more than it had said by then, so a ledger
+/// keeps the most the request can have cost and not the estimate.
+#[tokio::test]
+async fn a_stream_that_ends_in_a_tool_call_is_charged_the_most_it_can_cost() {
+    let (base_url, _served) = server_that(Then::EndInACall).await;
+    let dir = tempfile::tempdir().expect("a folder");
+    let provider = ProviderConfig::anthropic("key")
+        .with_base_url(base_url)
+        .with_max_tokens(1_000);
+    let ai = ActonAI::builder()
+        .app_name("ends-in-a-call")
+        .provider(provider)
+        .pricing("default", ModelPricing::from_dollars_per_mtok(1.0, 10.0))
+        .budget(Budget::usd(1.0).ledger(dir.path().join("spend.db")))
+        .launch()
+        .await
+        .expect("the runtime starts");
+
+    // The model is told, and by then the server is gone.
+    assert!(ai.prompt("go").collect().await.is_err());
+
+    let budget = last_usage(&ai).await.budget.expect("a budget");
+    let spent = budget.total.expect("a cap").spent_microusd;
+    assert!(spent >= 10_000, "1,000 tokens at $10 per million: {spent}");
 }

@@ -2147,8 +2147,9 @@ fn failed_round(correlation_id: CorrelationId, model: String) -> LLMStreamEnd {
 }
 
 /// The call a reply ended in the middle of, and what the provider reported
-/// for that reply. `None` for any other failure.
-fn broken_reply(error: &LLMError) -> Option<(&crate::llm::BrokenToolCall, Usage)> {
+/// for that reply if it said that the reply was over. `None` for any other
+/// failure.
+fn broken_reply(error: &LLMError) -> Option<(&crate::llm::BrokenToolCall, Option<Usage>)> {
     match &error.kind {
         acton_llm::LLMErrorKind::BrokenToolCall { call, usage, .. } => Some((call, *usage)),
         _ => None,
@@ -2162,15 +2163,20 @@ async fn end_broken_reply(
     ctx: &DispatchContext,
     request: &LLMRequest,
     error: &LLMError,
-    (call, usage): (&crate::llm::BrokenToolCall, Usage),
+    (call, reported): (&crate::llm::BrokenToolCall, Option<Usage>),
 ) {
+    let usage = reported.unwrap_or_default();
+    let outcome = match reported {
+        Some(_) => RoundOutcome::Served,
+        None => RoundOutcome::Unknown,
+    };
     let came_back = CameBack {
         broken_call: Some(call),
         ..CameBack::default()
     };
     let (counted, estimated) = usage_or_estimate(request, usage, &came_back);
     report_usage(ctx, request, counted, estimated).await;
-    settle_round(&ctx.broker, &request.correlation_id, RoundOutcome::Served).await;
+    settle_round(&ctx.broker, &request.correlation_id, outcome).await;
     ctx.provider
         .send(RequestOutcome {
             dispatch: ctx.dispatch,
@@ -2775,6 +2781,8 @@ async fn process_streaming_request(
             let mut reasoning_state = None;
             // The call the reply ended in the middle of.
             let mut broken_call = None;
+            // Whether the provider said that such a reply was over.
+            let mut reply_ended = false;
             let mut was_cancelled = false;
             // For an estimate of what the round cost, should one be needed.
             let mut reasoning_bytes = 0usize;
@@ -2922,7 +2930,8 @@ async fn process_streaming_request(
                         refused = outcome_of_failure(&e) == RoundOutcome::NotServed;
                         if let Some((call, reported)) = broken_reply(&e) {
                             broken_call = Some(call.clone());
-                            usage = reported;
+                            usage = reported.unwrap_or_default();
+                            reply_ended = reported.is_some();
                         }
                         stop_reason = StopReason::Error;
                         break;
@@ -2963,8 +2972,8 @@ async fn process_streaming_request(
             report_usage(ctx, request, counted, estimated).await;
             // A stream that was cut short may be billed for more than it
             // reported, so only a clean end counts as a known cost. A reply
-            // that ended in the middle of a call is one: it arrived whole.
-            let is_whole = stop_reason != StopReason::Error || answered || broken_call.is_some();
+            // that the provider ended in the middle of a call has one.
+            let is_whole = stop_reason != StopReason::Error || answered || reply_ended;
             let outcome = if is_whole {
                 RoundOutcome::Served
             } else {

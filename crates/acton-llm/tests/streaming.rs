@@ -115,6 +115,7 @@ async fn a_call_that_was_cut_off_comes_with_what_arrived_and_what_was_used() {
         };
         assert_eq!((&*call.name, &*call.arguments), ("echo", "{\"value\":"));
         assert!(reached_limit);
+        let usage = usage.expect("the reply ended");
         assert_eq!((usage.input_tokens, usage.output_tokens), (8, 200));
         assert!(acton_llm::describes_model_tool_fault(&said), "{said}");
         assert!(acton_llm::names_the_token_limit(&said), "{said}");
