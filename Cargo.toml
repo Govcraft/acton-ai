@@ -175,6 +175,11 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 rustls = { version = "0.23", default-features = false, features = ["std"], optional = true }
 base64 = "0.22"
 
+# Finds the pictures an answer names, as a front end that draws Markdown reads
+# it, and the file that a name in it stands for.
+markdown = "1.0.0"
+percent-encoding = "2.3.2"
+
 # Actor framework, and its bridge to Tokio's I/O and timers
 acton-reactive = "12.0.0"
 acton-tokio = "12.0.0"

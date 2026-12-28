@@ -104,6 +104,7 @@ pub mod memory;
 pub mod mention;
 pub mod messages;
 mod owner_only;
+pub mod pictures;
 pub mod policy;
 pub mod project;
 pub mod prompt;
