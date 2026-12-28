@@ -401,3 +401,100 @@ async fn a_message_typed_behind_a_move_that_is_not_made_is_not_sent() {
     let sent = requests[0]["messages"].to_string();
     assert_eq!(sent.matches("for the other one").count(), 1, "{sent}");
 }
+
+/// Enter before the prompt is back arrives as a line break. It sends the
+/// message all the same, and the one behind it waits for the person's key.
+#[tokio::test]
+async fn a_message_typed_while_the_model_answers_is_sent() {
+    let slow = Round::text_by_word("one two three four").paced(Duration::from_millis(300));
+    let server = MockServer::start(vec![
+        slow,
+        Round::text("to the second"),
+        Round::text("to the third"),
+    ])
+    .await;
+    let dir = project(&server);
+    let drawn = at_a_prompt(
+        chat(dir.path()),
+        &[
+            (&[PROMPT], Then::Press(b"first\r")),
+            (&["one"], Then::Press(b"second\rthird\r")),
+            (&["to the second", PROMPT, "third"], Then::Press(b"\r")),
+            (&["to the third", PROMPT], LEAVE),
+        ],
+    )
+    .await;
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3, "{drawn}");
+    let said: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            let messages = request["messages"].as_array().expect("messages");
+            messages.last().expect("one")["content"].clone()
+        })
+        .collect();
+    assert_eq!(said, ["first", "second", "third"], "{drawn}");
+}
+
+/// Two lines, as a terminal hands on what is pasted.
+const PASTED: &[u8] = b"\x1b[200~line a\rline b\r\x1b[201~";
+
+/// A paste is not sent line by line, whenever it arrives.
+#[tokio::test]
+async fn a_paste_while_the_model_answers_stays_whole_and_waits() {
+    let slow = Round::text_by_word("one two three four").paced(Duration::from_millis(300));
+    let server = MockServer::start(vec![slow, Round::text("to the paste")]).await;
+    let dir = project(&server);
+    let drawn = at_a_prompt(
+        chat(dir.path()),
+        &[
+            (&[PROMPT], Then::Press(b"first\r")),
+            (&["one"], Then::Press(PASTED)),
+            (&["four", PROMPT, "line b"], Then::Press(b"\r")),
+            (&["to the paste", PROMPT], LEAVE),
+        ],
+    )
+    .await;
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "{drawn}");
+    let messages = requests[1]["messages"].as_array().expect("messages");
+    let said = &messages.last().expect("one")["content"];
+    assert_eq!(said, "line a\nline b", "{drawn}");
+    let asked_for = drawn.rfind("\x1b[?2004h").expect("asked for");
+    assert!(drawn[asked_for..].contains("\x1b[?2004l"), "{drawn}");
+}
+
+/// A letter in a paste is not the person's answer, and neither is its line
+/// break. The question goes on waiting, and takes a paste as their words.
+#[tokio::test]
+async fn a_pasted_yes_does_not_allow_a_call() {
+    let write = json!({ "path": "made.txt", "content": "made" });
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "write_file", write),
+        Round::text("As you say."),
+    ])
+    .await;
+    let dir = project(&server);
+    let drawn = at_a_prompt(
+        chat(dir.path()),
+        &[
+            (&[PROMPT], Then::Enter("make a file")),
+            (
+                &["Allow write_file?", "say why"],
+                Then::Press(b"\x1b[200~y\ra\r\x1b[201~\t"),
+            ),
+            (
+                &["do instead?"],
+                Then::Press(b"\x1b[200~use\ranother\r\x1b[201~"),
+            ),
+            (&["use another"], Then::Press(b" name\r")),
+            (&["As you say.", PROMPT], LEAVE),
+        ],
+    )
+    .await;
+    assert!(!dir.path().join("made.txt").exists(), "{drawn}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "{drawn}");
+    let sent = requests[1]["messages"].to_string();
+    assert!(sent.contains("use another  name"), "{sent}");
+}

@@ -11,7 +11,7 @@ use mock_llm::{MockServer, Round};
 use serde_json::json;
 use std::path::Path;
 use tempfile::TempDir;
-use terminal::{on_a_terminal, words, Then};
+use terminal::{at_a_prompt, on_a_terminal, words, Then};
 
 const CTRL_D: Then = Then::Press(b"\x04");
 const CTRL_V: Then = Then::Press(b"\x16");
@@ -229,7 +229,7 @@ async fn a_question_does_not_cut_an_answer_that_comes_late() {
     let dir = project(&server);
     let kinds = handed_over(".", b"image/png");
     let late = handed_over("image/png", &[0xcb; 3_000_000]);
-    let drawn = on_a_terminal(
+    let drawn = at_a_prompt(
         chat(dir.path()),
         steps([
             (&["Message the model"], CTRL_V),
@@ -239,7 +239,7 @@ async fn a_question_does_not_cut_an_answer_that_comes_late() {
             (&["made.txt", "yes"], Then::Answer(b"n")),
             (&["As you say.", "recorded"], Then::Enter("hello")),
             // The person's own yes counts as before.
-            (&["As you say."], Then::Answer(b"y")),
+            (&["made.txt", "yes"], Then::Answer(b"y")),
             (&["Hello."], CTRL_D),
         ]),
     )
