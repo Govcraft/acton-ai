@@ -477,7 +477,7 @@ impl OpenSession {
             began_empty: self.conversation.history().is_empty(),
             ..self.opening
         };
-        let provider = settings.opens_on(&opening.finds(&self.ai.providers()));
+        let provider = settings.opens_on(&opening.finds(&self.ai.providers(), opening.began_empty));
         if let OpensOn::Chosen(name) = &provider {
             if !self.ai.has_provider(name) {
                 let name = name.clone();
