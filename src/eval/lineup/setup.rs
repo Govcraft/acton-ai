@@ -132,6 +132,13 @@ pub enum LineupNotice {
         /// The folders outside the workspace its commands may write in.
         folders: Vec<PathBuf>,
     },
+    /// Results of an earlier line-up are in this folder, and this one does
+    /// not use them. Its program was killed while they took the place of
+    /// others. They go when a later line-up takes the place of this one.
+    LeftOver {
+        /// The folder `unfinished`.
+        folder: PathBuf,
+    },
 }
 
 /// A folder's name for each of `candidates`, in their order. Each is one

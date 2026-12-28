@@ -250,15 +250,19 @@ impl Lineup {
         // Where a grader's command runs when there are no copies.
         let here = std::env::current_dir().ok();
         let folders = folder_names(&candidates, &TAKEN);
-        let place = match eval.out.clone() {
-            None => None,
+        let (place, left_over) = match eval.out.clone() {
+            None => (None, None),
             Some(out) => {
-                let looking = tokio::task::spawn_blocking(move || Folder::look(out));
-                Some(looking.await.map_err(|error| {
+                let looking = tokio::task::spawn_blocking(move || {
+                    let folder = Folder::look(out);
+                    let left_over = folder.left_over();
+                    (Some(folder), left_over)
+                });
+                looking.await.map_err(|error| {
                     let path = eval.out.clone().unwrap_or_default();
                     let why = error.to_string();
                     for_all(EvaluationErrorKind::NoFolder { path, why }.into())
-                })?)
+                })?
             }
         };
         let mut seats: Vec<Seat> = Vec::with_capacity(candidates.len());
@@ -321,7 +325,8 @@ impl Lineup {
             None => None,
         };
         let lanes = lanes(&shared_by(&begun.evaluations, caps.as_ref()));
-        let notices = notices(&begun.evaluations, &seats, &lanes, &eval, copies, &job);
+        let mut notices = notices(&begun.evaluations, &seats, &lanes, &eval, copies, &job);
+        notices.extend(left_over.map(|folder| LineupNotice::LeftOver { folder }));
         let table = Arc::new(Table {
             id: LineupId::new(),
             seats,

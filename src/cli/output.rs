@@ -2,6 +2,7 @@
 //!
 //! Handles JSON vs plain text output, NO_COLOR support, and stdout/stderr separation.
 
+use crate::cli::chat_ui::text::width;
 use crate::messages::StopReason;
 use crate::stream::CollectedResponse;
 use serde::Serialize;
@@ -173,10 +174,11 @@ impl OutputWriter {
         stdout.flush()
     }
 
-    /// Write a status/diagnostic message to stderr.
+    /// Write a status/diagnostic message to stderr. On a terminal a long line
+    /// is broken between words.
     pub fn status(&self, msg: &str) -> io::Result<()> {
         let mut stderr = io::stderr().lock();
-        writeln!(stderr, "{msg}")?;
+        writeln!(stderr, "{}", fitted(msg, room_on(&stderr), 0))?;
         stderr.flush()
     }
 
@@ -205,6 +207,9 @@ impl OutputWriter {
     /// Write an error message followed by an optional dim-styled hint line.
     pub fn error_with_hint(&self, msg: &str, hint: Option<&str>) -> io::Result<()> {
         let mut stderr = io::stderr().lock();
+        let room = room_on(&stderr);
+        let msg = fitted(msg, room, "error: ".len());
+        let hint = hint.map(|hint| fitted(hint, room, "  hint: ".len()));
         if Self::use_colors() {
             writeln!(stderr, "\x1b[1;31merror:\x1b[0m {msg}")?;
             if let Some(h) = hint {
@@ -220,6 +225,55 @@ impl OutputWriter {
     }
 }
 
+/// How many columns there are to write in on `stream`. `None` when it is no
+/// terminal: in a file or a pipe nothing has to fit.
+pub(super) fn room_on(stream: &impl IsTerminal) -> Option<usize> {
+    if !stream.is_terminal() {
+        return None;
+    }
+    let (columns, _) = crossterm::terminal::size().ok()?;
+    // Some terminals say 0 when they don't know.
+    Some(usize::from(columns)).filter(|columns| *columns > 0)
+}
+
+/// `text` with every line that is wider than `room` broken between words.
+/// What goes on is indented like the line it is from. The first line begins
+/// `used` columns in. A word wider than a line stays whole, so that a path or
+/// an address can be copied.
+pub(super) fn fitted(text: &str, room: Option<usize>, used: usize) -> String {
+    let Some(room) = room else {
+        return text.to_string();
+    };
+    let mut fits = String::with_capacity(text.len());
+    for (at, line) in text.split('\n').enumerate() {
+        let mut taken = if at == 0 { used } else { 0 };
+        if at > 0 {
+            fits.push('\n');
+        }
+        if taken + width(line) <= room {
+            fits.push_str(line);
+            continue;
+        }
+        let indent = &line[..line.len() - line.trim_start().len()];
+        let first = taken + width(indent);
+        fits.push_str(indent);
+        taken = first;
+        // Between the words of one line everything stays as it was.
+        for piece in line[indent.len()..].split_inclusive(' ') {
+            let word = piece.trim_end();
+            if taken + width(word) > room && taken > first {
+                fits.truncate(fits.trim_end_matches(' ').len());
+                fits.push('\n');
+                fits.push_str(indent);
+                taken = width(indent);
+            }
+            fits.push_str(piece);
+            taken += width(piece);
+        }
+    }
+    fits
+}
+
 /// The colour rule, for a stream that is or is not a terminal. `env` reads
 /// an environment variable, so a test can answer for the environment.
 fn colors_for(terminal: bool, env: impl Fn(&str) -> Option<String>) -> bool {
@@ -233,6 +287,36 @@ fn colors_for(terminal: bool, env: impl Fn(&str) -> Option<String>) -> bool {
         return false;
     }
     terminal
+}
+
+#[cfg(test)]
+mod fitting_tests {
+    use super::fitted;
+
+    #[test]
+    fn a_long_line_is_broken_between_words() {
+        let fit = |text| fitted(text, Some(20), 0);
+        assert_eq!(fit("short enough"), "short enough");
+        assert_eq!(
+            fit("one two three four five six seven"),
+            "one two three four\nfive six seven"
+        );
+        assert_eq!(
+            fit("head:\n  one two three four five"),
+            "head:\n  one two three four\n  five"
+        );
+        let path = "'/a/folder/with/a/long/name' stays";
+        assert_eq!(fit(path), "'/a/folder/with/a/long/name'\nstays");
+        assert_eq!(fitted(path, None, 0), path);
+    }
+
+    #[test]
+    fn the_first_line_leaves_room_for_what_is_before_it() {
+        assert_eq!(
+            fitted("one two three four", Some(20), 7),
+            "one two three\nfour"
+        );
+    }
 }
 
 #[cfg(test)]

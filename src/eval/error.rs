@@ -64,6 +64,12 @@ pub enum EvalErrorKind {
         /// Why, in the parser's words.
         why: String,
     },
+    /// It sets several evaluations side by side, as a line-up's
+    /// `lineup.json` does. Each of them has results of its own.
+    IsALineup {
+        /// Their files, those that it names.
+        results: Vec<PathBuf>,
+    },
     /// The earlier run was stopped before it was done, so it is no measure
     /// for another.
     Interrupted,
@@ -114,6 +120,15 @@ impl fmt::Display for EvalError {
                     _ => "an eval results file",
                 };
                 write!(f, "it is not {what}: {why}")
+            }
+            EvalErrorKind::IsALineup { results } => {
+                f.write_str("it is a comparison of several models")?;
+                let mut before = ". Give the results of one of them: ";
+                for file in results {
+                    write!(f, "{before}'{}'", file.display())?;
+                    before = " or ";
+                }
+                Ok(())
             }
             EvalErrorKind::Interrupted => f.write_str(
                 "that evaluation was stopped before it was done, so it is no measure for this one",

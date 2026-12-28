@@ -212,7 +212,7 @@ fn tokens(summary: &Summary) -> String {
 }
 
 /// The first thing that went wrong in a case, with a count of the rest.
-fn first_reason(case: &CaseResult) -> Option<String> {
+pub(super) fn first_reason(case: &CaseResult) -> Option<String> {
     let mut reasons = case.trials.iter().flat_map(|trial| {
         trial
             .error
@@ -230,6 +230,37 @@ fn first_reason(case: &CaseResult) -> Option<String> {
         let _ = write!(shown, " (+{more} more)");
     }
     Some(shown)
+}
+
+/// What of the bar was missed, in words that name the flag to change it by.
+pub(super) fn of_the_bar(missed: &Missed, comparison: Option<&Comparison>) -> String {
+    let Missed::Fell { from, to, allowed } = missed else {
+        return missed.to_string();
+    };
+    let fell = format!(
+        "the pass rate fell {:.1} points from the baseline ({} to {})",
+        (from - to) * 100.0,
+        percent(*from),
+        percent(*to)
+    );
+    let may_be_chance = comparison.is_some_and(|it| !it.is_shown());
+    match (*allowed > 0.0, may_be_chance) {
+        (true, false) => format!(
+            "{fell}, more than the {:.1} points that --max-drop allows",
+            allowed * 100.0
+        ),
+        (true, true) => format!(
+            "{fell}, more than the {:.1} points that --max-drop allows. It may be chance",
+            allowed * 100.0
+        ),
+        (false, false) => format!(
+            "{fell}. Without --max-drop any fall fails. --max-drop 0.05 would allow five points"
+        ),
+        (false, true) => format!(
+            "{fell}. It may be chance, but without --max-drop any fall fails. --max-drop 0.05 \
+             would allow five points"
+        ),
+    }
 }
 
 /// Whether the change is more than chance, in words. `None` when nothing

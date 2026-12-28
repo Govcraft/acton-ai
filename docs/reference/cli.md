@@ -1300,9 +1300,15 @@ support over cases.jsonl: 40 cases, 3 trials each
 gemma              80.0% ± 4.9  no price      21.4s
 luna               91.7% ± 3.1   $0.3100       6.2s
 luna, effort=high  93.3% ± 2.8   $0.8800      14.9s
+± is the standard error in points: other cases of the same kind would typically change the rate by about as much.
 
 'luna' and 'luna, effort=high' both pass more often than 'gemma'.
-Between 'luna' and 'luna, effort=high' this run shows no difference.
+'luna' and 'luna, effort=high' are 1.6 points apart, which may be chance.
+
+'gemma' failed 11 of 40 cases:
+  refund-late   0/3  the answer does not contain "14 days"
+  ...
+  and 6 more, in eval/december/gemma/results.json
 
 results: eval/december/lineup.json
 ```
@@ -1318,11 +1324,12 @@ with `--provider`.
 **What the table says.** The rows keep your order and are no ranking. `±` is the
 standard error in points, and `per trial` is the median time. The sentences
 under the table go by an exact test over the cases, corrected for the number of
-pairs. "Shows no difference" does not mean that two models are equally good. Two
+pairs. "May be chance" does not mean that two models are equally good. Two
 models need at least 6 cases before any difference can be shown, three need 7,
 and the command tells you before it starts when there are too few. A trial that
 failed at the provider, or that the grader could not judge, never shows that a
-model is worse.
+model is worse. Below come the first five cases that each model failed, with a
+reason. On a narrow terminal the figures of a long name go on a line under it.
 
 **What runs at the same time.** Models on one machine, models of one provider
 entry and models under one spending cap run one after another. The others run side

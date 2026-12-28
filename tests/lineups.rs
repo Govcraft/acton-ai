@@ -491,6 +491,23 @@ async fn a_lineup_that_cannot_take_the_place_of_the_earlier_leaves_it_whole() {
 }
 
 #[tokio::test]
+async fn results_that_a_killed_program_left_are_named() {
+    let server = MockServer::start_looping(vec![Round::text("yes")]).await;
+    let place = Place::new(&[&server, &server], "");
+    // Killed while it took the place of another: no `lineup.json` is there.
+    let unfinished = place.out().join("unfinished");
+    std::fs::create_dir_all(unfinished.join("a")).expect("a folder");
+    std::fs::write(unfinished.join("a/results.json"), "{}").expect("written");
+
+    let lineup = Lineup::prepare(place.job(), setup(place.eval(1), &["a", "b"])).await;
+    let lineup = lineup.expect("it is ready");
+
+    let left_over = LineupNotice::LeftOver { folder: unfinished };
+    assert!(lineup.notices().contains(&left_over));
+    end(lineup).await;
+}
+
+#[tokio::test]
 async fn a_stop_right_behind_a_start_is_not_lost() {
     let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let server = MockServer::start_looping(vec![Round::text("yes")]).await;
