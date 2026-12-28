@@ -1,7 +1,8 @@
 //! One run of a prompt, from its first request to its finished record.
 //!
-//! `run-job` and the repeated runs of a turn make their runs here, so that
-//! a run is stopped, recorded and described the same way whoever made it.
+//! Jobs, the repeated runs of a turn and the heartbeat's entries make their
+//! runs here, so that a run is stopped, recorded and described the same way
+//! whoever made it.
 //! What is sent is the caller's, and so is what the record says of the
 //! setup.
 
