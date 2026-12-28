@@ -191,7 +191,7 @@ What each part of a line of code is, for a front end that colours the code in an
 
 ### `plain_math` (`src/plain_math.rs`)
 
-Simple math in a model's answer as plain characters, for a front end that draws Markdown and no formulas: `plain(r"$32^\circ\text{F}$")` is `32°F`. It gives Markdown back, and leaves a formula it can't write whole as it was. Use it when an answer is shown, not on what is saved or sent.
+Simple math in a model's answer as plain characters, for a front end that draws Markdown and no formulas: `plain(r"$32^\circ\text{F}$")` is `32°F`. It gives Markdown back, and leaves a formula it can't write whole as it was. Use it when an answer is shown, not on what is saved or sent. For a line that is still arriving, `settled` says how much of it can be shown and never changes.
 
 ### `shell` (`src/shell.rs`)
 
