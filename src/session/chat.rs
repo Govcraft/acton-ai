@@ -23,6 +23,7 @@ use super::errand::{Errand, ErrandOver, YourTurn};
 use super::ledger::{self, is_missing, Held, Ledger, NotKept, Place};
 use super::next;
 use super::note::{self, AnsweredBy, Receipt, Returned};
+use super::room;
 use super::row::{self, Command, Printed, Question, RowId, What};
 use super::rules::{Effect, Event, Outcome, Refusal, Rules};
 use super::sessions::SessionOver;
@@ -42,7 +43,7 @@ use crate::facade::{ActonAI, ProvidersChanged};
 use crate::input::Goes;
 use crate::kept_files::LetGoOfFiles;
 use crate::memory::{ConversationCleared, MemoryNews, NewsTold, ReleaseSession};
-use crate::messages::{Content, Message};
+use crate::messages::{Content, Message, TurnLifecycle};
 use crate::prompt::BackgroundTurn;
 use crate::providers::ProviderInfo;
 use crate::record::{LetGo, Recorded, TurnEnding, TurnOver};
@@ -565,6 +566,8 @@ impl Ended {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Carried {
     pub(super) ledger: Ledger,
+    /// How full the chat was when a model was last asked.
+    pub(super) gauge: room::Gauge,
     /// The command that runs, as the shell knows it.
     command: Option<CommandId>,
     /// The end of the turn, until everything about it is known.
@@ -741,6 +744,7 @@ pub(super) fn configure(
     asked::handlers(chat);
     choices::handlers(chat);
     next::handlers(chat);
+    room::handlers(chat);
     back::handlers(chat);
 
     chat.after_start(|actor| {
@@ -751,6 +755,7 @@ pub(super) fn configure(
             me.subscribe::<ConfigChanged>().await;
             me.subscribe::<ConfigReloaded>().await;
             me.subscribe::<ProvidersChanged>().await;
+            me.subscribe::<TurnLifecycle>().await;
             me.send(Begin).await;
         })
     });
@@ -1253,6 +1258,7 @@ impl ChatSession {
             settings: self.choices.view(self.rules.holds_what_waits()),
             last_turn: self.carried.last.clone(),
             guard: self.asking_person.guard,
+            room: self.carried.gauge.room(),
             ..self.rules.view()
         }
     }
@@ -1276,6 +1282,9 @@ pub(super) fn publish(model: &mut ChatSession) {
         .choices
         .keep_reason_while(model.rules.holds_what_waits());
     if let Some(setup) = &model.setup {
+        if let Some(running) = model.rules.view().turn {
+            model.carried.gauge.runs(&running.turn);
+        }
         setup.view.send_replace(model.view());
         setup.carried.send_replace(model.carried.clone());
     }
@@ -1369,6 +1378,7 @@ fn carry_out(actor: &mut Chat, effects: Vec<Effect>, doing: &mut Doing) -> Answe
             Effect::Save { row } => save(actor, row),
             Effect::Clear => {
                 actor.model.carried.ledger.cleared();
+                actor.model.carried.gauge.starts_over();
                 actor.model.carried.last = None;
                 actor.model.carried.skills_told = None;
                 let conversation = setup.conversation.clone();

@@ -227,6 +227,7 @@ impl Screen {
         let Latest { view, said, over } = latest;
         self.chats.seen(view);
         self.seen_plan(view);
+        self.context(view.room);
         self.seen_errand_over(view, did);
         if !self.seen_command_over(view, now) {
             return false;

@@ -617,7 +617,9 @@ fn chosen(
 fn in_force(actor: &mut Chat, doing: &mut Doing) {
     let setup = actor.model.setup();
     let shown = &actor.model.choices.shown;
-    let on = actor.model.choices.on(&setup).map(|provider| provider.name);
+    let on = actor.model.choices.on(&setup);
+    actor.model.carried.gauge.answered_by(on.as_ref());
+    let on = on.map(|provider| provider.name);
     let sampling = shown.own.sampling();
     let may_ask = !matches!(
         shown.provider,

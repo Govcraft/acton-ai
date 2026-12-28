@@ -31,6 +31,7 @@ mod ledger;
 pub mod next;
 pub mod note;
 pub mod open;
+mod room;
 pub mod row;
 pub mod rules;
 pub mod sessions;

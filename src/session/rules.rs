@@ -786,6 +786,7 @@ impl Rules {
             went_without: Arc::clone(&self.went_without),
             last_turn: None,
             unsaved: self.unsaved.clone(),
+            room: None,
             settings: ChatSettings::default(),
             guard: Guard::default(),
             going_back: self.going_back != GoingBack::No,

@@ -61,6 +61,19 @@ pub struct HistoryRoom {
     pub available: u64,
 }
 
+impl HistoryRoom {
+    /// How much of the room the history takes, in whole percent. `None` when
+    /// it takes all of it or needs more: older messages are then summarized
+    /// or left out.
+    #[must_use]
+    pub const fn percent(self) -> Option<u64> {
+        if self.used >= self.available {
+            return None;
+        }
+        Some(self.used.saturating_mul(100) / self.available)
+    }
+}
+
 /// What the model no longer had.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
@@ -264,6 +277,16 @@ impl ContextFigures {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_history_without_any_room_is_full_and_not_a_division_by_zero() {
+        let of = |used, available| HistoryRoom { used, available }.percent();
+        assert_eq!(of(0, 0), None);
+        assert_eq!(of(120, 100), None);
+        assert_eq!(of(100, 100), None);
+        assert_eq!(of(99, 100), Some(99));
+        assert_eq!(of(1, 1_000), Some(0));
+    }
 
     #[test]
     fn a_shortened_result_is_known_by_its_notice() {
