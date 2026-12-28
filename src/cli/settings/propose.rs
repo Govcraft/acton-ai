@@ -9,7 +9,8 @@ use std::collections::BTreeSet;
 
 use crate::config::redact::Unprinted;
 use crate::config::ApprovalMode;
-use crate::llm::ReasoningEffort;
+use crate::llm::{ReasoningEffort, SamplingParams};
+use crate::providers::{MoveMeans, ProviderInfo};
 
 /// What the checks know about the configuration beyond the entries.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -55,7 +56,7 @@ pub(crate) struct Context {
     pub(crate) started_with: Vec<(Id, String)>,
     /// What a chat needs to know of each provider to say what moving to
     /// it means. Empty outside a chat.
-    pub(crate) providers: Vec<ProviderFacts>,
+    pub(crate) providers: Vec<ProviderInfo>,
 }
 
 impl Context {
@@ -84,23 +85,6 @@ impl Context {
     }
 }
 
-/// A configured provider, as a chat that may move to it sees it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ProviderFacts {
-    pub(crate) name: String,
-    pub(crate) model: String,
-    /// The size of its model's context window, when it is known.
-    pub(crate) window: Option<usize>,
-    /// Where requests go when that is not this machine or a private
-    /// network: the host, as a person would recognise it.
-    pub(crate) hosted_at: Option<String>,
-    /// The reasoning levels its model takes, least first.
-    pub(crate) efforts: Vec<ReasoningEffort>,
-    /// Whether requests to it may carry a temperature. A ChatGPT plan's may
-    /// not.
-    pub(crate) takes_temperature: bool,
-}
-
 /// A change that takes away something that holds the model back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Loosening {
@@ -108,6 +92,44 @@ pub(crate) struct Loosening {
     pub(crate) means: Unprinted<Vec<String>>,
     /// The word a person types to go ahead.
     pub(crate) word: Unprinted<String>,
+}
+
+/// What a move to `next` changes for the chat, as a sentence or two. `None`
+/// for what this command does not say.
+fn said_of(change: &MoveMeans, next: &ProviderInfo) -> Option<String> {
+    Some(match change {
+        // From one service to another it had left already, and the line that
+        // reports the move names the place.
+        MoveMeans::SentElsewhere { from, to } => {
+            if from.hosted_host().is_some() {
+                return None;
+            }
+            let host = to.hosted_host()?;
+            format!(
+                "Your next message sends this whole conversation to {host}. Until now it \
+                 stayed on this machine or your own network."
+            )
+        }
+        MoveMeans::LessRoom { from, to } => format!(
+            "{} has room for {} tokens, less than the {} this chat has now. A \
+             conversation longer than that is summarised or cut to fit on your next \
+             message.",
+            next.model,
+            grouped(*to as u64),
+            grouped(*from as u64),
+        ),
+        MoveMeans::EffortRefused(level) => format!(
+            "This session's reasoning effort does not fit: {}. Your messages are refused \
+             until you change it with /settings effort.",
+            next.check_effort(*level).err()?
+        ),
+        MoveMeans::TemperatureRefused(_) => format!(
+            "This session's temperature does not fit: {} is on a ChatGPT plan, which takes \
+             none. Your messages are refused until you drop it with /settings temperature \
+             default.",
+            next.model
+        ),
+    })
 }
 
 /// A change that has been checked and can be carried out.
@@ -588,56 +610,13 @@ impl Sheet {
         if !self.in_chat {
             return None;
         }
-        let facts = |name: &str| self.context.providers.iter().find(|p| p.name == name);
-        let (now, next) = (facts(&self.context.provider)?, facts(to)?);
-        let mut means = Vec::new();
-        // The conversation so far leaves the machine with the next message.
-        if let (None, Some(host)) = (&now.hosted_at, &next.hosted_at) {
-            means.push(format!(
-                "Your next message sends this whole conversation to {host}. Until now it \
-                 stayed on this machine or your own network."
-            ));
-        }
-        if let (Some(has), Some(gets)) = (now.window, next.window) {
-            if gets < has {
-                means.push(format!(
-                    "{} has room for {} tokens, less than the {} this chat has now. A \
-                     conversation longer than that is summarised or cut to fit on your next \
-                     message.",
-                    next.model,
-                    super::catalog::grouped(gets as u64),
-                    super::catalog::grouped(has as u64),
-                ));
-            }
-        }
-        // What the chat sends itself goes along. A provider's own stays.
-        let sent = |id| {
-            self.entry(id).filter(|entry| {
-                matches!(
-                    entry.source,
-                    super::Source::ThisSession | super::Source::ThisChat | super::Source::Flag(_)
-                )
-            })
-        };
-        let effort =
-            sent(Id::Effort).and_then(|entry| ReasoningEffort::from_name(entry.value.as_deref()?));
-        if let Some(Err(why)) =
-            effort.map(|level| crate::providers::check_effort(&next.model, &next.efforts, level))
-        {
-            means.push(format!(
-                "This session's reasoning effort does not fit: {why}. Your messages are refused \
-                 until you change it with /settings effort."
-            ));
-        }
-        let temperature = sent(Id::Temperature).filter(|entry| entry.value.is_some());
-        if temperature.is_some() && !next.takes_temperature {
-            means.push(format!(
-                "This session's temperature does not fit: {} is on a ChatGPT plan, which takes \
-                 none. Your messages are refused until you drop it with /settings temperature \
-                 default.",
-                next.model
-            ));
-        }
+        let named = |name: &str| self.context.providers.iter().find(|p| p.name == name);
+        let (now, next) = (named(&self.context.provider)?, named(to)?);
+        let mut means: Vec<String> = now
+            .moving_to(next, &self.sent_with_the_chat())
+            .iter()
+            .filter_map(|change| said_of(change, next))
+            .collect();
         if means.is_empty() {
             return None;
         }
@@ -649,6 +628,25 @@ impl Sheet {
             means: means.into(),
             word: to.to_string().into(),
         })
+    }
+
+    /// The effort and temperature that the chat sends itself, which go along
+    /// when it moves. A provider's own stay behind.
+    fn sent_with_the_chat(&self) -> SamplingParams {
+        let sent = |id| {
+            let own = self.entry(id).filter(|entry| {
+                matches!(
+                    entry.source,
+                    super::Source::ThisSession | super::Source::ThisChat | super::Source::Flag(_)
+                )
+            });
+            own.and_then(|entry| entry.value.as_deref())
+        };
+        SamplingParams {
+            reasoning_effort: sent(Id::Effort).and_then(ReasoningEffort::from_name),
+            temperature: sent(Id::Temperature).and_then(|value| value.parse().ok()),
+            ..SamplingParams::default()
+        }
     }
 
     /// The new value as it would be typed, and as the list would show it.
@@ -1185,7 +1183,7 @@ mod tests {
         assert_eq!(said.word, "claude");
         assert_eq!(said.means.len(), 3, "{:#?}", said.means);
         assert!(
-            said.means[0].contains("sends this whole conversation to the anthropic service"),
+            said.means[0].contains("sends this whole conversation to api.anthropic.com"),
             "{}",
             said.means[0]
         );

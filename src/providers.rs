@@ -22,6 +22,10 @@ use crate::memory::ContextWindowSource;
 use crate::messages::Message;
 use serde::{Deserialize, Serialize};
 
+mod moving;
+
+pub use moving::MoveMeans;
+
 /// A configured provider, as someone choosing between providers sees it.
 ///
 /// No key is in it, nor the provider's address: only the host a

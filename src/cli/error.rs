@@ -465,10 +465,7 @@ impl CliError {
             CliErrorKind::Configuration(_) => {
                 Some("see acton-ai.toml search paths: ./acton-ai.toml then ~/.config/acton-ai/config.toml".to_string())
             }
-            CliErrorKind::Framework(error) => error
-                .remedies()
-                .iter()
-                .find_map(|remedy| said_beside(remedy, program)),
+            CliErrorKind::Framework(error) => said_beside(&error.remedies(), program),
             _ => None,
         }
     }
@@ -476,18 +473,28 @@ impl CliError {
 
 /// What a failure's own words leave out about the step to take. They name
 /// the setting or the account for the other steps already.
-fn said_beside(remedy: &Remedy, program: &str) -> Option<String> {
-    match remedy {
-        Remedy::SignIn { .. } => Some(sign_in_with(program)),
-        Remedy::SayItDifferently => Some(
-            "the model was stuck, so sending the same request again is likely to end the \
-             same way: say what to try instead, or use a stronger model. \
-             `max_repeated_rounds` under [defaults] in acton-ai.toml sets the limit, and 0 \
-             turns the check off"
-                .to_string(),
-        ),
+fn said_beside(remedies: &[Remedy], program: &str) -> Option<String> {
+    let limit = remedies.iter().find_map(|remedy| match remedy {
+        Remedy::AllowMoreRepeats { setting } => setting.split_last(),
         _ => None,
-    }
+    });
+    remedies.iter().find_map(|remedy| match remedy {
+        Remedy::SignIn { .. } => Some(sign_in_with(program)),
+        Remedy::SayItDifferently => {
+            let mut said = "the model was stuck, so sending the same request again is likely to \
+                            end the same way: say what to try instead, or use a stronger model"
+                .to_string();
+            if let Some((name, table)) = limit {
+                said.push_str(&format!(
+                    ". `{name}` under [{}] in acton-ai.toml sets the limit, and 0 turns the \
+                     check off",
+                    table.join(".")
+                ));
+            }
+            Some(said)
+        }
+        _ => None,
+    })
 }
 
 fn sign_in_with(program: &str) -> String {

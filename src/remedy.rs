@@ -71,6 +71,17 @@ pub enum Remedy {
     /// Say something else to the model. It was going round in circles, and
     /// the same message is likely to end the same way.
     SayItDifferently,
+    /// Go on with a more capable model. This one can be used, and it did not
+    /// find its way.
+    UseStrongerModel,
+    /// Let a model repeat itself for longer before its turn is stopped, or
+    /// turn that check off, for work that has to do the same thing many
+    /// times.
+    AllowMoreRepeats {
+        /// The setting that holds the limit, as the steps of its key in the
+        /// configuration.
+        setting: Vec<String>,
+    },
     /// Go on with another model.
     PickModel {
         /// The provider of the model that cannot be used, by its configured
@@ -115,8 +126,9 @@ pub enum ModelUnfit {
 impl ActonAIError {
     /// What a person can do about this error.
     ///
-    /// More than one comes back only when every provider of a failover
-    /// chain failed: any of the steps may get the chain going again. They
+    /// More than one comes back for a model that kept repeating itself, with
+    /// the likeliest first, and when every provider of a failover chain
+    /// failed: any of the steps may get the chain going again. Those
     /// are in the order of the chain, each of them once. The
     /// list is empty when there is no step to name. The error's own words
     /// are then all there is to show, and sending the message again is
@@ -144,7 +156,16 @@ impl ActonAIError {
             }
             return remedies;
         }
-        self.remedy().into_iter().collect()
+        let mut remedies: Vec<Remedy> = self.remedy().into_iter().collect();
+        if self.is_no_progress() {
+            remedies.push(Remedy::UseStrongerModel);
+            remedies.push(Remedy::AllowMoreRepeats {
+                setting: ["defaults", "max_repeated_rounds"]
+                    .map(String::from)
+                    .to_vec(),
+            });
+        }
+        remedies
     }
 
     /// The step for an error with one cause.
@@ -201,7 +222,6 @@ mod tests {
                     setting: ["budget", "providers", "main"].map(String::from).to_vec(),
                 },
             ),
-            (ActonAIError::no_progress(4), Remedy::SayItDifferently),
             (
                 ActonAIError::provider_error("the key was refused").with_remedy(add_key("main")),
                 add_key("main"),
@@ -211,6 +231,26 @@ mod tests {
         for (error, remedy) in cases {
             assert_eq!(error.remedies(), [remedy], "{error}");
         }
+    }
+
+    /// The setting is one of the list, so a front end can open it.
+    #[test]
+    fn a_turn_that_repeats_itself_has_three_ways_on() {
+        let remedies = ActonAIError::no_progress(4).remedies();
+        let [Remedy::SayItDifferently, Remedy::UseStrongerModel, Remedy::AllowMoreRepeats { setting }] =
+            remedies.as_slice()
+        else {
+            panic!("{remedies:?}");
+        };
+        assert_eq!(setting.join("."), "defaults.max_repeated_rounds");
+        let config = crate::config::from_str(&format!("[{}]\n{} = 0\n", setting[0], setting[1]))
+            .expect("the configuration has the setting");
+        assert_eq!(
+            config
+                .defaults
+                .and_then(|defaults| defaults.max_repeated_rounds),
+            Some(0)
+        );
     }
 
     #[test]

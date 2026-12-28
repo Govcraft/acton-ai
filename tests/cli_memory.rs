@@ -614,9 +614,18 @@ async fn a_key_is_taken_out_of_a_fact_whoever_saves_it() {
     let said = String::from_utf8_lossy(&output.stderr);
     assert!(said.contains("saved as [redacted]"), "{said}");
     let id = handle(&fixture.facts(&api).await[0]);
-    fixture
-        .run(&api, &["memory", "edit", &id, &format!("Ship with {KEY}")])
+    let again = fixture
+        .invoke(&api, &["memory", "add", &format!("Deploy with {KEY}")])
         .await;
+    let said = String::from_utf8_lossy(&again.stderr);
+    assert!(said.contains("Already saved"), "{said}");
+    assert!(said.contains("saved as [redacted]"), "{said}");
+    let edited = fixture
+        .invoke(&api, &["memory", "edit", &id, &format!("Ship with {KEY}")])
+        .await;
+    assert!(edited.status.success(), "{edited:?}");
+    let said = String::from_utf8_lossy(&edited.stderr);
+    assert!(said.contains("saved as [redacted]"), "{said}");
     fixture
         .run(&api, &["--approval", "auto", "chat", "-m", "Remember it."])
         .await;

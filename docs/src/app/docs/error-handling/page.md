@@ -80,7 +80,7 @@ for remedy in error.remedies() {
 }
 ```
 
-The other steps are `SetUpProvider`, `AddCredit`, `WaitForPlan`, `SayItDifferently`, `Shorten` and `CheckProvider`. A step holds names out of your configuration and nothing the provider said. The list is empty when nothing settles what would help. It holds more than one step only when every provider of a failover chain failed, in the order of the chain.
+The other steps are `SetUpProvider`, `AddCredit`, `WaitForPlan`, `SayItDifferently`, `UseStrongerModel`, `AllowMoreRepeats`, `Shorten` and `CheckProvider`. A step holds names out of your configuration and nothing the provider said. The list is empty when nothing settles what would help. It holds more than one step when a model kept repeating itself, with the likeliest first, and when every provider of a failover chain failed, in the order of the chain.
 
 ### Convenience predicates
 
