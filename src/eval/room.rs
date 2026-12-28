@@ -113,7 +113,7 @@ pub(super) fn make(own: &Path, limit: u64) -> Vec<PathBuf> {
             (turn, it)
         })
         .collect();
-    going.sort_by(|(a, one), (b, other)| (a, one.at).cmp(&(b, other.at)));
+    going.sort_by(|(a, one), (b, other)| (a, one.age()).cmp(&(b, other.age())));
     let mut removed = Vec::new();
     for (_, it) in going {
         if total <= limit {
@@ -186,6 +186,9 @@ struct Kept {
     is_a_lineup: bool,
     /// When it began, or was last written to when nothing says so.
     at: DateTime<Utc>,
+    /// When it was last written to. Results name the second they began in,
+    /// and several can begin in one.
+    written: SystemTime,
     /// Whether it has the results of every trial.
     whole: bool,
     job: Option<String>,
@@ -244,7 +247,7 @@ fn go_last(kept: &[Kept]) -> Vec<PathBuf> {
     for it in kept.iter().filter(|it| it.whole) {
         let Some(job) = &it.job else { continue };
         let newest = newest.entry((job, it.is_a_lineup)).or_insert(it);
-        if it.at > newest.at {
+        if it.age() > newest.age() {
             *newest = it;
         }
     }
@@ -294,10 +297,10 @@ impl Kept {
             return None;
         }
         let about = files.iter().filter_map(|file| file.metadata().ok());
-        let (mut bytes, mut at) = (0, SystemTime::UNIX_EPOCH);
+        let (mut bytes, mut written) = (0, SystemTime::UNIX_EPOCH);
         for about in about {
             bytes += about.len();
-            at = at.max(about.modified().unwrap_or(at));
+            written = written.max(about.modified().unwrap_or(written));
         }
         Some(Self {
             folder,
@@ -305,11 +308,17 @@ impl Kept {
             files,
             bytes,
             is_a_lineup,
-            at: at.into(),
+            at: written.into(),
+            written,
             whole: false,
             job: None,
             baselines: Vec::new(),
         })
+    }
+
+    /// What says which of two is the older one.
+    fn age(&self) -> (DateTime<Utc>, SystemTime) {
+        (self.at, self.written)
     }
 
     /// Reads its results. `false` when one of the files is no evaluation's
@@ -374,6 +383,8 @@ impl Kept {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     /// An evaluation of `job` in `folder`, begun at `hour`, with a record of
@@ -435,6 +446,26 @@ mod tests {
         assert_eq!(make(&own, 0), vec![newer]);
         assert!(own.join(RESULTS_FILE).exists());
         assert!(own.join(RECORDS_DIR).join("0001-refund-t1.json").exists());
+    }
+
+    #[test]
+    fn of_those_begun_in_one_second_the_one_written_first_goes_first() {
+        let (_dir, root) = a_root();
+        // In an order that no listing of a folder has.
+        let names = ["c", "a", "d", "b", "e"];
+        let begun = SystemTime::now() - Duration::from_secs(60);
+        let folders = names.map(|name| evaluation(&root.join(name), "triage", 1, 10_000));
+        for (after, folder) in (0..).zip(&folders) {
+            let at = begun + Duration::from_millis(after);
+            for file in written_in(folder) {
+                let file = std::fs::File::options().write(true).open(file);
+                file.and_then(|file| file.set_modified(at)).expect("set");
+            }
+        }
+        let own = &folders[4];
+
+        assert_eq!(make(own, room_for(3)), folders[..2]);
+        assert_eq!(make(own, 0), folders[2..4]);
     }
 
     #[test]
