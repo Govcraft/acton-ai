@@ -11,6 +11,7 @@ use tokio::time::{timeout, Instant};
 
 use super::copies::{self, Copies, NotCopied, Snapshot};
 use super::place::Place;
+use super::room::{self, Working};
 use super::running::{self, EndEvaluation, EvaluationOver, RanToEnd, RunToEnd, Running};
 use super::setup::{notices, EvalNotice, EvalSetup, EvaluationError, EvaluationErrorKind};
 use super::trial::{input_of, Plan, RECORDS_DIR};
@@ -28,6 +29,9 @@ const PATIENCE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// How long the actor has to stop once nothing of it runs.
 const LONGEST_GOODBYE: Duration = Duration::from_secs(1);
+
+/// How many bytes a limit in MB counts for each.
+const MIB: u64 = 1024 * 1024;
 
 /// A job set up to run over a dataset. No model has been asked anything yet.
 ///
@@ -60,6 +64,12 @@ pub struct Evaluation {
     copies: Option<Copies>,
     /// What its job can do to files, for whoever shows it.
     about_files: Vec<EvalNotice>,
+    /// Keeps its folder from being tidied away while it works there. A
+    /// line-up holds one for all of its evaluations.
+    working: Option<Working>,
+    /// How many bytes the evaluations beside it may take with it, when there
+    /// is a limit.
+    limit: Option<u64>,
 }
 
 /// What an evaluation used, and what it left behind.
@@ -72,6 +82,10 @@ pub struct EvaluationUsage {
     /// The folder with [copies](EvalSetup::in_a_copy) of the files, when it
     /// could not be removed.
     pub copy_left: Option<PathBuf>,
+    /// The folders of the older evaluations and line-ups that made room for
+    /// this one, when there is a [limit](EvalSetup::with_limit_mb). A folder
+    /// is still there when something else was in it.
+    pub removed: Vec<PathBuf>,
 }
 
 impl fmt::Debug for Evaluation {
@@ -129,6 +143,17 @@ impl Evaluation {
     ) -> Result<Self, EvaluationError> {
         // Before anything is made for it.
         setup.check()?;
+        let working = Working::at(setup.out.clone()).await;
+        let mut evaluation = Self::in_place_or_copies(job, setup, beside).await?;
+        evaluation.working = working;
+        Ok(evaluation)
+    }
+
+    async fn in_place_or_copies(
+        job: JobSetup,
+        setup: EvalSetup,
+        beside: Option<&ActonAI>,
+    ) -> Result<Self, EvaluationError> {
         if !setup.in_a_copy {
             let changes = job.may_change_files().await?;
             let mut evaluation = on_heap(|| Self::starting(job, setup, beside, None)).await?;
@@ -251,6 +276,8 @@ impl Evaluation {
             actor,
             copies: None,
             about_files: Vec::new(),
+            working: None,
+            limit: bytes(setup.limit_mb),
         })
     }
 
@@ -322,10 +349,12 @@ impl Evaluation {
     }
 
     /// Stops the trials that run, waits for whoever listens to be told,
-    /// stops the job and removes the copies of the files, when there are any.
+    /// stops the job, removes the copies of the files, when there are any, and
+    /// makes room for the next one, when there is a
+    /// [limit](EvalSetup::with_limit_mb).
     ///
     /// It takes about `limit` at the most, and then the time it takes to
-    /// remove the copies. [`FinalUsage::settled`] says whether everything was
+    /// remove files. [`FinalUsage::settled`] says whether everything was
     /// over by then.
     pub async fn shutdown(self, limit: Duration) -> EvaluationUsage {
         let until = Instant::now() + limit;
@@ -345,6 +374,31 @@ impl Evaluation {
             Some(copies) => copies.remove().await,
             None => None,
         };
-        EvaluationUsage { usage, copy_left }
+        // Nothing writes there any more.
+        drop(self.working);
+        let folder = self.plan.place.as_ref().map(Place::folder);
+        EvaluationUsage {
+            usage,
+            copy_left,
+            removed: make_room(folder, self.limit).await,
+        }
     }
+}
+
+/// `limit_mb` MB in bytes. `None` for 0, which is no limit.
+pub(super) fn bytes(limit_mb: u64) -> Option<u64> {
+    Some(limit_mb.saturating_mul(MIB)).filter(|limit| *limit > 0)
+}
+
+/// Removes the oldest evaluations beside the one in `folder` until all of
+/// them fit in `limit` bytes. Returns the folders they were in.
+pub(super) async fn make_room(folder: Option<PathBuf>, limit: Option<u64>) -> Vec<PathBuf> {
+    let Some((folder, limit)) = folder.zip(limit) else {
+        return Vec::new();
+    };
+    let making = tokio::task::spawn_blocking(move || room::make(&folder, limit));
+    making.await.unwrap_or_else(|error| {
+        tracing::warn!(%error, "no room was made for the next evaluation");
+        Vec::new()
+    })
 }

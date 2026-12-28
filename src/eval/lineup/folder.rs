@@ -21,7 +21,7 @@ use crate::eval::place::{Kept, REPLACED, RESULTS_FILE, UNFINISHED};
 use crate::eval::written::{clear, folders_in, written_in, Moved};
 use crate::record::writer::write_whole;
 
-pub(super) const LINEUP_FILE: &str = "lineup.json";
+pub(in crate::eval) const LINEUP_FILE: &str = "lineup.json";
 
 /// The names in a line-up's folder that no model's folder can have.
 pub(super) const TAKEN: [&str; 2] = [LINEUP_FILE, UNFINISHED];

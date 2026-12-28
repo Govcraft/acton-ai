@@ -30,6 +30,7 @@ pub use actor::{
     CandidateOver, CandidateSoFar, CandidateStarted, CandidateState, LineupOver, LineupSoFar,
     LineupStarted, ReadLineup, StartLineup, StopLineup,
 };
+pub(super) use folder::LINEUP_FILE;
 pub use lanes::WhyInTurn;
 pub use prepared::{CandidateFacts, Lineup, LineupUsage};
 pub use setup::{Candidate, LineupNotice, LineupSetup};

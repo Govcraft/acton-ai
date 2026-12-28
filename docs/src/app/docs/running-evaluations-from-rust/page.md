@@ -54,6 +54,9 @@ The program has to call `run_if_sandbox_child()` first in `main`, as for any job
 | `bar(…)` | The lowest pass rate, and how far it may fall from the baseline |
 | `out("eval/main")` | Writes `results.json` and one record per trial into this folder |
 | `in_a_copy()` | Gives each trial of a job that can change files a fresh copy of its git repository. See below |
+| `with_limit_mb(500)` | Keeps the folder that holds `out` within 500 MB. Off unless you set it. See below |
+
+`with_limit_mb` is for a program that gives each evaluation a new folder inside one folder for all of them. When they take more than the limit together, `shutdown` deletes the oldest evaluations and line-ups there, and `removed` names their folders. Results with only a part of their trials go first. The newest complete results of each job, and those they were compared with, go last. The evaluation that just ended stays whatever its size, and so does one that still runs, in this program or another. A line-up goes as a whole or not at all. Files that no evaluation wrote stay.
 
 With `in_a_copy()` all trials start from the files as they were when the evaluation was prepared, and none sees what another did. They share only the files that hold git's history, which git never changes once they are written, and nothing with the original. Each has a runtime and MCP servers of its own, on one set of books and under one `requests_per_minute`. The copy goes once its answer was judged. `shutdown` removes everything, and `copy_left` names the folder if it could not. Outside a git repository a job that can change files is refused.
 

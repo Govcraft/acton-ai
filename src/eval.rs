@@ -59,6 +59,7 @@ mod grader;
 mod lineup;
 mod place;
 mod results;
+mod room;
 mod running;
 mod setup;
 mod stats;

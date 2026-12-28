@@ -508,6 +508,37 @@ async fn results_that_a_killed_program_left_are_named() {
 }
 
 #[tokio::test]
+async fn a_lineup_makes_room_once_and_keeps_all_its_models() {
+    let server = MockServer::start_looping(vec![Round::text("yes")]).await;
+    let place = Place::new(&[&server, &server], "");
+    let kept = place.home.path().join("kept");
+    let run = |name: &'static str, limit| {
+        let eval = place.eval(1).out(kept.join(name)).with_limit_mb(limit);
+        let setup = setup(eval, &["a", "b"]);
+        let job = place.job();
+        async move {
+            let lineup = Lineup::prepare(job, setup).await.expect("it is ready");
+            lineup.run().await.expect("it runs");
+            lineup.shutdown(LIMIT).await.removed
+        }
+    };
+    assert_eq!(run("old", 0).await, Vec::<PathBuf>::new());
+    let of_a = kept.join("old/a/records/0001-case-0-t1.json");
+    let mut record = std::fs::read(&of_a).expect("a record");
+    record.resize(record.len() + 1024 * 1024, b' ');
+    std::fs::write(&of_a, record).expect("written");
+
+    let removed = run("new", 1).await;
+
+    let kept = kept.canonicalize().expect("a path");
+    assert_eq!(removed, vec![kept.join("old")], "its models remove nothing");
+    assert!(!kept.join("old").exists());
+    for file in ["lineup.json", "a/results.json", "b/results.json"] {
+        assert!(kept.join("new").join(file).exists(), "{file}");
+    }
+}
+
+#[tokio::test]
 async fn a_stop_right_behind_a_start_is_not_lost() {
     let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
     let server = MockServer::start_looping(vec![Round::text("yes")]).await;
