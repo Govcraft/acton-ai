@@ -21,7 +21,7 @@ use crate::clock::TimeSource;
 use crate::memory::error::PersistenceError;
 use crate::memory::fact_file::{self, FactStoreConfig};
 use crate::memory::facts::{
-    self, Fact, FactAuthor, FactChange, FactError, FactEvent, NewFact, SavedFact,
+    self, Fact, FactAuthor, FactChange, FactError, FactEvent, FactExport, NewFact, SavedFact,
 };
 use crate::memory::store::{reply_now, MemoryStore, ReplyFuture};
 use crate::secrets::{SecretSource, Secrets};
@@ -251,6 +251,25 @@ impl Request for ListFactEvents {
     type Response = FactEventList;
 }
 
+/// Request for everything kept about a project's facts: the facts and their
+/// history, both as they stood at one moment.
+#[acton_message]
+pub struct ExportFacts {
+    /// The project.
+    pub project: String,
+}
+
+/// Reply to [`ExportFacts`].
+#[acton_message]
+pub struct FactsExported {
+    /// What is kept, or why it could not be read.
+    pub result: Result<FactExport, FactError>,
+}
+
+impl Request for ExportFacts {
+    type Response = FactsExported;
+}
+
 /// How far in the history of the facts somebody has read. Comes from a
 /// [`ChangesFound`] and goes back in the next [`ChangesSince`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -452,6 +471,19 @@ fn configure_fact_handlers(builder: &mut ManagedActor<Idle, FactStore>) {
         )
     });
 
+    // It reads in a transaction, so it needs the store's one connection to
+    // itself, as a change does.
+    builder.mutate_on::<ExportFacts>(|actor, envelope| {
+        let project = envelope.message().project.clone();
+        fact_operation(
+            &actor.model,
+            envelope.reply_envelope(),
+            "export_facts",
+            |result| FactsExported { result },
+            move |conn| Box::pin(async move { Ok(facts::export_facts(&conn, &project).await?) }),
+        )
+    });
+
     builder.act_on::<ListFacts>(|actor, envelope| {
         let project = envelope.message().project.clone();
         fact_operation(
@@ -526,6 +558,10 @@ pub(super) fn refuse_fact_messages(builder: &mut ManagedActor<Idle, MemoryStore>
     builder.act_on::<EraseFactHistory>(|_, envelope| {
         let result = Err(FactError::WrongStore);
         reply_now(envelope.reply_envelope(), FactHistoryErased { result })
+    });
+    builder.act_on::<ExportFacts>(|_, envelope| {
+        let result = Err(FactError::WrongStore);
+        reply_now(envelope.reply_envelope(), FactsExported { result })
     });
     builder.act_on::<ListFacts>(|_, envelope| {
         let result = Err(FactError::WrongStore);

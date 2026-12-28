@@ -150,10 +150,10 @@ pub use store::{
 pub use claims::{claims_a_change_it_did_not_make, says_memory_changed, MEMORY_UNCHANGED_NOTE};
 pub use fact_file::FactStoreConfig;
 pub use fact_store::{
-    ChangesFound, ChangesSince, EraseFactHistory, ErasedHistory, FactChanges, FactEventList,
-    FactForgotten, FactHistoryErased, FactList, FactPosition, FactProjectList, FactSaved,
-    FactStore, FactUpdated, ForgetFact, ListFactEvents, ListFactProjects, ListFacts, SaveFact,
-    UpdateFact,
+    ChangesFound, ChangesSince, EraseFactHistory, ErasedHistory, ExportFacts, FactChanges,
+    FactEventList, FactForgotten, FactHistoryErased, FactList, FactPosition, FactProjectList,
+    FactSaved, FactStore, FactUpdated, FactsExported, ForgetFact, ListFactEvents, ListFactProjects,
+    ListFacts, SaveFact, UpdateFact,
 };
 pub use fact_tools::{
     changed_nothing, MemoryTools, MEMORY_FORGET_TOOL, MEMORY_SAVE_TOOL, MEMORY_SEARCH_TOOL,
@@ -161,8 +161,8 @@ pub use fact_tools::{
 };
 pub use fact_watch::{FactWatch, ProjectMemoryChanged};
 pub use facts::{
-    Fact, FactAction, FactAuthor, FactChange, FactError, FactEvent, FactOrigin, FactSource,
-    NewFact, PromptFacts, SavedFact,
+    Fact, FactAction, FactAuthor, FactChange, FactError, FactEvent, FactExport, FactOrigin,
+    FactSource, NewFact, PromptFacts, SavedFact,
 };
 pub(crate) use project_memory::MEMORY_REPLY;
 pub use project_memory::{

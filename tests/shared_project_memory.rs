@@ -2,8 +2,9 @@
 //! and the command line keep it.
 
 use acton_ai::memory::{
-    persistence::connect, FactAuthor, FactChange, FactError, FactStore, FactStoreConfig,
-    ListFactEvents, ListFacts, NewFact, PersistenceConfig, SaveFact, UpdateFact,
+    persistence::connect, ExportFacts, FactAction, FactAuthor, FactChange, FactError, FactExport,
+    FactStore, FactStoreConfig, ForgetFact, ListFactEvents, ListFacts, NewFact, PersistenceConfig,
+    SaveFact, UpdateFact,
 };
 use acton_ai::prelude::*;
 use acton_ai::secrets::{SecretSource, Secrets};
@@ -206,5 +207,66 @@ async fn what_the_store_was_told_is_secret_is_in_no_text_and_no_tag() {
     assert_eq!(events.len(), 2);
     assert_eq!(events[1].content.as_deref(), Some("[redacted] is for CI"));
     assert!(!format!("{events:?}").contains(KEY));
+    runtime.shutdown_all().await.expect("it stops");
+}
+
+/// One answer holds the facts and their history, and its file reads back as
+/// what was written.
+#[tokio::test]
+async fn what_is_exported_reads_back_whole() {
+    let mut runtime = ActonApp::launch_async().await;
+    let place = FactStoreConfig::in_memory();
+    let store = FactStore::start(&mut runtime, &place, SecretSource::default())
+        .await
+        .expect("the store opens");
+    let author = FactAuthor::person().in_app("app");
+    let mut ids = Vec::new();
+    for (project, content) in [
+        (PROJECT, "Kept"),
+        (PROJECT, "Gone"),
+        ("/work/other", "Elsewhere"),
+    ] {
+        let saved = store.ask(SaveFact {
+            fact: NewFact {
+                project: project.to_string(),
+                content: content.to_string(),
+                tags: vec!["one".to_string()],
+                author: author.clone(),
+            },
+            refuse_nearly_the_same: false,
+        });
+        let saved = saved.await.expect("an answer").result.expect("it is saved");
+        ids.push(saved.fact.id);
+    }
+    let forgotten = store.ask(ForgetFact {
+        project: PROJECT.to_string(),
+        reference: ids[1].to_string(),
+        expected_revision: None,
+        author,
+    });
+    let forgotten = forgotten.await.expect("an answer").result;
+    forgotten.expect("it is forgotten");
+
+    let export = store.ask(ExportFacts {
+        project: PROJECT.to_string(),
+    });
+    let export = export.await.expect("an answer").result.expect("the facts");
+
+    assert_eq!(export.project, PROJECT);
+    let facts: Vec<_> = export.facts.iter().map(|fact| &fact.id).collect();
+    assert_eq!(facts, [&ids[0]]);
+    let history = export.history.iter().map(|line| (&line.fact, line.action));
+    assert_eq!(
+        history.collect::<Vec<_>>(),
+        [
+            (&ids[0], FactAction::Saved),
+            (&ids[1], FactAction::Saved),
+            (&ids[1], FactAction::Forgotten),
+        ]
+    );
+    let file = export.to_json().expect("it is JSON");
+    assert!(file.ends_with("}\n"), "{file}");
+    let read: FactExport = serde_json::from_str(&file).expect("it reads back");
+    assert_eq!(read, export);
     runtime.shutdown_all().await.expect("it stops");
 }
