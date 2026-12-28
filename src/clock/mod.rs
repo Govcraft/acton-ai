@@ -84,6 +84,7 @@ mod actor;
 mod error;
 mod journal;
 mod time;
+mod waits;
 
 pub(crate) use actor::TickListener;
 pub use actor::{
@@ -94,3 +95,4 @@ pub use journal::{
     read_journal, JournalEntry, JournalEvent, JournalWriter, TickOrigin, JOURNAL_MODE,
 };
 pub use time::{EventTime, TimeSource};
+pub(crate) use waits::WaitClock;

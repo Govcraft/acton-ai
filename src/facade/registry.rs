@@ -23,7 +23,7 @@ use super::listing::{
 use super::roster::{Roster, Running};
 use super::{limits, setting_refused, CheckedEffort, WindowSeed};
 use crate::accounting::actor::{CountModel, ModelCounted};
-use crate::clock::TimeSource;
+use crate::clock::{TimeSource, WaitClock};
 use crate::config::keeper::{ModelSettings, ModelSettingsAre, ModelTaken};
 use crate::config::redact::Unprinted;
 use crate::config::{model_name, Caller, ModelFileConfig};
@@ -137,6 +137,8 @@ pub(crate) struct Founding {
     pub(crate) accountant: Option<ActorHandle>,
     /// Dates the lists of models.
     pub(crate) time: TimeSource,
+    /// What a provider measures its limits and its breaker by.
+    pub(crate) wait_clock: WaitClock,
 }
 
 /// A model on its way in.
@@ -188,6 +190,7 @@ pub(crate) struct ProviderRegistry {
     /// What the services said they have.
     lists: Lists,
     time: TimeSource,
+    wait_clock: WaitClock,
 }
 
 /// Asks for the rate limits of a runtime, for one that works beside it. The
@@ -263,6 +266,7 @@ impl ProviderRegistry {
             coming: BTreeMap::new(),
             lists: Lists::default(),
             time: founding.time,
+            wait_clock: founding.wait_clock,
         };
 
         builder.mutate_on::<AddModel>(|actor, ctx| {
@@ -634,7 +638,9 @@ fn start(actor: &mut ManagedActor<Started, ProviderRegistry>, name: String) -> D
     };
     // What a person can do about a failure is said of the entry: the key
     // and the sign-in are kept there.
-    let init = InitLLMProvider::new(name.clone(), config.clone()).with_service(&entry);
+    let init = InitLLMProvider::new(name.clone(), config.clone())
+        .with_service(&entry)
+        .with_clock(actor.model.wait_clock.clone());
     #[cfg(any(feature = "tls-ring", feature = "fips"))]
     let init = match (&actor.model.chatgpt, config.provider_type.is_chatgpt_plan()) {
         (Some(service), true) => match service.client(&config) {

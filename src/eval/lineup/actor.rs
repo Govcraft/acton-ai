@@ -21,8 +21,8 @@ use super::folder::Folder;
 use super::{LineupEntry, LineupError, LineupErrorKind, LineupResults};
 use crate::eval::place::Kept;
 use crate::eval::running::{
-    nothing_ran, EvaluationEnding, EvaluationOver, EvaluationStarted, Listener, StartEvaluation,
-    StopEvaluation, TrialFinished, TrialStarted,
+    nothing_ran, EvaluationEnding, EvaluationOver, EvaluationStarted, EvaluationWaits, Listener,
+    StartEvaluation, StopEvaluation, TrialFinished, TrialPutBack, TrialStarted,
 };
 use crate::eval::trial::Plan;
 use crate::job::Out;
@@ -33,7 +33,8 @@ use crate::types::{EvalId, LineupId};
 /// The answer is [`LineupStarted`], at once. When it was taken, the actor
 /// named here hears [`CandidateStarted`] and [`CandidateOver`] for each
 /// candidate that begins, and between the two what an evaluation says of its
-/// trials: [`TrialStarted`] and [`TrialFinished`], which name the evaluation.
+/// trials and of its provider: [`TrialStarted`], [`TrialPutBack`],
+/// [`TrialFinished`] and [`EvaluationWaits`], which name the evaluation.
 /// Several candidates can be out at once. After the last of them comes one
 /// [`LineupOver`], however the line-up ended.
 ///
@@ -122,6 +123,9 @@ pub enum CandidateState {
         done: usize,
         /// Those that run now.
         trials: Vec<TrialStarted>,
+        /// What it waits for, as it was told when the wait began. `None`
+        /// while it doesn't wait.
+        waits: Option<EvaluationWaits>,
     },
     /// It is over, and this is how it ended.
     Over(Box<EvaluationOver>),
@@ -262,6 +266,7 @@ enum Place {
     Runs {
         done: usize,
         trials: BTreeMap<(String, usize), TrialStarted>,
+        waits: Option<EvaluationWaits>,
         /// Cancelled once it is over, for the task that watches it.
         over: CancellationToken,
     },
@@ -351,10 +356,26 @@ pub(super) fn configure(actor: &mut ManagedActor<Idle, Running>, table: &Arc<Tab
     actor.mutate_on::<TrialStarted>(|actor, ctx| {
         let started = ctx.message().clone();
         let place = actor.model.place_of(&started.id);
-        if let Some(Place::Runs { trials, .. }) = place {
+        if let Some(Place::Runs { trials, waits, .. }) = place {
             trials.insert((started.case.clone(), started.trial), started.clone());
+            // None begins while it waits.
+            *waits = None;
         }
         actor.model.tells(started)
+    });
+    actor.mutate_on::<TrialPutBack>(|actor, ctx| {
+        let put_back = ctx.message().clone();
+        if let Some(Place::Runs { trials, .. }) = actor.model.place_of(&put_back.id) {
+            trials.remove(&(put_back.case.clone(), put_back.trial));
+        }
+        actor.model.tells(put_back)
+    });
+    actor.mutate_on::<EvaluationWaits>(|actor, ctx| {
+        let told = ctx.message().clone();
+        if let Some(Place::Runs { waits, .. }) = actor.model.place_of(&told.id) {
+            *waits = Some(told.clone());
+        }
+        actor.model.tells(told)
     });
     actor.mutate_on::<TrialFinished>(|actor, ctx| {
         let finished = ctx.message().clone();
@@ -476,9 +497,15 @@ impl Running {
             of: seat.plan.planned(),
             state: match place {
                 Place::Waits => CandidateState::Waiting,
-                Place::Runs { done, trials, .. } => CandidateState::Running {
+                Place::Runs {
+                    done,
+                    trials,
+                    waits,
+                    ..
+                } => CandidateState::Running {
                     done: *done,
                     trials: trials.values().cloned().collect(),
+                    waits: waits.clone(),
                 },
                 Place::Over(over) => CandidateState::Over(over.clone()),
             },
@@ -559,6 +586,7 @@ fn let_next_begin(actor: &mut Actor, lane: usize) -> Option<Begins> {
     actor.model.places[candidate] = Place::Runs {
         done: 0,
         trials: BTreeMap::new(),
+        waits: None,
         over: over.clone(),
     };
     let (me, evaluation) = (actor.handle().clone(), seat.evaluation.clone());

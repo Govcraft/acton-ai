@@ -11,7 +11,8 @@ use crate::accounting::{BudgetEvent, BudgetScope};
 use crate::cli::error::CliError;
 use crate::cli::output::OutputWriter;
 use crate::eval::{
-    Evaluation, EvaluationOver, EvaluationStarted, StartEvaluation, StopEvaluation, TrialFinished,
+    Evaluation, EvaluationOver, EvaluationStarted, EvaluationWaits, StartEvaluation,
+    StopEvaluation, TrialFinished,
 };
 
 /// Prints a line as each trial comes in, and hands on the end.
@@ -40,6 +41,11 @@ pub(super) async fn until_over(
     progress.mutate_on_sync::<TrialFinished>(|actor, ctx| {
         if let Some(lines) = &actor.model.lines {
             let _ = lines.status(&line(ctx.message()));
+        }
+    });
+    progress.act_on_sync::<EvaluationWaits>(|actor, ctx| {
+        if let Some(lines) = &actor.model.lines {
+            let _ = lines.status(&waits(ctx.message()));
         }
     });
     progress.act_on_sync::<BudgetEvent>(|actor, ctx| {
@@ -84,6 +90,7 @@ pub(super) fn end_the_line() {
 pub(super) fn line(finished: &TrialFinished) -> String {
     let result = &finished.result;
     let verdict = match (&result.error, result.passed) {
+        (Some(_), _) if result.not_sent => "not sent".to_string(),
         (Some(error), _) => format!("error ({})", error.kind),
         (None, true) => "pass".to_string(),
         (None, false) => "fail".to_string(),
@@ -95,6 +102,18 @@ pub(super) fn line(finished: &TrialFinished) -> String {
         finished.case,
         result.trial,
         seconds(result.duration_ms)
+    )
+}
+
+/// That the evaluation waits for its provider:
+/// `'gemma' failed several times in a row, trying again in 30s (1 of 3)`.
+pub(super) fn waits(told: &EvaluationWaits) -> String {
+    // The breaker's time is a fraction short of the whole seconds it was
+    // set to.
+    let seconds = told.time.as_millis().div_ceil(1000).max(1);
+    format!(
+        "'{}' failed several times in a row, trying again in {seconds}s ({} of {})",
+        told.provider, told.wait, told.of
     )
 }
 

@@ -263,6 +263,7 @@ impl Evaluation {
             dataset: setup.dataset.info,
             trials: setup.trials,
             at_once: if alone { 1 } else { setup.at_once },
+            waits: setup.waits,
             place,
             grader: setup.grader,
             baseline: setup.baseline,

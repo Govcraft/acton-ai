@@ -19,7 +19,7 @@ fn failed_step() -> HostError {
 
 fn rejected(why: Unserved) -> HostError {
     match why {
-        Unserved::Unavailable { reason, remedy } => ActonAIError::provider_error(reason)
+        Unserved::Unavailable { reason, remedy, .. } => ActonAIError::provider_error(reason)
             .with_remedy(remedy)
             .into(),
         Unserved::Rejected(error) => error.into(),

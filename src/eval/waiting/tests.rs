@@ -1,0 +1,502 @@
+//! An evaluation whose provider goes down for a while.
+//!
+//! Under test here: that trials the provider refused, because it had failed
+//! too often in a row, are made once it answers again, that the evaluation
+//! gives up after a few waits and says what it never sent, and that nothing
+//! has to wait for a stop.
+//!
+//! The clock is the test's: half a minute passes when the test says so, for
+//! the provider and for the evaluation alike.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+use super::{Outage, Stage};
+use crate::again::bench::Trial;
+use crate::eval::{
+    Candidate, CandidateState, DatasetFile, EvalSetup, Evaluation, EvaluationEnding,
+    EvaluationOver, EvaluationSoFar, EvaluationWaits, Lineup, LineupSetup, ReadEvaluation,
+    ReadLineup, StartEvaluation, StopEvaluation, TrialFinished, TrialPutBack, TrialStarted,
+};
+use crate::job::JobSetup;
+use crate::prelude::*;
+
+/// How long a test waits for what is to come at once.
+const LIMIT: Duration = Duration::from_secs(20);
+
+/// How long the provider is left alone after two failures in a row, as the
+/// configuration here says.
+const COOLDOWN: Duration = Duration::from_secs(30);
+
+/// When the model does not answer: by the number of the request, counted
+/// from 1, and by the time since the test began.
+type Down = fn(usize, Duration) -> bool;
+
+/// A model that is down for some of its requests, and else says "yes".
+#[derive(Debug)]
+struct NowAndThen {
+    down: Down,
+    began: Instant,
+    asked: Mutex<usize>,
+    /// What the provider and the evaluation measure their waits by.
+    clock: ManualClock,
+}
+
+#[async_trait]
+impl LLMClient for NowAndThen {
+    async fn send_request(&self, _: ClientRequest<'_>) -> Result<LLMClientResponse, LLMError> {
+        let number = {
+            let mut asked = self.asked.lock().expect("nobody panicked");
+            *asked += 1;
+            *asked
+        };
+        if (self.down)(number, self.clock.now().duration_since(self.began)) {
+            return Err(LLMError::connection_failed("nobody is there"));
+        }
+        let usage = Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            ..Usage::default()
+        };
+        Ok(LLMClientResponse::new("yes", StopReason::EndTurn).with_usage(usage))
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "now-and-then"
+    }
+}
+
+/// A case for each letter of `cases`.
+fn dataset(home: &Path, cases: &str) -> DatasetFile {
+    let lines: Vec<String> = cases
+        .chars()
+        .map(|id| json!({"id": id, "input": "Is it?", "expect": {"contains": "yes"}}).to_string())
+        .collect();
+    let file = home.join("cases.jsonl");
+    std::fs::write(&file, lines.join("\n")).expect("the dataset is written");
+    DatasetFile::read(&file).expect("the dataset reads")
+}
+
+/// An evaluation of a case for each letter of `cases`.
+async fn evaluation(
+    home: &Path,
+    cases: &str,
+    down: Down,
+    with: impl FnOnce(EvalSetup) -> EvalSetup,
+) -> (Evaluation, Arc<NowAndThen>) {
+    let clock = ManualClock::new();
+    let model = Arc::new(NowAndThen {
+        down,
+        began: clock.now(),
+        asked: Mutex::new(0),
+        clock,
+    });
+    let config = crate::config::from_str(
+        "[providers.main]\ntype = \"openai-compatible\"\nmodel = \"m\"\n\
+         base_url = \"http://localhost:9\"\n\
+         [providers.main.circuit_breaker]\nfailure_threshold = 2\ncooldown_secs = 30\n\
+         [sandbox]\nenabled = false\n\
+         [jobs.ask]\nsystem_prompt = \"Answer.\"\n",
+    )
+    .expect("the configuration reads");
+    let client = Arc::clone(&model);
+    let job = JobSetup::new(config, "ask", home).building(move |builder| {
+        // The client alone: the settings are those of the configuration.
+        let main = ProviderConfig::custom("m");
+        builder.wait_clock(&client.clock).provider_client(
+            "main",
+            main,
+            Arc::clone(&client) as Arc<dyn LLMClient>,
+        )
+    });
+    let dataset = dataset(home, cases);
+    let evaluation = Evaluation::prepare(job, with(EvalSetup::new(dataset)))
+        .await
+        .expect("the evaluation is ready");
+    (evaluation, model)
+}
+
+/// What a front end hears.
+#[derive(Debug)]
+enum Heard {
+    Started(TrialStarted),
+    PutBack(TrialPutBack),
+    Waits(EvaluationWaits),
+    Finished(TrialFinished),
+    Over(Box<EvaluationOver>),
+}
+
+#[acton_actor]
+struct FrontEnd {
+    heard: Option<mpsc::UnboundedSender<Heard>>,
+}
+
+impl FrontEnd {
+    fn hears(&self, heard: Heard) {
+        if let Some(to) = &self.heard {
+            let _ = to.send(heard);
+        }
+    }
+}
+
+/// Starts `evaluation` for an actor of the program's.
+async fn begin(evaluation: &Evaluation) -> (mpsc::UnboundedReceiver<Heard>, ActorHost) {
+    let (host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let (heard, hears) = mpsc::unbounded_channel();
+    let mut actor = runtime.new_actor::<FrontEnd>();
+    actor.model.heard = Some(heard);
+    actor
+        .act_on_sync::<TrialStarted>(|actor, ctx| {
+            actor.model.hears(Heard::Started(ctx.message().clone()));
+        })
+        .act_on_sync::<TrialPutBack>(|actor, ctx| {
+            actor.model.hears(Heard::PutBack(ctx.message().clone()));
+        })
+        .act_on_sync::<EvaluationWaits>(|actor, ctx| {
+            actor.model.hears(Heard::Waits(ctx.message().clone()));
+        })
+        .act_on_sync::<TrialFinished>(|actor, ctx| {
+            actor.model.hears(Heard::Finished(ctx.message().clone()));
+        })
+        .act_on_sync::<EvaluationOver>(|actor, ctx| {
+            let over = Box::new(ctx.message().clone());
+            actor.model.hears(Heard::Over(over));
+        });
+    let front_end = actor.start().await;
+    let started = evaluation
+        .handle()
+        .ask(StartEvaluation::new(&front_end))
+        .await
+        .expect("it answers");
+    started.result.expect("it starts");
+    (hears, host)
+}
+
+/// All that is said until the end, in short, and the end. Each wait is over
+/// as soon as it is told.
+async fn until_over(
+    hears: &mut mpsc::UnboundedReceiver<Heard>,
+    evaluation: &Evaluation,
+    clock: &ManualClock,
+) -> (Vec<String>, Box<EvaluationOver>) {
+    let mut said = Vec::new();
+    loop {
+        said.push(match next(hears).await {
+            Heard::Started(it) => format!("{} begins", it.case),
+            Heard::PutBack(it) => format!("{} is put back", it.case),
+            Heard::Waits(it) => {
+                assert_eq!(it.provider, "main");
+                assert_eq!(it.time, COOLDOWN);
+                // Trials that went beside it come back too.
+                until_it_is(evaluation, |so_far| so_far.running.is_empty()).await;
+                clock.advance(it.time);
+                format!("waits {}/{}", it.wait, it.of)
+            }
+            Heard::Finished(it) => {
+                let how = match (it.result.passed, it.result.not_sent) {
+                    (true, _) => "passed",
+                    (_, true) => "not sent",
+                    _ => "failed",
+                };
+                format!("{} {how} {}/{}", it.case, it.done, it.of)
+            }
+            Heard::Over(over) => return (said, over),
+        });
+    }
+}
+
+/// The next thing it says.
+async fn next(hears: &mut mpsc::UnboundedReceiver<Heard>) -> Heard {
+    timeout(LIMIT, hears.recv())
+        .await
+        .expect("it goes on")
+        .expect("it is there")
+}
+
+async fn end(evaluation: Evaluation) {
+    let used = evaluation.shutdown(LIMIT).await;
+    assert!(used.usage.settled, "everything was over");
+    used.usage.stopped.expect("it stops");
+}
+
+#[tokio::test]
+async fn trials_that_were_refused_are_made_once_the_provider_answers() {
+    let home = tempfile::tempdir().expect("a folder");
+    // Two outages, with one answer between them.
+    let down = |request, _| matches!(request, 1 | 2 | 4 | 5);
+    let (evaluation, model) =
+        evaluation(home.path(), "abcdefg", down, |setup| setup.waits(1)).await;
+
+    let (said, over) = until_over(&mut begin(&evaluation).await.0, &evaluation, &model.clock).await;
+
+    assert_eq!(
+        said,
+        [
+            "a begins",
+            "a failed 1/7",
+            "b begins",
+            "b failed 2/7",
+            "c begins",
+            "c is put back",
+            "waits 1/1",
+            "c begins",
+            "c passed 3/7",
+            "d begins",
+            "d failed 4/7",
+            "e begins",
+            "e failed 5/7",
+            "f begins",
+            "f is put back",
+            // An answer in between, so the count began again.
+            "waits 1/1",
+            "f begins",
+            "f passed 6/7",
+            "g begins",
+            "g passed 7/7",
+        ]
+    );
+    assert_eq!(over.ending, EvaluationEnding::Finished);
+    let summary = &over.results.summary;
+    assert_eq!((summary.passed, summary.not_judged), (3, 4));
+    assert_eq!(summary.not_sent, 0);
+    assert!(over.cut_short.is_empty(), "{:?}", over.cut_short);
+    end(evaluation).await;
+}
+
+#[tokio::test]
+async fn it_gives_up_after_a_few_waits_and_says_what_was_never_sent() {
+    let home = tempfile::tempdir().expect("a folder");
+    let with = |setup: EvalSetup| setup.out(home.path().join("out"));
+    let (evaluation, model) = evaluation(home.path(), "abcdefgh", |_, _| true, with).await;
+
+    let (said, over) = until_over(&mut begin(&evaluation).await.0, &evaluation, &model.clock).await;
+
+    let waits: Vec<_> = said.iter().filter(|it| it.starts_with("waits")).collect();
+    assert_eq!(waits, ["waits 1/3", "waits 2/3", "waits 3/3"], "{said:?}");
+    // One trial is let out after each wait. Those were sent, and stay failed.
+    let tail = [
+        "f is put back",
+        "f not sent 6/8",
+        "g not sent 7/8",
+        "h not sent 8/8",
+    ];
+    assert_eq!(said[said.len() - tail.len()..], tail, "{said:?}");
+    assert_eq!(*model.asked.lock().expect("nobody panicked"), 5);
+
+    assert_eq!(over.ending, EvaluationEnding::Finished);
+    let results = &over.results;
+    assert_eq!(
+        (results.summary.not_judged, results.summary.not_sent),
+        (8, 3)
+    );
+    assert!(results.verdict.undecided);
+    for case in &results.cases[5..] {
+        let error = case.trials[0].error.as_ref().expect("a reason");
+        assert_eq!(error.kind, "provider");
+        assert_eq!(
+            error.message,
+            "not sent: the provider still did not answer after 3 waits"
+        );
+    }
+    let file = std::fs::read_to_string(over.file.as_ref().expect("a file")).expect("it reads");
+    assert_eq!(file.matches("\"not_sent\": true").count(), 3);
+    end(evaluation).await;
+}
+
+#[tokio::test]
+async fn trials_that_go_side_by_side_wait_together() {
+    let home = tempfile::tempdir().expect("a folder");
+    let with = |setup: EvalSetup| setup.at_once(3);
+    let (evaluation, model) =
+        evaluation(home.path(), "abcdefghi", |_, since| since < COOLDOWN, with).await;
+
+    let (said, over) = until_over(&mut begin(&evaluation).await.0, &evaluation, &model.clock).await;
+
+    let waits: Vec<_> = said.iter().filter(|it| it.starts_with("waits")).collect();
+    assert_eq!(waits, ["waits 1/3"], "{said:?}");
+    // One goes first, and the others only when it was answered. Those that
+    // failed before the provider was left alone stay failed.
+    let wait = said.iter().position(|it| it == "waits 1/3").expect("one");
+    let begins = |it: &&String| it.ends_with("begins");
+    let after = said[wait..].iter().position(|it| begins(&it)).expect("one");
+    let after = &said[wait + after..];
+    let begun = after.iter().take_while(|it| !it.contains("passed"));
+    assert_eq!(begun.filter(begins).count(), 1, "{said:?}");
+    assert!(!after.iter().any(|it| it.contains("failed")), "{said:?}");
+    let summary = &over.results.summary;
+    assert!(summary.not_judged >= 2, "{said:?}");
+    assert_eq!(summary.passed + summary.not_judged, 9, "{said:?}");
+    assert_eq!(summary.not_sent, 0);
+    end(evaluation).await;
+}
+
+#[tokio::test]
+async fn an_evaluation_that_is_not_to_wait_marks_what_was_refused() {
+    let home = tempfile::tempdir().expect("a folder");
+    let (evaluation, _) =
+        evaluation(home.path(), "abcd", |_, _| true, |setup| setup.waits(0)).await;
+
+    let over = evaluation.run().await.expect("it runs");
+
+    let marked: Vec<bool> = over
+        .results
+        .cases
+        .iter()
+        .map(|case| case.trials[0].not_sent)
+        .collect();
+    assert_eq!(marked, [false, false, true, true]);
+    end(evaluation).await;
+}
+
+/// Runs `evaluation` until it waits.
+async fn until_it_waits(evaluation: &Evaluation) -> (mpsc::UnboundedReceiver<Heard>, ActorHost) {
+    let (mut hears, host) = begin(evaluation).await;
+    while !matches!(next(&mut hears).await, Heard::Waits(_)) {}
+    (hears, host)
+}
+
+#[tokio::test]
+async fn a_stop_ends_a_wait_at_once() {
+    let home = tempfile::tempdir().expect("a folder");
+    let with = |setup: EvalSetup| setup.out(home.path().join("out"));
+    let (evaluation, model) = evaluation(home.path(), "abcd", |_, _| true, with).await;
+    let (mut hears, _host) = until_it_waits(&evaluation).await;
+    let so_far = evaluation
+        .handle()
+        .ask(ReadEvaluation)
+        .await
+        .expect("so far");
+    assert_eq!(so_far.waits.map(|told| told.wait), Some(1));
+    assert!(so_far.running.is_empty() && !so_far.over);
+
+    // The clock stands still, so the wait never ends by itself.
+    evaluation.handle().send(StopEvaluation).await;
+    let (said, over) = until_over(&mut hears, &evaluation, &model.clock).await;
+
+    assert!(said.is_empty(), "{said:?}");
+    assert_eq!(over.ending, EvaluationEnding::Stopped);
+    // It had begun a record, which is still there.
+    let cut_short: Vec<_> = over.cut_short.iter().map(|it| it.case.as_str()).collect();
+    assert_eq!(cut_short, ["c"]);
+    end(evaluation).await;
+}
+
+#[tokio::test]
+async fn a_wait_ends_with_the_front_end_and_with_the_evaluation() {
+    let home = tempfile::tempdir().expect("a folder");
+    let (one, _) = evaluation(home.path(), "abcd", |_, _| true, |setup| setup).await;
+    let _front_end = until_it_waits(&one).await;
+    end(one).await;
+
+    // Nobody waits for this one any more, and no trial is out to notice.
+    let (other, _) = evaluation(home.path(), "abcd", |_, _| true, |setup| setup).await;
+    tokio::select! {
+        _ = other.run() => panic!("it waits"),
+        () = until_it_is(&other, |so_far| so_far.waits.is_some()) => {}
+    }
+    until_it_is(&other, |so_far| so_far.over).await;
+    end(other).await;
+}
+
+/// Asks `evaluation` how far it is until `there` says that this is it.
+async fn until_it_is(evaluation: &Evaluation, there: fn(&EvaluationSoFar) -> bool) {
+    let asks = async {
+        while !there(
+            &evaluation
+                .handle()
+                .ask(ReadEvaluation)
+                .await
+                .expect("so far"),
+        ) {
+            tokio::task::yield_now().await;
+        }
+    };
+    timeout(LIMIT, asks).await.expect("it comes to that");
+}
+
+#[tokio::test]
+async fn in_a_line_up_the_models_of_another_provider_go_on_meanwhile() {
+    let home = tempfile::tempdir().expect("a folder");
+    let clock = ManualClock::new();
+    let model = |down: Down| -> Arc<dyn LLMClient> {
+        Arc::new(NowAndThen {
+            down,
+            began: clock.now(),
+            asked: Mutex::new(0),
+            clock: clock.clone(),
+        })
+    };
+    let (main, other) = (model(|_, since| since < COOLDOWN), model(|_, _| false));
+    let provider = |name| {
+        format!(
+            "[providers.{name}]\ntype = \"openai-compatible\"\nmodel = \"m\"\n\
+             base_url = \"https://{name}.invalid\"\n\
+             [providers.{name}.circuit_breaker]\nfailure_threshold = 2\ncooldown_secs = 30\n"
+        )
+    };
+    let toml = provider("main")
+        + &provider("other")
+        + "[sandbox]\nenabled = false\n[jobs.ask]\nsystem_prompt = \"Answer.\"\n";
+    let config = crate::config::from_str(&toml).expect("the configuration reads");
+    let by = clock.clone();
+    let job = JobSetup::new(config, "ask", home.path()).building(move |builder| {
+        builder
+            .wait_clock(&by)
+            .provider_client("main", ProviderConfig::custom("m"), Arc::clone(&main))
+            .provider_client("other", ProviderConfig::custom("m"), Arc::clone(&other))
+    });
+    let setup = LineupSetup::new(EvalSetup::new(dataset(home.path(), "abcd")))
+        .candidate(Candidate::new("down").provider("main"))
+        .candidate(Candidate::new("up").provider("other"));
+    let lineup = Lineup::prepare(job, setup).await.expect("it is ready");
+
+    let handle = lineup.handle().clone();
+    let the_other_is_done = async {
+        loop {
+            let so_far = handle.ask(ReadLineup).await.expect("so far");
+            if let [CandidateState::Running { waits: Some(_), .. }, CandidateState::Over(over)] =
+                [&so_far.candidates[0].state, &so_far.candidates[1].state]
+            {
+                break over.results.summary.passed;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    let both = async {
+        // The clock stands still until here, and so did the first.
+        let passed = timeout(LIMIT, the_other_is_done).await.expect("it ends");
+        assert_eq!(passed, 4);
+        clock.advance(COOLDOWN);
+    };
+    let (over, ()) = tokio::join!(lineup.run(), both);
+
+    let results = over.expect("it runs").results;
+    let passed: Vec<usize> = results
+        .finished
+        .iter()
+        .map(|it| it.summary.passed)
+        .collect();
+    assert_eq!(passed, [2, 4]);
+    let used = lineup.shutdown(LIMIT).await;
+    used.usage.stopped.expect("it stops");
+}
+
+#[test]
+fn a_trial_that_comes_back_late_begins_no_wait_of_its_own() {
+    let trial = |case| Trial { case, number: 1 };
+    let tries = Outage {
+        in_a_row: 1,
+        number: 1,
+        stage: Stage::Tries(trial(0)),
+    };
+    // It was refused while the provider was left alone. The one that is out
+    // says how it is now.
+    assert!(!tries.begins_with(trial(1)));
+    assert!(tries.begins_with(trial(0)));
+    assert!(Outage::default().begins_with(trial(1)));
+}

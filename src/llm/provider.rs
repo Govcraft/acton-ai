@@ -3,6 +3,7 @@
 //! The LLM Provider actor manages API calls to language models with
 //! rate limiting, retry logic, and streaming support.
 
+use crate::clock::WaitClock;
 use crate::facade::listing::{AskService, ServiceAnswered, Unanswered};
 use crate::llm::describe::{
     AskThinking, DescribeModel, HoldWindow, ModelDescription, TakeSampling, ThinkingLearned,
@@ -62,6 +63,8 @@ pub struct InitLLMProvider {
     /// Who counts its requests, when it shares its rate limit with other
     /// models. `None` lets it count its own.
     pacer: Option<ActorHandle>,
+    /// What it measures its limits and its breaker by.
+    clock: WaitClock,
 }
 
 impl InitLLMProvider {
@@ -76,6 +79,7 @@ impl InitLLMProvider {
             config,
             client: None,
             pacer: None,
+            clock: WaitClock::default(),
         }
     }
 
@@ -83,6 +87,12 @@ impl InitLLMProvider {
     /// before each request.
     pub(crate) fn with_pacer(mut self, pacer: ActorHandle) -> Self {
         self.pacer = Some(pacer);
+        self
+    }
+
+    /// Has it measure its limits and its breaker by this clock.
+    pub(crate) fn with_clock(mut self, clock: WaitClock) -> Self {
+        self.clock = clock;
         self
     }
 
@@ -308,12 +318,10 @@ impl RateLimiterState {
     }
 
     /// Records a request being made.
-    fn record_request(&mut self, estimated_tokens: u32) {
-        let now = Instant::now();
-
+    fn record_request(&mut self, estimated_tokens: u32, now: Instant) {
         // Reset window if expired
         if let Some(start) = self.window_start {
-            if start.elapsed() >= RATE_LIMIT_WINDOW {
+            if now.saturating_duration_since(start) >= RATE_LIMIT_WINDOW {
                 self.requests_in_window = 0;
                 self.tokens_in_window = 0;
                 self.window_start = Some(now);
@@ -327,17 +335,17 @@ impl RateLimiterState {
     }
 
     /// Records a rate limit reported by the provider API.
-    fn record_rate_limit(&mut self, retry_after: Duration) {
-        self.rate_limited_until = Some(Instant::now() + retry_after);
+    fn record_rate_limit(&mut self, retry_after: Duration, now: Instant) {
+        self.rate_limited_until = Some(now + retry_after);
     }
 
     /// Drops an explicit rate limit whose deadline has passed.
     ///
     /// Called before draining the queue so that a stale deadline does not keep
     /// re-arming the drain timer after the provider is free again.
-    fn clear_expired_rate_limit(&mut self) {
+    fn clear_expired_rate_limit(&mut self, now: Instant) {
         if let Some(until) = self.rate_limited_until {
-            if Instant::now() >= until {
+            if now >= until {
                 self.rate_limited_until = None;
             }
         }
@@ -407,6 +415,8 @@ pub struct LLMProvider {
     queue: VecDeque<PendingRequest>,
     /// Rate limiter state
     rate_limiter: RateLimiterState,
+    /// What the limits and the breaker are measured by.
+    clock: WaitClock,
     /// Who gives the permits to send, when the limit is shared.
     pacer: Option<ActorHandle>,
     /// The requests that wait for a permit. They are not in `queue`, which
@@ -632,6 +642,10 @@ fn refuse(
     // An open circuit or a full queue: the caller is told which.
     let told = failure_reason(error, &model);
     let remedy = remedy(error, &actor.model.service, &model);
+    let left_alone_for = match error.kind {
+        acton_llm::LLMErrorKind::CircuitOpen { remaining, .. } => Some(remaining),
+        _ => None,
+    };
     let rate_limit = error.retry_after().map(|retry_after| {
         (
             actor
@@ -671,6 +685,7 @@ fn refuse(
                 transient_error: None,
                 failure_reason: told,
                 remedy,
+                left_alone_for,
                 sign_in_required: false,
                 user_after_tools_refused: false,
                 request_refused: None,
@@ -689,6 +704,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         let name = envelope.message().name.clone();
         actor.model.service.clone_from(&envelope.message().service);
         actor.model.pacer.clone_from(&envelope.message().pacer);
+        actor.model.clock.clone_from(&envelope.message().clock);
         actor.model.rate_limiter.shared = actor.model.pacer.is_some();
 
         let supplied = envelope.message().client.clone();
@@ -778,7 +794,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                 return Reply::try_err(error);
             }
 
-            let now = Instant::now();
+            let now = actor.model.clock.now();
 
             // A tripped circuit refuses without touching the wire. This is
             // the whole point of the breaker: five failures in a row means
@@ -818,7 +834,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                     let sampling = merge_sampling(&config.sampling, request.sampling.as_ref());
                     let estimated = estimate_tokens(&request);
 
-                    actor.model.rate_limiter.record_request(estimated);
+                    actor.model.rate_limiter.record_request(estimated, now);
                     actor.model.metrics.requests_total += 1;
                     actor.model.metrics.tokens_estimated += u64::from(estimated);
 
@@ -851,7 +867,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                 actor.model.queue.push_back(PendingRequest {
                     request,
                     attempts: 0,
-                    queued_at: Instant::now(),
+                    queued_at: now,
                 });
 
                 tracing::debug!(
@@ -984,7 +1000,8 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         // The timer that delivered this message has fired; a later queue
         // insertion is free to arm a new one.
         actor.model.drain_timer = None;
-        actor.model.rate_limiter.clear_expired_rate_limit();
+        let now = actor.model.clock.now();
+        actor.model.rate_limiter.clear_expired_rate_limit(now);
 
         drain_queue(actor)
     });
@@ -1037,7 +1054,11 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         let attempts = msg.attempts;
 
         actor.model.metrics.rate_limits_hit += 1;
-        actor.model.rate_limiter.record_rate_limit(msg.retry_after);
+        let now = actor.model.clock.now();
+        actor
+            .model
+            .rate_limiter
+            .record_rate_limit(msg.retry_after, now);
 
         // The caller may have given up while the refusal was on its way here.
         let cancelled = actor
@@ -1046,7 +1067,6 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
             .get(&msg.dispatch)
             .is_some_and(|request| request.cancel.is_none());
 
-        let now = Instant::now();
         let mut asked: BoxFuture<'static, ()> = Reply::ready();
         let drop_reason = match actor.model.config.clone() {
             _ if cancelled => Some("cancelled"),
@@ -1122,6 +1142,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         let end = LLMStreamEnd {
             failure_reason: failure_reason(&limited, &model),
             remedy: remedy(&limited, &actor.model.service, &model),
+            left_alone_for: None,
             ..failed_round(request.correlation_id, model)
         };
         Reply::pending(async move {
@@ -1159,7 +1180,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         // One `now` for the transition and both phase readings. Three separate
         // clock reads would let a short cooldown expire *between* them, and
         // the edge would be computed against a state nobody was ever in.
-        let now = Instant::now();
+        let now = actor.model.clock.now();
         let before = actor.model.breaker;
         let after = next_state(before, &config, succeeded, now);
         actor.model.breaker = after;
@@ -1200,7 +1221,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
     // answer here also proves every outcome reported before the ask has
     // already been folded in.
     builder.act_on::<CheckHealth>(|actor, envelope| {
-        let health = ProviderHealth::from_state(actor.model.breaker, Instant::now());
+        let health = ProviderHealth::from_state(actor.model.breaker, actor.model.clock.now());
         let reply_to = envelope.reply_envelope();
         Reply::pending(async move {
             reply_to.send(health).await;
@@ -1428,12 +1449,13 @@ fn drain_queue(actor: &mut ManagedActor<Started, LLMProvider>) -> BoxFuture<'sta
     let Some(config) = actor.model.config.clone() else {
         return Reply::ready();
     };
+    let now = actor.model.clock.now();
     let mut asked = Vec::new();
 
     while actor
         .model
         .rate_limiter
-        .next_available_at(&config, Instant::now())
+        .next_available_at(&config, now)
         .is_none()
     {
         let Some(pending) = actor.model.queue.pop_front() else {
@@ -1448,7 +1470,7 @@ fn drain_queue(actor: &mut ManagedActor<Started, LLMProvider>) -> BoxFuture<'sta
 
         tracing::debug!(
             correlation_id = %pending.request.correlation_id,
-            waited_ms = pending.queued_at.elapsed().as_millis(),
+            waited_ms = now.saturating_duration_since(pending.queued_at).as_millis(),
             attempts = pending.attempts,
             "Dispatching queued request"
         );
@@ -1458,11 +1480,7 @@ fn drain_queue(actor: &mut ManagedActor<Started, LLMProvider>) -> BoxFuture<'sta
 
     // Still rate limited with work outstanding: come back when it clears.
     if !actor.model.queue.is_empty() {
-        if let Some(available_at) = actor
-            .model
-            .rate_limiter
-            .next_available_at(&config, Instant::now())
-        {
+        if let Some(available_at) = actor.model.rate_limiter.next_available_at(&config, now) {
             arm_drain_timer(actor, available_at);
         }
     }
@@ -1483,7 +1501,8 @@ fn send_now(
     let sampling = merge_sampling(&config.sampling, pending.request.sampling.as_ref());
     let estimated = estimate_tokens(&pending.request);
 
-    actor.model.rate_limiter.record_request(estimated);
+    let now = actor.model.clock.now();
+    actor.model.rate_limiter.record_request(estimated, now);
     actor.model.metrics.requests_total += 1;
     actor.model.metrics.tokens_estimated += u64::from(estimated);
 
@@ -1538,7 +1557,7 @@ fn heard(
     let Some(config) = actor.model.config.clone() else {
         return Reply::ready();
     };
-    let now = Instant::now();
+    let now = actor.model.clock.now();
     let limited = actor.model.rate_limiter.next_available_at(&config, now);
     let mut refused: BoxFuture<'static, ()> = Reply::ready();
     match (pending, limited) {
@@ -1604,7 +1623,8 @@ fn arm_drain_timer(actor: &mut ManagedActor<Started, LLMProvider>, at: Instant) 
     if actor.model.drain_timer.is_some() {
         return;
     }
-    actor.model.drain_timer = Some(actor.handle().send_at(ProcessQueue, at));
+    let me = actor.model.clock.times(actor.handle());
+    actor.model.drain_timer = Some(me.send_at(ProcessQueue, at));
 }
 
 /// Start independent HTTP work on the provider's task tracker.
@@ -2148,6 +2168,7 @@ fn failed_round(correlation_id: CorrelationId, model: String) -> LLMStreamEnd {
         transient_error: None,
         failure_reason: None,
         remedy: None,
+        left_alone_for: None,
         sign_in_required: false,
         user_after_tools_refused: false,
         request_refused: None,
@@ -3010,6 +3031,7 @@ async fn process_streaming_request(
                     transient_error,
                     failure_reason: told,
                     remedy,
+                    left_alone_for: None,
                     sign_in_required,
                     user_after_tools_refused,
                     request_refused,
@@ -3075,6 +3097,7 @@ async fn process_streaming_request(
                     .broadcast(LLMStreamEnd {
                         failure_reason: ctx.failure_reason(&e),
                         remedy: ctx.remedy(&e),
+                        left_alone_for: None,
                         sign_in_required: needs_sign_in(&e),
                         user_after_tools_refused: wants_roles_in_turn(&e),
                         request_refused: request_refusal(&e),
@@ -3171,6 +3194,7 @@ async fn process_non_streaming_request(
                     transient_error: told.clone(),
                     failure_reason: told,
                     remedy: None,
+                    left_alone_for: None,
                     sign_in_required: false,
                     user_after_tools_refused: false,
                     request_refused: None,
@@ -3207,6 +3231,7 @@ async fn process_non_streaming_request(
                     .broadcast(LLMStreamEnd {
                         failure_reason: ctx.failure_reason(&e),
                         remedy: ctx.remedy(&e),
+                        left_alone_for: None,
                         sign_in_required: needs_sign_in(&e),
                         user_after_tools_refused: wants_roles_in_turn(&e),
                         request_refused: request_refusal(&e),
@@ -3652,7 +3677,7 @@ mod tests {
     fn rate_limiter_tracks_requests() {
         let mut state = RateLimiterState::default();
 
-        state.record_request(100);
+        state.record_request(100, Instant::now());
 
         assert_eq!(state.requests_in_window, 1);
         assert_eq!(state.tokens_in_window, 100);
@@ -3664,7 +3689,7 @@ mod tests {
         let config = ProviderConfig::new("test-key");
         let now = Instant::now();
 
-        state.record_rate_limit(Duration::from_secs(60));
+        state.record_rate_limit(Duration::from_secs(60), Instant::now());
 
         let available_at = state
             .next_available_at(&config, now)
@@ -3692,7 +3717,7 @@ mod tests {
             ..RateLimiterState::default()
         };
 
-        state.clear_expired_rate_limit();
+        state.clear_expired_rate_limit(Instant::now());
 
         assert_eq!(state.rate_limited_until, None);
     }
@@ -3700,9 +3725,9 @@ mod tests {
     #[test]
     fn live_rate_limit_survives_pruning() {
         let mut state = RateLimiterState::default();
-        state.record_rate_limit(Duration::from_secs(60));
+        state.record_rate_limit(Duration::from_secs(60), Instant::now());
 
-        state.clear_expired_rate_limit();
+        state.clear_expired_rate_limit(Instant::now());
 
         assert!(state.rate_limited_until.is_some());
     }
@@ -3717,7 +3742,7 @@ mod tests {
             ..RateLimiterState::default()
         };
         // Even saturating the counters must not create a local deadline.
-        state.record_request(1);
+        state.record_request(1, Instant::now());
         let configs = [
             ProviderConfig::ollama("local"),
             ProviderConfig::openai_compatible("http://localhost:8080/v1", "local"),
@@ -3727,7 +3752,7 @@ mod tests {
             assert_eq!(state.next_available_at(config, now), None);
         }
 
-        state.record_rate_limit(Duration::from_secs(5));
+        state.record_rate_limit(Duration::from_secs(5), Instant::now());
         let retry_at = state.rate_limited_until.unwrap();
         for config in &configs {
             assert_eq!(state.next_available_at(config, now), Some(retry_at));
@@ -3739,7 +3764,7 @@ mod tests {
     fn explicit_local_request_budget_is_enforced() {
         let config = ProviderConfig::ollama("local").with_rate_limit(RateLimitConfig::new(1, 0));
         let mut state = RateLimiterState::default();
-        state.record_request(100);
+        state.record_request(100, Instant::now());
         let start = state.window_start.unwrap();
         assert_eq!(
             state.next_available_at(&config, start),
@@ -3753,8 +3778,8 @@ mod tests {
         let config = config_with_request_budget(2);
         let now = Instant::now();
 
-        state.record_request(10);
-        state.record_request(10);
+        state.record_request(10, Instant::now());
+        state.record_request(10, Instant::now());
 
         let window_start = state.window_start.expect("recording opens a window");
         assert_eq!(
@@ -3768,7 +3793,7 @@ mod tests {
         let mut state = RateLimiterState::default();
         let config = config_with_request_budget(2);
 
-        state.record_request(10);
+        state.record_request(10, Instant::now());
 
         assert_eq!(state.next_available_at(&config, Instant::now()), None);
     }
@@ -3778,7 +3803,7 @@ mod tests {
         let mut state = RateLimiterState::default();
         let config = config_with_request_budget(1);
 
-        state.record_request(10);
+        state.record_request(10, Instant::now());
         let window_start = state.window_start.expect("recording opens a window");
 
         assert!(state.next_available_at(&config, window_start).is_some());

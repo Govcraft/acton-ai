@@ -11,10 +11,10 @@ use acton_reactive::prelude::runtime::sync::CancellationToken;
 use acton_reactive::prelude::*;
 use tokio::sync::mpsc;
 
-use super::progress::{end_the_line, line, of_a_cap, seconds};
+use super::progress::{end_the_line, line, of_a_cap, seconds, waits};
 use super::report::{
-    between, counted, first_reason_in, for_the_bar, not_judged_of, of_the_bar, over_cases, passed,
-    plainly, the_one_reason, NOTHING_COMPARED,
+    between, counted, first_reason_in, for_the_bar, not_judged_of, not_sent, of_the_bar,
+    over_cases, passed, plainly, the_one_reason, NOTHING_COMPARED,
 };
 use super::{
     has_a_bar, in_copies, in_words, not_copied, not_prepared, or_not_written, say_copies_left,
@@ -30,8 +30,8 @@ use crate::cli::stopping;
 use crate::error::ActonAIError;
 use crate::eval::TrialOutcome::{NotJudged, Wrong};
 use crate::eval::{
-    percent, Candidate, CandidateOver, CandidateStarted, CaseResult, EvalSetup, Lineup,
-    LineupError, LineupErrorKind, LineupNotice, LineupOver, LineupResults, LineupSetup,
+    percent, Candidate, CandidateOver, CandidateStarted, CaseResult, EvalSetup, EvaluationWaits,
+    Lineup, LineupError, LineupErrorKind, LineupNotice, LineupOver, LineupResults, LineupSetup,
     LineupStarted, NotFinished, Pair, StartLineup, StopLineup, TrialFinished, TrialResult, Verdict,
     WhyInTurn, WhyNotFinished,
 };
@@ -226,6 +226,13 @@ async fn until_over(
         let mut names = actor.model.names.iter();
         if let Some((_, name)) = names.find(|(id, _)| *id == finished.id) {
             actor.model.say(&format!("{name} {}", line(finished)));
+        }
+    });
+    progress.act_on_sync::<EvaluationWaits>(|actor, ctx| {
+        let told = ctx.message();
+        let mut names = actor.model.names.iter();
+        if let Some((_, name)) = names.find(|(id, _)| *id == told.id) {
+            actor.model.say(&format!("{name}: {}", waits(told)));
         }
     });
     progress.act_on_sync::<BudgetEvent>(|actor, ctx| {
@@ -467,10 +474,11 @@ fn table(text: &mut String, results: &LineupResults, room: Option<usize>, has_a_
         if answers.not_judged > 0 {
             let _ = writeln!(
                 text,
-                "'{}': {}, {} could not be judged.{}",
+                "'{}': {}, {} could not be judged{}.{}",
                 candidate.name,
                 passed(answers),
                 answers.not_judged,
+                not_sent(summary),
                 if has_a_bar {
                     format!(" {}", for_the_bar(summary))
                 } else {

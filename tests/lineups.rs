@@ -343,7 +343,7 @@ async fn a_stop_ends_all_that_run_and_those_that_wait_never_begin() {
         panic!("{so_far:?}");
     };
     assert!(
-        matches!(&first.state, CandidateState::Running { done: 1, trials } if trials.len() == 1),
+        matches!(&first.state, CandidateState::Running { done: 1, trials, .. } if trials.len() == 1),
         "{first:?}"
     );
     assert!(matches!(second.state, CandidateState::Waiting));

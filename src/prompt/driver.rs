@@ -385,6 +385,7 @@ impl TurnDriver {
                         remedy: Some(Remedy::TryAgain {
                             after: Some(remaining),
                         }),
+                        left_alone_for: Some(remaining),
                     });
                 }
                 Ok(_) => {}
@@ -394,6 +395,7 @@ impl TurnDriver {
                             "could not reach the provider to check its circuit: {error}"
                         ),
                         remedy: None,
+                        left_alone_for: None,
                     });
                 }
             }

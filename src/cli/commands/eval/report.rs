@@ -92,8 +92,9 @@ pub(super) fn render(results: &EvalResults, results_file: Option<&str>, has_a_ba
     if answers.not_judged > 0 {
         let _ = write!(
             text,
-            "{} could not be judged",
-            counted(answers.not_judged, "trial")
+            "{} could not be judged{}",
+            counted(answers.not_judged, "trial"),
+            not_sent(summary)
         );
         if let Some(why) = &why_not_judged {
             let _ = write!(text, ": {why}");
@@ -312,6 +313,16 @@ fn cut(reason: &str) -> String {
     let ends_a_word = reason[end..].starts_with(' ');
     let whole = shown.rfind(' ').filter(|_| !ends_a_word).unwrap_or(end);
     format!("{}...", shown[..whole].trim_end())
+}
+
+/// How many trials the provider was never asked about, in brackets. Empty
+/// when there are none.
+pub(super) fn not_sent(summary: &Summary) -> String {
+    match summary.not_sent {
+        0 => String::new(),
+        1 => " (1 was not sent)".to_string(),
+        more => format!(" ({more} were not sent)"),
+    }
 }
 
 /// How many trials of `case` could not be judged, in words.
