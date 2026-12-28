@@ -82,9 +82,11 @@ use self::chats::{Another, TakeAnother};
 use self::clipboard::{Clipboard, CopiedRead, NoPicture, ReadCopied, ANSWERS};
 use self::line::{Ask, LineChats, Next, Turns};
 pub use self::screen::Facts;
-use self::screen::{GO_AHEAD, NO_PLAN, NO_PLAN_YET};
+use self::screen::{NO_PLAN, NO_PLAN_YET};
 use self::skills::Skills;
 use self::style::Theme;
+use crate::input::PlanWords;
+use crate::tools::present_plan::GO_AHEAD;
 
 /// Options bag for [`run`]. Passing a struct keeps the signature stable as
 /// new toggles land in follow-up PRs.
@@ -518,11 +520,9 @@ pub(crate) async fn run(
             || skills.started(trimmed).is_some()
             || matches!(
                 action,
-                slash::SlashAction::NotSlash
-                    | slash::SlashAction::Retry
-                    | slash::SlashAction::Go(_)
+                slash::SlashAction::NotSlash | slash::SlashAction::Retry
             )
-            || matches!(action, slash::SlashAction::Plan(message) if !message.is_empty());
+            || matches!(action, slash::SlashAction::Plan(words) if words != PlanWords::TurnOver);
         // A skill of the project is read by the person before the model.
         if let Some((shown, question)) = waits.filter(|_| !stayed) {
             let called = question.called.clone();
@@ -595,36 +595,29 @@ pub(crate) async fn run(
                     }
                 };
             }
-            slash::SlashAction::Plan(message) => {
-                let on = session.view().guard == Guard::PlanFirst;
-                let guard = if on && message.is_empty() {
-                    Guard::Nothing
-                } else {
-                    Guard::PlanFirst
-                };
+            slash::SlashAction::Plan(PlanWords::TurnOver) => {
+                let guard = session.view().guard.turned_over();
                 if !turns.guard(guard).await {
                     continue;
                 }
-                if !message.is_empty() {
-                    let asked = Question::new(message).with_images(std::mem::take(&mut copied));
-                    if turns.take(Ask::New(asked)).await == Next::Exit {
-                        break Ok(());
-                    }
-                } else if on {
-                    println!("(no plan first any more)");
-                } else {
+                if guard == Guard::PlanFirst {
                     println!("(a plan first: nothing changes until /go, or your yes to the plan)");
+                } else {
+                    println!("(no plan first any more)");
                 }
             }
-            slash::SlashAction::Go(how) => {
-                let guard = match how {
-                    "" => Guard::Nothing,
-                    "ask" => Guard::EachChange,
-                    _ => {
-                        println!("{}", slash::GO_USAGE);
-                        continue;
-                    }
-                };
+            slash::SlashAction::Plan(PlanWords::First(message)) => {
+                if !turns.guard(Guard::PlanFirst).await {
+                    continue;
+                }
+                let asked = Question::new(message).with_images(std::mem::take(&mut copied));
+                if turns.take(Ask::New(asked)).await == Next::Exit {
+                    break Ok(());
+                }
+            }
+            slash::SlashAction::Plan(PlanWords::Unclear) => println!("{}", slash::GO_USAGE),
+            slash::SlashAction::Plan(PlanWords::GoAhead { asks }) => {
+                let guard = Guard::after_a_yes(asks);
                 let view = session.view();
                 if view.guard != Guard::PlanFirst {
                     println!("({NO_PLAN})");

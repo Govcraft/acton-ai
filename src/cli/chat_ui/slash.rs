@@ -5,6 +5,8 @@
 //! the built-in commands. The REPL loop is responsible for applying the
 //! side effect; this module only decides.
 
+use crate::input::PlanWords;
+
 /// The action a slash command maps to.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SlashAction<'a> {
@@ -23,12 +25,9 @@ pub enum SlashAction<'a> {
     Sessions(&'a str),
     /// `/new` — change to a new chat.
     New,
-    /// `/plan` — a plan before any change, or no longer. Carries the message
-    /// to send with it, if there is one.
-    Plan(&'a str),
-    /// `/go` — yes to a plan that the model wrote as its answer. Carries
-    /// what follows the command: nothing, or `ask`.
-    Go(&'a str),
+    /// `/plan` — a plan before any change, or no longer, and `/go` — yes to
+    /// a plan that the model wrote as its answer.
+    Plan(PlanWords<'a>),
     /// `/paste` — send the picture on the clipboard with the next message.
     /// Carries what follows the command: nothing, or `none`.
     Paste(&'a str),
@@ -76,6 +75,9 @@ pub fn parse(input: &str) -> SlashAction<'_> {
     if !trimmed.starts_with('/') {
         return SlashAction::NotSlash;
     }
+    if let Some(words) = PlanWords::read(trimmed) {
+        return SlashAction::Plan(words);
+    }
     let cmd = trimmed.split_whitespace().next().unwrap_or("/");
     let rest = trimmed[cmd.len()..].trim();
     match cmd {
@@ -92,8 +94,6 @@ pub fn parse(input: &str) -> SlashAction<'_> {
         "/retry" if rest.is_empty() => SlashAction::Retry,
         "/receipt" if rest.is_empty() => SlashAction::Receipt,
         "/sessions" => SlashAction::Sessions(rest),
-        "/plan" => SlashAction::Plan(rest),
-        "/go" => SlashAction::Go(rest),
         "/paste" => SlashAction::Paste(rest),
         "/new" if rest.is_empty() => SlashAction::New,
         "/new" => SlashAction::TakesNothing(NEW_USAGE),

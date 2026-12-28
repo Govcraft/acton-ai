@@ -64,6 +64,12 @@ pub struct AskedCall {
     /// its own to another. The question can be open when that turn is over,
     /// and then it stands alone.
     pub begun_by: Option<TurnId>,
+    /// Whether the person is asked about every such call, so that an
+    /// [`Answer::Always`](crate::approval::desk::Answer::Always) is a yes to
+    /// this one alone. Don't offer it then, and don't let an earlier one
+    /// answer: the question stays the person's, also when what the chat is
+    /// [held to](super::view::View::guard) has changed since.
+    pub each_time: bool,
 }
 
 impl AskedCall {
@@ -80,6 +86,7 @@ impl AskedCall {
             agent: call.agent,
             delegated_by: call.delegated_by,
             begun_by: call.begun_by,
+            each_time: false,
         }
     }
 }
@@ -299,6 +306,7 @@ pub(super) fn handlers(chat: &mut ManagedActor<Idle, ChatSession>) {
         let CallQuestion {
             ticket,
             invocation,
+            each_time,
             mut leash,
             ..
         } = ctx.message().clone();
@@ -312,7 +320,10 @@ pub(super) fn handlers(chat: &mut ManagedActor<Idle, ChatSession>) {
             _watching: BackgroundTurn::start(actor.handle(), gone),
         };
         actor.model.asking_person.calls.insert(ticket, open);
-        let asked = AskedCall::new(ticket, invocation);
+        let asked = AskedCall {
+            each_time,
+            ..AskedCall::new(ticket, invocation)
+        };
         apply(actor, |_| Event::CallAsked(asked)).0.all()
     });
     chat.mutate_on::<CallLetGo>(|actor, ctx| {

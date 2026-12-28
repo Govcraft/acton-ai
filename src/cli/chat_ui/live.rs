@@ -2006,7 +2006,6 @@ impl Chat<'_> {
             slash::SlashAction::NotSlash
             | slash::SlashAction::Sessions(_)
             | slash::SlashAction::Plan(_)
-            | slash::SlashAction::Go(_)
             | slash::SlashAction::Paste(_)
             | slash::SlashAction::New => Vec::new(),
         };

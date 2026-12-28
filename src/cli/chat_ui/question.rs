@@ -21,7 +21,7 @@ use crate::approval::{
     QuestionParts, Showing,
 };
 use crate::config::tool::{ProposalPart, ProposalParts, ProposeSetting};
-use crate::session::asked::SettingAnswer;
+use crate::session::asked::{AskedCall, SettingAnswer};
 
 /// What the person is shown: every argument of the call, by name.
 ///
@@ -206,16 +206,16 @@ pub(super) type WithWords = (Answer, Option<String>);
 /// Returns as soon as `leash` closes, which is how an abandoned call takes
 /// its question down. The terminal is back in its normal mode by the time
 /// this returns, whichever way it ends.
-pub(super) async fn ask(tool: &str, arguments: &Value, leash: watch::Receiver<()>) -> WithWords {
-    let whole = whole_text(tool, arguments);
-    let tool = make_safe(tool).replace('\n', " ");
+pub(super) async fn ask(call: &AskedCall, leash: watch::Receiver<()>) -> WithWords {
+    let whole = whole_text(&call.tool, &call.arguments);
+    let tool = make_safe(&call.tool).replace('\n', " ");
     let put = Put {
         head: format!("Allow {tool}?"),
-        preview: describe(arguments),
-        keys: choices(whole.is_some()),
+        preview: describe(&call.arguments),
+        keys: choices(call.each_time, whole.is_some()),
         whole,
         called: "whole call",
-        always: Some("always"),
+        always: (!call.each_time).then_some("always"),
     };
     put.on_the_terminal(leash).await
 }
@@ -372,12 +372,15 @@ fn whole_text(tool: &str, arguments: &Value) -> Option<String> {
 
 /// The question's last line: its answers, and the key that shows the rest
 /// of a call that was shortened.
-fn choices(shortened: bool) -> &'static str {
-    if shortened {
-        "  [y] yes   [a] always this session   [n] no   [tab] no, and say why   \
-         [w] show the whole call  "
-    } else {
-        "  [y] yes   [a] always this session   [n] no   [tab] no, and say why  "
+const fn choices(each_time: bool, shortened: bool) -> &'static str {
+    match (each_time, shortened) {
+        (false, true) => {
+            "  [y] yes   [a] always this session   [n] no   [tab] no, and say why   \
+             [w] show the whole call  "
+        }
+        (false, false) => "  [y] yes   [a] always this session   [n] no   [tab] no, and say why  ",
+        (true, true) => "  [y] yes   [n] no   [tab] no, and say why   [w] show the whole call  ",
+        (true, false) => "  [y] yes   [n] no   [tab] no, and say why  ",
     }
 }
 
@@ -927,6 +930,11 @@ mod tests {
         assert!(!described(&long).contains("middle"));
         let whole = whole_of(&long).expect("it was shortened");
         assert!(whole.contains("- x\n") && whole.contains(" middle "));
-        assert!(choices(true).contains("[w]") && !choices(false).contains("[w]"));
+        for each_time in [false, true] {
+            assert!(choices(each_time, true).contains("[w]"));
+            assert!(!choices(each_time, false).contains("[w]"));
+            assert_eq!(choices(each_time, true).contains("[a]"), !each_time);
+            assert_eq!(choices(each_time, false).contains("[a]"), !each_time);
+        }
     }
 }
