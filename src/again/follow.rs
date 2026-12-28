@@ -16,6 +16,7 @@
 
 use super::{AgainErrorKind, NeedsYes, Run, RunEnding, RunFinished, RunPlan, RunsFinished};
 use crate::case::Expect;
+use crate::session::next::NotSaid;
 use crate::types::{BatchId, TurnId};
 use std::sync::Arc;
 
@@ -25,8 +26,22 @@ use std::sync::Arc;
 pub enum NotPlanned {
     /// The runs can't be made, and why.
     Because(AgainErrorKind),
+    /// The chat can't say what it is set to now, for runs with that.
+    NotSaid(NotSaid),
     /// Nobody answered, and why.
     Unheard(Arc<str>),
+}
+
+impl From<AgainErrorKind> for NotPlanned {
+    fn from(why: AgainErrorKind) -> Self {
+        Self::Because(why)
+    }
+}
+
+impl From<NotSaid> for NotPlanned {
+    fn from(why: NotSaid) -> Self {
+        Self::NotSaid(why)
+    }
 }
 
 /// How planning runs stands.
@@ -88,13 +103,13 @@ impl Batch {
     }
 
     /// The runs in the order to look at them: by their numbers while some
-    /// are still out, so that none moves under the person's hand, and the
-    /// ones that went wrong first after that.
+    /// are still out, so that none moves under the person's hand. After that
+    /// the ones that went wrong come first, each set for itself.
     #[must_use]
     pub fn in_order(&self) -> Vec<&Run> {
         let mut runs: Vec<&Run> = self.runs.iter().collect();
         if !self.is_out() {
-            runs.sort_by_key(|run| rank(&run.ending));
+            runs.sort_by_key(|run| (run.set, rank(&run.ending)));
         }
         runs
     }
@@ -181,10 +196,11 @@ impl Followed {
         true
     }
 
-    /// What was answered to that. Returns whether these runs are wanted: some
-    /// that started and are not have to be stopped.
+    /// What was answered to that, or why it could not be asked. Returns
+    /// whether these runs are wanted: some that started and are not have to
+    /// be stopped.
     #[must_use]
-    pub fn started(&mut self, batch: &BatchId, result: Result<(), AgainErrorKind>) -> bool {
+    pub fn started(&mut self, batch: &BatchId, result: Result<(), NotPlanned>) -> bool {
         let plan = match &self.planning {
             Planning::Starting(plan) if plan.batch == *batch => Arc::clone(plan),
             _ => return false,
@@ -197,10 +213,10 @@ impl Followed {
             }
             // Something asks for a yes that did not when it was planned.
             // The plan still stands, and the person sees that too.
-            Err(AgainErrorKind::NotAgreed { missing }) => {
+            Err(NotPlanned::Because(AgainErrorKind::NotAgreed { missing })) => {
                 Planning::There(Arc::new(asking_for(&plan, missing)))
             }
-            Err(why) => Planning::None(NotPlanned::Because(why)),
+            Err(why) => Planning::None(why),
         };
         true
     }
@@ -428,12 +444,29 @@ mod tests {
         followed.planned(nth, Ok(plan));
         assert!(followed.start(&batch));
         let missing = vec![NeedsYes::Cost, NeedsYes::GoesElsewhere];
-        assert!(followed.started(&batch, Err(AgainErrorKind::NotAgreed { missing })));
+        let refused = AgainErrorKind::NotAgreed { missing };
+        assert!(followed.started(&batch, Err(refused.into())));
         let Planning::There(plan) = &followed.planning else {
             panic!("the plan still stands: {:?}", followed.planning);
         };
         assert_eq!(plan.batch, batch);
         assert_eq!(plan.needs_yes, [NeedsYes::Cost, NeedsYes::GoesElsewhere]);
+    }
+
+    /// The chat may be busy by the time the person says yes, and then the
+    /// runs are never asked for.
+    #[test]
+    fn a_start_that_could_not_be_asked_for_leaves_its_reason() {
+        let mut followed = Followed::default();
+        let nth = followed.plan().expect("nothing is out");
+        let plan = a_plan(&TurnId::new());
+        let batch = plan.batch.clone();
+        followed.planned(nth, Ok(plan));
+        assert!(followed.start(&batch));
+        assert!(followed.started(&batch, Err(NotSaid::Busy.into())));
+        let busy = NotPlanned::NotSaid(NotSaid::Busy);
+        assert_eq!(followed.planning, Planning::None(busy));
+        assert!(followed.plan().is_some(), "it can be asked again");
     }
 
     #[test]
@@ -443,6 +476,7 @@ mod tests {
         let failed = || RunEnding::Failed(Vec::new());
         // The runs of the two sets have the same numbers.
         followed.came_in(&ended(&batch, RunSet::Now, 1, RunEnding::Passed));
+        followed.came_in(&ended(&batch, RunSet::Now, 2, failed()));
         followed.came_in(&ended(&batch, RunSet::Recorded, 2, failed()));
         followed.came_in(&ended(&batch, RunSet::Recorded, 1, RunEnding::Passed));
         followed.came_in(&ended(&BatchId::new(), RunSet::Now, 9, failed()));
@@ -450,6 +484,7 @@ mod tests {
             (RunSet::Recorded, 1),
             (RunSet::Recorded, 2),
             (RunSet::Now, 1),
+            (RunSet::Now, 2),
         ];
         let of_it = followed.of(&turn).expect("they are out");
         assert_eq!(places(&of_it.in_order()), in_place);
@@ -460,6 +495,7 @@ mod tests {
         let wrong_first = [
             (RunSet::Recorded, 2),
             (RunSet::Recorded, 1),
+            (RunSet::Now, 2),
             (RunSet::Now, 1),
         ];
         assert_eq!(places(&of_it.in_order()), wrong_first);
