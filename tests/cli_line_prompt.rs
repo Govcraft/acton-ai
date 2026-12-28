@@ -401,3 +401,37 @@ async fn a_message_typed_behind_a_move_that_is_not_made_is_not_sent() {
     let sent = requests[0]["messages"].to_string();
     assert_eq!(sent.matches("for the other one").count(), 1, "{sent}");
 }
+
+/// Enter before the prompt is back arrives as a line break. It sends the
+/// message all the same, and the one behind it waits for the person's key.
+#[tokio::test]
+async fn a_message_typed_while_the_model_answers_is_sent() {
+    let slow = Round::text_by_word("one two three four").paced(Duration::from_millis(300));
+    let server = MockServer::start(vec![
+        slow,
+        Round::text("to the second"),
+        Round::text("to the third"),
+    ])
+    .await;
+    let dir = project(&server);
+    let drawn = at_a_prompt(
+        chat(dir.path()),
+        &[
+            (&[PROMPT], Then::Press(b"first\r")),
+            (&["one"], Then::Press(b"second\rthird\r")),
+            (&["to the second", PROMPT, "third"], Then::Press(b"\r")),
+            (&["to the third", PROMPT], LEAVE),
+        ],
+    )
+    .await;
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3, "{drawn}");
+    let said: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            let messages = request["messages"].as_array().expect("messages");
+            messages.last().expect("one")["content"].clone()
+        })
+        .collect();
+    assert_eq!(said, ["first", "second", "third"], "{drawn}");
+}

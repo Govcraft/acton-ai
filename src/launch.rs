@@ -70,7 +70,8 @@ pub enum LaunchEvent {
     McpServerFailed {
         /// The server's name in the configuration.
         server: String,
-        /// What went wrong.
+        /// What went wrong, as it was reported. Unlike `text` it is not made
+        /// safe for a terminal.
         reason: String,
         /// Both, to print.
         text: String,
@@ -80,7 +81,8 @@ pub enum LaunchEvent {
     SkillPathFailed {
         /// The path that was given.
         path: PathBuf,
-        /// What went wrong.
+        /// What went wrong, as it was reported. Unlike `text` it is not made
+        /// safe for a terminal.
         reason: String,
         /// Both, to print.
         text: String,

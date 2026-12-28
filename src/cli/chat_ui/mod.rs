@@ -423,7 +423,7 @@ pub(crate) async fn run(
         let prompt = left_prompt.clone();
         let read = tokio::task::spawn_blocking(move || {
             let typed_ahead = stayed && crossterm::event::poll(Duration::ZERO).unwrap_or(false);
-            let sig = editor.read_line(&prompt);
+            let (editor, sig) = editor::read(editor, &prompt);
             (editor, sig, typed_ahead)
         });
         let Some(read) = unless(signal.clone(), read).await else {
