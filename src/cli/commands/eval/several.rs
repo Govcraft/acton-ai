@@ -12,9 +12,12 @@ use acton_reactive::prelude::*;
 use tokio::sync::mpsc;
 
 use super::progress::{end_the_line, line, of_a_cap, seconds};
-use super::report::{between, counted, first_reason_in, for_the_bar, of_the_bar, passed};
+use super::report::{
+    between, counted, first_reason_in, for_the_bar, not_judged_of, of_the_bar, passed, plainly,
+    the_one_reason,
+};
 use super::{
-    in_copies, in_words, not_copied, not_prepared, or_not_written, say_copies_left,
+    has_a_bar, in_copies, in_words, not_copied, not_prepared, or_not_written, say_copies_left,
     say_what_is_there, EvalArgs,
 };
 use crate::accounting::pricing::Usd;
@@ -29,7 +32,7 @@ use crate::eval::TrialOutcome::{NotJudged, Wrong};
 use crate::eval::{
     percent, Candidate, CandidateOver, CandidateStarted, CaseResult, EvalSetup, Lineup,
     LineupError, LineupErrorKind, LineupNotice, LineupOver, LineupResults, LineupSetup,
-    LineupStarted, NotFinished, Pair, StartLineup, StopLineup, TrialFinished, TrialOutcome,
+    LineupStarted, NotFinished, Pair, StartLineup, StopLineup, TrialFinished, TrialResult,
     WhyInTurn, WhyNotFinished,
 };
 use crate::types::EvalId;
@@ -73,11 +76,12 @@ pub(super) async fn execute(
     say_copies_left(used.copies_left.as_deref(), output);
     let Ran { over, candidates } = ran?;
     let results = &over.results;
+    let has_a_bar = has_a_bar(args);
     match output.mode() {
         OutputMode::Json => output.write_json(results)?,
         OutputMode::Plain => {
             let room = room_on(&std::io::stdout());
-            output.write_line(render(&over, &candidates, room).trim_end())?;
+            output.write_line(render(&over, &candidates, room, has_a_bar).trim_end())?;
         }
     }
     for candidate in &candidates {
@@ -86,7 +90,6 @@ pub(super) async fn execute(
 
     // The results are out. Whatever failed after this point fails the
     // command without taking them back.
-    let has_a_bar = args.fail_under.is_some() || args.baseline.is_some();
     let failed = fails(results, &candidates, has_a_bar);
     let of_each = candidates.iter().filter_map(|it| {
         let why = it.over.not_written.as_ref()?;
@@ -120,7 +123,7 @@ fn fails(results: &LineupResults, ran: &[CandidateOver], has_a_bar: bool) -> Opt
     let mut open: Vec<String> = results
         .not_finished
         .iter()
-        .map(|it| format!("'{}' has no result: {}", it.name, why(it)))
+        .map(|it| format!("'{}' has no result: {}", it.name, how_it_ended(it)))
         .collect();
     if has_a_bar {
         let has_a_result = |name: &String| results.not_finished.iter().all(|it| it.name != *name);
@@ -335,7 +338,12 @@ pub(super) fn listed(parts: &[String]) -> String {
 }
 
 /// The table, and what it shows, in lines of at most `room` columns.
-fn render(over: &LineupOver, ran: &[CandidateOver], room: Option<usize>) -> String {
+fn render(
+    over: &LineupOver,
+    ran: &[CandidateOver],
+    room: Option<usize>,
+    has_a_bar: bool,
+) -> String {
     let results = &over.results;
     let mut text = format!(
         "{} over {}: {}, {} each\n",
@@ -345,15 +353,10 @@ fn render(over: &LineupOver, ran: &[CandidateOver], room: Option<usize>) -> Stri
         counted(results.trials_per_case, "trial")
     );
     if !results.finished.is_empty() {
-        table(&mut text, results, room);
+        table(&mut text, results, room, has_a_bar);
         shown(&mut text, results);
     }
-    if !results.not_finished.is_empty() {
-        text.push_str("\nNot finished, and not compared:\n");
-        for candidate in &results.not_finished {
-            let _ = writeln!(text, "  {}  {}", candidate.name, why(candidate));
-        }
-    }
+    without_a_result(&mut text, results);
     failed_cases(&mut text, over, ran);
     against_the_baseline(&mut text, results, ran);
     if let Some(file) = &over.file {
@@ -369,10 +372,36 @@ fn render(over: &LineupOver, ran: &[CandidateOver], room: Option<usize>) -> Stri
     fitted(&text, room, 0)
 }
 
+/// The models that are not compared: those that were ended early, and apart
+/// from them those of which nothing could be judged.
+fn without_a_result(text: &mut String, results: &LineupResults) {
+    let (not_judged, ended): (Vec<_>, Vec<_>) = results
+        .not_finished
+        .iter()
+        .partition(|it| matches!(it.why, WhyNotFinished::NothingJudged { .. }));
+    for (heading, candidates) in [
+        ("Not finished, and not compared:", ended),
+        ("Not judged, and not compared:", not_judged),
+    ] {
+        if candidates.is_empty() {
+            continue;
+        }
+        let _ = writeln!(text, "\n{heading}");
+        for candidate in candidates {
+            let _ = write!(text, "  {}  {}", candidate.name, how_it_ended(candidate));
+            if let WhyNotFinished::NothingJudged { why } = &candidate.why {
+                let provider = candidate.provider["name"].as_str().unwrap_or_default();
+                let _ = write!(text, ": {}", plainly(why, provider));
+            }
+            text.push('\n');
+        }
+    }
+}
+
 /// What stands between two columns.
 const GAP: usize = 2;
 
-fn table(text: &mut String, results: &LineupResults, room: Option<usize>) {
+fn table(text: &mut String, results: &LineupResults, room: Option<usize>, has_a_bar: bool) {
     let rows: Vec<[String; 4]> = results
         .finished
         .iter()
@@ -429,11 +458,15 @@ fn table(text: &mut String, results: &LineupResults, room: Option<usize>) {
         if answers.not_judged > 0 {
             let _ = writeln!(
                 text,
-                "'{}': {}, {} could not be judged. {}",
+                "'{}': {}, {} could not be judged.{}",
                 candidate.name,
                 passed(answers),
                 answers.not_judged,
-                for_the_bar(summary)
+                if has_a_bar {
+                    format!(" {}", for_the_bar(summary))
+                } else {
+                    String::new()
+                }
             );
         }
         for (count, what) in [
@@ -541,6 +574,38 @@ fn once_judged<'a>(
     open
 }
 
+/// That none of the `open` pairs is shown to differ, by the cases they were
+/// compared on out of `cases`.
+fn too_few_to_tell(text: &mut String, open: &[&Pair], cases: usize) {
+    let shared = open[0].shared_cases;
+    let are_alike = open.iter().all(|pair| pair.shared_cases == shared);
+    let few = if are_alike {
+        counted(shared, "case")
+    } else {
+        "the cases".to_string()
+    };
+    let are = if are_alike && shared == 1 {
+        "is"
+    } else {
+        "are"
+    };
+    let _ = write!(
+        text,
+        "The pass rates differ, but {few} {are} too few to tell whether that is more than chance."
+    );
+    if are_alike && shared < cases {
+        let _ = write!(
+            text,
+            " Answers for {} are missing.",
+            match cases - shared {
+                1 => "the other one".to_string(),
+                more => format!("the other {more}"),
+            }
+        );
+    }
+    text.push('\n');
+}
+
 /// The sentences about each pair, or about all of them.
 fn told_apart(text: &mut String, results: &LineupResults) {
     let (differ, open): (Vec<&Pair>, Vec<&Pair>) = results
@@ -555,12 +620,7 @@ fn told_apart(text: &mut String, results: &LineupResults) {
             return;
         }
         if open.iter().any(differs) {
-            let _ = writeln!(
-                text,
-                "The pass rates differ, but {} are too few to tell whether that is more than \
-                 chance.",
-                counted(results.dataset.cases, "case")
-            );
+            too_few_to_tell(text, &open, results.dataset.cases);
         } else {
             text.push_str(
                 "The pass rates are the same. That does not mean that the answers are equally \
@@ -625,55 +685,72 @@ const NAMED_CASES: usize = 5;
 
 /// The cases that each model failed, and apart from them those that say
 /// nothing about it because an answer was not judged. Each with the first
-/// reason.
+/// reason, unless none was judged for one and the same.
 fn failed_cases(text: &mut String, over: &LineupOver, ran: &[CandidateOver]) {
     for candidate in &over.results.finished {
         let Some(ran) = ran.iter().find(|it| it.name == candidate.name) else {
             continue;
         };
         let cases = &ran.over.results.cases;
+        let provider = ran.over.results.provider["name"].as_str();
+        let provider = provider.unwrap_or_default();
         let short = cases.iter().filter(|case| case.passed < case.trials.len());
-        let (failed, open): (Vec<_>, Vec<_>) = short.partition(|case| came_out(case, Wrong));
+        let (failed, open): (Vec<_>, Vec<_>) = short.partition(|case| came_out_wrong(case));
         let file = over.file.as_ref();
         let file = file.and_then(|file| candidate.file_beside(file));
         if !failed.is_empty() {
             let of = counted(cases.len(), "case");
             let _ = writeln!(text, "\n'{}' failed {} of {of}:", ran.name, failed.len());
-            list_cases(text, &failed, Wrong, file.as_deref());
+            list_cases(text, &failed, file.as_deref(), |case| {
+                let wrong = case.trials.iter().filter(|it| it.outcome() == Wrong);
+                let reason = first_reason_in(wrong, provider).unwrap_or_default();
+                format!("{}/{}  {reason}", case.passed, case.trials.len())
+            });
         }
         if !open.is_empty() {
             let count = counted(open.len(), "case");
-            let _ = writeln!(text, "\n{count} of '{}' could not be judged:", ran.name);
-            list_cases(text, &open, NotJudged, file.as_deref());
+            let _ = write!(text, "\n{count} of '{}' could not be judged:", ran.name);
+            let trials = open.iter().flat_map(|case| not_judged_in(case));
+            let the_one = the_one_reason(trials, provider);
+            if let Some(why) = &the_one {
+                let _ = write!(text, " {why}");
+            }
+            text.push('\n');
+            list_cases(text, &open, file.as_deref(), |case| {
+                let mark = not_judged_of(case);
+                let each = || first_reason_in(not_judged_in(case), provider);
+                match each().filter(|_| the_one.is_none()) {
+                    Some(reason) => format!("{mark}  {reason}"),
+                    None => mark,
+                }
+            });
         }
     }
 }
 
-/// Whether a trial of `case` came out like that.
-fn came_out(case: &CaseResult, outcome: TrialOutcome) -> bool {
-    case.trials.iter().any(|trial| trial.outcome() == outcome)
+/// Whether a trial of `case` had a wrong answer.
+fn came_out_wrong(case: &CaseResult) -> bool {
+    case.trials.iter().any(|trial| trial.outcome() == Wrong)
 }
 
-/// Lists the first of `cases`, each with the reason of its first trial with
-/// `outcome`, and says where the others are.
+/// The trials of `case` that could not be judged.
+fn not_judged_in(case: &CaseResult) -> impl Iterator<Item = &TrialResult> {
+    let trials = case.trials.iter();
+    trials.filter(|trial| trial.outcome() == NotJudged)
+}
+
+/// Lists the first of `cases`, each with what `says` has of it, and says
+/// where the others are.
 fn list_cases(
     text: &mut String,
     cases: &[&CaseResult],
-    outcome: TrialOutcome,
     file: Option<&Path>,
+    says: impl Fn(&CaseResult) -> String,
 ) {
     let width = cases.iter().take(NAMED_CASES).map(|case| width(&case.id));
     let width = width.max().unwrap_or(0).min(40);
     for case in cases.iter().take(NAMED_CASES) {
-        let these = case.trials.iter().filter(|it| it.outcome() == outcome);
-        let _ = writeln!(
-            text,
-            "  {:<width$}  {}/{}  {}",
-            case.id,
-            case.passed,
-            case.trials.len(),
-            first_reason_in(these).unwrap_or_default()
-        );
+        let _ = writeln!(text, "  {:<width$}  {}", case.id, says(case));
     }
     let more = cases.len().saturating_sub(NAMED_CASES);
     if more == 0 {
@@ -714,16 +791,18 @@ fn against_the_baseline(text: &mut String, results: &LineupResults, ran: &[Candi
     }
 }
 
-/// Why a model has no result.
-fn why(candidate: &NotFinished) -> String {
+/// How a model came to have no result. Why nothing could be judged stands in
+/// the report alone, since the command's last line comes right after it.
+fn how_it_ended(candidate: &NotFinished) -> String {
     let NotFinished { done, of, .. } = candidate;
     match &candidate.why {
         WhyNotFinished::Stopped if *done == 0 => "stopped before a trial finished".to_string(),
         WhyNotFinished::Stopped => format!("stopped after {done} of {of} trials"),
         WhyNotFinished::Capped { cap } => format!("{done} of {of} trials, then {cap}"),
-        WhyNotFinished::NothingJudged { why } => {
-            format!("none of {of} trials could be judged: {why}")
+        WhyNotFinished::NothingJudged { .. } if *of == 1 => {
+            "its one trial could not be judged".to_string()
         }
+        WhyNotFinished::NothingJudged { .. } => format!("none of {of} trials could be judged"),
     }
 }
 
@@ -840,7 +919,20 @@ mod tests {
         // Nor would they be told apart with all of them.
         let apart = against(FIVE, down_for(1, FIVE));
         assert!(!apart.contains("Another run"), "{apart}");
-        assert!(apart.contains("compared on 7 of 8 cases"), "{apart}");
+        assert_eq!(
+            apart,
+            "'a' and 'down' are compared on 7 of 8 cases: those that both have a judged answer \
+             for.\nThe pass rates are the same. That does not mean that the answers are equally \
+             good."
+        );
+        let apart = against(ONE, down_for(2, FIVE));
+        assert!(
+            apart.ends_with(
+                "The pass rates differ, but 6 cases are too few to tell whether that is more \
+                 than chance. Answers for the other 2 are missing."
+            ),
+            "{apart}"
+        );
     }
 
     #[test]
@@ -864,6 +956,7 @@ mod tests {
             &mut text,
             &LineupResults::of(entries).expect("they are alike"),
             None,
+            true,
         );
         assert!(text.contains("down  100.0% (34% to 100%)"), "{text}");
         let said = "'down': 2 of 2 judged answers passed, 6 could not be judged. The bar counts \
@@ -877,7 +970,7 @@ mod tests {
         let results = compared(&[(long, FIVE), ("b", ONE)]);
         let drawn = |room| {
             let mut text = String::new();
-            table(&mut text, &results, room);
+            table(&mut text, &results, room, false);
             text
         };
 

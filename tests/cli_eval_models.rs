@@ -148,9 +148,30 @@ async fn a_case_without_a_judged_answer_is_not_called_failed() {
     let ran = eval(dir.path(), &["--model", "good", "--model", "bad"]).await;
     let failed = "'bad' failed 1 of 2 cases:\n  case-1  0/1  ";
     assert!(ran.stdout.contains(failed), "{}{}", ran.stdout, ran.stderr);
-    let open = "1 case of 'bad' could not be judged:\n  case-2  0/1  ";
+    let open = "1 case of 'bad' could not be judged: the provider refused the request (HTTP \
+                400)\n  case-2  not judged\n";
     assert!(ran.stdout.contains(open), "{}", ran.stdout);
-    assert!(ran.stdout.contains("HTTP 400"), "{}", ran.stdout);
+    assert!(!ran.stdout.contains("The bar"), "{}", ran.stdout);
+}
+
+#[tokio::test]
+async fn a_model_that_was_down_all_along_is_told_of_once() {
+    let good = answering("yes").await;
+    let down = MockServer::start_looping(vec![Round::refused(400, "not today")]).await;
+    let dir = project(&good, &down, 2, "");
+    let ran = eval(dir.path(), &["--model", "good", "--model", "bad"]).await;
+    assert_eq!(ran.code, Some(5), "{}{}", ran.stdout, ran.stderr);
+    let apart = "Not judged, and not compared:\n  bad  none of 2 trials could be judged: the \
+                 provider refused the request (HTTP 400)\n";
+    assert!(ran.stdout.contains(apart), "{}", ran.stdout);
+    assert!(!ran.stdout.contains("Not finished"), "{}", ran.stdout);
+    let last = "'bad' has no result: none of 2 trials could be judged";
+    assert!(ran.stderr.contains(last), "{}", ran.stderr);
+    assert!(
+        !ran.stderr.contains("refused the request"),
+        "{}",
+        ran.stderr
+    );
 }
 
 #[tokio::test]

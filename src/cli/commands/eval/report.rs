@@ -3,6 +3,8 @@
 use super::progress::seconds;
 use crate::accounting::pricing::Usd;
 use crate::again::Doubt;
+use crate::error::FailureClass;
+use crate::eval::TrialOutcome::{NotJudged, Wrong};
 use crate::eval::{
     percent, Answers, CaseResult, Comparison, EvalResults, Missed, Summary, TrialResult,
 };
@@ -11,8 +13,9 @@ use std::fmt::Write as _;
 /// How wide a failure reason may run before it is cut.
 const REASON_WIDTH: usize = 100;
 
-/// Renders `results` as the text `eval` prints without `--json`.
-pub(super) fn render(results: &EvalResults, results_file: Option<&str>) -> String {
+/// Renders `results` as the text `eval` prints without `--json`. `has_a_bar`
+/// says whether the person set one.
+pub(super) fn render(results: &EvalResults, results_file: Option<&str>, has_a_bar: bool) -> String {
     let mut text = String::new();
     let summary = &results.summary;
     let model = results.provider["model"]
@@ -34,20 +37,27 @@ pub(super) fn render(results: &EvalResults, results_file: Option<&str>) -> Strin
         .max()
         .unwrap_or(0)
         .min(40);
+    let not_judged = || {
+        let trials = results.cases.iter().flat_map(|case| &case.trials);
+        trials.filter(|trial| trial.outcome() == NotJudged)
+    };
+    // Said once, under the cases, when it is the same for all.
+    let why_not_judged = the_one_reason(not_judged(), provider);
     for case in &results.cases {
-        let mark = if case.passed == case.trials.len() {
-            "PASS"
+        let came_out = |outcome| case.trials.iter().filter(move |it| it.outcome() == outcome);
+        let wrong = came_out(Wrong).next().is_some();
+        let (mark, count) = if case.passed == case.trials.len() {
+            ("PASS", format!("{}/{}", case.passed, case.trials.len()))
+        } else if wrong {
+            ("FAIL", format!("{}/{}", case.passed, case.trials.len()))
         } else {
-            "FAIL"
+            ("----", not_judged_of(case))
         };
-        let _ = write!(
-            text,
-            "  {mark}  {:<width$}  {}/{}",
-            case.id,
-            case.passed,
-            case.trials.len()
-        );
-        if let Some(reason) = first_reason(case) {
+        let _ = write!(text, "  {mark}  {:<width$}  {count}", case.id);
+        // What was wrong comes before what says nothing of the answers.
+        let reasons = came_out(Wrong).chain(came_out(NotJudged));
+        let reason = first_reason_in(reasons, provider);
+        if let Some(reason) = reason.filter(|_| wrong || why_not_judged.is_none()) {
             let _ = write!(text, "  {reason}");
         }
         text.push('\n');
@@ -85,7 +95,10 @@ pub(super) fn render(results: &EvalResults, results_file: Option<&str>) -> Strin
             "{} could not be judged",
             counted(answers.not_judged, "trial")
         );
-        if !results.interrupted {
+        if let Some(why) = &why_not_judged {
+            let _ = write!(text, ": {why}");
+        }
+        if has_a_bar && !results.interrupted {
             let _ = write!(text, ". {}", for_the_bar(summary));
         }
         text.push('\n');
@@ -236,30 +249,75 @@ fn tokens(summary: &Summary) -> String {
     text
 }
 
-/// The first thing that went wrong in a case, with a count of the rest.
-fn first_reason(case: &CaseResult) -> Option<String> {
-    first_reason_in(case.trials.iter())
-}
-
-/// The first thing that went wrong in `trials`, with a count of the rest.
-pub(super) fn first_reason_in<'a>(trials: impl Iterator<Item = &'a TrialResult>) -> Option<String> {
-    let mut reasons = trials.flat_map(|trial| {
-        trial
-            .error
-            .iter()
-            .map(|error| format!("{}: {}", error.kind, error.message))
-            .chain(trial.failures.iter().map(ToString::to_string))
-    });
+/// The first thing that went wrong in `trials` of a model of `provider`,
+/// with a count of the rest.
+pub(super) fn first_reason_in<'a>(
+    trials: impl Iterator<Item = &'a TrialResult>,
+    provider: &str,
+) -> Option<String> {
+    let mut reasons = trials.flat_map(|trial| reasons_of(trial, provider));
     let first = reasons.next()?;
     let more = reasons.count();
-    let mut shown: String = first.chars().take(REASON_WIDTH).collect();
-    if first.chars().count() > REASON_WIDTH {
-        shown.push_str("...");
-    }
+    let mut shown = cut(&first);
     if more > 0 {
         let _ = write!(shown, " (+{more} more)");
     }
     Some(shown)
+}
+
+/// The reason that all of `trials` have, when there is only one.
+pub(super) fn the_one_reason<'a>(
+    trials: impl Iterator<Item = &'a TrialResult>,
+    provider: &str,
+) -> Option<String> {
+    let mut reasons = trials.flat_map(|trial| reasons_of(trial, provider));
+    let first = reasons.next()?;
+    reasons.all(|reason| reason == first).then_some(first)
+}
+
+fn reasons_of(trial: &TrialResult, provider: &str) -> Vec<String> {
+    let error = trial.error.iter().map(|error| {
+        let said = plainly(&error.message, provider);
+        // What a provider or a grader failed with says itself who it was.
+        let named = [FailureClass::Provider.name(), "grader"].contains(&error.kind.as_str());
+        if named || said.len() < error.message.len() {
+            said.to_string()
+        } else {
+            format!("{}: {said}", error.kind)
+        }
+    });
+    let failures = trial.failures.iter().map(ToString::to_string);
+    error.chain(failures).collect()
+}
+
+/// What went wrong, without what a reader knows who has just read which
+/// model it is about: that `provider` failed.
+pub(super) fn plainly<'a>(message: &'a str, provider: &str) -> &'a str {
+    let said = message
+        .strip_prefix("LLM provider error: ")
+        .unwrap_or(message);
+    said.strip_prefix(&format!("provider '{provider}': "))
+        .unwrap_or(said)
+}
+
+/// `reason`, cut after a word when it is long.
+fn cut(reason: &str) -> String {
+    let Some((end, _)) = reason.char_indices().nth(REASON_WIDTH) else {
+        return reason.to_string();
+    };
+    let shown = &reason[..end];
+    let ends_a_word = reason[end..].starts_with(' ');
+    let whole = shown.rfind(' ').filter(|_| !ends_a_word).unwrap_or(end);
+    format!("{}...", shown[..whole].trim_end())
+}
+
+/// How many trials of `case` could not be judged, in words.
+pub(super) fn not_judged_of(case: &CaseResult) -> String {
+    let trials = case.trials.len();
+    match case.answers().not_judged {
+        count if count == trials => "not judged".to_string(),
+        count => format!("{count} of {trials} not judged"),
+    }
 }
 
 /// What of the bar was missed, in words that name the flag to change it by.
@@ -384,6 +442,8 @@ fn signed(change: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ActonAIError;
+    use serde_json::json;
 
     /// Two cases run twice each: one passed both times, one failed a check
     /// and then broke, and an earlier run had passed both.
@@ -468,7 +528,7 @@ mod tests {
     fn a_rate_above_the_bar_says_why_the_bar_is_not_met() {
         let mut results = results();
         results.summary.judged_rate = Some(1.0);
-        let text = render(&results, None);
+        let text = render(&results, None, true);
         assert!(
             text.contains("judged answers passed, pass rate 100.0% ("),
             "{text}"
@@ -481,7 +541,7 @@ mod tests {
     fn trials_that_were_not_sent_their_whole_history_are_counted() {
         let mut results = results();
         results.summary.history_shortened = 1;
-        let text = render(&results, None);
+        let text = render(&results, None, true);
         let said = "1 trial was not sent all of the case's history";
         assert!(text.contains(said), "{text}");
     }
@@ -490,7 +550,7 @@ mod tests {
     fn trials_that_reached_their_token_limit_are_counted() {
         let mut results = results();
         results.summary.cut_off = 2;
-        let text = render(&results, None);
+        let text = render(&results, None, true);
         assert!(
             text.contains("2 trials' answers are not complete"),
             "{text}"
@@ -504,7 +564,7 @@ mod tests {
         error.expect("it failed").kind = "no_answer".to_string();
         results.summary.not_judged = 0;
 
-        let text = render(&results, None);
+        let text = render(&results, None, true);
 
         assert!(
             text.contains("\n1 trial did not finish and is counted as failed"),
@@ -515,7 +575,7 @@ mod tests {
 
     #[test]
     fn the_report_reads_from_cases_to_totals_to_the_baseline() {
-        let text = render(&results(), Some("out/results.json"));
+        let text = render(&results(), Some("out/results.json"), true);
 
         assert_eq!(
             text,
@@ -525,7 +585,7 @@ mod tests {
              \x20 FAIL  cancel  0/2  the answer does not contain \"cancelled\" (+1 more)\n\
              \n\
              2 of 3 judged answers passed, pass rate 50.0% (95% interval 9% to 91%)\n\
-             1 trial could not be judged. The bar counts it as failed, which makes a pass \
+             1 trial could not be judged: the request failed. The bar counts it as failed, which makes a pass \
              rate of 40.0%\n\
              tokens 400 in, 80 out, cost $0.0060, trial time 1.2s median, 1.2s p95\n\
              baseline old/results.json: 100.0% then, 50.0% now over 2 shared cases, change \
@@ -607,9 +667,71 @@ mod tests {
         let mut results = results();
         results.summary.cost_usd = Some(0.000_012);
 
-        let text = render(&results, None);
+        let text = render(&results, None, true);
 
         assert!(text.contains(", cost $0.000012, "), "{text}");
+    }
+
+    #[test]
+    fn a_reason_is_said_once_and_without_what_the_report_has_said() {
+        let mut results = results();
+        let trials = results.cases.iter_mut().flat_map(|case| &mut case.trials);
+        for trial in trials.skip(1) {
+            let why = "provider 'local': the connection to the provider failed; check the network";
+            let error = ActonAIError::provider_error(why).to_string();
+            let error = json!({ "kind": "provider", "message": error });
+            trial.error = Some(serde_json::from_value(error).expect("an error"));
+            (trial.passed, trial.answer) = (false, None);
+            trial.failures.clear();
+        }
+        results.cases[0].passed = 1;
+        results.summary.not_judged = 3;
+
+        let text = render(&results, None, false);
+
+        let cases = "\n  ----  refund  1 of 2 not judged\n  ----  cancel  not judged\n\n";
+        assert!(text.contains(cases), "{text}");
+        let why = "\n3 trials could not be judged: the connection to the provider failed; check \
+                   the network\n";
+        assert!(text.contains(why), "{text}");
+        assert!(!text.contains("The bar"), "there is none: {text}");
+    }
+
+    #[test]
+    fn reasons_that_differ_stand_beside_their_cases() {
+        let mut results = results();
+        for (case, message) in results.cases.iter_mut().zip(["it is down", "it is busy"]) {
+            for trial in &mut case.trials {
+                let error = json!({ "kind": "provider", "message": message });
+                trial.error = Some(serde_json::from_value(error).expect("an error"));
+                trial.passed = false;
+                trial.failures.clear();
+            }
+            case.passed = 0;
+        }
+        results.summary.not_judged = 4;
+        let text = render(&results, None, false);
+        assert!(
+            text.contains("refund  not judged  it is down (+1 more)\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("cancel  not judged  it is busy (+1 more)\n"),
+            "{text}"
+        );
+        assert!(text.contains("\n4 trials could not be judged\n"), "{text}");
+    }
+
+    #[test]
+    fn a_long_reason_is_cut_after_a_word() {
+        assert_eq!(cut("short"), "short");
+        let long = "word ".repeat(30);
+        assert_eq!(cut(&long), format!("{}...", "word ".repeat(20).trim_end()));
+        let long = format!("aa{long}");
+        assert_eq!(
+            cut(&long),
+            format!("aa{}...", "word ".repeat(19).trim_end())
+        );
     }
 
     #[test]
@@ -617,7 +739,7 @@ mod tests {
         let mut results = results();
         results.cases[1].trials[0].failures = vec!["x".repeat(300).into()];
 
-        let text = render(&results, None);
+        let text = render(&results, None, true);
 
         let line = text
             .lines()
