@@ -221,6 +221,10 @@ async fn an_evaluation_stopped_before_its_first_trial_leaves_earlier_results_alo
     assert_eq!(read(&dir.path().join("out/results.json")), "earlier");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("0 of 3 trials finished"), "{stderr}");
+    let said = "'out/results.json' is of an earlier run and was left as it was";
+    assert!(stderr.contains(said), "{stderr}");
+    let records = "'out/records' holds a record of the trial that was cut short";
+    assert!(stderr.contains(records), "{stderr}");
 }
 
 /// Ctrl+C at a terminal reaches the grader as well.

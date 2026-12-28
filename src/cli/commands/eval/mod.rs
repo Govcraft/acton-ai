@@ -23,9 +23,9 @@ use crate::cli::{stopping, ConfigSource};
 use crate::error::ActonAIError;
 use crate::eval::{
     Bar, Baseline, DatasetFile, EvalNotice, EvalSetup, Evaluation, EvaluationEnding,
-    EvaluationError, EvaluationErrorKind, Grader,
+    EvaluationError, EvaluationErrorKind, EvaluationOver, Grader,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Options for the eval command.
@@ -195,6 +195,7 @@ pub async fn execute<'a>(
     let verdict = &results.verdict;
     let reasons = verdict.reasons.iter().map(ToString::to_string).collect();
     if results.summary.trials == 0 && over.ending != EvaluationEnding::Finished {
+        say_what_is_there(&over, args.out.as_deref(), output);
         return Err(CliError::eval_undecided(reasons));
     }
 
@@ -205,15 +206,7 @@ pub async fn execute<'a>(
             output.write_line(report::render(results, file.as_deref()).trim_end())?;
         }
     }
-    if let (EvaluationEnding::Capped(_), Some(out), false) =
-        (&over.ending, &args.out, output.is_quiet())
-    {
-        let _ = output.status(&format!(
-            "no results.json was written, because a part of the trials is no measure for a \
-             later run. The records of those that ran are in '{}'",
-            out.join("records").display()
-        ));
-    }
+    say_what_is_there(&over, args.out.as_deref(), output);
 
     // The results are out. Whatever failed after this point fails the
     // command without taking them back.
@@ -226,6 +219,68 @@ pub async fn execute<'a>(
         Some(CliError::eval_failed(reasons))
     };
     failure.map_or(Ok(()), |failure| Err(CliError::after_answer(failure)))
+}
+
+/// Tells the person what [`what_is_there`], unless the command is quiet.
+fn say_what_is_there(over: &EvaluationOver, out: Option<&Path>, output: &OutputWriter) {
+    if output.is_quiet() {
+        return;
+    }
+    for said in what_is_there(over, out) {
+        let _ = output.status(&said);
+    }
+}
+
+/// What a person has to know of the files in `out` after an evaluation that
+/// ended early. Nothing when it did not, or when no files are kept.
+fn what_is_there(over: &EvaluationOver, out: Option<&Path>) -> Vec<String> {
+    let mut says = Vec::new();
+    let Some(out) = out.filter(|_| over.ending != EvaluationEnding::Finished) else {
+        return says;
+    };
+    let finished = over.results.summary.trials;
+    if over.file.is_none() && over.not_written.is_none() {
+        says.push(if finished == 0 {
+            "no results.json was written, because no trial finished".to_string()
+        } else {
+            "no results.json was written, because a part of the trials is no measure for a \
+             later run"
+                .to_string()
+        });
+    }
+    if let Some(earlier) = &over.earlier_file {
+        says.push(format!(
+            "'{}' is of an earlier run and was left as it was",
+            earlier.display()
+        ));
+    }
+    let cut_short = over.cut_short.len();
+    let ended = if matches!(over.ending, EvaluationEnding::Capped(_)) {
+        "that the cap ended"
+    } else {
+        "that was cut short"
+    };
+    let ended = match cut_short {
+        0 => None,
+        1 => Some(format!("the one {ended}")),
+        many => Some(format!("the {many} {}", ended.replace("was", "were"))),
+    };
+    let finished = match finished {
+        0 => None,
+        1 => Some("the trial that finished".to_string()),
+        many => Some(format!("the {many} trials that finished")),
+    };
+    let of = match (finished, ended) {
+        (Some(finished), Some(ended)) => format!("{finished}, and of {ended}"),
+        (Some(finished), None) => finished,
+        (None, Some(ended)) => ended.replace("the one", "the trial"),
+        (None, None) => return says,
+    };
+    says.push(format!(
+        "'{}' holds a record of {of}",
+        out.join("records").display()
+    ));
+    says
 }
 
 /// Reads the files the flags name and says what is to be run over them.

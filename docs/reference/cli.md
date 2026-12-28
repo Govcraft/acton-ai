@@ -1256,8 +1256,11 @@ counts such trials, and `results.json` marks each with `cut_off`: raise
 **Ctrl+C** stops the evaluation and keeps the trials that had finished. The
 report says that it was stopped early, `results.json` says
 `"interrupted": true` with a verdict that is `undecided`, and `--baseline`
-refuses such a file. Trials that were cut short are not counted. If no trial
-had finished, an earlier `results.json` in the same directory stays as it is.
+refuses such a file. The report leaves out the pass rate, which would be a mean
+over a part of the cases. Trials that were cut short are not counted, but the
+records they had begun are kept with the others, and the command says how many
+there are. If no trial had finished, an earlier `results.json` in the same
+directory stays as it is, and the command says so.
 
 **A spending cap** from `[budget]` ends the evaluation when it is reached. No
 other trial starts, those that are out may finish, and the ones that never ran
@@ -1265,7 +1268,9 @@ are not counted as failures. The command exits with code 5, because there is no
 saying how the rest would have gone. It exits with code 8 when the bar would be
 missed even with every other trial counted as passed. `results.json` is not
 written, and an earlier one stays as it is. The records of the trials that ran
-are kept. With `--json` the results so far are still printed, with
+are kept, with one of each trial that the cap ended. The error gives the reason
+for the exit code first. A line of its own says when the cap comes near and when
+it is reached. With `--json` the results so far are still printed, with
 `"interrupted": true`.
 
 An API key of your configuration that turns up in an answer reads `[redacted]`
@@ -1301,7 +1306,9 @@ cases that all changed the same way. "This may be chance" does not mean that
 the runs are equally good: more cases can still show a difference. When the two
 runs had different numbers of trials, the test takes only the first trials of
 each case, as many as both runs have, and the line says how many. Give both runs
-the same `--trials` to use them all. A baseline that lists no trials gets no such
+the same `--trials` to use them all. Trials that failed at the provider or could
+not be judged count for the weaker run in this test, so an outage is never called
+more than chance. A baseline that lists no trials gets no such
 line. In
 `results.json` the figure is `comparison.change_by_chance`, from 0 to 1. It has
 no part in what fails the command.

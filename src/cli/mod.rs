@@ -385,7 +385,8 @@ where
 /// Returns the process exit code.
 pub async fn run(mut cli: Cli) -> i32 {
     cli.overrides.trust_project = cli.trust.trust_project_config;
-    runtime::init_tracing(cli.verbose, cli.quiet);
+    let says_caps_itself = matches!(cli.command, Commands::Eval(_));
+    runtime::init_tracing(cli.verbose, cli.quiet, says_caps_itself);
 
     let mode = if cli.json {
         OutputMode::Json
