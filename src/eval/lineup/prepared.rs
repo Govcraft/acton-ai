@@ -9,18 +9,16 @@ use acton_reactive::prelude::*;
 use runtime::sync::CancellationToken;
 use tokio::time::{timeout, Instant};
 
-use super::actor::{
-    self, EndLineup, LineupOver, RanLineup, RunLineup, Running, Seat, Table, LINEUP_FILE,
-};
+use super::actor::{self, EndLineup, LineupOver, RanLineup, RunLineup, Running, Seat, Table};
+use super::folder::{Folder, TAKEN};
 use super::lanes::{lanes, shares, Lane, WhyInTurn};
 use super::setup::{folder_names, LineupNotice, LineupSetup};
 use super::{LineupError, LineupErrorKind, LineupResults};
 use crate::accounting::BudgetStatus;
-use crate::again::files::FilesCopy;
-use crate::eval::copies::{self, NotCopied};
+use crate::eval::copies::{self, Copies, NotCopied};
 use crate::eval::evaluation::Evaluation;
 use crate::eval::place::Place;
-use crate::eval::setup::{EvalSetup, EvaluationError};
+use crate::eval::setup::{EvalSetup, EvaluationError, EvaluationErrorKind};
 use crate::facade::{ActonAI, FinalUsage};
 use crate::job::{JobFacts, JobSetup, Out};
 use crate::llm::SamplingParams;
@@ -48,8 +46,8 @@ const LONGEST_GOODBYE: Duration = Duration::from_secs(1);
 /// - Models that would slow each other down, or spend under one cap, run one
 ///   after another. The others run side by side. [`notices`](Self::notices)
 ///   says which and why.
-/// - A job that can change files works in a copy of the repository for each
-///   candidate, so that none finds the work of another.
+/// - Each trial of a job that can change files works in a copy of the
+///   repository, so that none finds the work of another.
 /// - All of them count on one set of books.
 ///
 /// ```no_run
@@ -77,7 +75,7 @@ pub struct Lineup {
     /// In the order they were started: the first holds the books when no
     /// engine does.
     evaluations: Vec<Evaluation>,
-    copies: Vec<FilesCopy>,
+    copies: Option<Copies>,
     notices: Vec<LineupNotice>,
 }
 
@@ -104,8 +102,10 @@ pub struct CandidateFacts {
     pub at_once: usize,
     /// How many trials it has to run.
     pub trials: usize,
-    /// Its own folder, with its `results.json` and records, when files are
-    /// kept.
+    /// The folder it works in, with its `results.json` and records, when
+    /// files are kept. Beside an earlier line-up that is one in the folder
+    /// `unfinished`, and the files move out of there once every candidate
+    /// has its results.
     pub out: Option<PathBuf>,
 }
 
@@ -116,20 +116,21 @@ pub struct LineupUsage {
     /// What all of its candidates used together. For a line-up
     /// [beside](Lineup::prepare_beside) an engine it is the engine's.
     pub usage: FinalUsage,
-    /// The folders with copies of the files that could not be removed.
-    pub copies_left: Vec<PathBuf>,
+    /// The folder with copies of the files, when it could not be removed.
+    pub copies_left: Option<PathBuf>,
 }
 
 /// What is started so far, to be taken down again when a start fails.
 #[derive(Default)]
 struct Begun {
     evaluations: Vec<Evaluation>,
-    copies: Vec<FilesCopy>,
+    copies: Option<Copies>,
 }
 
 impl Begun {
-    /// Takes all of it down, and returns the copies that are left.
-    async fn end(self) -> Vec<PathBuf> {
+    /// Takes all of it down, and returns the folder with copies when that is
+    /// left.
+    async fn end(self) -> Option<PathBuf> {
         for evaluation in self.evaluations.into_iter().rev() {
             let _usage = evaluation.shutdown(LONGEST_GOODBYE).await;
         }
@@ -137,13 +138,9 @@ impl Begun {
     }
 }
 
-/// Removes `copies`, and returns the folders that are still there.
-async fn removed(copies: Vec<FilesCopy>) -> Vec<PathBuf> {
-    let mut left = Vec::new();
-    for copy in copies {
-        left.extend(copy.remove().await.err());
-    }
-    left
+/// Removes `copies`, and returns their folder when it is still there.
+async fn removed(copies: Option<Copies>) -> Option<PathBuf> {
+    copies?.remove().await
 }
 
 impl Lineup {
@@ -224,41 +221,49 @@ impl Lineup {
             NotCopied::NotInGit(workspace) => LineupErrorKind::NotInGit { workspace },
             NotCopied::LeftOutByGit(workspace) => LineupErrorKind::LeftOutByGit { workspace },
         })?;
-        let in_copies = workspace.is_some();
-        let mut jobs = Vec::with_capacity(candidates.len());
         if let Some(workspace) = workspace {
-            // All of them before the first job starts, so that each has the
-            // files as they are now.
-            for _ in &candidates {
-                let copy = FilesCopy::of(&workspace).await.map_err(no_copy)?;
-                jobs.push(job.clone().working_in(copy.workspace()));
-                begun.copies.push(copy);
-            }
-        } else {
-            jobs.resize(candidates.len(), job.clone());
+            let copies = Copies::of(&workspace).await;
+            begun.copies = Some(copies.map_err(|why| LineupErrorKind::NoCopy { why })?);
         }
+        let snapshot = begun.copies.as_ref().map(Copies::snapshot);
+        // A model on this machine or this network has one trial at a time.
+        let eval = EvalSetup {
+            alone_on_a_machine: true,
+            ..eval
+        };
 
-        let folders = folder_names(&candidates, LINEUP_FILE);
-        let out = eval.out.clone();
+        let folders = folder_names(&candidates, &TAKEN);
+        let (place, left_over) = match eval.out.clone() {
+            None => (None, None),
+            Some(out) => {
+                let looking = tokio::task::spawn_blocking(move || {
+                    let folder = Folder::look(out);
+                    let left_over = folder.left_over();
+                    (Some(folder), left_over)
+                });
+                looking.await.map_err(|error| {
+                    let path = eval.out.clone().unwrap_or_default();
+                    let why = error.to_string();
+                    for_all(EvaluationErrorKind::NoFolder { path, why }.into())
+                })?
+            }
+        };
         let mut seats: Vec<Seat> = Vec::with_capacity(candidates.len());
         let mut asks: Vec<Asked> = Vec::with_capacity(candidates.len());
-        let each = candidates.into_iter().zip(jobs).zip(folders);
-        for (at, ((candidate, job), folder)) in each.enumerate() {
+        for (candidate, folder) in candidates.into_iter().zip(folders) {
             let mut eval = eval.clone();
-            if let Some(out) = &out {
-                eval = eval.out(out.join(&folder));
+            if let Some(place) = &place {
+                eval = eval.out(place.of_model(&folder));
             }
-            if let Some(copy) = begun.copies.get(at) {
-                if let Some(grader) = eval.grader.take() {
-                    eval.grader = Some(copies::judging_in(grader, copy).await);
-                }
-            }
-            let job = job.further_overriding(candidate.over).no_stand_ins();
+            let job = job
+                .clone()
+                .further_overriding(candidate.over)
+                .no_stand_ins();
             // The first holds the books for the others.
             let first = begun.evaluations.first();
             let books = engine.or_else(|| first.map(|first| first.plan().job.engine()));
             let books = books.cloned();
-            let evaluation = Box::pin(Evaluation::starting(job, eval, books.as_ref(), true))
+            let evaluation = Box::pin(Evaluation::starting(job, eval, books.as_ref(), snapshot))
                 .await
                 .map_err(|why| LineupErrorKind::Candidate {
                     name: candidate.name.clone(),
@@ -272,10 +277,6 @@ impl Lineup {
                 plan: Arc::clone(&plan),
             });
             begun.evaluations.push(evaluation);
-            if let Some(copy) = begun.copies.get(at) {
-                let closed = copies::close(copy, plan.job.engine()).await;
-                closed.map_err(no_copy)?;
-            }
             let asked = Asked {
                 provider: facts.provider,
                 sampling: facts.sampling,
@@ -295,12 +296,14 @@ impl Lineup {
             None => None,
         };
         let lanes = lanes(&shared_by(&begun.evaluations, caps.as_ref()));
-        let notices = notices(&begun.evaluations, &seats, &lanes, &eval, in_copies, &job);
+        let copies = begun.copies.as_ref();
+        let mut notices = notices(&begun.evaluations, &seats, &lanes, &eval, copies, &job);
+        notices.extend(left_over.map(|folder| LineupNotice::LeftOver { folder }));
         let table = Arc::new(Table {
             id: LineupId::new(),
             seats,
             lanes: lanes.into_iter().map(|lane| lane.candidates).collect(),
-            out,
+            folder: place,
         });
         let mut runtime = match begun.evaluations.first() {
             Some(first) => first.runtime(),
@@ -456,7 +459,7 @@ fn notices(
     seats: &[Seat],
     lanes: &[Lane],
     eval: &EvalSetup,
-    copies: bool,
+    copies: Option<&Copies>,
     job: &JobSetup,
 ) -> Vec<LineupNotice> {
     let of_the_cases = evaluations.first().map(Evaluation::notices);
@@ -485,18 +488,16 @@ fn notices(
             candidates: named(&slowed),
         });
     }
-    if copies {
-        notices.push(LineupNotice::WorkInCopies);
+    if let Some(copies) = copies {
+        let room = copies.room();
+        notices.push(LineupNotice::WorkInCopies {
+            each: room.files,
+            shared: room.history,
+        });
         let (servers, folders) = job.reaches_besides();
         if !(servers.is_empty() && folders.is_empty()) {
             notices.push(LineupNotice::NotCopied { servers, folders });
         }
     }
     notices
-}
-
-fn no_copy(why: impl fmt::Display) -> LineupErrorKind {
-    LineupErrorKind::NoCopy {
-        why: why.to_string(),
-    }
 }

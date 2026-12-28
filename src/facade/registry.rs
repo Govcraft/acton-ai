@@ -27,7 +27,9 @@ use crate::clock::TimeSource;
 use crate::config::keeper::{ModelSettings, ModelSettingsAre, ModelTaken};
 use crate::config::redact::Unprinted;
 use crate::config::{model_name, Caller, ModelFileConfig};
-use crate::llm::{InitLLMProvider, LLMProvider, ProviderConfig, ReasoningEffort, ShareLimit};
+use crate::llm::{
+    InitLLMProvider, LLMProvider, ProviderConfig, ProviderType, ReasoningEffort, ShareLimit,
+};
 use crate::providers::{check_effort, ProviderFacts, ProviderLocation};
 use acton_reactive::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -124,7 +126,7 @@ pub(crate) struct Founding {
     /// for.
     pub(crate) entries: HashMap<String, ProviderConfig>,
     /// Who counts the requests of each entry that has a rate limit.
-    pub(crate) pacers: HashMap<String, ActorHandle>,
+    pub(crate) pacers: HashMap<String, Lent>,
     /// The entries whose models ask theirs already.
     pub(crate) shared: BTreeSet<String>,
     #[cfg(any(feature = "tls-ring", feature = "fips"))]
@@ -172,7 +174,7 @@ struct Peers {
 pub(crate) struct ProviderRegistry {
     publish: Option<watch::Sender<Arc<Roster>>>,
     entries: Unprinted<HashMap<String, ProviderConfig>>,
-    pacers: HashMap<String, ActorHandle>,
+    pacers: HashMap<String, Lent>,
     /// The entries with a rate limit that several models share.
     shared: BTreeSet<String>,
     #[cfg(any(feature = "tls-ring", feature = "fips"))]
@@ -186,6 +188,39 @@ pub(crate) struct ProviderRegistry {
     /// What the services said they have.
     lists: Lists,
     time: TimeSource,
+}
+
+/// Asks for the rate limits of a runtime, for one that works beside it. The
+/// answer comes once every provider here counts with the same pacer.
+#[acton_message]
+pub(crate) struct LendLimits;
+
+/// Reply to [`LendLimits`].
+#[acton_message]
+pub(crate) struct LimitsLent {
+    /// By the entry each is of.
+    pub(crate) limits: HashMap<String, Lent>,
+}
+
+/// Who counts the requests of one entry, and what they are held to.
+#[derive(Debug, Clone)]
+pub(crate) struct Lent {
+    pub(crate) service: ProviderType,
+    pub(crate) per_minute: u32,
+    pub(crate) pacer: ActorHandle,
+}
+
+impl Lent {
+    /// Whether the requests of a provider with `config`, which has the same
+    /// name, count here too: it asks the same service under the same limit.
+    pub(crate) fn is_for(&self, config: &ProviderConfig) -> bool {
+        self.service == config.provider_type
+            && self.per_minute == config.rate_limit.requests_per_minute
+    }
+}
+
+impl Request for LendLimits {
+    type Response = LimitsLent;
 }
 
 /// The actor of a model on its way in runs.
@@ -241,6 +276,21 @@ impl ProviderRegistry {
                     Reply::pending(async move { to.send(ask).await })
                 }
             }
+        });
+
+        builder.mutate_on::<LendLimits>(|actor, ctx| {
+            let asker = ctx.reply_envelope();
+            let limits = actor.model.pacers.clone();
+            let mut to_share = Vec::new();
+            for (entry, lent) in &limits {
+                to_share.extend(actor.model.share(entry, &lent.pacer));
+            }
+            Reply::pending(async move {
+                for (main, share) in to_share {
+                    tell_to_share(&main, share).await;
+                }
+                asker.send(LimitsLent { limits }).await;
+            })
         });
 
         builder.mutate_on::<ModelSettingsAre>(|actor, ctx| {
@@ -367,6 +417,16 @@ impl ProviderRegistry {
             .as_ref()
             .map(|publish| publish.borrow().clone())
             .unwrap_or_default()
+    }
+
+    /// What to tell the entry's own model, which counted alone until now.
+    /// `None` when it shares its limit already.
+    fn share(&mut self, entry: &str, pacer: &ActorHandle) -> Option<(ActorHandle, ShareLimit)> {
+        if !self.shared.insert(entry.to_string()) {
+            return None;
+        }
+        let main = self.roster().get(entry)?.handle.clone();
+        Some((main, ShareLimit(pacer.clone())))
     }
 
     /// Takes a request for a model.
@@ -584,28 +644,29 @@ fn start(actor: &mut ManagedActor<Started, ProviderRegistry>, name: String) -> D
         _ => init,
     };
     let (init, share) = match actor.model.pacers.get(&entry).cloned() {
-        Some(pacer) => {
-            // The entry's own model counted alone until now.
-            let first = actor.model.shared.insert(entry.clone());
-            let roster = actor.model.roster();
-            let main = first.then(|| roster.get(&entry).map(|one| one.handle.clone()));
-            let share = main.flatten().map(|main| (main, ShareLimit(pacer.clone())));
+        Some(Lent { pacer, .. }) => {
+            let share = actor.model.share(&entry, &pacer);
             (init.with_pacer(pacer), share)
         }
         None => (init, None),
     };
     Reply::pending(async move {
         if let Some((main, share)) = share {
-            // Asked, so that what it sent counts before the new model's first
-            // request. It never waits for this actor. One that is stopping
-            // sends nothing more, so nothing is missed without its answer.
-            if let Err(error) = main.ask(share).await {
-                tracing::debug!(%error, "a provider did not share its count");
-            }
+            tell_to_share(&main, share).await;
         }
         let handle = LLMProvider::spawn_as(&mut runtime, init).await;
         me.send(ActorStarted { name, handle }).await;
     })
+}
+
+/// Has `main` count with a pacer. Asked, so that what it sent counts before
+/// the first request of whoever counts there next. It never waits for the
+/// registry. One that is stopping sends nothing more, so nothing is missed
+/// without its answer.
+async fn tell_to_share(main: &ActorHandle, share: ShareLimit) {
+    if let Err(error) = main.ask(share).await {
+        tracing::debug!(%error, "a provider did not share its count");
+    }
 }
 
 /// Tells everyone who asked for a model why it doesn't run, and stops what

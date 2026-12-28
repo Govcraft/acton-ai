@@ -39,7 +39,7 @@ pub mod spinner;
 pub mod style;
 #[cfg(all(unix, feature = "pictures"))]
 mod terminal_clipboard;
-mod text;
+pub(crate) mod text;
 pub mod tool_render;
 mod tool_view;
 mod turn_news;

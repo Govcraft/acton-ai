@@ -104,6 +104,11 @@ impl FilesCopy {
     /// changes not yet committed, and the files git neither tracks nor
     /// ignores.
     pub(crate) async fn of(workspace: &Path) -> Result<Self, NoCopy> {
+        Self::kept_in(&std::env::temp_dir(), workspace).await
+    }
+
+    /// The same, in a new folder in `place`.
+    pub(crate) async fn kept_in(place: &Path, workspace: &Path) -> Result<Self, NoCopy> {
         if let Some(why) = why_no_copy(workspace).await {
             return Err(NoCopy::Never(why));
         }
@@ -120,10 +125,7 @@ impl FilesCopy {
             .and_then(|workspace| workspace.strip_prefix(&really).map(Path::to_path_buf).ok())
             .unwrap_or_default();
 
-        let kept = tempfile::Builder::new()
-            .prefix("acton-ai-again-")
-            .tempdir()
-            .map_err(|error| NoCopy::Failed(format!("no temporary folder: {error}")))?;
+        let kept = folder_in(place).map_err(no_folder)?;
         let clone = kept.path().join("files");
         let (from, to) = (top.display().to_string(), clone.display().to_string());
         // `--no-hardlinks`: the copy shares no file with the repository,
@@ -168,6 +170,48 @@ impl FilesCopy {
             top: really,
             clone,
         })
+    }
+
+    /// A copy of this copy as it is now, in a new folder in `place`.
+    ///
+    /// The two share the files that hold git's history, as links to one file
+    /// on disk, so a further copy takes the room of its own files only. Git
+    /// never writes to such a file once it is there: it makes a new one or
+    /// takes the name away, and neither is seen in the other copy. A command
+    /// that makes one writable and writes to it is seen in both.
+    pub(crate) async fn once_more_in(&self, place: &Path) -> Result<Self, NoCopy> {
+        let kept = folder_in(place).map_err(no_folder)?;
+        let (from, to) = (self.clone.clone(), kept.path().join("files"));
+        let inside = self.workspace.strip_prefix(&self.clone);
+        let workspace = to.join(inside.unwrap_or(Path::new("")));
+        let clone = to.clone();
+        let copying =
+            tokio::task::spawn_blocking(move || tree_like(&from, &to, &from.join(HISTORY), false));
+        let copied = copying.await.map_err(std::io::Error::other);
+        copied
+            .and_then(|copied| copied)
+            .map_err(|error| NoCopy::Failed(error.to_string()))?;
+        Ok(Self {
+            kept,
+            top: self.top.clone(),
+            clone,
+            workspace,
+        })
+    }
+
+    /// How much room the copy takes.
+    pub(crate) async fn room(&self) -> Room {
+        let clone = self.clone.clone();
+        let measuring = tokio::task::spawn_blocking(move || {
+            let history = clone.join(HISTORY);
+            let all = bytes_in(&clone);
+            let shared = bytes_in(&history);
+            Room {
+                files: all.saturating_sub(shared),
+                history: shared,
+            }
+        });
+        measuring.await.unwrap_or_default()
     }
 
     /// The copy of the workspace: where a run's tools work.
@@ -229,6 +273,87 @@ impl FilesCopy {
         }
         Ok(())
     }
+}
+
+/// Where a clone keeps git's history.
+const HISTORY: &str = ".git/objects";
+
+/// The room a copy takes on disk, in bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Room {
+    /// What every further copy takes as well.
+    pub(crate) files: u64,
+    /// What further copies share with it.
+    pub(crate) history: u64,
+}
+
+/// A new folder in `place` that only this person can open.
+fn folder_in(place: &Path) -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix("acton-ai-again-")
+        .tempdir_in(place)
+}
+
+fn no_folder(error: std::io::Error) -> NoCopy {
+    NoCopy::Failed(format!("no temporary folder: {error}"))
+}
+
+/// Makes `to` a copy of the folder `from`. A link becomes the same link, and
+/// a file in `shared` is one more name for the same file where the file
+/// system can do that. What is none of these, such as a pipe, is left out.
+fn tree_like(from: &Path, to: &Path, shared: &Path, sharing: bool) -> std::io::Result<()> {
+    let sharing = sharing || from == shared;
+    std::fs::create_dir(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let (theirs, ours) = (entry.path(), to.join(entry.file_name()));
+        let kind = entry.file_type()?;
+        let copied = if kind.is_dir() {
+            tree_like(&theirs, &ours, shared, sharing)
+        } else if kind.is_symlink() {
+            same_link(&theirs, &ours)
+        } else if kind.is_file() {
+            let linked = sharing && std::fs::hard_link(&theirs, &ours).is_ok();
+            if linked {
+                Ok(())
+            } else {
+                std::fs::copy(&theirs, &ours).map(drop)
+            }
+        } else {
+            Ok(())
+        };
+        copied.map_err(|error| match kind.is_dir() {
+            // It names the file already.
+            true => error,
+            false => std::io::Error::new(
+                error.kind(),
+                format!("{} was not copied: {error}", entry.path().display()),
+            ),
+        })?;
+    }
+    Ok(())
+}
+
+fn same_link(from: &Path, to: &Path) -> std::io::Result<()> {
+    let target = std::fs::read_link(from)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, to)?;
+    #[cfg(not(unix))]
+    let _ = (target, to);
+    Ok(())
+}
+
+/// The bytes of all files in `folder`. What can't be read counts nothing.
+fn bytes_in(folder: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return 0;
+    };
+    let sizes = entries.flatten().map(|entry| match entry.file_type() {
+        Ok(kind) if kind.is_dir() => bytes_in(&entry.path()),
+        Ok(kind) if kind.is_file() => entry.metadata().map_or(0, |about| about.len()),
+        _ => 0,
+    });
+    sizes.sum()
 }
 
 /// Makes each of `names` in `ours` what it is in `theirs`: the same file, the
@@ -723,5 +848,98 @@ mod tests {
         // temporary folder is not in one.
         let made = FilesCopy::of(plain.path()).await;
         assert_eq!(made.err(), Some(NoCopy::Never(WhyNoCopy::NotInGit)));
+    }
+
+    /// A shallow repository is one `git clone` can't share the history of.
+    #[tokio::test]
+    async fn a_further_copy_is_the_same_and_shares_the_history_only() {
+        let whole = repository().await;
+        std::fs::write(whole.path().join("kept.txt"), "second\n").expect("written");
+        commit(whole.path()).await;
+        let place = tempfile::tempdir().expect("a folder");
+        let shallow = place.path().join("shallow");
+        let from = format!("file://{}", whole.path().display());
+        let to = shallow.display().to_string();
+        let clone = ["clone", "--quiet", "--depth", "1", &from, &to];
+        git(place.path(), &clone).await.expect("git clones");
+        std::fs::write(shallow.join("new.txt"), "new\n").expect("written");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("kept.txt", shallow.join("link")).expect("linked");
+
+        for at in [whole.path(), &shallow] {
+            let first = FilesCopy::of(at).await.expect("a copy is made");
+            let further = first.once_more_in(place.path()).await.expect("another");
+            for asked in [&["status", "--short"][..], &["log", "--format=%H"]] {
+                let of = async |copy: &FilesCopy| git(copy.workspace(), asked).await;
+                assert_eq!(of(&further).await, of(&first).await);
+            }
+            // What is done in one is not seen in the other.
+            std::fs::write(further.workspace().join("kept.txt"), "mine\n").expect("written");
+            commit(further.workspace()).await;
+            let _ = git(further.workspace(), &["gc", "--quiet", "--prune=now"]).await;
+            let kept = std::fs::read_to_string(first.workspace().join("kept.txt"));
+            assert_eq!(kept.expect("read"), "second\n");
+            git(first.workspace(), &["fsck"])
+                .await
+                .expect("it is whole");
+            let room = first.room().await;
+            assert!(room.files > 0 && room.history > 0, "{room:?}");
+            let folder = further.workspace().to_path_buf();
+            further.remove().await.expect("removed");
+            assert!(!folder.exists());
+            git(first.workspace(), &["fsck"])
+                .await
+                .expect("it is whole");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_further_copy_takes_no_room_for_the_history() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let repository = repository().await;
+        let first = FilesCopy::of(repository.path()).await.expect("a copy");
+        let place = tempfile::tempdir().expect("a folder");
+        let further = first.once_more_in(place.path()).await.expect("another");
+        let head = git(first.workspace(), &["rev-parse", "HEAD"]).await;
+        let head = head.expect("there is one");
+        let object = Path::new(HISTORY).join(&head[..2]).join(head[2..].trim());
+        let file = |copy: &FilesCopy, name: &Path| {
+            let about = std::fs::metadata(copy.workspace().join(name));
+            about.expect("it is there").ino()
+        };
+        assert_eq!(file(&first, &object), file(&further, &object));
+        // The person's own is never one of them.
+        let theirs = std::fs::metadata(repository.path().join(&object));
+        let theirs = theirs.expect("it is there");
+        assert_ne!(file(&first, &object), theirs.ino());
+        assert_eq!(theirs.nlink(), 1);
+        let own = Path::new("kept.txt");
+        assert_ne!(file(&first, own), file(&further, own));
+    }
+
+    /// No file can have a second name on another disk.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn where_no_file_can_be_shared_a_further_copy_has_its_own() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let repository = repository().await;
+        let first = FilesCopy::of(repository.path()).await.expect("a copy");
+        let device = |path: &Path| std::fs::metadata(path).map(|about| about.dev()).ok();
+        let memory = Path::new("/dev/shm");
+        let here = device(first.workspace());
+        if device(memory).is_none() || device(memory) == here {
+            eprintln!("skipped: there is one disk only");
+            return;
+        }
+        let place = tempfile::tempdir_in(memory).expect("a folder");
+        let further = first.once_more_in(place.path()).await.expect("another");
+        assert_ne!(device(further.workspace()), here);
+        git(further.workspace(), &["fsck"])
+            .await
+            .expect("it is whole");
+        assert_eq!(first.room().await.history, further.room().await.history);
     }
 }

@@ -20,13 +20,14 @@ use serde::Deserialize;
 
 use super::results::EvalResults;
 use super::trial::RECORDS_DIR;
+use super::written::Moved;
 use crate::record::writer::write_whole;
 
 pub(super) const RESULTS_FILE: &str = "results.json";
-const UNFINISHED: &str = "unfinished";
+pub(super) const UNFINISHED: &str = "unfinished";
 /// Where the earlier records wait, in `unfinished`, while the new ones are
 /// moved into their place.
-const REPLACED: &str = "replaced";
+pub(super) const REPLACED: &str = "replaced";
 
 /// The folder of one evaluation.
 #[derive(Debug, Clone)]
@@ -87,25 +88,8 @@ impl Place {
             Err(why) => why,
         };
         let mut why = format!("the results did not take the place of the earlier ones: {why}");
-        for (from, to, error) in moved.undo() {
-            why.push_str(&format!(
-                ". '{}' belongs in '{}' and could not be moved back: {error}",
-                from.display(),
-                to.display()
-            ));
-        }
-        let kept = Kept::of(self.keep_part(results, secrets));
-        match (&kept.file, &kept.not_written) {
-            (Some(file), _) => why.push_str(&format!(". They are in '{}'", file.display())),
-            (None, neither) => why.push_str(&format!(
-                ". They were not written elsewhere either: {}",
-                neither.as_deref().unwrap_or_default()
-            )),
-        }
-        Kept {
-            not_written: Some(why),
-            ..kept
-        }
+        why.push_str(&moved.undo());
+        Kept::elsewhere(why, self.keep_part(results, secrets))
     }
 
     /// Writes the results of a part of the trials, and says where they are.
@@ -118,20 +102,27 @@ impl Place {
     }
 
     /// Moves the records that `results` name to where they name them, and
-    /// those of the earlier results aside. `moved` lists every step.
+    /// the earlier results aside with theirs. `moved` lists every step.
+    ///
+    /// The earlier results go before any of their records does: a program
+    /// that is killed in between leaves none beside records of another run.
     fn bring_records(&self, results: &EvalResults, moved: &mut Moved) -> Result<(), String> {
         let aside = self.works_in.join(REPLACED);
+        let earlier = self.earlier();
+        if earlier.symlink_metadata().is_ok() {
+            moved
+                .step(&earlier, aside.join(RESULTS_FILE))
+                .map_err(|error| {
+                    format!("'{}' could not be replaced: {error}", earlier.display())
+                })?;
+        }
         let trials = results.cases.iter().flat_map(|case| &case.trials);
         for name in trials.filter_map(|trial| trial.record.as_ref()) {
             let (new, place) = (self.works_in.join(name), self.out.join(name));
             let failed =
                 |error: io::Error| format!("'{}' could not be replaced: {error}", place.display());
             if place.symlink_metadata().is_ok() {
-                let earlier = aside.join(name);
-                if let Some(folder) = earlier.parent() {
-                    std::fs::create_dir_all(folder).map_err(failed)?;
-                }
-                moved.step(&place, earlier).map_err(failed)?;
+                moved.step(&place, aside.join(name)).map_err(failed)?;
             }
             moved.step(&new, place.clone()).map_err(failed)?;
         }
@@ -183,30 +174,20 @@ impl Kept {
             },
         }
     }
-}
 
-/// The files that were moved, each from where to where, in order.
-#[derive(Debug, Default)]
-struct Moved {
-    steps: Vec<(PathBuf, PathBuf)>,
-}
-
-impl Moved {
-    fn step(&mut self, from: &Path, to: PathBuf) -> io::Result<()> {
-        std::fs::rename(from, &to)?;
-        self.steps.push((from.to_path_buf(), to));
-        Ok(())
-    }
-
-    /// Moves every file back, the last one first. Returns those that stayed:
-    /// where each is, where it belongs, and why.
-    fn undo(self) -> Vec<(PathBuf, PathBuf, io::Error)> {
-        let back = self.steps.into_iter().rev();
-        back.filter_map(|(from, to)| {
-            let error = std::fs::rename(&to, &from).err()?;
-            Some((to, from, error))
-        })
-        .collect()
+    /// What they come to when they are not where they were to be, for the
+    /// reason `why`, but `written` in another place.
+    pub(super) fn elsewhere(mut why: String, written: Result<PathBuf, String>) -> Self {
+        match &written {
+            Ok(file) => why.push_str(&format!(". They are in '{}'", file.display())),
+            Err(neither) => why.push_str(&format!(
+                ". They were not written elsewhere either: {neither}"
+            )),
+        }
+        Self {
+            file: written.ok(),
+            not_written: Some(why),
+        }
     }
 }
 

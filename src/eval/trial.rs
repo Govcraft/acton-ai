@@ -5,20 +5,24 @@
 //! other run is.
 
 use std::fmt;
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use acton_reactive::prelude::runtime::sync::CancellationToken;
+use futures::FutureExt as _;
 use tokio::time::timeout;
 
 use super::compare::Baseline;
+use super::copies::{judging_in, Snapshot};
 use super::failure::{held_against, TrialFailure};
 use super::grader::{Graded, Grader};
 use super::place::Place;
 use super::results::{DatasetInfo, Scored, TrialError, TrialResult};
 use super::verdict::Bar;
 use crate::again::bench::Trial;
+use crate::again::files::FilesCopy;
 use crate::case::{Case, Observed, Said};
 use crate::config::scrub::scrub_extra_body;
 use crate::error::{ActonAIError, FailureClass};
@@ -35,12 +39,18 @@ pub(super) const RECORDS_DIR: &str = "records";
 /// still be on its way. Both can come from one stop.
 const LONGEST_NEWS: Duration = Duration::from_millis(50);
 
+/// How long the job of one trial has to stop once that trial is over.
+const LONGEST_GOODBYE: Duration = Duration::from_secs(5);
+
 /// Everything the trials of one evaluation share. It is settled before the
 /// first of them and never changes.
 pub(super) struct Plan {
     pub(super) id: EvalId,
-    /// The job, set up once.
+    /// The job, set up once. With a [snapshot](Self::snapshot) it runs no
+    /// trial itself: each has a job of its own that goes by the same.
     pub(super) job: Job,
+    /// The files every trial starts from, when each works in a copy.
+    pub(super) snapshot: Option<Arc<Snapshot>>,
     pub(super) cases: Vec<Case>,
     pub(super) dataset: DatasetInfo,
     pub(super) trials: usize,
@@ -53,6 +63,13 @@ pub(super) struct Plan {
     /// The keys as they were at the start. A long evaluation renews its
     /// sign-in on the way.
     pub(super) keys_at_start: Secrets,
+}
+
+/// What runs a trial and what judges it.
+#[derive(Clone, Copy)]
+struct By<'a> {
+    job: &'a Job,
+    grader: Option<&'a Grader>,
 }
 
 // Not derived: the cases may hold what a person said.
@@ -153,15 +170,77 @@ impl Plan {
     /// Makes one trial under the turn ID `run`, and takes the keys out of
     /// what it came to.
     pub(super) async fn run(&self, trial: Trial, run: TurnId, stop: &CancellationToken) -> Home {
-        let mut home = self.score(trial, run, stop).await;
+        let mut home = match &self.snapshot {
+            Some(snapshot) => self.score_in_a_copy(snapshot, trial, run, stop).await,
+            None => {
+                let by = By {
+                    job: &self.job,
+                    grader: self.grader.as_ref(),
+                };
+                self.score(by, trial, run, stop).await
+            }
+        };
         if let Home::Scored(scored) = &mut home {
             without_keys(&mut scored.result, &self.keys().await);
         }
         home
     }
 
+    /// Runs one trial in a copy of `snapshot`, which is removed after it.
+    async fn score_in_a_copy(
+        &self,
+        snapshot: &Snapshot,
+        trial: Trial,
+        run: TurnId,
+        stop: &CancellationToken,
+    ) -> Home {
+        let copy = match snapshot.for_a_trial().await {
+            Ok(copy) => copy,
+            Err(why) => {
+                let why = format!("the files could not be copied: {why}");
+                return errored(trial, FailureClass::Configuration, why, 0);
+            }
+        };
+        let home = self.score_there(&copy, trial, run, stop).await;
+        // What is left of it goes with the snapshot, and is named then if it
+        // can't.
+        let _left = copy.remove().await;
+        home
+    }
+
+    /// Runs one trial with a job of its own in `copy`.
+    async fn score_there(
+        &self,
+        copy: &FilesCopy,
+        trial: Trial,
+        run: TurnId,
+        stop: &CancellationToken,
+    ) -> Home {
+        if stop.is_cancelled() {
+            return Home::Stopped;
+        }
+        let job = match self.job.once_more_in(copy.workspace()).await {
+            Ok(job) => job,
+            Err(_) if stop.is_cancelled() => return Home::Stopped,
+            Err(error) => return errored(trial, error.class(), error.to_string(), 0),
+        };
+        let grader = match &self.grader {
+            Some(grader) => Some(judging_in(grader, copy).await),
+            None => None,
+        };
+        let by = By {
+            job: &job,
+            grader: grader.as_ref(),
+        };
+        let scoring = self.score(by, trial, run, stop);
+        // One that panics leaves a job to stop and a copy to remove too.
+        let home = AssertUnwindSafe(scoring).catch_unwind().await;
+        let _on_the_books_of_all = job.shutdown(LONGEST_GOODBYE).await;
+        home.unwrap_or_else(|_| lost(trial))
+    }
+
     /// Runs one trial and checks its answer.
-    async fn score(&self, trial: Trial, run: TurnId, stop: &CancellationToken) -> Home {
+    async fn score(&self, by: By<'_>, trial: Trial, run: TurnId, stop: &CancellationToken) -> Home {
         let case = &self.cases[trial.case];
         let started = Instant::now();
         let record_file = self.record_file(trial);
@@ -172,7 +251,7 @@ impl Plan {
             // evaluation that is stopped leaves the trials it was in.
             input = input.record_to(file);
         }
-        let ran = match self.job.run_until(input, stop).await {
+        let ran = match by.job.run_until(input, stop).await {
             Ok(ran) => ran,
             Err(_) if stop.is_cancelled() => return Home::Stopped,
             Err(error) => {
@@ -208,7 +287,7 @@ impl Plan {
                 result.error = Some(TrialError::of(error.class(), error.to_string()));
             }
             (JobEnding::Answered(answer), Some(record), None) => {
-                let judging = self.judge(trial, &answer, record, record_file, stop);
+                let judging = self.judge(by, trial, &answer, record, record_file, stop);
                 let judged = tokio::select! {
                     biased;
                     () = stop.cancelled() => return Home::Stopped,
@@ -240,6 +319,7 @@ impl Plan {
     /// says why it could not be judged.
     async fn judge(
         &self,
+        by: By<'_>,
         trial: Trial,
         answer: &JobAnswer,
         record: RunRecord,
@@ -254,10 +334,10 @@ impl Plan {
         let graded = Graded::new(self.cases[trial.case].clone(), trial.number, &*text)
             .with_record(Arc::clone(&record))
             .kept_at(record_file)
-            .worked_in(self.job.facts().workspace);
-        let judged = held_against(graded, &seen, self.grader.as_ref()).await;
+            .worked_in(by.job.facts().workspace);
+        let judged = held_against(graded, &seen, by.grader).await;
         let met = judged.as_ref().is_ok_and(Vec::is_empty);
-        if self.grader.is_some() && !met {
+        if by.grader.is_some() && !met {
             // What stops a program can stop its grader as well, and what
             // that says then is no verdict. Its end can be seen before the
             // word to stop is.

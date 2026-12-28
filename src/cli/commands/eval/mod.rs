@@ -21,14 +21,15 @@ pub(crate) use report::doubted;
 use super::job::{self, JobFlags};
 use super::sampling::SamplingArgs;
 use crate::cli::error::CliError;
-use crate::cli::output::{OutputMode, OutputWriter};
+use crate::cli::output::{fitted, room_on, OutputMode, OutputWriter};
+use crate::cli::turn_shelf::megabytes;
 use crate::cli::{stopping, ConfigSource};
 use crate::error::ActonAIError;
 use crate::eval::{
     Bar, Baseline, DatasetFile, EvalNotice, EvalSetup, Evaluation, EvaluationEnding,
     EvaluationError, EvaluationErrorKind, EvaluationOver, Grader,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Options for the eval command.
@@ -103,10 +104,10 @@ pub struct EvalArgs {
     )]
     pub grader_timeout: u64,
 
-    /// Have a job that can change files work in a copy of its git
-    /// repository, so that the trials leave your files as they are. The copy
-    /// is removed at the end, with what the job did there. With --model each
-    /// model has a copy in any case.
+    /// Give each trial of a job that can change files a fresh copy of its git
+    /// repository, so that all start from the same files and yours stay as
+    /// they are. A copy is removed after its trial, with what the job did
+    /// there. --model does this in any case.
     #[arg(long)]
     pub copy: bool,
 
@@ -227,12 +228,15 @@ pub async fn execute<'a>(
     // After the file, which has to be there however the job comes down when
     // a person has ended the evaluation.
     let used = evaluation.shutdown(job::LONGEST_COUNT).await;
-    say_copies_left(used.copy_left.as_slice(), output);
+    say_copies_left(used.copy_left.as_deref(), output);
     let stopped = used.usage.stopped;
     let over = over?;
     let results = &over.results;
     let verdict = &results.verdict;
-    let reasons = verdict.reasons.iter().map(ToString::to_string).collect();
+    let reasons = verdict.reasons.iter();
+    let reasons = reasons
+        .map(|missed| report::of_the_bar(missed, results.comparison.as_ref()))
+        .collect();
     if results.summary.trials == 0 && over.ending != EvaluationEnding::Finished {
         say_what_is_there(&over, output);
         return Err(CliError::eval_undecided(reasons));
@@ -242,7 +246,9 @@ pub async fn execute<'a>(
         OutputMode::Json => output.write_json(results)?,
         OutputMode::Plain => {
             let file = over.file.as_ref().map(|path| path.display().to_string());
-            output.write_line(report::render(results, file.as_deref()).trim_end())?;
+            let text = report::render(results, file.as_deref());
+            let room = room_on(&std::io::stdout());
+            output.write_line(&fitted(text.trim_end(), room, 0))?;
         }
     }
     say_what_is_there(&over, output);
@@ -275,12 +281,12 @@ fn or_not_written(
     failure
 }
 
-/// Names the copies of the files that could not be removed. They take room,
-/// so it is said to a quiet command too.
-fn say_copies_left(folders: &[PathBuf], output: &OutputWriter) {
-    for folder in folders {
+/// Names the folder with copies of the files that could not be removed. They
+/// take room, so it is said to a quiet command too.
+fn say_copies_left(folder: Option<&Path>, output: &OutputWriter) {
+    if let Some(folder) = folder {
         let _ = output.status(&format!(
-            "a copy of the files could not be removed: '{}'",
+            "the copies of the files could not be removed: '{}'",
             folder.display()
         ));
     }
@@ -387,7 +393,7 @@ fn not_prepared(error: EvaluationError, no_provider: Option<CliError>) -> CliErr
         let folder = folder.display();
         let kind = error.kind;
         return CliError::request(format!(
-            "{kind}. A copy of the files could not be removed: '{folder}'"
+            "{kind}. The copies of the files could not be removed: '{folder}'"
         ));
     }
     match error.kind {
@@ -433,16 +439,37 @@ fn in_words(notice: &EvalNotice, job: &str) -> Option<String> {
                 if tools.len() == 1 { "it" } else { "them" },
             ))
         }
-        EvalNotice::WorksInACopy => Some(
-            "the job can change files, so it works in a copy of the repository, which is removed \
-             at the end. Files that git ignores are not in it"
+        EvalNotice::WorksInPlace => Some(
+            "the trials work in your own files and see what earlier ones did there. With --copy \
+             each starts from the same files"
                 .to_string(),
         ),
+        EvalNotice::WorksInCopies { each, shared } => Some(in_copies(*each, *shared)),
         EvalNotice::NotCopied { servers, folders } => Some(format!(
-            "{} can't be copied, so the job can change something there",
+            "{} can't be copied, so one trial can find there what another did",
             not_copied(servers, folders)
         )),
     }
+}
+
+/// How large the copies are before a person is told, in bytes. Fewer are made
+/// and gone before anyone misses the room.
+const LARGE: u64 = 100 * 1024 * 1024;
+
+/// What to say of trials that work in copies, where one takes `each` bytes
+/// and all of them share `shared` bytes of git's history.
+fn in_copies(each: u64, shared: u64) -> String {
+    let mut said = "the job can change files, so each trial works in a fresh copy of the \
+                    repository, which is removed after it. Files that git ignores are not in it"
+        .to_string();
+    if each.max(shared) >= LARGE {
+        said.push_str(&format!(
+            ". A copy takes {}, and git's history {} once for all of them",
+            megabytes(each),
+            megabytes(shared)
+        ));
+    }
+    said
 }
 
 /// Names what a job reaches outside a copy of its files.

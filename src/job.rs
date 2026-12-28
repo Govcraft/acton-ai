@@ -117,7 +117,7 @@ mod runs;
 mod setup;
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -245,7 +245,19 @@ impl Job {
 
     async fn starting(setup: JobSetup, beside: Option<ActonAI>) -> Result<Self, JobError> {
         let at_once = setup.at_once;
-        let ready = Arc::new(Ready::start(setup, beside).await?);
+        Self::of(Ready::start(setup, beside).await?, at_once).await
+    }
+
+    /// The same job once more, beside this one and for one run at a time,
+    /// with its tools in `workspace`. It goes by what was settled for this
+    /// one, whatever has happened to the files that was read from.
+    pub(crate) async fn once_more_in(&self, workspace: &Path) -> Result<Self, JobError> {
+        let ready = on_heap(|| self.ready.once_more_in(workspace)).await?;
+        Self::of(ready, 1).await
+    }
+
+    async fn of(ready: Ready, at_once: usize) -> Result<Self, JobError> {
+        let ready = Arc::new(ready);
         match supervised(&ready, at_once).await {
             Ok((runs, kept)) => Ok(Self { ready, runs, kept }),
             Err(why) => {
@@ -349,7 +361,7 @@ impl Job {
         let until = Instant::now() + limit;
         if let Some(runs) = self.handle() {
             if let Err(error) = runs.ask_with_timeout(EndRuns, limit).await {
-                tracing::warn!(%error, job = %self.ready.rules.name, "not every run was over");
+                tracing::warn!(%error, job = %self.ready.name(), "not every run was over");
             }
         }
         let left = || until.saturating_duration_since(Instant::now());

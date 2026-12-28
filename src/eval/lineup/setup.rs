@@ -120,24 +120,39 @@ pub enum LineupNotice {
         /// Their names.
         candidates: Vec<String>,
     },
-    /// The job can change files, so each candidate works in a copy of the
-    /// repository. Files that git ignores are not in it, such as `.env` and
-    /// what a build made.
-    WorkInCopies,
+    /// The job can change files, so each trial works in a copy of the
+    /// repository, and all of them start from the same files. Files that git
+    /// ignores are not in it, such as `.env` and what a build made.
+    WorkInCopies {
+        /// How many bytes the copy of one trial takes. As many copies are
+        /// there at once as trials run, and one more that they are made
+        /// from.
+        each: u64,
+        /// How many bytes git's history takes, which is there once for all
+        /// of them.
+        shared: u64,
+    },
     /// The job can change files, and what it reaches here is not copied:
-    /// one candidate can find what another did.
+    /// one trial can find what another did.
     NotCopied {
         /// The job's MCP servers.
         servers: Vec<String>,
         /// The folders outside the workspace its commands may write in.
         folders: Vec<PathBuf>,
     },
+    /// Results of an earlier line-up are in this folder, and this one does
+    /// not use them. Its program was killed while they took the place of
+    /// others. They go when a later line-up takes the place of this one.
+    LeftOver {
+        /// The folder `unfinished`.
+        folder: PathBuf,
+    },
 }
 
 /// A folder's name for each of `candidates`, in their order. Each is one
 /// that no other has, also where a disk does not tell `A` from `a`.
-pub(super) fn folder_names(candidates: &[Candidate], reserved: &str) -> Vec<String> {
-    let mut taken = vec![reserved.to_ascii_lowercase()];
+pub(super) fn folder_names(candidates: &[Candidate], taken: &[&str]) -> Vec<String> {
+    let mut taken: Vec<String> = taken.iter().map(|it| it.to_ascii_lowercase()).collect();
     let mut names = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         let mut plain = String::new();
@@ -176,11 +191,12 @@ mod tests {
             "qwen3:4b",
             "../..",
             "lineup.json",
+            "Unfinished",
             "模型",
         ];
         let candidates = names.map(Candidate::new);
         assert_eq!(
-            folder_names(&candidates, "lineup.json"),
+            folder_names(&candidates, &["lineup.json", "unfinished"]),
             [
                 "luna",
                 "luna-effort-high",
@@ -189,6 +205,7 @@ mod tests {
                 "qwen3-4b",
                 "model",
                 "lineup.json-2",
+                "Unfinished-2",
                 "model-2",
             ]
         );

@@ -578,6 +578,54 @@ impl Change {
     pub fn between(old: &str, new: &str, extent: Extent, limits: &Limits) -> Self {
         compared(old, new, true, &mut Cutter::new(extent, *limits))
     }
+
+    /// The rows to show of a long text: what changed, with `around` of the
+    /// lines that stay on each side of it to say where it is. The other lines
+    /// that stay are only counted.
+    ///
+    /// A single line is never counted: it takes no more room than the words
+    /// that would stand for it.
+    ///
+    /// ```
+    /// use acton_ai::approval::{Change, ChangePart, Extent, Limits};
+    ///
+    /// let (old, new) = ("one\ntwo\nthree\nfour\n", "one\ntwo\nthree\n4\n");
+    /// let change = Change::between(old, new, Extent::Whole, &Limits::default());
+    /// let parts = change.folded(1);
+    /// assert_eq!(parts[0], ChangePart::Same(2));
+    /// assert!(matches!(parts[1], ChangePart::Row(row) if row.text == "three"));
+    /// ```
+    #[must_use]
+    pub fn folded(&self, around: usize) -> Vec<ChangePart<'_>> {
+        let mut parts = Vec::new();
+        let mut at = 0;
+        for run in self.rows.chunk_by(|one, next| one.kind == next.kind) {
+            // Before the first change and after the last, only the side that
+            // faces it needs lines around it.
+            let before = if at == 0 { 0 } else { around };
+            at += run.len();
+            let after = if at == self.rows.len() { 0 } else { around };
+            let same = run.len().saturating_sub(before.saturating_add(after));
+            if same < 2 || run.iter().any(|row| row.kind != ChangeKind::Kept) {
+                parts.extend(run.iter().map(ChangePart::Row));
+                continue;
+            }
+            parts.extend(run[..before].iter().map(ChangePart::Row));
+            parts.push(ChangePart::Same(same));
+            parts.extend(run[run.len() - after..].iter().map(ChangePart::Row));
+        }
+        parts
+    }
+}
+
+/// A part of a [folded](Change::folded) change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChangePart<'a> {
+    /// A line to show.
+    Row(&'a ChangeRow),
+    /// So many lines that are the same in both texts and near no change.
+    Same(usize),
 }
 
 /// One line of a [`Change`].
@@ -1006,4 +1054,48 @@ pub(crate) fn cannot_be_seen(c: char) -> bool {
         // text a model reads.
         | '\u{E0000}'..='\u{E0FFF}'
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A change folded to three lines around: the lines with a sign before
+    /// them, and how many are only counted.
+    fn folded(old: &str, new: &str) -> Vec<String> {
+        let change = Change::between(old, new, Extent::Whole, &Limits::default());
+        let told = |part: &ChangePart<'_>| match part {
+            ChangePart::Same(many) => format!("({many})"),
+            ChangePart::Row(row) => match row.kind {
+                ChangeKind::Added => format!("+{}", row.text),
+                ChangeKind::Removed => format!("-{}", row.text),
+                _ => row.text.clone(),
+            },
+        };
+        change.folded(3).iter().map(told).collect()
+    }
+
+    #[test]
+    fn a_folded_change_keeps_the_few_lines_around_it() {
+        let old: String = (1..=30).map(|n| format!("{n}.\n")).collect();
+        let new = old.replace("10.\n", "ten\n").replace("20.\n", "twenty\n");
+        let all = [
+            "(6)", "7.", "8.", "9.", "-10.", "+ten", "11.", "12.", "13.", "(3)", "17.", "18.",
+            "19.", "-20.", "+twenty", "21.", "22.", "23.", "(7)",
+        ];
+        assert_eq!(folded(&old, &new), all);
+    }
+
+    #[test]
+    fn a_folded_change_leaves_out_no_single_line() {
+        let all = ["a", "b", "c", "d", "-e", "+!"];
+        assert_eq!(folded("a\nb\nc\nd\ne\n", "a\nb\nc\nd\n!\n"), all);
+    }
+
+    #[test]
+    fn a_folded_change_shows_all_that_came_or_went() {
+        assert_eq!(folded("", "one\ntwo\n"), ["+one", "+two"]);
+        assert_eq!(folded("one\n", ""), ["-one"]);
+        assert_eq!(folded("a\nb\nc\n", "a\nb\nc\n"), ["(3)"]);
+    }
 }

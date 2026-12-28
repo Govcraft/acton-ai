@@ -32,7 +32,7 @@ const LONGEST_WAIT: Duration = Duration::from_secs(5);
 
 /// The file in a conversation's folder that a chat holds a lock on while
 /// it is open.
-const MARK: &str = "open.lock";
+pub(crate) const MARK: &str = "open.lock";
 
 /// How often a chat tries to take its mark, and how long it waits between
 /// tries. A pass holds a mark for an instant when it clears out a folder.

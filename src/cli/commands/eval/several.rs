@@ -5,28 +5,32 @@
 //! [`crate::eval::Lineup`]'s. Here are the words.
 
 use std::fmt::Write as _;
+use std::path::Path;
 
 use acton_reactive::prelude::runtime::sync::CancellationToken;
 use acton_reactive::prelude::*;
 use tokio::sync::mpsc;
 
 use super::progress::{end_the_line, line, of_a_cap, seconds};
-use super::report::{counted, judged};
+use super::report::{counted, first_reason_in, judged, of_the_bar};
 use super::{
-    in_words, not_copied, not_prepared, or_not_written, say_copies_left, say_what_is_there,
-    EvalArgs,
+    in_copies, in_words, not_copied, not_prepared, or_not_written, say_copies_left,
+    say_what_is_there, EvalArgs,
 };
 use crate::accounting::pricing::Usd;
 use crate::accounting::BudgetEvent;
+use crate::cli::chat_ui::text::width;
 use crate::cli::commands::job::{self, Described};
 use crate::cli::error::CliError;
-use crate::cli::output::{OutputMode, OutputWriter};
+use crate::cli::output::{fitted, room_on, OutputMode, OutputWriter};
 use crate::cli::stopping;
 use crate::error::ActonAIError;
+use crate::eval::TrialOutcome::{NotJudged, Wrong};
 use crate::eval::{
-    percent, Candidate, CandidateOver, CandidateStarted, EvalSetup, Lineup, LineupError,
-    LineupErrorKind, LineupNotice, LineupOver, LineupResults, LineupSetup, LineupStarted,
-    NotFinished, Pair, StartLineup, StopLineup, TrialFinished, WhyInTurn, WhyNotFinished,
+    percent, Candidate, CandidateOver, CandidateStarted, CaseResult, EvalSetup, Lineup,
+    LineupError, LineupErrorKind, LineupNotice, LineupOver, LineupResults, LineupSetup,
+    LineupStarted, NotFinished, Pair, StartLineup, StopLineup, TrialFinished, TrialOutcome,
+    WhyInTurn, WhyNotFinished,
 };
 use crate::types::EvalId;
 
@@ -66,12 +70,15 @@ pub(super) async fn execute(
     let lines = (!output.is_quiet()).then(|| OutputWriter::new(output.mode()));
     let ran = until_over(&lineup, lines, ended).await;
     let used = lineup.shutdown(job::LONGEST_COUNT).await;
-    say_copies_left(&used.copies_left, output);
+    say_copies_left(used.copies_left.as_deref(), output);
     let Ran { over, candidates } = ran?;
     let results = &over.results;
     match output.mode() {
         OutputMode::Json => output.write_json(results)?,
-        OutputMode::Plain => output.write_line(render(&over, &candidates).trim_end())?,
+        OutputMode::Plain => {
+            let room = room_on(&std::io::stdout());
+            output.write_line(render(&over, &candidates, room).trim_end())?;
+        }
     }
     for candidate in &candidates {
         say_what_is_there(&candidate.over, output);
@@ -97,11 +104,12 @@ pub(super) async fn execute(
 fn fails(results: &LineupResults, ran: &[CandidateOver], has_a_bar: bool) -> Option<CliError> {
     // Each model's name goes beside what is said of it.
     let reasons = |undecided: bool| -> Vec<(&String, String)> {
-        let verdicts = ran.iter().map(|it| (&it.name, &it.over.results.verdict));
-        verdicts
-            .filter(|(_, verdict)| !verdict.passed && verdict.undecided == undecided)
-            .filter_map(|(name, verdict)| {
-                Some((name, format!("'{name}': {}", verdict.reasons.first()?)))
+        let evaluations = ran.iter().map(|it| (&it.name, &it.over.results));
+        evaluations
+            .filter(|(_, it)| !it.verdict.passed && it.verdict.undecided == undecided)
+            .filter_map(|(name, it)| {
+                let why = of_the_bar(it.verdict.reasons.first()?, it.comparison.as_ref());
+                Some((name, format!("'{name}': {why}")))
             })
             .collect()
     };
@@ -143,10 +151,10 @@ fn did_not_start(error: LineupError, no_provider: Option<CliError>) -> CliError 
         }
         kind => CliError::request(kind.to_string()),
     };
-    match left.first() {
+    match left {
         None => said,
         Some(folder) => CliError::request(format!(
-            "{said}. A copy of the files could not be removed: '{}'",
+            "{said}. The copies of the files could not be removed: '{}'",
             folder.display()
         )),
     }
@@ -275,12 +283,15 @@ fn noticed(notice: &LineupNotice, job: &str) -> Option<String> {
                 quoted(candidates)
             )
         }
-        LineupNotice::WorkInCopies => "the job can change files, so each model works in a copy \
-                                       of the repository. Files that git ignores are not in it"
-            .to_string(),
+        LineupNotice::WorkInCopies { each, shared } => in_copies(*each, *shared),
         LineupNotice::NotCopied { servers, folders } => format!(
-            "{} can't be copied, so one model can find there what another did",
+            "{} can't be copied, so one trial can find there what another did",
             not_copied(servers, folders)
+        ),
+        LineupNotice::LeftOver { folder } => format!(
+            "'{}' holds results of an earlier run that was ended while they were put in place. \
+             This run does not use them",
+            folder.display()
         ),
     })
 }
@@ -301,8 +312,7 @@ fn shared(why: &WhyInTurn) -> Option<String> {
 
 fn too_few(cases: usize, needed: usize) -> String {
     format!(
-        "{} can't show a difference between these models, whatever they answer. It takes at \
-         least {needed}",
+        "{} can't show a difference here, whatever the answers are. It takes at least {needed}",
         counted(cases, "case")
     )
 }
@@ -324,8 +334,8 @@ pub(super) fn listed(parts: &[String]) -> String {
     }
 }
 
-/// The table, and what it shows.
-fn render(over: &LineupOver, ran: &[CandidateOver]) -> String {
+/// The table, and what it shows, in lines of at most `room` columns.
+fn render(over: &LineupOver, ran: &[CandidateOver], room: Option<usize>) -> String {
     let results = &over.results;
     let mut text = format!(
         "{} over {}: {}, {} each\n",
@@ -335,7 +345,7 @@ fn render(over: &LineupOver, ran: &[CandidateOver]) -> String {
         counted(results.trials_per_case, "trial")
     );
     if !results.finished.is_empty() {
-        table(&mut text, results);
+        table(&mut text, results, room);
         shown(&mut text, results);
     }
     if !results.not_finished.is_empty() {
@@ -344,6 +354,7 @@ fn render(over: &LineupOver, ran: &[CandidateOver]) -> String {
             let _ = writeln!(text, "  {}  {}", candidate.name, why(candidate));
         }
     }
+    failed_cases(&mut text, over, ran);
     against_the_baseline(&mut text, results, ran);
     if let Some(file) = &over.file {
         let _ = writeln!(text, "\nresults: {}", file.display());
@@ -351,14 +362,18 @@ fn render(over: &LineupOver, ran: &[CandidateOver]) -> String {
             let earlier = earlier.display();
             let _ = writeln!(
                 text,
-                "'{earlier}' has a result of every model and was left as it was."
+                "'{earlier}' is of an earlier run and was left as it was, with its results."
             );
         }
     }
-    text
+    fitted(&text, room, 0)
 }
 
-fn table(text: &mut String, results: &LineupResults) {
+/// What stands between two columns.
+const GAP: usize = 2;
+
+fn table(text: &mut String, results: &LineupResults, room: Option<usize>) {
+    let mut scatters = false;
     let rows: Vec<[String; 4]> = results
         .finished
         .iter()
@@ -367,6 +382,7 @@ fn table(text: &mut String, results: &LineupResults) {
             let mut passed = percent(summary.pass_rate);
             // Zero would read as certainty.
             if let Some(error) = summary.pass_rate_stderr.filter(|error| *error > 0.0) {
+                scatters = true;
                 let _ = write!(passed, " ± {:.1}", error * 100.0);
             }
             let cost = summary
@@ -381,20 +397,34 @@ fn table(text: &mut String, results: &LineupResults) {
         })
         .collect();
     let head = ["", "passed", "cost", "per trial"].map(ToString::to_string);
-    let width = |column: usize| {
-        let cells = rows
-            .iter()
-            .chain([&head])
-            .map(|row| row[column].chars().count());
+    let widest = |column: usize| {
+        let cells = rows.iter().chain([&head]).map(|row| width(&row[column]));
         cells.max().unwrap_or(0)
     };
-    let widths = [width(0), width(1), width(2), width(3)];
+    let widths = [widest(0), widest(1), widest(2), widest(3)];
+    let whole = widths.iter().sum::<usize>() + 3 * GAP;
+    // Where a name leaves no room for its figures, they go under it.
+    let under = room.is_some_and(|room| whole > room);
     text.push('\n');
     for [name, passed, cost, time] in [&head].into_iter().chain(&rows) {
+        if under {
+            if !name.is_empty() {
+                let _ = writeln!(text, "{name}");
+            }
+            text.push_str("  ");
+        } else {
+            let _ = write!(text, "{name}{:1$}", "", widths[0] - width(name) + GAP);
+        }
         let _ = writeln!(
             text,
-            "{name:<0$}  {passed:<1$}  {cost:>2$}  {time:>3$}",
-            widths[0], widths[1], widths[2], widths[3]
+            "{passed:<0$}  {cost:>1$}  {time:>2$}",
+            widths[1], widths[2], widths[3]
+        );
+    }
+    if scatters {
+        text.push_str(
+            "± is the standard error in points: other cases of the same kind would typically \
+             change the rate by about as much.\n",
         );
     }
     for candidate in &results.finished {
@@ -423,6 +453,21 @@ fn table(text: &mut String, results: &LineupResults) {
     }
 }
 
+/// A change in a rate that the report shows as one: `0.0 points` is none.
+fn is_a_change(change: f64) -> bool {
+    change.abs() >= 0.0005
+}
+
+/// How far apart the pass rates of two that finished are.
+fn apart(results: &LineupResults, one: &str, other: &str) -> f64 {
+    let rate = |name: &str| {
+        let mut finished = results.finished.iter();
+        let found = finished.find(|it| it.name == name);
+        found.map_or(0.0, |it| it.summary.pass_rate)
+    };
+    (rate(one) - rate(other)).abs()
+}
+
 /// Which models are shown to differ, in sentences.
 fn shown(text: &mut String, results: &LineupResults) {
     if results.finished.len() < 2 {
@@ -436,21 +481,31 @@ fn shown(text: &mut String, results: &LineupResults) {
     }
     let (differ, open): (Vec<&Pair>, Vec<&Pair>) =
         results.pairs.iter().partition(|pair| pair.is_shown());
+    let differs = |pair: &&Pair| is_a_change(apart(results, &pair.one, &pair.other));
     if differ.is_empty() {
-        text.push_str(
-            "This run shows no difference between these models. That does not mean that they \
-             are equally good.\n",
-        );
+        if open.iter().any(differs) {
+            let _ = writeln!(
+                text,
+                "The pass rates differ, but {} are too few to tell whether that is more than \
+                 chance.",
+                counted(results.dataset.cases, "case")
+            );
+        } else {
+            text.push_str(
+                "The pass rates are the same. That does not mean that the answers are equally \
+                 good.\n",
+            );
+        }
         return;
     }
-    if let Some(best) = results.best().filter(|_| results.finished.len() > 2) {
+    let best = results.best().filter(|_| results.finished.len() > 2);
+    if let Some(best) = best {
         let _ = writeln!(
             text,
-            "'{}' passes more often than every other model here.",
+            "'{}' passes more often than all the others here.",
             best.name
         );
     }
-    let best = results.best().filter(|_| results.finished.len() > 2);
     for worse in &results.finished {
         let better: Vec<&str> = differ
             .iter()
@@ -472,16 +527,90 @@ fn shown(text: &mut String, results: &LineupResults) {
         );
     }
     if open.len() > NAMED_PAIRS {
-        let _ = writeln!(text, "The other {} pairs show no difference.", open.len());
+        let _ = writeln!(
+            text,
+            "What the other {} pairs differ by may be chance.",
+            open.len()
+        );
         return;
     }
     for pair in open {
+        let (one, other) = (&pair.one, &pair.other);
+        let _ = if differs(&pair) {
+            writeln!(
+                text,
+                "'{one}' and '{other}' are {:.1} points apart, which may be chance.",
+                apart(results, one, other) * 100.0
+            )
+        } else {
+            writeln!(text, "'{one}' and '{other}' have the same pass rate.")
+        };
+    }
+}
+
+/// How many failed cases of a model are listed.
+const NAMED_CASES: usize = 5;
+
+/// The cases that each model failed, and apart from them those that say
+/// nothing about it because an answer was not judged. Each with the first
+/// reason.
+fn failed_cases(text: &mut String, over: &LineupOver, ran: &[CandidateOver]) {
+    for candidate in &over.results.finished {
+        let Some(ran) = ran.iter().find(|it| it.name == candidate.name) else {
+            continue;
+        };
+        let cases = &ran.over.results.cases;
+        let short = cases.iter().filter(|case| case.passed < case.trials.len());
+        let (failed, open): (Vec<_>, Vec<_>) = short.partition(|case| came_out(case, Wrong));
+        let file = over.file.as_ref();
+        let file = file.and_then(|file| candidate.file_beside(file));
+        if !failed.is_empty() {
+            let of = counted(cases.len(), "case");
+            let _ = writeln!(text, "\n'{}' failed {} of {of}:", ran.name, failed.len());
+            list_cases(text, &failed, Wrong, file.as_deref());
+        }
+        if !open.is_empty() {
+            let count = counted(open.len(), "case");
+            let _ = writeln!(text, "\n{count} of '{}' could not be judged:", ran.name);
+            list_cases(text, &open, NotJudged, file.as_deref());
+        }
+    }
+}
+
+/// Whether a trial of `case` came out like that.
+fn came_out(case: &CaseResult, outcome: TrialOutcome) -> bool {
+    case.trials.iter().any(|trial| trial.outcome() == outcome)
+}
+
+/// Lists the first of `cases`, each with the reason of its first trial with
+/// `outcome`, and says where the others are.
+fn list_cases(
+    text: &mut String,
+    cases: &[&CaseResult],
+    outcome: TrialOutcome,
+    file: Option<&Path>,
+) {
+    let width = cases.iter().take(NAMED_CASES).map(|case| width(&case.id));
+    let width = width.max().unwrap_or(0).min(40);
+    for case in cases.iter().take(NAMED_CASES) {
+        let these = case.trials.iter().filter(|it| it.outcome() == outcome);
         let _ = writeln!(
             text,
-            "Between '{}' and '{}' this run shows no difference.",
-            pair.one, pair.other
+            "  {:<width$}  {}/{}  {}",
+            case.id,
+            case.passed,
+            case.trials.len(),
+            first_reason_in(these).unwrap_or_default()
         );
     }
+    let more = cases.len().saturating_sub(NAMED_CASES);
+    if more == 0 {
+        return;
+    }
+    let _ = match file {
+        Some(file) => writeln!(text, "  and {more} more, in {}", file.display()),
+        None => writeln!(text, "  and {more} more. --out keeps them all"),
+    };
 }
 
 /// How far each model is from the earlier run, when there is one.
@@ -497,14 +626,16 @@ fn against_the_baseline(text: &mut String, results: &LineupResults, ran: &[Candi
     };
     let _ = writeln!(text, "\nAgainst {}:", first.baseline);
     for (name, comparison) in compared {
-        let sure = if comparison.is_shown() {
-            "more than chance"
+        let sure = if !is_a_change(comparison.change) {
+            ""
+        } else if comparison.is_shown() {
+            ", more than chance"
         } else {
-            "this may be chance"
+            ", this may be chance"
         };
         let _ = writeln!(
             text,
-            "  {name}  {:+.1} points over {}, {sure}",
+            "  {name}  {:+.1} points over {}{sure}",
             comparison.change * 100.0,
             counted(comparison.shared_cases, "shared case")
         );
@@ -520,6 +651,107 @@ fn why(candidate: &NotFinished) -> String {
         WhyNotFinished::Capped { cap } => format!("{done} of {of} trials, then {cap}"),
         WhyNotFinished::NothingJudged { why } => {
             format!("none of {of} trials could be judged: {why}")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::{EvalResults, LineupEntry};
+    use serde_json::json;
+
+    /// Models by their names, each with whether it passed each case.
+    fn compared(models: &[(&str, &[bool])]) -> LineupResults {
+        let entries = models
+            .iter()
+            .map(|(name, passed)| LineupEntry::new(*name, results(passed)));
+        LineupResults::of(entries).expect("they are alike")
+    }
+
+    fn results(passed: &[bool]) -> EvalResults {
+        let cases: Vec<_> = passed
+            .iter()
+            .enumerate()
+            .map(|(id, passed)| {
+                let trial = json!({
+                    "trial": 1, "passed": passed, "duration_ms": 1000,
+                    "input_tokens": 10, "output_tokens": 5,
+                });
+                let rate = f64::from(u8::from(*passed));
+                json!({
+                    "id": format!("case-{id}"), "passed": u8::from(*passed),
+                    "pass_rate": rate, "trials": [trial],
+                })
+            })
+            .collect();
+        let right = passed.iter().filter(|passed| **passed).count();
+        let text = json!({
+            "schemaVersion": 1, "acton_ai_version": "0.45.0", "job": "ask",
+            "started_at": "2026-12-28T10:00:00Z", "duration_ms": 1000,
+            "dataset": {"path": "cases.jsonl", "blake3": "", "cases": cases.len()},
+            "trials_per_case": 1, "concurrency": 1,
+            "provider": {"name": "local", "model": "a"},
+            "summary": {
+                "cases": cases.len(), "trials": cases.len(), "passed": right, "errors": 0,
+                "pass_rate": right as f64 / cases.len() as f64, "pass_rate_stderr": 0.183,
+                "input_tokens": 10, "output_tokens": 5, "cost_usd": null,
+                "duration_ms": {"mean": 1000, "p50": 1000, "p95": 1000},
+            },
+            "verdict": {"passed": true, "undecided": false, "reasons": []},
+            "cases": cases,
+        });
+        serde_json::from_value(text).expect("they read")
+    }
+
+    const FIVE: &[bool] = &[true, true, true, true, true, false, false, false];
+    const ONE: &[bool] = &[true, false, false, false, false, false, false, false];
+
+    fn said(results: &LineupResults) -> String {
+        let mut text = String::new();
+        shown(&mut text, results);
+        text.trim().to_string()
+    }
+
+    #[test]
+    fn rates_that_differ_are_not_called_the_same() {
+        assert_eq!(
+            said(&compared(&[("a", FIVE), ("b", ONE)])),
+            "The pass rates differ, but 8 cases are too few to tell whether that is more than \
+             chance."
+        );
+        assert!(said(&compared(&[("a", FIVE), ("b", FIVE)])).starts_with("The pass rates are"));
+        let all = &[true; 8];
+        let none = &[false; 8];
+        assert_eq!(
+            said(&compared(&[("a", all), ("b", none), ("c", all)])),
+            "'a' and 'c' both pass more often than 'b'.\n'a' and 'c' have the same pass rate."
+        );
+    }
+
+    #[test]
+    fn figures_go_under_a_name_that_leaves_no_room() {
+        let long = "gemma4-communication, temperature=0.2, max_tokens=1";
+        let results = compared(&[(long, FIVE), ("b", ONE)]);
+        let drawn = |room| {
+            let mut text = String::new();
+            table(&mut text, &results, room);
+            text
+        };
+
+        let wide = drawn(None);
+        assert!(
+            wide.contains(&format!("{long}  62.5% ± 18.3  no price")),
+            "{wide}"
+        );
+        let narrow = drawn(Some(80));
+        assert!(
+            narrow.contains(&format!("\n{long}\n  62.5% ± 18.3  no price")),
+            "{narrow}"
+        );
+        assert_eq!(narrow.matches("standard error in points").count(), 1);
+        for line in fitted(&narrow, Some(80), 0).lines() {
+            assert!(width(line) <= 80, "{line}");
         }
     }
 }

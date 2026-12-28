@@ -9,7 +9,7 @@ use acton_reactive::prelude::*;
 use runtime::sync::CancellationToken;
 use tokio::time::{timeout, Instant};
 
-use super::copies::{self, Copied, NotCopied};
+use super::copies::{self, Copies, NotCopied, Snapshot};
 use super::place::Place;
 use super::running::{self, EndEvaluation, EvaluationOver, RanToEnd, RunToEnd, Running};
 use super::setup::{notices, EvalNotice, EvalSetup, EvaluationError, EvaluationErrorKind};
@@ -56,8 +56,10 @@ const LONGEST_GOODBYE: Duration = Duration::from_secs(1);
 pub struct Evaluation {
     plan: Arc<Plan>,
     actor: ActorHandle,
-    /// The copy its job works in, when that was asked for and is needed.
-    copy: Option<Copied>,
+    /// The files its trials start from, when each works in a copy.
+    copies: Option<Copies>,
+    /// What its job can do to files, for whoever shows it.
+    about_files: Vec<EvalNotice>,
 }
 
 /// What an evaluation used, and what it left behind.
@@ -67,8 +69,8 @@ pub struct EvaluationUsage {
     /// What the job used. For an evaluation
     /// [beside](Evaluation::prepare_beside) an engine it is the engine's.
     pub usage: FinalUsage,
-    /// The folder with the [copy](EvalSetup::in_a_copy) of the files, when
-    /// it could not be removed.
+    /// The folder with [copies](EvalSetup::in_a_copy) of the files, when it
+    /// could not be removed.
     pub copy_left: Option<PathBuf>,
 }
 
@@ -127,63 +129,54 @@ impl Evaluation {
     ) -> Result<Self, EvaluationError> {
         // Before anything is made for it.
         setup.check()?;
-        let workspace = if setup.in_a_copy {
-            copies::to_copy(&job).await.map_err(|why| match why {
-                NotCopied::Job(error) => EvaluationErrorKind::Job(error),
-                NotCopied::NotInGit(workspace) => EvaluationErrorKind::NotInGit { workspace },
-                NotCopied::LeftOutByGit(workspace) => {
-                    EvaluationErrorKind::LeftOutByGit { workspace }
-                }
-            })?
-        } else {
-            None
-        };
+        if !setup.in_a_copy {
+            let changes = job.may_change_files().await?;
+            let mut evaluation = on_heap(|| Self::starting(job, setup, beside, None)).await?;
+            if changes {
+                evaluation.about_files.push(EvalNotice::WorksInPlace);
+            }
+            return Ok(evaluation);
+        }
+        let workspace = copies::to_copy(&job).await.map_err(|why| match why {
+            NotCopied::Job(error) => EvaluationErrorKind::Job(error),
+            NotCopied::NotInGit(workspace) => EvaluationErrorKind::NotInGit { workspace },
+            NotCopied::LeftOutByGit(workspace) => EvaluationErrorKind::LeftOutByGit { workspace },
+        })?;
         let Some(workspace) = workspace else {
-            return on_heap(|| Self::starting(job, setup, beside, false)).await;
+            return on_heap(|| Self::starting(job, setup, beside, None)).await;
         };
         let no_copy = |why: String| EvaluationErrorKind::NoCopy { why };
-        let copy = Copied::of(&workspace, &job).await.map_err(no_copy)?;
-        match on_heap(|| Self::starting_in(&copy, job, setup, beside)).await {
-            Ok(evaluation) => Ok(Self {
-                copy: Some(copy),
-                ..evaluation
-            }),
+        let copies = Copies::of(&workspace).await.map_err(no_copy)?;
+        let (servers, folders) = job.reaches_besides();
+        let snapshot = Some(copies.snapshot());
+        match on_heap(|| Self::starting(job, setup, beside, snapshot)).await {
+            Ok(mut evaluation) => {
+                let room = copies.room();
+                evaluation.copies = Some(copies);
+                evaluation.about_files.push(EvalNotice::WorksInCopies {
+                    each: room.files,
+                    shared: room.history,
+                });
+                if !(servers.is_empty() && folders.is_empty()) {
+                    let not_copied = EvalNotice::NotCopied { servers, folders };
+                    evaluation.about_files.push(not_copied);
+                }
+                Ok(evaluation)
+            }
             Err(error) => Err(EvaluationError {
-                copy_left: copy.remove().await.map(PathBuf::into_boxed_path),
+                copy_left: copies.remove().await.map(PathBuf::into_boxed_path),
                 ..error
             }),
         }
     }
 
-    /// Starts the job in `copy`.
-    async fn starting_in(
-        copy: &Copied,
-        job: JobSetup,
-        mut setup: EvalSetup,
-        beside: Option<&ActonAI>,
-    ) -> Result<Self, EvaluationError> {
-        let files = copy.files();
-        if let Some(grader) = setup.grader.take() {
-            setup.grader = Some(copies::judging_in(grader, files).await);
-        }
-        let job = job.working_in(files.workspace());
-        let evaluation = Self::starting(job, setup, beside, false).await?;
-        if let Err(error) = copies::close(files, evaluation.plan.job.engine()).await {
-            let _usage = evaluation.shutdown(LONGEST_GOODBYE).await;
-            let why = error.to_string();
-            return Err(EvaluationErrorKind::NoCopy { why }.into());
-        }
-        Ok(evaluation)
-    }
-
-    /// Starts `job` where it works. With `alone_on_a_machine`, a model on
-    /// this machine or this network has one trial at a time, whatever
-    /// `setup` says.
+    /// Starts `job`, in `snapshot` when each trial is to have a copy of
+    /// that.
     pub(super) async fn starting(
         job: JobSetup,
         setup: EvalSetup,
         beside: Option<&ActonAI>,
-        alone_on_a_machine: bool,
+        snapshot: Option<&Arc<Snapshot>>,
     ) -> Result<Self, EvaluationError> {
         setup.check()?;
         let place = match setup.out.clone() {
@@ -200,10 +193,21 @@ impl Evaluation {
             }
         };
         let job = job.at_once(setup.at_once).made_by("eval");
+        let job = match snapshot {
+            Some(snapshot) => job.working_in(snapshot.workspace()),
+            None => job,
+        };
         let job = match beside {
             Some(engine) => Job::start_beside(job, engine).await?,
             None => Job::start(job).await?,
         };
+        if let Some(snapshot) = snapshot {
+            if let Err(error) = snapshot.close(job.engine()).await {
+                let _usage = job.shutdown(LONGEST_GOODBYE).await;
+                let why = error.to_string();
+                return Err(EvaluationErrorKind::NoCopy { why }.into());
+            }
+        }
         let cases = &setup.dataset.dataset.cases;
         let unusable = cases
             .iter()
@@ -218,7 +222,7 @@ impl Evaluation {
             return Err(kind.into());
         }
 
-        let alone = alone_on_a_machine
+        let alone = setup.alone_on_a_machine
             && job
                 .engine()
                 .provider_info(&job.facts().provider)
@@ -228,6 +232,7 @@ impl Evaluation {
         let plan = Arc::new(Plan {
             id: EvalId::new(),
             job,
+            snapshot: snapshot.cloned(),
             bar: setup.in_force(),
             cases: setup.dataset.dataset.cases,
             dataset: setup.dataset.info,
@@ -244,7 +249,8 @@ impl Evaluation {
         Ok(Self {
             plan,
             actor,
-            copy: None,
+            copies: None,
+            about_files: Vec::new(),
         })
     }
 
@@ -265,15 +271,7 @@ impl Evaluation {
     pub fn notices(&self) -> Vec<EvalNotice> {
         let facts = self.plan.job.facts();
         let mut notices = notices(&self.plan.cases, &facts.live_tools, &facts.tools);
-        if let Some(copy) = &self.copy {
-            notices.push(EvalNotice::WorksInACopy);
-            if !(copy.servers.is_empty() && copy.folders.is_empty()) {
-                notices.push(EvalNotice::NotCopied {
-                    servers: copy.servers.clone(),
-                    folders: copy.folders.clone(),
-                });
-            }
-        }
+        notices.extend(self.about_files.iter().cloned());
         notices
     }
 
@@ -324,10 +322,10 @@ impl Evaluation {
     }
 
     /// Stops the trials that run, waits for whoever listens to be told,
-    /// stops the job and removes the copy of the files, when there is one.
+    /// stops the job and removes the copies of the files, when there are any.
     ///
     /// It takes about `limit` at the most, and then the time it takes to
-    /// remove the copy. [`FinalUsage::settled`] says whether everything was
+    /// remove the copies. [`FinalUsage::settled`] says whether everything was
     /// over by then.
     pub async fn shutdown(self, limit: Duration) -> EvaluationUsage {
         let until = Instant::now() + limit;
@@ -343,8 +341,8 @@ impl Evaluation {
         }
         let left = until.saturating_duration_since(Instant::now());
         let usage = self.plan.job.stop(left).await;
-        let copy_left = match self.copy {
-            Some(copy) => copy.remove().await,
+        let copy_left = match self.copies {
+            Some(copies) => copies.remove().await,
             None => None,
         };
         EvaluationUsage { usage, copy_left }

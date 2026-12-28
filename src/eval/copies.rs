@@ -1,13 +1,33 @@
-//! The copy of a project that an evaluation's job works in, so that its
-//! trials change nothing of the person's.
+//! The copies of a project that the trials of an evaluation work in.
+//!
+//! The files are copied once, before the first trial: the snapshot. Each
+//! trial then works in a copy of the snapshot, which is removed after it. So
+//! every trial of every model starts from the same files, whatever another
+//! trial or the person does meanwhile, and nothing of the person's is
+//! changed.
+//!
+//! All of it is in one folder among the temporary files, which only this
+//! person can open, and which is marked for as long as the evaluation is
+//! there. When its program is killed, the mark goes with it and the folder
+//! stays. The next one that makes copies removes it.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use mti::prelude::*;
 
 use super::grader::Grader;
-use crate::again::files::{why_no_copy, FilesCopy, WhyNoCopy};
+use crate::again::files::{why_no_copy, FilesCopy, NoCopy, Room, WhyNoCopy};
 use crate::facade::ActonAI;
 use crate::job::ready::folder_at;
 use crate::job::{JobError, JobSetup};
+use crate::record::shelf::{self, OpenMark, MARK};
+
+/// How the name of a folder with copies begins.
+const COPIES: &str = "acton-ai-eval-";
+
+/// How it begins until the folder is marked.
+const NOT_MARKED: &str = ".acton-ai-eval-";
 
 /// Why a job that can change files can't have a copy of them.
 #[derive(Debug)]
@@ -31,54 +51,251 @@ pub(super) async fn to_copy(job: &JobSetup) -> Result<Option<PathBuf>, NotCopied
     }
 }
 
+/// The files that the trials start from.
+#[derive(Debug)]
+pub(super) struct Snapshot {
+    /// Holds this and the copies the trials work in.
+    folder: PathBuf,
+    files: FilesCopy,
+}
+
+impl Snapshot {
+    /// The copy of the workspace that no trial changes.
+    pub(super) fn workspace(&self) -> &Path {
+        self.files.workspace()
+    }
+
+    /// Takes out what the tools of `engine` are kept out of in the original.
+    /// Nobody keeps them out of its copy.
+    pub(super) async fn close(&self, engine: &ActonAI) -> std::io::Result<()> {
+        let inner = &engine.inner;
+        let closed = [&inner.kept_out[..], &inner.shielded[..]].concat();
+        self.files.leave_out(&closed).await
+    }
+
+    /// A copy for one trial.
+    pub(super) async fn for_a_trial(&self) -> Result<FilesCopy, NoCopy> {
+        self.files.once_more_in(&self.folder).await
+    }
+}
+
 /// `grader`, running in `copy` where it would have run in the original: a
-/// command that looks at the files has to see those of the job it judges.
-pub(super) async fn judging_in(grader: Grader, copy: &FilesCopy) -> Grader {
+/// command that looks at the files has to see those of the trial it judges.
+pub(super) async fn judging_in(grader: &Grader, copy: &FilesCopy) -> Grader {
     let like = match std::env::current_dir() {
         Ok(here) => copy.folder_like(&here).await,
         Err(_) => None,
     };
-    grader.running_in(like.unwrap_or_else(|| copy.workspace().to_path_buf()))
+    let folder = like.unwrap_or_else(|| copy.workspace().to_path_buf());
+    grader.clone().running_in(folder)
 }
 
-/// Takes out of `copy` what the tools of `engine` are kept out of in the
-/// original. Nobody keeps them out of its copy.
-pub(super) async fn close(copy: &FilesCopy, engine: &ActonAI) -> std::io::Result<()> {
-    let inner = &engine.inner;
-    let closed = [&inner.kept_out[..], &inner.shielded[..]].concat();
-    copy.leave_out(&closed).await
-}
-
-/// The copy one evaluation works in, and what the job reaches besides.
+/// The snapshot and the copies of it, for as long as the evaluation is
+/// there. They are removed when this is dropped.
 #[derive(Debug)]
-pub(super) struct Copied {
-    files: FilesCopy,
-    /// The MCP servers the job has.
-    pub(super) servers: Vec<String>,
-    /// The folders outside its workspace that its commands may write in.
-    pub(super) folders: Vec<PathBuf>,
+pub(super) struct Copies {
+    folder: Marked,
+    snapshot: Arc<Snapshot>,
+    room: Room,
 }
 
-impl Copied {
-    /// Copies `workspace` for `job`.
-    pub(super) async fn of(workspace: &Path, job: &JobSetup) -> Result<Self, String> {
-        let files = FilesCopy::of(workspace)
-            .await
-            .map_err(|error| error.to_string())?;
-        let (servers, folders) = job.reaches_besides();
+impl Copies {
+    /// Makes the snapshot of `workspace`, after removing what evaluations
+    /// that were killed have left.
+    pub(super) async fn of(workspace: &Path) -> Result<Self, String> {
+        let place = std::env::temp_dir();
+        let making = tokio::task::spawn_blocking(move || {
+            clear_left(&place);
+            Marked::new_in(&place)
+        });
+        let made = making.await.map_err(std::io::Error::other);
+        let folder = made
+            .and_then(|made| made)
+            .map_err(|error| format!("no temporary folder: {error}"))?;
+        let files = FilesCopy::kept_in(&folder.path, workspace).await;
+        let files = files.map_err(|error| error.to_string())?;
         Ok(Self {
-            files,
-            servers,
-            folders,
+            room: files.room().await,
+            snapshot: Arc::new(Snapshot {
+                folder: folder.path.clone(),
+                files,
+            }),
+            folder,
         })
     }
 
-    pub(super) const fn files(&self) -> &FilesCopy {
-        &self.files
+    pub(super) const fn snapshot(&self) -> &Arc<Snapshot> {
+        &self.snapshot
     }
 
-    /// Removes the copy, and returns its folder when that is still there.
+    /// How much room the snapshot takes.
+    pub(super) const fn room(&self) -> Room {
+        self.room
+    }
+
+    /// Removes all of it, and returns the folder when that is still there.
     pub(super) async fn remove(self) -> Option<PathBuf> {
-        self.files.remove().await.err()
+        let mut folder = self.folder;
+        let path = folder.path.clone();
+        let removed = tokio::task::spawn_blocking(move || folder.clear()).await;
+        let why = match removed {
+            Ok(Ok(())) => return None,
+            Ok(Err(error)) => error.to_string(),
+            Err(error) => error.to_string(),
+        };
+        if !tokio::fs::try_exists(&path).await.unwrap_or(true) {
+            return None;
+        }
+        tracing::warn!(folder = %path.display(), why, "copies of the files were left behind");
+        Some(path)
+    }
+}
+
+/// A folder for copies, marked as in use.
+#[derive(Debug)]
+struct Marked {
+    path: PathBuf,
+    /// `None` where the file system locks no files. Nobody but this then
+    /// removes the folder.
+    mark: Option<OpenMark>,
+    cleared: bool,
+}
+
+impl Marked {
+    /// Makes one in `place`. It has the name that [`clear_left`] looks for
+    /// only once it is marked, so none is taken for one that was left.
+    fn new_in(place: &Path) -> std::io::Result<Self> {
+        let id = "copies".create_type_id::<V7>().to_string();
+        let new = place.join(format!("{NOT_MARKED}{id}"));
+        crate::owner_only::create_dir_all(&new)?;
+        let mut made = Self {
+            mark: OpenMark::take(&new),
+            path: new,
+            cleared: false,
+        };
+        if made.mark.is_some() {
+            let named = place.join(format!("{COPIES}{id}"));
+            std::fs::rename(&made.path, &named)?;
+            made.path = named;
+        }
+        Ok(made)
+    }
+
+    /// Removes the folder with all that is in it, the mark last: when this
+    /// is cut short, what is left can still be told from one in use.
+    fn clear(&mut self) -> std::io::Result<()> {
+        self.cleared = true;
+        for entry in std::fs::read_dir(&self.path)? {
+            let entry = entry?;
+            if entry.file_name().to_str() == Some(MARK) {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(entry.path())?;
+            } else {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        match self.mark.take() {
+            Some(mark) => shelf::unmark(&self.path, mark),
+            // The file is there where it could be made and not locked.
+            None => std::fs::remove_dir_all(&self.path)?,
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Marked {
+    fn drop(&mut self) {
+        if !self.cleared {
+            if let Err(error) = self.clear() {
+                tracing::warn!(folder = %self.path.display(), %error, "copies were left behind");
+            }
+        }
+    }
+}
+
+/// Removes from `place` the folders with copies that nobody has in use.
+fn clear_left(place: &Path) {
+    let Ok(entries) = std::fs::read_dir(place) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let named = entry.file_name().to_string_lossy().starts_with(COPIES);
+        let path = entry.path();
+        // A place for temporary files is open to others. A link or another
+        // person's folder is none of ours.
+        if !named || !is_our_folder(&path) || !path.join(MARK).is_file() {
+            continue;
+        }
+        // The mark is free only when nobody holds it.
+        if shelf::open_elsewhere(&path) {
+            continue;
+        }
+        let Some(mark) = OpenMark::take(&path) else {
+            continue;
+        };
+        let mut left = Marked {
+            path,
+            mark: Some(mark),
+            cleared: false,
+        };
+        match left.clear() {
+            Ok(()) => tracing::info!(folder = %left.path.display(), "removed copies left behind"),
+            Err(error) => {
+                tracing::warn!(folder = %left.path.display(), %error, "copies are left behind");
+            }
+        }
+    }
+}
+
+/// Whether `path` is a folder, not a link to one, and this person's.
+fn is_our_folder(path: &Path) -> bool {
+    let Ok(about) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    let ours = {
+        use std::os::unix::fs::MetadataExt as _;
+        about.uid() == nix::unistd::geteuid().as_raw()
+    };
+    #[cfg(not(unix))]
+    let ours = true;
+    about.is_dir() && ours
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_folder_nobody_has_in_use_is_removed() {
+        let place = tempfile::tempdir().expect("a folder");
+        let in_use = Marked::new_in(place.path()).expect("made");
+        std::fs::write(in_use.path.join("file"), "x").expect("written");
+        // What a program that was killed leaves: the mark, and no lock on it.
+        let left = place.path().join(format!("{COPIES}left"));
+        std::fs::create_dir_all(left.join("copy/files")).expect("made");
+        std::fs::write(left.join(MARK), "").expect("written");
+        // Not made here, or not by this.
+        let unmarked = place.path().join(format!("{COPIES}unmarked"));
+        let other = place.path().join("other");
+        for folder in [&unmarked, &other] {
+            std::fs::create_dir(folder).expect("made");
+        }
+        std::fs::write(other.join(MARK), "").expect("written");
+        let link = place.path().join(format!("{COPIES}link"));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&other, &link).expect("linked");
+
+        clear_left(place.path());
+
+        assert!(!left.exists());
+        assert!(in_use.path.join("file").exists());
+        assert!(unmarked.exists() && other.join(MARK).exists());
+        assert_eq!(link.exists(), cfg!(unix));
+        let path = in_use.path.clone();
+        drop(in_use);
+        assert!(!path.exists());
     }
 }

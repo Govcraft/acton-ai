@@ -16,7 +16,7 @@ use crate::instructions::InForce;
 const CHANGES_NO_FILE: &str = "web_fetch";
 
 /// What a program adds to the builder of the job's runtime.
-type Adds = dyn Fn(ActonAIBuilder) -> ActonAIBuilder + Send + Sync;
+pub(super) type Adds = dyn Fn(ActonAIBuilder) -> ActonAIBuilder + Send + Sync;
 
 /// A job of a configuration, and how it is to run.
 ///

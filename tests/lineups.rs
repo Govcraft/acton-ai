@@ -3,7 +3,7 @@
 //! Under test here: what [`Lineup`] promises. Candidates that share a
 //! machine or a cap run in turn and others side by side, an actor hears each
 //! candidate and one end, a cap ends only those it covers, a job that can
-//! change files gives each candidate its own copy of them, no copy is left
+//! change files gives each trial its own copy of them, no copy is left
 //! behind, and what cannot work is said before any model is asked.
 //!
 //! Nothing sleeps. A test that waits for good fails by the runner's time
@@ -11,6 +11,7 @@
 
 mod mock_llm;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -18,16 +19,16 @@ use std::time::Duration;
 
 use acton_ai::accounting::Budget;
 use acton_ai::eval::{
-    Candidate, CandidateOver, CandidateStarted, CandidateState, DatasetFile, EvalNotice,
-    EvalResults, EvalSetup, Evaluation, EvaluationErrorKind, Grader, Lineup, LineupErrorKind,
-    LineupNotice, LineupOver, LineupResults, LineupSetup, ReadLineup, StartLineup, StopLineup,
-    TrialFinished, TrialStarted, WhyInTurn, WhyNotFinished,
+    Candidate, CandidateOver, CandidateStarted, CandidateState, DatasetFile, EvalResults,
+    EvalSetup, Grader, Lineup, LineupErrorKind, LineupNotice, LineupOver, LineupResults,
+    LineupSetup, ReadLineup, StartLineup, StopLineup, TrialFinished, TrialStarted, WhyInTurn,
+    WhyNotFinished,
 };
 use acton_ai::job::JobSetup;
 use acton_ai::llm::SamplingParams;
 use acton_ai::prelude::*;
 use mock_llm::{MockServer, Round};
-use serde_json::{json, Value};
+use serde_json::json;
 use tokio::sync::{mpsc, Barrier};
 
 const LIMIT: Duration = Duration::from_secs(20);
@@ -124,7 +125,7 @@ async fn end(lineup: Lineup) {
     let used = lineup.shutdown(LIMIT).await;
     assert!(used.usage.settled, "everything was over");
     used.usage.stopped.expect("it stops");
-    assert_eq!(used.copies_left, Vec::<PathBuf>::new());
+    assert_eq!(used.copies_left, None);
 }
 
 fn names(results: &LineupResults) -> (Vec<&str>, Vec<&str>) {
@@ -384,7 +385,9 @@ async fn a_lineup_without_all_results_leaves_one_that_has_them() {
         (&over.file, &over.earlier_file),
         (&Some(file.clone()), &None)
     );
-    let whole = std::fs::read(&file).expect("it is there");
+    let out = place.home.path().join("out");
+    let before = files_in(&out);
+    let first = over.id.clone();
 
     // Stopped as the second model begins.
     let lineup = prepare().await;
@@ -395,15 +398,113 @@ async fn a_lineup_without_all_results_leaves_one_that_has_them() {
     let (_, over) = until_over(&mut hears).await;
     end(lineup).await;
 
-    assert_eq!(
-        over.file,
-        Some(file.with_file_name("lineup-unfinished.json"))
-    );
+    let unfinished = out.join("unfinished");
+    assert_eq!(over.file, Some(unfinished.join("lineup.json")));
     assert_eq!(over.earlier_file, Some(file.clone()));
-    assert_eq!(std::fs::read(&file).expect("it is there"), whole);
-    let b = place.home.path().join("out/b/results.json");
-    let b = EvalResults::read(&b).expect("the second model's from before");
-    assert!(!b.interrupted);
+    let mut now = files_in(&out);
+    now.retain(|name, _| !name.starts_with("unfinished"));
+    assert_eq!(now, before, "the earlier one and all it names");
+    let part = LineupResults::read(&unfinished.join("lineup.json")).expect("it reads");
+    fits(&part, &unfinished.join("lineup.json"));
+
+    // The next one that is complete takes the place of both.
+    let lineup = prepare().await;
+    let over = lineup.run().await.expect("it runs");
+    end(lineup).await;
+    assert_eq!(
+        (&over.file, &over.earlier_file),
+        (&Some(file.clone()), &None)
+    );
+    assert_ne!(over.id, first);
+    assert!(!unfinished.exists());
+    let saved = LineupResults::read(&file).expect("it reads");
+    assert_eq!(saved, over.results);
+    fits(&saved, &file);
+    let names = |files: &BTreeMap<PathBuf, String>| files.keys().cloned().collect::<Vec<_>>();
+    assert_eq!(names(&files_in(&out)), names(&before));
+}
+
+/// Every evaluation that `lineup`, read from `file`, names is there, and has
+/// its records.
+fn fits(lineup: &LineupResults, file: &Path) {
+    for candidate in &lineup.finished {
+        let of = candidate.file_beside(file).expect("a name");
+        let results = EvalResults::read(&of).expect("its results are there");
+        assert_eq!(results.id, candidate.id);
+        for trial in results.cases.iter().flat_map(|case| &case.trials) {
+            let record = trial.record.as_ref().expect("a record");
+            assert!(of.with_file_name("").join(record).exists());
+        }
+    }
+}
+
+/// Every file below `folder` by its name in there, with what it holds.
+fn files_in(folder: &Path) -> BTreeMap<PathBuf, String> {
+    let mut files = BTreeMap::new();
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(next) = folders.pop() {
+        for entry in std::fs::read_dir(next).expect("a folder").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let name = path.strip_prefix(folder).expect("in there").to_path_buf();
+                files.insert(name, std::fs::read_to_string(&path).expect("text"));
+            }
+        }
+    }
+    files
+}
+
+#[tokio::test]
+async fn a_lineup_that_cannot_take_the_place_of_the_earlier_leaves_it_whole() {
+    let server = MockServer::start_looping(vec![Round::text("yes")]).await;
+    let place = Place::new(&[&server, &server], "");
+    let run = || async {
+        let setup = setup(place.eval(1), &["a", "b"]);
+        let lineup = Lineup::prepare(place.job(), setup).await;
+        let lineup = lineup.expect("it is ready");
+        let over = lineup.run().await.expect("it runs");
+        end(lineup).await;
+        over
+    };
+    let first = run().await;
+    let file = first.file.expect("a file");
+    let mut before = files_in(&place.out());
+    // The last model's records can't come here.
+    std::fs::remove_dir_all(place.out().join("b/records")).expect("removed");
+    std::fs::write(place.out().join("b/records"), "mine").expect("written");
+    before.retain(|name, _| !name.starts_with("b/records"));
+    before.insert("b/records".into(), "mine".to_string());
+
+    let over = run().await;
+
+    let why = over.not_written.expect("it says why");
+    assert!(why.contains("did not take the place"), "{why}");
+    let unfinished = place.out().join("unfinished/lineup.json");
+    assert_eq!(over.file, Some(unfinished.clone()));
+    assert_eq!(over.earlier_file, Some(file));
+    fits(&over.results, &unfinished);
+    let mut now = files_in(&place.out());
+    now.retain(|name, _| !name.starts_with("unfinished"));
+    assert_eq!(now, before);
+}
+
+#[tokio::test]
+async fn results_that_a_killed_program_left_are_named() {
+    let server = MockServer::start_looping(vec![Round::text("yes")]).await;
+    let place = Place::new(&[&server, &server], "");
+    // Killed while it took the place of another: no `lineup.json` is there.
+    let unfinished = place.out().join("unfinished");
+    std::fs::create_dir_all(unfinished.join("a")).expect("a folder");
+    std::fs::write(unfinished.join("a/results.json"), "{}").expect("written");
+
+    let lineup = Lineup::prepare(place.job(), setup(place.eval(1), &["a", "b"])).await;
+    let lineup = lineup.expect("it is ready");
+
+    let left_over = LineupNotice::LeftOver { folder: unfinished };
+    assert!(lineup.notices().contains(&left_over));
+    end(lineup).await;
 }
 
 #[tokio::test]
@@ -517,49 +618,6 @@ async fn a_cap_ends_the_models_it_covers_and_the_others_finish() {
     assert_eq!(requests, 3);
 }
 
-/// What the model writes over a file that is committed.
-fn note_tool() -> Value {
-    json!({ "path": "notes.txt", "content": "a model was here\n" })
-}
-
-#[tokio::test]
-async fn each_model_works_in_its_own_copy_and_no_copy_is_left() {
-    let round = || {
-        vec![
-            Round::tool_call("call_1", "write_file", note_tool()),
-            Round::text("yes"),
-        ]
-    };
-    let (one, other) = (
-        MockServer::start_looping(round()).await,
-        MockServer::start_looping(round()).await,
-    );
-    let place = Place::new(&[&one, &other], "tools = [\"read_file\", \"write_file\"]\n");
-    place.committed();
-    let lineup = Lineup::prepare(place.job(), setup(place.eval(1), &["a", "b"]))
-        .await
-        .expect("it is ready");
-    assert!(lineup.notices().contains(&LineupNotice::WorkInCopies));
-    let folders: Vec<PathBuf> = lineup
-        .candidates()
-        .into_iter()
-        .map(|candidate| candidate.job.workspace)
-        .collect();
-    assert_ne!(folders[0], folders[1]);
-    let note = |folder: &Path| std::fs::read_to_string(folder.join("notes.txt")).expect("read");
-    assert_eq!(note(&folders[0]), "as it was\n");
-
-    let over = lineup.run().await.expect("it runs");
-
-    assert_eq!(over.results.finished.len(), 2);
-    for folder in &folders {
-        assert_eq!(note(folder), "a model was here\n");
-    }
-    assert_eq!(note(&place.work()), "as it was\n");
-    end(lineup).await;
-    assert!(folders.iter().all(|folder| !folder.exists()));
-}
-
 /// The command that judges looks at the files, so it has to be shown those
 /// of the model it judges.
 #[cfg(unix)]
@@ -599,52 +657,6 @@ async fn a_grader_judges_the_files_of_the_model_it_is_asked_about() {
     }
 }
 
-/// The same for one model, when it is asked for.
-#[cfg(unix)]
-#[tokio::test]
-async fn one_evaluation_can_work_in_a_copy_too() {
-    let server = MockServer::start_looping(vec![
-        Round::tool_call("call_1", "write_file", note_tool()),
-        Round::text("yes"),
-    ])
-    .await;
-    let writes = "tools = [\"read_file\", \"write_file\"]\n";
-    let place = Place::new(&[&server], writes);
-    let eval = || {
-        let looks = Grader::command("grep -q 'a model was here' notes.txt");
-        place.eval(1).grader(looks).in_a_copy()
-    };
-    let refused = Evaluation::prepare(place.job(), eval()).await;
-    let refused = refused.expect_err("it is in no repository");
-    let not_in_git = matches!(refused.kind, EvaluationErrorKind::NotInGit { .. });
-    assert!(not_in_git, "{refused}");
-    assert_eq!(server.request_count(), 0);
-
-    place.committed();
-    let evaluation = Evaluation::prepare(place.job(), eval()).await;
-    let evaluation = evaluation.expect("it is ready");
-    assert_eq!(evaluation.notices(), [EvalNotice::WorksInACopy]);
-    let folder = evaluation.facts().workspace;
-    let over = evaluation.run().await.expect("it runs");
-    assert!(over.results.verdict.passed, "{:#?}", over.results.cases);
-    let note = |folder: &Path| std::fs::read_to_string(folder.join("notes.txt")).expect("read");
-    assert_eq!(note(&folder), "a model was here\n");
-    assert_eq!(note(&place.work()), "as it was\n");
-    let used = evaluation.shutdown(LIMIT).await;
-    assert_eq!(used.copy_left, None);
-    assert!(!folder.exists());
-
-    // A job that only reads needs none, in a repository or not.
-    let reads = Place::new(&[&server], "tools = [\"read_file\"]\n");
-    let setup = reads.eval(1).in_a_copy();
-    let evaluation = Evaluation::prepare(reads.job(), setup).await;
-    let evaluation = evaluation.expect("it is ready");
-    assert_eq!(evaluation.notices(), []);
-    let work = reads.work().canonicalize().expect("a folder");
-    assert_eq!(evaluation.facts().workspace, work);
-    evaluation.shutdown(LIMIT).await;
-}
-
 #[tokio::test]
 async fn what_cannot_work_is_said_before_any_model_is_asked() {
     let server = MockServer::start_looping(vec![Round::text("yes")]).await;
@@ -652,7 +664,7 @@ async fn what_cannot_work_is_said_before_any_model_is_asked() {
     let refused = async |place: &Place, setup: LineupSetup| {
         let error = Lineup::prepare(place.job(), setup).await;
         let error = error.expect_err("it can't run");
-        assert_eq!(error.copies_left, Vec::<PathBuf>::new());
+        assert_eq!(error.copies_left, None);
         error
     };
     let plain = Place::new(&servers, "");

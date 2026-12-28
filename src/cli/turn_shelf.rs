@@ -31,7 +31,7 @@ fn said_of(what: &str, removed: usize, bytes: u64, limit_mb: u64) -> Option<Stri
 }
 
 /// A size as a person reads it: `48 MB`, or `0.2 MB` for less than one.
-fn megabytes(bytes: u64) -> String {
+pub(super) fn megabytes(bytes: u64) -> String {
     if bytes >= MIB {
         format!("{} MB", (bytes + MIB / 2) / MIB)
     } else {

@@ -66,6 +66,7 @@ mod stats;
 mod tests;
 mod trial;
 mod verdict;
+mod written;
 
 pub use compare::{Baseline, BaselineCase, CaseChange, Comparison};
 pub use dataset::DatasetFile;

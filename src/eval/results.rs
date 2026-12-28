@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::compare::{Baseline, Comparison};
 use super::error::{EvalError, EvalErrorKind, EvalFile};
 use super::failure::{without_a_broken_grader, TrialFailure};
+use super::lineup::LineupResults;
 use super::stats::{mean, standard_error};
 use super::verdict::{Bar, Judged, Verdict};
 use crate::again::PassRate;
@@ -632,5 +633,16 @@ pub(super) fn read_layout<T: DeserializeOwned>(
             found: layout.schema_version,
         }));
     }
-    serde_json::from_str(&text).map_err(not_results)
+    serde_json::from_str(&text).map_err(|error| {
+        let lineup = serde_json::from_str::<LineupResults>(&text).ok();
+        match lineup.filter(|_| !matches!(file, EvalFile::Lineup)) {
+            None => not_results(error),
+            Some(lineup) => {
+                let results = lineup.finished.iter();
+                wrong(EvalErrorKind::IsALineup {
+                    results: results.filter_map(|it| it.file_beside(path)).collect(),
+                })
+            }
+        }
+    })
 }
