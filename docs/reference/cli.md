@@ -1331,8 +1331,9 @@ network gets one trial at a time. The command says before it starts which models
 wait and why.
 
 **Files.** When the job can change files, each model works in its own copy of
-the git repository, so that none finds the work of another. Files that git
-ignores are not in it. Outside a repository the command refuses such a job. A
+the git repository, so that none finds the work of another. All trials of a model
+share that copy: a later one sees what earlier ones did to the files. Files that
+git ignores are not in it. Outside a repository the command refuses such a job. A
 grader command runs in the copy of the model it judges, and
 `ACTON_EVAL_WORKSPACE` names the copied workspace. Don't give the grader a full
 path to the original files: they are the same for every model.
@@ -1340,9 +1341,10 @@ path to the original files: they are the same for every model.
 **What is kept.** With `--out` each model has a folder of its own with the
 `results.json` and records of a single evaluation, so any of them serves as a
 later `--baseline`. `lineup.json` beside them holds the comparison and no answers,
-and `--json` prints the same. When a model has no result this time, a
-`lineup.json` that has one of every model stays, and the comparison goes into
-`lineup-unfinished.json`.
+and `--json` prints the same. When a `lineup.json` is there already, the command
+works in the folder `unfinished` inside DIR. The new comparison replaces the
+earlier one, with its results and records, once every model has a result. Until
+then, and when the command is stopped or killed, the earlier one stays whole.
 
 **How it ends.** Without `--fail-under` or `--baseline` the command exits with
 code 0 whatever the models passed. With one of them it exits with 8 when any

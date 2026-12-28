@@ -21,6 +21,7 @@ use crate::error::FailureClass;
 use crate::types::{EvalId, LineupId};
 
 mod actor;
+mod folder;
 mod lanes;
 mod prepared;
 mod setup;

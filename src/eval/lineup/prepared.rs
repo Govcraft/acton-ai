@@ -9,9 +9,8 @@ use acton_reactive::prelude::*;
 use runtime::sync::CancellationToken;
 use tokio::time::{timeout, Instant};
 
-use super::actor::{
-    self, EndLineup, LineupOver, RanLineup, RunLineup, Running, Seat, Table, LINEUP_FILE,
-};
+use super::actor::{self, EndLineup, LineupOver, RanLineup, RunLineup, Running, Seat, Table};
+use super::folder::{Folder, TAKEN};
 use super::lanes::{lanes, shares, Lane, WhyInTurn};
 use super::setup::{folder_names, LineupNotice, LineupSetup};
 use super::{LineupError, LineupErrorKind, LineupResults};
@@ -19,7 +18,7 @@ use crate::accounting::BudgetStatus;
 use crate::again::files::{why_no_copy, FilesCopy, WhyNoCopy};
 use crate::eval::evaluation::Evaluation;
 use crate::eval::place::Place;
-use crate::eval::setup::{EvalSetup, EvaluationError};
+use crate::eval::setup::{EvalSetup, EvaluationError, EvaluationErrorKind};
 use crate::facade::{ActonAI, FinalUsage};
 use crate::job::ready::folder_at;
 use crate::job::{JobFacts, JobSetup, Out};
@@ -104,8 +103,10 @@ pub struct CandidateFacts {
     pub at_once: usize,
     /// How many trials it has to run.
     pub trials: usize,
-    /// Its own folder, with its `results.json` and records, when files are
-    /// kept.
+    /// The folder it works in, with its `results.json` and records, when
+    /// files are kept. Beside an earlier line-up that is one in the folder
+    /// `unfinished`, and the files move out of there once every candidate
+    /// has its results.
     pub out: Option<PathBuf>,
 }
 
@@ -248,15 +249,25 @@ impl Lineup {
 
         // Where a grader's command runs when there are no copies.
         let here = std::env::current_dir().ok();
-        let folders = folder_names(&candidates, LINEUP_FILE);
-        let out = eval.out.clone();
+        let folders = folder_names(&candidates, &TAKEN);
+        let place = match eval.out.clone() {
+            None => None,
+            Some(out) => {
+                let looking = tokio::task::spawn_blocking(move || Folder::look(out));
+                Some(looking.await.map_err(|error| {
+                    let path = eval.out.clone().unwrap_or_default();
+                    let why = error.to_string();
+                    for_all(EvaluationErrorKind::NoFolder { path, why }.into())
+                })?)
+            }
+        };
         let mut seats: Vec<Seat> = Vec::with_capacity(candidates.len());
         let mut asks: Vec<Asked> = Vec::with_capacity(candidates.len());
         let each = candidates.into_iter().zip(jobs).zip(folders);
         for (at, ((candidate, job), folder)) in each.enumerate() {
             let mut eval = eval.clone();
-            if let Some(out) = &out {
-                eval = eval.out(out.join(&folder));
+            if let Some(place) = &place {
+                eval = eval.out(place.of_model(&folder));
             }
             // A command that looks at the files has to see the candidate's.
             if let Some(copy) = begun.copies.get(at) {
@@ -315,7 +326,7 @@ impl Lineup {
             id: LineupId::new(),
             seats,
             lanes: lanes.into_iter().map(|lane| lane.candidates).collect(),
-            out,
+            folder: place,
         });
         let mut runtime = match begun.evaluations.first() {
             Some(first) => first.runtime(),
