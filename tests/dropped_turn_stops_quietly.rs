@@ -17,23 +17,25 @@ use tracing_subscriber::layer::SubscriberExt;
 /// On a busy machine acton-reactive itself can find a mailbox closed in a
 /// shutdown, and logs that in the same words: a broadcast to a subscriber that
 /// has stopped, a child that tells its parent it has stopped, a parent that
-/// tells a child to stop. The last is logged under the turn too, once in some
-/// 2,400 turns. So one line about a turn is let pass.
+/// tells a child to stop. The last is logged under the turn too, so it is told
+/// by the type of its message and let pass.
 ///
-/// acton-reactive logs a broadcast to a stopping subscriber differently from
-/// its pull request 35 on. Once acton-ai uses a release with that change, try
-/// again whether this can look for any failed delivery at all.
+/// acton-reactive is quiet about all of these from its pull request 35 on.
+/// Once acton-ai uses a release with that change, this exception goes. Try
+/// then whether this can look for any failed delivery at all.
 fn unexpected(errors: &Errors) -> Vec<String> {
-    let about = |part: &str| -> Vec<String> {
-        let mut seen = errors.seen();
-        seen.retain(|error| error.contains(part));
-        seen
-    };
-    let mut turns = about("/turn-");
-    if turns.len() == 1 {
-        turns.clear();
-    }
-    [turns, about("component:llm_provider_")].concat()
+    let mut seen = errors.seen();
+    seen.retain(|error| {
+        let is_about = ["/turn-", "component:llm_provider_"];
+        is_about.iter().any(|part| error.contains(part)) && !is_told_to_stop_with_its_parent(error)
+    });
+    seen
+}
+
+/// Whether `error` is acton-reactive's own word to a child that its parent
+/// stops.
+fn is_told_to_stop_with_its_parent(error: &str) -> bool {
+    error.contains(r#"message_type="acton_reactive::message::signal::CascadeTerminate""#)
 }
 
 /// An evaluation that reaches its spending cap lets go of the trial that is

@@ -450,6 +450,11 @@ impl PicturesConfig {
     /// [`Session::watch`](crate::session::sessions::Session::watch) gives.
     /// Without a [folder](Self::in_folder) none can be shown, and the feed
     /// says so of each.
+    ///
+    /// A session's views end with the session, and a chat that goes back or
+    /// is opened again gets another. For pictures that stay ready across
+    /// that, give the receiver of a `watch` channel of your own, and send it
+    /// each view of whichever session the chat has. No more is needed.
     #[must_use]
     pub fn of(chat: watch::Receiver<View>) -> Self {
         Self {
