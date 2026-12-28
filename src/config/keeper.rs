@@ -1844,20 +1844,30 @@ fn budget_holds(
     running: &BTreeMap<String, bool>,
     on_sign_in: &BTreeSet<String>,
     before: &str,
-    after: &str,
+    after_text: &str,
 ) -> Result<(), String> {
     let read = |text: &str| {
         let config = crate::config::from_str(text).unwrap_or_default();
         let services = config.services();
         (config.expanded(), services)
     };
-    let ((before, services_before), (after, services)) = (read(before), read(after));
+    let ((before, services_before), (after, services)) = (read(before), read(after_text));
     if let Some(Err(error)) = after
         .budget
         .as_ref()
         .filter(|_| before.budget != after.budget)
         .map(crate::config::BudgetFileConfig::to_budget)
     {
+        let sets_a_cap = |budget: &crate::config::BudgetFileConfig| {
+            budget.total_usd.is_some()
+                || budget.chatgpt_tokens.is_some()
+                || !budget.providers.is_empty()
+                || !budget.provider_tokens.is_empty()
+        };
+        let had_one = before.budget.as_ref().is_some_and(sets_a_cap);
+        if had_one && !after.budget.as_ref().is_some_and(sets_a_cap) {
+            return Err(without_its_last_cap(after_text));
+        }
         return Err(format!("The budget would not be one: {error}."));
     }
     let signed_in = |config: &ActonAIConfig, name: &str| {
@@ -1918,6 +1928,23 @@ fn budget_holds(
             _ => "[providers.NAME.pricing]".to_string(),
         },
     ))
+}
+
+/// Why the last cap stays in a `[budget]` section that holds something else.
+fn without_its_last_cap(text: &str) -> String {
+    let table = text.parse::<toml::Table>().unwrap_or_default();
+    let left = table.get("budget").and_then(toml::Value::as_table);
+    let left: Vec<String> = left
+        .into_iter()
+        .flat_map(toml::Table::keys)
+        .map(|key| format!("`{key}`"))
+        .collect();
+    format!(
+        "That is the last cap, and [budget] also has {}. Nothing starts with a [budget] \
+         section that has no cap. Set another cap first, or delete the whole [budget] section \
+         from the configuration file.",
+        left.join(" and ")
+    )
 }
 
 /// What a change that was made is announced with.
@@ -3406,6 +3433,60 @@ temperature = 1.0
         );
         let written = std::fs::read_to_string(&file).expect("read");
         assert!(!written.contains("budget"), "{written}");
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// The last cap can't go while the section holds something else, and the
+    /// refusal says what is there and what to do about it.
+    #[tokio::test]
+    async fn the_last_cap_of_a_section_with_other_keys_says_what_to_do() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let text = LISTED.replace(
+            "[budget.provider_tokens]",
+            "[budget]\nwarn_at_percent = 50\n\n[budget.provider_tokens]",
+        );
+        let (keeper, file) = keeper_on(&mut runtime, folder.path(), &text).await;
+        let change = SettingChange::unset(["budget", "provider_tokens", "local"]);
+        let refused = keeper
+            .ask(ChangeSettings::saved([change], Caller::Person))
+            .await
+            .expect("answered");
+        let SettingsOutcome::Refused { why } = refused else {
+            panic!("no runtime starts with what is left: {refused:?}");
+        };
+        assert_eq!(
+            why,
+            "That is the last cap, and [budget] also has `warn_at_percent`. Nothing starts \
+             with a [budget] section that has no cap. Set another cap first, or delete the \
+             whole [budget] section from the configuration file."
+        );
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), text);
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// A ChatGPT plan takes no temperature, so the list says so and a value
+    /// that would break the next start is refused.
+    #[tokio::test]
+    async fn a_plan_takes_no_temperature() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let text = format!("{LISTED}\n[providers.plan]\ntype = \"chatgpt\"\nmodel = \"m\"\n");
+        let (keeper, _) = keeper_on(&mut runtime, folder.path(), &text).await;
+        let list = listed(&keeper).await;
+        assert!(matches!(
+            entry(&list, "providers.plan.temperature").kind,
+            list::SettingKind::Fixed { .. }
+        ));
+        let change = SettingChange::set(["providers", "plan", "temperature"], 0.3);
+        let refused = keeper
+            .ask(ChangeSettings::saved([change], Caller::Person))
+            .await
+            .expect("answered");
+        let SettingsOutcome::Refused { why } = refused else {
+            panic!("a plan refuses a temperature: {refused:?}");
+        };
+        assert!(why.contains("takes no temperature"), "{why}");
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 

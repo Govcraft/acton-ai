@@ -957,9 +957,17 @@ impl Facts<'_> {
             name: "temperature",
             group: SettingGroup::Model,
             about: "How varied the model's wording is. Lower is steadier.",
-            kind: SettingKind::Decimal {
-                least: *TEMPERATURE.start(),
-                most: *TEMPERATURE.end(),
+            kind: if held.is_some_and(NamedProviderConfig::uses_chatgpt_plan) {
+                SettingKind::Fixed {
+                    why: "A ChatGPT plan takes no temperature, so there is nothing for this to \
+                          change."
+                        .to_string(),
+                }
+            } else {
+                SettingKind::Decimal {
+                    least: *TEMPERATURE.start(),
+                    most: *TEMPERATURE.end(),
+                }
             },
             when: SettingWhen::AtOnce,
             resets: true,

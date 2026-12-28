@@ -96,6 +96,9 @@ pub(crate) struct ProviderFacts {
     pub(crate) hosted_at: Option<String>,
     /// The reasoning levels its model takes, least first.
     pub(crate) efforts: Vec<ReasoningEffort>,
+    /// Whether requests to it may carry a temperature. A ChatGPT plan's may
+    /// not.
+    pub(crate) takes_temperature: bool,
 }
 
 /// A change that takes away something that holds the model back.
@@ -607,19 +610,32 @@ impl Sheet {
                 ));
             }
         }
-        let effort = self.entry(Id::Effort).filter(|entry| {
-            matches!(
-                entry.source,
-                super::Source::ThisSession | super::Source::ThisChat | super::Source::Flag(_)
-            )
-        });
-        let effort = effort.and_then(|entry| ReasoningEffort::from_name(entry.value.as_deref()?));
+        // What the chat sends itself goes along. A provider's own stays.
+        let sent = |id| {
+            self.entry(id).filter(|entry| {
+                matches!(
+                    entry.source,
+                    super::Source::ThisSession | super::Source::ThisChat | super::Source::Flag(_)
+                )
+            })
+        };
+        let effort =
+            sent(Id::Effort).and_then(|entry| ReasoningEffort::from_name(entry.value.as_deref()?));
         if let Some(Err(why)) =
             effort.map(|level| crate::providers::check_effort(&next.model, &next.efforts, level))
         {
             means.push(format!(
                 "This session's reasoning effort does not fit: {why}. Your messages are refused \
                  until you change it with /settings effort."
+            ));
+        }
+        let temperature = sent(Id::Temperature).filter(|entry| entry.value.is_some());
+        if temperature.is_some() && !next.takes_temperature {
+            means.push(format!(
+                "This session's temperature does not fit: {} is on a ChatGPT plan, which takes \
+                 none. Your messages are refused until you drop it with /settings temperature \
+                 default.",
+                next.model
             ));
         }
         if means.is_empty() {
@@ -1236,6 +1252,57 @@ mod tests {
                 .expect_err("the model takes none")
                 .said(),
             "reasoning effort takes only `default` here."
+        );
+    }
+
+    /// A ChatGPT plan takes no temperature. A chat that sends its own is told
+    /// before it moves there, and can drop it once it has.
+    #[test]
+    fn a_temperature_brought_to_a_plan_is_said_first_and_can_be_dropped() {
+        use super::super::catalog::tests::relist;
+        let file = FILE
+            .replace("type = \"anthropic\"", "type = \"chatgpt\"")
+            .replace("api_key = \"sk-ant-not-a-real-key\"\n", "");
+        assert_ne!(file, FILE);
+        let mut relist = relist();
+        relist.config = crate::config::from_str(&file).expect("a configuration");
+        let mut sheet = sheet_of(&file, Some(&relist.on("local")));
+        let moving = |sheet: &Sheet| {
+            sheet
+                .propose("provider", "claude", Keep::ThisChat)
+                .expect("a configured provider")
+                .loosens
+                .expect("it is said first")
+                .means
+                .join("\n")
+        };
+        assert!(!moving(&sheet).contains("temperature"));
+        let own = sheet
+            .propose("temperature", "0.2", Keep::ThisChat)
+            .expect("a valid change");
+        sheet.accept(&own, Keep::ThisChat);
+        let said = moving(&sheet);
+        assert!(
+            said.contains("is on a ChatGPT plan, which takes none"),
+            "{said}"
+        );
+        assert!(said.contains("/settings temperature default"), "{said}");
+
+        let mut chat = relist.on("claude");
+        chat.remembered = crate::config::conversation::ConversationSettings::read(Some(
+            r#"{"provider":"claude","temperature":0.2}"#,
+        ));
+        let there = sheet_of(&file, Some(&chat));
+        let dropped = there
+            .propose("temperature", "default", Keep::ThisChat)
+            .expect("it can be dropped");
+        assert_eq!(dropped.live, Some(Live::Temperature(None)));
+        assert_eq!(
+            there
+                .propose("temperature", "0.3", Keep::ThisChat)
+                .expect_err("the plan takes none")
+                .said(),
+            "temperature takes only `default` here."
         );
     }
 

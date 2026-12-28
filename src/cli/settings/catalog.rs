@@ -465,6 +465,7 @@ pub(crate) fn sheet(
                             .map(|(_, size)| *size),
                         hosted_at: hosted_at(held),
                         efforts: held.reasoning_efforts(),
+                        takes_temperature: !held.uses_chatgpt_plan(),
                     })
                     .collect()
             }),
@@ -692,6 +693,19 @@ impl Book<'_> {
         }
     }
 
+    /// What a setting takes that goes out with each request.
+    ///
+    /// A model that has no place for it says so whatever file its provider
+    /// is in. One this chat still sends can be dropped, which is what the
+    /// model needs to answer again.
+    fn sent_kind(&self, listed: &Kind, is_sent: bool) -> Kind {
+        match listed {
+            Kind::Fixed(_) if is_sent => Kind::Choice(Vec::new()),
+            Kind::Fixed(_) => listed.clone(),
+            other => self.provider_kind(other.clone()),
+        }
+    }
+
     fn effort(&self) -> Entry {
         let key = self.of_provider("reasoning_effort");
         let flag = self.launch.flags.effort;
@@ -710,14 +724,7 @@ impl Book<'_> {
             } else {
                 self.source(&key)
             },
-            // A model that takes no effort says so whatever file its
-            // provider is in. One this chat still sends can be dropped,
-            // which is what the model needs to answer again.
-            kind: match &base.kind {
-                Kind::Fixed(_) if flag.is_some() || own.is_some() => Kind::Choice(Vec::new()),
-                Kind::Fixed(_) => base.kind.clone(),
-                other => self.provider_kind(other.clone()),
-            },
+            kind: self.sent_kind(&base.kind, flag.is_some() || own.is_some()),
             ..base
         }
     }
@@ -743,7 +750,7 @@ impl Book<'_> {
             } else {
                 self.source(&key)
             },
-            kind: self.provider_kind(base.kind.clone()),
+            kind: self.sent_kind(&base.kind, flag.is_some() || own.is_some()),
             ..base
         }
     }
