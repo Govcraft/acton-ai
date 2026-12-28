@@ -96,8 +96,8 @@ impl RateChange {
     /// of its own.
     #[must_use]
     pub fn between(before: PassRate, after: PassRate) -> Self {
-        let (low_before, high_before) = wilson(before);
-        let (low_after, high_after) = wilson(after);
+        let (low_before, high_before) = wilson(before.rate, before.of);
+        let (low_after, high_after) = wilson(after.rate, after.of);
         let change = after.rate - before.rate;
         Self {
             change,
@@ -114,9 +114,10 @@ impl RateChange {
     }
 }
 
-/// The Wilson 95% interval of a rate.
-fn wilson(rate: PassRate) -> (f64, f64) {
-    let (p, n) = (rate.rate, count(rate.of));
+/// The Wilson 95% interval of the rate `p` over `of` independent
+/// observations, of which there is at least one.
+pub(crate) fn wilson(p: f64, of: usize) -> (f64, f64) {
+    let n = count(of);
     let middle = p + Z2 / (2.0 * n);
     let half = (Z2 * (p * (1.0 - p) / n + Z2 / (4.0 * n * n))).sqrt();
     let whole = 1.0 + Z2 / n;

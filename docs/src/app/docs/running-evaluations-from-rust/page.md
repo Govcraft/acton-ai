@@ -143,7 +143,7 @@ for pair in lineup.pairs.iter().filter(|pair| pair.is_shown()) {
 
 ### What the results say
 
-`over.results` and `LineupResults::of` give the same type. `finished` keeps the order you gave, so it is not a ranking. Ask a `Pair` whether two models differ: it holds an exact test over the cases, corrected for the number of pairs. `lineup.best()` is the model that is shown to be better than every other one, and is often `None`. That a difference is not shown does not mean that two models are equally good.
+`over.results` and `LineupResults::of` give the same type. `finished` keeps the order you gave, so it is not a ranking. Ask a `Pair` whether two models differ: it holds an exact test over the cases, corrected for the number of pairs. `lineup.best()` is the model that is shown to be better than every other one, and is often `None`. That a difference is not shown does not mean that two models are equally good. `pair.may_be_shown_once_judged()` says that trials which could not be judged may be all that is missing, so it is worth running again. A pair is compared on its `shared_cases`, those that both models have a judged answer for.
 
 - Two models need at least 6 cases before any difference can be shown, three need 7. `LineupResults::cases_needed` says how many.
 - Trials that failed at the provider, or that the grader could not judge, never show that a model is worse.
@@ -196,7 +196,7 @@ After a cap the verdict is undecided. It is a missed bar only when the bar would
 
 A part of the trials never takes the place of complete results. When `out` holds such results already, the evaluation works in the folder `unfinished` beside them. Once every trial is done, its results and records move into their place. If it ends early they stay where they are, and `file` names them. A path you kept from `TrialStarted` is out of date after a finished evaluation: use `TrialResult::record_beside`.
 
-A pass rate counts every trial, so a provider that was down lowers it. `TrialResult::outcome` tells `Wrong` from `NotJudged`. A model that said nothing, used up its rounds or went in circles is wrong. After any other error nothing is known of the answer. `answers()` on a case, on the results and on their summary counts the answers that were right, those that were judged, and the trials that were not judged. The bar still goes by the pass rate.
+`summary.pass_rate` counts every trial, so a provider that was down lowers it. To tell how good a model is, use `summary.rate_of_judged()`, which leaves such trials out, and `summary.interval()`, the range the true rate is most likely in. `TrialResult::outcome` tells `Wrong` from `NotJudged`. A model that said nothing, used up its rounds or went in circles is wrong. After any other error nothing is known of the answer. `answers()` on a case, on the results and on their summary counts the answers that were right, those that were judged, and the trials that were not judged. The bar still goes by `pass_rate`.
 
 `ToolCallRecord::had_nobody_to_ask` finds the calls in a trial's record that were refused because the job did not approve them in writing and nobody was there to ask.
 

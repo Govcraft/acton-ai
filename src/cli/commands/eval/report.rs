@@ -66,41 +66,39 @@ pub(super) fn render(results: &EvalResults, results_file: Option<&str>) -> Strin
             "\n{how}. These are the trials that had finished, not a full run."
         );
     }
-    let _ = write!(
-        text,
-        "\n{} of {} passed",
-        summary.passed,
-        counted(summary.trials, "trial")
-    );
+    let answers = results.answers();
+    let _ = write!(text, "\n{}", passed(answers));
     // The rate is the mean over the cases. Where some have fewer trials it
     // is not that of the count beside it, and it is no measure anyway.
     if !results.interrupted {
-        let _ = write!(text, ", pass rate {}", percent(summary.pass_rate));
+        if let Some(rate) = summary.rate_of_judged() {
+            let _ = write!(text, ", pass rate {}", percent(rate));
+        }
         if let Some(trust) = trust(summary) {
             let _ = write!(text, " ({trust})");
         }
     }
     text.push('\n');
-    let answers = results.answers();
-    if let Some(judged) = judged(answers) {
-        let _ = writeln!(text, "{judged}");
+    if answers.not_judged > 0 {
+        let _ = write!(
+            text,
+            "{} could not be judged",
+            counted(answers.not_judged, "trial")
+        );
+        if !results.interrupted {
+            let _ = write!(text, ". {}", for_the_bar(summary));
+        }
+        text.push('\n');
     }
     // What is left of the errors ended without an answer to judge.
-    for (count, what) in [
-        (answers.not_judged, "could not be judged"),
-        (
-            summary.errors.saturating_sub(answers.not_judged),
-            "did not finish",
-        ),
-    ] {
-        if count > 0 {
-            let are = if count == 1 { "is" } else { "are" };
-            let _ = writeln!(
-                text,
-                "{} {what} and {are} counted as failed",
-                counted(count, "trial")
-            );
-        }
+    let not_finished = summary.errors.saturating_sub(answers.not_judged);
+    if not_finished > 0 {
+        let are = if not_finished == 1 { "is" } else { "are" };
+        let _ = writeln!(
+            text,
+            "{} did not finish and {are} counted as failed",
+            counted(not_finished, "trial")
+        );
     }
     if summary.history_shortened > 0 {
         let _ = writeln!(
@@ -142,18 +140,28 @@ pub(super) fn render(results: &EvalResults, results_file: Option<&str>) -> Strin
     text
 }
 
-/// How many of the judged answers passed. `None` when every trial could be
-/// judged, which the count of passed trials says already.
-pub(super) fn judged(answers: Answers) -> Option<String> {
+/// How many trials passed, of those that could be judged.
+pub(super) fn passed(answers: Answers) -> String {
     let Answers { right, judged, .. } = answers;
     match (answers.not_judged, judged) {
-        (0, _) => None,
-        (_, 0) => Some("no answer could be judged".to_string()),
-        (_, judged) => Some(format!(
-            "{right} of {} passed",
-            counted(judged, "judged answer")
-        )),
+        (0, _) => format!("{right} of {} passed", counted(judged, "trial")),
+        (_, 0) => "no answer could be judged".to_string(),
+        (_, judged) => format!("{right} of {} passed", counted(judged, "judged answer")),
     }
+}
+
+/// What the bar makes of trials that could not be judged. It is not what the
+/// report leads with, and explains a bar that a rate above it seems to meet.
+pub(super) fn for_the_bar(summary: &Summary) -> String {
+    let them = if summary.not_judged == 1 {
+        "it"
+    } else {
+        "them"
+    };
+    format!(
+        "The bar counts {them} as failed, which makes a pass rate of {}",
+        percent(summary.pass_rate)
+    )
 }
 
 /// `1 trial`, `2 trials`.
@@ -162,20 +170,35 @@ pub(super) fn counted(count: usize, what: &str) -> String {
     format!("{count} {what}{plural}")
 }
 
-/// How far the pass rate can be trusted, in words. `None` when nothing can
-/// be said: the scatter of one case's trials is not that of the job.
+/// How far the pass rate can be trusted, in words. `None` when nothing was
+/// judged.
 fn trust(summary: &Summary) -> Option<String> {
-    let doubt = summary.trust()?.doubt;
-    let units = match (summary.cases, doubt) {
-        (0 | 1, Doubt::StandardError(_)) => return None,
-        (0 | 1, _) => (summary.trials, "trial"),
-        (cases, _) => (cases, "case"),
+    let interval = between(summary)?;
+    if summary.not_judged > 0 && summary.judged_cases < summary.cases {
+        let over = counted(summary.judged_cases, "case");
+        return Some(format!("over {over}, 95% interval {interval}"));
+    }
+    // The trials of one case don't tell how others would go.
+    let of = if summary.cases == 1 {
+        " for this one case"
+    } else {
+        ""
     };
-    Some(doubted(doubt, units))
+    Some(format!("95% interval{of} {interval}"))
+}
+
+/// The interval of the pass rate: `61% to 100%`.
+pub(super) fn between(summary: &Summary) -> Option<String> {
+    let interval = summary.interval()?;
+    Some(format!(
+        "{:.0}% to {:.0}%",
+        interval.low * 100.0,
+        interval.high * 100.0
+    ))
 }
 
 /// How far a pass rate of `units` observations can be trusted, in words,
-/// for `eval`'s report and the chat's `/again` alike.
+/// for the chat's `/again`.
 ///
 /// At the two ends the standard error of the runs is zero, and "0.0
 /// points" after five runs reads as certainty. What is said there is how
@@ -375,8 +398,8 @@ mod tests {
         "concurrency": 1,
         "provider": { "name": "local", "model": "scripted" },
         "summary": {
-            "cases": 2, "trials": 4, "passed": 2, "errors": 1,
-            "pass_rate": 0.5, "pass_rate_stderr": 0.5,
+            "cases": 2, "trials": 4, "passed": 2, "errors": 1, "not_judged": 1,
+            "judged_rate": 0.5, "judged_cases": 2, "pass_rate": 0.4, "pass_rate_stderr": 0.5,
             "input_tokens": 400, "cache_read_tokens": 0, "cache_creation_tokens": 0,
             "output_tokens": 80, "cost_usd": 0.006,
             "duration_ms": { "mean": 1200, "p50": 1200, "p95": 1200 }
@@ -414,33 +437,44 @@ mod tests {
         serde_json::from_str(TWO_CASES).expect("the results read")
     }
 
-    fn summed(cases: usize, passed: usize, trials: usize, error: Option<f64>) -> Summary {
+    fn summed(cases: usize, passed: usize, trials: usize, not_judged: usize) -> Summary {
         Summary {
             cases,
             passed,
             trials,
-            pass_rate_stderr: error,
+            not_judged,
+            pass_rate: passed as f64 / trials as f64,
             ..results().summary
         }
     }
 
     #[test]
-    fn a_rate_at_either_end_says_how_far_off_it_may_be_and_not_zero_error() {
-        // Between the ends, the standard error as it was computed.
+    fn a_rate_comes_with_the_interval_it_may_lie_in() {
+        let trust = |summary| trust(&summary).expect("words");
+        assert_eq!(trust(summed(2, 2, 4, 0)), "95% interval 9% to 91%");
+        // At either end there is doubt left too.
+        assert_eq!(trust(summed(12, 24, 24, 0)), "95% interval 76% to 100%");
         assert_eq!(
-            trust(&summed(2, 2, 4, Some(0.5))).as_deref(),
-            Some("standard error 50.0 points")
+            trust(summed(1, 0, 5, 0)),
+            "95% interval for this one case 0% to 43%"
         );
-        assert_eq!(trust(&summed(1, 2, 4, None)), None);
-        // At the ends a computed error of zero is not shown.
-        assert_eq!(
-            trust(&summed(12, 24, 24, Some(0.0))).as_deref(),
-            Some("12 cases: the true rate may be as low as 76%")
+        // Some cases have no answer that could be judged.
+        let mut some = summed(6, 3, 6, 3);
+        (some.judged_rate, some.judged_cases) = (Some(1.0), 3);
+        assert_eq!(trust(some), "over 3 cases, 95% interval 44% to 100%");
+    }
+
+    #[test]
+    fn a_rate_above_the_bar_says_why_the_bar_is_not_met() {
+        let mut results = results();
+        results.summary.judged_rate = Some(1.0);
+        let text = render(&results, None);
+        assert!(
+            text.contains("judged answers passed, pass rate 100.0% ("),
+            "{text}"
         );
-        assert_eq!(
-            trust(&summed(1, 0, 5, None)).as_deref(),
-            Some("5 trials: the true rate may be as high as 43%")
-        );
+        assert!(text.contains("The bar counts"), "{text}");
+        assert!(text.contains("a pass rate of 40.0%\n"), "{text}");
     }
 
     #[test]
@@ -468,6 +502,7 @@ mod tests {
         let mut results = results();
         let error = results.cases[1].trials[1].error.as_mut();
         error.expect("it failed").kind = "no_answer".to_string();
+        results.summary.not_judged = 0;
 
         let text = render(&results, None);
 
@@ -489,9 +524,9 @@ mod tests {
              \x20 PASS  refund  2/2\n\
              \x20 FAIL  cancel  0/2  the answer does not contain \"cancelled\" (+1 more)\n\
              \n\
-             2 of 4 trials passed, pass rate 50.0% (standard error 50.0 points)\n\
-             2 of 3 judged answers passed\n\
-             1 trial could not be judged and is counted as failed\n\
+             2 of 3 judged answers passed, pass rate 50.0% (95% interval 9% to 91%)\n\
+             1 trial could not be judged. The bar counts it as failed, which makes a pass \
+             rate of 40.0%\n\
              tokens 400 in, 80 out, cost $0.0060, trial time 1.2s median, 1.2s p95\n\
              baseline old/results.json: 100.0% then, 50.0% now over 2 shared cases, change \
              -50.0 points (95% interval -148.0 points to +48.0 points)\n\

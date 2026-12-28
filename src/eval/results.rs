@@ -12,6 +12,7 @@ use super::failure::{without_a_broken_grader, TrialFailure};
 use super::lineup::LineupResults;
 use super::stats::{mean, standard_error};
 use super::verdict::{Bar, Judged, Verdict};
+use crate::again::rate::wilson;
 use crate::again::PassRate;
 use crate::error::FailureClass;
 use crate::types::EvalId;
@@ -193,6 +194,7 @@ impl TrialResult {
     ///
     /// [`Summary::pass_rate`] and a [`Bar`] go by [`passed`](Self::passed)
     /// alone, so there a trial that was not judged counts as not passed.
+    /// [`Summary::rate_of_judged`] leaves those out.
     #[must_use]
     pub fn outcome(&self) -> TrialOutcome {
         match &self.error {
@@ -264,6 +266,13 @@ impl CaseResult {
     pub fn answers(&self) -> Answers {
         Answers::of(&self.trials)
     }
+
+    /// How many of its judged trials passed, from 0 to 1. `None` when none
+    /// was judged.
+    pub(super) fn judged_rate(&self) -> Option<f64> {
+        let Answers { right, judged, .. } = self.answers();
+        (judged > 0).then(|| rate(right, judged))
+    }
 }
 
 /// Groups finished trials under their cases, in dataset order.
@@ -308,10 +317,22 @@ pub struct Summary {
     /// Trials whose answer ended at its token limit.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cut_off: usize,
-    /// The mean of the cases' pass rates.
+    /// The mean of the cases' pass rates. A [`Bar`] goes by it, and a trial
+    /// that was not judged counts as not passed:
+    /// [`rate_of_judged`](Self::rate_of_judged) leaves those out.
     pub pass_rate: f64,
+    /// The mean of the cases' pass rates over their judged trials alone,
+    /// when some were not judged. A case without a judged trial is in none
+    /// of it. Absent when all were judged, or none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judged_rate: Option<f64>,
+    /// How many cases `judged_rate` is the mean of.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub judged_cases: usize,
     /// The standard error of `pass_rate`, taking each case as one
-    /// observation. Absent with fewer than two cases.
+    /// observation. Absent with fewer than two cases. It is zero when the
+    /// cases all have the same rate, which is not certainty:
+    /// [`interval`](Self::interval) says how far a rate can be trusted.
     pub pass_rate_stderr: Option<f64>,
     /// Uncached input tokens over every trial.
     pub input_tokens: u64,
@@ -352,15 +373,17 @@ impl Summary {
             .filter(|_| trials().next().is_some());
         let mut durations: Vec<u64> = trials().map(|trial| trial.duration_ms).collect();
         durations.sort_unstable();
-        Self {
+        let summary = Self {
             cases: cases.len(),
             trials: trials().count(),
             passed: trials().filter(|trial| trial.passed).count(),
             errors: trials().filter(|trial| trial.error.is_some()).count(),
-            not_judged: Answers::of(trials()).not_judged,
+            not_judged: 0,
             history_shortened: trials().filter(|trial| trial.history_shortened).count(),
             cut_off: trials().filter(|trial| trial.cut_off).count(),
             pass_rate: mean(&rates),
+            judged_rate: None,
+            judged_cases: 0,
             pass_rate_stderr: standard_error(&rates),
             input_tokens: trials().map(|trial| trial.input_tokens).sum(),
             cache_read_tokens: trials().map(|trial| trial.cache_read_tokens).sum(),
@@ -368,6 +391,23 @@ impl Summary {
             output_tokens: trials().map(|trial| trial.output_tokens).sum(),
             cost_usd: cost.map(crate::accounting::pricing::microusd_to_usd),
             duration_ms: Spread::of(&durations),
+        };
+        summary.with_judged(cases)
+    }
+
+    /// The same with what `cases` say of the trials that could not be judged.
+    /// A file from before version 0.45 does not count them in its summary.
+    pub(super) fn with_judged(self, cases: &[CaseResult]) -> Self {
+        let not_judged = cases.iter().map(|case| case.answers().not_judged).sum();
+        let judged: Vec<f64> = match not_judged {
+            0 => Vec::new(),
+            _ => cases.iter().filter_map(CaseResult::judged_rate).collect(),
+        };
+        Self {
+            not_judged,
+            judged_rate: (!judged.is_empty()).then(|| mean(&judged)),
+            judged_cases: judged.len(),
+            ..self
         }
     }
 }
@@ -383,19 +423,50 @@ impl Summary {
         }
     }
 
-    /// How many trials passed and how far that can be trusted.
+    /// The pass rate over the trials that could be judged, from 0 to 1: the
+    /// mean over the cases that have one. An outage does not lower it, so it
+    /// is the rate to tell how good a model is by. `None` when nothing was
+    /// judged.
+    #[must_use]
+    pub fn rate_of_judged(&self) -> Option<f64> {
+        match self.answers() {
+            Answers { judged: 0, .. } => None,
+            Answers { not_judged: 0, .. } => Some(self.pass_rate),
+            _ => self.judged_rate,
+        }
+    }
+
+    /// How far [`rate_of_judged`](Self::rate_of_judged) can be trusted: the
+    /// 95% Wilson interval. It is wide with few cases, and never a point.
     ///
     /// Cases are the independent observations when there are several, so
     /// more trials of the same few cases do not make the rate look more
-    /// certain. With one case its trials are. `None` when nothing ran.
+    /// certain. With one case its trials are, and the interval says nothing
+    /// about other cases. `None` when nothing was judged.
     #[must_use]
-    pub fn trust(&self) -> Option<PassRate> {
-        if self.cases > 1 {
-            PassRate::over(self.passed, self.trials, self.cases, self.pass_rate_stderr)
+    pub fn interval(&self) -> Option<RateInterval> {
+        let cases = match self.not_judged {
+            0 => self.cases,
+            _ => self.judged_cases,
+        };
+        let observed = if cases > 1 {
+            cases
         } else {
-            PassRate::of(self.passed, self.trials)
-        }
+            self.answers().judged
+        };
+        let (low, high) = wilson(self.rate_of_judged()?, observed);
+        Some(RateInterval { low, high })
     }
+}
+
+/// Where a true rate lies, about 95 times in 100.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct RateInterval {
+    /// The least it may be, from 0 to 1.
+    pub low: f64,
+    /// The most it may be, from 0 to 1.
+    pub high: f64,
 }
 
 fn is_zero(count: &usize) -> bool {

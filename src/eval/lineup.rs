@@ -16,7 +16,8 @@ use super::results::{
     beside, read_layout, CaseResult, DatasetInfo, EvalResults, Summary, TrialError,
 };
 use super::setup::EvaluationError;
-use super::verdict::{excused, Missed};
+use super::stats::{mean, TOLERANCE};
+use super::verdict::Missed;
 use crate::error::FailureClass;
 use crate::types::{EvalId, LineupId};
 
@@ -186,7 +187,7 @@ pub enum WhyNotFinished {
         cap: String,
     },
     /// Every trial ran, and none says anything about the answers: the
-    /// provider failed each time, or the grader could judge none.
+    /// provider failed each time, say, or the grader could judge none.
     NothingJudged {
         /// What went wrong the first time.
         why: String,
@@ -201,16 +202,28 @@ pub struct Pair {
     pub one: String,
     /// The name of the other.
     pub other: String,
-    /// The pass rate of `other` less that of `one`, from -1 to 1.
+    /// The pass rate of `other` less that of `one`, from -1 to 1, over the
+    /// [`shared_cases`](Self::shared_cases) and the trials that could be
+    /// judged. So it can differ from what the two
+    /// [rates](Summary::rate_of_judged) say, each of which is over the cases
+    /// of its own candidate.
     pub change: f64,
+    /// How many cases both have a judged answer for. The others say nothing
+    /// about which of the two is better.
+    #[serde(default)]
+    pub shared_cases: usize,
     /// How often two equally good candidates would differ by as much or
     /// more, from 0 to 1.
     ///
     /// It is corrected for the number of pairs, by Holm's rule: among many
-    /// pairs some differ by chance. Trials that failed at the provider or
-    /// could not be judged count for the weaker candidate here, so an outage
-    /// never shows that a model is worse.
+    /// pairs some differ by chance. Trials that
+    /// [could not be judged](super::TrialOutcome::NotJudged) count for the
+    /// weaker candidate here, so an outage never shows that a model is worse.
     pub chance: f64,
+    /// What `chance` would be at the least, had those trials been judged: it
+    /// counts them for the better candidate. Absent when all were judged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chance_once_judged: Option<f64>,
 }
 
 impl Pair {
@@ -220,6 +233,15 @@ impl Pair {
     #[must_use]
     pub fn is_shown(&self) -> bool {
         chance::is_ruled_out(self.chance)
+    }
+
+    /// Whether the two may be [shown](Self::is_shown) to differ once the
+    /// trials that could not be judged are: the others don't show it, and
+    /// these could. It is worth running those again then. `false` when more
+    /// cases are what it takes.
+    #[must_use]
+    pub fn may_be_shown_once_judged(&self) -> bool {
+        !self.is_shown() && self.chance_once_judged.is_some_and(chance::is_ruled_out)
     }
 
     /// The one that passed more often. That is only what was seen, unless it
@@ -319,6 +341,7 @@ impl LineupResults {
                 });
                 continue;
             }
+            let summary = results.summary.with_judged(&results.cases);
             compared.push((name.clone(), results.cases));
             lineup.finished.push(CandidateResults {
                 name,
@@ -326,7 +349,7 @@ impl LineupResults {
                 provider: results.provider,
                 sampling: results.sampling,
                 file,
-                summary: results.summary,
+                summary,
             });
         }
         lineup.pairs = in_pairs(&compared);
@@ -429,10 +452,7 @@ fn has_no_result(results: &EvalResults) -> Option<WhyNotFinished> {
         let cap = refused.message.clone();
         return Some(WhyNotFinished::Capped { cap });
     }
-    let judged = results
-        .cases
-        .iter()
-        .any(|case| excused(case) < case.trials.len());
+    let judged = results.cases.iter().any(|case| case.answers().judged > 0);
     if judged {
         return None;
     }
@@ -449,48 +469,108 @@ fn in_pairs(candidates: &[(String, Vec<CaseResult>)]) -> Vec<Pair> {
     let mut pairs = Vec::new();
     for (at, (one, cases)) in candidates.iter().enumerate() {
         for (other, others) in &candidates[at + 1..] {
-            let (change, chance) = between(cases, others);
+            let between = Between::of(cases, others);
             pairs.push(Pair {
                 one: one.clone(),
                 other: other.clone(),
-                change,
-                chance,
+                change: between.change,
+                shared_cases: between.shared_cases,
+                chance: between.chance,
+                chance_once_judged: between.chance_once_judged,
             });
         }
     }
     let chances: Vec<f64> = pairs.iter().map(|pair| pair.chance).collect();
-    for (pair, chance) in pairs.iter_mut().zip(chance::among_all(&chances)) {
+    let once_judged = pairs
+        .iter()
+        .map(|pair| pair.chance_once_judged.unwrap_or(pair.chance));
+    let once_judged = chance::among_all(&once_judged.collect::<Vec<_>>());
+    let among_all = chance::among_all(&chances).into_iter().zip(once_judged);
+    for (pair, (chance, once_judged)) in pairs.iter_mut().zip(among_all) {
         pair.chance = chance;
+        pair.chance_once_judged = pair.chance_once_judged.map(|_| once_judged);
     }
     pairs
 }
 
-/// How far `other` is from `one`, and how often chance does as much.
-fn between(one: &[CaseResult], other: &[CaseResult]) -> (f64, f64) {
-    let total = |cases: &[CaseResult], count: fn(&CaseResult) -> usize| -> usize {
-        cases.iter().map(count).sum()
-    };
-    let trials = total(one, |case| case.trials.len()).max(1) as f64;
-    let (passed_one, passed_other) = (total(one, |it| it.passed), total(other, |it| it.passed));
-    let change = (passed_other as f64 - passed_one as f64) / trials;
+/// How far one candidate is from another, before the other pairs are looked
+/// at.
+struct Between {
+    change: f64,
+    shared_cases: usize,
+    chance: f64,
+    chance_once_judged: Option<f64>,
+}
 
-    // The weaker one gets every trial that says nothing about its answers.
-    // Should that turn the two around, nothing is shown.
-    let (weaker, stronger) = if passed_other > passed_one {
-        (one, other)
-    } else {
-        (other, one)
-    };
-    let at_best = |case: &CaseResult| case.passed + excused(case);
-    if total(weaker, at_best) >= total(stronger, |it| it.passed) {
-        return (change, 1.0);
+impl Between {
+    /// How far `other` is from `one`, and how often chance does as much.
+    fn of(one: &[CaseResult], other: &[CaseResult]) -> Self {
+        // A case that only one has an answer for is left out: a model that
+        // was down for the hard cases would look better than it is.
+        let shared: Vec<f64> = one
+            .iter()
+            .zip(other)
+            .filter_map(|(one, other)| Some(other.judged_rate()? - one.judged_rate()?))
+            .collect();
+        let change = Some(mean(&shared)).filter(|change| change.abs() > TOLERANCE);
+        let change = change.unwrap_or_default();
+        let not_judged = |cases: &[CaseResult]| cases.iter().any(|it| it.answers().not_judged > 0);
+        let (weaker, stronger) = if change > 0.0 {
+            (one, other)
+        } else {
+            (other, one)
+        };
+        let once_judged = || {
+            let ahead = chance_that(stronger, passed_at_best, weaker, passed);
+            if change == 0.0 {
+                // Either could be the better one.
+                ahead.min(chance_that(weaker, passed_at_best, stronger, passed))
+            } else {
+                ahead
+            }
+        };
+        Self {
+            change,
+            shared_cases: shared.len(),
+            chance: chance_that(stronger, passed, weaker, passed_at_best),
+            chance_once_judged: (not_judged(one) || not_judged(other)).then(once_judged),
+        }
     }
+}
+
+/// How many trials of `case` passed.
+const fn passed(case: &CaseResult) -> usize {
+    case.passed
+}
+
+/// How many would have, had every trial that says nothing about its answer.
+fn passed_at_best(case: &CaseResult) -> usize {
+    case.passed + case.answers().not_judged
+}
+
+/// How often two equally good candidates would differ by as much as
+/// `stronger` is ahead of `weaker`, each with its passes counted in its own
+/// way. 1 when it is not ahead, counted so: then nothing is shown.
+fn chance_that(
+    stronger: &[CaseResult],
+    of_stronger: fn(&CaseResult) -> usize,
+    weaker: &[CaseResult],
+    of_weaker: fn(&CaseResult) -> usize,
+) -> f64 {
     let pairs: Vec<(usize, usize)> = weaker
         .iter()
         .zip(stronger)
-        .map(|(weaker, stronger)| (at_best(weaker), stronger.passed))
+        .map(|(weaker, stronger)| (of_weaker(weaker), of_stronger(stronger)))
         .collect();
-    (change, chance::of_a_change_like(&pairs))
+    let (behind, ahead) = pairs
+        .iter()
+        .fold((0, 0), |(behind, ahead), (weaker, stronger)| {
+            (behind + weaker, ahead + stronger)
+        });
+    if behind >= ahead {
+        return 1.0;
+    }
+    chance::of_a_change_like(&pairs)
 }
 
 /// Why evaluations cannot be set side by side, or a line-up not be run.
