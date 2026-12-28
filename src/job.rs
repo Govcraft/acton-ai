@@ -123,7 +123,7 @@ use std::time::Duration;
 
 use acton_reactive::prelude::*;
 use runtime::sync::CancellationToken;
-use tokio::time::Instant;
+use tokio::time::{timeout, Instant};
 
 use crate::audit::ContextSource;
 use crate::config::ApprovalMode;
@@ -159,6 +159,8 @@ const PATIENCE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 pub struct Job {
     ready: Arc<Ready>,
     runs: SupervisedChild,
+    /// Who keeps `runs` going.
+    kept: SupervisorHandle,
 }
 
 impl fmt::Debug for Job {
@@ -243,7 +245,7 @@ impl Job {
         let at_once = setup.at_once;
         let ready = Arc::new(Ready::start(setup, beside).await?);
         match supervised(&ready, at_once).await {
-            Ok(runs) => Ok(Self { ready, runs }),
+            Ok((runs, kept)) => Ok(Self { ready, runs, kept }),
             Err(why) => {
                 if let Err(error) = ready.ai.clone().shutdown().await {
                     tracing::debug!(%error, "the runtime of a job that did not start");
@@ -331,7 +333,19 @@ impl Job {
                 tracing::warn!(%error, job = %self.ready.rules.name, "not every run was over");
             }
         }
-        let left = until.saturating_duration_since(Instant::now());
+        let left = || until.saturating_duration_since(Instant::now());
+        // In this order, so that the actor's word that it has stopped does
+        // not find its supervisor's mailbox closed.
+        let stopping = async {
+            let _gone_already = self.kept.unsupervise(self.runs.ern()).await;
+            self.kept.stop().await
+        };
+        match timeout(left(), stopping).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::debug!(%error, "the keeper of a job's runs"),
+            Err(_) => tracing::debug!("the runs of a job were left to its runtime to stop"),
+        }
+        let left = left();
         self.ready.ai.clone().shutdown_with_usage(left).await
     }
 
@@ -348,7 +362,10 @@ impl Job {
 }
 
 /// Starts the actor that holds the runs, under a supervisor of its own.
-async fn supervised(ready: &Arc<Ready>, at_once: usize) -> Result<SupervisedChild, String> {
+async fn supervised(
+    ready: &Arc<Ready>,
+    at_once: usize,
+) -> Result<(SupervisedChild, SupervisorHandle), String> {
     let mut runtime = ready.ai.runtime().clone();
     let kept = runtime.new_supervisor::<RunsKept>(SupervisionStrategy::OneForOne);
     let kept = kept.start().await;
@@ -356,9 +373,11 @@ async fn supervised(ready: &Arc<Ready>, at_once: usize) -> Result<SupervisedChil
         ActorConfig::for_supervised_child("job_runs", kept.clone(), Some(runtime.broker()))
             .map_err(|error| error.to_string())?;
     let ready = Arc::clone(ready);
-    kept.supervise_with::<JobRuns, _>(&runtime, config, move |runs| {
-        runs::configure(runs, &ready, at_once);
-    })
-    .await
-    .map_err(|error| error.to_string())
+    let runs = kept
+        .supervise_with::<JobRuns, _>(&runtime, config, move |runs| {
+            runs::configure(runs, &ready, at_once);
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok((runs, kept))
 }
