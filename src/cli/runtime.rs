@@ -642,9 +642,15 @@ impl std::io::Write for LogSink {
 /// - verbosity 1: info for acton_ai
 /// - verbosity 2: debug for acton_ai
 /// - verbosity 3+: trace for acton_ai
-pub fn init_tracing(verbosity: u8, quiet: bool) {
+///
+/// A command that `says_caps_itself` tells its person when a spending cap
+/// comes near, so the log leaves that out unless it was asked for.
+pub fn init_tracing(verbosity: u8, quiet: bool, says_caps_itself: bool) {
     let filter = match (quiet, verbosity) {
         (true, _) => "off".to_string(),
+        (_, 0) if says_caps_itself => {
+            format!("warn,{}=off", crate::accounting::BUDGET_EVENTS)
+        }
         (_, 0) => "warn".to_string(),
         (_, 1) => "acton_ai=info".to_string(),
         (_, 2) => "acton_ai=debug".to_string(),
