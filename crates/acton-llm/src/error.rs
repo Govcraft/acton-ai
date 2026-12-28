@@ -159,6 +159,50 @@ pub fn describes_model_tool_fault(message: &str) -> bool {
         || message.contains("unparseable arguments")
 }
 
+/// Said of a tool call where the provider reported that the reply had
+/// reached its token limit.
+const AT_THE_LIMIT: &str = "when the reply reached its token limit";
+
+/// Whether an error about a tool call says that the token limit cut the call
+/// off, as the provider reported it. An error without that may still be about
+/// the limit: not every provider says why a reply ended.
+#[must_use]
+pub fn names_the_token_limit(message: &str) -> bool {
+    message.contains(AT_THE_LIMIT)
+}
+
+/// A tool call whose arguments do not parse. A client that hears later why
+/// the reply ended holds it until then.
+#[cfg(feature = "transport")]
+#[derive(Debug)]
+pub(crate) struct BrokenCall {
+    tool: String,
+    why: serde_json::Error,
+}
+
+#[cfg(feature = "transport")]
+impl BrokenCall {
+    pub(crate) fn new(tool: &str, why: serde_json::Error) -> Self {
+        Self {
+            tool: tool.to_owned(),
+            why,
+        }
+    }
+
+    /// The error it is, with whether the reply `reached_limit`.
+    pub(crate) fn error(self, reached_limit: bool) -> LLMError {
+        let Self { tool, why } = self;
+        let when = if reached_limit {
+            format!(" {AT_THE_LIMIT}")
+        } else {
+            String::new()
+        };
+        LLMError::parse_error(format!(
+            "tool call `{tool}` supplied unparseable arguments{when}: {why}"
+        ))
+    }
+}
+
 impl LLMError {
     /// Creates a new LLMError with the given kind.
     #[must_use]

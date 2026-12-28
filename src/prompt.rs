@@ -167,6 +167,18 @@ const STREAM_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_mill
 /// result converges — where a blind transient retry re-rolls the same dice.
 const MAX_CORRECTION_ROUNDS: u32 = 5;
 
+/// How many times one candidate is asked again after its reply was cut off in
+/// the middle of a tool call. The limit stays what it is, so a model that
+/// can't make its calls shorter after two hints won't after five.
+const MAX_CUT_OFF_ROUNDS: u32 = 2;
+
+/// Whether a round failed because the reply ended in the middle of a tool
+/// call. Reaching the token limit does that, and the provider may say so.
+fn is_cut_off_call(reason: &str) -> bool {
+    // serde's words for text that ends too soon.
+    crate::llm::describes_model_tool_fault(reason) && reason.contains("EOF while parsing")
+}
+
 /// A corrective note for a round the provider killed because the model
 /// produced a bad tool call — a tool that does not exist, arguments that
 /// violate the tool's schema, or arguments that are not valid JSON.
@@ -177,7 +189,10 @@ const MAX_CORRECTION_ROUNDS: u32 = 5;
 /// read and correct from. Re-dispatching the identical context just
 /// reproduces the mistake; this note gives the retry the same feedback the
 /// tool result would have carried, in the provider's own words.
-fn tool_call_correction(reason: &str) -> Option<String> {
+///
+/// `cut_off` is how many replies in a row were cut off before this one. It
+/// changes the note, so that no request is sent twice as it was.
+fn tool_call_correction(reason: &str, cut_off: u32) -> Option<String> {
     if !crate::llm::describes_model_tool_fault(reason) {
         return None;
     }
@@ -189,9 +204,17 @@ fn tool_call_correction(reason: &str) -> Option<String> {
         .strip_prefix("failed to parse API response: ")
         .unwrap_or(detail);
 
-    // serde's words for text that ends too soon. "Send valid JSON" would only
-    // get the same long call again, cut off in the same place.
-    if detail.contains("EOF while parsing") {
+    // "Send valid JSON" would only get the same long call again, cut off in
+    // the same place.
+    if is_cut_off_call(reason) && cut_off > 0 {
+        return Some(format!(
+            "Your response was cut off in the middle of a tool call again, so that \
+             call did not run either: {detail}. The length limit stays the same. \
+             Make one call that is much shorter, or answer in a few words \
+             without a tool."
+        ));
+    }
+    if is_cut_off_call(reason) {
         return Some(format!(
             "Your previous response was cut off in the middle of a tool call, so \
              the call did not run: {detail}. The reply probably reached its \
@@ -2899,6 +2922,7 @@ fn outcome_for(error: &ActonAIError) -> &'static str {
         // one says the work was long, these say the model was lost.
         Kind::NoProgress { .. } => "no_progress",
         Kind::EmptyAnswer { .. } => "empty_answer",
+        Kind::ToolCallCutOff { .. } => "tool_call_cut_off",
         Kind::Configuration { .. } => "configuration",
         Kind::LaunchFailed { .. } => "launch_failed",
         Kind::PromptFailed { .. } => "prompt_failed",
@@ -3317,7 +3341,8 @@ mod tests {
                       Tool call validation failed: tool call validation failed: \
                       attempted to call tool 'repo_browser.print_tree' which was \
                       not in request.tools";
-        let correction = tool_call_correction(reason).expect("a validation failure must correct");
+        let correction =
+            tool_call_correction(reason, 0).expect("a validation failure must correct");
         assert!(
             correction.contains("'repo_browser.print_tree'"),
             "{correction}"
@@ -3330,7 +3355,7 @@ mod tests {
                       Tool call validation failed: tool call validation failed: \
                       parameters for tool bash did not match schema: errors: \
                       [`/timeout`: must be <= 600 but found 120000]";
-        let correction = tool_call_correction(reason).expect("a schema violation must correct");
+        let correction = tool_call_correction(reason, 0).expect("a schema violation must correct");
         assert!(
             correction.contains("must be <= 600 but found 120000"),
             "the model needs the provider's own diagnostic to fix the call: {correction}"
@@ -3345,17 +3370,22 @@ mod tests {
     fn unparseable_arguments_also_get_the_correction() {
         let reason = "streaming error: provider reported an error mid-stream: \
                       Failed to parse tool call arguments as JSON";
-        assert!(tool_call_correction(reason).is_some());
+        assert!(tool_call_correction(reason, 0).is_some());
     }
 
     #[test]
     fn a_call_that_was_cut_off_asks_for_a_shorter_one() {
         let reason = "failed to parse API response: tool call `bash` supplied unparseable \
                       arguments: EOF while parsing a string at line 1 column 9750";
-        let correction = tool_call_correction(reason).expect("a cut-off call must correct");
+        let correction = tool_call_correction(reason, 0).expect("a cut-off call must correct");
         assert!(correction.contains("shorter call"), "{correction}");
         assert!(correction.contains("`bash`"), "{correction}");
         assert!(!correction.contains("API response"), "{correction}");
+
+        let again = tool_call_correction(reason, 1).expect("the second one must, too");
+        assert_ne!(again, correction, "the same request would end the same way");
+        assert!(again.contains("much shorter"), "{again}");
+        assert!(!again.contains("  "), "{again:?}");
     }
 
     #[test]
@@ -3370,9 +3400,9 @@ mod tests {
 
     #[test]
     fn ordinary_transient_failures_get_no_correction() {
-        assert!(tool_call_correction("stream read error: connection reset").is_none());
+        assert!(tool_call_correction("stream read error: connection reset", 0).is_none());
         assert!(
-            tool_call_correction("provider reported an error mid-stream: overloaded").is_none()
+            tool_call_correction("provider reported an error mid-stream: overloaded", 0).is_none()
         );
     }
 

@@ -253,9 +253,15 @@ impl CliError {
                 | Kind::TokenCapWouldBeExceeded { .. }
                 | Kind::SignInTokenCapReached { .. }
                 | Kind::SignInTokenCapWouldBeExceeded { .. }
-                | Kind::ToolRoundsExceeded { .. } => FailureClass::LimitReached,
+                | Kind::ToolRoundsExceeded { .. }
+                | Kind::ToolCallCutOff {
+                    reached_limit: true,
+                    ..
+                } => FailureClass::LimitReached,
                 Kind::NoProgress { .. } => FailureClass::NoProgress,
-                Kind::Extraction { .. } | Kind::EmptyAnswer { .. } => FailureClass::NoAnswer,
+                Kind::Extraction { .. }
+                | Kind::EmptyAnswer { .. }
+                | Kind::ToolCallCutOff { .. } => FailureClass::NoAnswer,
                 _ => FailureClass::Runtime,
             },
             CliErrorKind::Io(_) | CliErrorKind::Persistence(_) => FailureClass::Runtime,

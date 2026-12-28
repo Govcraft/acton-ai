@@ -614,6 +614,34 @@ async fn a_reply_cut_at_its_length_limit_says_so() -> Result<(), LLMError> {
 }
 
 #[tokio::test]
+async fn a_call_that_was_cut_off_says_whether_the_token_limit_did_it() {
+    let incomplete = |reason: &str| {
+        json!({"type": "response.incomplete",
+            "response": {"incomplete_details": {"reason": reason}}})
+    };
+    let completed = json!({"type": "response.completed", "response": {}});
+    for (end, limit) in [
+        (incomplete("max_output_tokens"), true),
+        (incomplete("content_filter"), false),
+        (completed, false),
+    ] {
+        let half = json!({"type": "response.output_item.done", "item": {
+            "type": "function_call", "call_id": "call_1", "name": "bash",
+            "arguments": "{\"command\":\"ec"}});
+        let rig = Rig::streaming(vec![half, end]).await;
+
+        let error = rig
+            .events(ClientRequest::new(&[Message::user("Go")]))
+            .await
+            .expect_err("half a call is no call")
+            .to_string();
+
+        assert_eq!(acton_llm::names_the_token_limit(&error), limit, "{error}");
+        assert!(acton_llm::describes_model_tool_fault(&error), "{error}");
+    }
+}
+
+#[tokio::test]
 async fn a_plan_limit_that_arrives_mid_stream_is_reported_as_one() {
     let rig = Rig::streaming(vec![
         json!({"type": "response.created", "response": {"id": "resp_1"}}),
