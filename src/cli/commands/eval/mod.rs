@@ -246,7 +246,7 @@ pub async fn execute<'a>(
         OutputMode::Json => output.write_json(results)?,
         OutputMode::Plain => {
             let file = over.file.as_ref().map(|path| path.display().to_string());
-            let text = report::render(results, file.as_deref());
+            let text = report::render(results, file.as_deref(), has_a_bar(args));
             let room = room_on(&std::io::stdout());
             output.write_line(&fitted(text.trim_end(), room, 0))?;
         }
@@ -263,6 +263,12 @@ pub async fn execute<'a>(
     let failure = or_not_written(judged, over.not_written, output)
         .or_else(|| stopped.err().map(CliError::from));
     failure.map_or(Ok(()), |failure| Err(CliError::after_answer(failure)))
+}
+
+/// Whether the person said how good is good enough. Without that every trial
+/// of a single evaluation has to pass, and nothing is asked of several.
+const fn has_a_bar(args: &EvalArgs) -> bool {
+    args.fail_under.is_some() || args.baseline.is_some()
 }
 
 /// What fails the command: `failure`, or else the first of the reasons why

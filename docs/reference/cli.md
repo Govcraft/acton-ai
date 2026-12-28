@@ -1368,7 +1368,7 @@ the command says so, and another run can settle it. Two models are compared on t
 cases that both have a judged answer for, since one that was down for the hard cases
 would look better than it is. When those are not all cases, the command says how many
 they are, and the two rates in the table can then be in another order. Below come the first five cases that each model failed, with a
-reason, and apart from them those that could not be judged. On a narrow terminal the figures of a long name go on a line under it.
+reason, and apart from them those that could not be judged. A reason that all of those share is said once. On a narrow terminal the figures of a long name go on a line under it.
 
 **What runs at the same time.** Models on one machine, models of one provider
 entry and models under one spending cap run one after another. The others run side
@@ -1395,7 +1395,7 @@ then, and when the command is stopped or killed, the earlier one stays whole.
 code 0 whatever the models passed. With one of them it exits with 8 when any
 model misses it. It exits with 5 when a model has no result: a spending cap
 ended it, or none of its trials could be judged. Such a model stands under the
-table, without a pass rate. Ctrl+C ends the command with 130, as it does with
+table with what happened, without a pass rate. Ctrl+C ends the command with 130, as it does with
 one model.
 
 ### Hold a run to an earlier one
@@ -1440,8 +1440,9 @@ When a trial's provider failed or its grader could not tell, the report counts t
 judged answers alone, such as `8 of 12 judged answers passed`, and the pass rate and
 its interval are over those. A model that gave no answer, used up its rounds or went
 in circles is judged: it was wrong. What fails the command counts every trial, one
-that could not be judged as failed. The report gives that pass rate too, in the line
-that says how many could not be judged. In `results.json` it is
+that could not be judged as failed. With `--fail-under` or `--baseline` the report gives
+that pass rate too, in the line that says how many could not be judged. A case with no
+wrong answer that could not be judged is marked `----` and not `FAIL`. In `results.json` it is
 `summary.pass_rate`, and the other is `summary.judged_rate`, which is there only when
 the two can differ.
 
