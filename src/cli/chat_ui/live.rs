@@ -28,8 +28,8 @@ use crossterm::event::{Event, KeyModifiers};
 use tokio::sync::{mpsc, watch};
 
 use crate::again::{
-    AgainErrorKind, PlanTurn, RunPlan, RunsAgain, RunsConfig, RunsFinished, RunsStarted, SentWith,
-    StartRuns, StopRuns, MOST_RUNS, USUAL_RUNS,
+    AgainErrorKind, CasesFile, PlanTurn, RunPlan, RunsAgain, RunsConfig, RunsFinished, RunsStarted,
+    SentWith, StartRuns, StopRuns, MOST_RUNS, USUAL_RUNS,
 };
 use crate::approval::desk::Guard;
 use crate::approval::make_safe;
@@ -1818,15 +1818,10 @@ fn as_json(expect: &Expect) -> String {
 
 /// What `plan` would do, with the check as a person writes it. `dataset` is
 /// the file the chat adds its cases to.
-fn brief_of(plan: &RunPlan, dataset: &std::path::Path) -> Vec<Line> {
+async fn brief_of(plan: &RunPlan, dataset: &std::path::Path) -> Vec<Line> {
     let check = plan.expect.as_ref().map(as_json);
-    let found = dataset
-        .canonicalize()
-        .is_ok_and(|file| match plan.workspace.canonicalize() {
-            Ok(workspace) => file.starts_with(workspace),
-            Err(_) => false,
-        });
-    let cases = found.then(|| dataset.file_name()).flatten();
+    let found = plan.cases_file(dataset).await;
+    let cases = dataset.file_name().filter(|_| found == CasesFile::There);
     let cases = cases.map(|name| name.to_string_lossy());
     super::again::brief(plan, check.as_deref(), cases.as_deref())
 }
@@ -2179,7 +2174,7 @@ impl Chat<'_> {
                 Err(why) => return vec![refused(why)],
             },
         };
-        let brief = brief_of(&plan, &self.cases.dataset);
+        let brief = brief_of(&plan, &self.cases.dataset).await;
         if !described && !plan.needs_yes.is_empty() {
             carried.again = Some(plan);
             return brief;
@@ -2224,7 +2219,7 @@ impl Chat<'_> {
                         let mut lines = vec![Line::dim(format!(
                             "  {changed} since, so nothing was started. This is what would run now:"
                         ))];
-                        lines.extend(brief_of(&plan, &self.cases.dataset));
+                        lines.extend(brief_of(&plan, &self.cases.dataset).await);
                         carried.again = Some(plan);
                         lines
                     }

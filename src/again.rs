@@ -72,6 +72,7 @@
 //! ```
 
 pub(crate) mod bench;
+mod cases_file;
 mod compared;
 mod error;
 pub(crate) mod files;
@@ -103,6 +104,7 @@ use crate::record::shelf::{self, OpenMark};
 use crate::record::{ReadRecord, RecordsErrorKind, RunRecord, StoredRecord};
 use crate::types::{BatchId, ConversationId, TurnId};
 
+pub use cases_file::CasesFile;
 pub use compared::{Compared, Difference, PromptChange};
 pub use error::{AgainError, AgainErrorKind};
 pub use files::WhyNoCopy;
