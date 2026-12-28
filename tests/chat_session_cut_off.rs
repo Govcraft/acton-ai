@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use acton_ai::approval::desk::{ApprovalRules, Approvals, Guard};
+use acton_ai::config::conversation::Finds;
 use acton_ai::config::{ActonAIConfig, ApprovalMode};
 use acton_ai::llm::{ClientRequest, LLMClient, LLMClientResponse, LLMError, ProviderConfig};
 use acton_ai::memory::persistence::connect;
@@ -412,7 +413,9 @@ async fn a_chat_that_was_cut_off_before_a_word_comes_back_with_the_message() {
     let settings = &opened.settings;
     let providers = app.ai.providers();
     assert_eq!(sent.expect("it was sent").provider, "far");
-    let new = opened.new_place(&app.store, settings, &providers).await;
+    let new = opened
+        .new_place(&app.store, settings, &Finds::new(&providers))
+        .await;
     assert_eq!(new.expect("it is read"), None);
 
     // Opening it wrote nothing, and a new message says what happened.

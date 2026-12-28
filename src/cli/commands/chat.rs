@@ -382,7 +382,7 @@ pub async fn execute<'a>(
     };
     // The conversation goes to nobody new without the person's word.
     let word = if interactive {
-        let standing = making.going.standing().await;
+        let standing = making.going.standing(&opened).await;
         let place = making.going.new_place(&opened, &store, &standing).await;
         let place = place.map_err(chat_session::not_opened)?;
         if let Some(place) = &place {
@@ -828,22 +828,6 @@ fn resolve_message(args: &ChatArgs) -> Result<Option<String>, CliError> {
 
     // stdin is a TTY and no --message → interactive mode
     Ok(None)
-}
-
-/// What a session was on that is not there now, as the end of a sentence. A
-/// model that was picked and never saved was not taken out by anyone.
-fn gone_provider(gone: &str, providers: &[crate::providers::ProviderInfo]) -> String {
-    let model = providers
-        .iter()
-        .filter_map(|one| gone.strip_prefix(one.service.as_str())?.strip_prefix('/'))
-        .min_by_key(|model| model.len());
-    match model {
-        Some(model) => format!(
-            "the model '{model}', which is not in your configuration. `/model {gone}` in the \
-             chat moves it there again and adds the model"
-        ),
-        None => format!("the provider '{gone}', which the configuration no longer has"),
-    }
 }
 
 #[cfg(test)]

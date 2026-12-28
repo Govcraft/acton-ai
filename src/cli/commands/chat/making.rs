@@ -8,7 +8,7 @@
 use acton_reactive::prelude::*;
 
 use super::place::{self, who_answers};
-use super::{gone_provider, with_screen_note, AskedFor, ChatArgs, Listed};
+use super::{with_screen_note, AskedFor, ChatArgs, Listed};
 use crate::cli::chat_changes::ChatChanges;
 use crate::cli::chat_records::{Chat, ChatRecords};
 use crate::cli::chat_session::{self, SessionChoice};
@@ -19,11 +19,12 @@ use crate::cli::settings::keeper::{self, OnTo, Reach};
 use crate::cli::settings::{self, Flags, Launch, Ready, Relist, Running, Sheet, Source};
 use crate::cli::trust::Trust;
 use crate::cli::typed::ChatTyped;
-use crate::config::conversation::{ConversationSettings, OpensOn};
+use crate::config::conversation::{ConversationSettings, Finds, OpensOn};
 use crate::config::keeper::EndWithItsChat;
 use crate::config::tool::StartedSettingsTool;
 use crate::config::{ApprovalMode, CliFileConfig, SettingsOutcome};
 use crate::conversation::{Conversation, DEFAULT_SYSTEM_PROMPT};
+use crate::error::{ActonAIError, ActonAIErrorKind};
 use crate::facade::ActonAI;
 use crate::llm::SamplingParams;
 use crate::memory::facts::window_holds_memory;
@@ -128,6 +129,31 @@ pub(crate) struct Standing {
     pub(crate) default: String,
     /// The runtime's providers, with that one marked.
     pub(crate) providers: Vec<ProviderInfo>,
+    /// Why the chat's own model could not be added again.
+    not_added: Option<String>,
+}
+
+impl Standing {
+    /// What `opened` finds. Its own model was added again if it could be, so
+    /// one that is not among the providers is gone.
+    pub(crate) fn finds(&self, opened: &OpenedChat) -> Finds<'_> {
+        let finds = Finds::new(&self.providers)
+            .standing_in(&self.default)
+            .with_every_model_listed();
+        if opened.history.is_empty() {
+            finds.in_an_empty_chat()
+        } else {
+            finds
+        }
+    }
+
+    /// What a chat was on that is not there now, as the end of a sentence.
+    fn gone(&self, gone: &str) -> String {
+        match &self.not_added {
+            Some(why) => format!("the model '{gone}', which cannot be used now ({why})"),
+            None => format!("the provider '{gone}', which the configuration no longer has"),
+        }
+    }
 }
 
 /// Who agreed to where a chat goes.
@@ -148,9 +174,18 @@ pub(super) struct Before {
 }
 
 impl Going {
-    /// What a chat that is opened now finds.
-    pub(crate) async fn standing(&self) -> Standing {
+    /// What there is for `opened` to go on with. A model it was moved to
+    /// that the configuration does not name is added again, for this run.
+    pub(crate) async fn standing(&self, opened: &OpenedChat) -> Standing {
         let mut providers = self.ai.providers();
+        let mut not_added = None;
+        let opens_on = self.own(opened).opens_on(&Finds::new(&providers));
+        if let OpensOn::ToAdd { provider, model } = opens_on {
+            match self.ai.add_model(&provider, &model).await {
+                Ok(_) => providers = self.ai.providers(),
+                Err(error) => not_added = Some(why_not_added(&error)),
+            }
+        }
         let mut default = self.ai.default_provider_name().to_string();
         if self.provider_override.is_none() {
             let settings = self.ai.settings().await.ok();
@@ -166,7 +201,11 @@ impl Going {
         for provider in &mut providers {
             provider.is_default = provider.name == default;
         }
-        Standing { default, providers }
+        Standing {
+            default,
+            providers,
+            not_added,
+        }
     }
 
     /// Where `opened` would go with its next message, when that is somebody
@@ -182,7 +221,7 @@ impl Going {
         standing: &Standing,
     ) -> Result<Option<NewPlace>, OpenError> {
         let own = self.own(opened);
-        opened.new_place(store, &own, &standing.providers).await
+        opened.new_place(store, &own, &standing.finds(opened)).await
     }
 
     /// The settings of `opened`, under this command's flags.
@@ -197,8 +236,8 @@ impl Going {
     ///
     /// # Errors
     ///
-    /// When the chat would leave the person's machines and nobody agreed to
-    /// it, and when its provider does not take what the chat is sent with.
+    /// When another provider than the chat's own would answer, somewhere
+    /// other than on this machine, and nobody agreed to it, and when its provider does not take what the chat is sent with.
     pub(crate) fn settle(
         &self,
         opened: &OpenedChat,
@@ -207,45 +246,46 @@ impl Going {
     ) -> Result<Settled, CliError> {
         // What the session remembers of the settings changed in it comes under
         // this command's flags and over the configuration.
-        let remembered = opened.settings.clone();
+        let mut remembered = opened.settings.clone();
         let mut own = self.own(opened);
         let sampling = own.sampling();
         // A session that was moved to another provider reopens on it, unless
         // this command names one. A provider the configuration no longer has
         // cannot answer, and the chat says so.
-        let opens_on = own.opens_on(&standing.providers);
+        let finds = standing.finds(opened);
+        let opens_on = own.opens_on(&finds);
         let default = standing.default.as_str();
         let moved_note = match &opens_on {
-            // The conversation stayed on this machine or the person's own
-            // network, and the provider that would answer now is elsewhere.
-            // Nothing is sent there on the strength of a default.
-            OpensOn::AskFirst { gone, .. } if agreed => {
-                // They agreed to the provider that would answer now.
-                own = remembered
-                    .clone()
-                    .asked_for(Some(default.to_string()), self.sampling.clone());
-                let gone = gone_provider(gone, &standing.providers);
-                Some(format!(
-                    "This session was on {gone}. It is on '{default}' now."
-                ))
+            // They agreed to what answers now, so it is the chat's own from
+            // here on.
+            OpensOn::AskFirst { gone, by, .. } if agreed => {
+                if let Some(provider) = finds.answering(&opens_on) {
+                    remembered = remembered.starting_on(&provider, None);
+                }
+                own = remembered.clone().asked_for(None, self.sampling.clone());
+                let gone = standing.gone(gone);
+                Some(format!("This session was on {gone}. It is on '{by}' now."))
             }
-            OpensOn::AskFirst { gone, host } => {
+            // Nothing is sent there on the strength of a default.
+            OpensOn::AskFirst { gone, by, at } => {
                 let program = crate::cli::program_name();
-                let gone = gone_provider(gone, &standing.providers);
+                let gone = standing.gone(gone);
+                let to = at.host().unwrap_or("a place that it does not name");
+                let session = &opened.session.name;
                 return Err(CliError::configuration(format!(
-                    "session '{}' was on {gone}. The default provider, '{default}', would send this conversation to \
-                     {host}, and until now it stayed on this machine or your own network. Nothing \
-                     was sent. Name the provider to use: `{program} chat --session {} --provider \
-                     NAME`. `/model NAME` in the chat then keeps the session there.",
-                    opened.session.name, opened.session.name
+                    "session '{session}' was on {gone}. The default provider, '{by}', would send \
+                     this conversation to {to}. Nothing was sent. Name the provider to use: \
+                     `{program} chat --session {session} --provider NAME`. `/model NAME` in the \
+                     chat then keeps the session there."
                 )));
             }
-            OpensOn::DefaultInstead { gone } => Some(format!(
-                "This session was on {}. It is on '{default}' now.",
-                gone_provider(gone, &standing.providers)
-            )),
+            OpensOn::Instead { gone, by } => {
+                let gone = standing.gone(gone);
+                Some(format!("This session was on {gone}. It is on '{by}' now."))
+            }
             _ => None,
         };
+        let stands_in = matches!(opens_on, OpensOn::Default | OpensOn::Instead { .. });
         let own_provider = match opens_on {
             OpensOn::Chosen(name) if self.provider_override.is_none() => Some(name),
             _ => None,
@@ -264,7 +304,7 @@ impl Going {
         let provider = own_provider.unwrap_or_else(|| default.to_string());
         // The runtime goes on sending to the default it started with, so a
         // chat on a newer one has to say so.
-        if own.provider().is_none() && default != self.ai.default_provider_name() {
+        if stands_in && default != self.ai.default_provider_name() {
             own = own.asked_for(Some(default.to_string()), self.sampling.clone());
         }
         self.ai.check_sampling(&provider, &sampling)?;
@@ -275,6 +315,15 @@ impl Going {
             moved_note,
         })
     }
+}
+
+/// Why a model could not be added, as a reason in the middle of a sentence.
+fn why_not_added(error: &ActonAIError) -> String {
+    let why = match &error.kind {
+        ActonAIErrorKind::Configuration { reason, .. } => reason.clone(),
+        _ => error.to_string(),
+    };
+    why.trim_end_matches('.').to_string()
 }
 
 /// What a chat is sent with, settled before anything is made for it.
@@ -308,7 +357,7 @@ impl Making<'_> {
     ) -> Result<Open, CliError> {
         // Where the chat goes is read once, here. What was asked before is
         // held against it: the configuration can have changed since.
-        let standing = self.going.standing().await;
+        let standing = self.going.standing(&opened).await;
         let (by_a_person, agreed) = match word {
             Word::Person(agreed) => (true, agreed),
             Word::Nobody => (false, None),
@@ -782,7 +831,8 @@ impl Making<'_> {
     /// The provider that a chat with these settings is on, when it is not
     /// the one every chat starts on.
     fn own_provider(&self, own: &ConversationSettings) -> Option<String> {
-        match own.opens_on(&self.rt.ai.providers()) {
+        let providers = self.rt.ai.providers();
+        match own.opens_on(&Finds::new(&providers)) {
             OpensOn::Chosen(name) if name != self.rt.ai.default_provider_name() => Some(name),
             _ => None,
         }

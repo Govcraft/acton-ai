@@ -30,6 +30,7 @@ use super::took;
 use super::view::{EndedTurn, View};
 use crate::accounting::UsageSnapshot;
 use crate::approval::desk::{Answered, CallAnswered, Guard, GuardChanged};
+use crate::config::conversation::Finds;
 use crate::config::tool::PersonSpoke;
 use crate::config::{ConfigChanged, ConfigReloaded};
 use crate::conversation::{
@@ -43,6 +44,7 @@ use crate::kept_files::LetGoOfFiles;
 use crate::memory::{ConversationCleared, MemoryNews, NewsTold, ReleaseSession};
 use crate::messages::{Content, Message};
 use crate::prompt::BackgroundTurn;
+use crate::providers::ProviderInfo;
 use crate::record::{LetGo, Recorded, TurnEnding, TurnOver};
 use crate::shell::{
     command_in, note_of_a_lost, CommandEnded, CommandPrinted, Ending, OutputLine, OutputShown,
@@ -394,6 +396,8 @@ pub(super) struct Setup {
     pub(super) shell: Option<ActorHandle>,
     /// `None` for a chat that is not saved.
     pub(super) place: Option<Place>,
+    /// Whether nothing was said in it yet when it was opened.
+    pub(super) began_empty: bool,
     /// Whom it asks before each question.
     pub(super) companions: Companions,
     /// Whether a turn fails when an image is refused.
@@ -410,6 +414,24 @@ pub(super) struct Setup {
     pub(super) carried: watch::Sender<Carried>,
     /// Says to whoever holds the session that the chat is over.
     pub(super) stage: watch::Sender<Stage>,
+}
+
+impl Setup {
+    /// What there is to go on with this chat, of `providers`.
+    pub(super) const fn finds<'a>(&self, providers: &'a [ProviderInfo]) -> Finds<'a> {
+        finds(providers, self.began_empty)
+    }
+}
+
+/// What there is to go on with a chat, of `providers`. A model that nobody
+/// saved is not added again here, so it counts as gone.
+pub(super) const fn finds(providers: &[ProviderInfo], began_empty: bool) -> Finds<'_> {
+    let finds = Finds::new(providers).with_every_model_listed();
+    if began_empty {
+        finds.in_an_empty_chat()
+    } else {
+        finds
+    }
 }
 
 /// How far a session is with letting go of its chat.
@@ -1979,6 +2001,7 @@ mod tests {
             ai: ai.clone(),
             shell: None,
             place: None,
+            began_empty: true,
             companions: Companions::default(),
             every_image: false,
             proposals: None,
@@ -2085,6 +2108,7 @@ mod tests {
             ai,
             shell: None,
             place: None,
+            began_empty: true,
             companions: Companions::default(),
             every_image: false,
             proposals: None,

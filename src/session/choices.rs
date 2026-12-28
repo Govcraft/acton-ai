@@ -11,7 +11,9 @@ use super::companions::Prepared;
 use super::note::AnsweredBy;
 use super::open::STORE_REPLY;
 use super::rules::Event;
-use crate::config::conversation::{ConversationChoice, ConversationSettings, NotChosen, OpensOn};
+use crate::config::conversation::{
+    ConversationChoice, ConversationSettings, Finds, NotChosen, OpensOn,
+};
 use crate::config::tool::{Proposable, ProposeSetting};
 use crate::config::{ConfigChanged, ConfigReloaded, ListSettings, SettingsList};
 use crate::facade::{ActonAI, ProvidersChanged};
@@ -226,12 +228,12 @@ impl Choices {
 
     /// What answers the next question.
     pub(super) fn answers(&self, ai: &ActonAI) -> Option<AnsweredBy> {
-        let on = on(&self.shown.own, ai);
+        let on = on(&self.shown.provider, ai);
         ai.provider_info(&on).as_ref().map(AnsweredBy::of)
     }
 
-    fn holds(&mut self, own: ConversationSettings, providers: &[ProviderInfo]) {
-        self.shown.provider = own.opens_on(providers);
+    fn holds(&mut self, own: ConversationSettings, finds: &Finds<'_>) {
+        self.shown.provider = own.opens_on(finds);
         self.shown.own = Arc::new(own);
         self.lists();
     }
@@ -242,10 +244,10 @@ impl Choices {
     }
 }
 
-/// The provider a chat with these choices is on.
-fn on(own: &ConversationSettings, ai: &ActonAI) -> String {
-    match own.opens_on(&ai.providers()) {
-        OpensOn::Chosen(name) => name,
+/// The provider that a chat is sent to which opens on `opens_on`.
+fn on(opens_on: &OpensOn, ai: &ActonAI) -> String {
+    match opens_on {
+        OpensOn::Chosen(name) => name.clone(),
         _ => ai.default_provider_name().to_string(),
     }
 }
@@ -356,9 +358,10 @@ pub(super) fn take_up(actor: &mut Chat, doing: &mut Doing) {
 
 /// Finds the chat's provider among those the runtime has now.
 fn go_where_it_belongs(actor: &mut Chat, doing: &mut Doing) {
-    let providers = actor.model.setup().ai.providers();
+    let setup = actor.model.setup();
+    let providers = setup.ai.providers();
     let own = ConversationSettings::clone(&actor.model.choices.shown.own);
-    actor.model.choices.holds(own, &providers);
+    actor.model.choices.holds(own, &setup.finds(&providers));
     in_force(actor, doing);
 }
 
@@ -466,7 +469,7 @@ fn take(
     let list = choices.list.as_ref().ok_or(NotChosen::NotListed)?;
     let own = chosen(&choices.shown.own, choose, list, &providers)?;
     let is_new = *choices.shown.own != own;
-    choices.holds(own, &providers);
+    choices.holds(own, &setup.finds(&providers));
     if is_new {
         in_force(actor, doing);
         let conversation = setup.conversation.id().clone();
@@ -527,7 +530,7 @@ fn chosen(
 fn in_force(actor: &mut Chat, doing: &mut Doing) {
     let setup = actor.model.setup();
     let shown = &actor.model.choices.shown;
-    let on = on(&shown.own, &setup.ai);
+    let on = on(&shown.provider, &setup.ai);
     let sampling = shown.own.sampling();
     let may_ask = !matches!(shown.provider, OpensOn::AskFirst { .. });
     if let Some(proposals) = setup.proposals.clone() {

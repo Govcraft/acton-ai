@@ -394,10 +394,15 @@ pub(crate) fn place_rows(name: &str, place: &NewPlace, room: usize) -> Vec<Line>
         .collect()
 }
 
-/// The same in two sentences: where the chat was, and where it would go.
+/// The same in two sentences: where the chat was, or what it was on that is
+/// gone, and where it would go.
 pub(crate) fn place_said(name: &str, place: &NewPlace) -> [String; 2] {
     let name = make_safe(name);
     let was = match (&place.last, &place.known) {
+        _ if place.instead_of.is_some() => format!(
+            "{name} was on '{}', which is not there any more.",
+            make_safe(place.instead_of.as_deref().unwrap_or_default())
+        ),
         (Some(last), _) => format!("{name} was last answered {}.", place_by(last)),
         // Something was kept in it since that does not say where it went.
         (None, Some(known)) => format!(

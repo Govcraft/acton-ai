@@ -310,7 +310,10 @@ conversation.set_sampling(chosen.sampling()).await;
 - `asked_for(provider, sampling)` puts flags or other values for this opening on top. They are not kept.
 - `follow(choice)` is for a value that was saved to the file: the conversation sends it and keeps nothing of its own.
 - `now.moving_to(&next, &settings.sampling())`, on the `ProviderInfo` that answers now, says what a person should know before the conversation goes on with `next`, as a list of `MoveMeans`: it is sent somewhere else, the model has less room, or it refuses the conversation's own effort or temperature. The words are yours.
-- `opens_on(&runtime.providers())` says which provider answers when a saved conversation is opened again. It is `AskFirst` when the conversation's provider is gone, the conversation never left this machine or the person's own network, and the default provider would send it elsewhere. Send nothing until the person has named a provider.
+- `opens_on(&Finds::new(&runtime.providers()))` says which provider answers when a saved conversation is opened again. `Finds` also takes the provider that stands in when that is not the default, and whether anything was said in the conversation yet.
+  - `ToAdd` is a further model of a provider that is there, picked and never saved. Add it with `add_model`. If that is refused, ask again `.with_every_model_listed()`.
+  - `Instead` means that the conversation's own provider is gone and one on this machine goes on. Say so.
+  - `AskFirst` means that what would go on is not on this machine. Send nothing until the person agrees, and keep their yes with `starting_on(&provider, None)`.
 
 The approval mode is not among them. It belongs to the runtime.
 

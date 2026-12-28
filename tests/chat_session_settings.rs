@@ -440,8 +440,8 @@ async fn a_value_a_setting_does_not_take_changes_nothing() {
 }
 
 #[tokio::test]
-async fn a_chat_that_never_left_this_machine_waits_to_be_told_where_to_go() {
-    let server = MockServer::start(vec![Round::text("Here I am.")]).await;
+async fn a_chat_whose_model_is_gone_waits_to_be_told_where_to_go() {
+    let server = MockServer::start(vec![Round::text("Hello."), Round::text("Here I am.")]).await;
     let folder = tempfile::tempdir().expect("a folder");
     let app = App::new(&two(&server, &server), &folder).await;
     let session = app.open().await;
@@ -449,6 +449,8 @@ async fn a_chat_that_never_left_this_machine_waits_to_be_told_where_to_go() {
         choose(&session, provider(&app.ai, "other")).await,
         ChoiceMade::Kept
     );
+    say(&session, "hi").await;
+    answered(&session, 2).await;
     session.close(CLOSE_LIMIT).await;
     app.ai.shutdown().await.expect("it shuts down");
 
@@ -460,19 +462,19 @@ async fn a_chat_that_never_left_this_machine_waits_to_be_told_where_to_go() {
     let session = app.open().await;
     let settings = session.view().settings;
     assert!(
-        matches!(settings.provider, OpensOn::AskFirst { .. }),
+        matches!(&settings.provider, OpensOn::AskFirst { by, at, .. } if by == "away" && at.host() == Some("api.example.com")),
         "{settings:?}"
     );
     say(&session, "hello?").await;
     let view = once(&session, |view| !view.queue.is_empty()).await;
-    assert!(view.turn.is_none() && view.rows.is_empty());
+    assert!(view.turn.is_none() && view.rows.len() == 2);
 
     // It starts again and still waits.
     let chat = session.running().await.expect("it runs");
     chat.stop().await.expect("it stops");
     let moved = ChooseForConversation::new(provider(&app.ai, "one"));
     assert_eq!(ask_again(&session, moved).await, ChoiceMade::Kept);
-    let answer = answered(&session, 2).await;
+    let answer = answered(&session, 4).await;
     assert_eq!(answer.text.as_ref(), "Here I am.");
     assert_eq!(answer.answered_by.expect("it says so").provider, "one");
 }

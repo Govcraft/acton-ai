@@ -25,7 +25,7 @@
 use super::note::{self, new_place, AnsweredBy, Kept, NewPlace};
 use super::row::{self, Row};
 use super::turn::Saved;
-use crate::config::conversation::{ConversationSettings, OpensOn};
+use crate::config::conversation::{ConversationSettings, Finds, OpensOn};
 use crate::conversation::ConversationBuilder;
 use crate::facade::ActonAI;
 use crate::memory::persistence::BUSY_WAIT;
@@ -36,7 +36,6 @@ use crate::memory::{
     ResolveSession, SessionClaim, SessionInfo,
 };
 use crate::messages::Message;
-use crate::providers::ProviderInfo;
 use crate::types::{AgentId, ConversationId};
 use acton_reactive::prelude::*;
 use std::collections::HashSet;
@@ -237,11 +236,12 @@ impl OpenedChat {
     /// chat open meanwhile. `None` when there is nothing to ask.
     ///
     /// `settings` are the chat's own, with what this front end was
-    /// [asked for](ConversationSettings::asked_for) over them, and
-    /// `providers` are those of the runtime that would go on with it. The
+    /// [asked for](ConversationSettings::asked_for) over them, and `finds`
+    /// is what there is to go on with it. The
     /// person said yes already to a provider they named for this run, and
     /// to one they moved the chat to that is still at the same place. For
-    /// any other, [`new_place`] says whether it is new.
+    /// any other, [`new_place`] says whether it is new. They are also asked
+    /// before a provider [stands in](OpensOn::AskFirst) for the chat's own.
     ///
     /// # Errors
     ///
@@ -251,39 +251,38 @@ impl OpenedChat {
         &self,
         store: &ActorHandle,
         settings: &ConversationSettings,
-        providers: &[ProviderInfo],
+        finds: &Finds<'_>,
     ) -> Result<Option<NewPlace>, OpenError> {
         if self.history.is_empty() {
             return Ok(None);
         }
-        let opens_on = settings.opens_on(providers);
-        let provider = providers.iter().find(|provider| match &opens_on {
-            OpensOn::Chosen(name) => provider.name == *name,
-            _ => provider.is_default,
-        });
+        let opens_on = settings.opens_on(finds);
         // The runtime has nothing that would answer, so nothing is sent.
-        let Some(provider) = provider else {
+        let Some(provider) = finds.answering(&opens_on) else {
             return Ok(None);
         };
-        let answering = AnsweredBy::of(provider);
-        if settings.agreed_to(provider) || new_place(&answering, None).is_none() {
+        let answering = AnsweredBy::of(&provider);
+        if settings.agreed_to(&provider) || new_place(&answering, None).is_none() {
             return Ok(None);
         }
         let (said, notes) = everything(store, &self.session.conversation_id).await?;
         let last = note::latest(&said, &notes);
         let new = new_place(&answering, last.as_ref());
-        // The provider the chat stayed near is gone. That the default is
-        // where the last question went, on a word given for one run, does
-        // not move the chat there.
-        let asks = matches!(opens_on, OpensOn::AskFirst { .. });
-        let new = new.or_else(|| {
-            asks.then(|| NewPlace {
-                answering,
-                known: last.clone(),
-                last,
-            })
+        // That another provider is where the last question went, on a word
+        // given for one run, does not move the chat to it.
+        let OpensOn::AskFirst { gone, .. } = opens_on else {
+            return Ok(new.map(|new| new.knowing(&notes)));
+        };
+        let new = new.unwrap_or_else(|| NewPlace {
+            answering,
+            known: last.clone(),
+            last,
+            instead_of: None,
         });
-        Ok(new.map(|new| new.knowing(&notes)))
+        Ok(Some(NewPlace {
+            instead_of: Some(gone),
+            ..new.knowing(&notes)
+        }))
     }
 }
 
@@ -766,6 +765,7 @@ mod tests {
         SaveSessionSettings, SaveSessionTurn, SessionClaimed, SessionReleased, SessionResolved,
     };
     use crate::messages::ToolCall;
+    use crate::providers::ProviderInfo;
     use crate::providers::ProviderLocation;
     use crate::session::note::{Ending, Note};
     use crate::session::turn::Attempt;
@@ -1161,14 +1161,18 @@ mod tests {
 
         // Nothing was said yet, so nothing would leave.
         let chat = of_project().ask(&store).await.expect("a new chat");
-        let new = chat.new_place(&store, &own(None), &providers).await;
+        let new = chat
+            .new_place(&store, &own(None), &Finds::new(&providers))
+            .await;
         assert_eq!(new.expect("it is read"), None);
         say(&store, &chat, "zero", "None.").await;
         let_go(&store, "api").await;
 
         // The chat does not say where that went.
         let chat = of_project().ask(&store).await.expect("it is there");
-        let new = chat.new_place(&store, &own(None), &providers).await;
+        let new = chat
+            .new_place(&store, &own(None), &Finds::new(&providers))
+            .await;
         let new = new.expect("it is read").expect("it may be new");
         assert_eq!((new.answering.provider.as_str(), &new.last), ("far", &None));
 
@@ -1200,9 +1204,14 @@ mod tests {
             // What it stayed near is gone.
             (own(Some(r#"{"provider":"gone"}"#)), true),
         ] {
-            let new = chat.new_place(&store, &settings, &providers).await;
+            let new = chat
+                .new_place(&store, &settings, &Finds::new(&providers))
+                .await;
             let new = new.expect("it is read");
             assert_eq!(new.is_some(), asks, "{settings:?}");
+            let gone = settings.provider().filter(|name| *name == "gone");
+            let instead_of = new.as_ref().and_then(|new| new.instead_of.as_deref());
+            assert_eq!(instead_of, gone);
             assert!(new.is_none_or(|new| new.last == Some(note::Sent::Here)));
         }
         runtime.shutdown_all().await.expect("a clean shutdown");
