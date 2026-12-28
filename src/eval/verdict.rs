@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::compare::{Baseline, Comparison};
 use super::failure::GRADER;
-use super::results::{rate, CaseResult, DatasetInfo, Summary, TrialError};
+use super::results::{rate, CaseResult, DatasetInfo, Summary};
 use super::stats::TOLERANCE;
 
 /// The [`kind`](super::TrialError::kind) of a trial whose provider failed.
@@ -80,7 +80,8 @@ pub enum Missed {
         floor: f64,
     },
     /// The pass rate fell further from the baseline than allowed. Both
-    /// rates are over the cases the two runs share.
+    /// rates are over the cases the two runs share, with every trial that
+    /// could not be judged counted as failed.
     Fell {
         /// The earlier run's rate, from 0 to 1.
         from: f64,
@@ -310,12 +311,6 @@ impl Judged {
     }
 }
 
-/// Whether a trial that ended in `error` says nothing about its answer: the
-/// provider failed, or the grader could not judge.
-pub(super) fn is_excused(error: Option<&TrialError>) -> bool {
-    error.is_some_and(|error| error.kind == PROVIDER || error.kind == GRADER)
-}
-
 /// How many trials of `case` say nothing about their answers: the provider
 /// failed, or the grader could not judge.
 pub(super) fn excused(case: &CaseResult) -> usize {
@@ -366,10 +361,11 @@ impl Verdict {
             }
         }
         if let Some(comparison) = comparison {
-            if -comparison.change > bar.max_drop + TOLERANCE {
+            let counted = comparison.for_the_bar();
+            if -counted.change > bar.max_drop + TOLERANCE {
                 reasons.push(Missed::Fell {
-                    from: comparison.baseline_pass_rate,
-                    to: comparison.pass_rate,
+                    from: counted.baseline_pass_rate,
+                    to: counted.pass_rate,
                     allowed: bar.max_drop,
                 });
             }

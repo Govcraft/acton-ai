@@ -277,20 +277,74 @@ fn an_outage_is_never_shown_as_a_change() {
         cases.map(|case| failing_with(case, kind)).collect()
     };
 
-    // The rates keep the failed trials. Only what is shown leaves them out.
-    for kind in ["provider", "grader"] {
+    // One of four passed and the others were not judged, at one time or the
+    // other. The change goes by the one, and the bar by all four.
+    for kind in ["provider", "grader", "sign_in_required"] {
         let down_now = compared(&cases(4), &failing(1, kind));
-        assert!(close(down_now.change, -0.75));
+        assert!(close(down_now.change, 0.0));
+        assert!(close(down_now.for_the_bar().change, -0.75));
+        assert_eq!(down_now.compared_cases(), 6);
+        assert!(down_now.regressed.is_empty());
         assert_eq!(down_now.change_by_chance, Some(1.0));
         let down_before = compared(&failing(1, kind), &cases(4));
-        assert!(close(down_before.change, 0.75));
+        assert!(close(down_before.change, 0.0));
+        assert!(close(down_before.for_the_bar().change, 0.75));
         assert_eq!(down_before.change_by_chance, Some(1.0));
         // Failures of the run that did better don't help the other one.
         assert!(compared(&failing(2, kind), &cases(0)).is_shown());
         assert!(!compared(&failing(2, kind), &cases(2)).is_shown());
     }
-    assert!(compared(&cases(4), &failing(1, "timeout")).is_shown());
+    // A model that said nothing was wrong.
+    let silent = compared(&cases(4), &failing(1, "no_answer"));
+    assert!(silent.is_shown());
+    assert_eq!(silent.counted_as_failed, None);
     assert!(compared(&cases(4), &cases(1)).is_shown());
+}
+
+#[test]
+fn a_case_judged_in_one_run_only_is_not_compared_and_the_bar_counts_it() {
+    let down = || failing_with(case("b", 0, 2), "provider");
+    let before = |cases: Vec<CaseResult>| {
+        let mut run = EvalResults::read(&saved("later.json")).expect("the results read");
+        run.cases = cases;
+        Baseline::of("old.json", &run).expect("it ran whole")
+    };
+    let steady = before(vec![case("a", 1, 2), case("b", 2, 2)]);
+    let now = [case("a", 1, 2), down()];
+
+    let held = judged(&now, Bar::default().max_drop(0.1), Some(&steady));
+
+    let comparison = held.comparison.expect("they share cases");
+    assert_eq!(
+        (comparison.shared_cases, comparison.compared_cases()),
+        (2, 1)
+    );
+    assert_eq!((comparison.pass_rate, comparison.change), (0.5, 0.0));
+    // What passes is what passed before: 75% then and 25% now.
+    let counted = comparison.for_the_bar();
+    assert!(close(counted.baseline_pass_rate, 0.75) && close(counted.pass_rate, 0.25));
+    assert!(!held.verdict.passed);
+    assert!(held.verdict.undecided);
+    assert!(said(&held.verdict)[0].contains("fell 50.0 points from the baseline (75.0% to 25.0%)"));
+
+    // Nothing is left when the runs were down for different cases.
+    let before = before(vec![down(), case("a", 2, 2)]);
+    let now = [failing_with(case("a", 0, 2), "provider"), case("b", 2, 2)];
+    let nothing = Comparison::between(&before, &dataset("same"), &now).expect("they share cases");
+    assert_eq!((nothing.shared_cases, nothing.compared_cases()), (2, 0));
+    assert_eq!((nothing.change, nothing.change_stderr), (0.0, None));
+    assert!(!nothing.is_shown());
+}
+
+#[test]
+fn a_file_says_how_many_cases_are_compared_only_when_not_all_are() {
+    let whole = change_of(&[[(1, 1), (0, 1)]; 2]);
+    let whole = serde_json::to_value(&whole).expect("it serializes");
+    assert_eq!(whole.get("judged_cases"), None);
+    assert_eq!(whole.get("counted_as_failed"), None);
+    let read: Comparison = serde_json::from_value(whole).expect("it reads");
+    assert_eq!(read.compared_cases(), 2);
+    assert!(close(read.for_the_bar().change, -1.0));
 }
 
 #[test]
@@ -636,10 +690,15 @@ fn a_saved_run_comes_to_the_same_numbers_when_judged_again() {
     let later = EvalResults::read(&saved("later.json")).expect("the results read");
     let before = Baseline::of("out/main/results.json", &earlier).expect("it ran whole");
 
-    let mut again = later.compared_with(&before).expect("they share cases");
-    // Version 0.44, which wrote the file, had no exact test.
-    assert_eq!(again.change_by_chance.take(), Some(1.0));
-    assert_eq!(Some(again), later.comparison);
+    let again = later.compared_with(&before).expect("they share cases");
+    let then = later.comparison.as_ref().expect("the file has one");
+    // Version 0.44, which wrote the file, had no exact test. It counted what
+    // could not be judged as failed, as the bar does to this day.
+    assert_eq!(again.change_by_chance, Some(1.0));
+    assert_eq!(again.for_the_bar(), then.for_the_bar());
+    assert_eq!((again.shared_cases, again.compared_cases()), (3, 2));
+    assert_eq!((then.shared_cases, then.compared_cases()), (3, 3));
+    assert_eq!(again.regressed, then.regressed);
     let verdict = later.held_to(Bar::default().max_drop(0.05), Some(&before));
     assert!(verdict.undecided);
     assert_eq!(said(&verdict), said(&later.verdict));

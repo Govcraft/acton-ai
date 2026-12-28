@@ -1,15 +1,16 @@
 //! One run against an earlier one, case by case.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use super::chance;
 use super::error::{EvalError, EvalErrorKind, EvalFile};
-use super::results::{read_layout, CaseResult, DatasetInfo, EvalResults, TrialError, TrialResult};
+use super::results::{
+    rate, read_layout, CaseResult, DatasetInfo, EvalResults, TrialError, TrialOutcome, TrialResult,
+};
 use super::stats::{mean, standard_error, TOLERANCE};
-use super::verdict::is_excused;
 
 /// The z value for a two-sided 95% interval.
 const Z_95: f64 = 1.96;
@@ -39,10 +40,26 @@ pub struct BaselineCase {
     /// Empty when the file does not say.
     #[serde(skip)]
     pub trials_passed: Vec<bool>,
-    /// Whether each of them says nothing about its answer, because the
-    /// provider failed or the grader could not judge.
+    /// Whether each of them says nothing about its answer: the provider
+    /// failed, say, or the grader could not judge.
     #[serde(skip)]
     pub trials_excused: Vec<bool>,
+}
+
+impl BaselineCase {
+    /// How many of its judged trials passed, from 0 to 1. `None` when none
+    /// was judged. A file that lists no trials doesn't say which were not.
+    fn judged_rate(&self) -> Option<f64> {
+        if self.trials_passed.is_empty() || !self.trials_excused.contains(&true) {
+            return Some(self.pass_rate);
+        }
+        let trials = self.trials_passed.iter().zip(&self.trials_excused);
+        let judged = trials.filter(|(_, excused)| !**excused);
+        let (right, judged) = judged.fold((0, 0), |(right, judged), (passed, _)| {
+            (right + usize::from(*passed), judged + 1)
+        });
+        (judged > 0).then(|| rate(right, judged))
+    }
 }
 
 impl Baseline {
@@ -110,7 +127,11 @@ impl Baseline {
                         trials_excused: saved
                             .trials
                             .iter()
-                            .map(|trial| is_excused(trial.error.as_ref()))
+                            .map(|trial| {
+                                let error = trial.error.as_ref();
+                                trial.passed != Some(true)
+                                    && error.is_some_and(TrialError::says_nothing)
+                            })
                             .collect(),
                         ..saved.case
                     }
@@ -142,7 +163,7 @@ impl Baseline {
                     trials_excused: case
                         .trials
                         .iter()
-                        .map(|trial| is_excused(trial.error.as_ref()))
+                        .map(|trial| trial.outcome() == TrialOutcome::NotJudged)
                         .collect(),
                 })
                 .collect(),
@@ -158,6 +179,10 @@ impl Baseline {
 }
 
 /// This run against an earlier one, over the cases both ran.
+///
+/// Answers that could not be judged are left out, so an outage in either run
+/// does not read as a change. A [`Bar`](super::Bar) counts them as failed:
+/// [`for_the_bar`](Self::for_the_bar) has what it goes by.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Comparison {
@@ -165,14 +190,24 @@ pub struct Comparison {
     pub baseline: String,
     /// How many cases both runs have.
     pub shared_cases: usize,
-    /// The earlier run's pass rate over the shared cases.
+    /// How many of those have a judged answer in both runs, when not all do.
+    /// [`compared_cases`](Self::compared_cases) has the number either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judged_cases: Option<usize>,
+    /// The earlier run's pass rate over the
+    /// [compared cases](Self::compared_cases), of the trials that could be
+    /// judged. 0 when there is no such case.
     pub baseline_pass_rate: f64,
-    /// This run's pass rate over the shared cases.
+    /// This run's pass rate over the same.
     pub pass_rate: f64,
     /// `pass_rate` less `baseline_pass_rate`. Negative is worse.
     pub change: f64,
+    /// The rates with every trial that could not be judged counted as
+    /// failed, when they are others than those above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counted_as_failed: Option<CountedChange>,
     /// The standard error of `change`, from the case-by-case differences.
-    /// Absent with fewer than two shared cases.
+    /// Absent with fewer than two compared cases.
     pub change_stderr: Option<f64>,
     /// A 95% interval for `change`, made from `change_stderr`. With few
     /// cases it is narrower than it should be, so it does not say whether
@@ -180,9 +215,9 @@ pub struct Comparison {
     pub change_interval_95: Option<[f64; 2]>,
     /// How often two equally good runs would differ by as much as this or
     /// more, from 0 to 1. It comes from an exact test over the shared cases,
-    /// which holds for a handful of them too. Trials that failed at the
-    /// provider or could not be judged count for the weaker run here, so an
-    /// outage never shows that a run is worse.
+    /// which holds for a handful of them too. Trials that could not be judged
+    /// count for the weaker run here, so an outage never shows that a run is
+    /// worse.
     ///
     /// `None` in files written before version 0.45, and when the baseline
     /// does not say which trials passed.
@@ -205,7 +240,20 @@ pub struct Comparison {
     pub dataset_changed: bool,
 }
 
-/// One case's pass rate in both runs.
+/// The pass rates of two runs over all of the cases both have, with every
+/// trial that could not be judged counted as failed.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CountedChange {
+    /// The earlier run's rate, from 0 to 1.
+    pub baseline_pass_rate: f64,
+    /// This run's rate.
+    pub pass_rate: f64,
+    /// `pass_rate` less `baseline_pass_rate`. Negative is worse.
+    pub change: f64,
+}
+
+/// One case's pass rate in both runs, of the trials that could be judged.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct CaseChange {
@@ -215,6 +263,25 @@ pub struct CaseChange {
     pub baseline: f64,
     /// Its rate in this run.
     pub now: f64,
+}
+
+impl CountedChange {
+    /// Of the rates of each case, then and now.
+    fn over(cases: &[(f64, f64)]) -> Self {
+        let all = |rate: fn(&(f64, f64)) -> f64| mean(&cases.iter().map(rate).collect::<Vec<_>>());
+        Self {
+            baseline_pass_rate: all(|(then, _)| *then),
+            pass_rate: all(|(_, now)| *now),
+            change: all(|(then, now)| now - then),
+        }
+    }
+
+    fn is_like(&self, other: &Self) -> bool {
+        let close = |one: f64, other: f64| (one - other).abs() <= TOLERANCE;
+        close(self.baseline_pass_rate, other.baseline_pass_rate)
+            && close(self.pass_rate, other.pass_rate)
+            && close(self.change, other.change)
+    }
 }
 
 impl Comparison {
@@ -228,6 +295,29 @@ impl Comparison {
         self.change_by_chance.is_some_and(chance::is_ruled_out)
     }
 
+    /// How many cases the rates, their change and the lists of cases that got
+    /// worse or better go by: those with a judged answer in both runs. With
+    /// none of them nothing is compared, and the change is 0.
+    ///
+    /// Up to version 0.44 a file has the rates over all
+    /// [`shared_cases`](Self::shared_cases), with what could not be judged
+    /// counted as failed.
+    #[must_use]
+    pub fn compared_cases(&self) -> usize {
+        self.judged_cases.unwrap_or(self.shared_cases)
+    }
+
+    /// The rates and the change that a [`Bar`](super::Bar) goes by, which
+    /// counts every trial that could not be judged as failed.
+    #[must_use]
+    pub fn for_the_bar(&self) -> CountedChange {
+        self.counted_as_failed.unwrap_or(CountedChange {
+            baseline_pass_rate: self.baseline_pass_rate,
+            pass_rate: self.pass_rate,
+            change: self.change,
+        })
+    }
+
     /// Compares `cases` with `baseline`. `None` when the two runs share no
     /// case, which leaves nothing to compare.
     pub(super) fn between(
@@ -235,37 +325,47 @@ impl Comparison {
         dataset: &DatasetInfo,
         cases: &[CaseResult],
     ) -> Option<Self> {
-        let before: BTreeMap<&str, f64> = baseline
+        let before: BTreeMap<&str, &BaselineCase> = baseline
             .cases
             .iter()
-            .map(|case| (case.id.as_str(), case.pass_rate))
+            .map(|case| (case.id.as_str(), case))
             .collect();
-        let now: BTreeMap<&str, f64> = cases
-            .iter()
-            .map(|case| (case.id.as_str(), case.pass_rate))
-            .collect();
+        let now: BTreeSet<&str> = cases.iter().map(|case| case.id.as_str()).collect();
 
         // In this run's dataset order, so the lists read like the dataset.
-        let shared: Vec<CaseChange> = cases
+        let both: Vec<(&BaselineCase, &CaseResult)> = cases
             .iter()
-            .filter_map(|case| {
-                before.get(case.id.as_str()).map(|baseline| CaseChange {
-                    id: case.id.clone(),
-                    baseline: *baseline,
-                    now: case.pass_rate,
+            .filter_map(|case| Some((*before.get(case.id.as_str())?, case)))
+            .collect();
+        if both.is_empty() {
+            return None;
+        }
+        // A case that only one run has an answer for says nothing of the
+        // change. The bar counts it all the same.
+        let compared: Vec<CaseChange> = both
+            .iter()
+            .filter_map(|(before, now)| {
+                Some(CaseChange {
+                    id: now.id.clone(),
+                    baseline: before.judged_rate()?,
+                    now: now.judged_rate()?,
                 })
             })
             .collect();
-        if shared.is_empty() {
-            return None;
-        }
-        let differences: Vec<f64> = shared.iter().map(|case| case.now - case.baseline).collect();
-        let change = mean(&differences);
+        let counted: Vec<(f64, f64)> = both
+            .iter()
+            .map(|(before, now)| (before.pass_rate, now.pass_rate))
+            .collect();
+        let counted = CountedChange::over(&counted);
+        let rates: Vec<(f64, f64)> = compared.iter().map(|it| (it.baseline, it.now)).collect();
+        let rates = CountedChange::over(&rates);
+        let differences: Vec<f64> = compared.iter().map(|it| it.now - it.baseline).collect();
+        let change = rates.change;
         let change_stderr = standard_error(&differences);
         let by_chance = ByChance::of(baseline, cases, change);
 
         let moved = |worse: bool| {
-            let mut moved: Vec<CaseChange> = shared
+            let mut moved: Vec<CaseChange> = compared
                 .iter()
                 .filter(|case| {
                     let difference = case.now - case.baseline;
@@ -286,10 +386,12 @@ impl Comparison {
 
         Some(Self {
             baseline: baseline.name.clone(),
-            shared_cases: shared.len(),
-            baseline_pass_rate: mean(&shared.iter().map(|case| case.baseline).collect::<Vec<_>>()),
-            pass_rate: mean(&shared.iter().map(|case| case.now).collect::<Vec<_>>()),
+            shared_cases: both.len(),
+            judged_cases: Some(compared.len()).filter(|judged| *judged < both.len()),
+            baseline_pass_rate: rates.baseline_pass_rate,
+            pass_rate: rates.pass_rate,
             change,
+            counted_as_failed: Some(counted).filter(|counted| !counted.is_like(&rates)),
             change_stderr,
             change_interval_95: change_stderr
                 .map(|error| [change - Z_95 * error, change + Z_95 * error]),
@@ -300,7 +402,7 @@ impl Comparison {
             only_in_baseline: baseline
                 .cases
                 .iter()
-                .filter(|case| !now.contains_key(case.id.as_str()))
+                .filter(|case| !now.contains(case.id.as_str()))
                 .map(|case| case.id.clone())
                 .collect(),
             only_in_this_run: cases
@@ -353,9 +455,9 @@ impl ByChance {
                 let excused = excused.chain(std::iter::repeat(false));
                 let before = before.trials_passed[..fewest].iter().zip(excused);
                 let before = before.filter(|(passed, excused)| **passed || (*excused && !fell));
-                let now = now[..fewest]
-                    .iter()
-                    .filter(|trial| trial.passed || (is_excused(trial.error.as_ref()) && fell));
+                let now = now[..fewest].iter().filter(|trial| {
+                    trial.passed || (trial.outcome() == TrialOutcome::NotJudged && fell)
+                });
                 (before.count(), now.count())
             })
             .collect();

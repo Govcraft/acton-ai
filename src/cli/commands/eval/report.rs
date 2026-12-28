@@ -325,8 +325,13 @@ pub(super) fn of_the_bar(missed: &Missed, comparison: Option<&Comparison>) -> St
     let Missed::Fell { from, to, allowed } = missed else {
         return missed.to_string();
     };
+    let counting = if comparison.is_some_and(|it| it.counted_as_failed.is_some()) {
+        ", with answers that could not be judged counted as failed"
+    } else {
+        ""
+    };
     let fell = format!(
-        "the pass rate fell {:.1} points from the baseline ({} to {})",
+        "the pass rate fell {:.1} points from the baseline ({} to {}{counting})",
         (from - to) * 100.0,
         percent(*from),
         percent(*to)
@@ -390,20 +395,48 @@ fn share(chance: f64) -> String {
     }
 }
 
+/// What is said of two runs that no shared case has a judged answer in.
+pub(super) const NOTHING_COMPARED: &str =
+    "nothing to compare, since no case has a judged answer in both runs";
+
+/// The cases that a comparison goes by: `6 shared cases`, or
+/// `4 of 6 shared cases` when the others have no judged answer in a run.
+pub(super) fn over_cases(comparison: &Comparison) -> String {
+    let shared = counted(comparison.shared_cases, "shared case");
+    match comparison.compared_cases() {
+        all if all == comparison.shared_cases => shared,
+        some => format!("{some} of {shared}"),
+    }
+}
+
 fn compared(text: &mut String, comparison: &Comparison) {
-    let _ = write!(
-        text,
-        "baseline {}: {} then, {} now over {} shared cases, change {}",
-        comparison.baseline,
-        percent(comparison.baseline_pass_rate),
-        percent(comparison.pass_rate),
-        comparison.shared_cases,
-        signed(comparison.change)
-    );
+    let _ = write!(text, "baseline {}: ", comparison.baseline);
+    let _ = if comparison.compared_cases() == 0 {
+        write!(text, "{NOTHING_COMPARED}")
+    } else {
+        write!(
+            text,
+            "{} then, {} now over {}, change {}",
+            percent(comparison.baseline_pass_rate),
+            percent(comparison.pass_rate),
+            over_cases(comparison),
+            signed(comparison.change)
+        )
+    };
     if let Some([low, high]) = comparison.change_interval_95 {
         let _ = write!(text, " (95% interval {} to {})", signed(low), signed(high));
     }
     text.push('\n');
+    if let Some(counted) = &comparison.counted_as_failed {
+        let _ = writeln!(
+            text,
+            "  the bar counts answers that could not be judged as failed: {} then, {} now, change \
+             {}",
+            percent(counted.baseline_pass_rate),
+            percent(counted.pass_rate),
+            signed(counted.change)
+        );
+    }
     if let Some(said) = by_chance(comparison) {
         let _ = writeln!(text, "  {said}");
     }
@@ -640,6 +673,41 @@ mod tests {
         let mut same = changed([0.0, 0.0], Some(1.0));
         same.regressed.clear();
         assert_eq!(by_chance(&same), None);
+    }
+
+    #[test]
+    fn a_change_goes_by_judged_answers_and_the_bar_is_said_apart() {
+        let mut results = results();
+        let comparison = results.comparison.as_mut().expect("there is one");
+        comparison.judged_cases = Some(1);
+        (comparison.pass_rate, comparison.change) = (1.0, 0.0);
+        comparison.change_interval_95 = None;
+        comparison.regressed.clear();
+        let counted = json!({ "baseline_pass_rate": 1.0, "pass_rate": 0.5, "change": -0.5 });
+        comparison.counted_as_failed = Some(serde_json::from_value(counted).expect("it reads"));
+
+        let text = render(&results, None, true);
+
+        let said = "baseline old/results.json: 100.0% then, 100.0% now over 1 of 2 shared cases, \
+                    change +0.0 points\n  the bar counts answers that could not be judged as \
+                    failed: 100.0% then, 50.0% now, change -50.0 points\n";
+        assert!(text.contains(said), "{text}");
+        let fell = Missed::Fell {
+            from: 1.0,
+            to: 0.5,
+            allowed: 0.1,
+        };
+        let why = of_the_bar(&fell, results.comparison.as_ref());
+        let said = "the pass rate fell 50.0 points from the baseline (100.0% to 50.0%, with \
+                    answers that could not be judged counted as failed), more than the 10.0";
+        assert!(why.starts_with(said), "{why}");
+
+        let comparison = results.comparison.as_mut().expect("there is one");
+        comparison.judged_cases = Some(0);
+        let text = render(&results, None, true);
+        let said = "baseline old/results.json: nothing to compare, since no case has a judged \
+                    answer in both runs\n  the bar counts";
+        assert!(text.contains(said), "{text}");
     }
 
     #[test]
