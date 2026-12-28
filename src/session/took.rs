@@ -150,7 +150,8 @@ fn figures(receipt: Receipt, requests: &[RoundRecord], paid: impl Fn(&str) -> Pa
         input_tokens,
         cached_tokens,
         output_tokens,
-        bill: Bill::of(cost_of(&counted, &paid), receipt.bill.spend),
+        bill: Bill::of(cost_of(&counted, &paid), receipt.bill.spend)
+            .at_least(known_cost_of(&counted)),
         agents,
         ..receipt
     }
@@ -218,6 +219,15 @@ fn cost_of(requests: &[&RoundRecord], paid: impl Fn(&str) -> Paid) -> Cost {
         .map_or(Cost::NotShown, Cost::Micros)
 }
 
+/// What those of these requests cost whose cost is known. `None` when that is
+/// known of none.
+fn known_cost_of(requests: &[&RoundRecord]) -> Option<u64> {
+    let known = requests.iter().filter_map(|request| request.cost.as_ref());
+    known
+        .map(|cost| cost.total_microusd)
+        .reduce(u64::saturating_add)
+}
+
 /// The same receipt, with where the caps stand that hold for the provider
 /// that answered.
 pub(super) fn against(
@@ -228,7 +238,7 @@ pub(super) fn against(
     let Some(by) = by else { return receipt };
     Receipt {
         cap: token_cap(by, counted),
-        bill: Bill::of(receipt.bill.cost, dollars(by, counted)),
+        bill: Bill::of(receipt.bill.cost, dollars(by, counted)).at_least(receipt.bill.at_least),
         ..receipt
     }
 }
@@ -363,6 +373,20 @@ mod tests {
         assert_eq!(with(request("b", 10, None)), Cost::NotShown);
         assert_eq!(cost(&[]), Cost::NotShown);
         assert_eq!(cost(&[failed(request("a", 0, None))]), Cost::NotShown);
+    }
+
+    #[test]
+    fn a_cost_that_is_known_in_part_is_a_least() {
+        let known = [request("a", 10, Some(300)), request("a", 5, Some(20))];
+        let [first, second] = known.clone();
+        let partly = took(&[first, second, request("b", 0, None)]);
+        assert_eq!(partly.bill.cost, Cost::NotReported);
+        assert_eq!(partly.bill.at_least, Some(320));
+        assert_eq!(took(&known).bill.at_least, None, "all of it is known");
+        let nothing = took(&[request("b", 0, None)]);
+        assert_eq!(nothing.bill.at_least, None);
+        let unpriced = [known[0].clone(), request("unpriced", 10, None)];
+        assert_eq!(took(&unpriced).bill.at_least, None);
     }
 
     #[test]

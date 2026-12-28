@@ -2,6 +2,7 @@
 
 use super::{ProviderInfo, ProviderLocation};
 use crate::llm::{ProviderConfig, ReasoningEffort, SamplingParams};
+use crate::record::HistoryRoom;
 
 /// One thing that changes for a conversation when it goes on with another
 /// provider, beyond who answers. See [`ProviderInfo::moving_to`].
@@ -25,7 +26,8 @@ pub enum MoveMeans {
         to: ProviderLocation,
     },
     /// The model takes in less at once. A longer conversation is summarised
-    /// or cut to fit with the next message.
+    /// or cut to fit with the next message: ask
+    /// [`HistoryRoom::in_a_window_of`] whether this one is.
     LessRoom {
         /// The size of the context window now, in tokens.
         from: usize,
@@ -105,9 +107,67 @@ impl ProviderInfo {
     }
 }
 
+impl HistoryRoom {
+    /// The same history with a model whose context window has `next` tokens
+    /// instead of `now`, which are the two of a [`MoveMeans::LessRoom`].
+    ///
+    /// What a request carries beside the history is taken to stay the same:
+    /// the instructions, the tools and the room kept for the answer. The
+    /// next model may count otherwise, so this is an estimate.
+    ///
+    /// ```rust,ignore
+    /// // `room` is the history as the model that answers now was last sent it.
+    /// if room.in_a_window_of(to, from).is_too_long() {
+    ///     // say that the next message summarises or cuts it
+    /// }
+    /// ```
+    #[must_use]
+    pub fn in_a_window_of(self, next: usize, now: usize) -> Self {
+        let size = |tokens: usize| u64::try_from(tokens).unwrap_or(u64::MAX);
+        let beside = size(now).saturating_sub(self.available);
+        Self {
+            available: size(next).saturating_sub(beside),
+            ..self
+        }
+    }
+
+    /// Whether the history is longer than the room there is for it.
+    #[must_use]
+    pub const fn is_too_long(self) -> bool {
+        self.used > self.available
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_history_is_measured_against_a_smaller_window() {
+        // Ten of the hundred are taken by what goes beside it, which leaves
+        // thirty of the forty.
+        let room = |used| HistoryRoom {
+            used,
+            available: 90,
+        };
+        assert_eq!(room(30).in_a_window_of(40, 100).available, 30);
+        assert!(!room(30).in_a_window_of(40, 100).is_too_long());
+        assert!(room(31).in_a_window_of(40, 100).is_too_long());
+        // What goes beside it is more than the smaller one has at all.
+        assert!(room(1).in_a_window_of(5, 100).is_too_long());
+        // Nothing changes with a model of the same size.
+        assert_eq!(room(30).in_a_window_of(100, 100), room(30));
+    }
+
+    #[test]
+    fn a_model_no_runtime_has_yet_is_compared_like_any_other() {
+        let now = provider("now", ProviderLocation::ThisMachine, None);
+        let next = ProviderInfo::of("plan", &ProviderConfig::chatgpt_plan("gpt-5.2"));
+        let own = SamplingParams::new().with_temperature(0.2);
+        let means = now.moving_to(&next, &own);
+        assert!(means.contains(&MoveMeans::TemperatureRefused(0.2)));
+        assert!(matches!(means[0], MoveMeans::SentElsewhere { .. }));
+    }
     use crate::memory::ContextWindowSource;
 
     fn provider(name: &str, location: ProviderLocation, window: Option<usize>) -> ProviderInfo {

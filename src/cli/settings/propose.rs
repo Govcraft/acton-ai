@@ -420,7 +420,10 @@ impl Sheet {
                 | Id::Price
         );
         // What the runtime follows from the saved configuration by itself.
-        let limit = matches!(entry.id, Id::Window | Id::Summaries | Id::ToolRounds);
+        let limit = matches!(
+            entry.id,
+            Id::Window | Id::Summaries | Id::ToolRounds | Id::RepeatedRounds
+        );
         if self.in_chat && keep == Keep::ThisChat && (entry.when == When::NextChat || cap || limit)
         {
             return Err(Refusal::NeedsSaving { name: entry.name });
@@ -679,6 +682,10 @@ impl Sheet {
                 format!("{} tokens", grouped(*count))
             }
             (Id::ToolRounds, Wanted::Whole(count)) => format!("{} a turn", grouped(*count)),
+            (Id::RepeatedRounds, Wanted::Whole(count)) => crate::config::list::repeats(*count),
+            (Id::RepeatedRounds, Wanted::Default) => crate::config::list::repeats(
+                u64::try_from(crate::prompt::DEFAULT_MAX_REPEATED_ROUNDS).unwrap_or(u64::MAX),
+            ),
             (Id::ToolRounds, Wanted::Default) => {
                 format!("{} a turn", crate::prompt::DEFAULT_MAX_TOOL_ROUNDS)
             }

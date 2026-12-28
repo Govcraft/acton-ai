@@ -529,6 +529,11 @@ pub struct Note {
     /// What the turn took, as far as that is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<Receipt>,
+    /// Whether the token limit for one answer ended it, so that it breaks
+    /// off. Absent for one that it did not, and in a note from before this
+    /// was kept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut_at_limit: bool,
     /// How long the turn took, for one without a receipt to say it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
@@ -1181,6 +1186,7 @@ mod tests {
             why: None,
             shown: Some("First this.Then that.".to_owned()),
             shown_clipped: None,
+            cut_at_limit: false,
             answered_by: Some(AnsweredBy {
                 provider: "local".to_owned(),
                 model: "gemma3:27b".to_owned(),

@@ -201,6 +201,12 @@ pub struct Bill {
     /// is not put on every answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spend: Option<Dollars>,
+    /// What the answer cost at least, in millionths of a dollar: the
+    /// requests whose cost is known, where the provider did not say what
+    /// another one used. `None` when the cost is known or none of it is, and
+    /// for a turn saved before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_least: Option<u64>,
 }
 
 impl Bill {
@@ -217,7 +223,19 @@ impl Bill {
         Self {
             cost,
             spend: stands.filter(|stands| stands.cap.is_some()),
+            at_least: None,
         }
+    }
+
+    /// The same bill, of an answer that cost at least `known`. A cost that
+    /// is known stands without it.
+    #[must_use]
+    pub const fn at_least(self, known: Option<u64>) -> Self {
+        let at_least = match self.cost {
+            Cost::NotReported => known,
+            _ => None,
+        };
+        Self { at_least, ..self }
     }
 }
 

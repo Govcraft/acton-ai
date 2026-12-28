@@ -536,6 +536,7 @@ impl Ended {
         let outcome = match &self.result {
             Ok(response) => Outcome {
                 images_left_out: response.images_left_out.clone().map(Arc::new),
+                cut_at_limit: response.is_truncated(),
                 ..Outcome::answered(response.text.as_str())
             },
             Err(error) if error.is_turn_cancelled() => Outcome::stopped(),

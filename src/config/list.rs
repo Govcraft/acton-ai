@@ -637,6 +637,7 @@ enum What {
     Summaries,
     AgentsMd,
     ToolRounds,
+    RepeatedRounds,
     RecordsLimit,
     KeepChanges,
     ChangesLimit,
@@ -651,6 +652,15 @@ pub(crate) fn mebibytes(limit: u64) -> String {
     match limit {
         0 => "no limit".to_string(),
         limit => format!("{} MB", grouped(limit)),
+    }
+}
+
+/// How many rounds in a row may repeat themselves, as a list shows it. 0
+/// turns the check off.
+pub(crate) fn repeats(rounds: u64) -> String {
+    match rounds {
+        0 => "no limit".to_string(),
+        rounds => format!("{} in a row", grouped(rounds)),
     }
 }
 
@@ -680,6 +690,10 @@ impl What {
             ),
             (Self::ToolRounds, None) => Some(
                 i64::try_from(crate::prompt::DEFAULT_MAX_TOOL_ROUNDS)
+                    .map_or(toml::Value::Integer(i64::MAX), toml::Value::Integer),
+            ),
+            (Self::RepeatedRounds, None) => Some(
+                i64::try_from(crate::prompt::DEFAULT_MAX_REPEATED_ROUNDS)
                     .map_or(toml::Value::Integer(i64::MAX), toml::Value::Integer),
             ),
             _ => None,
@@ -740,6 +754,9 @@ impl What {
                 || value.map(text).unwrap_or_default(),
                 |rounds| format!("{} a turn", grouped(rounds)),
             ),
+            Self::RepeatedRounds => value
+                .and_then(count)
+                .map_or_else(|| value.map(text).unwrap_or_default(), repeats),
             Self::RecordsLimit | Self::ChangesLimit => value
                 .and_then(count)
                 .map_or_else(|| value.map(text).unwrap_or_default(), mebibytes),
@@ -1450,6 +1467,23 @@ pub(crate) fn listed(facts: &Facts<'_>) -> Vec<SettingEntry> {
                 most: 100_000,
             },
             when: Facts::limit_when(facts.limits_live.tool_rounds),
+            resets: true,
+        },
+        None,
+    ));
+    entries.push(facts.entry(
+        key(["defaults", "max_repeated_rounds"]),
+        Described {
+            what: What::RepeatedRounds,
+            name: "repeated rounds",
+            group: SettingGroup::Chat,
+            about: "How many times in a row a turn may make the same tool calls and get the \
+                    same results before it is stopped. 0 never stops it.",
+            kind: SettingKind::Whole {
+                least: 0,
+                most: 100_000,
+            },
+            when: Facts::limit_when(facts.limits_live.repeated_rounds),
             resets: true,
         },
         None,

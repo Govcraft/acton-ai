@@ -27,7 +27,7 @@
 use super::types::{finite_sample, ActonAIConfig, NamedProviderConfig, PricingFileConfig};
 use crate::error::ActonAIError;
 use crate::llm::{ExtraBody, ReasoningEffort, SamplingParams};
-use crate::providers::{sort_for_a_picker, ProviderFacts, ProviderInfo};
+use crate::providers::{sort_for_a_picker, ProviderInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -325,19 +325,12 @@ impl ActonAIConfig {
             .providers
             .into_iter()
             .map(|(name, held)| {
-                let config = held.to_provider_config();
-                let facts = ProviderFacts::of(&config);
-                ProviderInfo {
-                    service: services.get(&name).unwrap_or(&name).clone(),
-                    is_default: default.as_ref() == Some(&name),
-                    model: config.model,
-                    location: facts.location,
-                    context_window: None,
-                    reasoning_efforts: facts.reasoning_efforts,
-                    thinking: None,
-                    uses_chatgpt_plan: facts.chatgpt_plan,
-                    name,
+                let mut info = ProviderInfo::of(name, &held.to_provider_config());
+                info.is_default = default.as_ref() == Some(&info.name);
+                if let Some(service) = services.get(&info.name) {
+                    info.service.clone_from(service);
                 }
+                info
             })
             .collect();
         sort_for_a_picker(&mut providers);
