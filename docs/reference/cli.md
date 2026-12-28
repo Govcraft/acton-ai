@@ -1339,9 +1339,10 @@ and `--json` prints the same.
 
 **How it ends.** Without `--fail-under` or `--baseline` the command exits with
 code 0 whatever the models passed. With one of them it exits with 8 when any
-model misses it. It exits with 5 when a model has no result: it was stopped, a
-spending cap ended it, or none of its trials could be judged. Such a model stands
-under the table, without a pass rate.
+model misses it. It exits with 5 when a model has no result: a spending cap
+ended it, or none of its trials could be judged. Such a model stands under the
+table, without a pass rate. Ctrl+C ends the command with 130, as it does with
+one model.
 
 ### Hold a run to an earlier one
 
