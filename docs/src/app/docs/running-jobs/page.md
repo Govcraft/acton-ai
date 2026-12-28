@@ -120,6 +120,13 @@ acton-ai --config jobs.toml --set providers.local.model=qwen3:8b \
 
 The first command exits with code 8 if any trial fails. The second compares its pass rate with the first run, case by case, and exits with code 8 only if it fell by more than five points. `--out` keeps `results.json` and a run record for every trial. The [CLI guide](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#evaluate-a-job) lists the checks, the grader command and how the numbers are worked out.
 
+To compare models over the same cases, give `--model` once for each. The command prints a table and says which differences are more than chance:
+
+```sh
+acton-ai --config jobs.toml eval support --dataset cases.jsonl --trials 3 \
+    --model gemma --model luna --model luna,effort=high
+```
+
 A Rust program can [run an evaluation itself](/docs/running-evaluations-from-rust). It can also open those results with [`acton_ai::eval`](https://docs.rs/acton-ai/latest/acton_ai/eval/index.html), compare two runs and hold one against another bar:
 
 ```rust

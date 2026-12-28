@@ -103,6 +103,9 @@ pub struct CandidateFacts {
     pub at_once: usize,
     /// How many trials it has to run.
     pub trials: usize,
+    /// Its own folder, with its `results.json` and records, when files are
+    /// kept.
+    pub out: Option<PathBuf>,
 }
 
 /// What a line-up used, and what it left behind.
@@ -339,6 +342,7 @@ impl Lineup {
                 job: seat.plan.job.facts(),
                 at_once: seat.plan.at_once,
                 trials: seat.plan.planned(),
+                out: seat.plan.out.clone(),
             })
             .collect()
     }
@@ -353,6 +357,12 @@ impl Lineup {
     #[must_use]
     pub fn trials(&self) -> usize {
         self.table.planned()
+    }
+
+    /// The runtime of its first job, for an actor of the command that
+    /// listens.
+    pub(crate) fn runtime(&self) -> ActorRuntime {
+        self.evaluations[0].runtime()
     }
 
     /// The actor that takes [`StartLineup`](super::StartLineup),

@@ -64,10 +64,7 @@ pub(super) async fn until_over(
     let over = tokio::select! {
         over = is_over.recv() => over,
         () = ended.cancelled() => {
-            // A terminal has put `^C` where the next line would begin.
-            if std::io::stderr().is_terminal() {
-                let _ = writeln!(std::io::stderr());
-            }
+            end_the_line();
             evaluation.handle().send(StopEvaluation).await;
             is_over.recv().await
         }
@@ -75,8 +72,16 @@ pub(super) async fn until_over(
     over.ok_or_else(|| unfinished(&"its job stopped"))
 }
 
+/// Begins a new line on a terminal, which has put `^C` where the next one
+/// would begin.
+pub(super) fn end_the_line() {
+    if std::io::stderr().is_terminal() {
+        let _ = writeln!(std::io::stderr());
+    }
+}
+
 /// One finished trial: `[2/6] refund #1: pass (1.2s)`.
-fn line(finished: &TrialFinished) -> String {
+pub(super) fn line(finished: &TrialFinished) -> String {
     let result = &finished.result;
     let verdict = match (&result.error, result.passed) {
         (Some(error), _) => format!("error ({})", error.kind),
@@ -95,7 +100,7 @@ fn line(finished: &TrialFinished) -> String {
 
 /// What a person is told of a spending cap. `None` when there is nothing to
 /// add: a cap that is passed at once is said to be reached and nothing else.
-fn of_a_cap(event: &BudgetEvent) -> Option<String> {
+pub(super) fn of_a_cap(event: &BudgetEvent) -> Option<String> {
     let cap = match event.scope() {
         BudgetScope::Total => "the total cap".to_string(),
         BudgetScope::Provider(name) => format!("the cap on '{name}'"),

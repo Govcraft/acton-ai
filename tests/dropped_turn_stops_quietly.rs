@@ -11,24 +11,25 @@ use mock_llm::{runtime_pointed_at, MockServer, Round};
 use std::time::Duration;
 use tracing_subscriber::layer::SubscriberExt;
 
-/// What was logged, without what is the framework's.
+/// The failed deliveries to a turn or a provider, by what they are logged
+/// under: the reports this test is about.
 ///
-/// On a machine under heavy load, acton-reactive itself can find a mailbox
-/// closed in a shutdown: a child that has stopped tells its parent, or a
-/// parent tells a child to stop. The first is seen by its sender, the actor
-/// that holds the turns. The second names the turn, as the fault this test is
-/// about does, but came once in some 2,400 turns under load. Without load,
-/// neither came at all.
+/// On a busy machine acton-reactive itself can find a mailbox closed in a
+/// shutdown, and logs that in the same words: a broadcast to a subscriber that
+/// has stopped, a child that tells its parent it has stopped, a parent that
+/// tells a child to stop. The last is logged under the turn too, once in some
+/// 2,400 turns. So one line about a turn is let pass.
 fn unexpected(errors: &Errors) -> Vec<String> {
-    let (turns, mut others): (Vec<_>, Vec<_>) = errors
-        .seen()
-        .into_iter()
-        .filter(|error| !error.contains("component:turns_") || error.contains("/turn-"))
-        .partition(|error| error.contains("/turn-"));
-    if turns.len() > 1 {
-        others.extend(turns);
+    let about = |part: &str| -> Vec<String> {
+        let mut seen = errors.seen();
+        seen.retain(|error| error.contains(part));
+        seen
+    };
+    let mut turns = about("/turn-");
+    if turns.len() == 1 {
+        turns.clear();
     }
-    others
+    [turns, about("component:llm_provider_")].concat()
 }
 
 /// An evaluation that reaches its spending cap lets go of the trial that is
