@@ -1,0 +1,402 @@
+//! What an evaluation is asked to do, and what is looked at before it does.
+
+use std::fmt;
+use std::path::PathBuf;
+
+use super::compare::Baseline;
+use super::dataset::DatasetFile;
+use super::grader::Grader;
+use super::verdict::Bar;
+use crate::case::Case;
+use crate::error::FailureClass;
+use crate::job::JobError;
+use crate::tools::builtins::CHANGES_BY_THE_DAY;
+
+/// A dataset, and how a job is to be run over it.
+///
+/// Give it to [`Evaluation::prepare`](super::Evaluation::prepare).
+///
+/// ```no_run
+/// use acton_ai::eval::{Bar, Baseline, DatasetFile, EvalError, EvalSetup, Grader};
+/// use std::path::Path;
+///
+/// fn candidate() -> Result<EvalSetup, EvalError> {
+///     let dataset = DatasetFile::read(Path::new("cases.jsonl"))?;
+///     let main = Baseline::read(Path::new("eval/main/results.json"))?;
+///     Ok(EvalSetup::new(dataset)
+///         .trials(3)
+///         .at_once(4)
+///         .grader(Grader::command("./judge.sh"))
+///         .baseline(main)
+///         .bar(Bar::default().max_drop(0.05))
+///         .out("eval/candidate"))
+/// }
+/// ```
+#[derive(Debug, Clone)]
+#[must_use]
+pub struct EvalSetup {
+    pub(super) dataset: DatasetFile,
+    pub(super) trials: usize,
+    pub(super) at_once: usize,
+    pub(super) grader: Option<Grader>,
+    pub(super) baseline: Option<Baseline>,
+    pub(super) bar: Option<Bar>,
+    pub(super) out: Option<PathBuf>,
+}
+
+impl EvalSetup {
+    /// Runs each case of `dataset` once, one trial at a time, and keeps no
+    /// files.
+    pub const fn new(dataset: DatasetFile) -> Self {
+        Self {
+            dataset,
+            trials: 1,
+            at_once: 1,
+            grader: None,
+            baseline: None,
+            bar: None,
+            out: None,
+        }
+    }
+
+    /// Runs each case this often, and never less than once. More trials
+    /// tell a case that fails now and then from one that always does.
+    pub fn trials(mut self, times: usize) -> Self {
+        self.trials = times.max(1);
+        self
+    }
+
+    /// Lets this many trials go at once, and never fewer than one. They
+    /// work in the same folder.
+    pub fn at_once(mut self, trials: usize) -> Self {
+        self.at_once = trials.max(1);
+        self
+    }
+
+    /// Has `grader` judge each answer after its case's own checks.
+    pub fn grader(mut self, grader: Grader) -> Self {
+        self.grader = Some(grader);
+        self
+    }
+
+    /// Compares the results with this earlier run, case by case.
+    pub fn baseline(mut self, baseline: Baseline) -> Self {
+        self.baseline = Some(baseline);
+        self
+    }
+
+    /// Holds the results to `bar`. Without this every trial has to pass, or
+    /// with a [`baseline`](Self::baseline), the pass rate may not fall.
+    pub const fn bar(mut self, bar: Bar) -> Self {
+        self.bar = Some(bar);
+        self
+    }
+
+    /// Writes `results.json` into this folder, and one run record for each
+    /// trial into its folder `records`. Only their owner can read them.
+    pub fn out(mut self, folder: impl Into<PathBuf>) -> Self {
+        self.out = Some(folder.into());
+        self
+    }
+
+    /// The bar the results are held to.
+    pub(super) fn in_force(&self) -> Bar {
+        match (self.bar, &self.baseline) {
+            (Some(bar), _) => bar,
+            (None, Some(_)) => Bar::default(),
+            (None, None) => Bar::every_trial(),
+        }
+    }
+
+    /// Looks for what is wrong with the setup itself.
+    pub(super) fn check(&self) -> Result<(), EvaluationErrorKind> {
+        let cases = &self.dataset.dataset.cases;
+        // A case that checks nothing passes whatever the model says, and a
+        // pass rate with such cases in it reads better than it is.
+        let unchecked = cases.iter().find(|case| case.expect.is_empty());
+        if let (Some(case), None) = (unchecked, &self.grader) {
+            return Err(EvaluationErrorKind::NothingChecked {
+                dataset: self.dataset.info.path.clone(),
+                case: case.id.clone(),
+            });
+        }
+        let mut ids = cases.iter().map(|case| case.id.as_str());
+        match &self.baseline {
+            Some(baseline) if !baseline.shares_a_case(&mut ids) => {
+                Err(EvaluationErrorKind::NothingToCompare {
+                    baseline: baseline.name.clone(),
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Something about the cases that a person should know before the trials
+/// are paid for. It keeps nothing from running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EvalNotice {
+    /// Cases come from turns that called tools whose answers change from day
+    /// to day, and the job doesn't name them. They are not run as their
+    /// turns were.
+    LiveToolsMissing {
+        /// How many cases.
+        cases: usize,
+        /// The tools, each once.
+        tools: Vec<String>,
+    },
+    /// Cases go on from earlier calls of tools that the job doesn't have.
+    /// The model reads what those calls returned and can't call them again.
+    EarlierToolsMissing {
+        /// How many cases.
+        cases: usize,
+        /// The tools, each once.
+        tools: Vec<String>,
+    },
+}
+
+/// What a person should know of `cases` before a job runs them that has
+/// `tools` and names the `live_tools` among them.
+pub(super) fn notices(cases: &[Case], live_tools: &[String], tools: &[String]) -> Vec<EvalNotice> {
+    let mut notices = Vec::new();
+    // Only the tools a job must name to have: anything else in a dataset
+    // someone wrote by hand is not this rule's business.
+    let live = lacking(cases, |case| {
+        let named = case.written()["meta"]["live_tools"].as_array();
+        let named = named.into_iter().flatten();
+        named
+            .filter_map(serde_json::Value::as_str)
+            .filter(|tool| CHANGES_BY_THE_DAY.contains(tool))
+            .filter(|tool| !live_tools.iter().any(|has| has == tool))
+            .map(str::to_string)
+            .collect()
+    });
+    if let Some((cases, tools)) = live {
+        notices.push(EvalNotice::LiveToolsMissing { cases, tools });
+    }
+    let earlier = lacking(cases, |case| {
+        let calls = case.history.iter().flat_map(|said| &said.tool_calls);
+        calls
+            .filter(|call| !tools.contains(&call.name))
+            .map(|call| call.name.clone())
+            .collect()
+    });
+    if let Some((cases, tools)) = earlier {
+        notices.push(EvalNotice::EarlierToolsMissing { cases, tools });
+    }
+    notices
+}
+
+/// How many cases lack a tool, and which tools, each once. `None` when none
+/// does.
+fn lacking(cases: &[Case], lacks: impl Fn(&Case) -> Vec<String>) -> Option<(usize, Vec<String>)> {
+    let mut tools = Vec::new();
+    let mut from = 0;
+    for case in cases {
+        let missing = lacks(case);
+        from += usize::from(!missing.is_empty());
+        for tool in missing {
+            if !tools.contains(&tool) {
+                tools.push(tool);
+            }
+        }
+    }
+    (from > 0).then_some((from, tools))
+}
+
+/// Why an evaluation could not be prepared or run.
+///
+/// A trial that fails is no such error: it is counted in the
+/// [results](super::EvalResults).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EvaluationError {
+    /// What is in the way.
+    pub kind: EvaluationErrorKind,
+}
+
+/// What is in the way of an evaluation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EvaluationErrorKind {
+    /// A case has no checks and there is no grader, so any answer would
+    /// pass it.
+    NothingChecked {
+        /// The dataset's file.
+        dataset: String,
+        /// The case's ID.
+        case: String,
+    },
+    /// The baseline has no case that is in this dataset.
+    NothingToCompare {
+        /// Its [name](Baseline::name).
+        baseline: String,
+    },
+    /// The folder for the results could not be made.
+    NoFolder {
+        /// The folder.
+        path: PathBuf,
+        /// Why.
+        why: String,
+    },
+    /// The job could not be started.
+    Job(JobError),
+    /// A case has no input, and the job has no template to make a message
+    /// from its parameters.
+    NoInput {
+        /// The case's ID.
+        case: String,
+        /// The job.
+        job: String,
+    },
+    /// It was started before. Another run is another
+    /// [`Evaluation`](super::Evaluation).
+    StartedAlready,
+    /// It has stopped, or its runtime is stopping.
+    Stopped,
+}
+
+impl EvaluationError {
+    /// What kind of failure this is.
+    #[must_use]
+    pub fn class(&self) -> FailureClass {
+        match &self.kind {
+            EvaluationErrorKind::Job(error) => error.class(),
+            _ => FailureClass::Configuration,
+        }
+    }
+}
+
+impl From<EvaluationErrorKind> for EvaluationError {
+    fn from(kind: EvaluationErrorKind) -> Self {
+        Self { kind }
+    }
+}
+
+impl From<JobError> for EvaluationError {
+    fn from(error: JobError) -> Self {
+        EvaluationErrorKind::Job(error).into()
+    }
+}
+
+impl fmt::Display for EvaluationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.kind.fmt(f)
+    }
+}
+
+impl fmt::Display for EvaluationErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NothingChecked { dataset, case } => write!(
+                f,
+                "dataset '{dataset}': case '{case}' has no checks under expect and there is no \
+                 grader, so any answer would pass it"
+            ),
+            Self::NothingToCompare { baseline } => write!(
+                f,
+                "baseline '{baseline}': it has no case with an id that is in this dataset, so \
+                 there is nothing to compare"
+            ),
+            Self::NoFolder { path, why } => {
+                write!(f, "could not create '{}': {why}", path.display())
+            }
+            Self::Job(error) => error.fmt(f),
+            Self::NoInput { case, job } => write!(
+                f,
+                "case '{case}' has no input, and the job '{job}' has no message_template to make \
+                 one from its params"
+            ),
+            Self::StartedAlready => f.write_str("the evaluation was started before"),
+            Self::Stopped => f.write_str("the evaluation has stopped"),
+        }
+    }
+}
+
+impl std::error::Error for EvaluationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.kind {
+            EvaluationErrorKind::Job(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::case::Dataset;
+    use serde_json::json;
+
+    fn cases(lines: &[&str]) -> Vec<Case> {
+        let dataset = Dataset::parse(&lines.join("\n"));
+        dataset.expect("the dataset reads").cases
+    }
+
+    fn named(tools: &[&str]) -> Vec<String> {
+        tools.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn live_tools_the_job_lacks_are_counted_by_case_and_named_once() {
+        let cases = cases(&[
+            r#"{"id":"a","input":"x","meta":{"live_tools":["web_search"]}}"#,
+            r#"{"id":"b","input":"x","meta":{"live_tools":["web_search","latest_release"]}}"#,
+            r#"{"id":"c","input":"x","meta":{"job":"chat"}}"#,
+            r#"{"id":"d","input":"x"}"#,
+        ]);
+        let missing = |cases, tools: &[&str]| {
+            let tools = named(tools);
+            vec![EvalNotice::LiveToolsMissing { cases, tools }]
+        };
+
+        let none = notices(&cases, &[], &[]);
+        assert_eq!(none, missing(2, &["web_search", "latest_release"]));
+        // A job that names one of them is short of the other only.
+        let one = notices(&cases, &named(&["web_search"]), &[]);
+        assert_eq!(one, missing(1, &["latest_release"]));
+        let both = named(&["web_search", "latest_release"]);
+        assert_eq!(notices(&cases, &both, &[]), []);
+    }
+
+    #[test]
+    fn tools_of_earlier_calls_that_the_job_lacks_are_named_once() {
+        let case = |id: &str, tools: [&str; 2]| {
+            let calls = tools.map(|tool| json!({ "id": tool, "name": tool, "arguments": {} }));
+            let result = |id| json!({ "role": "tool", "tool_call_id": id, "content": "ok" });
+            json!({ "id": id, "input": "x", "history": [
+                { "role": "assistant", "content": "", "tool_calls": calls },
+                result(tools[0]),
+                result(tools[1]),
+            ] })
+            .to_string()
+        };
+        let cases = cases(&[
+            &case("a", ["bash", "glob"]),
+            &case("b", ["glob", "mine"]),
+            r#"{"id":"c","input":"x"}"#,
+        ]);
+        let missing = |cases, tools: &[&str]| {
+            let tools = named(tools);
+            vec![EvalNotice::EarlierToolsMissing { cases, tools }]
+        };
+
+        let some = notices(&cases, &[], &named(&["glob", "bash"]));
+        assert_eq!(some, missing(1, &["mine"]));
+        assert_eq!(
+            notices(&cases, &[], &[]),
+            missing(2, &["bash", "glob", "mine"])
+        );
+        assert_eq!(notices(&cases, &[], &named(&["bash", "glob", "mine"])), []);
+    }
+
+    #[test]
+    fn a_case_written_by_hand_says_nothing() {
+        let cases = cases(&[
+            r#"{"id":"a","input":"x","meta":{"live_tools":["bash", 3]}}"#,
+            r#"{"id":"b","input":"x","meta":"a note"}"#,
+        ]);
+        assert_eq!(notices(&cases, &[], &[]), []);
+    }
+}

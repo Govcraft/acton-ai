@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::error::{EvalError, EvalErrorKind, EvalFile};
-use super::results::{read_layout, CaseResult, DatasetInfo, EvalResults};
+use super::results::{read_layout, CaseResult, DatasetInfo, EvalResults, TrialError};
 use super::stats::{mean, standard_error, TOLERANCE};
 
 /// The z value for a two-sided 95% interval.
@@ -46,33 +46,60 @@ impl Baseline {
     ///
     /// When the file cannot be read, holds no results, has another layout
     /// than this version reads, or is of a run that was
-    /// [interrupted](EvalErrorKind::Interrupted).
+    /// [interrupted](EvalErrorKind::Interrupted) or
+    /// [reached a spending cap](EvalErrorKind::ReachedACap).
     pub fn read(path: &Path) -> Result<Self, EvalError> {
         #[derive(Deserialize)]
         struct Saved {
             #[serde(default)]
             interrupted: bool,
-            #[serde(flatten)]
-            run: Baseline,
+            dataset: DatasetInfo,
+            cases: Vec<SavedCase>,
         }
+        #[derive(Deserialize)]
+        struct SavedCase {
+            #[serde(flatten)]
+            case: BaselineCase,
+            #[serde(default)]
+            trials: Vec<SavedTrial>,
+        }
+        #[derive(Deserialize)]
+        struct SavedTrial {
+            #[serde(default)]
+            error: Option<TrialError>,
+        }
+
         let saved: Saved = read_layout(EvalFile::Baseline, path)?;
+        let refused = |kind| Err(EvalError::new(EvalFile::Baseline, path, kind));
         if saved.interrupted {
-            let kind = EvalErrorKind::Interrupted;
-            return Err(EvalError::new(EvalFile::Baseline, path, kind));
+            return refused(EvalErrorKind::Interrupted);
+        }
+        let mut errors = saved
+            .cases
+            .iter()
+            .flat_map(|case| &case.trials)
+            .filter_map(|trial| trial.error.as_ref());
+        if errors.any(TrialError::is_of_a_cap) {
+            return refused(EvalErrorKind::ReachedACap);
         }
         Ok(Self {
             name: path.display().to_string(),
-            ..saved.run
+            dataset: saved.dataset,
+            cases: saved.cases.into_iter().map(|saved| saved.case).collect(),
         })
     }
 
     /// `results` as what a later run is compared with, under `name`. `None`
     /// when they are of a run that was
-    /// [interrupted](EvalResults::interrupted), which is no measure for
-    /// another.
+    /// [interrupted](EvalResults::interrupted) or that
+    /// [reached a spending cap](EvalErrorKind::ReachedACap), which is no
+    /// measure for another.
     #[must_use]
     pub fn of(name: impl Into<String>, results: &EvalResults) -> Option<Self> {
-        (!results.interrupted).then(|| Self {
+        let mut trials = results.cases.iter().flat_map(|case| &case.trials);
+        let at_a_cap =
+            trials.any(|trial| trial.error.as_ref().is_some_and(TrialError::is_of_a_cap));
+        (!results.interrupted && !at_a_cap).then(|| Self {
             name: name.into(),
             dataset: results.dataset.clone(),
             cases: results

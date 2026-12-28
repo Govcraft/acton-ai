@@ -907,3 +907,76 @@ async fn a_trial_without_an_answer_is_in_the_totals() {
     assert_eq!(summary["output_tokens"], 301, "{summary:#}");
     assert_eq!(summary["cost_usd"], 0.01351, "{summary:#}");
 }
+
+/// A job of three cases, capped at 1,000 tokens where the first answer takes
+/// 1,200.
+async fn capped(answer: &str, extra: &[&str]) -> (TempDir, Output) {
+    let round = Round::text(answer).with_usage(1_200, 0);
+    let server = MockServer::start_looping(vec![round]).await;
+    let cases: Vec<Value> = ["one", "two", "three"]
+        .iter()
+        .map(|id| json!({ "id": id, "input": id, "expect": { "contains": "done" } }))
+        .collect();
+    let dir = project(&server, &cases);
+    let config = dir.path().join("acton-ai.toml");
+    let toml = std::fs::read_to_string(&config).expect("the config reads");
+    let toml = format!("{toml}\n[budget.provider_tokens]\nlocal = 1000\n");
+    std::fs::write(&config, toml).expect("the config is written");
+    let args = ["eval", "sums", "--dataset", "cases.jsonl", "--out", "out"];
+    let output = acton(dir.path(), &[&args, extra].concat()).await;
+    assert_eq!(server.request_count(), 1);
+    (dir, output)
+}
+
+#[tokio::test]
+async fn a_spending_cap_halfway_exits_5_and_writes_no_results() {
+    let (dir, output) = capped("done", &[]).await;
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(5), "{stderr}");
+    assert!(stderr.contains("1 of 3 trials finished"), "{stderr}");
+    assert!(stderr.contains("no results.json was written"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Ended early at a spending cap"), "{stdout}");
+    assert!(stdout.contains("1 of 1 trials passed"), "{stdout}");
+    assert!(!dir.path().join("out/results.json").exists());
+    assert!(dir.path().join("out/records/0001-one-t1.json").exists());
+}
+
+#[tokio::test]
+async fn a_spending_cap_after_a_wrong_answer_that_settles_it_exits_8() {
+    let (dir, output) = capped("no", &["--json"]).await;
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(8), "{stderr}");
+    let results = results_on_stdout(&output);
+    assert_eq!(results["interrupted"], true);
+    assert_eq!(results["summary"]["errors"], 0, "{results:#}");
+    assert!(!dir.path().join("out/results.json").exists());
+}
+
+#[tokio::test]
+async fn a_key_in_an_answer_is_not_printed() {
+    let key = "sk-made-up-0123456789";
+    let server = MockServer::start(vec![Round::text(&format!("done: {key}"))]).await;
+    let cases = [json!({ "id": "one", "input": "x", "expect": { "contains": "done" } })];
+    let dir = project(&server, &cases);
+    let config = dir.path().join("acton-ai.toml");
+    let toml = std::fs::read_to_string(&config).expect("the config reads");
+    std::fs::write(&config, toml.replace("sk-test", key)).expect("the config is written");
+    // The grader reads what the model wrote.
+    let grader = format!("grep -q {key}");
+    let args = ["--json", "eval", "sums", "--dataset", "cases.jsonl"];
+
+    let output = acton(dir.path(), &[&args[..], &["--grader", &grader]].concat()).await;
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    let results = results_on_stdout(&output);
+    assert_eq!(
+        results["cases"][0]["trials"][0]["answer"],
+        "done: [redacted]"
+    );
+    assert!(!results.to_string().contains(key), "{results:#}");
+    assert!(!stderr.contains(key), "{stderr}");
+}

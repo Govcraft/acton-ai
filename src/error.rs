@@ -522,6 +522,58 @@ impl fmt::Display for ProviderAttempt {
     }
 }
 
+/// What kind of failure an error is, as a script needs to know it.
+///
+/// A harness that runs a job many times has to tell a run that failed
+/// because of the agent from one that failed because of what it ran on. The
+/// class decides the exit code of the `acton-ai` command, is named in its
+/// `--json` error, and is the kind of a failed trial of an evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FailureClass {
+    /// Not one of the others.
+    Runtime,
+    /// The audit trail's hash chain does not verify.
+    AuditChainBroken,
+    /// The configuration or the request is wrong.
+    Configuration,
+    /// The model provider could not be reached or failed.
+    Provider,
+    /// The run was stopped at a limit it was given.
+    LimitReached,
+    /// The model finished without an answer: an empty reply, or not the
+    /// structured answer asked for.
+    NoAnswer,
+    /// An evaluation ran and its answers did not meet the bar.
+    EvalFailed,
+    /// The run was stopped because the model kept repeating itself.
+    NoProgress,
+    /// A person has to sign in with ChatGPT first.
+    SignInRequired,
+    /// A signal, such as Ctrl+C, ended the run. It holds the exit code: 128
+    /// and the signal's number.
+    Interrupted(i32),
+}
+
+impl FailureClass {
+    /// Its name, as in `limit_reached`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Runtime => "runtime",
+            Self::AuditChainBroken => "audit_chain_broken",
+            Self::Configuration => "configuration",
+            Self::Provider => "provider",
+            Self::LimitReached => "limit_reached",
+            Self::NoAnswer => "no_answer",
+            Self::EvalFailed => "eval_failed",
+            Self::NoProgress => "no_progress",
+            Self::SignInRequired => "sign_in_required",
+            Self::Interrupted(_) => "interrupted",
+        }
+    }
+}
+
 impl ActonAIError {
     /// Creates a new ActonAIError with the given kind.
     #[must_use]
@@ -826,6 +878,35 @@ impl ActonAIError {
                 | ActonAIErrorKind::SignInTokenCapReached { .. }
                 | ActonAIErrorKind::SignInTokenCapWouldBeExceeded { .. }
         )
+    }
+
+    /// What kind of failure this is.
+    #[must_use]
+    pub fn class(&self) -> FailureClass {
+        use ActonAIErrorKind as Kind;
+        match &self.kind {
+            Kind::Configuration { .. } => FailureClass::Configuration,
+            Kind::SignInRequired { .. } => FailureClass::SignInRequired,
+            Kind::ProviderError { .. }
+            | Kind::StreamError { .. }
+            | Kind::AllProvidersFailed { .. } => FailureClass::Provider,
+            Kind::BudgetExceeded { .. }
+            | Kind::BudgetWouldBeExceeded { .. }
+            | Kind::TokenCapReached { .. }
+            | Kind::TokenCapWouldBeExceeded { .. }
+            | Kind::SignInTokenCapReached { .. }
+            | Kind::SignInTokenCapWouldBeExceeded { .. }
+            | Kind::ToolRoundsExceeded { .. }
+            | Kind::ToolCallCutOff {
+                reached_limit: true,
+                ..
+            } => FailureClass::LimitReached,
+            Kind::NoProgress { .. } => FailureClass::NoProgress,
+            Kind::Extraction { .. } | Kind::EmptyAnswer { .. } | Kind::ToolCallCutOff { .. } => {
+                FailureClass::NoAnswer
+            }
+            _ => FailureClass::Runtime,
+        }
     }
 
     /// The setting that holds the cap a refused request ran into, as the

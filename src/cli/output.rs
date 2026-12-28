@@ -65,7 +65,7 @@ pub enum OutputMode {
 ///
 /// - LLM response text goes to stdout.
 /// - All diagnostics and progress go to stderr.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct OutputWriter {
     mode: OutputMode,
     quiet: bool,

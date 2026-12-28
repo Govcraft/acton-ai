@@ -120,7 +120,7 @@ acton-ai --config jobs.toml --set providers.local.model=qwen3:8b \
 
 The first command exits with code 8 if any trial fails. The second compares its pass rate with the first run, case by case, and exits with code 8 only if it fell by more than five points. `--out` keeps `results.json` and a run record for every trial. The [CLI guide](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#evaluate-a-job) lists the checks, the grader command and how the numbers are worked out.
 
-A Rust program can open those results with [`acton_ai::eval`](https://docs.rs/acton-ai/latest/acton_ai/eval/index.html), compare two runs and hold one against another bar:
+A Rust program can [run an evaluation itself](/docs/running-evaluations-from-rust). It can also open those results with [`acton_ai::eval`](https://docs.rs/acton-ai/latest/acton_ai/eval/index.html), compare two runs and hold one against another bar:
 
 ```rust
 use acton_ai::eval::{Bar, Baseline, EvalResults};
