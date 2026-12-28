@@ -437,8 +437,18 @@ async fn a_record_is_there_during_the_run_and_holds_no_key() {
         .building(move |builder| {
             let (looks_at, sees) = (looks_at.clone(), sees.clone());
             builder.with_tool(tool("look"), move |_| {
-                let _ = sees.set(std::fs::read_to_string(&looks_at).unwrap_or_default());
-                async { Ok(json!("seen")) }
+                let (looks_at, sees) = (looks_at.clone(), sees.clone());
+                async move {
+                    // The run does not wait for its record to be written.
+                    let text = loop {
+                        if let Ok(text) = std::fs::read_to_string(&looks_at) {
+                            break text;
+                        }
+                        tokio::task::yield_now().await;
+                    };
+                    let _ = sees.set(text);
+                    Ok(json!("seen"))
+                }
             })
         });
 
