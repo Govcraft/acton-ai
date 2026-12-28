@@ -531,18 +531,24 @@ pub enum LineupErrorKind {
         other: String,
     },
     /// What is asked of all of them cannot work.
-    Setup(EvaluationError),
+    Setup(Box<EvaluationError>),
     /// One of them cannot run. No model was asked anything.
     Candidate {
         /// Its name.
         name: String,
         /// Why it cannot.
-        why: EvaluationError,
+        why: Box<EvaluationError>,
     },
     /// The job can change files and its workspace is in no git repository,
     /// so there is no copy of it for each candidate. In one folder a
     /// candidate would find the work of the one before it already done.
     NotInGit {
+        /// The workspace.
+        workspace: PathBuf,
+    },
+    /// The job can change files, and git ignores its workspace or finds no
+    /// file in it, so a copy of the repository would be without it.
+    LeftOutByGit {
         /// The workspace.
         workspace: PathBuf,
     },
@@ -636,6 +642,13 @@ impl fmt::Display for LineupErrorKind {
                  not in a git repository; run it in one, or give the job only tools that read",
                 workspace.display()
             ),
+            Self::LeftOutByGit { workspace } => write!(
+                f,
+                "the job can change files, so each candidate needs a copy of them, and git \
+                 ignores '{}' or has no file in it; add a file there that git does not ignore, or \
+                 give the job only tools that read",
+                workspace.display()
+            ),
             Self::NoCopy { why } => write!(f, "the files could not be copied: {why}"),
             Self::StartedAlready => f.write_str("the line-up was started before"),
             Self::Stopped => f.write_str("the line-up has stopped"),
@@ -646,7 +659,9 @@ impl fmt::Display for LineupErrorKind {
 impl std::error::Error for LineupError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match &self.kind {
-            LineupErrorKind::Setup(why) | LineupErrorKind::Candidate { why, .. } => Some(why),
+            LineupErrorKind::Setup(why) | LineupErrorKind::Candidate { why, .. } => {
+                Some(why.as_ref())
+            }
             _ => None,
         }
     }

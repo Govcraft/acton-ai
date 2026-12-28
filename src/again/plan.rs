@@ -144,7 +144,8 @@ pub(super) async fn make(
         }
         None => (None, None),
     };
-    let copies = files::can_copy(&workspace).await;
+    let no_copy = files::why_no_copy(&workspace).await;
+    let copies = no_copy.is_none();
     let mut launch = Launch {
         ai: ai.clone(),
         how: Arc::clone(how),
@@ -169,6 +170,7 @@ pub(super) async fn make(
         at_once: if all_priced { runs.min(AT_ONCE) } else { 1 },
         workspace,
         copies,
+        no_copy,
         tools: launch.tools,
         needs_yes,
         expect,

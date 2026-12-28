@@ -138,7 +138,7 @@ enum Heard {
     Began(CandidateStarted),
     Trial(TrialStarted),
     TrialOver(TrialFinished),
-    CandidateOver(CandidateOver),
+    CandidateOver(Box<CandidateOver>),
     Over(Box<LineupOver>),
 }
 
@@ -174,7 +174,7 @@ async fn front_end(runtime: &mut ActorRuntime) -> (ActorHandle, Hears) {
     actor.mutate_on_sync::<CandidateOver>(|actor, ctx| {
         actor
             .model
-            .hears(Heard::CandidateOver(ctx.message().clone()));
+            .hears(Heard::CandidateOver(Box::new(ctx.message().clone())));
     });
     actor.mutate_on_sync::<LineupOver>(|actor, ctx| {
         let over = Box::new(ctx.message().clone());
@@ -430,8 +430,10 @@ async fn a_cap_ends_the_models_it_covers_and_the_others_finish() {
         MockServer::start_looping(round()).await,
     );
     let place = Place::new(&[&dear, &free], "[budget.provider_tokens]\na = 1000\n");
-    let mut hot = SamplingParams::default();
-    hot.temperature = Some(1.0);
+    let hot = SamplingParams {
+        temperature: Some(1.0),
+        ..SamplingParams::default()
+    };
     let setup = setup(place.eval(2), &["a", "b"])
         .candidate(Candidate::new("a, hot").provider("a").sampling(hot));
     let lineup = Lineup::prepare(place.job(), setup).await.expect("ready");
@@ -592,6 +594,27 @@ async fn what_cannot_work_is_said_before_any_model_is_asked() {
     };
     let work = writes.work().canonicalize().expect("it is there");
     assert_eq!(*workspace, work);
+
+    // And a workspace that such a copy has.
+    let ignored = Place::new(&servers, "tools = [\"write_file\"]\n");
+    ignored.committed();
+    std::fs::write(ignored.work().join(".gitignore"), "build/\n").expect("written");
+    for name in ["build", "empty"] {
+        let folder = ignored.work().join(name);
+        std::fs::create_dir(&folder).expect("made");
+        if name == "build" {
+            std::fs::write(folder.join("made"), "").expect("written");
+        }
+        let config = acton_ai::config::from_str(&ignored.toml).expect("it reads");
+        let job = JobSetup::new(config, "ask", &folder);
+        let error = Lineup::prepare(job, setup(ignored.eval(1), &["a", "b"]))
+            .await
+            .expect_err("no copy has it");
+        assert!(
+            matches!(error.kind, LineupErrorKind::LeftOutByGit { .. }),
+            "{error:?}"
+        );
+    }
 
     // An MCP server that does not start is the candidate's that comes first.
     let mcp = "tools = [\"write_file\"]\n[mcp_servers.gone]\ncommand = \"/nowhere/at-all\"\n";

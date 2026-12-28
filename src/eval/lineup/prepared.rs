@@ -16,7 +16,7 @@ use super::lanes::{lanes, shares, Lane, WhyInTurn};
 use super::setup::{folder_names, LineupNotice, LineupSetup};
 use super::{LineupError, LineupErrorKind, LineupResults};
 use crate::accounting::BudgetStatus;
-use crate::again::files::{can_copy, FilesCopy};
+use crate::again::files::{why_no_copy, FilesCopy, WhyNoCopy};
 use crate::eval::evaluation::Evaluation;
 use crate::eval::setup::{EvalSetup, EvaluationError};
 use crate::facade::{ActonAI, FinalUsage};
@@ -213,7 +213,7 @@ impl Lineup {
                 return Err(LineupErrorKind::SameName { name });
             }
         }
-        let for_all = |why: EvaluationError| LineupErrorKind::Setup(why);
+        let for_all = |why: EvaluationError| LineupErrorKind::Setup(Box::new(why));
         eval.check().map_err(|kind| for_all(kind.into()))?;
         let copies = job
             .may_change_files()
@@ -224,8 +224,12 @@ impl Lineup {
             let workspace = folder_at(job.workspace())
                 .await
                 .map_err(|error| for_all(error.into()))?;
-            if !can_copy(&workspace).await {
-                return Err(LineupErrorKind::NotInGit { workspace });
+            match why_no_copy(&workspace).await {
+                None => {}
+                Some(WhyNoCopy::NotInGit) => return Err(LineupErrorKind::NotInGit { workspace }),
+                Some(WhyNoCopy::LeftOutByGit) => {
+                    return Err(LineupErrorKind::LeftOutByGit { workspace })
+                }
             }
             // All of them before the first job starts, so that each has the
             // files as they are now.
@@ -268,7 +272,7 @@ impl Lineup {
                 .await
                 .map_err(|why| LineupErrorKind::Candidate {
                     name: candidate.name.clone(),
-                    why,
+                    why: Box::new(why),
                 })?;
             let (facts, plan) = (evaluation.facts(), Arc::clone(evaluation.plan()));
             seats.push(Seat {
