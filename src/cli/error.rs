@@ -435,7 +435,7 @@ fn sign_in_with(program: &str) -> String {
 /// Return the closest string in `candidates` to `input` above `threshold`,
 /// measured by Jaro-Winkler similarity. Returns `None` when nothing is
 /// close enough.
-fn closest_match(input: &str, candidates: &[String], threshold: f64) -> Option<String> {
+pub(super) fn closest_match(input: &str, candidates: &[String], threshold: f64) -> Option<String> {
     candidates
         .iter()
         .map(|c| (c.clone(), strsim::jaro_winkler(input, c)))
