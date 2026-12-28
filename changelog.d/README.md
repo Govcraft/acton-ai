@@ -51,7 +51,7 @@ Write it as it should read in the guide:
   and is put in its alphabetical place.
 - Links are written as they would be in the guide.
 - The guide is the page of the version in `Cargo.toml`:
-  `docs/src/app/docs/upgrading-to-0-44/page.md` for `0.44.0-dev`. Text that is
+  `docs/src/app/docs/upgrading-to-0-45/page.md` for `0.45.0-dev`. Text that is
   already there is corrected there.
 
 The quick check runs `scripts/fold-changelog.py --check`, which reads the
