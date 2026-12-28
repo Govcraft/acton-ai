@@ -875,3 +875,35 @@ async fn an_answer_that_was_cut_off_is_checked_and_counted() {
     assert_eq!(results["cases"][0]["trials"][0]["cut_off"], true);
     assert_eq!(results["cases"][1]["trials"][0].get("cut_off"), None);
 }
+
+#[tokio::test]
+async fn a_trial_without_an_answer_is_in_the_totals() {
+    // It is asked twice more before the run gives up.
+    let thinks = Round::text("")
+        .with_finish_reason("length")
+        .with_usage(1_000, 100);
+    let answers = Round::text("2").with_usage(500, 1);
+    let server = MockServer::start(vec![thinks.clone(), thinks.clone(), thinks, answers]).await;
+    let cases = [
+        json!({ "id": "a", "input": "1 + 1?", "expect": { "contains": "2" } }),
+        json!({ "id": "b", "input": "1 + 1?", "expect": { "contains": "2" } }),
+    ];
+    let dir = project(&server, &cases);
+    let config = dir.path().join("acton-ai.toml");
+    let toml = std::fs::read_to_string(&config).expect("the config reads");
+    let price = "[providers.local.pricing]\ninput_per_mtok = 3.0\noutput_per_mtok = 10.0\n";
+    std::fs::write(&config, format!("{toml}\n{price}")).expect("the config is written");
+
+    let args = ["--json", "eval", "sums", "--dataset", "cases.jsonl"];
+    let output = acton(dir.path(), &args).await;
+
+    let results = results_on_stdout(&output);
+    assert_eq!(
+        results["cases"][0]["trials"][0]["error"]["kind"],
+        "no_answer"
+    );
+    let summary = &results["summary"];
+    assert_eq!(summary["input_tokens"], 3_500, "{summary:#}");
+    assert_eq!(summary["output_tokens"], 301, "{summary:#}");
+    assert_eq!(summary["cost_usd"], 0.01351, "{summary:#}");
+}
