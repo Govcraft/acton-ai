@@ -20,10 +20,12 @@
 //! one that fails to load.
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::io::Write as _;
 use std::path::Path;
 
 use regex::Regex;
+use serde::de::{SeqAccess, Visitor};
 use serde::ser::SerializeMap as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -102,7 +104,7 @@ impl Expect {
     /// When it is no object, names a check that does not exist, or holds a
     /// pattern that does not compile.
     pub fn from_json(checks: &Value) -> Result<Self, CaseError> {
-        Self::deserialize(checks).map_err(|error| {
+        self::checks(checks).map_err(|error| {
             CaseError::new(CaseErrorKind::NotChecks {
                 why: error.to_string(),
             })
@@ -204,17 +206,43 @@ impl<'de> Deserialize<'de> for Pattern {
 
 /// Reads `"text"` as one entry and `["a", "b"]` as several.
 fn one_or_many<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum OneOrMany {
-        One(String),
-        Many(Vec<String>),
+    struct Texts;
+
+    impl<'de> Visitor<'de> for Texts {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a text or a list of texts")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, one: &str) -> Result<Self::Value, E> {
+            Ok(vec![one.to_string()])
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut many: A) -> Result<Self::Value, A::Error> {
+            let mut texts = Vec::new();
+            while let Some(text) = many.next_element()? {
+                texts.push(text);
+            }
+            Ok(texts)
+        }
     }
-    Ok(match OneOrMany::deserialize(deserializer)? {
-        OneOrMany::One(one) => vec![one],
-        OneOrMany::Many(many) => many,
-    })
+
+    deserializer.deserialize_any(Texts)
 }
+
+/// Reads the checks of a case. A list would otherwise be read as the values
+/// of the checks, in their order.
+fn checks<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Expect, D::Error> {
+    let checks = Value::deserialize(deserializer)?;
+    if !checks.is_object() {
+        return Err(serde::de::Error::custom(NO_CHECKS));
+    }
+    Expect::deserialize(checks).map_err(serde::de::Error::custom)
+}
+
+const NO_CHECKS: &str =
+    r#"expect has to be one object with all checks, such as {"contains": "5 days"}"#;
 
 /// A case as its line is written.
 #[derive(Deserialize)]
@@ -228,7 +256,7 @@ struct Line {
     params: serde_json::Map<String, Value>,
     #[serde(default)]
     history: Vec<Said>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "checks")]
     expect: Expect,
     /// Anything a grader wants to find with the case. Nothing here reads it.
     #[serde(default, rename = "meta")]
@@ -473,6 +501,20 @@ mod tests {
 
         assert!(problem.contains("line 1"), "{problem}");
         assert!(problem.contains("contain"), "{problem}");
+    }
+
+    #[test]
+    fn checks_of_another_shape_are_told_what_shape_they_need() {
+        let one = parse(r#"{"input": "a", "expect": [{"contains": "x"}]}"#)
+            .expect_err("a list is no set of checks");
+        assert!(one.contains("expect has to be one object"), "{one}");
+        assert!(one.contains(r#"{"contains": "5 days"}"#), "{one}");
+        let bare = Expect::from_json(&serde_json::json!("x")).expect_err("nor is a text");
+        assert!(bare.to_string().contains(NO_CHECKS), "{bare}");
+
+        let nested = parse(r#"{"input": "a", "expect": {"contains": {"text": "x"}}}"#)
+            .expect_err("a check needs texts");
+        assert!(nested.contains("a text or a list of texts"), "{nested}");
     }
 
     #[test]

@@ -721,14 +721,15 @@ impl fmt::Display for LineupErrorKind {
             Self::NotInGit { workspace } => write!(
                 f,
                 "the job can change files, so each trial needs a copy of them, and '{}' is \
-                 not in a git repository; run it in one, or give the job only tools that read",
+                 not in a git repository, which a copy is made from. A job whose tools only read \
+                 needs none",
                 workspace.display()
             ),
             Self::LeftOutByGit { workspace } => write!(
                 f,
                 "the job can change files, so each trial needs a copy of them, and git \
-                 ignores '{}' or has no file in it; add a file there that git does not ignore, or \
-                 give the job only tools that read",
+                 ignores '{}' or has no file in it, so a copy would be without it. A job whose tools \
+                 only read needs none",
                 workspace.display()
             ),
             Self::NoCopy { why } => write!(f, "the files could not be copied: {why}"),

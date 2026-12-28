@@ -631,6 +631,7 @@ fn an_outage_leaves_the_rate_of_the_judged_answers_as_it_is() {
         let mut case = case;
         for trial in case.trials.iter_mut().filter(|trial| !trial.passed) {
             trial.error = Some(TrialError::of(FailureClass::Provider, "down".to_string()));
+            trial.duration_ms = 1;
         }
         case
     };
@@ -650,6 +651,13 @@ fn an_outage_leaves_the_rate_of_the_judged_answers_as_it_is() {
     assert_eq!((all.judged_rate, all.rate_of_judged()), (None, Some(0.5)));
     let none = Summary::of(&cases[1..2]);
     assert_eq!((none.rate_of_judged(), none.interval()), (None, None));
+
+    // A refused connection comes back at once, which is not a fast answer.
+    let time = summary.time_of_judged().expect("some were judged");
+    assert!(time.p50 > 1 && summary.duration_ms.mean < time.mean);
+    assert_eq!(all.time_of_judged(), Some(all.duration_ms));
+    assert_eq!(all.judged_duration_ms, None);
+    assert_eq!(none.time_of_judged(), None);
 }
 
 /// A results file the command wrote before its results were public.
@@ -710,6 +718,7 @@ fn a_saved_run_comes_to_the_same_numbers_when_judged_again() {
         not_judged: 0,
         judged_rate: None,
         judged_cases: 0,
+        judged_duration_ms: None,
         ..summed
     };
     assert_eq!(as_then, later.summary);

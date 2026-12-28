@@ -193,6 +193,25 @@ async fn a_bar_makes_it_a_gate() {
 }
 
 #[tokio::test]
+async fn a_bar_names_the_models_it_can_say_nothing_about_too() {
+    let bad = answering("no").await;
+    let rounds = vec![Round::text("yes"), Round::refused(400, "not today")];
+    let good = MockServer::start_looping(rounds).await;
+    let dir = project(&good, &bad, 2, "");
+    let models = ["--model", "good", "--model", "bad", "--fail-under", "0.7"];
+
+    let ran = eval(dir.path(), &models).await;
+
+    assert_eq!(ran.code, Some(8), "{}", ran.stderr);
+    let missed = "'bad': the pass rate is 0.0%, under the 70.0% asked for";
+    assert!(ran.stderr.contains(missed), "{}", ran.stderr);
+    let open = "'good' is undecided: 1 of the trials failed at the provider";
+    assert!(ran.stderr.contains(open), "{}", ran.stderr);
+    // The report says what went wrong, so the log has no line of its own.
+    assert!(!ran.stderr.contains("llm::provider"), "{}", ran.stderr);
+}
+
+#[tokio::test]
 async fn a_model_without_a_result_stands_apart_and_exits_5() {
     let round = Round::text("yes").with_usage(1_200, 0);
     let good = MockServer::start_looping(vec![round]).await;

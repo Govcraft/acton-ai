@@ -1160,7 +1160,9 @@ harbor run -d terminal-bench@2.0 \
 `eval JOB --dataset FILE` runs a job once for every case in a dataset, checks
 each answer, and exits with code 8 when the pass rate misses the bar. Each
 trial is the run `run-job` would have made for that input: the same config,
-provider, tools, approvals, system prompt and answer mode.
+provider, tools, approvals, system prompt and answer mode. Nobody is asked before
+a tool call that the job allows, so the sandbox is what protects your machine from
+what a model tries.
 
 ```bash
 acton-ai eval support --dataset cases.jsonl --trials 3 --concurrency 4 --out eval/
@@ -1357,7 +1359,7 @@ with `--provider`.
 
 **What the table says.** The rows keep your order and are no ranking. The rate is
 over the answers that could be judged, in brackets is its 95% interval, and `per
-trial` is the median time. The sentences
+trial` is the median time of the trials that could be judged. The sentences
 under the table go by an exact test over the cases, corrected for the number of
 pairs. "May be chance" does not mean that two models are equally good. Two
 models need at least 6 cases before any difference can be shown, three need 7,
@@ -1393,7 +1395,8 @@ then, and when the command is stopped or killed, the earlier one stays whole.
 
 **How it ends.** Without `--fail-under` or `--baseline` the command exits with
 code 0 whatever the models passed. With one of them it exits with 8 when any
-model misses it. It exits with 5 when a model has no result: a spending cap
+model misses it. The last line names each model that missed it and each that is
+undecided. It exits with 5 when a model has no result: a spending cap
 ended it, or none of its trials could be judged. Such a model stands under the
 table with what happened, without a pass rate. Ctrl+C ends the command with 130, as it does with
 one model.
@@ -1449,7 +1452,8 @@ that could not be judged as failed. With `--fail-under` or `--baseline` the repo
 that pass rate too, in the line that says how many could not be judged. A case with no
 wrong answer that could not be judged is marked `----` and not `FAIL`. In `results.json` it is
 `summary.pass_rate`, and the other is `summary.judged_rate`, which is there only when
-the two can differ.
+the two can differ. The trial time is that of the judged trials too: `summary.duration_ms`
+is over all of them, and `summary.judged_duration_ms` is there when some were not judged.
 
 What fails the command:
 
