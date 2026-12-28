@@ -22,7 +22,7 @@ use super::{LineupEntry, LineupError, LineupErrorKind, LineupResults};
 use crate::eval::place::Kept;
 use crate::eval::running::{
     nothing_ran, EvaluationEnding, EvaluationOver, EvaluationStarted, EvaluationWaits, Listener,
-    StartEvaluation, StopEvaluation, TrialFinished, TrialPutBack, TrialStarted,
+    StartEvaluation, StopEvaluation, TrialFinished, TrialPutBack, TrialStarted, TrialUnanswered,
 };
 use crate::eval::trial::Plan;
 use crate::job::Out;
@@ -33,7 +33,7 @@ use crate::types::{EvalId, LineupId};
 /// The answer is [`LineupStarted`], at once. When it was taken, the actor
 /// named here hears [`CandidateStarted`] and [`CandidateOver`] for each
 /// candidate that begins, and between the two what an evaluation says of its
-/// trials and of its provider: [`TrialStarted`], [`TrialPutBack`],
+/// trials and of its provider: [`TrialStarted`], [`TrialUnanswered`], [`TrialPutBack`],
 /// [`TrialFinished`] and [`EvaluationWaits`], which name the evaluation.
 /// Several candidates can be out at once. After the last of them comes one
 /// [`LineupOver`], however the line-up ended.
@@ -370,6 +370,7 @@ pub(super) fn configure(actor: &mut ManagedActor<Idle, Running>, table: &Arc<Tab
         }
         actor.model.tells(put_back)
     });
+    actor.act_on::<TrialUnanswered>(|actor, ctx| actor.model.tells(ctx.message().clone()));
     actor.mutate_on::<EvaluationWaits>(|actor, ctx| {
         let told = ctx.message().clone();
         if let Some(Place::Runs { waits, .. }) = actor.model.place_of(&told.id) {

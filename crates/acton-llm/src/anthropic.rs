@@ -19,6 +19,7 @@ use crate::messages::{
     Message, MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
 };
 use crate::models::{not_listed, read_models, ListedModel, LIST_TIMEOUT};
+use crate::transport::{no_response, not_read};
 use crate::ExtraBody;
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -832,7 +833,7 @@ impl AnthropicClient {
             .json(body)
             .send()
             .await
-            .map_err(|e| self.map_reqwest_error(e))?;
+            .map_err(|e| no_response(&e, self.config.timeout))?;
         if response.status().is_success() {
             Ok(response)
         } else {
@@ -872,10 +873,11 @@ impl AnthropicClient {
         request: ClientRequest<'_>,
     ) -> Result<(MessagesResponse, thinking::Asked), LLMError> {
         let (response, asked, answer) = self.send(request, false).await?;
-        let mut response = response
-            .json::<MessagesResponse>()
-            .await
-            .map_err(|e| LLMError::parse_error(format!("failed to parse response: {}", e)))?;
+        let mut response = response.json::<MessagesResponse>().await.map_err(|e| {
+            not_read(&e, self.config.timeout, |e| {
+                LLMError::parse_error(format!("failed to parse response: {e}"))
+            })
+        })?;
         if response.stop_reason.as_deref() == Some(answer::SCHEMA_ENFORCEMENT_FAILED) {
             // No part of such a reply is to be used.
             response.content.clear();
@@ -926,7 +928,7 @@ impl AnthropicClient {
 
         // Chunk boundaries can split an SSE line (or a UTF-8 character)
         // anywhere, so reassemble complete lines before parsing.
-        let stream = crate::sse::lines(response.bytes_stream())
+        let stream = crate::sse::lines(response.bytes_stream(), self.config.timeout)
             .map(|result| result.and_then(|lines| Self::parse_sse_events(&lines.join("\n"))));
 
         // Flatten the nested stream
@@ -1059,17 +1061,6 @@ impl AnthropicClient {
             return too_many_requests(&error_body, Duration::from_secs(retry_after));
         }
         classify_error(status, &error_body, &self.config.model)
-    }
-
-    /// Maps a reqwest error to an LLMError.
-    fn map_reqwest_error(&self, error: reqwest::Error) -> LLMError {
-        if error.is_timeout() {
-            LLMError::timeout(self.config.timeout)
-        } else if error.is_connect() {
-            LLMError::connection_failed(format!("connection failed: {}", error))
-        } else {
-            LLMError::network(error.to_string())
-        }
     }
 
     /// Parses SSE events from a text chunk.

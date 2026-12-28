@@ -85,6 +85,7 @@ mod turn;
 pub(crate) use background::BackgroundTurn;
 use caller::{Answer, Line};
 use collector::run_stream_round;
+pub(crate) use collector::silence::{Unanswered, Watched};
 pub(crate) use collector::{note_what_is_written, start_stream_collector};
 use driver::TurnDriver;
 pub(crate) use images::RefusedImages;

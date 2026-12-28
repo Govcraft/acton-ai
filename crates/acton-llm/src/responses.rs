@@ -40,6 +40,7 @@ use crate::messages::StopReason;
 use crate::models::ListedModel;
 use crate::openai::OpenAIClient;
 use crate::openai_api::SettingRules;
+use crate::transport::{no_response, not_read};
 use crate::ExtraBody;
 use async_trait::async_trait;
 use failure::Failure;
@@ -53,6 +54,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// What this client calls itself on a ChatGPT plan, and what marks
 /// reasoning as the plan's.
@@ -111,6 +113,8 @@ const PLAN: &str = crate::config::CHATGPT_ORIGIN;
 #[derive(Debug, Clone)]
 pub struct ResponsesClient {
     client: Client,
+    /// How long a request may take, to the end of its answer.
+    timeout: Duration,
     base_url: String,
     model: String,
     route: Route,
@@ -194,6 +198,7 @@ impl ResponsesClient {
             .map_err(|e| LLMError::network(format!("failed to create HTTP client: {e}")))?;
         Ok(Self {
             client,
+            timeout: config.timeout,
             base_url: config.base_url.trim_end_matches('/').to_string(),
             model: config.model.clone(),
             route,
@@ -260,13 +265,10 @@ impl ResponsesClient {
                 Some(credential) => build().bearer_auth(credential.expose()),
                 None => build(),
             };
-            let response = request.send().await.map_err(|e| {
-                if e.is_connect() {
-                    LLMError::connection_failed(format!("request failed: {e}"))
-                } else {
-                    LLMError::network(format!("request failed: {e}"))
-                }
-            })?;
+            let response = request
+                .send()
+                .await
+                .map_err(|e| no_response(&e, self.timeout))?;
             if response.status().is_success() {
                 return Ok(response);
             }
@@ -447,7 +449,9 @@ impl LLMClient for ResponsesClient {
             Route::Key(route) => {
                 let response = self.ask(&request, false).await?;
                 let response: Value = response.json().await.map_err(|e| {
-                    LLMError::parse_error(format!("the response was not readable: {e}"))
+                    not_read(&e, self.timeout, |e| {
+                        LLMError::parse_error(format!("the response was not readable: {e}"))
+                    })
                 })?;
                 for event in Reply::new(&route.origin).read_whole(&response) {
                     whole.take(event?)?;
@@ -465,7 +469,7 @@ impl LLMClient for ResponsesClient {
 
         // A network chunk can end anywhere, so lines are put back together
         // before they are read.
-        let lines = crate::sse::lines(response.bytes_stream());
+        let lines = crate::sse::lines(response.bytes_stream(), self.timeout);
         let events = futures::stream::unfold(
             (
                 lines,

@@ -25,6 +25,7 @@ use super::trial::{lost, Home, Plan, RECORDS_DIR};
 use super::waiting::{self, Outage, PutBack, Tried, TryOne};
 use crate::again::bench::{schedule, Queue, Trial};
 use crate::error::ActonAIError;
+use crate::prompt::Unanswered;
 use crate::secrets::Secrets;
 use crate::types::{EvalId, TurnId};
 
@@ -142,7 +143,7 @@ pub struct TrialFinished {
 
 /// A trial that had begun did not begin after all: the provider is left alone
 /// and refused its first request. It is made later, which another
-/// [`TrialStarted`] says.
+/// [`TrialStarted`] says. It has no record, because it sent nothing.
 #[acton_message]
 #[non_exhaustive]
 pub struct TrialPutBack {
@@ -154,6 +155,29 @@ pub struct TrialPutBack {
     pub trial: usize,
     /// The run of the job, as its [`TrialStarted`] named it.
     pub run: TurnId,
+}
+
+/// A trial of an evaluation has no answer from its provider yet, a minute after
+/// a request of it went out. Nothing is wrong so far: a large model on a small
+/// machine can take longer. Said once per trial at the most, and not at all
+/// when the request is given up sooner.
+#[acton_message]
+#[non_exhaustive]
+pub struct TrialUnanswered {
+    /// The evaluation.
+    pub id: EvalId,
+    /// The ID of the trial's case in the dataset.
+    pub case: String,
+    /// Which run of the case it is.
+    pub trial: usize,
+    /// The run of the job.
+    pub run: TurnId,
+    /// How long ago the request went out. No text and no tool call has come
+    /// since. A model can be thinking, which is not told apart from silence.
+    pub after: Duration,
+    /// How long after it went out the request is given up: the provider's
+    /// `timeout_secs`.
+    pub limit: Duration,
 }
 
 /// An evaluation waits for a provider that failed several times in a row.
@@ -206,7 +230,8 @@ pub struct EvaluationOver {
     pub records: Option<PathBuf>,
     /// The trials that began and are in no result: those the end of the
     /// evaluation cut short, and those a spending cap refused. The records
-    /// they had begun are kept.
+    /// they had begun are kept. One that was [put back](TrialPutBack) sent
+    /// nothing, so it is not among them and has no record.
     pub cut_short: Vec<TrialStarted>,
 }
 
@@ -384,6 +409,15 @@ pub(super) fn configure(actor: &mut ManagedActor<Idle, Running>, plan: &Arc<Plan
         let CameHome { trial, home } = ctx.message().clone();
         came_home(actor, trial, home)
     });
+    actor.act_on::<Unanswered>(|actor, ctx| {
+        let unanswered = actor.model.unanswered(ctx.message());
+        let listener = actor.model.began.as_ref().map(|it| it.listener.clone());
+        Reply::pending(async move {
+            if let (Some(unanswered), Some(listener)) = (unanswered, listener) {
+                listener.hears(unanswered).await;
+            }
+        })
+    });
     actor.mutate_on::<TryOne>(|actor, ctx| {
         let one = waiting::wake(actor, ctx.message());
         lets_go(actor, one, Vec::new())
@@ -423,7 +457,6 @@ pub(super) fn configure(actor: &mut ManagedActor<Idle, Running>, plan: &Arc<Plan
         let ending = running.filter(|_| model.runs()).map(|(plan, began)| {
             let scored = model.queue.scores().to_vec();
             let mut cut_short = model.cut_short.clone();
-            cut_short.extend(model.back.values().map(|it| it.started.clone()));
             cut_short.extend(model.out.values().cloned());
             close(plan, began, scored, model.capped.clone(), cut_short)
         });
@@ -453,8 +486,7 @@ impl Running {
     fn let_none_wait(&mut self) {
         self.outage.is_over();
         self.queue.let_none_wait();
-        let back = std::mem::take(&mut self.back).into_values();
-        self.cut_short.extend(back.map(|it| it.started));
+        self.back.clear();
     }
 
     fn cancel(&self) {
@@ -462,6 +494,19 @@ impl Running {
         if let Some(began) = &self.began {
             began.stop.cancel();
         }
+    }
+
+    /// What to say of a trial that has no answer yet. `None` when it is over.
+    fn unanswered(&self, told: &Unanswered) -> Option<TrialUnanswered> {
+        let started = self.out.values().find(|it| it.run == told.turn)?;
+        Some(TrialUnanswered {
+            id: started.id.clone(),
+            case: started.case.clone(),
+            trial: started.trial,
+            run: started.run.clone(),
+            after: told.after,
+            limit: told.allowed,
+        })
     }
 
     /// What to say of the trials that finished after the first `before`.
@@ -645,7 +690,7 @@ fn let_out(
         actor.handle().tracker().spawn(async move {
             // A trial that panics still has to come home, or the evaluation
             // would wait for it for good.
-            let home = AssertUnwindSafe(plan.run(trial, run, &stop))
+            let home = AssertUnwindSafe(plan.run(trial, run, &me, &stop))
                 .catch_unwind()
                 .await
                 .unwrap_or_else(|_| lost(trial));

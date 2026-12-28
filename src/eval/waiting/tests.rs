@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio::time::timeout;
 
 use super::{Outage, Stage};
@@ -22,6 +22,7 @@ use crate::eval::{
     Candidate, CandidateState, DatasetFile, EvalSetup, Evaluation, EvaluationEnding,
     EvaluationOver, EvaluationSoFar, EvaluationWaits, Lineup, LineupSetup, ReadEvaluation,
     ReadLineup, StartEvaluation, StopEvaluation, TrialFinished, TrialPutBack, TrialStarted,
+    TrialUnanswered,
 };
 use crate::job::JobSetup;
 use crate::prelude::*;
@@ -137,6 +138,7 @@ async fn evaluation(
 enum Heard {
     Started(TrialStarted),
     PutBack(TrialPutBack),
+    Unanswered(TrialUnanswered),
     Waits(EvaluationWaits),
     Finished(TrialFinished),
     Over(Box<EvaluationOver>),
@@ -167,6 +169,9 @@ async fn begin(evaluation: &Evaluation) -> (mpsc::UnboundedReceiver<Heard>, Acto
         })
         .act_on_sync::<TrialPutBack>(|actor, ctx| {
             actor.model.hears(Heard::PutBack(ctx.message().clone()));
+        })
+        .act_on_sync::<TrialUnanswered>(|actor, ctx| {
+            actor.model.hears(Heard::Unanswered(ctx.message().clone()));
         })
         .act_on_sync::<EvaluationWaits>(|actor, ctx| {
             actor.model.hears(Heard::Waits(ctx.message().clone()));
@@ -200,6 +205,7 @@ async fn until_over(
         said.push(match next(hears).await {
             Heard::Started(it) => format!("{} begins", it.case),
             Heard::PutBack(it) => format!("{} is put back", it.case),
+            Heard::Unanswered(it) => format!("{} has no answer", it.case),
             Heard::Waits(it) => {
                 assert_eq!(it.provider, "main");
                 assert_eq!(it.time, COOLDOWN);
@@ -307,6 +313,7 @@ async fn it_gives_up_after_a_few_waits_and_says_what_was_never_sent() {
     );
     assert!(results.verdict.undecided);
     for case in &results.cases[5..] {
+        assert_eq!(case.trials[0].record, None);
         let error = case.trials[0].error.as_ref().expect("a reason");
         assert_eq!(error.kind, "provider");
         assert_eq!(
@@ -391,9 +398,10 @@ async fn a_stop_ends_a_wait_at_once() {
 
     assert!(said.is_empty(), "{said:?}");
     assert_eq!(over.ending, EvaluationEnding::Stopped);
-    // It had begun a record, which is still there.
-    let cut_short: Vec<_> = over.cut_short.iter().map(|it| it.case.as_str()).collect();
-    assert_eq!(cut_short, ["c"]);
+    // One was put back. It sent nothing, so nothing is left of it.
+    assert!(over.cut_short.is_empty(), "{:?}", over.cut_short);
+    let records = std::fs::read_dir(over.records.expect("a folder")).expect("it reads");
+    assert_eq!(records.count(), 2);
     end(evaluation).await;
 }
 
@@ -501,6 +509,92 @@ fn a_trial_that_comes_back_late_begins_no_wait_of_its_own() {
     assert!(!tries.begins_with(trial(1)));
     assert!(tries.begins_with(trial(0)));
     assert!(Outage::default().begins_with(trial(1)));
+}
+
+/// A model that takes each request and answers when it is told to.
+#[derive(Debug, Default)]
+struct WhenTold {
+    told: Notify,
+}
+
+#[async_trait]
+impl LLMClient for WhenTold {
+    async fn send_request(&self, _: ClientRequest<'_>) -> Result<LLMClientResponse, LLMError> {
+        self.told.notified().await;
+        Ok(LLMClientResponse::new("yes", StopReason::EndTurn))
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "when-told"
+    }
+}
+
+/// What is said of one case whose request may take `allowed` seconds, when
+/// each trial is answered after many minutes by the test's clock.
+async fn said_of_a_silent_provider(allowed: u64) -> Vec<Heard> {
+    let home = tempfile::tempdir().expect("a folder");
+    let clock = ManualClock::new();
+    let model = Arc::new(WhenTold::default());
+    let toml = provider("main").replace("model =", &format!("timeout_secs = {allowed}\nmodel ="));
+    let config = crate::config::from_str(&(toml + JOB)).expect("the configuration reads");
+    let (client, by) = (Arc::clone(&model), clock.clone());
+    let job = JobSetup::new(config, "ask", home.path()).building(move |builder| {
+        let main = ProviderConfig::custom("m").with_timeout(Duration::from_secs(allowed));
+        let client = Arc::clone(&client) as Arc<dyn LLMClient>;
+        builder
+            .wait_clock(&by)
+            .provider_client("main", main, client)
+    });
+    let setup = EvalSetup::new(dataset(home.path(), "ab"));
+    let evaluation = Evaluation::prepare(job, setup).await.expect("it is ready");
+    let (mut hears, _host) = begin(&evaluation).await;
+    let mut heard = Vec::new();
+    let mut minutes = 0;
+    loop {
+        // The clock moves while the request is out, whenever that is.
+        match timeout(Duration::from_millis(5), hears.recv()).await {
+            Ok(Some(Heard::Over(_))) => break,
+            Ok(it) => heard.push(it.expect("it is there")),
+            Err(_) => {
+                clock.advance(Duration::from_secs(60));
+                minutes += 1;
+                if minutes % 20 == 0 {
+                    model.told.notify_one();
+                }
+            }
+        }
+    }
+    end(evaluation).await;
+    heard
+}
+
+#[tokio::test]
+async fn a_trial_without_an_answer_is_named_once_after_a_minute() {
+    let heard = said_of_a_silent_provider(300).await;
+
+    let unanswered = heard.iter().filter_map(|it| match it {
+        Heard::Unanswered(it) => Some((it.case.as_str(), it.trial, it.after, it.limit)),
+        _ => None,
+    });
+    let (minute, limit) = (Duration::from_secs(60), Duration::from_secs(300));
+    assert_eq!(
+        unanswered.collect::<Vec<_>>(),
+        [("a", 1, minute, limit), ("b", 1, minute, limit)]
+    );
+    let run = |it: &Heard| match it {
+        Heard::Started(it) => Some(it.run.clone()),
+        Heard::Unanswered(it) => Some(it.run.clone()),
+        _ => None,
+    };
+    assert_eq!(run(&heard[0]), run(&heard[1]), "{heard:?}");
+}
+
+#[tokio::test]
+async fn a_request_that_is_given_up_within_the_minute_is_not_named() {
+    let heard = said_of_a_silent_provider(60).await;
+
+    let is_named = |it: &Heard| matches!(it, Heard::Unanswered(_));
+    assert!(!heard.iter().any(is_named), "{heard:?}");
 }
 
 /// Makes `home` a repository with one file that is committed.

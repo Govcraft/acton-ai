@@ -11,10 +11,10 @@ use acton_reactive::prelude::runtime::sync::CancellationToken;
 use acton_reactive::prelude::*;
 use tokio::sync::mpsc;
 
-use super::progress::{end_the_line, line, of_a_cap, seconds, waits};
+use super::progress::{end_the_line, line, of_a_cap, seconds, unanswered, waits};
 use super::report::{
     between, counted, first_reason_in, for_the_bar, not_judged_of, not_sent, of_the_bar,
-    over_cases, passed, plainly, the_one_reason, NOTHING_COMPARED,
+    over_cases, passed, plainly, WhyNotJudged, NOTHING_COMPARED,
 };
 use super::{
     has_a_bar, in_copies, in_words, not_copied, not_prepared, or_not_written, say_copies_left,
@@ -28,12 +28,12 @@ use crate::cli::error::CliError;
 use crate::cli::output::{fitted, room_on, OutputMode, OutputWriter};
 use crate::cli::stopping;
 use crate::error::ActonAIError;
-use crate::eval::TrialOutcome::{NotJudged, Wrong};
+use crate::eval::TrialOutcome::Wrong;
 use crate::eval::{
     percent, Candidate, CandidateOver, CandidateStarted, CaseResult, EvalSetup, EvaluationWaits,
     Lineup, LineupError, LineupErrorKind, LineupNotice, LineupOver, LineupResults, LineupSetup,
-    LineupStarted, NotFinished, Pair, StartLineup, StopLineup, TrialFinished, TrialResult, Verdict,
-    WhyInTurn, WhyNotFinished,
+    LineupStarted, NotFinished, Pair, StartLineup, StopLineup, TrialFinished, TrialUnanswered,
+    Verdict, WhyInTurn, WhyNotFinished,
 };
 use crate::types::EvalId;
 
@@ -228,11 +228,24 @@ async fn until_over(
             actor.model.say(&format!("{name} {}", line(finished)));
         }
     });
+    progress.act_on_sync::<TrialUnanswered>(|actor, ctx| {
+        let told = ctx.message();
+        let mut names = actor.model.names.iter();
+        if let Some((_, name)) = names.find(|(id, _)| *id == told.id) {
+            actor.model.say(&format!("{name} {}", unanswered(told)));
+        }
+    });
     progress.act_on_sync::<EvaluationWaits>(|actor, ctx| {
         let told = ctx.message();
         let mut names = actor.model.names.iter();
         if let Some((_, name)) = names.find(|(id, _)| *id == told.id) {
-            actor.model.say(&format!("{name}: {}", waits(told)));
+            // A model is often called what its provider is.
+            let named = if *name == told.provider {
+                String::new()
+            } else {
+                format!("{name}: ")
+            };
+            actor.model.say(&format!("{named}{}", waits(told)));
         }
     });
     progress.act_on_sync::<BudgetEvent>(|actor, ctx| {
@@ -750,16 +763,15 @@ fn failed_cases(text: &mut String, over: &LineupOver, ran: &[CandidateOver]) {
         if !open.is_empty() {
             let count = counted(open.len(), "case");
             let _ = write!(text, "\n{count} of '{}' could not be judged:", ran.name);
-            let trials = open.iter().flat_map(|case| not_judged_in(case));
-            let the_one = the_one_reason(trials, provider);
-            if let Some(why) = &the_one {
+            let why = WhyNotJudged::of(open.iter().copied(), provider);
+            if let Some(why) = why.the_one() {
                 let _ = write!(text, " {why}");
             }
             text.push('\n');
+            text.push_str(&why.repeated());
             list_cases(text, &open, file.as_deref(), |case| {
                 let mark = not_judged_of(case);
-                let each = || first_reason_in(not_judged_in(case), provider);
-                match each().filter(|_| the_one.is_none()) {
+                match why.of_its_own(case, provider) {
                     Some(reason) => format!("{mark}  {reason}"),
                     None => mark,
                 }
@@ -771,12 +783,6 @@ fn failed_cases(text: &mut String, over: &LineupOver, ran: &[CandidateOver]) {
 /// Whether a trial of `case` had a wrong answer.
 fn came_out_wrong(case: &CaseResult) -> bool {
     case.trials.iter().any(|trial| trial.outcome() == Wrong)
-}
-
-/// The trials of `case` that could not be judged.
-fn not_judged_in(case: &CaseResult) -> impl Iterator<Item = &TrialResult> {
-    let trials = case.trials.iter();
-    trials.filter(|trial| trial.outcome() == NotJudged)
 }
 
 /// Lists the first of `cases`, each with what `says` has of it, and says

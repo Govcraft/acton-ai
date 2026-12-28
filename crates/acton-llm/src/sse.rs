@@ -10,8 +10,10 @@
 //! chunk (or the end of the stream).
 
 use crate::error::LLMError;
+use crate::transport::not_read;
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt};
+use std::time::Duration;
 
 /// Reassembles complete lines from arbitrarily split byte chunks.
 #[derive(Debug, Default)]
@@ -61,16 +63,19 @@ impl LineAssembler {
 /// empty, when the chunk ended mid-line); the final batch carries any
 /// unterminated remainder. Transport errors surface as
 /// [`LLMError::stream_error`] items and leave the stream running, matching
-/// how both clients treated them before.
-pub(crate) fn lines<S, B, E>(bytes: S) -> BoxStream<'static, Result<Vec<String>, LLMError>>
+/// how both clients treated them before. One that comes from the end of the
+/// time `allowed` for the whole request is an [`LLMError::timeout`].
+pub(crate) fn lines<S, B>(
+    bytes: S,
+    allowed: Duration,
+) -> BoxStream<'static, Result<Vec<String>, LLMError>>
 where
-    S: Stream<Item = Result<B, E>> + Send + Unpin + 'static,
+    S: Stream<Item = reqwest::Result<B>> + Send + Unpin + 'static,
     B: AsRef<[u8]>,
-    E: std::fmt::Display,
 {
     futures::stream::unfold(
         (bytes, LineAssembler::default(), false),
-        |(mut bytes, mut assembler, done)| async move {
+        move |(mut bytes, mut assembler, done)| async move {
             if done {
                 return None;
             }
@@ -80,7 +85,9 @@ where
                     Some((Ok(batch), (bytes, assembler, false)))
                 }
                 Some(Err(e)) => Some((
-                    Err(LLMError::stream_error(format!("stream read error: {}", e))),
+                    Err(not_read(&e, allowed, |e| {
+                        LLMError::stream_error(format!("stream read error: {e}"))
+                    })),
                     (bytes, assembler, false),
                 )),
                 None => {
@@ -142,12 +149,14 @@ mod tests {
 
     #[tokio::test]
     async fn the_line_stream_reassembles_and_flushes_the_tail() {
-        let chunks: Vec<Result<&[u8], std::convert::Infallible>> = vec![
+        let chunks: Vec<reqwest::Result<&[u8]>> = vec![
             Ok(b"data: {\"a\":".as_slice()),
             Ok(b" 1}\ndata: [DO".as_slice()),
             Ok(b"NE]".as_slice()),
         ];
-        let collected: Vec<_> = lines(futures::stream::iter(chunks)).collect().await;
+        let collected: Vec<_> = lines(futures::stream::iter(chunks), Duration::MAX)
+            .collect()
+            .await;
         let flat: Vec<String> = collected
             .into_iter()
             .flat_map(|batch| batch.expect("no transport errors"))

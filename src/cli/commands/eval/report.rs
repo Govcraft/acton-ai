@@ -37,12 +37,8 @@ pub(super) fn render(results: &EvalResults, results_file: Option<&str>, has_a_ba
         .max()
         .unwrap_or(0)
         .min(40);
-    let not_judged = || {
-        let trials = results.cases.iter().flat_map(|case| &case.trials);
-        trials.filter(|trial| trial.outcome() == NotJudged)
-    };
-    // Said once, under the cases, when it is the same for all.
-    let why_not_judged = the_one_reason(not_judged(), provider);
+    // Said once, under the cases, when several of them have the same.
+    let why = WhyNotJudged::of(results.cases.iter(), provider);
     for case in &results.cases {
         let came_out = |outcome| case.trials.iter().filter(move |it| it.outcome() == outcome);
         let wrong = came_out(Wrong).next().is_some();
@@ -55,9 +51,12 @@ pub(super) fn render(results: &EvalResults, results_file: Option<&str>, has_a_ba
         };
         let _ = write!(text, "  {mark}  {:<width$}  {count}", case.id);
         // What was wrong comes before what says nothing of the answers.
-        let reasons = came_out(Wrong).chain(came_out(NotJudged));
-        let reason = first_reason_in(reasons, provider);
-        if let Some(reason) = reason.filter(|_| wrong || why_not_judged.is_none()) {
+        let reason = if wrong {
+            first_reason_in(came_out(Wrong).chain(came_out(NotJudged)), provider)
+        } else {
+            why.of_its_own(case, provider)
+        };
+        if let Some(reason) = reason {
             let _ = write!(text, "  {reason}");
         }
         text.push('\n');
@@ -96,13 +95,14 @@ pub(super) fn render(results: &EvalResults, results_file: Option<&str>, has_a_ba
             counted(answers.not_judged, "trial"),
             not_sent(summary)
         );
-        if let Some(why) = &why_not_judged {
+        if let Some(why) = why.the_one() {
             let _ = write!(text, ": {why}");
         }
         if has_a_bar && !results.interrupted {
             let _ = write!(text, ". {}", for_the_bar(summary));
         }
         text.push('\n');
+        text.push_str(&why.repeated());
     }
     // What is left of the errors ended without an answer to judge.
     let not_finished = summary.errors.saturating_sub(answers.not_judged);
@@ -259,7 +259,10 @@ pub(super) fn first_reason_in<'a>(
     trials: impl Iterator<Item = &'a TrialResult>,
     provider: &str,
 ) -> Option<String> {
-    let mut reasons = trials.flat_map(|trial| reasons_of(trial, provider));
+    first_of(trials.flat_map(|trial| reasons_of(trial, provider)))
+}
+
+fn first_of(mut reasons: impl Iterator<Item = String>) -> Option<String> {
     let first = reasons.next()?;
     let more = reasons.count();
     let mut shown = cut(&first);
@@ -269,14 +272,79 @@ pub(super) fn first_reason_in<'a>(
     Some(shown)
 }
 
-/// The reason that all of `trials` have, when there is only one.
-pub(super) fn the_one_reason<'a>(
-    trials: impl Iterator<Item = &'a TrialResult>,
-    provider: &str,
-) -> Option<String> {
-    let mut reasons = trials.flat_map(|trial| reasons_of(trial, provider));
-    let first = reasons.next()?;
-    reasons.all(|reason| reason == first).then_some(first)
+/// Why trials of some cases could not be judged. An outage gives many of them
+/// the same few reasons, and those are said once for all.
+pub(super) struct WhyNotJudged(Vec<Reason>);
+
+struct Reason {
+    said: String,
+    /// How many trials have it.
+    trials: usize,
+    /// How many cases have such a trial.
+    cases: usize,
+}
+
+impl WhyNotJudged {
+    /// The reasons in `cases`, of a model of `provider`.
+    pub(super) fn of<'a>(cases: impl Iterator<Item = &'a CaseResult>, provider: &str) -> Self {
+        let mut reasons: Vec<Reason> = Vec::new();
+        for case in cases {
+            let mut here: Vec<String> = Vec::new();
+            for said in not_judged_in(case).flat_map(|trial| reasons_of(trial, provider)) {
+                let place = reasons.iter().position(|it| it.said == said);
+                let place = place.unwrap_or_else(|| {
+                    reasons.push(Reason {
+                        said: said.clone(),
+                        trials: 0,
+                        cases: 0,
+                    });
+                    reasons.len() - 1
+                });
+                reasons[place].trials += 1;
+                if !here.contains(&said) {
+                    reasons[place].cases += 1;
+                    here.push(said);
+                }
+            }
+        }
+        Self(reasons)
+    }
+
+    /// The reason that all have, when there is only one.
+    pub(super) fn the_one(&self) -> Option<&str> {
+        match self.0.as_slice() {
+            [only] => Some(&only.said),
+            _ => None,
+        }
+    }
+
+    /// The reasons that more than one case has, when there are others too: a
+    /// line for each, with the number of trials.
+    pub(super) fn repeated(&self) -> String {
+        let mut text = String::new();
+        if self.the_one().is_none() {
+            for Reason { said, trials, .. } in self.0.iter().filter(|it| it.cases > 1) {
+                let _ = writeln!(text, "  {}: {said}", counted(*trials, "trial"));
+            }
+        }
+        text
+    }
+
+    /// The first reason that only `case` has, unless it is
+    /// [the one](Self::the_one).
+    pub(super) fn of_its_own(&self, case: &CaseResult, provider: &str) -> Option<String> {
+        if self.the_one().is_some() {
+            return None;
+        }
+        let reasons = not_judged_in(case).flat_map(|trial| reasons_of(trial, provider));
+        first_of(reasons.filter(|said| self.0.iter().any(|it| it.said == *said && it.cases == 1)))
+    }
+}
+
+/// The trials of `case` that could not be judged.
+fn not_judged_in(case: &CaseResult) -> impl Iterator<Item = &TrialResult> {
+    let trials = case.trials.iter();
+    trials.filter(|trial| trial.outcome() == NotJudged)
 }
 
 fn reasons_of(trial: &TrialResult, provider: &str) -> Vec<String> {
@@ -752,6 +820,36 @@ mod tests {
         let text = render(&results, None, true);
 
         assert!(text.contains(", cost $0.000012, "), "{text}");
+    }
+
+    #[test]
+    fn equal_reasons_are_said_once_with_their_number() {
+        let mut results = results();
+        let error = |why: &str| {
+            let error = json!({ "kind": "provider", "message": why });
+            Some(serde_json::from_value(error).expect("an error"))
+        };
+        let trials = results.cases.iter_mut().flat_map(|case| &mut case.trials);
+        let mut trials: Vec<TrialResult> = trials.map(|trial| trial.clone()).collect();
+        trials.extend(trials.clone());
+        let whys = ["down", "down", "not sent", "down", "not sent", "odd"];
+        for (trial, why) in trials.iter_mut().zip(whys) {
+            (trial.error, trial.passed, trial.answer) = (error(why), false, None);
+            trial.failures.clear();
+        }
+        // The last has a reason that no other case has.
+        let odd = trials[5].clone();
+        results.cases[0].trials = trials[..3].to_vec();
+        results.cases[0].passed = 0;
+        results.cases[1].trials = vec![trials[3].clone(), trials[4].clone(), odd];
+        results.summary.not_judged = 6;
+
+        let text = render(&results, None, false);
+
+        let cases = "\n  ----  refund  not judged\n  ----  cancel  not judged  odd\n\n";
+        assert!(text.contains(cases), "{text}");
+        let why = "\n6 trials could not be judged\n  3 trials: down\n  2 trials: not sent\n";
+        assert!(text.contains(why), "{text}");
     }
 
     #[test]

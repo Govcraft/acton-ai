@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use acton_reactive::prelude::runtime::sync::CancellationToken;
+use acton_reactive::prelude::ActorHandle;
 use futures::FutureExt as _;
 use tokio::time::timeout;
 
@@ -28,6 +29,7 @@ use crate::config::scrub::scrub_extra_body;
 use crate::error::{ActonAIError, FailureClass};
 use crate::job::{Job, JobAnswer, JobEnding, JobInput};
 use crate::llm::SamplingParams;
+use crate::prompt::Watched;
 use crate::record::RunRecord;
 use crate::secrets::Secrets;
 use crate::stream::CollectedResponse;
@@ -39,6 +41,9 @@ pub(super) const RECORDS_DIR: &str = "records";
 /// How long after a grader's failure the word that ends the evaluation may
 /// still be on its way. Both can come from one stop.
 const LONGEST_NEWS: Duration = Duration::from_millis(50);
+
+/// How long a request has no answer before the evaluation says so.
+const LONG_SILENCE: Duration = Duration::from_secs(60);
 
 /// How long the job of one trial has to stop once that trial is over.
 const LONGEST_GOODBYE: Duration = Duration::from_secs(5);
@@ -68,11 +73,12 @@ pub(super) struct Plan {
     pub(super) keys_at_start: Secrets,
 }
 
-/// What runs a trial and what judges it.
+/// What runs a trial, what judges it and who hears of it.
 #[derive(Clone, Copy)]
 struct By<'a> {
     job: &'a Job,
     grader: Option<&'a Grader>,
+    evaluation: &'a ActorHandle,
 }
 
 // Not derived: the cases may hold what a person said.
@@ -186,13 +192,25 @@ impl Plan {
 
     /// Makes one trial under the turn ID `run`, and takes the keys out of
     /// what it came to.
-    pub(super) async fn run(&self, trial: Trial, run: TurnId, stop: &CancellationToken) -> Home {
+    ///
+    /// `evaluation` is told when a request of it has no answer for long.
+    pub(super) async fn run(
+        &self,
+        trial: Trial,
+        run: TurnId,
+        evaluation: &ActorHandle,
+        stop: &CancellationToken,
+    ) -> Home {
         let mut home = match &self.snapshot {
-            Some(snapshot) => self.score_in_a_copy(snapshot, trial, run, stop).await,
+            Some(snapshot) => {
+                self.score_in_a_copy(snapshot, trial, run, evaluation, stop)
+                    .await
+            }
             None => {
                 let by = By {
                     job: &self.job,
                     grader: self.grader.as_ref(),
+                    evaluation,
                 };
                 self.score(by, trial, run, stop).await
             }
@@ -209,6 +227,7 @@ impl Plan {
         snapshot: &Snapshot,
         trial: Trial,
         run: TurnId,
+        evaluation: &ActorHandle,
         stop: &CancellationToken,
     ) -> Home {
         let copy = match snapshot.for_a_trial().await {
@@ -218,7 +237,7 @@ impl Plan {
                 return errored(trial, FailureClass::Configuration, why, 0);
             }
         };
-        let home = self.score_there(&copy, trial, run, stop).await;
+        let home = self.score_there(&copy, trial, run, evaluation, stop).await;
         // What is left of it goes with the snapshot, and is named then if it
         // can't.
         let _left = copy.remove().await;
@@ -231,6 +250,7 @@ impl Plan {
         copy: &FilesCopy,
         trial: Trial,
         run: TurnId,
+        evaluation: &ActorHandle,
         stop: &CancellationToken,
     ) -> Home {
         if stop.is_cancelled() {
@@ -248,6 +268,7 @@ impl Plan {
         let by = By {
             job: &job,
             grader: grader.as_ref(),
+            evaluation,
         };
         let scoring = self.score(by, trial, run, stop);
         // One that panics leaves a job to stop and a copy to remove too.
@@ -262,13 +283,18 @@ impl Plan {
         let started = Instant::now();
         let record_file = self.record_file(trial);
 
+        let collector = &by.job.engine().inner.stream_collector;
+        let to = by.evaluation.clone();
+        let watched = Watched::begins(collector, run.clone(), to, LONG_SILENCE).await;
         let mut input = input_of(case).trial(&case.id, trial.number).named(run);
         if let Some(file) = &record_file {
             // Written as the trial goes, as a `run-job` record is: an
             // evaluation that is stopped leaves the trials it was in.
             input = input.record_to(file);
         }
-        let ran = match by.job.run_until(input, stop).await {
+        let ran = by.job.run_until(input, stop).await;
+        drop(watched);
+        let ran = match ran {
             Ok(ran) => ran,
             Err(_) if stop.is_cancelled() => return Home::Stopped,
             Err(error) => {

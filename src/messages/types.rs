@@ -12,6 +12,7 @@ pub use acton_llm::{
 };
 use acton_reactive::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 // =============================================================================
 // Agent Lifecycle Messages
@@ -447,6 +448,17 @@ pub(crate) struct RequestSent {
     pub(crate) correlation_id: CorrelationId,
     /// The model it is sent to.
     pub(crate) model: String,
+    /// How long the provider has for the whole answer.
+    pub(crate) allowed: Duration,
+}
+
+/// A request that was sent is over and goes out again later, under the same
+/// correlation ID: the provider's rate limit was reached. Nobody is asked
+/// until the next [`RequestSent`].
+#[acton_message]
+pub(crate) struct RequestHeld {
+    /// Correlation ID of the request.
+    pub(crate) correlation_id: CorrelationId,
 }
 
 /// Indicates the start of a streaming LLM response.

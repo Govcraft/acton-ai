@@ -16,8 +16,8 @@ use crate::llm::pacer::{
 };
 use crate::messages::{
     CancelRequest, LLMRequest, LLMResponse, LLMStreamEnd, LLMStreamStart, LLMStreamToken,
-    LLMStreamToolCall, RequestSent, RoundOutcome, RoundSettled, StopReason, SystemEvent, Usage,
-    UsageReport,
+    LLMStreamToolCall, RequestHeld, RequestSent, RoundOutcome, RoundSettled, StopReason,
+    SystemEvent, Usage, UsageReport,
 };
 use crate::prompt::RequestRefused;
 use crate::remedy::{ModelUnfit, Remedy};
@@ -1724,12 +1724,10 @@ fn dispatch_request(
         .as_ref()
         .is_none_or(|config| config.streaming);
 
-    let deadline = actor
-        .model
-        .client_supplied
-        .then(|| actor.model.config.as_ref().map(|config| config.timeout))
-        .flatten()
-        .map(|allowed| (tokio::time::Instant::now() + allowed, allowed));
+    let allowed = actor.model.config.as_ref();
+    let allowed = allowed.map_or(Duration::MAX, |config| config.timeout);
+    let deadline = (actor.model.client_supplied && allowed < Duration::MAX)
+        .then(|| (tokio::time::Instant::now() + allowed, allowed));
 
     let dispatch = actor.model.next_dispatch;
     actor.model.next_dispatch += 1;
@@ -1767,6 +1765,7 @@ fn dispatch_request(
             .is_none_or(|config| config.openai_api() != Some(acton_llm::OpenAiApi::Responses)),
         attempts,
         pending_event,
+        allowed,
         deadline,
     };
 
@@ -1783,6 +1782,7 @@ fn dispatch_request(
             .broadcast(RequestSent {
                 correlation_id: request.correlation_id.clone(),
                 model: ctx.model.clone(),
+                allowed: ctx.allowed,
             })
             .await;
 
@@ -1878,6 +1878,11 @@ fn merge_sampling(
 /// Records the failure, and when the provider reported a rate limit, tells the
 /// limiter about it and asks for the request to be retried so it is not lost.
 async fn report_failure(ctx: &DispatchContext, request: &LLMRequest, error: &LLMError) {
+    // Before the provider can send it again.
+    if error.retry_after().is_some() {
+        let correlation_id = request.correlation_id.clone();
+        ctx.broker.broadcast(RequestHeld { correlation_id }).await;
+    }
     // A plan that has run out and a sign-in that has ended are answers the
     // service gave correctly about one person's account. They are no
     // evidence that the provider is failing, so its health hears nothing.
@@ -2054,6 +2059,8 @@ struct DispatchContext {
     /// An event to publish before the request goes out, if this dispatch is
     /// itself news — currently only model degradation.
     pending_event: Option<FailoverEvent>,
+    /// How long this request may take, to the end of its answer.
+    allowed: Duration,
     /// When this request must be finished by, and the allowance that was
     /// counted from. Set only for a client the application supplied.
     deadline: Option<(tokio::time::Instant, Duration)>,
@@ -2360,6 +2367,15 @@ fn refused_over_images(said: &str) -> Option<RequestRefused> {
     } else {
         None
     }
+}
+
+/// What the caller is told when the time for a request ran out in the middle
+/// of its answer.
+fn not_finished_within(allowed: Duration) -> String {
+    format!(
+        "the provider did not finish its answer within {} seconds",
+        allowed.as_secs().max(1)
+    )
 }
 
 /// What the caller of a turn is told about a failed request.
@@ -2969,7 +2985,15 @@ async fn process_streaming_request(
                         transient_error = (e.is_transient()
                             || crate::llm::describes_model_tool_fault(&reason))
                         .then_some(reason);
-                        told = ctx.failure_reason(&e);
+                        let has_begun = !accumulated_text.is_empty()
+                            || !tool_calls.is_empty()
+                            || reasoning_bytes > 0;
+                        told = match e.kind {
+                            acton_llm::LLMErrorKind::Timeout { duration } if has_begun => {
+                                Some(not_finished_within(duration))
+                            }
+                            _ => ctx.failure_reason(&e),
+                        };
                         remedy = ctx.remedy(&e);
                         sign_in_required = needs_sign_in(&e);
                         user_after_tools_refused = wants_roles_in_turn(&e);

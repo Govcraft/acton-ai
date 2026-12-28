@@ -90,11 +90,22 @@ pub enum Missed {
         /// The largest fall that passes.
         allowed: f64,
     },
+    /// Every trial has to pass, and these did not or could not be judged.
+    NotAll {
+        /// How many failed.
+        failed: usize,
+        /// How many could not be judged.
+        not_judged: usize,
+        /// How many trials there were.
+        trials: usize,
+    },
     /// These trials say nothing about the answers, and had they passed the
     /// bar would have been met.
     NotTheAnswers {
-        /// How many failed at the provider.
+        /// How many failed at the provider, those that were not sent aside.
         provider: usize,
+        /// How many were [never sent](super::TrialResult::not_sent).
+        not_sent: usize,
         /// How many the grader could not judge.
         grader: usize,
     },
@@ -145,15 +156,35 @@ impl fmt::Display for Missed {
                 percent(*to),
                 points(*allowed)
             ),
-            Self::NotTheAnswers { provider, grader } => {
+            Self::NotAll {
+                failed,
+                not_judged,
+                trials,
+            } => {
+                if *failed > 0 {
+                    write!(f, "{failed} of {trials} trials failed, {not_judged}")?;
+                } else {
+                    write!(f, "{not_judged} of {trials} trials")?;
+                }
+                f.write_str(" could not be judged, and every trial has to pass")
+            }
+            Self::NotTheAnswers {
+                provider,
+                not_sent,
+                grader,
+            } => {
                 if *provider > 0 {
-                    write!(f, "{provider} of the trials failed at the provider, and ")?;
+                    write!(f, "{provider} of the trials failed at the provider, ")?;
+                }
+                if *not_sent > 0 {
+                    let were = if *not_sent == 1 { "was" } else { "were" };
+                    write!(f, "{not_sent} of the trials {were} not sent, ")?;
                 }
                 if *grader > 0 {
-                    write!(f, "the grader could not judge {grader} of the trials, and ")?;
+                    write!(f, "the grader could not judge {grader} of the trials, ")?;
                 }
                 f.write_str(
-                    "had they passed the bar would have been met, so this run does not show \
+                    "and had they passed the bar would have been met, so this run does not show \
                      worse answers",
                 )
             }
@@ -329,11 +360,13 @@ fn ended_by(case: &CaseResult, kind: &str) -> usize {
 ///
 /// A bar that only these trials put out of reach was not missed by the job.
 fn at_best(cases: &[CaseResult]) -> Option<(Vec<CaseResult>, Missed)> {
-    let total = |kind| cases.iter().map(|case| ended_by(case, kind)).sum();
+    let total = |kind| -> usize { cases.iter().map(|case| ended_by(case, kind)).sum() };
     let (provider, grader) = (total(PROVIDER), total(GRADER));
     if provider + grader == 0 {
         return None;
     }
+    let trials = cases.iter().flat_map(|case| &case.trials);
+    let not_sent = trials.filter(|trial| trial.not_sent).count();
     let best = cases
         .iter()
         .map(|case| {
@@ -345,7 +378,12 @@ fn at_best(cases: &[CaseResult]) -> Option<(Vec<CaseResult>, Missed)> {
             }
         })
         .collect();
-    Some((best, Missed::NotTheAnswers { provider, grader }))
+    let why = Missed::NotTheAnswers {
+        provider: provider.saturating_sub(not_sent),
+        not_sent,
+        grader,
+    };
+    Some((best, why))
 }
 
 impl Verdict {
@@ -354,9 +392,20 @@ impl Verdict {
         let mut reasons = Vec::new();
         if let Some(floor) = bar.fail_under {
             if summary.pass_rate < floor - TOLERANCE {
-                reasons.push(Missed::UnderFloor {
-                    rate: summary.pass_rate,
-                    floor,
+                reasons.push(if floor >= 1.0 && summary.not_judged > 0 {
+                    // The rate that counts them as failed would stand beside
+                    // the one of the judged answers and explain nothing.
+                    let (trials, not_judged) = (summary.trials, summary.not_judged);
+                    Missed::NotAll {
+                        failed: trials.saturating_sub(summary.passed + not_judged),
+                        not_judged,
+                        trials,
+                    }
+                } else {
+                    Missed::UnderFloor {
+                        rate: summary.pass_rate,
+                        floor,
+                    }
                 });
             }
         }

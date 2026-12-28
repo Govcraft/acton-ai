@@ -93,6 +93,7 @@ pub use results::{
 pub use running::{
     EvaluationEnding, EvaluationOver, EvaluationSoFar, EvaluationStarted, EvaluationWaits,
     ReadEvaluation, StartEvaluation, StopEvaluation, TrialFinished, TrialPutBack, TrialStarted,
+    TrialUnanswered,
 };
 pub use setup::{EvalNotice, EvalSetup, EvaluationError, EvaluationErrorKind};
 pub(crate) use verdict::percent;

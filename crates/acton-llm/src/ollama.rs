@@ -40,6 +40,7 @@ use crate::error::{BrokenCall, LLMError};
 use crate::limits::{self, ModelLimits};
 use crate::messages::{Message, MessageRole, StopReason, ToolCall, ToolChoice, Usage};
 use crate::models::{not_listed, read_models, ListedModel, LIST_TIMEOUT};
+use crate::transport::{no_response, not_read};
 use crate::ExtraBody;
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -85,6 +86,8 @@ const IMAGE_ONLY_TOOL_RESULT: &str = "The tool returned an image. It follows in 
 #[derive(Debug, Clone)]
 pub struct OllamaClient {
     client: Client,
+    /// How long a request may take, to the end of its answer.
+    timeout: Duration,
     /// The server's address, with no path.
     root: String,
     api_key: Option<String>,
@@ -299,6 +302,7 @@ impl OllamaClient {
         };
         Ok(Self {
             client,
+            timeout: config.timeout,
             root,
             api_key: (!config.api_key.is_empty()).then(|| config.api_key.clone()),
             model: config.model.clone(),
@@ -876,13 +880,7 @@ impl OllamaClient {
             .authorized(self.client.post(self.endpoint("/api/chat")).json(&body))
             .send()
             .await
-            .map_err(|e| {
-                if e.is_connect() {
-                    LLMError::connection_failed(format!("request failed: {e}"))
-                } else {
-                    LLMError::network(format!("request failed: {e}"))
-                }
-            })?;
+            .map_err(|e| no_response(&e, self.timeout))?;
         if response.status().is_success() {
             return Ok(response);
         }
@@ -961,10 +959,11 @@ impl LLMClient for OllamaClient {
         request: ClientRequest<'_>,
     ) -> Result<LLMClientResponse, LLMError> {
         let response = self.dispatch(request, false).await?;
-        let body = response
-            .text()
-            .await
-            .map_err(|e| LLMError::network(format!("failed to read the reply: {e}")))?;
+        let body = response.text().await.map_err(|e| {
+            not_read(&e, self.timeout, |e| {
+                LLMError::network(format!("failed to read the reply: {e}"))
+            })
+        })?;
         let mut chunk = parse_chunk(&body)?;
         let message = chunk.message.take().unwrap_or_default();
         let tool_calls = message
@@ -1006,7 +1005,7 @@ impl LLMClient for OllamaClient {
 
         let events = futures::stream::unfold(
             StreamState {
-                lines: crate::sse::lines(response.bytes_stream()),
+                lines: crate::sse::lines(response.bytes_stream(), self.timeout),
                 pending: VecDeque::new(),
                 broken: None,
                 called_a_tool: false,
