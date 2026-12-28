@@ -131,7 +131,7 @@ The runs of a job share a folder, so one goes at a time. `at_once(4)` lets four 
 
 ## Beside an engine you have already
 
-A `Job` has a runtime of its own. `Job::start_beside(setup, &ai)` has it count on the books of your `ActonAI` and under its spending cap, and use its ChatGPT sign-in. It starts no run once that engine drains. If the engine keeps an audit trail, the job keeps its own in a file beside it, because a trail has one writer. Shut the job down before the engine.
+A `Job` has a runtime of its own. `Job::start_beside(setup, &ai)` has it count on the books of your `ActonAI` and under its spending cap, and use its ChatGPT sign-in. A provider that both have, with the same name, address and `requests_per_minute`, has one limit for both. It starts no run once that engine drains. If the engine keeps an audit trail, the job keeps its own in a file beside it, because a trail has one writer. Shut the job down before the engine.
 
 ## A job inside a job's tool
 

@@ -1277,6 +1277,8 @@ from the same files and yours stay as they are:
 - Each trial starts the job's MCP servers anew. An MCP server, and a command in a
   folder outside the project, can still change things that a later trial finds:
   the command names them before it starts.
+- With `[audit]` on, each trial keeps a trail of its own beside the file you
+  named, because a trail has one writer.
 - Outside a repository such a job is refused. A job that only reads works in
   place.
 

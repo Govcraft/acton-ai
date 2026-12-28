@@ -227,7 +227,9 @@ impl Job {
     /// The same beside an engine the program has already.
     ///
     /// The job counts on that engine's books and under its spending cap, and
-    /// uses its ChatGPT sign-in. It starts no run once the engine drains or
+    /// uses its ChatGPT sign-in. Where both have a provider of the same name at
+    /// the same address with the same `requests_per_minute`, they share that
+    /// limit. It starts no run once the engine drains or
     /// is paused. The engine's own tools, policy and conversations are not
     /// the job's. Shut the job down before the engine.
     ///
