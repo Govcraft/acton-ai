@@ -13,7 +13,7 @@ use cache::CacheControl;
 use crate::client::{ClientRequest, LLMClient, LLMClientResponse, LLMEventStream, LLMStreamEvent};
 use crate::config::{ProviderConfig, ReasoningEffort, SamplingParams, ANTHROPIC_ORIGIN};
 use crate::content::{Content, ContentPart, ImageSource};
-use crate::error::LLMError;
+use crate::error::{BrokenCall, LLMError};
 use crate::limits::ModelLimits;
 use crate::messages::{
     Message, MessageRole, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
@@ -1271,10 +1271,16 @@ fn convert_anthropic_stream(
     asked: thinking::Asked,
 ) -> impl futures::Stream<Item = Result<LLMStreamEvent, LLMError>> + Send {
     stream
+        .map(Some)
+        // The source's end, for a reply that never said how it ended.
+        .chain(futures::stream::iter([None]))
         .scan(StreamState::default(), move |state, result| {
             // Never yields `None`: the stream ends when the source does, not
             // when an event happens to carry nothing worth emitting.
-            let event = convert_one_event(state, result);
+            let event = match result {
+                Some(result) => convert_one_event(state, result),
+                None => state.broken.take().map(|broken| Err(broken.error(false))),
+            };
             let thought = match &event {
                 // Nothing of a discarded reply is kept.
                 Some(Ok(LLMStreamEvent::End {
@@ -1350,6 +1356,9 @@ struct StreamState {
     /// Tool blocks open right now, keyed by their content-block index.
     /// Anthropic may interleave blocks, so this cannot be a single slot.
     tools: std::collections::HashMap<usize, ToolBlock>,
+    /// A call that did not parse. The end of the message says whether the
+    /// token limit was the reason.
+    broken: Option<BrokenCall>,
     /// The parts of this reply, to send its thinking back in their midst.
     reply: thinking::Collected,
 }
@@ -1457,11 +1466,11 @@ fn convert_one_event(
                     Ok(value) => value,
                     // Never fall back to empty arguments: that runs the tool
                     // with inputs the model did not ask for.
-                    Err(e) => {
-                        return Some(Err(LLMError::parse_error(format!(
-                            "tool call `{}` streamed unparseable arguments: {e}",
-                            block.name
-                        ))))
+                    Err(why) => {
+                        state
+                            .broken
+                            .get_or_insert_with(|| BrokenCall::new(&block.name, why));
+                        return None;
                     }
                 }
             };
@@ -1476,17 +1485,23 @@ fn convert_one_event(
         StreamEvent::MessageDelta { stop_reason, usage } => {
             usage.apply_to(&mut state.usage);
             let total = state.usage;
-            stop_reason.map(|reason| {
-                Ok(LLMStreamEvent::End {
-                    stop_reason: parse_stop_reason(&reason),
-                    usage: total,
-                })
-            })
+            let stop_reason = parse_stop_reason(&stop_reason?);
+            if let Some(broken) = state.broken.take() {
+                let reached_limit = stop_reason == StopReason::MaxTokens;
+                return Some(Err(broken.error(reached_limit)));
+            }
+            Some(Ok(LLMStreamEvent::End {
+                stop_reason,
+                usage: total,
+            }))
         }
-        StreamEvent::MessageStop => Some(Ok(LLMStreamEvent::End {
-            stop_reason: StopReason::EndTurn,
-            usage: state.usage,
-        })),
+        StreamEvent::MessageStop => Some(match state.broken.take() {
+            Some(broken) => Err(broken.error(false)),
+            None => Ok(LLMStreamEvent::End {
+                stop_reason: StopReason::EndTurn,
+                usage: state.usage,
+            }),
+        }),
         StreamEvent::Error {
             error_type,
             message,
@@ -1559,6 +1574,7 @@ pub fn extract_tool_calls(response: &MessagesResponse) -> Vec<ToolCall> {
 mod tests {
     use super::*;
     use crate::error::LLMErrorKind;
+    use futures::FutureExt as _;
 
     fn tool_choice_body(choice: Option<&ToolChoice>) -> serde_json::Value {
         let request = MessagesRequest {
@@ -2187,16 +2203,56 @@ mod tests {
         ended.expect("the scripted stream must produce a terminal event")
     }
 
+    /// The one error that a call with half its arguments comes to, when the
+    /// message goes on with `rest`.
+    fn error_of_half_a_call(rest: &[&str]) -> String {
+        let half = [
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"bash","input":{}}}"#,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ec"}}"#,
+            r#"data: {"type":"content_block_stop","index":0}"#,
+        ];
+        let read = events_from_sse(&[&half[..], rest].concat());
+        let [Err(error)] = &read[..] else {
+            panic!("one error and nothing else: {read:?}");
+        };
+        error.to_string()
+    }
+
+    #[test]
+    fn a_call_that_was_cut_off_says_whether_the_token_limit_did_it() {
+        let end = |reason: &str| {
+            format!(
+                r#"data: {{"type":"message_delta","delta":{{"stop_reason":"{reason}"}},"usage":{{"output_tokens":8}}}}"#
+            )
+        };
+
+        let error = error_of_half_a_call(&[&end("max_tokens")]);
+        assert!(crate::names_the_token_limit(&error), "{error}");
+        assert!(crate::describes_model_tool_fault(&error), "{error}");
+
+        for rest in [&[end("tool_use").as_str()][..], &[]] {
+            let error = error_of_half_a_call(rest);
+            assert!(!crate::names_the_token_limit(&error), "{error}");
+            assert!(crate::describes_model_tool_fault(&error), "{error}");
+        }
+    }
+
     /// Runs a scripted set of SSE lines through the same conversion the
     /// client uses, returning every unified event it produced.
     fn events_from_sse(lines: &[&str]) -> Vec<Result<LLMStreamEvent, LLMError>> {
-        let mut state = StreamState::default();
-
-        lines
+        let events: Vec<_> = lines
             .iter()
             .flat_map(|line| AnthropicClient::parse_sse_events(line).unwrap())
-            .filter_map(|event| convert_one_event(&mut state, Ok(event)))
+            .map(Ok)
+            .collect();
+        let asked = thinking::Asked {
+            fingerprint: 0,
+            refused: None,
+        };
+        convert_anthropic_stream(futures::stream::iter(events), asked)
             .collect()
+            .now_or_never()
+            .expect("every event is there already")
     }
 
     #[test]

@@ -1038,7 +1038,10 @@ impl TurnMachine {
         if let Some(reason) = transient_error {
             let is_cut_off = is_cut_off_call(&reason);
             if is_cut_off && walk.cut_off >= MAX_CUT_OFF_ROUNDS {
-                let error = ActonAIError::tool_call_cut_off(walk.cut_off + 1);
+                let error = ActonAIError::tool_call_cut_off(
+                    walk.cut_off + 1,
+                    crate::llm::names_the_token_limit(&reason),
+                );
                 return self.unserved(walk, Unserved::Rejected(error));
             }
             // A tool call the provider rejected is the model's mistake. The

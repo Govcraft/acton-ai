@@ -434,11 +434,14 @@ pub enum ActonAIErrorKind {
     /// again each time it was asked for a shorter one.
     ///
     /// That is what a token limit does that is too low for the calls the
-    /// model has to make. The provider works, and what the model had to say
-    /// is not wrong. Raise `max_tokens`.
+    /// model has to make, and then raising `max_tokens` helps. A model can
+    /// also break off by itself.
     ToolCallCutOff {
         /// How many replies in a row were cut off.
         replies: u32,
+        /// Whether the provider said that the last one had reached its token
+        /// limit. `false` also when it did not say why the reply ended.
+        reached_limit: bool,
     },
     /// Every provider in a failover chain was unusable, so the round could
     /// not be dispatched anywhere.
@@ -701,14 +704,17 @@ impl ActonAIError {
     /// ```rust
     /// use acton_ai::prelude::ActonAIError;
     ///
-    /// let err = ActonAIError::tool_call_cut_off(3);
+    /// let err = ActonAIError::tool_call_cut_off(3, true);
     ///
     /// assert!(err.is_tool_call_cut_off());
     /// assert!(err.to_string().contains("max_tokens"));
     /// ```
     #[must_use]
-    pub fn tool_call_cut_off(replies: u32) -> Self {
-        Self::new(ActonAIErrorKind::ToolCallCutOff { replies })
+    pub fn tool_call_cut_off(replies: u32, reached_limit: bool) -> Self {
+        Self::new(ActonAIErrorKind::ToolCallCutOff {
+            replies,
+            reached_limit,
+        })
     }
 
     /// Creates an all-providers-failed error from the attempts, in chain order.
@@ -1080,7 +1086,18 @@ impl fmt::Display for ActonAIError {
                 }
                 Ok(())
             }
-            ActonAIErrorKind::ToolCallCutOff { replies } => write!(
+            ActonAIErrorKind::ToolCallCutOff {
+                replies,
+                reached_limit: false,
+            } => write!(
+                f,
+                "the model's reply ended in the middle of a tool call, {replies} times in a \
+                 row, so the call never ran; a low max_tokens is the usual cause"
+            ),
+            ActonAIErrorKind::ToolCallCutOff {
+                replies,
+                reached_limit: true,
+            } => write!(
                 f,
                 "the model's reply reached its token limit in the middle of a tool call, \
                  {replies} times in a row, so the call never ran; raise max_tokens"

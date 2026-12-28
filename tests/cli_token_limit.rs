@@ -102,6 +102,22 @@ async fn tool_calls_that_keep_being_cut_off_name_the_token_limit() {
     assert!(!said.contains("check that its address"), "{said}");
 }
 
+/// Raising the limit does not help a model that breaks off by itself.
+#[tokio::test]
+async fn tool_calls_that_end_too_soon_by_themselves_do_not_blame_the_limit() {
+    let broken = || {
+        Round::cut_off_tool_call("call", "calculate", r#"{"expression":"1 +"#)
+            .with_finish_reason("tool_calls")
+    };
+    let (output, requests) = run(vec![broken(), broken(), broken(), broken()], JOB).await;
+
+    let said = stderr(&output);
+    assert_eq!(output.status.code(), Some(7), "{said}");
+    assert_eq!(requests, 3, "{said}");
+    assert!(said.contains("in the middle of a tool call"), "{said}");
+    assert!(!said.contains("reached its token limit"), "{said}");
+}
+
 /// A call whose arguments had not begun must not run with none.
 #[tokio::test]
 async fn a_call_that_was_cut_off_before_its_arguments_does_not_run() {

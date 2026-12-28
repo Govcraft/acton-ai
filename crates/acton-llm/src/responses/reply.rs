@@ -2,7 +2,7 @@
 
 use super::failure::in_band_failure;
 use crate::client::LLMStreamEvent;
-use crate::error::LLMError;
+use crate::error::{BrokenCall, LLMError};
 use crate::messages::{ReasoningState, StopReason, ToolCall, Usage};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -70,6 +70,9 @@ pub(super) struct Reply {
     called_a_tool: bool,
     /// The reasoning items of the reply, kept to be handed back.
     reasoning: Vec<Value>,
+    /// A call that did not parse. The end of the response says whether the
+    /// token limit was the reason.
+    broken: Option<BrokenCall>,
     /// A terminal event arrived. Nothing after it is read.
     pub(super) over: bool,
 }
@@ -83,6 +86,7 @@ impl Reply {
             started: false,
             called_a_tool: false,
             reasoning: Vec::new(),
+            broken: None,
             over: false,
         }
     }
@@ -154,6 +158,16 @@ impl Reply {
     /// `response` the whole of it.
     fn ended(&mut self, status: &str, response: &Value) -> Vec<Event> {
         self.over = true;
+        let reason = response
+            .pointer("/incomplete_details/reason")
+            .and_then(Value::as_str)
+            .unwrap_or("no reason given");
+        let reached_limit = status == "incomplete" && reason == "max_output_tokens";
+        // A response that failed has a reason of its own.
+        let broken = self.broken.take().filter(|_| status != "failed");
+        if let Some(broken) = broken {
+            return vec![Err(broken.error(reached_limit))];
+        }
         match status {
             "completed" => {
                 let stop_reason = if self.called_a_tool {
@@ -177,11 +191,7 @@ impl Reply {
                 events
             }
             "incomplete" => {
-                let reason = response
-                    .pointer("/incomplete_details/reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("no reason given");
-                if reason == "max_output_tokens" {
+                if reached_limit {
                     vec![Ok(LLMStreamEvent::End {
                         stop_reason: StopReason::MaxTokens,
                         usage: usage_of(response),
@@ -270,21 +280,23 @@ impl Reply {
         let arguments = if raw.trim().is_empty() {
             Ok(Value::Object(Map::new()))
         } else {
-            serde_json::from_str(raw).map_err(|e| {
-                LLMError::parse_error(format!(
-                    "tool call `{name}` supplied unparseable arguments: {e}"
-                ))
-            })
+            serde_json::from_str(raw)
         };
-        vec![arguments.map(|arguments| {
-            self.called_a_tool = true;
-            LLMStreamEvent::ToolCall {
-                tool_call: ToolCall {
-                    id: field("call_id").to_owned(),
-                    name: name.to_owned(),
-                    arguments,
-                },
+        let arguments = match arguments {
+            Ok(arguments) => arguments,
+            Err(why) => {
+                self.broken
+                    .get_or_insert_with(|| BrokenCall::new(name, why));
+                return Vec::new();
             }
+        };
+        self.called_a_tool = true;
+        vec![Ok(LLMStreamEvent::ToolCall {
+            tool_call: ToolCall {
+                id: field("call_id").to_owned(),
+                name: name.to_owned(),
+                arguments,
+            },
         })]
     }
 
@@ -295,6 +307,9 @@ impl Reply {
             return None;
         }
         self.over = true;
+        if let Some(broken) = self.broken.take() {
+            return Some(Err(broken.error(false)));
+        }
         Some(Err(LLMError::stream_error(
             "the stream ended before the reply was complete",
         )))

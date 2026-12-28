@@ -17,7 +17,7 @@ pub use acton_llm::{
     RateLimitConfig, ReasoningEffort, ReasoningField, ResponseFormat, RetryConfig, SamplingParams,
     ThinkingDefault, Unset, WindowSettlement, DEFAULT_COOLDOWN, DEFAULT_FAILURE_THRESHOLD,
 };
-pub(crate) use acton_llm::{describes_model_tool_fault, sanitize};
+pub(crate) use acton_llm::{describes_model_tool_fault, names_the_token_limit, sanitize};
 pub(crate) use describe::{AskThinking, TakeSampling, ThinkingLearned};
 pub use describe::{DescribeModel, HoldWindow, ModelDescription};
 pub use failover::{CheckHealth, FailoverEvent, ProviderHealth};

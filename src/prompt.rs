@@ -173,7 +173,7 @@ const MAX_CORRECTION_ROUNDS: u32 = 5;
 const MAX_CUT_OFF_ROUNDS: u32 = 2;
 
 /// Whether a round failed because the reply ended in the middle of a tool
-/// call, which is what reaching the token limit does to one.
+/// call. Reaching the token limit does that, and the provider may say so.
 fn is_cut_off_call(reason: &str) -> bool {
     // serde's words for text that ends too soon.
     crate::llm::describes_model_tool_fault(reason) && reason.contains("EOF while parsing")

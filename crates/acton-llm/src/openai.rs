@@ -8,7 +8,7 @@ use crate::client::{
 };
 use crate::config::{ProviderConfig, ReasoningEffort, ReasoningField};
 use crate::content::{Content, ContentPart, Image, ImageDetail};
-use crate::error::LLMError;
+use crate::error::{BrokenCall, LLMError};
 use crate::limits::{self, ModelLimits};
 use crate::messages::{
     Message, MessageRole, ReasoningState, StopReason, ToolCall, ToolChoice, ToolDefinition, Usage,
@@ -638,11 +638,7 @@ fn parse_tool_arguments(
         return Ok(serde_json::Value::Object(serde_json::Map::new()));
     }
 
-    serde_json::from_str(raw).map_err(|e| {
-        LLMError::parse_error(format!(
-            "tool call `{tool_name}` supplied unparseable arguments: {e}"
-        ))
-    })
+    serde_json::from_str(raw).map_err(|e| BrokenCall::new(tool_name, e).error(cut))
 }
 
 /// No server answered a probe: the connection failed or timed out.
