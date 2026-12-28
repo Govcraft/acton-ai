@@ -95,10 +95,12 @@ impl Place {
             ));
         }
         let kept = Kept::of(self.keep_part(results, secrets));
-        if let Some(neither) = &kept.not_written {
-            why.push_str(&format!(
-                ". They were not written elsewhere either: {neither}"
-            ));
+        match (&kept.file, &kept.not_written) {
+            (Some(file), _) => why.push_str(&format!(". They are in '{}'", file.display())),
+            (None, neither) => why.push_str(&format!(
+                ". They were not written elsewhere either: {}",
+                neither.as_deref().unwrap_or_default()
+            )),
         }
         Kept {
             not_written: Some(why),

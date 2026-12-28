@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use super::progress::{end_the_line, line, of_a_cap, seconds};
 use super::report::{counted, judged};
-use super::{in_words, not_prepared, say_what_is_there, EvalArgs};
+use super::{in_words, not_prepared, or_not_written, say_what_is_there, EvalArgs};
 use crate::accounting::pricing::Usd;
 use crate::accounting::BudgetEvent;
 use crate::cli::commands::job::{self, Described};
@@ -82,12 +82,13 @@ pub(super) async fn execute(
     // The results are out. Whatever failed after this point fails the
     // command without taking them back.
     let has_a_bar = args.fail_under.is_some() || args.baseline.is_some();
-    let failure = fails(results, &candidates, has_a_bar)
-        .or_else(|| over.not_written.clone().map(CliError::request))
-        .or_else(|| {
-            let mut each = candidates.iter();
-            each.find_map(|it| it.over.not_written.clone().map(CliError::request))
-        })
+    let failed = fails(results, &candidates, has_a_bar);
+    let of_each = candidates.iter().filter_map(|it| {
+        let why = it.over.not_written.as_ref()?;
+        Some(format!("'{}': {why}", it.name))
+    });
+    let not_written = over.not_written.iter().cloned().chain(of_each);
+    let failure = or_not_written(failed, not_written, output)
         .or_else(|| used.usage.stopped.err().map(CliError::from));
     failure.map_or(Ok(()), |failure| Err(CliError::after_answer(failure)))
 }
