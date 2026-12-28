@@ -5,6 +5,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::compare::{Baseline, Comparison};
+use super::failure::GRADER;
 use super::results::{rate, CaseResult, DatasetInfo, Summary, TrialResult};
 use super::stats::TOLERANCE;
 
@@ -50,10 +51,11 @@ impl Bar {
 pub struct Verdict {
     /// Whether it was met.
     pub passed: bool,
-    /// Set when the bar was missed and the runs the provider failed could
-    /// account for all of it: had they passed, the bar would have been met.
-    /// The run then shows an outage, not worse answers. Also set when the
-    /// evaluation was interrupted.
+    /// Set when the bar was missed and the trials that the provider failed
+    /// or the grader could not judge can account for all of it: had they
+    /// passed, the bar would have been met. The run then shows an outage or
+    /// a broken grader, not worse answers. Also set when the evaluation was
+    /// interrupted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub undecided: bool,
     /// Why it was not met.
@@ -86,11 +88,13 @@ pub enum Missed {
         /// The largest fall that passes.
         allowed: f64,
     },
-    /// This many trials failed at the provider, and had they passed the bar
-    /// would have been met.
-    LostAtTheProvider {
-        /// How many.
-        trials: usize,
+    /// These trials say nothing about the answers, and had they passed the
+    /// bar would have been met.
+    NotTheAnswers {
+        /// How many failed at the provider.
+        provider: usize,
+        /// How many the grader could not judge.
+        grader: usize,
     },
     /// A person ended the evaluation before every trial was done, so there
     /// is no saying whether the bar would have been met.
@@ -121,11 +125,18 @@ impl fmt::Display for Missed {
                 percent(*to),
                 points(*allowed)
             ),
-            Self::LostAtTheProvider { trials } => write!(
-                f,
-                "{trials} of the trials failed at the provider, and had they passed the bar \
-                 would have been met, so this run does not show worse answers"
-            ),
+            Self::NotTheAnswers { provider, grader } => {
+                if *provider > 0 {
+                    write!(f, "{provider} of the trials failed at the provider, and ")?;
+                }
+                if *grader > 0 {
+                    write!(f, "the grader could not judge {grader} of the trials, and ")?;
+                }
+                f.write_str(
+                    "had they passed the bar would have been met, so this run does not show \
+                     worse answers",
+                )
+            }
             Self::Interrupted { done, planned } => {
                 write!(f, "it was stopped with {done} of {planned} trials finished")
             }
@@ -171,7 +182,7 @@ impl Judged {
     /// Adds up `cases`, compares them and holds them against `bar`.
     ///
     /// A missed bar is the job's doing only if it is still missed with the
-    /// runs the provider failed counted as passes.
+    /// trials that say nothing about their answers counted as passes.
     pub(super) fn of(
         dataset: &DatasetInfo,
         cases: &[CaseResult],
@@ -190,13 +201,10 @@ impl Judged {
         };
         let mut judged = judge(cases);
         if !judged.verdict.passed {
-            if let Some((best, trials)) = had_the_provider_held(cases) {
+            if let Some((best, why)) = at_best(cases) {
                 if judge(&best).verdict.passed {
                     judged.verdict.undecided = true;
-                    judged
-                        .verdict
-                        .reasons
-                        .push(Missed::LostAtTheProvider { trials });
+                    judged.verdict.reasons.push(why);
                 }
             }
         }
@@ -220,29 +228,25 @@ impl Judged {
     }
 }
 
-/// `cases` as they would stand had every run the provider failed passed
-/// instead, and how many such runs there were. `None` when there were none.
+/// `cases` as they would stand had every trial that says nothing about its
+/// answer passed instead, and how many such trials there were. `None` when
+/// there were none.
 ///
-/// A run that ended at the provider says nothing about the answers, so a
-/// bar that only these runs put out of reach was not missed by the job.
-fn had_the_provider_held(cases: &[CaseResult]) -> Option<(Vec<CaseResult>, usize)> {
-    let lost = |trial: &&TrialResult| {
-        trial
-            .error
-            .as_ref()
-            .is_some_and(|error| error.kind == PROVIDER)
+/// A bar that only these trials put out of reach was not missed by the job.
+fn at_best(cases: &[CaseResult]) -> Option<(Vec<CaseResult>, Missed)> {
+    let ended_by = |kind: &'static str| {
+        move |trial: &&TrialResult| trial.error.as_ref().is_some_and(|error| error.kind == kind)
     };
-    let total: usize = cases
-        .iter()
-        .map(|case| case.trials.iter().filter(lost).count())
-        .sum();
-    if total == 0 {
+    let count = |case: &CaseResult, kind| case.trials.iter().filter(ended_by(kind)).count();
+    let total = |kind| cases.iter().map(|case| count(case, kind)).sum();
+    let (provider, grader) = (total(PROVIDER), total(GRADER));
+    if provider + grader == 0 {
         return None;
     }
     let best = cases
         .iter()
         .map(|case| {
-            let passed = case.passed + case.trials.iter().filter(lost).count();
+            let passed = case.passed + count(case, PROVIDER) + count(case, GRADER);
             CaseResult {
                 passed,
                 pass_rate: rate(passed, case.trials.len()),
@@ -250,7 +254,7 @@ fn had_the_provider_held(cases: &[CaseResult]) -> Option<(Vec<CaseResult>, usize
             }
         })
         .collect();
-    Some((best, total))
+    Some((best, Missed::NotTheAnswers { provider, grader }))
 }
 
 impl Verdict {

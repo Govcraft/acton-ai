@@ -1205,7 +1205,17 @@ number in `ACTON_EVAL_TRIAL` and, with `--out`, the trial's run record in
 `ACTON_EVAL_RECORD`. Exit code 0 passes the answer. Anything else fails it,
 and the first line the command printed is the reason. A grader that takes
 longer than `--grader-timeout SECONDS` over one answer, 120 by default, is
-stopped and the answer fails.
+stopped with everything it started, and the answer fails.
+
+Exit code 75 is the exception. With it a grader says that it could not judge
+the answer, for a reason that is not the answer's: the model it asks is down,
+for instance. The first line it printed is again the reason. The trial then
+has an `error` of kind `grader`, beside its answer. So does a trial whose
+grader could not be started, or ended with 126 or 127, a shell's codes for a
+command it cannot run. Those two count only when the grader ended so for every
+answer: one that runs what the model wrote can end with 127 because the answer
+is wrong. An answer that already misses a check under `expect` is a failed
+answer whatever becomes of its grader.
 
 A case with no checks under `expect` is refused unless there is a grader,
 because any answer would pass it.
@@ -1274,10 +1284,10 @@ What fails the command:
 - With `--baseline`, a pass rate that fell by more than `--max-drop`, which
   defaults to 0. `--max-drop 0.05` allows five points.
 
-An outage is not a regression. When the bar is missed and the trials that
-failed at the provider could account for all of it, the command exits with
-code 5, as a single run does when its provider fails, and the results have
-`"undecided": true` under `verdict`. Run it again. It exits with code 8 only
+An outage is not a regression, and neither is a broken grader. When the bar is
+missed and the trials that failed at the provider or could not be judged can
+account for all of it, the command exits with code 5, as a single run does when
+its provider fails, and the results have `"undecided": true` under `verdict`. Run it again. It exits with code 8 only
 when the bar is still missed with those trials counted as passes.
 
 A failed evaluation exits with code 8 after the results are printed and
@@ -1547,7 +1557,7 @@ the agent failed from one that never got a fair try.
 | 2 | | The command line was not understood. |
 | 3 | `audit_chain_broken` | `audit verify` found the trail altered. |
 | 4 | `configuration` | The config or the request is wrong: no provider, a bad config file, an unknown job or session, no input. Running it again fails the same way. |
-| 5 | `provider` | The model provider could not be reached or failed. Running it again may work. From `eval`: the bar was missed, and provider failures could account for it. |
+| 5 | `provider` | The model provider could not be reached or failed. Running it again may work. From `eval`: the bar was missed, and provider failures or a grader that could not judge can account for it. |
 | 6 | `limit_reached` | The run was stopped at its tool round limit or a spending cap, or `max_tokens` kept cutting off the tool calls the model had to make. |
 | 7 | `no_answer` | The model finished without an answer: its last reply was empty and stayed empty when it was asked to answer, the job asked for a structured answer and got none, or its replies kept ending in the middle of a tool call for a reason other than `max_tokens`. |
 | 8 | `eval_failed` | `eval` ran, and the pass rate missed the bar it was held to. |

@@ -27,7 +27,7 @@ use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
 use crate::cli::{stopping, ConfigSource};
 use crate::error::ActonAIError;
-use crate::eval::{by_case, Bar, Baseline, DatasetFile, EvalResults, Missed, RanAs};
+use crate::eval::{by_case, Bar, Baseline, DatasetFile, EvalResults, Grader, Missed, RanAs};
 use crate::job::Job;
 use crate::record::writer::write_whole;
 use std::path::{Path, PathBuf};
@@ -86,7 +86,8 @@ pub struct EvalArgs {
 
     /// A shell command that judges each answer after the case's own checks.
     /// It reads the answer on stdin and the case as JSON in ACTON_EVAL_CASE,
-    /// and passes the answer by exiting 0.
+    /// and passes the answer by exiting 0. Exiting 75 says that it could not
+    /// judge the answer.
     #[arg(long, value_name = "COMMAND")]
     pub grader: Option<String>,
 
@@ -248,9 +249,8 @@ pub async fn execute<'a>(
         job,
         cases,
         out: args.out.clone(),
-        grader: args.grader.clone().map(|command| trial::Grader {
-            command,
-            limit: std::time::Duration::from_secs(args.grader_timeout),
+        grader: args.grader.as_ref().map(|line| {
+            Grader::command(line).within(std::time::Duration::from_secs(args.grader_timeout))
         }),
         progress: (!output.is_quiet())
             .then(|| OutputWriter::new(output.mode()).with_quiet(output.is_quiet())),

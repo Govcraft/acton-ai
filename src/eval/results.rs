@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::compare::{Baseline, Comparison};
 use super::error::{EvalError, EvalErrorKind, EvalFile};
+use super::failure::{without_a_broken_grader, TrialFailure};
 use super::stats::{mean, standard_error};
 use super::verdict::{Bar, Judged, Verdict};
 use crate::again::PassRate;
@@ -26,8 +27,9 @@ pub struct TrialResult {
     /// Why the answer did not pass, a sentence for each check it did not
     /// meet and one from the grader.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub failures: Vec<String>,
-    /// Why the run did not finish, when it did not.
+    pub failures: Vec<TrialFailure>,
+    /// Why the run did not finish or its answer could not be judged. It
+    /// has an answer in the second case.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<TrialError>,
     /// The answer, as `run-job` would have printed it.
@@ -65,11 +67,12 @@ pub struct TrialResult {
     pub cut_off: bool,
 }
 
-/// Why a run did not finish.
+/// Why a run did not finish, or was not judged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct TrialError {
-    /// The failure's class, as a failed `run-job --json` names it.
+    /// The failure's class, as a failed `run-job --json` names it, or
+    /// `grader` when the grader could not judge the answer.
     pub kind: String,
     /// What went wrong.
     pub message: String,
@@ -155,7 +158,8 @@ pub struct Summary {
     pub trials: usize,
     /// How many of the trials passed.
     pub passed: usize,
-    /// Trials whose run did not finish. They are counted as not passed.
+    /// Trials whose run did not finish or whose answer could not be judged.
+    /// They are counted as not passed.
     pub errors: usize,
     /// Trials that were not sent all of their case's earlier conversation.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -350,6 +354,7 @@ impl EvalResults {
         bar: Bar,
         baseline: Option<&Baseline>,
     ) -> Self {
+        cases = without_a_broken_grader(cases);
         let done: usize = cases.iter().map(|case| case.trials.len()).sum();
         let planned = ran.dataset.cases.saturating_mul(ran.trials_per_case);
         let interrupted = done < planned;

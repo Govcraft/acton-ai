@@ -132,7 +132,9 @@ let verdict = candidate.held_to(Bar::default().max_drop(0.05), Some(&main));
 println!("passed: {}, undecided: {}", verdict.passed, verdict.undecided);
 ```
 
-It reads every `results.json` since 0.44. A file that a later version wrote in another layout is refused, and the message says so.
+`Grader` is what `--grader` runs, and `Grader::function` judges answers in Rust. Both can say that they could not judge an answer, a command with exit code 75. A function that panics fails the answer, unless it panicked for every answer: then the grader is taken to be broken.
+
+`EvalResults::read` opens every `results.json` since 0.44. A file that a later version wrote in another layout is refused, and the message says so.
 
 When a run goes wrong in production, turn its record into a case:
 
