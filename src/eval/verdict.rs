@@ -161,6 +161,9 @@ impl fmt::Display for Missed {
                 not_judged,
                 trials,
             } => {
+                if *trials == 1 {
+                    return f.write_str("the only trial could not be judged");
+                }
                 if *failed > 0 {
                     write!(f, "{failed} of {trials} trials failed, {not_judged}")?;
                 } else {
@@ -173,19 +176,26 @@ impl fmt::Display for Missed {
                 not_sent,
                 grader,
             } => {
+                let trials = |count: usize| match count {
+                    1 => "1 trial".to_string(),
+                    more => format!("{more} trials"),
+                };
                 if *provider > 0 {
-                    write!(f, "{provider} of the trials failed at the provider, ")?;
+                    write!(f, "{} failed at the provider, ", trials(*provider))?;
                 }
                 if *not_sent > 0 {
                     let were = if *not_sent == 1 { "was" } else { "were" };
-                    write!(f, "{not_sent} of the trials {were} not sent, ")?;
+                    write!(f, "{} {were} not sent, ", trials(*not_sent))?;
                 }
                 if *grader > 0 {
-                    write!(f, "the grader could not judge {grader} of the trials, ")?;
+                    write!(f, "the grader could not judge {}, ", trials(*grader))?;
                 }
-                f.write_str(
-                    "and had they passed the bar would have been met, so this run does not show \
-                     worse answers",
+                let all = provider + not_sent + grader;
+                let they = if all == 1 { "it" } else { "they" };
+                write!(
+                    f,
+                    "and had {they} passed the bar would have been met, so this run does not \
+                     show worse answers"
                 )
             }
             Self::Interrupted { done, planned } => {

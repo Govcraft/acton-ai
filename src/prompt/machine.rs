@@ -461,6 +461,9 @@ struct Walk {
     corrections: u32,
     /// Replies of this provider that ended in the middle of a tool call.
     cut_off: u32,
+    /// What this provider's round failed with before it was dispatched again,
+    /// and what a person can do about it.
+    failed: Option<(String, Option<Remedy>)>,
 }
 
 /// What to do once progress is stored.
@@ -954,7 +957,12 @@ impl TurnMachine {
         };
 
         let provider = self.provider(walk.candidate);
-        tracing::warn!(%provider, %reason, "provider did not serve the round");
+        tracing::warn!(
+            target: crate::llm::REQUEST_LOG,
+            %provider,
+            %reason,
+            "provider did not serve the round"
+        );
         let mut attempt = ProviderAttempt::new(provider.clone(), reason);
         attempt.remedy = remedy;
         attempt.not_sent = not_sent.filter(|_| !self.sent);
@@ -971,6 +979,7 @@ impl TurnMachine {
         walk.retries = 0;
         walk.corrections = 0;
         walk.cut_off = 0;
+        walk.failed = None;
         self.admit(walk).after(vec![notice])
     }
 
@@ -1041,12 +1050,18 @@ impl TurnMachine {
     fn round_failed(&mut self, mut walk: Walk, result: RoundResult) -> Step {
         let RoundResult {
             transient_error,
-            failure_reason,
-            remedy,
+            mut failure_reason,
+            mut remedy,
             not_sent,
             sign_in_required,
             ..
         } = result;
+        // The provider is left alone for the failure the round is dispatched
+        // again for, and that failure is what went wrong.
+        if let Some((reason, step)) = walk.failed.take_if(|_| not_sent.is_some()) {
+            failure_reason = Some(reason);
+            remedy = step;
+        }
         let not_sent = not_sent.filter(|_| !self.sent);
         let provider = self.provider(walk.candidate);
 
@@ -1072,6 +1087,7 @@ impl TurnMachine {
                         self.messages.push(Message::user(correction));
                     }
                     tracing::warn!(
+                        target: crate::llm::REQUEST_LOG,
                         %provider,
                         attempt = walk.corrections,
                         max_attempts = MAX_CORRECTION_ROUNDS,
@@ -1083,12 +1099,16 @@ impl TurnMachine {
             } else if walk.retries < MAX_STREAM_RETRIES {
                 walk.retries += 1;
                 tracing::warn!(
+                    target: crate::llm::REQUEST_LOG,
                     %provider,
                     attempt = walk.retries,
                     max_attempts = MAX_STREAM_RETRIES + 1,
                     reason,
                     "round failed transiently; dispatching it again"
                 );
+                if let Some(reason) = failure_reason {
+                    walk.failed.get_or_insert((reason, remedy));
+                }
                 let delay = STREAM_RETRY_BACKOFF * walk.retries;
                 self.phase = Phase::BackingOff(walk);
                 return Step::perform(Command::BackOff(delay));
@@ -2660,6 +2680,29 @@ mod tests {
             panic!("the turn did not fail");
         };
         assert!(!error.had_no_connection(), "{error:?}");
+    }
+
+    #[test]
+    fn a_round_that_is_refused_when_it_goes_out_again_failed_for_the_first_reason() {
+        let mut machine = start(config());
+        admit(&mut machine);
+        let mut lost = failed_because("the connection was lost");
+        if let Event::RoundEnded { result, .. } = &mut lost {
+            result.transient_error = Some("stream read error".to_string());
+            result.remedy = Some(Remedy::TryAgain { after: None });
+        }
+        machine.step(lost);
+        machine.step(Event::BackoffElapsed);
+
+        let refused = refused_for(Duration::from_secs(29));
+        let Next::Finish(Err(error)) = machine.step(refused).next else {
+            panic!("the turn did not fail");
+        };
+
+        let said = error.to_string();
+        assert!(said.contains("the connection was lost"), "{said}");
+        assert_eq!(error.remedies(), [Remedy::TryAgain { after: None }]);
+        assert_eq!(error.left_alone_for(), None);
     }
 
     /// A round that failed because the key of `provider` was refused.

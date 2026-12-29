@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 
 use super::progress::{end_the_line, line, of_a_cap, seconds, unanswered, waits};
 use super::report::{
-    between, counted, first_reason_in, for_the_bar, not_judged_of, not_sent, of_the_bar,
+    between, counted, first_reason_in, for_the_bar, not_judged, not_judged_of, of_the_bar,
     over_cases, passed, plainly, WhyNotJudged, NOTHING_COMPARED,
 };
 use super::{
@@ -487,11 +487,11 @@ fn table(text: &mut String, results: &LineupResults, room: Option<usize>, has_a_
         if answers.not_judged > 0 {
             let _ = writeln!(
                 text,
-                "'{}': {}, {} could not be judged{}.{}",
+                "'{}': {}, {} {}.{}",
                 candidate.name,
                 passed(answers),
                 answers.not_judged,
-                not_sent(summary),
+                not_judged(summary),
                 if has_a_bar {
                     format!(" {}", for_the_bar(summary))
                 } else {

@@ -163,6 +163,22 @@ impl Plan {
         })
     }
 
+    /// Whether the provider answered an evaluation that counts its failures
+    /// together with this one, such as that of an earlier model.
+    pub(super) fn is_known_to_answer(&self) -> bool {
+        let outages = self.job.engine().inner.outages.as_ref();
+        outages.is_some_and(|it| it.has_answered(&self.job.facts().provider))
+    }
+
+    /// Forgets what the models before this one failed with, unless the
+    /// provider answered one of them. Their names or settings may have been
+    /// wrong, which says nothing of this model.
+    pub(super) async fn begins_afresh(&self) {
+        if let Some(outages) = &self.job.engine().inner.outages {
+            outages.begin_afresh(&self.job.facts().provider).await;
+        }
+    }
+
     /// The cases' IDs, in the dataset's order.
     pub(super) fn ids(&self) -> Vec<String> {
         self.cases.iter().map(|case| case.id.clone()).collect()

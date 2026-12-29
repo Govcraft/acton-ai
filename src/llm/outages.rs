@@ -24,7 +24,15 @@ use crate::clock::WaitClock;
 use crate::llm::failover::{FailoverEvent, ProviderHealth};
 
 /// How each provider stands, by its name.
-type Known = Arc<HashMap<String, BreakerState>>;
+type Known = Arc<HashMap<String, Stands>>;
+
+/// How a provider stands.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Stands {
+    breaker: BreakerState,
+    /// Whether it ever answered a request.
+    answered: bool,
+}
 
 /// What several runtimes know together of their providers' failures.
 #[derive(Debug, Clone)]
@@ -55,6 +63,20 @@ struct Ended {
 struct TellHealth {
     provider: String,
     to: OutboundEnvelope,
+}
+
+/// Forgets the failures of `provider`, unless it ever answered.
+#[acton_message]
+struct Afresh {
+    provider: String,
+}
+
+/// The provider's failures are forgotten, or it had answered.
+#[acton_message]
+struct AfreshDone;
+
+impl Request for Afresh {
+    type Response = AfreshDone;
 }
 
 /// Owns the breakers of all the runtimes' providers.
@@ -88,11 +110,16 @@ impl Outages {
                 config,
             } = ctx.message();
             let now = actor.model.clock.now();
-            let before = of(&actor.model.publish.borrow(), provider);
+            let stood = of(&actor.model.publish.borrow(), provider);
+            let before = stood.breaker;
             let after = next_state(before, config, *succeeded, now);
-            if after != before {
+            let stands = Stands {
+                breaker: after,
+                answered: stood.answered || *succeeded,
+            };
+            if stands != stood {
                 actor.model.publish.send_modify(|known| {
-                    Arc::make_mut(known).insert(provider.clone(), after);
+                    Arc::make_mut(known).insert(provider.clone(), stands);
                 });
             }
             let Some(event) = turned(provider, config, before, after, now) else {
@@ -103,9 +130,21 @@ impl Outages {
         });
         builder.act_on::<TellHealth>(|actor, ctx| {
             let TellHealth { provider, to } = ctx.message().clone();
-            let state = of(&actor.model.publish.borrow(), &provider);
+            let state = of(&actor.model.publish.borrow(), &provider).breaker;
             let health = ProviderHealth::from_state(state, actor.model.clock.now());
             Reply::pending(async move { to.send(health).await })
+        });
+        builder.mutate_on::<Afresh>(|actor, ctx| {
+            let provider = &ctx.message().provider;
+            actor.model.publish.send_if_modified(|known| {
+                let forgets = known.get(provider).is_some_and(|it| !it.answered);
+                if forgets {
+                    Arc::make_mut(known).remove(provider);
+                }
+                forgets
+            });
+            let to = ctx.reply_envelope();
+            Reply::pending(async move { to.send(AfreshDone).await })
         });
         Self {
             keeper: builder.start().await,
@@ -115,7 +154,21 @@ impl Outages {
 
     /// How `provider` stands.
     pub(crate) fn of(&self, provider: &str) -> BreakerState {
-        of(&self.known.borrow(), provider)
+        of(&self.known.borrow(), provider).breaker
+    }
+
+    /// Whether `provider` answered a request of one of the runtimes.
+    pub(crate) fn has_answered(&self, provider: &str) -> bool {
+        of(&self.known.borrow(), provider).answered
+    }
+
+    /// Forgets the failures of `provider`, unless it ever answered. What is
+    /// asked of it after this is sent.
+    pub(crate) async fn begin_afresh(&self, provider: &str) {
+        let provider = provider.to_string();
+        if let Err(error) = self.keeper.ask(Afresh { provider }).await {
+            tracing::debug!(%error, "the failures of a provider are still counted");
+        }
     }
 
     /// Counts how a request to `provider` ended, for `me`.
@@ -162,7 +215,7 @@ impl Outages {
     }
 }
 
-fn of(known: &Known, provider: &str) -> BreakerState {
+fn of(known: &Known, provider: &str) -> Stands {
     known.get(provider).copied().unwrap_or_default()
 }
 

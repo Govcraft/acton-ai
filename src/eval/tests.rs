@@ -431,8 +431,16 @@ fn a_verdict_counts_what_could_not_be_judged_and_what_was_not_sent() {
         reasons(&[down.clone(), case("b", 2, 2)]),
         [
             "3 of 6 trials could not be judged, and every trial has to pass",
-            "2 of the trials failed at the provider, 1 of the trials was not sent, and had they \
-             passed the bar would have been met, so this run does not show worse answers",
+            "2 trials failed at the provider, 1 trial was not sent, and had they passed the bar \
+             would have been met, so this run does not show worse answers",
+        ]
+    );
+    assert_eq!(
+        reasons(&[failing_with(case("a", 0, 1), "provider")]),
+        [
+            "the only trial could not be judged",
+            "1 trial failed at the provider, and had it passed the bar would have been met, so \
+             this run does not show worse answers",
         ]
     );
     assert_eq!(
@@ -487,8 +495,8 @@ fn a_grader_that_ran_for_no_answer_is_not_a_worse_model() {
     assert!(trial.failures.is_empty());
     assert_eq!(
         said(&results.verdict)[1],
-        "the grader could not judge 2 of the trials, and had they passed the bar would have \
-         been met, so this run does not show worse answers"
+        "the grader could not judge 2 trials, and had they passed the bar would have been met, \
+         so this run does not show worse answers"
     );
 }
 
@@ -731,7 +739,10 @@ fn a_saved_run_comes_to_the_same_numbers_when_judged_again() {
     assert_eq!(again.regressed, then.regressed);
     let verdict = later.held_to(Bar::default().max_drop(0.05), Some(&before));
     assert!(verdict.undecided);
-    assert_eq!(said(&verdict), said(&later.verdict));
+    // The words are the same but for the count of trials.
+    let written = said(&later.verdict).join("\n");
+    let written = written.replace("2 of the trials failed", "2 trials failed");
+    assert_eq!(said(&verdict).join("\n"), written);
     let summed = Summary::of(&later.cases);
     // Nor did it count these.
     assert_eq!((summed.not_judged, later.summary.not_judged), (2, 0));

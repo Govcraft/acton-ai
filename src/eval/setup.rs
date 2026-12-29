@@ -150,12 +150,16 @@ impl EvalSetup {
     /// 30 seconds, and what is asked of it meanwhile is refused. A trial
     /// whose first request is refused so has sent nothing, spent nothing and
     /// run no tool. It goes back in line, and no other begins. So does one
-    /// for which no connection could be made, once the provider has answered
-    /// a trial of this evaluation: until then a wrong address is as likely.
+    /// for which no connection could be made.
     /// It goes out again at once, as often in all as it takes failures to
     /// leave the provider alone, and otherwise after the wait. After that
     /// while one trial is let out, and the others follow once the provider
     /// has answered it, which also starts the count again.
+    ///
+    /// A provider that has not answered a trial yet, nor one of an earlier
+    /// model of a [line-up](super::Lineup), is not waited for: its address,
+    /// or the name of the model, is as likely to be wrong. The evaluation
+    /// then makes no other trial once it is left alone.
     ///
     /// When the last wait has brought nothing, the trials that are left are
     /// not made. They are [not judged](super::TrialOutcome::NotJudged) and
