@@ -40,6 +40,12 @@
 //! }
 //! ```
 //!
+//! `launch()` fails with "no LLM provider configured" when the builder is
+//! given no provider: call `ollama()`, `anthropic()`, `openai()` or
+//! `provider()`, or read the configuration file with `from_config()`. For any
+//! error, [`advice()`](error::ActonAIError::advice) has the functions to call
+//! in `in_code`. The error's own text names only settings of the file.
+//!
 //! ## Advanced Usage (Low-Level API)
 //!
 //! For full control over the actor system:
