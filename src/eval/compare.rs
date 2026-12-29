@@ -8,9 +8,11 @@ use serde::{Deserialize, Serialize};
 use super::chance;
 use super::error::{EvalError, EvalErrorKind, EvalFile};
 use super::results::{
-    rate, read_layout, CaseResult, DatasetInfo, EvalResults, TrialError, TrialOutcome, TrialResult,
+    rate, read_layout, AnsweredTrials, CaseResult, DatasetInfo, EvalResults, TrialError,
+    TrialOutcome, TrialResult,
 };
 use super::stats::{mean, standard_error, TOLERANCE};
+use crate::record::AnsweredBy;
 
 /// The z value for a two-sided 95% interval.
 const Z_95: f64 = 1.96;
@@ -26,6 +28,10 @@ pub struct Baseline {
     pub dataset: DatasetInfo,
     /// The cases it ran.
     pub cases: Vec<BaselineCase>,
+    /// Who answered in the place of the model it was addressed to, as
+    /// [`EvalResults::stand_ins`] has it.
+    #[serde(skip)]
+    pub stand_ins: Vec<AnsweredTrials>,
 }
 
 /// One case of an earlier run.
@@ -80,6 +86,8 @@ impl Baseline {
         struct Saved {
             #[serde(default)]
             interrupted: bool,
+            #[serde(default)]
+            provider: serde_json::Value,
             dataset: DatasetInfo,
             cases: Vec<SavedCase>,
         }
@@ -98,6 +106,8 @@ impl Baseline {
             passed: Option<bool>,
             #[serde(default)]
             error: Option<TrialError>,
+            #[serde(default)]
+            answered_by: Vec<AnsweredBy>,
         }
 
         let saved: Saved = read_layout(EvalFile::Baseline, path)?;
@@ -113,8 +123,11 @@ impl Baseline {
         if errors.any(TrialError::is_of_a_cap) {
             return refused(EvalErrorKind::ReachedACap);
         }
+        let trials = saved.cases.iter().flat_map(|case| &case.trials);
+        let answered = AnsweredTrials::count(trials.map(|it| it.answered_by.as_slice()));
         Ok(Self {
             name: path.display().to_string(),
+            stand_ins: AnsweredTrials::of_others(&answered, &saved.provider),
             dataset: saved.dataset,
             cases: saved
                 .cases
@@ -152,6 +165,7 @@ impl Baseline {
             trials.any(|trial| trial.error.as_ref().is_some_and(TrialError::is_of_a_cap));
         (!results.interrupted && !at_a_cap).then(|| Self {
             name: name.into(),
+            stand_ins: results.stand_ins(),
             dataset: results.dataset.clone(),
             cases: results
                 .cases
@@ -238,6 +252,11 @@ pub struct Comparison {
     pub only_in_this_run: Vec<String>,
     /// Whether the two runs read different dataset files.
     pub dataset_changed: bool,
+    /// Who answered in the earlier run in the place of the model it was
+    /// addressed to. The rates compare what answered, not what the runs were
+    /// addressed to. [`EvalResults::stand_ins`] has those of this run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub baseline_stand_ins: Vec<AnsweredTrials>,
 }
 
 /// The pass rates of two runs over all of the cases both have, with every
@@ -411,6 +430,7 @@ impl Comparison {
                 .map(|case| case.id.clone())
                 .collect(),
             dataset_changed: baseline.dataset.blake3 != dataset.blake3,
+            baseline_stand_ins: baseline.stand_ins.clone(),
         })
     }
 }

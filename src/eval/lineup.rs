@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::chance;
 use super::error::{EvalError, EvalFile};
 use super::results::{
-    beside, read_layout, CaseResult, DatasetInfo, EvalResults, Summary, TrialError,
+    beside, read_layout, AnsweredTrials, CaseResult, DatasetInfo, EvalResults, Summary, TrialError,
 };
 use super::setup::EvaluationError;
 use super::stats::{mean, TOLERANCE};
@@ -151,6 +151,15 @@ impl CandidateResults {
     #[must_use]
     pub fn file_beside(&self, lineup_file: &Path) -> Option<PathBuf> {
         beside(lineup_file, self.file.as_ref()?)
+    }
+}
+
+impl CandidateResults {
+    /// Who answered in the place of this candidate, as
+    /// [`EvalResults::stand_ins`] has it.
+    #[must_use]
+    pub fn stand_ins(&self) -> Vec<AnsweredTrials> {
+        AnsweredTrials::of_others(&self.summary.answered_by, &self.provider)
     }
 }
 

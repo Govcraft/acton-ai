@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::compare::{Baseline, Comparison};
 use super::failure::GRADER;
-use super::results::{rate, CaseResult, DatasetInfo, Summary};
+use super::results::{rate, CaseResult, DatasetInfo, Summary, TrialOutcome};
 use super::stats::TOLERANCE;
 
 /// The [`kind`](super::TrialError::kind) of a trial whose provider failed.
@@ -109,6 +109,13 @@ pub enum Missed {
         /// How many the grader could not judge.
         grader: usize,
     },
+    /// None of the trials says anything about the answers.
+    NothingJudged {
+        /// How many trials there were.
+        trials: usize,
+        /// What went wrong the first time.
+        why: String,
+    },
     /// A person ended the evaluation before every trial was done, so there
     /// is no saying whether the bar would have been met.
     Interrupted {
@@ -198,6 +205,12 @@ impl fmt::Display for Missed {
                      show worse answers"
                 )
             }
+            Self::NothingJudged { trials: 1, why } => {
+                write!(f, "the only trial could not be judged: {why}")
+            }
+            Self::NothingJudged { trials, why } => {
+                write!(f, "none of {trials} trials could be judged: {why}")
+            }
             Self::Interrupted { done, planned } => {
                 write!(f, "it was stopped with {done} of {planned} trials finished")
             }
@@ -272,7 +285,12 @@ impl Judged {
             if let Some((best, why)) = at_best(cases) {
                 if judge(&best).verdict.passed {
                     judged.verdict.undecided = true;
-                    judged.verdict.reasons.push(why);
+                    // With no answer at all there is nothing to hold
+                    // against a bar.
+                    match nothing_judged(cases) {
+                        Some(nothing) => judged.verdict.reasons = vec![nothing],
+                        None => judged.verdict.reasons.push(why),
+                    }
                 }
             }
         }
@@ -362,6 +380,19 @@ pub(super) fn excused(case: &CaseResult) -> usize {
 fn ended_by(case: &CaseResult, kind: &str) -> usize {
     let errors = case.trials.iter().filter_map(|trial| trial.error.as_ref());
     errors.filter(|error| error.kind == kind).count()
+}
+
+/// That no trial of `cases` was judged, when that is so.
+fn nothing_judged(cases: &[CaseResult]) -> Option<Missed> {
+    let trials = || cases.iter().flat_map(|case| &case.trials);
+    if trials().any(|trial| trial.outcome() != TrialOutcome::NotJudged) {
+        return None;
+    }
+    let error = trials().find_map(|trial| trial.error.as_ref())?;
+    Some(Missed::NothingJudged {
+        trials: trials().count(),
+        why: error.message.clone(),
+    })
 }
 
 /// `cases` as they would stand had every trial that says nothing about its

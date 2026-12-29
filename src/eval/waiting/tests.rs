@@ -352,10 +352,7 @@ async fn it_gives_up_after_a_few_waits_and_says_what_was_never_sent() {
         assert_eq!(case.trials[0].record, None);
         let error = case.trials[0].error.as_ref().expect("a reason");
         assert_eq!(error.kind, "provider");
-        assert_eq!(
-            error.message,
-            format!("{first} (after 3 waits it still did not answer)")
-        );
+        assert_eq!((&error.message, error.waits), (first, 3));
     }
     let file = std::fs::read_to_string(over.file.as_ref().expect("a file")).expect("it reads");
     assert_eq!(file.matches("\"not_sent\": true").count(), 3);
@@ -938,10 +935,11 @@ async fn a_trial_that_never_got_a_connection_says_so_when_it_is_given_up() {
     let error = |case: usize| {
         let trial = &over.results.cases[case].trials[0];
         assert!(trial.not_sent && trial.record.is_none(), "{trial:?}");
-        trial.error.as_ref().expect("a reason").message.clone()
+        trial.error.clone().expect("a reason")
     };
-    assert!(error(1).contains("could not be reached"), "{}", error(1));
-    assert!(error(1).ends_with("(after 2 waits it still did not answer)"));
+    let why = error(1).message;
+    assert!(why.contains("could not be reached"), "{why}");
+    assert_eq!(error(1).waits, 2);
     assert_eq!(error(1), error(2), "it is one outage");
     end(evaluation).await;
 }

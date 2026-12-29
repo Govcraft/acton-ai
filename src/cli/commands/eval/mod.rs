@@ -235,7 +235,7 @@ pub async fn execute<'a>(
     let verdict = &results.verdict;
     let reasons = verdict.reasons.iter();
     let reasons = reasons
-        .map(|missed| report::of_the_bar(missed, results.comparison.as_ref()))
+        .map(|missed| report::of_the_bar(missed, results))
         .collect();
     if results.summary.trials == 0 && over.ending != EvaluationEnding::Finished {
         say_what_is_there(&over, output);

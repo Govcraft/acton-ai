@@ -13,8 +13,8 @@ use tokio::sync::mpsc;
 
 use super::progress::{end_the_line, line, of_a_cap, seconds, unanswered, waits};
 use super::report::{
-    between, counted, first_reason_in, for_the_bar, not_judged, not_judged_of, of_the_bar,
-    over_cases, passed, plainly, WhyNotJudged, NOTHING_COMPARED,
+    between, compared_others, counted, first_reason_in, for_the_bar, not_judged, not_judged_of,
+    of_the_bar, over_cases, passed, plainly, stood_in, WhyNotJudged, NOTHING_COMPARED,
 };
 use super::{
     has_a_bar, in_copies, in_words, not_copied, not_prepared, or_not_written, say_copies_left,
@@ -124,7 +124,7 @@ fn fails(results: &LineupResults, ran: &[CandidateOver], has_a_bar: bool) -> Opt
         } else {
             reasons.first()
         };
-        let why = why.map(|it| of_the_bar(it, over.results.comparison.as_ref()));
+        let why = why.map(|it| of_the_bar(it, &over.results));
         let why = why.unwrap_or_default();
         if *is_open && !has_no_result(name) {
             undecided.push(format!("'{name}' is undecided: {why}"));
@@ -483,6 +483,11 @@ fn table(text: &mut String, results: &LineupResults, room: Option<usize>, has_a_
     );
     for candidate in &results.finished {
         let summary = &candidate.summary;
+        let provider = candidate.provider["name"].as_str().unwrap_or_default();
+        for other in candidate.stand_ins() {
+            let said = stood_in(&other, provider);
+            let _ = writeln!(text, "'{}': {said}", candidate.name);
+        }
         let answers = summary.answers();
         if answers.not_judged > 0 {
             let _ = writeln!(
@@ -820,6 +825,9 @@ fn against_the_baseline(text: &mut String, results: &LineupResults, ran: &[Candi
         return;
     };
     let _ = writeln!(text, "\nAgainst {}:", first.baseline);
+    if let Some(said) = compared_others(&[], &first.baseline_stand_ins) {
+        let _ = writeln!(text, "  {said}");
+    }
     for (name, comparison) in compared {
         if comparison.compared_cases() == 0 {
             let _ = writeln!(text, "  {name}  {NOTHING_COMPARED}");
@@ -914,6 +922,25 @@ mod tests {
         let mut text = String::new();
         shown(&mut text, results);
         text.trim().to_string()
+    }
+
+    #[test]
+    fn a_model_that_another_stood_in_for_is_named() {
+        let mut lineup = compared(&[("a", &[true; 2]), ("b", &[true; 2])]);
+        let a = &mut lineup.finished[0];
+        a.provider = json!({ "name": "a", "model": "large" });
+        let by = json!([
+            { "provider": "a", "model": "large", "trials": 1, "of": 2 },
+            { "provider": "a", "model": "small", "trials": 2, "in_part": 1, "of": 2 },
+        ]);
+        a.summary.answered_by = serde_json::from_value(by).expect("it reads");
+
+        let mut text = String::new();
+        table(&mut text, &lineup, None, false);
+
+        let said = "'a': 'a' (small) answered 2 of 2 trials, 1 of them in part, in the place of \
+                    its usual model\n";
+        assert!(text.contains(said), "{text}");
     }
 
     #[test]

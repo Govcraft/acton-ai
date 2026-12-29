@@ -19,6 +19,7 @@ fn trial(number: usize, went: Went) -> TrialResult {
     trial.error = (went == Down).then(|| TrialError {
         kind: "provider".to_string(),
         message: "no connection".to_string(),
+        waits: 0,
     });
     trial
 }
@@ -244,6 +245,7 @@ fn a_missing_sign_in_counts_against_no_model() {
         case.trials[0].error = Some(TrialError {
             kind: "configuration".to_string(),
             message: "nobody is signed in".to_string(),
+            waits: 0,
         });
     }
     out.cases[0] = good.cases[0].clone();
@@ -337,6 +339,7 @@ fn an_older_file_that_went_on_after_a_cap_is_no_result() {
         case.trials[0].error = Some(TrialError {
             kind: kind.to_string(),
             message: cap.to_string(),
+            waits: 0,
         });
     }
     assert!(!older.interrupted);

@@ -166,13 +166,8 @@ impl Outage {
             let why = "not sent: the provider had failed several times in a row";
             TrialError::of(FailureClass::Provider, why.to_string())
         });
-        if let Stage::GaveUp(waits @ 1..) = self.stage {
-            let waits = if waits == 1 {
-                "a wait"
-            } else {
-                &format!("{waits} waits")
-            };
-            why.message += &format!(" (after {waits} it still did not answer)");
+        if let Stage::GaveUp(waits) = self.stage {
+            why.waits = waits;
         }
         result.error = Some(why);
         Scored { result, ..scored }
