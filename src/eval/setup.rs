@@ -149,7 +149,11 @@ impl EvalSetup {
     /// [left alone](crate::llm::CircuitBreakerConfig) for a while, usually
     /// 30 seconds, and what is asked of it meanwhile is refused. A trial
     /// whose first request is refused so has sent nothing, spent nothing and
-    /// run no tool. It goes back in line, and no other begins. After that
+    /// run no tool. It goes back in line, and no other begins. So does one
+    /// for which no connection could be made, once the provider has answered
+    /// a trial of this evaluation: until then a wrong address is as likely.
+    /// It goes out again at once, as often in all as it takes failures to
+    /// leave the provider alone, and otherwise after the wait. After that
     /// while one trial is let out, and the others follow once the provider
     /// has answered it, which also starts the count again.
     ///
@@ -157,9 +161,8 @@ impl EvalSetup {
     /// not made. They are [not judged](super::TrialOutcome::NotJudged) and
     /// marked as [not sent](super::TrialResult::not_sent). Trials whose
     /// requests did go out and failed stay as they are: they are not made
-    /// again. Where each trial works in a [copy](Self::in_a_copy), each has
-    /// a provider of its own that knows nothing of the others' failures, so
-    /// there is nothing to wait for.
+    /// again. Trials that each work in a [copy](Self::in_a_copy) know of each
+    /// other's failures, so it is the same for them.
     pub const fn waits(mut self, times: usize) -> Self {
         self.waits = times;
         self

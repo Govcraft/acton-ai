@@ -1469,14 +1469,19 @@ account for all of it, the command exits with code 5, as a single run does when
 its provider fails, and the results have `"undecided": true` under `verdict`. Run it again. It exits with code 8 only
 when the bar is still missed with those trials counted as passes.
 
-A short outage costs only the trials that were out. A provider that failed several
+A short outage costs only the trials whose request had gone out. A provider that failed several
 times in a row, five unless you configured it otherwise, is left alone for 30 seconds.
 `eval` waits for that time, says so, tries one trial and goes on once that one is
 answered. After three waits in a row without an answer it gives up. The trials that are left
-are reported as not sent. An outage that begins with no more trials left than it takes
-failures, five here, is not waited out: each of them goes out and fails. A trial whose request went out and failed is not made again,
-because its tools may have changed something. It is the same with `--copy`, and models
-that ask the same provider know of each other's failures.
+are reported as not sent. It is the same with `--copy`, and models that ask the same provider
+know of each other's failures.
+
+A trial for which no connection could be made sent nothing, so it is made again too: at once
+at first, then after the wait. That begins when the provider has answered one trial. Until
+then a wrong address is as likely, and you hear of it without a wait. A trial whose request went out
+and failed is not made again, because its tools may have changed something. When requests
+fail in that way with no more trials left than it takes failures, five here, nothing is
+waited out: each of those trials goes out and fails.
 
 A provider can also take a request and say nothing. After a minute `eval` says once for
 that trial that it still has no answer, and when the request is given up: after the

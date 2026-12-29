@@ -3,10 +3,12 @@
 //! A provider that failed several times in a row refuses requests for a
 //! while. Trials that go on meanwhile come back within milliseconds, so an
 //! outage of seconds would cost the rest of an evaluation. A trial that was
-//! refused before it had sent anything goes back in line instead. The actor
-//! sets itself a timer for the time the provider named, lets one trial out
-//! after it, and the others once the provider has answered that one.
+//! refused before it had sent anything goes back in line instead, and so does
+//! one that got no connection. The actor sets itself a timer for the time the
+//! provider named, lets one trial out after it, and the others once the
+//! provider has answered that one.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use acton_reactive::prelude::*;
@@ -14,7 +16,9 @@ use futures::future::BoxFuture;
 use runtime::sync::CancellationToken;
 
 use super::results::{Scored, TrialError, TrialResult};
-use super::running::{lets_go, Actor, EvaluationWaits, StopEvaluation, TrialPutBack, TrialStarted};
+use super::running::{
+    lets_go, Actor, EvaluationWaits, Listener, StopEvaluation, TrialPutBack, TrialStarted,
+};
 use super::trial::Plan;
 use crate::again::bench::Trial;
 use crate::error::FailureClass;
@@ -38,6 +42,10 @@ pub(super) struct TryOne {
     number: u64,
 }
 
+/// To itself: a trial that got no connection can go out again.
+#[acton_message]
+pub(super) struct OutAgain;
+
 /// What the end of a trial says about the provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tried {
@@ -57,6 +65,11 @@ pub(super) struct Outage {
     in_a_row: usize,
     /// The waits so far.
     number: u64,
+    /// Whether the provider answered a trial of this evaluation.
+    answered: bool,
+    /// The trials that got no connection: how often each went back at once,
+    /// and what it came to last.
+    not_connected: BTreeMap<(usize, usize), (usize, Box<Scored>)>,
     stage: Stage,
 }
 
@@ -85,6 +98,38 @@ impl Outage {
         waits > 0 && !matches!(self.stage, Stage::GaveUp)
     }
 
+    /// Whether `trial`, which got no connection, may go out again.
+    ///
+    /// Not before the provider has answered in this evaluation: until then a
+    /// wrong address is as likely as an outage, and is to be said at once.
+    /// The one trial that finds out after a wait goes back however often it
+    /// has, since there are only so many waits.
+    ///
+    /// `waits` in a row are allowed, and a trial goes back at once `limit`
+    /// times.
+    pub(super) fn may_go_again(&self, trial: Trial, waits: usize, limit: usize) -> bool {
+        let times = self.not_connected.get(&(trial.case, trial.number));
+        let times = times.map_or(0, |(times, _)| *times);
+        self.may_wait(waits) && self.answered && limit > 0 && (times < limit || self.tries(trial))
+    }
+
+    /// Whether `trial` is out to see whether the provider answers.
+    fn tries(&self, trial: Trial) -> bool {
+        matches!(self.stage, Stage::Tries(one) if one == trial)
+    }
+
+    /// What a trial that got no connection comes to when it is made no more.
+    pub(super) fn not_made(&self, scored: Scored) -> Scored {
+        let key = (scored.case, scored.result.trial);
+        if !self.not_connected.contains_key(&key) {
+            return scored;
+        }
+        Scored {
+            result: scored.result.never_sent(),
+            ..scored
+        }
+    }
+
     /// Whether a wait begins now that `trial` was refused. Several can be out
     /// when the provider begins to refuse. Those that come back later join
     /// the wait, or leave it to the one that is out to find out more.
@@ -99,6 +144,7 @@ impl Outage {
     /// Notes that `trial` is over, and whether the provider answered it.
     pub(super) fn came_home(&mut self, trial: Trial, served: bool) -> Tried {
         if served {
+            self.answered = true;
             self.in_a_row = 0;
         }
         match self.stage {
@@ -140,13 +186,75 @@ impl Outage {
 pub(super) fn put_back(
     actor: &mut Actor,
     trial: Trial,
-    mut back: PutBack,
+    back: PutBack,
     after: Duration,
 ) -> BoxFuture<'static, ()> {
-    let model = &mut actor.model;
-    let (Some(plan), Some((listener, stop))) = (model.plan.clone(), model.heard_by()) else {
+    let Some((listener, stop)) = actor.model.heard_by() else {
         return Reply::ready();
     };
+    let Some(plan) = actor.model.plan.clone() else {
+        return Reply::ready();
+    };
+    let told = in_line_again(actor, &listener, trial, back);
+    let model = &mut actor.model;
+    let begins = model.outage.begins_with(trial);
+    if begins && model.outage.in_a_row >= plan.waits {
+        let given_up = give_up(actor, plan.waits);
+        return Reply::pending(async move {
+            told.await;
+            given_up.await;
+        });
+    }
+    let waits = begins.then(|| wait(actor, &plan, stop, after));
+    Reply::pending(async move {
+        told.await;
+        if let Some(waits) = waits {
+            listener.hears(waits).await;
+        }
+    })
+}
+
+/// Puts `trial`, which got no connection, first in line again and has it go
+/// out at once. After a few more such failures the provider is left alone,
+/// and then the evaluation waits for it.
+pub(super) fn go_again(actor: &mut Actor, trial: Trial, back: PutBack) -> BoxFuture<'static, ()> {
+    let Some((listener, _)) = actor.model.heard_by() else {
+        return Reply::ready();
+    };
+    let outage = &mut actor.model.outage;
+    let tries = outage.tries(trial);
+    let last = back.scored.clone();
+    let known = outage.not_connected.entry((trial.case, trial.number));
+    let (times, scored) = known.or_insert_with(|| (0, last.clone()));
+    *times += usize::from(!tries);
+    *scored = last;
+    let told = in_line_again(actor, &listener, trial, back);
+    let me = actor.handle().clone();
+    Reply::pending(async move {
+        told.await;
+        // Not from here: its record has to be gone before it begins one.
+        me.send(OutAgain).await;
+    })
+}
+
+/// The trials that can go out after one got no connection.
+pub(super) fn out_again(actor: &mut Actor) -> Vec<Trial> {
+    match actor.model.outage.stage {
+        // The one that was to find out has not, unless it is out again.
+        Stage::Tries(one) if actor.model.waits_again(one) => try_one(actor),
+        Stage::None => actor.model.queue.go_on(),
+        Stage::Tries(_) | Stage::Waits { .. } | Stage::GaveUp => Vec::new(),
+    }
+}
+
+/// Puts `trial` first in line. The future removes its record and tells
+/// whoever listens.
+fn in_line_again(
+    actor: &mut Actor,
+    listener: &Listener,
+    trial: Trial,
+    mut back: PutBack,
+) -> BoxFuture<'static, ()> {
     let put_back = TrialPutBack {
         id: back.started.id.clone(),
         case: back.started.case.clone(),
@@ -155,7 +263,11 @@ pub(super) fn put_back(
     };
     let record = back.started.record.clone();
     back.scored.result.record = None;
-    let removed = async move {
+    let model = &mut actor.model;
+    model.queue.put_back(trial);
+    model.back.insert((trial.case, trial.number), back);
+    let listener = listener.clone();
+    Box::pin(async move {
         // Before anyone hears that it is put back, and before it can begin
         // a second time under the same name.
         if let Some(record) = record {
@@ -163,26 +275,7 @@ pub(super) fn put_back(
                 tracing::debug!(%error, "the record of a trial that sent nothing");
             }
         }
-    };
-    model.queue.put_back(trial);
-    model.back.insert((trial.case, trial.number), back);
-
-    let begins = model.outage.begins_with(trial);
-    if begins && model.outage.in_a_row >= plan.waits {
-        let given_up = give_up(actor, plan.waits);
-        return Reply::pending(async move {
-            removed.await;
-            listener.hears(put_back).await;
-            given_up.await;
-        });
-    }
-    let told = begins.then(|| wait(actor, &plan, stop, after));
-    Reply::pending(async move {
-        removed.await;
         listener.hears(put_back).await;
-        if let Some(told) = told {
-            listener.hears(told).await;
-        }
     })
 }
 
@@ -251,8 +344,17 @@ fn give_up(actor: &mut Actor, waits: usize) -> BoxFuture<'static, ()> {
     let mut back = std::mem::take(&mut model.back);
     let times = if waits == 1 { "wait" } else { "waits" };
     let why = format!("not sent: the provider still did not answer after {waits} {times}");
+    let not_connected = std::mem::take(&mut model.outage.not_connected);
     model.queue.score_those_that_wait(|trial| {
-        let mut scored = match back.remove(&(trial.case, trial.number)) {
+        let key = (trial.case, trial.number);
+        // What happened to it says more than that it was not made again.
+        if let Some((_, last)) = not_connected.get(&key) {
+            let mut scored = Scored::clone(last);
+            scored.result.record = None;
+            scored.result = scored.result.never_sent();
+            return scored;
+        }
+        let mut scored = match back.remove(&key) {
             Some(refused) => *refused.scored,
             None => Scored {
                 case: trial.case,

@@ -39,7 +39,7 @@ use crate::checkpoint::{
     PendingToolCall, RoundProgress,
 };
 use crate::conversation::{AddedMessage, Addition};
-use crate::error::{ActonAIError, ProviderAttempt};
+use crate::error::{ActonAIError, NotSent, ProviderAttempt};
 use crate::extract::{repairs_exhausted_error, AnswerSpec, Capture, MAX_VALIDATION_REPAIRS};
 use crate::memory::{is_request, CompactionRecord, ContextWindow};
 use crate::messages::{
@@ -283,8 +283,8 @@ pub(super) enum Unserved {
         reason: String,
         /// What a person can do about it, where that is known.
         remedy: Option<Remedy>,
-        /// How long its circuit is still open, when that is all there is.
-        left_alone_for: Option<Duration>,
+        /// Why nothing was sent to it, when that is so.
+        not_sent: Option<NotSent>,
     },
     /// The budget refused, or the request could not be sent.
     Rejected(ActonAIError),
@@ -943,21 +943,21 @@ impl TurnMachine {
     /// one-entry list of providers that failed.
     fn unserved(&mut self, mut walk: Walk, why: Unserved) -> Step {
         let chained = self.config.providers.len() > 1;
-        let (reason, remedy, left_alone_for) = match why {
+        let (reason, remedy, not_sent) = match why {
             Unserved::Rejected(error) if !chained => return Step::fail(error),
             Unserved::Rejected(error) => (error.to_string(), error.remedy(), None),
             Unserved::Unavailable {
                 reason,
                 remedy,
-                left_alone_for,
-            } => (reason, remedy, left_alone_for),
+                not_sent,
+            } => (reason, remedy, not_sent),
         };
 
         let provider = self.provider(walk.candidate);
         tracing::warn!(%provider, %reason, "provider did not serve the round");
         let mut attempt = ProviderAttempt::new(provider.clone(), reason);
         attempt.remedy = remedy;
-        attempt.left_alone_for = left_alone_for.filter(|_| !self.sent);
+        attempt.not_sent = not_sent.filter(|_| !self.sent);
         walk.failures.push(attempt);
         walk.candidate += 1;
 
@@ -991,7 +991,7 @@ impl TurnMachine {
         // Spent whether or not the answer is usable.
         self.token_count += result.token_count;
         self.usage += result.usage;
-        self.sent |= result.left_alone_for.is_none();
+        self.sent |= result.not_sent.is_none();
 
         if result.stop_reason == StopReason::Error {
             // Sent once more with the roles in turn, and so for the rest of
@@ -1043,11 +1043,11 @@ impl TurnMachine {
             transient_error,
             failure_reason,
             remedy,
-            left_alone_for,
+            not_sent,
             sign_in_required,
             ..
         } = result;
-        let left_alone_for = left_alone_for.filter(|_| !self.sent);
+        let not_sent = not_sent.filter(|_| !self.sent);
         let provider = self.provider(walk.candidate);
 
         if let Some(reason) = transient_error {
@@ -1111,12 +1111,12 @@ impl TurnMachine {
             (true, Some(reason)) => Unserved::Unavailable {
                 reason,
                 remedy,
-                left_alone_for,
+                not_sent,
             },
             (true, None) => Unserved::Unavailable {
                 reason: "the round failed; see provider logs for details".to_string(),
                 remedy,
-                left_alone_for,
+                not_sent,
             },
             // A provider's failure, named as one: a caller deciding whether
             // to run again has to tell it from a failure of the turn itself.
@@ -1125,7 +1125,7 @@ impl TurnMachine {
             (false, Some(reason)) => Unserved::Rejected(
                 ActonAIError::provider_error(format!("provider '{provider}': {reason}"))
                     .with_remedy(remedy)
-                    .with_left_alone_for(left_alone_for),
+                    .with_not_sent(not_sent),
             ),
             (false, None) => Unserved::Rejected(ActonAIError::provider_error(
                 "the request failed; see provider logs for details",
@@ -1770,7 +1770,7 @@ mod tests {
                 transient_error: None,
                 failure_reason: None,
                 remedy: None,
-                left_alone_for: None,
+                not_sent: None,
                 sign_in_required: false,
                 user_after_tools_refused: false,
                 request_refused: None,
@@ -2580,7 +2580,7 @@ mod tests {
         Unserved::Unavailable {
             reason: reason.to_string(),
             remedy: None,
-            left_alone_for: None,
+            not_sent: None,
         }
     }
 
@@ -2609,7 +2609,7 @@ mod tests {
     fn refused_for(time: Duration) -> Event {
         let mut event = failed_because("it is left alone for now");
         if let Event::RoundEnded { result, .. } = &mut event {
-            result.left_alone_for = Some(time);
+            result.not_sent = Some(NotSent::LeftAlone(time));
         }
         event
     }
@@ -2632,6 +2632,34 @@ mod tests {
             panic!("the turn did not fail");
         };
         assert_eq!(error.left_alone_for(), None);
+    }
+
+    /// A round for which no connection to the provider could be made.
+    fn not_connected() -> Event {
+        let mut event = failed_because("the provider could not be reached");
+        if let Event::RoundEnded { result, .. } = &mut event {
+            result.not_sent = Some(NotSent::NoConnection);
+        }
+        event
+    }
+
+    #[test]
+    fn a_turn_that_reached_nobody_says_so_and_only_with_its_first_request() {
+        let mut machine = start(config());
+        admit(&mut machine);
+        let Next::Finish(Err(error)) = machine.step(not_connected()).next else {
+            panic!("the turn did not fail");
+        };
+        assert!(error.had_no_connection(), "{error:?}");
+        assert_eq!(error.left_alone_for(), None);
+
+        let mut machine = start(config());
+        machine.sent = true;
+        admit(&mut machine);
+        let Next::Finish(Err(error)) = machine.step(not_connected()).next else {
+            panic!("the turn did not fail");
+        };
+        assert!(!error.had_no_connection(), "{error:?}");
     }
 
     /// A round that failed because the key of `provider` was refused.

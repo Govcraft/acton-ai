@@ -104,6 +104,12 @@ pub(super) enum Home {
         /// What it comes to when it is not made again.
         scored: Box<Scored>,
     },
+    /// No connection to the provider could be made for its first request.
+    /// Nothing ran here either.
+    NotConnected {
+        /// What it comes to when it is not made again.
+        scored: Box<Scored>,
+    },
     /// The end of the evaluation kept it from finishing.
     Stopped,
     /// A spending cap ended it, which says nothing about the answers and
@@ -142,6 +148,19 @@ impl Plan {
     /// How many trials there are to run.
     pub(super) const fn planned(&self) -> usize {
         self.cases.len().saturating_mul(self.trials)
+    }
+
+    /// How often a trial is made again at once when no connection to the
+    /// provider could be made. As many failures in a row have the provider
+    /// left alone, and then the evaluation waits. A provider that never is
+    /// left alone would be asked for good, so there it is not done.
+    pub(super) fn made_again(&self) -> usize {
+        let engine = self.job.engine();
+        let provider = engine.inner.roster.get(&self.job.facts().provider);
+        let breaker = provider.map(|it| it.facts.breaker);
+        breaker.filter(|it| it.enabled).map_or(0, |it| {
+            usize::try_from(it.failure_threshold).unwrap_or(usize::MAX)
+        })
     }
 
     /// The cases' IDs, in the dataset's order.
@@ -215,7 +234,9 @@ impl Plan {
                 self.score(by, trial, run, stop).await
             }
         };
-        if let Home::Scored(scored) | Home::NotSent { scored, .. } = &mut home {
+        if let Home::Scored(scored) | Home::NotSent { scored, .. } | Home::NotConnected { scored } =
+            &mut home
+        {
             without_keys(&mut scored.result, &self.keys().await);
         }
         home
@@ -329,6 +350,12 @@ impl Plan {
                 });
                 let after = error.left_alone_for().unwrap_or_default();
                 return Home::NotSent { after, scored };
+            }
+            (JobEnding::Failed(error), ..) if error.had_no_connection() => {
+                result.error = Some(TrialError::of(error.class(), error.to_string()));
+                let case = trial.case;
+                let scored = Box::new(Scored { case, result });
+                return Home::NotConnected { scored };
             }
             (JobEnding::Failed(error), ..) => {
                 result.error = Some(TrialError::of(error.class(), error.to_string()));

@@ -831,6 +831,52 @@ async fn the_configured_timeout_ends_a_client_that_never_answers() {
     ai.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn a_turn_says_when_no_connection_was_made_and_it_sent_nothing() {
+    let nobody = || Err(LLMError::connection_failed("nobody is there"));
+    // With and without a request that the provider answered before.
+    for (answers, none) in [
+        (vec![nobody()], true),
+        (
+            vec![Err(LLMError::rate_limited(Duration::ZERO)), nobody()],
+            false,
+        ),
+        (vec![Err(LLMError::network("lost"))], false),
+    ] {
+        let client = ScriptedClient::new(answers);
+        let ai = runtime("custom-client-unreached", config(), client).await;
+        let error = ai.prompt("go").collect().await.expect_err("no answer");
+        assert_eq!(error.had_no_connection(), none, "{error:?}");
+        ai.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_chain_had_no_connection_when_nobody_in_it_was_reached() {
+    let nobody = || Err(LLMError::connection_failed("nobody is there"));
+    for (backup, none) in [(nobody(), true), (Err(LLMError::network("lost")), false)] {
+        let ai = ActonAI::builder()
+            .app_name("custom-client-unreached-chain")
+            .provider_client(
+                "primary",
+                ProviderConfig::custom("primary-model").with_failover(["backup"]),
+                ScriptedClient::new([nobody()]),
+            )
+            .provider_client(
+                "backup",
+                ProviderConfig::custom("backup-model"),
+                ScriptedClient::new([backup]),
+            )
+            .default_provider("primary")
+            .launch()
+            .await
+            .expect("the runtime must launch");
+        let error = ai.prompt("go").collect().await.expect_err("no answer");
+        assert_eq!(error.had_no_connection(), none, "{error:?}");
+        ai.shutdown().await.unwrap();
+    }
+}
+
 /// A client that falls silent after the first word of its answer.
 #[derive(Debug)]
 struct FallsSilent;
