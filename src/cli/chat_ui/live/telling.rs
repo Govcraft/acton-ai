@@ -27,7 +27,7 @@ use crate::cli::setup;
 use crate::facade::ActonAI;
 use crate::memory::{claims_a_change_it_did_not_make, MEMORY_UNCHANGED_NOTE};
 use crate::record::{Recorded, TurnReceipt};
-use crate::session::row::RowId;
+use crate::session::row::{RowId, What};
 use crate::session::sessions::Session;
 use crate::session::view::{EndedTurn, Step, View, Without};
 use crate::stream::CollectedResponse;
@@ -146,7 +146,7 @@ impl Sources {
         let over = match &ended {
             Some(ended) => {
                 passed.ended = Some(ended.turn.clone());
-                Some(self.over(ended).await)
+                Some(self.over(ended, &view).await)
             }
             None => None,
         };
@@ -160,7 +160,7 @@ impl Sources {
     }
 
     /// What goes under a turn that ended.
-    async fn over(&self, last: &EndedTurn) -> Over {
+    async fn over(&self, last: &EndedTurn, view: &View) -> Over {
         let recorded = last.record.as_ref().and_then(|record| record.as_ref().ok());
         let receipt = recorded.map(receipt_of);
         let answered = last.result.as_ref().ok();
@@ -169,10 +169,23 @@ impl Sources {
             let earlier = recorded.earlier_setup.as_ref();
             (earlier, &recorded.receipt.setups[..])
         });
-        let mut notes: Vec<Line> = setup::said_of_turn(earlier, setups)
-            .into_iter()
-            .map(|said| Line::dim(format!("  {said}")))
+        // The chat's own provider did not answer this turn or the one before.
+        let answers = view.rows.iter().rev().filter_map(|row| match &row.what {
+            What::Answer(answer) => Some(answer),
+            _ => None,
+        });
+        let stood_in = answers.take(2).any(|answer| answer.stand_in.is_some());
+        let by = answered.map_or(&[][..], |response| &response.answered_by);
+        let news = last.news_of_stand_ins.iter();
+        let mut notes: Vec<Line> = news
+            .map(|news| Line::of(Tone::Busy, format!("  {}", setup::said_of_stand_in(news))))
             .collect();
+        let of_setup = setup::said_of_turn(earlier, setups, by, stood_in);
+        notes.extend(
+            of_setup
+                .into_iter()
+                .map(|said| Line::dim(format!("  {said}"))),
+        );
         if answered.is_some_and(CollectedResponse::is_truncated) {
             notes.push(Line::of(Tone::Busy, format!("  {CUT_OFF_IN_CHAT}")));
         }
@@ -205,7 +218,12 @@ impl Sources {
             brief: receipt.as_ref().map(Receipt::brief),
             spend: self.spend().await,
             plans: self.plans().await,
-            setup: setups.first().map(|setup| setup.id().short()),
+            // Of who answered last, which the status row names.
+            setup: by
+                .last()
+                .and_then(|by| setups.iter().find(|setup| setup.provider() == by.provider))
+                .or(setups.first())
+                .map(|setup| setup.id().short()),
             notes,
             sources: sources::lines(&drew_on),
         }

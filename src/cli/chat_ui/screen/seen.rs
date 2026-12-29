@@ -228,6 +228,7 @@ impl Screen {
         self.chats.seen(view);
         self.seen_plan(view);
         self.context(view.room);
+        self.stand_in.clone_from(&view.stand_in);
         self.seen_errand_over(view, did);
         if !self.seen_command_over(view, now) {
             return false;

@@ -41,10 +41,12 @@ use crate::checkpoint::{
 use crate::conversation::{AddedMessage, Addition};
 use crate::error::{ActonAIError, ProviderAttempt, ProviderFault};
 use crate::extract::{repairs_exhausted_error, AnswerSpec, Capture, MAX_VALIDATION_REPAIRS};
+use crate::llm::StoodIn;
 use crate::memory::{is_request, CompactionRecord, ContextWindow};
 use crate::messages::{
     ContentPart, Image, Message, MessageRole, StopReason, ToolCall, ToolChoice, Usage,
 };
+use crate::record::AnsweredBy;
 use crate::remedy::Remedy;
 use crate::stream::{CollectedResponse, ExecutedToolCall};
 use crate::tools::builtins::{
@@ -464,6 +466,9 @@ struct Walk {
     /// What this provider's round failed with before it was dispatched again,
     /// and what a person can do about it.
     failed: Option<(String, Option<Remedy>)>,
+    /// What to say of each earlier provider once another one has answered.
+    /// Who that is stays open until then.
+    passed_over: Vec<StoodIn>,
 }
 
 /// What to do once progress is stored.
@@ -554,6 +559,10 @@ pub(super) struct TurnMachine {
     refused_now: BTreeSet<Served>,
     /// The images the last answer was given without.
     images_left_out: Option<ImagesLeftOut>,
+    /// Who answered so far.
+    answered_by: Vec<AnsweredBy>,
+    /// Who did in the place of another one.
+    stood_in: Vec<StoodIn>,
     /// Whether the rounds are still changing anything.
     progress: Progress,
     /// Replies in a row that said nothing and asked for nothing.
@@ -593,6 +602,8 @@ impl TurnMachine {
             refused_anyway: BTreeSet::new(),
             refused_now: BTreeSet::new(),
             images_left_out: None,
+            answered_by: Vec::new(),
+            stood_in: Vec::new(),
         }
     }
 
@@ -963,6 +974,13 @@ impl TurnMachine {
             %reason,
             "provider did not serve the round"
         );
+        walk.passed_over.push(StoodIn {
+            instead_of: provider.clone(),
+            reason: reason.clone(),
+            fault,
+            remedy: remedy.clone(),
+            by: AnsweredBy::default(),
+        });
         let mut attempt = ProviderAttempt::new(provider.clone(), reason);
         attempt.remedy = remedy;
         attempt.fault = self.for_the_turn(fault);
@@ -1043,7 +1061,32 @@ impl TurnMachine {
             );
         }
         let learned = self.answered_without_images(walk.candidate);
+        self.notes_who_answered(walk, &result.model);
         self.round_served(correlation_id, result).after(learned)
+    }
+
+    /// Notes who answered the round that `walk` was for, with this `model`,
+    /// and in whose place.
+    fn notes_who_answered(&mut self, walk: Walk, model: &str) {
+        let (provider, configured) = self.served_by(walk.candidate);
+        let model = if model.is_empty() {
+            configured
+        } else {
+            model.to_string()
+        };
+        let by = AnsweredBy { model, provider };
+        for passed in walk.passed_over {
+            let stood_in = StoodIn {
+                by: by.clone(),
+                ..passed
+            };
+            if !self.stood_in.iter().any(|it| stood_in.is_known_from(it)) {
+                self.stood_in.push(stood_in);
+            }
+        }
+        if !self.answered_by.contains(&by) {
+            self.answered_by.push(by);
+        }
     }
 
     /// What a round's `fault` says of the turn. That nothing was sent it says
@@ -1559,7 +1602,11 @@ impl TurnMachine {
         .with_usage(self.usage)
         .with_plan(self.plan.take())
         .with_compactions(std::mem::take(&mut self.compactions))
-        .with_images_left_out(self.images_left_out.take());
+        .with_images_left_out(self.images_left_out.take())
+        .with_answered_by(
+            std::mem::take(&mut self.answered_by),
+            std::mem::take(&mut self.stood_in),
+        );
         let completion = Box::new(Completion {
             response,
             structured_output,
@@ -2802,6 +2849,51 @@ mod tests {
         let error = failure(machine.step(failed(None)));
         assert!(error.contains("`primary`: circuit open"), "{error}");
         assert!(error.contains("`backup`: the round failed"), "{error}");
+    }
+
+    #[test]
+    fn a_turn_says_who_answered_and_in_whose_place() {
+        let mut machine = start(TurnConfig {
+            providers: vec!["primary".to_string(), "backup".to_string()],
+            ..config()
+        });
+        // The first one is passed over in each round, for three reasons.
+        // How long it is left alone still is not another one.
+        let left_alone = |secs| Unserved::Unavailable {
+            reason: format!("circuit open for another {secs}s"),
+            remedy: None,
+            fault: Some(ProviderFault::LeftAlone(Duration::from_secs(secs))),
+        };
+        for unserved in [None, Some(left_alone(9)), Some(left_alone(5))] {
+            if let Some(unserved) = unserved {
+                machine.step(Event::Unserved(unserved));
+            } else {
+                admit(&mut machine);
+                machine.step(failed_for_its_key("primary"));
+            }
+            admit(&mut machine);
+            look_once(&mut machine, "1");
+        }
+        machine.step(Event::Unserved(unavailable("it was gone")));
+        admit(&mut machine);
+        let response = completed(machine.step(answer("Done."))).response;
+
+        let by = AnsweredBy {
+            provider: "backup".to_string(),
+            model: "model".to_string(),
+        };
+        assert_eq!(response.answered_by, std::slice::from_ref(&by));
+        let reasons: Vec<&str> = response
+            .stood_in
+            .iter()
+            .map(|it| it.reason.as_str())
+            .collect();
+        assert_eq!(reasons, ["the API key was refused", "it was gone"]);
+        assert!(response
+            .stood_in
+            .iter()
+            .all(|it| it.instead_of == "primary" && it.by == by));
+        assert_eq!(response.stood_in[0].remedy, Some(key_for("primary")));
     }
 
     #[test]

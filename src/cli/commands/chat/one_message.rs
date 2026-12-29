@@ -9,11 +9,15 @@ use super::arriving::Arriving;
 use super::ChatResponse;
 use crate::cli::chat_changes::ChatChanges;
 use crate::cli::chat_records::ChatRecords;
+use crate::cli::error::SENT_NOTHING;
 use crate::cli::error::{CliError, CliErrorKind};
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
+use crate::cli::runtime::show_failed_requests;
+use crate::cli::setup::said_of_stand_in;
 use crate::cli::stopping::{answer_ends, CHAT_SAVES_WITHIN};
 use crate::config::conversation::ConversationSettings;
 use crate::conversation::Conversation;
+use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::memory::MemoryTold;
 use crate::session::chat::{Submit, TryAgain, CLOSE_LIMIT};
@@ -96,6 +100,17 @@ impl Chat<'_> {
         }
         session.close(CLOSE_LIMIT).await;
         let (last, _) = ended?;
+        if last.result.is_err() {
+            show_failed_requests();
+        }
+        if !output.is_quiet() {
+            for news in &last.news_of_stand_ins {
+                let _ = output.status(&said_of_stand_in(news));
+            }
+            if last.result.as_ref().is_err_and(ActonAIError::sent_nothing) {
+                let _ = output.status(SENT_NOTHING);
+            }
+        }
         // A failed turn ends the command with its own error.
         if let Err(error) = &last.result {
             return Err(error.clone().into());

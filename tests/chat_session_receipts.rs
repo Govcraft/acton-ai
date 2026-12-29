@@ -211,6 +211,87 @@ async fn an_answer_of_the_backup_costs_what_the_backup_takes() {
     }
 }
 
+/// The chat's own provider refuses each question, then fails for another
+/// reason, answers, and fails as before. The person hears of each once, and
+/// again of what comes back after an answer.
+#[tokio::test]
+async fn who_answers_instead_is_news_once_for_each_reason() {
+    let first = MockServer::start(vec![
+        Round::refused(401, "no such key sk-secret"),
+        Round::refused(401, "no such key sk-secret"),
+        Round::refused(404, "no such model"),
+        Round::text("I am back."),
+        Round::refused(404, "no such model"),
+        Round::refused(404, "no such model"),
+    ])
+    .await;
+    let texts = ["One.", "Two.", "Three.", "Five.", "Six."].map(Round::text);
+    let backup = MockServer::start(texts.to_vec()).await;
+    let config = format!(
+        "default_provider = \"{PROVIDER}\"\n{}failover = [\"backup\"]\n{}",
+        provider_toml(PROVIDER, &first, "large"),
+        provider_toml("backup", &backup, "small"),
+    );
+    let ai = ActonAI::builder()
+        .app_name("chat-session-stand-in")
+        .apply_config(acton_ai::config::from_str(&config).expect("it parses"))
+        .expect("it applies")
+        .launch()
+        .await
+        .expect("it launches");
+    let folder = tempfile::tempdir().expect("a folder");
+    let store = store(&ai, &folder).await;
+    let sessions = Sessions::start(&ai).await;
+    let session = open(&ai, &store, &sessions).await;
+
+    let mut reasons = Vec::new();
+    for (question, stands_in) in [
+        ("one", true),
+        ("two", true),
+        ("three", true),
+        ("four", false),
+        ("five", true),
+        ("six", true),
+    ] {
+        let answer = answer(&session, question).await;
+        let view = session.view();
+        let asked = answer.answered_by.expect("it is known");
+        assert_eq!(asked.provider, PROVIDER);
+        assert_eq!(answer.stand_in, view.stand_in);
+        let who = view.stand_in.as_ref().map(|by| by.provider.as_str());
+        assert_eq!(who, stands_in.then_some("backup"), "{question}");
+        let ended = view.last_turn.expect("it ended");
+        let news = ended.news_of_stand_ins.iter();
+        reasons.push(news.map(|it| it.reason.clone()).collect::<Vec<_>>());
+    }
+    assert!(reasons[0][0].contains("the API key was refused"));
+    assert!(reasons[2][0].contains("was not found"), "{reasons:?}");
+    let counts: Vec<usize> = reasons.iter().map(Vec::len).collect();
+    assert_eq!(counts, [1, 0, 1, 0, 1, 0]);
+    assert!(!format!("{reasons:?}").contains("sk-secret"));
+
+    // A saved answer still says who gave it.
+    session.close(CLOSE_LIMIT).await;
+    let again = open(&ai, &store, &sessions).await;
+    let rows = again.view().rows;
+    let stood_in = rows.iter().filter_map(|row| match &row.what {
+        What::Answer(answer) => Some(answer.stand_in.as_ref().map(|by| by.model.clone())),
+        _ => None,
+    });
+    let small = Some("small".to_string());
+    assert_eq!(
+        stood_in.collect::<Vec<_>>(),
+        [
+            small.clone(),
+            small.clone(),
+            small.clone(),
+            None,
+            small.clone(),
+            small
+        ]
+    );
+}
+
 /// An agent asks another one, and the receipt has what all of them used. It
 /// is what the turn's own record says, which the CLI shows.
 #[tokio::test]

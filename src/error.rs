@@ -507,7 +507,8 @@ pub enum ProviderFault {
     /// It was sent nothing. No connection to it could be made.
     NoConnection,
     /// It works, and refused this request: it does not know the model or the
-    /// key, say, or the conversation is too long for it.
+    /// key, say, or the conversation is too long for it. Also when its
+    /// settings don't fit together, so that no request could be made.
     Refused,
 }
 
@@ -704,6 +705,14 @@ impl ActonAIError {
             }
             _ => false,
         }
+    }
+
+    /// Whether nothing was sent to a model, so that the turn cost nothing:
+    /// its provider [was left alone](Self::left_alone_for), or
+    /// [could not be connected to](Self::had_no_connection).
+    #[must_use]
+    pub fn sent_nothing(&self) -> bool {
+        self.left_alone_for().is_some() || self.had_no_connection()
     }
 
     /// Whether the provider works and refused what the turn asked of it.

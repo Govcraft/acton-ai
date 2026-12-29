@@ -34,6 +34,7 @@ use clap::{Parser, Subcommand};
 use error::exit_code;
 use output::{OutputMode, OutputWriter};
 pub use overrides::{ConfigOverrides, ConfigSource};
+use runtime::FailedRequests;
 use std::path::PathBuf;
 
 /// The name the binary is built and documented under.
@@ -367,8 +368,12 @@ pub enum Commands {
 /// Returns the process exit code.
 pub async fn run(mut cli: Cli) -> i32 {
     cli.overrides.trust_project = cli.trust.trust_project_config;
-    let says_failures_itself = matches!(cli.command, Commands::Eval(_));
-    runtime::init_tracing(cli.verbose, cli.quiet, says_failures_itself);
+    let failed_requests = match cli.command {
+        Commands::Eval(_) => FailedRequests::Nowhere,
+        Commands::Chat(_) => FailedRequests::NotOnScreen,
+        _ => FailedRequests::WithTheRest,
+    };
+    runtime::init_tracing(cli.verbose, cli.quiet, failed_requests);
 
     let mode = if cli.json {
         OutputMode::Json

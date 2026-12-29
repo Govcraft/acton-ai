@@ -130,6 +130,101 @@ async fn an_answer_that_was_cut_off_says_so_under_it() {
     }
 }
 
+/// At both prompts, once and not under each answer. The log keeps out of it.
+#[tokio::test]
+async fn who_answers_for_a_provider_that_refuses_is_said_once() {
+    for screen in ["classic", "pinned"] {
+        let refused = || Round::refused(401, "no such key");
+        let first = MockServer::start(vec![refused(), refused()]).await;
+        let answers = ["One it is.", "Two it is."].map(Round::text);
+        let gemma = MockServer::start(answers.to_vec()).await;
+        let dir = project(&first);
+        let config = format!(
+            "default_provider = \"first\"\n{}\nfailover = [\"gemma\"]\n{}\n\
+             [persistence]\ndb_path = \"chats.db\"\n",
+            first.provider_toml("first", "large"),
+            gemma.provider_toml("gemma", "small"),
+        );
+        std::fs::write(dir.path().join("acton-ai.toml"), config).expect("config is written");
+        let mut command = chat(dir.path());
+        command.env("ACTON_AI_CHAT_UI", screen);
+        let drawn = if screen == "classic" {
+            let steps: &[(&[&str], Then)] = &[
+                (&[PROMPT], Then::Enter("one")),
+                (&["answers instead", PROMPT], Then::Enter("two")),
+                (&["Two it is.", PROMPT], LEAVE),
+            ];
+            at_a_prompt(command, steps).await
+        } else {
+            let steps: &[(&[&str], Then)] = &[
+                (&["Message the model"], Then::Enter("one")),
+                (&["answers instead", "recorded"], Then::Enter("two")),
+                (&["Two it is.", "recorded"], LEAVE),
+            ];
+            on_a_terminal(command, steps).await
+        };
+        let shown = words(&drawn);
+        let line = "'first' refused the API key; 'gemma' answers instead";
+        in_order(&shown, &["One it is.", line, "Two it is."]);
+        assert_eq!(shown.matches(line).count(), 1, "{shown}");
+        for other in ["ERROR", "answered part", "setup changed"] {
+            assert!(!shown.contains(other), "{other}: {shown}");
+        }
+    }
+}
+
+/// What the log kept of a turn that was stopped is not shown under a later
+/// one that fails.
+#[tokio::test]
+async fn a_stopped_turn_leaves_none_of_its_log_for_a_later_failure() {
+    let first = MockServer::start(vec![
+        Round::refused(401, "the early word"),
+        Round::refused(401, "the later word"),
+    ])
+    .await;
+    let slow = Round::text_by_word("alpha beta gamma delta epsilon zeta eta theta");
+    let gemma = MockServer::start(vec![
+        slow.paced(Duration::from_millis(400)),
+        Round::refused(401, "no key either"),
+    ])
+    .await;
+    let dir = project(&first);
+    let config = format!(
+        "default_provider = \"first\"\n{}\nfailover = [\"gemma\"]\n{}",
+        first.provider_toml("first", "large"),
+        gemma.provider_toml("gemma", "small"),
+    );
+    std::fs::write(dir.path().join("acton-ai.toml"), config).expect("config is written");
+    let steps: &[(&[&str], Then)] = &[
+        (&[PROMPT], Then::Enter("one")),
+        (&["beta"], Then::Interrupt),
+        (&["canceled", PROMPT], Then::Enter("two")),
+        (&["still in the chat", PROMPT], LEAVE),
+    ];
+    let shown = words(&at_a_prompt(chat(dir.path()), steps).await);
+    assert!(shown.contains("the later word"), "{shown}");
+    assert!(!shown.contains("the early word"), "{shown}");
+}
+
+#[tokio::test]
+async fn a_turn_that_reached_nobody_says_that_it_cost_nothing() {
+    let server = MockServer::start(vec![]).await;
+    let dir = project(&server);
+    let gone = mock_llm::RefusedAddress::hold().address();
+    let config = server.provider_toml("local", "scripted");
+    let config = config.replace(server.base_url(), &format!("http://{gone}/v1"));
+    std::fs::write(dir.path().join("acton-ai.toml"), config).expect("config is written");
+    let steps: &[(&[&str], Then)] = &[
+        (&[PROMPT], Then::Enter("one")),
+        (&["this cost nothing", PROMPT], LEAVE),
+    ];
+    let shown = words(&at_a_prompt(chat(dir.path()), steps).await);
+    in_order(
+        &shown,
+        &["could not be reached", "Nothing was sent", "/retry"],
+    );
+}
+
 #[tokio::test]
 async fn ctrl_c_stops_the_turn_and_retry_takes_it_up_after_the_chat_was_left() {
     let server = MockServer::start(vec![

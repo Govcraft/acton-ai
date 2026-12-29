@@ -9,6 +9,9 @@ use crate::memory::PersistenceError;
 use crate::remedy::Remedy;
 use std::fmt;
 
+/// Said beside a failure of a turn that sent nothing to a model.
+pub(crate) const SENT_NOTHING: &str = "Nothing was sent to the model, so this cost nothing.";
+
 /// Exit codes for the CLI.
 pub mod exit_code {
     /// Successful execution.

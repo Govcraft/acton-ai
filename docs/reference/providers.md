@@ -525,4 +525,6 @@ cooldown_secs = 30
 enabled = true
 ```
 
+`CollectedResponse::answered_by` names who answered a turn, and `CollectedResponse::stood_in` each provider that did not and why. A chat says so [once for each reason](cli.md#when-another-provider-answers).
+
 See [the failover example](../../examples/failover.rs) for a complete application.

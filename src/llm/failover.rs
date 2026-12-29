@@ -2,6 +2,10 @@
 
 use acton_llm::breaker::BreakerState;
 use acton_reactive::prelude::*;
+
+use crate::error::ProviderFault;
+use crate::record::AnsweredBy;
+use crate::remedy::Remedy;
 use std::time::{Duration, Instant};
 
 /// Asks a provider actor how its circuit breaker stands.
@@ -105,6 +109,40 @@ impl std::fmt::Display for ProviderHealth {
             ),
             Self::HalfOpen => write!(f, "circuit half-open; next request probes"),
         }
+    }
+}
+
+/// A provider of a turn's failover chain did not serve, and one after it
+/// answered instead.
+///
+/// [`CollectedResponse::stood_in`](crate::stream::CollectedResponse::stood_in)
+/// has those of a turn. A chat shows each once:
+/// [`EndedTurn::news_of_stand_ins`](crate::session::view::EndedTurn::news_of_stand_ins).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StoodIn {
+    /// The provider that did not serve.
+    pub instead_of: String,
+    /// Why, in our own words and never the server's.
+    pub reason: String,
+    /// What its failure was, where that decides what to do next.
+    pub fault: Option<ProviderFault>,
+    /// What a person can do about it, where the failure tells.
+    pub remedy: Option<Remedy>,
+    /// Who answered.
+    pub by: AnsweredBy,
+}
+
+impl StoodIn {
+    /// Whether this says nothing new to somebody who was last told `before`
+    /// of the same provider. How long it is still left alone changes with
+    /// every request.
+    #[must_use]
+    pub fn is_known_from(&self, before: &Self) -> bool {
+        let left_alone = matches!(self.fault, Some(ProviderFault::LeftAlone(_)));
+        self.instead_of == before.instead_of
+            && self.by.provider == before.by.provider
+            && (left_alone || self.reason == before.reason)
     }
 }
 

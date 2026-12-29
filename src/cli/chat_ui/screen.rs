@@ -28,7 +28,7 @@ use crate::messages::{Image, LLMStreamToolResult, ToolCall};
 use crate::policy::Refused;
 use crate::record::HistoryRoom;
 use crate::session::asked::AskedCall;
-use crate::session::note::{Returned, Tool};
+use crate::session::note::{AnsweredBy, Returned, Tool};
 use crate::session::row::{Question, RowId};
 use crate::shell::{self, Ending, Shared};
 use crate::skills::StartedSkill;
@@ -551,6 +551,9 @@ pub(crate) struct Screen {
     viewer: Option<Viewer>,
     /// The short form of the setup the chat's last turn was made with.
     setup: Option<String>,
+    /// Who answers in the place of the chat's own provider, which could not
+    /// when it was last asked.
+    stand_in: Option<Arc<AnsweredBy>>,
     /// What is said under the line on what the turn took.
     notes: Vec<Line>,
     /// The web pages the turn that is ending drew on.
@@ -623,6 +626,7 @@ impl Screen {
             kept: Vec::new(),
             viewer: None,
             setup: None,
+            stand_in: None,
             notes: Vec::new(),
             sources: Vec::new(),
             files: FileList::default(),
@@ -2970,12 +2974,11 @@ impl Screen {
             .filter(|_| with_setup)
             .map(|setup| format!("setup {setup}"))
             .unwrap_or_default();
-        let mut parts = vec![
-            session.as_str(),
-            self.facts.model.as_str(),
-            setup.as_str(),
-            safety,
-        ];
+        let model = self
+            .stand_in
+            .as_ref()
+            .map_or(&self.facts.model, |by| &by.model);
+        let mut parts = vec![session.as_str(), model.as_str(), setup.as_str(), safety];
         parts.retain(|part| !part.is_empty());
         Line::dim(format!("  {}", parts.join(" · ")))
     }
@@ -2984,11 +2987,15 @@ impl Screen {
         let mut parts: Vec<(Tone, String)> = Vec::new();
         // A plan is not paid for by the request, so it is named before any
         // dollars, which are other providers'.
-        if let Some(plan) = self.plans.get(&self.facts.provider) {
+        let provider = self
+            .stand_in
+            .as_ref()
+            .map_or(&self.facts.provider, |by| &by.provider);
+        if let Some(plan) = self.plans.get(provider) {
             let tone = if plan.at_cap() { Tone::Busy } else { Tone::Dim };
             parts.push((tone, plan.said()));
         }
-        if let Some(spend) = self.spend.while_on(&self.facts.provider) {
+        if let Some(spend) = self.spend.while_on(provider) {
             // At the cap the next request is refused, which is worth more
             // than a dim figure.
             let tone = match spend.cap_microusd {
@@ -4821,6 +4828,27 @@ mod tests {
             Line::of(Tone::Busy, "ChatGPT plan · 2.0M of 2.0M tokens")
                 .with(Tone::Dim, " · 41% context")
         );
+    }
+
+    #[test]
+    fn the_status_row_names_who_answers_for_the_chats_own_provider() {
+        use crate::cli::chat_ui::screen::Latest;
+        use crate::session::note::Sent;
+
+        let now = Instant::now();
+        let mut screen = wide(120);
+        let gemma = AnsweredBy::new("backup", "gemma-4", Sent::Here);
+        let mut latest = Latest::default();
+        latest.view.stand_in = Some(Arc::new(gemma));
+        screen.seen(&mut latest, now, &mut Vec::new());
+        let row = status(&screen, now);
+        assert!(row.starts_with("  gemma-4 · "), "{row}");
+        assert!(!row.contains("claude"), "{row}");
+
+        latest.view.stand_in = None;
+        screen.seen(&mut latest, now, &mut Vec::new());
+        let row = status(&screen, now);
+        assert!(row.starts_with("  claude-sonnet-5-6 · "), "{row}");
     }
 
     #[test]

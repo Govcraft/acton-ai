@@ -31,9 +31,12 @@ use crate::memory::{
 };
 use crate::safe_defaults::SafeStart;
 use libsql::Connection;
+use std::collections::VecDeque;
 use std::io::IsTerminal;
 use std::path::PathBuf;
-use tracing_subscriber::layer::SubscriberExt;
+use std::sync::PoisonError;
+use tracing_subscriber::filter::dynamic_filter_fn;
+use tracing_subscriber::layer::{Layer as _, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
 
 /// Shared runtime state for CLI commands.
@@ -676,6 +679,63 @@ impl std::io::Write for LogSink {
     }
 }
 
+/// Where the log's lines about requests that failed go, of a command that
+/// was not asked for a log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedRequests {
+    /// Where the rest of the log goes.
+    WithTheRest,
+    /// Not on the screen, where the command tells its person what they have
+    /// to know, unless it asks for them with [`show_failed_requests`]. A log
+    /// file and the system's journal have them.
+    NotOnScreen,
+    /// Nowhere, and neither do those about spending caps that come near.
+    /// The command tells of both.
+    Nowhere,
+}
+
+/// The last lines about failed requests that were kept from the screen.
+static KEPT_BACK: std::sync::Mutex<VecDeque<Vec<u8>>> = std::sync::Mutex::new(VecDeque::new());
+
+/// How many of them there can be. A chat can be open for days.
+const KEPT_BACK_MAX: usize = 20;
+
+/// Keeps a line of the log instead of writing it.
+#[derive(Default)]
+struct KeepBack;
+
+impl std::io::Write for KeepBack {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        let mut kept = KEPT_BACK.lock().unwrap_or_else(PoisonError::into_inner);
+        if kept.len() == KEPT_BACK_MAX {
+            kept.pop_front();
+        }
+        kept.push_back(line.to_vec());
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Forgets the log's lines about failed requests: their turn was answered.
+pub(crate) fn forget_failed_requests() {
+    let mut kept = KEPT_BACK.lock().unwrap_or_else(PoisonError::into_inner);
+    kept.clear();
+}
+
+/// Writes the log's lines about failed requests after all, which hold what
+/// the provider itself said. For a turn that failed because of them.
+pub(crate) fn show_failed_requests() {
+    let mut kept = KEPT_BACK.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut sink = LogSink;
+    for line in kept.drain(..) {
+        // As with every line of the log, one that can't be written is lost.
+        let _ = std::io::Write::write_all(&mut sink, &line);
+    }
+}
+
 /// Initialize tracing with the given verbosity.
 ///
 /// Composes two layers into a single subscriber:
@@ -691,31 +751,43 @@ impl std::io::Write for LogSink {
 /// - verbosity 2: debug for acton_ai
 /// - verbosity 3+: trace for acton_ai
 ///
-/// A command that `says_failures_itself` tells its person when a request
-/// fails and when a spending cap comes near, so the log leaves both out
-/// unless it was asked for.
-pub fn init_tracing(verbosity: u8, quiet: bool, says_failures_itself: bool) {
+/// `failed_requests` says where the log's lines about them go. All of this
+/// holds only while nothing else was asked for with `RUST_LOG`.
+pub fn init_tracing(verbosity: u8, quiet: bool, failed_requests: FailedRequests) {
+    let asked = tracing_subscriber::EnvFilter::try_from_default_env().ok();
+    let says_them_itself = asked.is_none()
+        && !quiet
+        && verbosity == 0
+        && failed_requests == FailedRequests::NotOnScreen;
     let filter = match (quiet, verbosity) {
         (true, _) => "off".to_string(),
-        (_, 0) if says_failures_itself => format!(
+        (_, 0) if failed_requests == FailedRequests::Nowhere => format!(
             "warn,{}=off,{}=off",
             crate::accounting::BUDGET_EVENTS,
-            crate::llm::REQUEST_LOG
+            crate::llm::PROVIDER_LOG
         ),
         (_, 0) => "warn".to_string(),
         (_, 1) => "acton_ai=info".to_string(),
         (_, 2) => "acton_ai=debug".to_string(),
         (_, _) => "acton_ai=trace".to_string(),
     };
+    let env_filter = asked.unwrap_or_else(|| filter.into());
 
     let use_ansi = std::io::stderr().is_terminal() && OutputWriter::use_colors();
 
-    let env_filter =
-        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| filter.into());
-
+    // Asked for each line, since the log moves to a file once there is an
+    // input box.
+    let is_kept_back = move |metadata: &tracing::Metadata<'_>| {
+        says_them_itself && metadata.target() == crate::llm::REQUEST_LOG && DIVERTED.get().is_none()
+    };
     let stderr_layer = tracing_subscriber::fmt::layer()
         .with_writer(LogSink::default)
-        .with_ansi(use_ansi);
+        .with_ansi(use_ansi)
+        .with_filter(dynamic_filter_fn(move |line, _| !is_kept_back(line)));
+    let kept_back = tracing_subscriber::fmt::layer()
+        .with_writer(KeepBack::default)
+        .with_ansi(use_ansi)
+        .with_filter(dynamic_filter_fn(move |line, _| is_kept_back(line)));
 
     let journald_cfg = crate::logging::LoggingConfig::default();
     let journald = crate::logging::journald_layer(&journald_cfg);
@@ -723,6 +795,7 @@ pub fn init_tracing(verbosity: u8, quiet: bool, says_failures_itself: bool) {
     let result = tracing_subscriber::registry()
         .with(env_filter)
         .with(stderr_layer)
+        .with(kept_back)
         .with(journald)
         .try_init();
 

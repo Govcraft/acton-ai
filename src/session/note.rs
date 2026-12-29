@@ -523,9 +523,12 @@ pub struct Note {
     /// How long that text was, in bytes, when only its start was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shown_clipped: Option<usize>,
-    /// What answered, and where the turn was sent for it.
+    /// What was asked for the answer, and where the turn was sent for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<AnsweredBy>,
+    /// Who answered in its place, when another one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stand_in: Option<AnsweredBy>,
     /// What the turn took, as far as that is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<Receipt>,
@@ -949,7 +952,10 @@ impl Note {
         if let Some(shown) = &mut self.shown {
             clean_text(shown, clean);
         }
-        if let Some(by) = &mut self.answered_by {
+        for by in [&mut self.answered_by, &mut self.stand_in]
+            .into_iter()
+            .flatten()
+        {
             clean_text(&mut by.provider, clean);
             clean_text(&mut by.model, clean);
             if let Sent::Host(host) = &mut by.place {
@@ -1004,7 +1010,10 @@ impl Note {
                 shorten(shown, SHOWN_MAX);
             }
         }
-        if let Some(by) = &mut self.answered_by {
+        for by in [&mut self.answered_by, &mut self.stand_in]
+            .into_iter()
+            .flatten()
+        {
             shorten(&mut by.provider, LINE_MAX);
             shorten(&mut by.model, LINE_MAX);
             if let Sent::Host(host) = &mut by.place {
@@ -1192,6 +1201,7 @@ mod tests {
                 model: "gemma3:27b".to_owned(),
                 place: Sent::Here,
             }),
+            stand_in: None,
             elapsed_ms: None,
             receipt: Some(Receipt {
                 elapsed_ms: 4_210,

@@ -327,6 +327,8 @@ pub struct Outcome {
     pub text: Option<Arc<str>>,
     /// What answered, and where the turn was sent for it.
     pub answered_by: Option<Arc<AnsweredBy>>,
+    /// Who answered in its place, when another one did.
+    pub stand_in: Option<Arc<AnsweredBy>>,
     /// How long it took.
     pub elapsed: Option<Duration>,
     /// What it took, as far as that is known.
@@ -651,6 +653,7 @@ impl LiveTurn {
             for_agents: Arc::from(self.for_agents),
             added: Arc::from(self.added),
             answered_by: outcome.answered_by,
+            stand_in: outcome.stand_in,
             elapsed: outcome.elapsed,
             receipt: outcome.receipt,
             images_left_out: outcome.images_left_out,
@@ -785,6 +788,7 @@ impl Rules {
             asked_files: Arc::clone(&self.asked_files),
             went_without: Arc::clone(&self.went_without),
             last_turn: None,
+            stand_in: None,
             unsaved: self.unsaved.clone(),
             room: None,
             settings: ChatSettings::default(),

@@ -7,7 +7,7 @@ mod mock_llm;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{routing::post, Json, Router};
-use mock_llm::{tool_results, MockServer, Round};
+use mock_llm::{tool_results, MockServer, RefusedAddress, Round};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::{Output, Stdio};
@@ -320,4 +320,43 @@ async fn an_image_the_model_does_not_take_fails_the_command() {
     assert!(said.contains("image input is not supported"), "{said}");
     assert!(output.stdout.is_empty(), "{output:?}");
     assert_eq!(server.requests().len(), 1);
+}
+
+/// The log says nothing beside it, and the answer is all there is on stdout.
+#[tokio::test]
+async fn who_answers_instead_is_said_in_a_line_and_so_is_that_nothing_was_sent() {
+    let refuses = MockServer::start(vec![Round::refused(401, "no such key")]).await;
+    let backup = MockServer::start(vec![Round::text("Here I am.")]).await;
+    let dir = tempfile::tempdir().expect("a folder");
+    let of = |server: &MockServer, name, model| {
+        let provider = server.provider_toml(name, model);
+        format!("{provider}\ncontext_window_tokens = 100000\n")
+    };
+    let first = of(&refuses, "first", "large");
+    let chain = |last: &str| {
+        format!("default_provider = \"first\"\n{first}\nfailover = [\"gemma\"]\n{last}")
+    };
+    configure(dir.path(), &chain(&of(&backup, "gemma", "small")));
+
+    let output = chat(dir.path(), &["--create"], "Hello?").await;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "Here I am.\n");
+    let said = String::from_utf8_lossy(&output.stderr);
+    let line = "'first' refused the API key; 'gemma' answers instead";
+    assert_eq!(said.matches(line).count(), 1, "{said}");
+    assert!(!said.contains("WARN") && !said.contains("ERROR"), "{said}");
+
+    let gone = format!(
+        "[providers.first]\ntype = \"openai\"\nmodel = \"m\"\nbase_url = \"http://{}/v1\"\n\
+         context_window_tokens = 100000\n",
+        RefusedAddress::hold().address()
+    );
+    configure(dir.path(), &gone);
+    let output = chat(dir.path(), &[], "And now?").await;
+    assert!(!output.status.success(), "{output:?}");
+    let said = String::from_utf8_lossy(&output.stderr);
+    let line = "Nothing was sent to the model, so this cost nothing.";
+    assert_eq!(said.matches(line).count(), 1, "{said}");
+    // What ended the command is in the log too, in the client's own words.
+    assert_eq!(said.matches("ERROR").count(), 1, "{said}");
 }
