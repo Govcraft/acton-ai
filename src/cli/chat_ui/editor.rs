@@ -148,6 +148,11 @@ pub(super) fn read(
     (editor, read)
 }
 
+/// Writes `text` into the editor, for the person to go on with.
+pub(super) fn write(editor: &mut Reedline, text: &str) {
+    editor.run_edit_commands(&[EditCommand::InsertString(text.to_string())]);
+}
+
 fn new_line() -> ReedlineEvent {
     ReedlineEvent::Edit(vec![EditCommand::InsertNewline])
 }

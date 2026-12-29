@@ -353,23 +353,31 @@ async fn a_deletion_wins_over_words_that_wait() {
 }
 
 /// The same, with the write surely still ahead.
+#[cfg(unix)]
 #[tokio::test]
 async fn deleted_words_never_reach_the_disk() {
     let folder = tempfile::tempdir().expect("a folder");
-    let gone = ConversationId::new();
+    let (gone, busy) = (ConversationId::new(), ConversationId::new());
     let (mut runtime, typed) = keeper(folder.path()).await;
-    // Busy with this one while the next two arrive.
-    typed.send(KeepTyped::new(gone.clone(), "typed")).await;
+    // Writing into a pipe that nobody reads keeps the actor busy.
+    let pipe = folder.path().join(format!("{busy}.txt"));
+    let mode = nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR;
+    nix::unistd::mkfifo(&pipe, mode).expect("a pipe");
+    typed.send(KeepTyped::new(busy, "typed")).await;
     let waits = typed.ask(KeepUnsent::new(gone.clone(), Unsent::new("waits")));
-    let (answer, ()) = tokio::join!(waits, async {
+    let (answer, reader) = tokio::join!(waits, async {
         typed.send(deleted_session(&gone)).await;
+        let reader = pipe.clone();
+        tokio::task::spawn_blocking(move || std::fs::read(reader)).await
     });
+    reader.expect("a reader").expect("the pipe is read");
     let error = answer.expect("an answer").result.expect_err("deleted");
     assert_eq!(error.kind, UnsentErrorKind::Deleted);
     // By now the write had its turn, and found nothing to do.
     let read = typed.ask(ReadUnsent::new(gone)).await;
     read.expect("an answer").result.expect_err("deleted");
-    assert!(files(folder.path()).is_empty());
+    std::fs::remove_file(pipe).expect("removed");
+    assert_eq!(files(folder.path()), Vec::<String>::new());
     runtime.shutdown_all().await.expect("it shuts down");
 }
 

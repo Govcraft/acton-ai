@@ -48,6 +48,11 @@ impl Settings {
         self.panel.is_some() || self.confirming.is_some() || self.asked || self.on_their_way > 0
     }
 
+    /// Whether what is typed is the word that confirms a change.
+    pub(super) const fn is_confirming(&self) -> bool {
+        self.confirming.is_some()
+    }
+
     pub(super) fn panel_rows(&self, room: usize, most: usize) -> Vec<Line> {
         match &self.panel {
             Some(panel) => {
@@ -380,6 +385,8 @@ mod tests {
         screen.settings_asked(Ask::Look { open: None });
         screen.settings_outcome(&Outcome::Pending(pending()));
         assert!(screen.holds_the_box(), "a change waits for its word");
+        super::super::tests::type_text(&mut screen, "dir", Instant::now());
+        assert!(screen.unsent().is_empty(), "the word is no message");
         screen.key(press(KeyCode::Esc), Instant::now());
         assert!(!screen.holds_the_box());
     }

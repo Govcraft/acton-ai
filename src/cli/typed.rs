@@ -15,7 +15,10 @@ use std::path::{Path, PathBuf};
 use acton_reactive::prelude::*;
 
 use crate::cli::runtime::CliRuntime;
-use crate::input::{sent_in, KeepTyped, OpenTyped, ReadTyped, TypedMessages};
+use crate::input::{
+    sent_in, KeepTyped, KeepUnsent, OpenTyped, ReadTyped, ReadUnsent, SavedUnsent, TypedMessages,
+    Unsent, UnsentError,
+};
 use crate::record::ChatFiles;
 use crate::session::row::Row;
 use crate::types::ConversationId;
@@ -72,6 +75,23 @@ impl ChatTyped {
         self.keeper
             .send(KeepTyped::new(self.conversation.clone(), text))
             .await;
+    }
+
+    /// The input box holds this now, which is not sent yet.
+    pub(crate) async fn keep_unsent(&self, unsent: Unsent) {
+        self.keeper
+            .send(KeepUnsent::new(self.conversation.clone(), unsent))
+            .await;
+    }
+
+    /// What the input box held when the chat was last open.
+    ///
+    /// # Errors
+    ///
+    /// When it is there and cannot be read.
+    pub(crate) async fn unsent(&self) -> Result<Option<SavedUnsent>, UnsentError> {
+        let read = self.keeper.ask(ReadUnsent::new(self.conversation.clone()));
+        read.await.map_or(Ok(None), |read| read.result)
     }
 
     /// The conversation it keeps what is typed in.

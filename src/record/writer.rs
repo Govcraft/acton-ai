@@ -533,6 +533,7 @@ pub(crate) fn write_whole(
     // A record holds everything the run saw: prompts, file contents, command
     // output. On a shared machine that is not for other accounts to read.
     crate::owner_only::write_new(&partial, &body)
+        .map(drop)
         .and_then(|()| std::fs::rename(&partial, path))
         .map_err(|error| {
             let _ = std::fs::remove_file(&partial);

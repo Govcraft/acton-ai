@@ -857,7 +857,7 @@ typed.send(KeepTyped::new(id, "Why does the build fail?")).await;
 
 #### What was not sent yet
 
-The same actor keeps what a person has written and not sent, so that it is there again after the window was closed or the program crashed. Send `KeepUnsent` whenever the input box changes. Several in a row cost one write, of the newest:
+The same actor keeps what a person has written and not sent, so that it is there again after the window was closed or the program crashed. Send `KeepUnsent` whenever the input box changes. Several in a row cost one write, of the newest. Each write has the pictures too, so with pictures in the box wait for a pause in the typing, and send once more when the window closes:
 
 ```rust
 use acton_ai::input::{KeepUnsent, ReadUnsent, Unsent};
@@ -882,7 +882,7 @@ if let Some(saved) = read.result? {
 - **`NotWritten` says what is missing**, in the answer to `KeepUnsent` and again in `SavedUnsent::lost`: whether a known key was taken out, and the names of the pictures that had no room. `UNSENT_PICTURE_BYTES` is that room, 32 MiB for one text.
 - **`ListUnsent`** answers with the conversations that have unsent words, the newest first, without the words.
 - **A chat in which nothing was said yet** has no conversation. Ask with `TakeNewChat`, and keep its words under the `NewChatId` you get. The answer also has the newest words that a window which has ended left in such a chat. Of several windows, in one program or in several, one gets them. Send `LeaveNewChat` when the window closes or its first message was sent.
-- **The old words or the new ones** are on the disk, never half of them: a file is written beside the old one, `<conversation>.unsent.json`, and then takes its place. Its owner alone can read it. A file from a newer version of acton-ai is left as it is, and the answer is `UnsentErrorKind::Newer`.
+- **The old words or the new ones** are on the disk, never half of them, also after a power cut: a file is written beside the old one, `<conversation>.unsent.json`, and takes its place once it is on the disk. Its owner alone can read it. A file from a newer version of acton-ai is left as it is, and the answer is `UnsentErrorKind::Newer`.
 - **Deleting a session** removes its unsent words together with what was typed.
 
 `ChatFiles` names the folders beside a session database that hold what is kept of its conversations: `turns`, `runs`, `kept_files` and `typed`. The CLI has them there too, so two programs that open the same database find the same files. Close them to the model's file tools with `ActonAIBuilder::shield_from_tools`; `ChatFiles::all` lists them.
