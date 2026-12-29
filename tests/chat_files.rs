@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use acton_ai::input::{KeepTyped, OpenTyped, TypedErrorKind, TypedMessages, TypedRemoved};
+use acton_ai::input::{
+    KeepTyped, OpenTyped, ReadUnsent, TypedErrorKind, TypedMessages, TypedRemoved, UnsentErrorKind,
+};
 use acton_ai::kept_files::{KeptFiles, KeptFilesConfig, KeptFilesRemoved};
 use acton_ai::memory::{
     ClaimSession, CreateSession, DeleteSession, InitMemoryStore, MemoryStore, PersistenceConfig,
@@ -52,6 +54,9 @@ impl Place {
             (kept.join("of.json"), "{}"),
             (kept.join("contents").join("0a1b"), "it was this"),
             (typed.join(format!("{chat}.txt")), "typed\n"),
+            (typed.join(format!("{chat}.unsent.json")), "{}"),
+            // What a program that ended while it wrote those left.
+            (typed.join(format!("{chat}.unsent.json.partial")), "{"),
         ] {
             std::fs::create_dir_all(file.parent().expect("a folder")).expect("a folder");
             std::fs::write(file, text).expect("written");
@@ -271,11 +276,15 @@ async fn all_that_is_left_is_named() {
     let typed = place.files.typed.join(format!("{}.txt", gone.id));
     std::fs::remove_file(&typed).expect("removed");
     std::fs::create_dir(&typed).expect("a folder in its place");
+    let unsent = place.files.typed.join(format!("{}.unsent.json", gone.id));
+    std::fs::remove_file(&unsent).expect("removed");
+    std::fs::create_dir(&unsent).expect("a folder in its place");
 
     delete(&store, "gone").await.expect("deleted");
 
     let said = next(&mut heard.records).await;
-    assert_eq!((said.runs, said.kept_files, said.typed), (1, 1, false));
+    // The half-written file did go.
+    assert_eq!((said.runs, said.kept_files, said.typed), (1, 1, true));
     let left: Vec<_> = said.left.iter().map(|left| &left.kind).collect();
     assert!(
         matches!(
@@ -283,7 +292,8 @@ async fn all_that_is_left_is_named() {
             [
                 RecordsErrorKind::NotRemoved { folder: one, .. },
                 RecordsErrorKind::NotRemoved { folder: two, .. },
-            ] if *one == old_runs && *two == typed
+                RecordsErrorKind::NotRemoved { folder: three, .. },
+            ] if *one == old_runs && *two == typed && *three == unsent
         ),
         "{left:?}"
     );
@@ -320,6 +330,7 @@ async fn what_a_link_leads_to_is_left() {
         runs.join(&chat),
         kept_files.join(&chat),
         typed.join(format!("{chat}.txt")),
+        typed.join(format!("{chat}.unsent.json")),
     ];
     for (at, link) in links.iter().enumerate() {
         let moved = elsewhere.path().join(at.to_string());
@@ -373,7 +384,15 @@ async fn nothing_is_typed_in_a_deleted_conversation() {
     assert_eq!(refused.kind, TypedErrorKind::Deleted);
     let again = typed.ask(OpenTyped::new(gone.id.clone())).await;
     assert!(again.expect("answered").result.is_err());
-    assert!(!place.files.typed.join(format!("{}.txt", gone.id)).exists());
+    let unsent = typed.ask(ReadUnsent::new(gone.id.clone())).await;
+    let refused = unsent.expect("answered").result.expect_err("it is gone");
+    assert_eq!(refused.kind, UnsentErrorKind::Deleted);
+    let typed_folder = place.files.typed.strip_prefix(place.folder.path());
+    let typed_folder = typed_folder.expect("inside");
+    assert!(!place
+        .of(&gone)
+        .iter()
+        .any(|path| path.starts_with(typed_folder)));
     let kept = typed.ask(KeepTyped::new(stays.id, "more")).await;
     assert_eq!(kept.expect("answered").result, Ok(()));
     runtime.shutdown_all().await.expect("a clean shutdown");

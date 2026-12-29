@@ -34,7 +34,7 @@ const RUNS_WAIT: Duration = Duration::from_millis(200);
 /// its runtime broadcasts, removes the records of that conversation, of the
 /// [runs](RecordsConfig::with_runs) made of its turns, the
 /// [files kept](RecordsConfig::with_kept_files) for it and what was
-/// [typed](RecordsConfig::with_typed) in it, and broadcasts a
+/// [typed](RecordsConfig::with_typed) in it, sent or not, and broadcasts a
 /// [`RecordsRemoved`]. [`ChatFiles::to_remove`](super::ChatFiles::to_remove)
 /// names all four.
 ///
@@ -135,7 +135,7 @@ pub(crate) struct Removed {
     pub(crate) runs: usize,
     /// How many turns had files kept that are.
     pub(crate) kept_files: usize,
-    /// Whether there was a file of typed messages that is.
+    /// Whether there was a file of typed messages, sent or not, that is.
     pub(crate) typed: bool,
     /// Every folder and file that is left, and why.
     pub(crate) left: Vec<RecordsError>,
@@ -188,11 +188,13 @@ pub(crate) async fn remove(
         gone.kept_files = gone.or_left(removed);
     }
     if let Some(root) = &config.typed {
-        let file = typed::file_of(root, conversation);
-        let removed = typed::remove(file.clone())
-            .await
-            .map_err(|why| RecordsError::new(RecordsErrorKind::NotRemoved { folder: file, why }));
-        gone.typed = gone.or_left(removed);
+        let (any, left) = typed::remove(root, conversation).await;
+        gone.typed = any;
+        gone.left.extend(
+            left.into_iter().map(|(folder, why)| {
+                RecordsError::new(RecordsErrorKind::NotRemoved { folder, why })
+            }),
+        );
     }
     gone
 }

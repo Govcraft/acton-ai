@@ -77,6 +77,25 @@ acton-ai = { version = "0.44", default-features = false, features = ["tls-ring"]
 
 Acton AI supports four provider types out of the box. You can configure them in a config file, in code, or with a combination of both.
 
+Without a provider, `launch()` fails with "no LLM provider configured". In code, name one with `ollama()`, `anthropic()`, `openai()` or `provider()`, as below, or read the config file with `from_config()`.
+
+An error's text names the setting in the config file that helps. If you set everything up in code, print the advice for code beside it:
+
+```rust
+let runtime = match ActonAI::builder().app_name("my-app").launch().await {
+    Ok(runtime) => runtime,
+    Err(error) => {
+        eprintln!("{}", error.problem());
+        if let Some(advice) = error.advice().in_code {
+            eprintln!("{advice}"); // the functions to call
+        }
+        return Err(error);
+    }
+};
+```
+
+See [Error handling](/docs/error-handling#advice-in-words) for the other parts of an error.
+
 ### Ollama (local, no API key)
 
 [Ollama](https://ollama.com) runs models locally. Install it, pull a model, and you are ready:

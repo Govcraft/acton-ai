@@ -109,6 +109,26 @@ pub(crate) fn file(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Writes a new file that only its owner can read.
+///
+/// What an earlier attempt left under that name is removed first, and the
+/// file is always a new one: a link of that name, which a repository or a
+/// tool can have put there, is never followed.
+///
+/// # Errors
+///
+/// Returns an error if the file could not be made or written.
+pub(crate) fn write_new(path: &Path, body: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let mut file = options().write(true).create_new(true).open(path)?;
+    file.write_all(body)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use acton_reactive::prelude::*;
 
+use super::unsent;
 use crate::memory::SessionDeleted;
 use crate::owner_only;
 use crate::secrets::{SecretSource, Secrets};
@@ -181,7 +182,8 @@ pub struct TypedKept {
 pub struct TypedRemoved {
     /// The conversation.
     pub conversation: ConversationId,
-    /// Whether there was a file, or why it is left.
+    /// Whether there was a file, of what was sent or of what was not, or
+    /// why one is left, the first of them.
     pub result: Result<bool, TypedError>,
 }
 
@@ -268,8 +270,15 @@ impl From<TypedErrorKind> for TypedError {
 /// end that wants to bring back a message just as it was typed keeps it
 /// for as long as it runs: see [`Recall`](super::Recall).
 ///
+/// It also keeps what was written and not sent yet, in files beside those:
+/// [`KeepUnsent`](super::KeepUnsent) replaces it,
+/// [`ReadUnsent`](super::ReadUnsent) brings it back,
+/// [`ListUnsent`](super::ListUnsent) says which conversations have some, and
+/// [`TakeNewChat`](super::TakeNewChat) is for a chat in which nothing was
+/// said yet.
+///
 /// When a [`MemoryStore`](crate::memory::MemoryStore) of its runtime
-/// deletes a session, the file of that conversation goes too, and
+/// deletes a session, the files of that conversation go too, and
 /// [`TypedRemoved`] is broadcast. Nothing else removes one. Sessions kept
 /// in another runtime need a
 /// [`RecordsRemover`](crate::record::RecordsRemover) there.
@@ -306,6 +315,7 @@ impl TypedMessages {
         let mut keeper = runtime.clone().new_actor::<Keeper>();
         keeper.model.folder = folder.into();
         keeper.model.secrets = secrets;
+        unsent::configure(&mut keeper);
         // Each change waits for the one before it, so a file has the
         // messages in the order they were sent.
         keeper.mutate_on::<OpenTyped>(|actor, ctx| {
@@ -391,13 +401,17 @@ impl TypedMessages {
         // After what was typed before it, which is written by then.
         keeper.mutate_on::<SessionDeleted>(|actor, ctx| {
             let conversation = ctx.message().conversation.clone();
-            let file = file_of(&actor.model.folder, &conversation);
+            let folder = actor.model.folder.clone();
             actor.model.deleted.insert(conversation.clone());
+            // Nothing of it reaches the disk any more.
+            unsent::never_written(actor, &conversation);
             let broker = actor.broker().clone();
             Reply::pending(async move {
-                let result = remove(file.clone())
-                    .await
-                    .map_err(|why| TypedErrorKind::NotRemoved { file, why }.into());
+                let (any, left) = remove(&folder, &conversation).await;
+                let result = match left.into_iter().next() {
+                    Some((file, why)) => Err(TypedErrorKind::NotRemoved { file, why }.into()),
+                    None => Ok(any),
+                };
                 broker
                     .broadcast(TypedRemoved {
                         conversation,
@@ -414,12 +428,14 @@ impl TypedMessages {
 
 /// The actor's state. The first two are set before it starts.
 #[acton_actor]
-struct Keeper {
-    folder: PathBuf,
-    secrets: SecretSource,
+pub(super) struct Keeper {
+    pub(super) folder: PathBuf,
+    pub(super) secrets: SecretSource,
     /// The conversations whose session was deleted. A message on its way
     /// meanwhile must not bring the file back.
-    deleted: HashSet<ConversationId>,
+    pub(super) deleted: HashSet<ConversationId>,
+    /// What was not sent yet.
+    pub(super) unsent: unsent::Held,
 }
 
 impl Keeper {
@@ -438,21 +454,38 @@ pub(crate) fn file_of(folder: &Path, conversation: &ConversationId) -> PathBuf {
     folder.join(format!("{conversation}.txt"))
 }
 
-/// Removes `file`, which one deleted conversation had. Whether there was
-/// one. Whatever else has its name is left: what a link leads to is not
-/// this program's to remove.
-pub(crate) async fn remove(file: PathBuf) -> Result<bool, String> {
-    off_thread(move || match std::fs::symlink_metadata(&file) {
-        Ok(about) if about.is_file() => std::fs::remove_file(&file).map(|()| true),
+/// Removes the files that the deleted `conversation` has in `folder`: what
+/// was typed in it, and what was not sent. Whether there was one, and each
+/// that is left, with the reason.
+pub(crate) async fn remove(
+    folder: &Path,
+    conversation: &ConversationId,
+) -> (bool, Vec<(PathBuf, String)>) {
+    let (mut any, mut left) = (false, Vec::new());
+    let [unsent, partial] = unsent::files_of(folder, conversation);
+    for file in [file_of(folder, conversation), unsent, partial] {
+        let at = file.clone();
+        match off_thread(move || remove_file(&at)).await {
+            Ok(there) => any |= there,
+            Err(why) => left.push((file, why)),
+        }
+    }
+    (any, left)
+}
+
+/// Removes `file`. Whether it was there. Whatever else has its name is
+/// left: what a link leads to is not this program's to remove.
+pub(super) fn remove_file(file: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(file) {
+        Ok(about) if about.is_file() => std::fs::remove_file(file).map(|()| true),
         Ok(_) => Err(io::Error::other("it is not a plain file")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
-    })
-    .await
+    }
 }
 
 /// Runs `work` on a thread that may block.
-async fn off_thread<T: Send + 'static>(
+pub(super) async fn off_thread<T: Send + 'static>(
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> Result<T, String> {
     runtime::task::spawn_blocking(work)
@@ -562,7 +595,7 @@ fn add(file: &Path, message: &str) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const KEY: &str = "sk-live-0123456789";

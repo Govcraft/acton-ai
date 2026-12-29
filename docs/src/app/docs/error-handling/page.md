@@ -34,7 +34,7 @@ The top-level error type for the high-level `ActonAI` facade API. This is the er
 use acton_ai::error::{ActonAIError, ActonAIErrorKind};
 
 match error.kind {
-    ActonAIErrorKind::Configuration { field, reason } => {
+    ActonAIErrorKind::Configuration { field, reason, .. } => {
         // Builder setup problem (e.g., missing app_name)
         eprintln!("Config error in '{}': {}", field, reason);
     }

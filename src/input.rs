@@ -11,7 +11,8 @@
 //! - [`Search`]: finds one of them by some of its letters, in this
 //!   conversation and in others.
 //! - [`TypedMessages`]: keeps what was typed on the disk, so that it is
-//!   there when the conversation is opened again.
+//!   there when the conversation is opened again, and with it what was
+//!   written and not sent: see [`KeepUnsent`].
 //!
 //! [`PlanWords`] reads what is typed about a plan first.
 //! [`only_visible`] takes out of a pasted name what nobody can see in it.
@@ -25,6 +26,7 @@ mod queue;
 mod recall;
 mod search;
 pub(crate) mod typed;
+mod unsent;
 mod visible;
 
 pub use plan::PlanWords;
@@ -34,5 +36,10 @@ pub use search::{chats_searched, Found, Search, Searchable, CHATS_SEARCHED};
 pub use typed::{
     KeepTyped, OpenTyped, ReadTyped, TypedError, TypedErrorKind, TypedKept, TypedMessages,
     TypedOpened, TypedRead, TypedRemoved, TYPED_BROUGHT_BACK,
+};
+pub use unsent::{
+    DroppedPicture, KeepUnsent, LeaveNewChat, ListUnsent, NewChat, NewChatTaken, NotWritten,
+    ReadUnsent, SavedUnsent, TakeNewChat, Unsent, UnsentError, UnsentErrorKind, UnsentIn,
+    UnsentKept, UnsentListed, UnsentRead, UNSENT_PICTURE_BYTES,
 };
 pub use visible::only_visible;
