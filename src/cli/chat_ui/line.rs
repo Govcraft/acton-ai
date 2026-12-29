@@ -92,6 +92,8 @@ struct Went {
 
 #[derive(Clone, Debug)]
 enum Piece {
+    /// What it wrote last is not part of the answer.
+    StartsOver,
     /// The model wrote this.
     Wrote(String),
     Called(ToolCall),
@@ -103,6 +105,7 @@ enum Piece {
 impl Piece {
     fn of(news: &News<'_>) -> Option<Self> {
         Some(match news {
+            News::StartsOver => Self::StartsOver,
             News::Wrote(text) => Self::Wrote((*text).to_string()),
             News::Called(tool) => Self::Called(ToolCall {
                 id: tool.call.clone(),
@@ -185,6 +188,16 @@ impl Printer {
             return;
         };
         match piece {
+            Piece::StartsOver => {
+                // Nothing of it was printed.
+                if self.whole {
+                    return;
+                }
+                self.clear_spinner();
+                self.answer.end();
+                let (dim, end) = (&theme.dim_open, &theme.dim_close);
+                println!("\n{dim}({}){end}", super::STARTS_OVER);
+            }
             Piece::Wrote(text) => return self.write(text, &theme),
             Piece::Called(call) => {
                 self.clear_spinner();

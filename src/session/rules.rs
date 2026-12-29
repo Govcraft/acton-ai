@@ -119,6 +119,9 @@ pub enum Event {
     RoundStarted {
         /// The turn.
         turn: TurnId,
+        /// Whether it is in the place of a request that broke off or
+        /// failed, whose words are not part of the answer.
+        starts_over: bool,
     },
     /// The model wrote something.
     Wrote {
@@ -546,6 +549,8 @@ struct LiveTurn {
     row: RowId,
     turn: TurnId,
     text: String,
+    /// Where in `text` the words of the last request begin.
+    round_at: usize,
     tools: Vec<Arc<Tool>>,
     /// Who let calls run that are not known to have started: the desk's
     /// news and the engine's come by different ways.
@@ -592,6 +597,21 @@ impl LiveTurn {
         self.tools.push(Arc::new(tool));
     }
 
+    /// A request goes to the model. One that `starts_over` takes back what
+    /// was written since the last one began.
+    fn round_started(&mut self, starts_over: bool) {
+        if starts_over {
+            let end = self.round_at;
+            self.text.truncate(end);
+            // What a person added while it wrote stands behind what is left.
+            for added in &mut self.added {
+                added.at = added.at.min(end);
+            }
+        }
+        self.round_at = self.text.len();
+        self.step = Step::Thinking;
+    }
+
     fn wrote(&mut self, text: &str) {
         self.text.push_str(text);
         self.step = Step::Answering;
@@ -621,6 +641,7 @@ impl LiveTurn {
             row: self.row.clone(),
             turn: self.turn.clone(),
             text: Arc::from(self.text.as_str()),
+            round_at: self.round_at,
             tools: self.tools.iter().cloned().collect(),
             for_agents: Arc::from(self.for_agents.as_slice()),
             added: Arc::from(self.added.as_slice()),
@@ -704,6 +725,7 @@ impl Rules {
                 row: turn.row,
                 turn: turn.turn,
                 text: turn.text.to_string(),
+                round_at: turn.round_at,
                 tools: turn.tools.to_vec(),
                 early: HashMap::new(),
                 for_agents: turn.for_agents.to_vec(),
@@ -910,9 +932,9 @@ impl Rules {
                 self.queue.resume();
                 return self.go_on(at);
             }
-            Event::RoundStarted { turn } => {
+            Event::RoundStarted { turn, starts_over } => {
                 if let Some(live) = self.at_work(&turn) {
-                    live.step = Step::Thinking;
+                    live.round_started(starts_over);
                 }
             }
             Event::Wrote { turn, text } => {
@@ -1252,6 +1274,7 @@ impl Rules {
             row: RowId::new(),
             turn: turn.clone(),
             text: String::new(),
+            round_at: 0,
             tools: Vec::new(),
             early: HashMap::new(),
             for_agents: Vec::new(),

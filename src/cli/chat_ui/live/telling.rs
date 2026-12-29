@@ -26,7 +26,7 @@ use crate::cli::output::CUT_OFF_IN_CHAT;
 use crate::cli::setup;
 use crate::facade::ActonAI;
 use crate::memory::{claims_a_change_it_did_not_make, MEMORY_UNCHANGED_NOTE};
-use crate::record::{Recorded, TurnReceipt};
+use crate::record::{Recorded, SetupNews, TurnReceipt};
 use crate::session::row::{RowId, What};
 use crate::session::sessions::Session;
 use crate::session::view::{EndedTurn, Step, View, Without};
@@ -180,7 +180,7 @@ impl Sources {
         let mut notes: Vec<Line> = news
             .map(|news| Line::of(Tone::Busy, format!("  {}", setup::said_of_stand_in(news))))
             .collect();
-        let of_setup = setup::said_of_turn(earlier, setups, by, stood_in);
+        let of_setup = setup::said_of_turn(&SetupNews::of_turn(earlier, setups, by, stood_in));
         notes.extend(
             of_setup
                 .into_iter()

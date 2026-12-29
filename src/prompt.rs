@@ -103,14 +103,28 @@ pub(crate) use turn::{
 };
 
 /// Where a turn's tokens collect when it was asked to keep them.
-pub(crate) type Heard = tokio::sync::mpsc::UnboundedReceiver<String>;
+pub(crate) type Heard = tokio::sync::mpsc::UnboundedReceiver<Arrived>;
 
-/// Everything a turn streamed, in order. Call it once the turn's future has
-/// returned or been dropped: nothing more is added after that.
+/// What arrives of a turn's answer.
+pub(crate) enum Arrived {
+    /// A round starts, or starts over.
+    Round {
+        starts_over: bool,
+    },
+    Token(String),
+}
+
+/// Everything a turn streamed, in order, but for what is no part of its
+/// answer. Call it once the turn's future has returned or been dropped:
+/// nothing more is added after that.
 pub(crate) fn streamed(heard: &mut Heard) -> String {
-    let mut text = String::new();
-    while let Ok(token) = heard.try_recv() {
-        text.push_str(&token);
+    let (mut text, mut round_at) = (String::new(), 0);
+    while let Ok(arrived) = heard.try_recv() {
+        match arrived {
+            Arrived::Token(token) => text.push_str(&token),
+            Arrived::Round { starts_over: true } => text.truncate(round_at),
+            Arrived::Round { starts_over: false } => round_at = text.len(),
+        }
     }
     text
 }
@@ -615,7 +629,7 @@ struct StreamCallbacks {
     report_to: Option<ActorHandle>,
     /// Takes a copy of every token, for whoever will want to say what a
     /// turn had streamed when it was stopped.
-    heard: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    heard: Option<tokio::sync::mpsc::UnboundedSender<Arrived>>,
 }
 
 /// A fluent builder for constructing and sending LLM prompts.

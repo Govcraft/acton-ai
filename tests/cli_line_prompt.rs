@@ -173,6 +173,50 @@ async fn who_answers_for_a_provider_that_refuses_is_said_once() {
     }
 }
 
+/// What the first provider wrote before its connection closed is told apart
+/// from the answer, and who answers for it is said for as long as it does.
+#[tokio::test]
+async fn an_answer_that_breaks_off_does_not_run_into_the_one_in_its_place() {
+    for screen in ["classic", "pinned"] {
+        let first = MockServer::start(vec![Round::breaks_off("The salt"); 3]).await;
+        let gemma = MockServer::start(vec![Round::text("Elias was a man.")]).await;
+        let dir = project(&first);
+        let config = format!(
+            "default_provider = \"first\"\n{}\nfailover = [\"gemma\"]\n{}\n\
+             [persistence]\ndb_path = \"chats.db\"\n",
+            first.provider_toml("first", "large"),
+            gemma.provider_toml("gemma", "small"),
+        );
+        std::fs::write(dir.path().join("acton-ai.toml"), config).expect("config is written");
+        let mut command = chat(dir.path());
+        command.env("ACTON_AI_CHAT_UI", screen);
+        let drawn = if screen == "classic" {
+            let steps: &[(&[&str], Then)] = &[
+                (&[PROMPT], Then::Enter("one")),
+                (&["answers instead", PROMPT], Then::Enter("/model")),
+                (&["gemma answers instead of first", PROMPT], LEAVE),
+            ];
+            at_a_prompt(command, steps).await
+        } else {
+            let steps: &[(&[&str], Then)] = &[
+                (&["Message the model"], Then::Enter("one")),
+                (&["recorded", "small, for first"], Then::Enter("/model")),
+                (
+                    &["gemma answers instead", "answers for first"],
+                    Then::Press(b"\x1b"),
+                ),
+                (&["saved in"], Then::Press(b"\x1b")),
+                (&["Message the model"], LEAVE),
+            ];
+            on_a_terminal(command, steps).await
+        };
+        let shown = words(&drawn);
+        in_order(&shown, &["The salt", "starts over", "Elias was a man."]);
+        assert!(!shown.contains("saltElias"), "{shown}");
+        assert!(!shown.contains("saltThe"), "{shown}");
+    }
+}
+
 /// What the log kept of a turn that was stopped is not shown under a later
 /// one that fails.
 #[tokio::test]

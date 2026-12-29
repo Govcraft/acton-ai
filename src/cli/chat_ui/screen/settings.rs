@@ -85,7 +85,8 @@ impl Settings {
 impl Screen {
     /// The settings arrived for the panel. `open` names the setting to go
     /// straight to.
-    pub(crate) fn settings_shown(&mut self, sheet: Sheet, open: Option<&str>) {
+    pub(crate) fn settings_shown(&mut self, mut sheet: Sheet, open: Option<&str>) {
+        sheet.stand_in = self.stand_in.as_ref().map(|by| by.provider.clone());
         self.settings.asked = false;
         self.flush_partial();
         if let Some(named) = open {

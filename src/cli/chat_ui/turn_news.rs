@@ -13,6 +13,9 @@ use std::borrow::Borrow;
 /// One new piece of a turn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum News<'turn> {
+    /// What it wrote last is not part of the answer: the request broke off,
+    /// and another one is answered in its place.
+    StartsOver,
     /// The model wrote this.
     Wrote(&'turn str),
     /// The model called this tool.
@@ -28,6 +31,10 @@ pub(super) enum News<'turn> {
 pub(super) struct Drawn {
     /// How much of its text, in bytes.
     text: usize,
+    /// Where in it the words of the last request begin that was seen, and
+    /// what was drawn of them.
+    round_at: usize,
+    of_round: String,
     /// For each call that was drawn, whether its result was too.
     returned: Vec<bool>,
     /// How many of the messages that went in.
@@ -38,13 +45,42 @@ impl Drawn {
     /// What is new in a turn that runs.
     pub(super) fn running<'turn>(&mut self, turn: &'turn RunningTurn) -> Vec<News<'turn>> {
         let tools: Vec<&Tool> = turn.tools.iter().map(Borrow::borrow).collect();
-        self.catch_up(&turn.text, &tools, &turn.added)
+        let goes_on = |now: &str, drawn: &str| now.starts_with(drawn);
+        let news = self.told(&turn.text, &tools, &turn.added, goes_on);
+        if turn.round_at > self.round_at {
+            self.round_at = turn.round_at;
+            let of_round = turn.text.get(turn.round_at..).unwrap_or_default();
+            self.of_round = of_round.to_string();
+        }
+        news
     }
 
     /// What is new in the answer the turn became.
     pub(super) fn over<'turn>(&mut self, answer: &'turn Answer) -> Vec<News<'turn>> {
         let tools: Vec<&Tool> = answer.tools.iter().collect();
-        self.catch_up(&answer.text, &tools, &answer.added)
+        // An answer can end before the last words that arrived of it.
+        let goes_on = |now: &str, drawn: &str| now.starts_with(drawn) || drawn.starts_with(now);
+        self.told(&answer.text, &tools, &answer.added, goes_on)
+    }
+
+    /// What is new, once what was drawn is given up that `text` no longer
+    /// has: `goes_on` says whether the words of the last request do.
+    fn told<'turn>(
+        &mut self,
+        text: &'turn str,
+        tools: &[&'turn Tool],
+        added: &'turn [Added],
+        goes_on: impl Fn(&str, &str) -> bool,
+    ) -> Vec<News<'turn>> {
+        let now = text.get(self.round_at..);
+        let starts_over = now.is_some_and(|now| !goes_on(now, &self.of_round));
+        if starts_over {
+            self.text = self.round_at;
+            self.of_round.clear();
+        }
+        let news = self.catch_up(text, tools, added);
+        let starts_over = starts_over.then_some(News::StartsOver);
+        starts_over.into_iter().chain(news).collect()
     }
 
     fn catch_up<'turn>(
@@ -85,6 +121,7 @@ impl Drawn {
         let Some(new) = text.get(self.text..at).filter(|new| !new.is_empty()) else {
             return;
         };
+        self.of_round.push_str(new);
         news.push(News::Wrote(new));
         self.text = at;
     }
@@ -94,7 +131,9 @@ impl Drawn {
 mod tests {
     use super::*;
     use crate::session::note::{Consent, Returned};
-    use crate::session::row::Question;
+    use crate::session::row::{Question, RowId};
+    use crate::session::view::Step;
+    use crate::types::TurnId;
     use serde_json::json;
     use std::sync::Arc;
 
@@ -118,14 +157,17 @@ mod tests {
     }
 
     fn told(drawn: &mut Drawn, answer: &Answer) -> Vec<String> {
-        let news = drawn.over(answer).into_iter();
-        news.map(|one| match one {
+        drawn.over(answer).into_iter().map(words).collect()
+    }
+
+    fn words(one: News<'_>) -> String {
+        match one {
+            News::StartsOver => "↺".to_string(),
             News::Wrote(text) => text.to_string(),
             News::Called(tool) => format!("+{}", tool.call),
             News::Returned(tool) => format!("-{}", tool.call),
             News::WentIn(added) => format!("›{}", added.said.text),
-        })
-        .collect()
+        }
     }
 
     #[test]
@@ -168,10 +210,42 @@ mod tests {
     }
 
     #[test]
-    fn a_text_that_is_not_what_was_drawn_is_left_alone() {
+    fn an_answer_that_ends_before_what_was_drawn_is_left_alone() {
         let mut drawn = Drawn::default();
         told(&mut drawn, &answer("A longer text", vec![], vec![]));
-        assert!(told(&mut drawn, &answer("Short", vec![], vec![])).is_empty());
-        assert!(told(&mut drawn, &answer("Thirteen chäracters", vec![], vec![])).len() <= 1);
+        assert!(told(&mut drawn, &answer("A longer", vec![], vec![])).is_empty());
+        assert!(told(&mut drawn, &answer("A longer text", vec![], vec![])).is_empty());
+    }
+
+    /// Nothing of a chat tells the reader more than the text it finds.
+    #[test]
+    fn a_request_that_broke_off_is_told_apart_from_the_one_in_its_place() {
+        let turn = |text: &str, round_at: usize| RunningTurn {
+            row: RowId::new(),
+            turn: TurnId::new(),
+            text: text.into(),
+            round_at,
+            tools: Arc::default(),
+            for_agents: Arc::default(),
+            added: Arc::default(),
+            step: Step::Answering,
+            since: crate::clock::EventTime::wall_clock(),
+        };
+        let read = |drawn: &mut Drawn, turn: &RunningTurn| {
+            let news = drawn.running(turn).into_iter();
+            news.map(words).collect::<Vec<_>>()
+        };
+        let mut drawn = Drawn::default();
+        assert_eq!(read(&mut drawn, &turn("I look.", 0)), ["I look."]);
+        assert_eq!(read(&mut drawn, &turn("I look.The salt", 7)), ["The salt"]);
+        // Seen when its first words are there, and when nothing is yet.
+        let anew = turn("I look.Elias was", 7);
+        assert_eq!(read(&mut drawn, &anew), ["↺", "Elias was"]);
+        assert_eq!(read(&mut drawn, &turn("I look.", 7)), ["↺"]);
+        assert_eq!(read(&mut drawn, &turn("I look.Elias", 7)), ["Elias"]);
+        // Not before the turn was over.
+        let end = answer("I look.The salt was gone.", vec![], vec![]);
+        assert_eq!(told(&mut drawn, &end), ["↺", "The salt was gone."]);
+        assert!(told(&mut drawn, &end).is_empty());
     }
 }

@@ -725,6 +725,16 @@ impl Panel {
                 Line::plain("      ").with(Tone::Plain, value.as_str())
             };
             line.push(Tone::Plain, " ".repeat(widest - width(value) + 3));
+            let stand_in = self.sheet.stand_in.as_deref();
+            let stand_in = stand_in.filter(|_| entry.id == Id::Provider);
+            let note = match stand_in {
+                Some(by) if now => &format!("{by} answers instead"),
+                Some(by) if by == value => {
+                    let own = entry.value.as_deref().unwrap_or_default();
+                    &format!("answers for {own}")
+                }
+                _ => note,
+            };
             let note = match (now, note.is_empty()) {
                 (true, true) => "now".to_string(),
                 (true, false) => format!("now · {note}"),

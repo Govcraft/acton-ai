@@ -260,8 +260,17 @@ pub struct RunningTurn {
     pub row: RowId,
     /// The turn.
     pub turn: TurnId,
-    /// What the model has written so far. It only grows.
+    /// What the model has written so far. It grows, but for one case: when a
+    /// request broke off and another one is sent in its place, to the same
+    /// provider or to the next, what the first one wrote is no part of the
+    /// answer and is taken out. That is what comes after
+    /// [`round_at`](Self::round_at).
     pub text: Arc<str>,
+    /// Where in [`text`](Self::text), in bytes, the words of the last
+    /// request begin. What stands before it stays. A front end that can't
+    /// take back what it has shown says that the answer starts over when the
+    /// text after this place is no longer what it showed.
+    pub round_at: usize,
     /// The tools called so far, in order. One without a result still runs.
     pub tools: Arc<[Arc<Tool>]>,
     /// The calls the person was asked about for agents that work for it, in
@@ -395,6 +404,7 @@ mod tests {
                 ]),
                 for_agents: Arc::default(),
                 added: Arc::default(),
+                round_at: 0,
                 step: Step::Working,
                 since: EventTime::wall_clock(),
             }),

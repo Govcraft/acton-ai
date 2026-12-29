@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::llm::OpenAiApi;
-use crate::record::{RoundLimits, RunRecord};
+use crate::record::{AnsweredBy, RoundLimits, RunRecord};
 use crate::types::SetupId;
 
 /// One part of a [`Setup`]. Each is compared on its own, so that a change
@@ -276,6 +276,57 @@ impl Setup {
             to: self.clone(),
             parts: parts.collect(),
         })
+    }
+}
+
+/// What of a turn's setups is news under its answer: [`of_turn`](Self::of_turn).
+///
+/// It is data. What a front end says of it is its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SetupNews {
+    /// How the setup differs from that of the turn before.
+    pub change: Option<SetupChange>,
+    /// The setups of the providers that took over and answered a part of the
+    /// turn, when another one answered the rest.
+    pub took_over: Vec<Setup>,
+}
+
+impl SetupNews {
+    /// What is news of a turn that was made with `setups`: that of the
+    /// provider it first asked, then those of any that took over, as
+    /// [`Setup::of_record`] and [`TurnReceipt::setups`](crate::record::TurnReceipt)
+    /// have them.
+    ///
+    /// `earlier` is the setup of the turn before, and `answered_by` says who
+    /// answered the turn's requests. `stood_in` says whether somebody
+    /// answered in the place of the chat's own provider, in this turn or in
+    /// the one before, as [`Answer::stand_in`](crate::session::row::Answer)
+    /// tells. That the setups are of two providers is no change then: the
+    /// person set nothing else up, and hears who answers from
+    /// [`EndedTurn::news_of_stand_ins`](crate::session::view::EndedTurn).
+    #[must_use]
+    pub fn of_turn(
+        earlier: Option<&Setup>,
+        setups: &[Setup],
+        answered_by: &[AnsweredBy],
+        stood_in: bool,
+    ) -> Self {
+        let Some((first, others)) = setups.split_first() else {
+            return Self::default();
+        };
+        let earlier = earlier.filter(|it| !stood_in || it.provider() == first.provider());
+        let answered = |name: &str| answered_by.iter().any(|by| by.provider == name);
+        let in_parts = answered_by
+            .iter()
+            .any(|by| by.provider != answered_by[0].provider);
+        let took_over = others
+            .iter()
+            .filter(|it| in_parts && answered(it.provider()));
+        Self {
+            change: earlier.and_then(|earlier| first.change_from(earlier)),
+            took_over: took_over.cloned().collect(),
+        }
     }
 }
 

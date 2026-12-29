@@ -292,6 +292,54 @@ async fn who_answers_instead_is_news_once_for_each_reason() {
     );
 }
 
+/// Also in a turn that called a tool, whose text is the one that arrived.
+#[tokio::test]
+async fn what_was_written_before_an_answer_broke_off_is_not_in_the_chat() {
+    let call = Round::tool_call("call_1", "nothing_of_that_name", json!({}));
+    let first = MockServer::start(vec![
+        call,
+        Round::breaks_off("The salt"),
+        Round::breaks_off("The salt"),
+        Round::breaks_off("The salt"),
+    ])
+    .await;
+    let backup = MockServer::start(vec![Round::text("Elias was a man.")]).await;
+    let config = format!(
+        "default_provider = \"{PROVIDER}\"\n{}failover = [\"backup\"]\n{}",
+        provider_toml(PROVIDER, &first, "large"),
+        provider_toml("backup", &backup, "small"),
+    );
+    let ai = ActonAI::builder()
+        .app_name("chat-session-starts-over")
+        .apply_config(acton_ai::config::from_str(&config).expect("it parses"))
+        .expect("it applies")
+        .launch()
+        .await
+        .expect("it launches");
+    let folder = tempfile::tempdir().expect("a folder");
+    let store = store(&ai, &folder).await;
+    let sessions = Sessions::start(&ai).await;
+    let session = open(&ai, &store, &sessions).await;
+    let mut views = session.watch();
+    let shown = tokio::spawn(async move {
+        let mut shown = Vec::new();
+        while views.changed().await.is_ok() {
+            let view = views.borrow_and_update().clone();
+            shown.extend(view.turn.map(|turn| turn.text.to_string()));
+        }
+        shown
+    });
+
+    let answer = answer(&session, "who is it about?").await;
+    assert_eq!(&*answer.text, "Elias was a man.");
+    session.close(CLOSE_LIMIT).await;
+    drop((session, sessions));
+    ai.shutdown().await.expect("it shuts down");
+    let shown = shown.await.expect("the views were read");
+    assert!(shown.iter().any(|text| text == "The salt"), "{shown:?}");
+    assert!(shown.iter().all(|text| text.len() <= 16), "{shown:?}");
+}
+
 /// An agent asks another one, and the receipt has what all of them used. It
 /// is what the turn's own record says, which the CLI shows.
 #[tokio::test]

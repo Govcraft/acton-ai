@@ -666,6 +666,10 @@ pub fn by_question(kept: impl IntoIterator<Item = Kept>, questions: usize) -> Ve
 /// The latest try at it counts. `None` when it has no note that could be
 /// read, and when that note names no place. An earlier question's place does not
 /// count: what was said since may never have been sent there.
+///
+/// It goes by the provider that was asked, not by one that
+/// [stood in](Note::stand_in) for it: the asked one is where the person
+/// agreed to send the chat.
 #[must_use]
 pub fn last_sent(notes: &[Vec<Kept>]) -> Option<&Sent> {
     let by = notes.last()?.last()?.note.answered_by.as_ref()?;

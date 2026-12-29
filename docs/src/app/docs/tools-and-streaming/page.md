@@ -513,7 +513,7 @@ runtime
     .await?;
 ```
 
-- `on_start(|ctx| ...)` receives the context at the start of each round.
+- `on_start(|ctx| ...)` receives the context at the start of each round. When `ctx.starts_over` is true, the round is in the place of one that broke off or failed, and the tokens since the last `on_start` are not part of the answer.
 - `on_token(|token| ...)` receives each answer fragment. Provider reasoning stays separate.
 - `on_end(|ctx, reason| ...)` receives the same context and the round's stop reason.
 
