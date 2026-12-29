@@ -209,7 +209,7 @@ async fn a_model_without_a_price_is_refused_under_a_dollar_cap() {
     let ai = runtime_from_toml(&capped, "adding-unpriced").await;
     let why = refused(&ai, "claude", "opus", Caller::Person).await;
     assert!(
-        why.contains("[providers.claude.models.\"opus\".pricing]"),
+        why.contains("[providers.claude.models.opus.pricing]"),
         "it says where the price goes: {why}"
     );
     let error = ai.add_model("claude", "opus").await.expect_err("as well");

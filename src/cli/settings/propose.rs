@@ -829,14 +829,20 @@ impl Sheet {
             && !context.under_sign_in_cap()
             && !context.allow_unpriced
         {
+            let known = context
+                .providers
+                .iter()
+                .find(|it| it.name == context.provider);
+            let service = known.map_or(&context.provider, |it| &it.service);
             return Err(Refusal::WouldBreak {
                 name: entry.name,
                 why: format!(
                     "The configuration has a cap in dollars, and {provider} has no \
                      prices to count it with. Its token cap is what lets a chat on it \
                      start. Lower or raise the cap, or add input_per_mtok and \
-                     output_per_mtok under [providers.{provider}.pricing] first.",
+                     output_per_mtok under {table} first.",
                     provider = context.provider,
+                    table = crate::config::models::price_table(service, &context.provider),
                 ),
             });
         }

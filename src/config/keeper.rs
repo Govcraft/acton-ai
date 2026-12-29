@@ -1376,7 +1376,7 @@ impl ConfigKeeper {
                 "`{}` holds a credential, and a credential is never sent in a message. \
                  Name the environment variable that holds it instead, or write it to the \
                  file yourself.",
-                named.join(".")
+                super::written_key(&named)
             ));
         }
         self.is_theirs_to_change(change, &held)?;
@@ -3814,7 +3814,7 @@ base_url = "http://127.0.0.1:1/v1"
         };
         assert!(why.contains("local/big would have none"), "{why}");
         assert!(
-            why.contains("[providers.local.models.\"big\".pricing]"),
+            why.contains("[providers.local.models.big.pricing]"),
             "{why}"
         );
         let tokens = SettingChange::set(["budget", "provider_tokens", "local"], 1_000);

@@ -6,7 +6,7 @@
 //! No external error crates (anyhow, thiserror, eyre) are used.
 
 use crate::accounting::pricing::Usd;
-use crate::accounting::BudgetScope;
+use crate::accounting::{BudgetScope, WithoutPrice};
 use crate::messages::StopReason;
 use crate::remedy::Remedy;
 use crate::types::AgentId;
@@ -242,6 +242,21 @@ pub enum ActonAIErrorKind {
         field: String,
         /// Why it was invalid
         reason: String,
+        /// What to do about it, where `reason` does not say. Read it with
+        /// [`ActonAIError::advice`], which covers every kind.
+        advice: Advice,
+    },
+    /// The runtime was not started: a cap in dollars is set, and models
+    /// that no cap in tokens counts have no price, so the cap would not see
+    /// what they cost.
+    ///
+    /// [`ActonAIError::is_configuration`] is true for this kind too.
+    PricesMissing {
+        /// The models that need a price, by the provider's name.
+        unpriced: Vec<WithoutPrice>,
+        /// The models on a ChatGPT plan, by the provider's name. A plan has
+        /// no price, so only a cap in tokens can count them.
+        on_plan: Vec<WithoutPrice>,
     },
     /// Failed to launch the runtime
     LaunchFailed {
@@ -624,6 +639,22 @@ impl ActonAIError {
         Self::new(ActonAIErrorKind::Configuration {
             field: field.into(),
             reason: reason.into(),
+            advice: Advice::default(),
+        })
+    }
+
+    /// Creates a configuration error whose `reason` says only what is
+    /// wrong, with what to do about it apart.
+    #[must_use]
+    pub fn configuration_with(
+        field: impl Into<String>,
+        reason: impl Into<String>,
+        advice: Advice,
+    ) -> Self {
+        Self::new(ActonAIErrorKind::Configuration {
+            field: field.into(),
+            reason: reason.into(),
+            advice,
         })
     }
 
@@ -975,7 +1006,10 @@ impl ActonAIError {
     /// Returns true if this error indicates a configuration problem.
     #[must_use]
     pub fn is_configuration(&self) -> bool {
-        matches!(self.kind, ActonAIErrorKind::Configuration { .. })
+        matches!(
+            self.kind,
+            ActonAIErrorKind::Configuration { .. } | ActonAIErrorKind::PricesMissing { .. }
+        )
     }
 
     /// Returns true if this error indicates the runtime was shut down.
@@ -1013,7 +1047,7 @@ impl ActonAIError {
     pub fn class(&self) -> FailureClass {
         use ActonAIErrorKind as Kind;
         match &self.kind {
-            Kind::Configuration { .. } => FailureClass::Configuration,
+            Kind::Configuration { .. } | Kind::PricesMissing { .. } => FailureClass::Configuration,
             Kind::SignInRequired { .. } => FailureClass::SignInRequired,
             Kind::ProviderError { .. }
             | Kind::StreamError { .. }
@@ -1072,10 +1106,73 @@ impl ActonAIError {
         Some(key.chain(name.cloned()).collect())
     }
 
-    /// What a person can do about a cap, in words that hold in any program.
-    fn raise_the_cap(&self) -> String {
-        let key = self.cap_setting().unwrap_or_default().join(".");
-        format!("Raise the cap, which is `{key}` in the configuration file")
+    /// What a person can do about a cap.
+    fn about_the_cap(&self) -> Option<Advice> {
+        use ActonAIErrorKind as Kind;
+        let key = crate::config::written_key(&self.cap_setting()?);
+        let or_lower = match &self.kind {
+            Kind::BudgetWouldBeExceeded { .. } => {
+                ", or lower the provider's `max_tokens` so that a request can cost less"
+            }
+            Kind::TokenCapWouldBeExceeded { .. } | Kind::SignInTokenCapWouldBeExceeded { .. } => {
+                ", or lower the provider's `max_tokens` so that a request can use fewer"
+            }
+            _ => "",
+        };
+        Some(Advice {
+            in_file: Some(format!(
+                "Raise the cap, which is `{key}` in the configuration file{or_lower}"
+            )),
+            in_code: Some(format!(
+                "Raise the cap given to ActonAIBuilder::budget(..){or_lower}"
+            )),
+        })
+    }
+
+    /// What went wrong, without what to do about it.
+    ///
+    /// The error's own text is this and the advice for the configuration
+    /// file. A front end that words the advice itself, or shows a button for
+    /// it, shows this and reads [`advice`](Self::advice) or
+    /// [`remedies`](Self::remedies).
+    #[must_use]
+    pub fn problem(&self) -> String {
+        struct Problem<'a>(&'a ActonAIError);
+        impl fmt::Display for Problem<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.write_problem(f)
+            }
+        }
+        Problem(self).to_string()
+    }
+
+    /// What to do about it, for a person with a configuration file and for
+    /// a program's own code, each on its own.
+    ///
+    /// Both are `None` for an error whose text holds all there is to say.
+    ///
+    /// ```rust
+    /// use acton_ai::prelude::{ActonAIError, BudgetScope};
+    ///
+    /// let error = ActonAIError::budget_exceeded(BudgetScope::Total, 5_000_000, 5_200_000);
+    /// let advice = error.advice();
+    /// assert!(advice.in_file.unwrap().contains("budget.total_usd"));
+    /// assert!(advice.in_code.unwrap().contains("ActonAIBuilder::budget"));
+    /// assert!(!error.to_string().contains("ActonAIBuilder"));
+    /// ```
+    #[must_use]
+    pub fn advice(&self) -> Advice {
+        match &self.kind {
+            ActonAIErrorKind::Configuration { advice, .. } => advice.clone(),
+            ActonAIErrorKind::PricesMissing { unpriced, on_plan } => {
+                crate::accounting::unpriced::advice(unpriced, on_plan)
+            }
+            ActonAIErrorKind::TurnsNotAdmitted { .. } => Advice {
+                in_file: None,
+                in_code: Some("Resume with ActonAI::resume() in the process itself".to_string()),
+            },
+            _ => self.about_the_cap().unwrap_or_default(),
+        }
     }
 
     /// Returns true if the turn ran out of tool rounds before the model
@@ -1138,12 +1235,40 @@ impl ActonAIError {
     }
 }
 
+/// What to do about an error, in words, for two kinds of reader.
+///
+/// Read it with [`ActonAIError::advice`]. The error's own text holds the
+/// advice for the file and never the one for code.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Advice {
+    /// For a person whose program reads a configuration file: which keys to
+    /// write there.
+    pub in_file: Option<String>,
+    /// For the person who writes the program: which functions to call.
+    pub in_code: Option<String>,
+}
+
 impl fmt::Display for ActonAIError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write_problem(f)?;
+        match self.advice().in_file {
+            Some(advice) => write!(f, ". {advice}"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl ActonAIError {
+    fn write_problem(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
-            ActonAIErrorKind::Configuration { field, reason } => {
+            ActonAIErrorKind::Configuration { field, reason, .. } => {
                 write!(f, "configuration error for '{}': {}", field, reason)
             }
+            ActonAIErrorKind::PricesMissing { unpriced, on_plan } => write!(
+                f,
+                "configuration error for 'budget': {}",
+                crate::accounting::unpriced::problem(unpriced, on_plan)
+            ),
             ActonAIErrorKind::LaunchFailed { reason } => {
                 write!(f, "failed to launch runtime: {}", reason)
             }
@@ -1179,10 +1304,9 @@ impl fmt::Display for ActonAIError {
                 write!(
                     f,
                     "budget exceeded for {scope}: {} spent against a {} cap; the request \
-                     was refused before it was sent. {}",
+                     was refused before it was sent",
                     Usd::from_microusd(*spent_microusd),
                     Usd::from_microusd(*limit_microusd),
-                    self.raise_the_cap(),
                 )
             }
             ActonAIErrorKind::BudgetWouldBeExceeded {
@@ -1195,12 +1319,10 @@ impl fmt::Display for ActonAIError {
                     f,
                     "budget would be exceeded for {scope}: {} is spent or set aside for \
                      requests in flight, and this request could cost up to {}, against a \
-                     {} cap; the request was refused before it was sent. {}, or lower the \
-                     provider's `max_tokens` so that a request can cost less",
+                     {} cap; the request was refused before it was sent",
                     Usd::from_microusd(*committed_microusd),
                     Usd::from_microusd(*request_microusd),
                     Usd::from_microusd(*limit_microusd),
-                    self.raise_the_cap(),
                 )
             }
             ActonAIErrorKind::TokenCapReached {
@@ -1212,8 +1334,7 @@ impl fmt::Display for ActonAIError {
                     f,
                     "token cap reached for provider `{provider}`: {spent_tokens} tokens used \
                      against a cap of {limit_tokens}; the request was refused before it was \
-                     sent. {}",
-                    self.raise_the_cap(),
+                     sent",
                 )
             }
             ActonAIErrorKind::SignInTokenCapReached {
@@ -1224,8 +1345,7 @@ impl fmt::Display for ActonAIError {
                     f,
                     "token cap reached for the ChatGPT sign-in: {spent_tokens} tokens used by \
                      the providers on it, against a cap of {limit_tokens}; the request was \
-                     refused before it was sent. {}",
-                    self.raise_the_cap(),
+                     refused before it was sent",
                 )
             }
             ActonAIErrorKind::SignInTokenCapWouldBeExceeded {
@@ -1238,9 +1358,7 @@ impl fmt::Display for ActonAIError {
                     "token cap would be exceeded for the ChatGPT sign-in: {committed_tokens} \
                      tokens are used or set aside for requests in flight by the providers on \
                      it, and this request could use up to {request_tokens}, against a cap of \
-                     {limit_tokens}; the request was refused before it was sent. {}, or lower \
-                     the provider's `max_tokens` so that a request can use fewer",
-                    self.raise_the_cap(),
+                     {limit_tokens}; the request was refused before it was sent",
                 )
             }
             ActonAIErrorKind::TokenCapWouldBeExceeded {
@@ -1254,9 +1372,7 @@ impl fmt::Display for ActonAIError {
                     "token cap would be exceeded for provider `{provider}`: {committed_tokens} \
                      tokens are used or set aside for requests in flight, and this request \
                      could use up to {request_tokens}, against a cap of {limit_tokens}; the \
-                     request was refused before it was sent. {}, or lower the provider's \
-                     `max_tokens` so that a request can use fewer",
-                    self.raise_the_cap(),
+                     request was refused before it was sent",
                 )
             }
             ActonAIErrorKind::ToolRoundsExceeded { limit } => {
@@ -1319,8 +1435,7 @@ impl fmt::Display for ActonAIError {
                     f,
                     "the runtime is {state} and is not admitting new turns, so this one was \
                      refused before anything was sent; turns already running are unaffected. \
-                     Resume with `acton-ai resume` against this process's introspection socket, \
-                     or ActonAI::resume() in-process",
+                     Resume with `acton-ai resume` against this process's introspection socket",
                 )
             }
             ActonAIErrorKind::Checkpoint {
@@ -1455,6 +1570,41 @@ mod tests {
 
         let message = error.to_string();
         assert!(message.contains("shut down"));
+    }
+
+    /// The key of a cap is something a person writes, so a name with a
+    /// slash is in quotes there.
+    #[test]
+    fn a_cap_is_named_as_the_file_writes_it() {
+        let scope = BudgetScope::Provider("a/b".to_string());
+        let error = ActonAIError::budget_exceeded(scope, 1, 2);
+        let said = error.to_string();
+        assert!(said.contains(r#"`budget.providers."a/b"`"#), "{said}");
+        assert!(!said.contains("ActonAIBuilder"), "{said}");
+        assert!(!error.problem().contains("Raise"), "{}", error.problem());
+        assert!(error.advice().in_code.is_some());
+    }
+
+    /// Advice for code is there to be asked for and never in the text,
+    /// which is what a command or a window shows.
+    #[test]
+    fn the_text_of_an_error_leaves_out_the_advice_for_code() {
+        let advice = Advice {
+            in_file: Some("Write it".to_string()),
+            in_code: Some("Call it()".to_string()),
+        };
+        let error = ActonAIError::configuration_with("here", "it is missing", advice);
+        assert_eq!(
+            error.to_string(),
+            "configuration error for 'here': it is missing. Write it"
+        );
+        assert_eq!(
+            error.problem(),
+            "configuration error for 'here': it is missing"
+        );
+        let plain = ActonAIError::provider_error("it failed");
+        assert_eq!(plain.problem(), plain.to_string());
+        assert_eq!(plain.advice(), Advice::default());
     }
 
     #[test]

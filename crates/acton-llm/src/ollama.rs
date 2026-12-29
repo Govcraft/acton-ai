@@ -331,8 +331,7 @@ impl OllamaClient {
                 "the server at {root} does not answer Ollama's own API, which the \"ollama\" \
                  provider type speaks. For llama.cpp, LM Studio, vLLM or another \
                  OpenAI-compatible server, set `type = \"openai-compatible\"` and \
-                 `base_url = \"{root}/v1\"` on the provider \
-                 (`ProviderConfig::openai_compatible` in code)",
+                 `base_url = \"{root}/v1\"` on the provider",
                 root = self.root
             ),
         )

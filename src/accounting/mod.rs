@@ -64,6 +64,7 @@ pub mod budget;
 mod journal;
 mod plan;
 pub(crate) mod prices;
+pub(crate) mod unpriced;
 pub use acton_inference_accounting::ledger;
 pub use acton_inference_accounting::pricing;
 
@@ -83,3 +84,4 @@ pub use plan::PlanUse;
 pub use pricing::{
     dollars_per_mtok_to_microusd, dollars_to_microusd, CostBreakdown, ModelPricing, PricingTable,
 };
+pub use unpriced::WithoutPrice;
