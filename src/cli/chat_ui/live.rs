@@ -49,6 +49,7 @@ use crate::cli::turn_shelf;
 use crate::conversation::{Conversation, DEFAULT_SYSTEM_PROMPT};
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
+use crate::input::{SavedUnsent, Unsent};
 use crate::memory::{
     note,
     note::{BrokeOff, Noted},
@@ -108,6 +109,10 @@ use crate::facade::{ListProviderModels, ProviderModels};
 use outbox::{Entered, Outbox};
 use telling::{tell, Sources};
 
+/// How long a change to the text waits to be kept while pictures are beside
+/// it.
+const UNSENT_WAIT: Duration = Duration::from_secs(1);
+
 /// How many signals from the screen the loop may have unread. One message
 /// is out at a time, so this only bounds repeated presses of a key.
 const SIGNALS: usize = 32;
@@ -161,6 +166,10 @@ struct LiveScreen {
     writer: Option<ChatTyped>,
     /// What was sent that it has not been told yet.
     typed: Vec<String>,
+    /// What the input box held when it was last told of that.
+    unsent: Unsent,
+    /// When it is told of a change that waits.
+    unsent_at: Option<Instant>,
     /// Closes when the chat is over, which ends the tasks that watch for
     /// keys and for abandoned calls.
     closed: Option<watch::Receiver<()>>,
@@ -384,6 +393,8 @@ impl Default for LiveScreen {
         Self {
             screen: Screen::new(80, 24, Facts::default(), Vec::new()),
             chat: None,
+            unsent: Unsent::default(),
+            unsent_at: None,
             outbox: None,
             to_see: VecDeque::new(),
             drawn_to: None,
@@ -466,6 +477,8 @@ struct Mail {
     clipboard: Option<OutboundEnvelope>,
     /// What the person sent, for the actor that keeps it.
     typed: Option<(ChatTyped, Vec<String>)>,
+    /// What the input box holds, for the same one, when that has changed.
+    unsent: Option<(ChatTyped, Unsent)>,
     /// What happened, for the actor that decides when to call the person
     /// back.
     happened: Option<(ActorHandle, Vec<Happened>)>,
@@ -536,6 +549,11 @@ impl Mail {
             for text in typed {
                 writer.keep(text).await;
             }
+        }
+        // After what was sent: a crash in between leaves it twice, not
+        // nowhere.
+        if let Some((writer, unsent)) = self.unsent {
+            writer.keep_unsent(unsent).await;
         }
         if let Some((attention, happened)) = self.happened {
             for what in happened {
@@ -756,6 +774,7 @@ impl LiveScreen {
             (others, ReadOthers { asked })
         });
         let typed = std::mem::take(&mut self.typed);
+        let unsent = self.changed_unsent(false);
         let for_chat = std::mem::take(&mut self.for_chat);
         let entered = std::mem::take(&mut self.entered);
         let going_back = self.chat.clone().zip(self.to_go_back.take());
@@ -776,8 +795,29 @@ impl LiveScreen {
             pastes,
             clipboard,
             typed: self.writer.clone().zip(Some(typed)),
+            unsent: self.writer.clone().zip(unsent),
             happened,
         }
+    }
+
+    /// What the box holds, when that is to be kept now. Each time writes the
+    /// pictures again, so while only the text beside them changes it waits a
+    /// moment, unless this is the `last` time.
+    fn changed_unsent(&mut self, last: bool) -> Option<Unsent> {
+        let unsent = self.screen.unsent();
+        if unsent == self.unsent {
+            self.unsent_at = None;
+            return None;
+        }
+        if !unsent.pictures.is_empty() && unsent.pictures == self.unsent.pictures && !last {
+            let now = self.clock.now();
+            if now < *self.unsent_at.get_or_insert(now + UNSENT_WAIT) {
+                return None;
+            }
+        }
+        self.unsent_at = None;
+        self.unsent.clone_from(&unsent);
+        Some(unsent)
     }
 
     /// Tells the loop something without waiting for it. The loop may be in
@@ -919,6 +959,12 @@ struct PlacesShown;
 
 impl Request for ShowPlaces {
     type Response = PlacesShown;
+}
+
+/// The chat was opened again, and this was not sent the last time.
+#[acton_message]
+struct WasNotSent {
+    saved: SavedUnsent,
 }
 
 /// The chat was opened again after it went back.
@@ -1098,7 +1144,7 @@ pub(super) async fn run(
         last,
         went_back,
         others,
-        trouble,
+        mut trouble,
     } = options;
 
     // A terminal that reports no size is taken to be the usual one.
@@ -1108,6 +1154,7 @@ pub(super) async fn run(
     };
     let (writer, history) = typed.unzip();
     let history = history.unwrap_or_default();
+    let unsent = super::not_sent(writer.as_ref(), &mut trouble).await;
     let (signals, mut heard) = mpsc::channel(SIGNALS);
     let (keep_open, closed) = watch::channel(());
 
@@ -1203,6 +1250,9 @@ pub(super) async fn run(
     let screen = screen.start().await;
     if let Some(last) = last {
         screen.send(Reopened { last }).await;
+    }
+    if let Some(saved) = unsent {
+        screen.send(WasNotSent { saved }).await;
     }
     if let Some(went) = went_back {
         screen.send(CameBack { went }).await;
@@ -1389,10 +1439,11 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         actor.model.screen.paste_read(ctx.message(), now);
         Reply::pending(actor.model.mail(&own).send())
     });
-    screen.mutate_on_sync::<CopiedRead>(|actor, ctx| {
+    screen.mutate_on::<CopiedRead>(|actor, ctx| {
+        let own = actor.handle().clone();
         let now = actor.model.clock.now();
         actor.model.screen.copied_read(&ctx.message().0, now);
-        actor.model.settle();
+        Reply::pending(actor.model.mail(&own).send())
     });
     screen.mutate_on_sync::<TypedIsFresh>(|actor, ctx| {
         if actor.model.not_fresh == Some(ctx.message().0) {
@@ -1411,7 +1462,8 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
     screen.mutate_on::<Tick>(|actor, _ctx| {
         let own = actor.handle().clone();
         let now = actor.model.clock.now();
-        let mail = if actor.model.screen.tick(now) {
+        let is_due = actor.model.unsent_at.is_some_and(|at| at <= now);
+        let mail = if actor.model.screen.tick(now) || is_due {
             actor.model.mail(&own)
         } else {
             Mail::default()
@@ -1444,12 +1496,13 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         let AboutPictures { row, text, lines } = ctx.message().clone();
         actor.model.screen.about_pictures(row, text, lines);
     });
-    screen.mutate_on_sync::<Refused>(|actor, ctx| {
+    screen.mutate_on::<Refused>(|actor, ctx| {
+        let own = actor.handle().clone();
         let Refused { row, lines, copied } = ctx.message().clone();
         let now = actor.model.clock.now();
         let screen = &mut actor.model.screen;
         screen.not_taken(row.as_ref(), lines, copied, now);
-        actor.model.settle();
+        Reply::pending(actor.model.mail(&own).send())
     });
     screen.mutate_on_sync::<Spent>(|actor, ctx| {
         let Spent { spend, plans } = ctx.message().clone();
@@ -1524,10 +1577,20 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         }
         Reply::pending(actor.model.mail(&own).send())
     });
-    screen.mutate_on_sync::<CameBack>(|actor, ctx| {
+    screen.mutate_on::<CameBack>(|actor, ctx| {
+        let own = actor.handle().clone();
         let now = actor.model.clock.now();
         actor.model.screen.came_back(&ctx.message().went, now);
-        actor.model.settle();
+        Reply::pending(actor.model.mail(&own).send())
+    });
+    screen.mutate_on::<WasNotSent>(|actor, ctx| {
+        let own = actor.handle().clone();
+        let model = &mut actor.model;
+        let now = model.clock.now();
+        model.screen.bring_back(&ctx.message().saved, now);
+        // It is on the disk like that.
+        model.unsent = model.screen.unsent();
+        Reply::pending(model.mail(&own).send())
     });
     // `/settings`: the screen asks the keeper and goes on. The sheet, or
     // what became of a change, comes back as a message of its own.
@@ -1629,7 +1692,15 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         actor.model.painter.close();
         actor.model.painter.flush();
         let reply = ctx.reply_envelope();
-        Reply::pending(async move { reply.send(Closed).await })
+        let unsent = actor.model.changed_unsent(true);
+        let mail = Mail {
+            unsent: actor.model.writer.clone().zip(unsent),
+            ..Mail::default()
+        };
+        Reply::pending(async move {
+            mail.send().await;
+            reply.send(Closed).await;
+        })
     });
 
     screen.mutate_on_sync::<LLMStreamStart>(|actor, _ctx| {

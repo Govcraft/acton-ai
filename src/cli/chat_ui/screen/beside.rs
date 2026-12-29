@@ -33,6 +33,10 @@ impl Beside {
         self.pictures.is_empty()
     }
 
+    pub(super) fn images(&self) -> impl Iterator<Item = &Image> {
+        self.pictures.iter().map(|(one, _)| &one.image)
+    }
+
     pub(super) const fn is_reading(&self) -> bool {
         self.reading.is_some()
     }

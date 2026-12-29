@@ -109,7 +109,7 @@ pub(crate) fn file(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Writes a new file that only its owner can read.
+/// Writes a new file that only its owner can read, and gives it back.
 ///
 /// What an earlier attempt left under that name is removed first, and the
 /// file is always a new one: a link of that name, which a repository or a
@@ -118,7 +118,7 @@ pub(crate) fn file(path: &Path) -> io::Result<()> {
 /// # Errors
 ///
 /// Returns an error if the file could not be made or written.
-pub(crate) fn write_new(path: &Path, body: &[u8]) -> io::Result<()> {
+pub(crate) fn write_new(path: &Path, body: &[u8]) -> io::Result<std::fs::File> {
     use std::io::Write as _;
 
     match std::fs::remove_file(path) {
@@ -126,7 +126,8 @@ pub(crate) fn write_new(path: &Path, body: &[u8]) -> io::Result<()> {
         _ => {}
     }
     let mut file = options().write(true).create_new(true).open(path)?;
-    file.write_all(body)
+    file.write_all(body)?;
+    Ok(file)
 }
 
 #[cfg(all(test, unix))]

@@ -55,6 +55,7 @@ mod reopened;
 mod search;
 mod seen;
 mod settings;
+pub(super) mod unsent;
 
 pub(crate) use chats::ForChats;
 pub(crate) use files::FILES_SHOWN;
@@ -5305,6 +5306,8 @@ mod tests {
             let mut screen = asked_with_a_draft(draft, start);
             screen.key(press(KeyCode::Tab), later);
             type_text(&mut screen, "use spaces", later);
+            // What goes with a no is not the message they had begun.
+            assert_eq!(screen.unsent().text, draft);
             screen.withdrawn(7, later);
             assert!(!screen.is_asking());
             assert_eq!(screen.composer.text(), left);

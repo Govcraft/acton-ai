@@ -129,8 +129,11 @@ pub(super) fn keep(file: &Path, unsent: &Unsent, secrets: &Secrets) -> Result<No
     if let Some(folder) = file.parent() {
         owner_only::create_dir_all(folder)?;
     }
-    let written =
-        owner_only::write_new(&partial, &body).and_then(|()| std::fs::rename(&partial, file));
+    // On the disk before it takes the old one's place: after a power cut some
+    // file systems have the new name and not what was written.
+    let written = owner_only::write_new(&partial, &body)
+        .and_then(|new| new.sync_all())
+        .and_then(|()| std::fs::rename(&partial, file));
     if let Err(error) = written {
         let _ = std::fs::remove_file(&partial);
         return Err(error.into());

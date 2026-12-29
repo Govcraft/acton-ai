@@ -660,6 +660,8 @@ To write a project's facts to a file, as `acton-ai memory export` does, ask the 
 
 `acton-ai chat` saves this way. The file behind the Up key is cleaned the same way as you type, and only you can read it. While the chat is open, Up still brings back exactly what you typed. A line that an earlier version wrote stays as it is.
 
+A message you had begun is kept too, with the pictures beside it. Close the window halfway, and it is in the box when you open that chat again. Known keys are taken out of it, and the chat says so. At the line prompt (`ACTON_AI_CHAT_UI=classic`) only pictures you copied are kept: the chat sees a line once you enter it.
+
 ### Keep what a turn showed
 
 The messages of a saved turn don't hold everything a person saw of it: how it ended, who allowed a tool call, what it took, and the text of an answer they stopped. The session store keeps one text of your application's own with each turn, and `acton_ai::session::note` is a ready format for it. An application that writes it can show the chats of another one that does.

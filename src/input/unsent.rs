@@ -61,6 +61,13 @@ impl Unsent {
         }
     }
 
+    /// These `pictures` go with the text.
+    #[must_use]
+    pub fn with_pictures(mut self, pictures: impl IntoIterator<Item = Image>) -> Self {
+        self.pictures.extend(pictures);
+        self
+    }
+
     /// Whether there is nothing to come back for: a blank text and no
     /// picture beside it.
     #[must_use]
@@ -103,6 +110,12 @@ pub struct NotWritten {
 }
 
 impl NotWritten {
+    /// Whether a key was taken out, and the names of the pictures left out.
+    #[must_use]
+    pub const fn new(keys: bool, pictures: Vec<String>) -> Self {
+        Self { keys, pictures }
+    }
+
     /// Whether everything is there.
     #[must_use]
     pub fn is_nothing(&self) -> bool {
@@ -118,6 +131,15 @@ pub struct SavedUnsent {
     pub unsent: Unsent,
     /// What is missing from them.
     pub lost: NotWritten,
+}
+
+impl SavedUnsent {
+    /// `unsent`, without what was `lost`: for a front end that keeps such
+    /// words itself, and for its tests.
+    #[must_use]
+    pub const fn new(unsent: Unsent, lost: NotWritten) -> Self {
+        Self { unsent, lost }
+    }
 }
 
 /// Where words were written.
@@ -148,8 +170,11 @@ impl From<NewChatId> for UnsentIn {
 /// [empty](Unsent::is_empty) one removes it, so send that once the words
 /// were sent to the model. Answered with [`UnsentKept`].
 ///
-/// It can be sent at every keystroke: when several wait, only the newest is
-/// written. What arrives before the actor stops is still written.
+/// It can be sent at every keystroke while the box holds only text: when
+/// several wait, only the newest is written. Each one writes the pictures
+/// again, so with some in the box send it when the person pauses, and once
+/// more when the window closes. What arrives before the actor stops is still
+/// written.
 #[acton_message]
 #[non_exhaustive]
 pub struct KeepUnsent {

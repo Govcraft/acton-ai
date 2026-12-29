@@ -84,7 +84,7 @@ pub use self::screen::Facts;
 use self::screen::{NO_PLAN, NO_PLAN_YET};
 use self::skills::Skills;
 use self::style::Theme;
-use crate::input::PlanWords;
+use crate::input::{PlanWords, SavedUnsent, Unsent};
 use crate::tools::present_plan::GO_AHEAD;
 
 /// Options bag for [`run`]. Passing a struct keeps the signature stable as
@@ -323,6 +323,28 @@ pub fn pinned() -> bool {
     live::usable()
 }
 
+/// What was not sent when the chat was last open. One that is there and
+/// cannot be read is `trouble`.
+async fn not_sent(typed: Option<&ChatTyped>, trouble: &mut Vec<String>) -> Option<SavedUnsent> {
+    match typed?.unsent().await {
+        Ok(saved) => saved,
+        Err(error) => {
+            trouble.push(error.to_string());
+            None
+        }
+    }
+}
+
+/// Keeps the pictures that wait for a message at the line prompt in the
+/// place of what was `kept`.
+async fn keep_pictures(typed: Option<&ChatTyped>, kept: &mut Unsent, pictures: &[Image]) {
+    let now = Unsent::default().with_pictures(pictures.iter().cloned());
+    if let Some(typed) = typed.filter(|_| now != *kept) {
+        typed.keep_unsent(now.clone()).await;
+        *kept = now;
+    }
+}
+
 /// Run the interactive chat REPL.
 ///
 /// Drives a reedline-based input loop, dispatches slash commands, and streams
@@ -347,7 +369,7 @@ pub(crate) async fn run(
         open,
         typed,
         render_markdown,
-        facts: _,
+        facts: Facts { workspace, .. },
         settings,
         agents,
         // The line prompt has nowhere to show a receipt.
@@ -361,7 +383,7 @@ pub(crate) async fn run(
         // It has no `/back`.
         went_back: _,
         others,
-        trouble,
+        mut trouble,
     } = options;
 
     let sessions = Sessions::start(ai).await;
@@ -392,6 +414,7 @@ pub(crate) async fn run(
 
     let (typed, earlier) = typed.unzip();
     let earlier = earlier.unwrap_or_default();
+    let unsent = not_sent(typed.as_ref(), &mut trouble).await;
     let skills = Skills::of(ai);
     let mut editor = editor::build(earlier, skills.clone());
     let _pastes = editor::WholePastes::ask_for();
@@ -411,6 +434,28 @@ pub(crate) async fn run(
     let clipboard = Clipboard::start(&mut runtime).await;
     // The copied pictures that go with the next message.
     let mut copied: Vec<Image> = Vec::new();
+    // What is kept of what was not sent. A line that is being written here
+    // cannot be seen before it is entered.
+    let mut kept = Unsent::default();
+    if let Some(saved) = unsent {
+        for said in screen::unsent::differences(&saved, workspace.as_deref()) {
+            println!("{}{said}{}", theme.dim_open, theme.dim_close);
+        }
+        println!(
+            "{}{}{}",
+            theme.dim_open,
+            screen::unsent::BACK,
+            theme.dim_close
+        );
+        for image in &saved.unsent.pictures {
+            let name = clipboard::name_of(image);
+            println!("{}+ {name}{}", theme.dim_open, theme.dim_close);
+        }
+        editor::write(&mut editor, &saved.unsent.text);
+        copied.clone_from(&saved.unsent.pictures);
+        kept = saved.unsent;
+    }
+    let mut is_first = true;
 
     // Asked before anything is written, so that the first message goes out
     // with what the person decided.
@@ -423,6 +468,9 @@ pub(crate) async fn run(
     let mut stayed = false;
 
     let result = loop {
+        if !std::mem::take(&mut is_first) {
+            keep_pictures(typed.as_ref(), &mut kept, &copied).await;
+        }
         // reedline's `read_line` is blocking — move it to a dedicated thread
         // so it doesn't pin a tokio worker. We pass ownership in and back so
         // history state persists across turns.
@@ -462,7 +510,11 @@ pub(crate) async fn run(
                 );
                 continue;
             }
-            Ok(Signal::CtrlD) => break Ok(()),
+            Ok(Signal::CtrlD) => {
+                // The box is empty: they may have taken out what came back.
+                keep_pictures(typed.as_ref(), &mut kept, &copied).await;
+                break Ok(());
+            }
             Ok(other) => {
                 // `Signal` is `#[non_exhaustive]`; future variants land here.
                 tracing::debug!(?other, "reedline returned unhandled signal — continuing");

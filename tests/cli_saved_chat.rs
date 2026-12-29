@@ -150,3 +150,41 @@ async fn escape_at_a_question_says_no_and_the_next_call_is_asked_about() {
     assert!(!dir.path().join("one.txt").exists());
     assert!(dir.path().join("two.txt").exists());
 }
+
+/// Somebody closes the terminal's window with a message half written.
+#[tokio::test]
+async fn a_half_written_message_is_in_the_box_when_the_chat_is_opened_again() {
+    let server = MockServer::start(vec![Round::text("The answer.")]).await;
+    let dir = project(&server);
+    let mut first = chat(dir.path());
+    first.arg("--create");
+    on_a_terminal(
+        first,
+        &[
+            (&["Message the model"], Then::Press(b"why does the bu")),
+            (&["why does the bu"], Then::Terminate),
+        ],
+    )
+    .await;
+
+    let drawn = on_a_terminal(
+        chat(dir.path()),
+        &[
+            (
+                &["why does the bu", "is back in the box"],
+                Then::Press(b"ild fail?"),
+            ),
+            (&["why does the build fail?"], Then::Press(b"\r")),
+            (&["The answer.", "tokens"], CTRL_D),
+        ],
+    )
+    .await;
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1, "{}", words(&drawn));
+    let sent = requests[0]["messages"].to_string();
+    assert!(sent.contains("why does the build fail?"), "{sent}");
+
+    // It was sent, so the box is empty the next time.
+    let drawn = on_a_terminal(chat(dir.path()), &[(&["Message the model"], CTRL_D)]).await;
+    assert!(!drawn.contains("back in the box"), "{}", words(&drawn));
+}

@@ -5,6 +5,7 @@
 use std::time::{Duration, Instant};
 
 use super::{Effect, Screen};
+use crate::input::DroppedPicture;
 use crate::mention::{PasteRead, Put, ReadPaste};
 
 /// How long the box says that a picture goes along, and how to have the
@@ -27,6 +28,17 @@ impl Drops {
     pub(super) fn last(&self) -> Option<Instant> {
         self.made.last().map(|(_, _, at)| *at)
     }
+
+    /// The pastes nobody has read yet.
+    pub(super) fn unread(&self) -> impl Iterator<Item = DroppedPicture> + '_ {
+        let unread = self.unread.iter();
+        unread.map(|(at, text)| DroppedPicture::new(Some(*at), text.as_str()))
+    }
+
+    /// `paste` stands at `at`, and is being read.
+    pub(super) fn wait_for(&mut self, at: usize, paste: &ReadPaste) {
+        self.unread.push((at, paste.text.clone()));
+    }
 }
 
 impl Screen {
@@ -40,7 +52,7 @@ impl Screen {
         }
         let pasted = &self.composer.text()[at..self.composer.cursor()];
         if let Some(paste) = ReadPaste::new(pasted) {
-            self.drops.unread.push((at, paste.text.clone()));
+            self.drops.wait_for(at, &paste);
             self.effects.push(Effect::ReadPaste(paste));
         }
     }
