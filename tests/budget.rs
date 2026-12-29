@@ -908,21 +908,30 @@ fn ledger_budget(dir: &tempfile::TempDir, total_usd: f64) -> String {
 
 #[tokio::test]
 async fn a_stream_that_breaks_partway_is_charged_its_whole_hold() {
-    let dir = tempfile::tempdir().expect("a temporary directory");
-    let server = MockServer::start(vec![Round::mid_stream_error("half an ans", "boom")]).await;
-    let ai = runtime_from_toml(
-        &toml_with_budget(&server, &ledger_budget(&dir, 1.0)),
-        "budget-ledger-broken-stream",
-    )
-    .await;
+    // It says that something went wrong, or it only stops, each of the three
+    // times it is asked.
+    for broken in [
+        Round::mid_stream_error("half an ans", "boom"),
+        Round::breaks_off("half an ans"),
+    ] {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let server = MockServer::start_looping(vec![broken]).await;
+        let ai = runtime_from_toml(
+            &toml_with_budget(&server, &ledger_budget(&dir, 1.0)),
+            "budget-ledger-broken-stream",
+        )
+        .await;
 
-    let _ = ai.prompt("go").collect().await;
+        let _ = ai.prompt("go").collect().await;
 
-    // The provider produced output before it broke and reported no usage.
-    // What it billed is unknown, so the whole hold is charged, not nothing.
-    let spent = spent(&ai).await;
-    assert!(SMALL_REQUEST_HOLD.contains(&spent), "{spent}");
-    ai.shutdown().await.expect("clean shutdown");
+        // The provider produced output before it broke and reported no usage.
+        // What it billed is unknown, so the whole hold is charged, not
+        // nothing.
+        assert_eq!(server.request_count(), 3);
+        let spent = spent(&ai).await / 3;
+        assert!(SMALL_REQUEST_HOLD.contains(&spent), "{spent}");
+        ai.shutdown().await.expect("clean shutdown");
+    }
 }
 
 #[tokio::test]

@@ -144,6 +144,24 @@ async fn a_failed_primary_hands_the_round_to_the_next_provider_in_the_chain() {
     );
 }
 
+/// The first provider closes the connection in the middle of each of its
+/// answers, without an error.
+#[tokio::test]
+async fn a_provider_whose_answers_break_off_hands_the_round_on() {
+    let primary = MockServer::start(vec![Round::breaks_off("The salt"); 3]).await;
+    let backup = MockServer::start(vec![Round::text("Elias was a man.")]).await;
+    let log = EventLog::default();
+    let ai = runtime_from_toml(&chained_toml(&primary, &backup, ""), "breaks-off", &log).await;
+
+    let response = ai.prompt("Tell me.").collect().await.expect("an answer");
+
+    assert_eq!(response.text, "Elias was a man.");
+    assert_eq!((primary.request_count(), backup.request_count()), (3, 1));
+    let passed_over = &response.stood_in[0];
+    assert_eq!(passed_over.instead_of, "primary");
+    assert!(passed_over.reason.contains("connection was lost"));
+}
+
 /// A provider's main model can fall back to a further model at the same
 /// address. That model takes the chain over without itself in it, so a
 /// failure there ends with every one tried once.

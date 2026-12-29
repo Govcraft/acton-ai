@@ -77,6 +77,22 @@ fn scripted_rounds_render_the_wire_shape_the_client_parses() {
     );
 }
 
+/// Neither API's stream says that it is over, or that anything is wrong.
+#[test]
+fn a_round_that_breaks_off_ends_with_its_text() {
+    let round = Round::breaks_off("The salt");
+    let body = round.sse_events().concat();
+    assert!(body.contains(r#""content":"The salt""#), "{body}");
+    for word in ["[DONE]", "finish_reason", "error"] {
+        assert!(!body.contains(word), "{word}: {body}");
+    }
+    let body = round.response_events().concat();
+    assert!(body.contains("The salt"), "{body}");
+    for word in ["response.completed", "response.failed"] {
+        assert!(!body.contains(word), "{word}: {body}");
+    }
+}
+
 /// Pins the shape of a stream that dies mid-flight.
 ///
 /// The whole point of [`Round::mid_stream_error`] is what it does NOT send:

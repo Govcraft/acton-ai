@@ -69,6 +69,33 @@ async fn a_persistently_broken_stream_fails_after_bounded_retries() {
     );
 }
 
+/// The connection closes in the middle of the answer, and nothing on the
+/// wire is an error.
+#[tokio::test]
+async fn an_answer_that_breaks_off_is_asked_for_again_and_never_taken_for_a_whole_one() {
+    let server = MockServer::start(vec![
+        Round::breaks_off("The salt"),
+        Round::text("The salt was gone."),
+        Round::breaks_off("One"),
+        Round::breaks_off(""),
+        Round::breaks_off("Three"),
+        Round::text("more than was asked for"),
+    ])
+    .await;
+    let runtime = runtime_pointed_at(&server, "stream-breaks-off-test").await;
+
+    let response = runtime.prompt("Tell me.").collect().await;
+    assert_eq!(response.expect("an answer").text, "The salt was gone.");
+    assert_eq!(server.request_count(), 2);
+
+    let error = runtime.prompt("Tell me more.").collect().await;
+    let error = error.expect_err("no whole answer came");
+    let said = "the connection was lost while the answer was arriving";
+    assert!(error.to_string().contains(said), "{error}");
+    assert!(!error.sent_nothing(), "{error:?}");
+    assert_eq!(server.request_count(), 5);
+}
+
 #[tokio::test]
 async fn a_hallucinated_tool_rejection_feeds_the_correction_into_the_retry() {
     let server = MockServer::start(vec![

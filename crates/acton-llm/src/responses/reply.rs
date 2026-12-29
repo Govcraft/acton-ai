@@ -310,8 +310,6 @@ impl Reply {
         if let Some(broken) = self.broken.take() {
             return Some(Err(broken.error_without_an_end()));
         }
-        Some(Err(LLMError::stream_error(
-            "the stream ended before the reply was complete",
-        )))
+        Some(Err(LLMError::ended_early()))
     }
 }
