@@ -298,6 +298,8 @@ pub(super) struct CompactionPass {
     /// Whether a summary was requested. It is a paid round like any other.
     pub(super) dispatched: bool,
     pub(super) usage: Usage,
+    /// Whether the summary may have used more than that.
+    pub(super) unreported: bool,
     pub(super) token_count: usize,
     /// The shorter history, when the summary was usable.
     pub(super) compacted: Option<(Vec<Message>, CompactionRecord)>,
@@ -537,6 +539,8 @@ pub(super) struct TurnMachine {
     executed: Vec<ExecutedToolCall>,
     token_count: usize,
     usage: Usage,
+    /// How many requests used more than that, as far as anybody can tell.
+    unreported: usize,
     resume_attempts: u32,
     plan: Option<Plan>,
     compactions: Vec<CompactionRecord>,
@@ -591,6 +595,7 @@ impl TurnMachine {
             executed: seed.tool_calls,
             token_count: seed.token_count,
             usage: seed.usage,
+            unreported: 0,
             resume_attempts: seed.resume_attempts,
             plan: None,
             compactions: Vec::new(),
@@ -684,6 +689,7 @@ impl TurnMachine {
         self.sent |= pass.compacted.is_some() || pass.usage != Usage::default();
         self.token_count += pass.token_count;
         self.usage += pass.usage;
+        self.unreported += usize::from(pass.unreported);
 
         let mut notices = Vec::new();
         if let Some((messages, record)) = pass.compacted {
@@ -1018,6 +1024,7 @@ impl TurnMachine {
         // Spent whether or not the answer is usable.
         self.token_count += result.token_count;
         self.usage += result.usage;
+        self.unreported += usize::from(result.is_unreported());
         self.sent |= !result.fault.is_some_and(ProviderFault::sent_nothing);
 
         if result.stop_reason == StopReason::Error {
@@ -1600,6 +1607,7 @@ impl TurnMachine {
             self.executed.clone(),
         )
         .with_usage(self.usage)
+        .with_unreported(self.unreported)
         .with_plan(self.plan.take())
         .with_compactions(std::mem::take(&mut self.compactions))
         .with_images_left_out(self.images_left_out.take())

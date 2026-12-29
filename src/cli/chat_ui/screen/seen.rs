@@ -83,6 +83,8 @@ pub(crate) struct Over {
     pub failure: Vec<Line>,
     /// The tokens it was sent and wrote, when its answer says so.
     pub used: Option<(u64, u64)>,
+    /// Whether it used more than anybody counted.
+    pub incomplete: bool,
     /// What the turn's record adds to the line under it, when the turn was
     /// recorded.
     pub brief: Option<Brief>,
@@ -373,7 +375,7 @@ impl Screen {
             self.turn_went_on(&news, now);
         }
         if let Some(over) = over {
-            self.used(over.used);
+            self.used(over.used, over.incomplete);
             self.failed_because(over.failure);
             if let Some(brief) = over.brief {
                 self.recorded(brief);
@@ -394,8 +396,12 @@ impl Screen {
         self.ends(ended, now, did);
     }
 
-    /// What the turn used, when none of its rounds were heard of.
-    fn used(&mut self, used: Option<(u64, u64)>) {
+    /// What the turn used, when none of its rounds were heard of, and
+    /// whether that is all.
+    fn used(&mut self, used: Option<(u64, u64)>, incomplete: bool) {
+        if let Some(turn) = self.turn.as_mut() {
+            turn.incomplete = incomplete;
+        }
         let turn = self.turn.as_mut();
         let turn = turn.filter(|turn| turn.tokens_in + turn.tokens_out == 0);
         if let (Some(turn), Some(used)) = (turn, used) {

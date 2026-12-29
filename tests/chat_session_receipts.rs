@@ -159,6 +159,38 @@ async fn a_runtime_that_counts_nothing_still_says_what_an_answer_used() {
     assert_eq!((took.cap, took.bill.spend), (None, None));
 }
 
+/// The provider may charge for the request that broke off, and a chat that
+/// keeps no record has to know it too.
+#[tokio::test]
+async fn an_answer_after_one_that_broke_off_costs_at_least_what_is_known() {
+    for priced in [true, false] {
+        let answers = Round::text("One.").with_usage(1_000, 100);
+        let server = MockServer::start(vec![Round::breaks_off("On"), answers]).await;
+        let ai = launch(&server, |builder| match priced {
+            true => builder.pricing(PROVIDER, ModelPricing::from_dollars_per_mtok(3.0, 10.0)),
+            false => builder,
+        })
+        .await;
+        let folder = tempfile::tempdir().expect("a folder");
+        let store = store(&ai, &folder).await;
+        let sessions = Sessions::start(&ai).await;
+        let session = open(&ai, &store, &sessions).await;
+        let took = receipt(&answer(&session, "one").await);
+        assert_eq!((took.input_tokens, took.output_tokens), (1_000, 100));
+        assert!(took.incomplete);
+        let bill = if priced {
+            (Cost::NotReported, Some(4_000))
+        } else {
+            (Cost::NotShown, None)
+        };
+        assert_eq!((took.bill.cost, took.bill.at_least), bill);
+
+        session.close(CLOSE_LIMIT).await;
+        let again = open(&ai, &store, &sessions).await;
+        assert_eq!(receipt(&last_answer(&again.view().rows)), took);
+    }
+}
+
 /// The turn began with one provider and the backup answered. Only the turn's
 /// record knows whose prices count.
 #[tokio::test]

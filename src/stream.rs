@@ -295,6 +295,13 @@ pub struct CollectedResponse {
     /// nothing was spent.
     pub usage: Usage,
 
+    /// How many requests of the turn used more tokens than
+    /// [`usage`](Self::usage) says, as far as anybody can tell: they broke
+    /// off and were made again, or their provider reported none. What the
+    /// turn cost is then not known in full. A turn that went on from a
+    /// checkpoint counts those since.
+    pub unreported: usize,
+
     /// Tool calls that were executed during the conversation (if any).
     ///
     /// This is populated when tools were used and contains all tool calls
@@ -354,6 +361,7 @@ impl CollectedResponse {
             stop_reason,
             token_count,
             usage: Usage::default(),
+            unreported: 0,
             tool_calls: Vec::new(),
             plan: None,
             compactions: Vec::new(),
@@ -362,6 +370,12 @@ impl CollectedResponse {
             answered_by: Vec::new(),
             stood_in: Vec::new(),
         }
+    }
+
+    /// Notes how many requests did not report all they used.
+    pub(crate) const fn with_unreported(mut self, unreported: usize) -> Self {
+        self.unreported = unreported;
+        self
     }
 
     /// Attaches provider-reported usage to this response.
@@ -433,6 +447,7 @@ impl CollectedResponse {
             stop_reason,
             token_count,
             usage: Usage::default(),
+            unreported: 0,
             tool_calls,
             plan: None,
             compactions: Vec::new(),
@@ -475,6 +490,7 @@ impl Default for CollectedResponse {
             stop_reason: StopReason::EndTurn,
             token_count: 0,
             usage: Usage::default(),
+            unreported: 0,
             tool_calls: Vec::new(),
             plan: None,
             compactions: Vec::new(),

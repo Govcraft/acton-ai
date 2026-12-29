@@ -217,6 +217,12 @@ impl Sources {
                 let sent = used.input_tokens + used.cache_read_tokens + used.cache_creation_tokens;
                 (sent, used.output_tokens)
             }),
+            incomplete: view.rows.iter().any(|row| match &row.what {
+                What::Answer(answer) if row.id == last.row => {
+                    answer.receipt.is_some_and(|took| took.incomplete)
+                }
+                _ => false,
+            }),
             brief: receipt.as_ref().map(Receipt::brief),
             spend: self.spend().await,
             plans: self.plans().await,

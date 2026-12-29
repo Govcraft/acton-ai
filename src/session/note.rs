@@ -313,6 +313,12 @@ pub struct Receipt {
     pub cached_tokens: u64,
     /// Tokens the model wrote.
     pub output_tokens: u64,
+    /// Whether more tokens were used than the counts above say, as far as
+    /// anybody can tell: a request broke off, was stopped, or its provider
+    /// reported none. The counts are a least then, and all zeros mean that
+    /// nothing is known. `false` in a note from before version 0.45.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
     /// Where the provider's tokens stood against the setup's cap on them
     /// when the turn had ended, if it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1212,6 +1218,7 @@ mod tests {
                 input_tokens: 1_200,
                 cached_tokens: 800,
                 output_tokens: 310,
+                incomplete: false,
                 cap: Some(TokenCap::exact(412_300, 2_000_000)),
                 bill: Bill::default(),
                 agents: Agents::NoneWorked,
@@ -1285,6 +1292,7 @@ mod tests {
                 input_tokens: 12,
                 cached_tokens: 0,
                 output_tokens: 3,
+                incomplete: false,
                 cap: None,
                 bill: Bill::default(),
                 // Nobody counted what agents used then.

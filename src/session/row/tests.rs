@@ -189,6 +189,7 @@ fn a_turn_with_calls_reads_back_as_the_person_saw_it() {
             input_tokens: 1_200,
             cached_tokens: 800,
             output_tokens: 310,
+            incomplete: false,
             cap: Some(TokenCap::exact(412_300, 2_000_000)),
             bill: Bill::of(
                 Cost::Micros(42_100),

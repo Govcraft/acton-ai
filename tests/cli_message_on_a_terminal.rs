@@ -120,14 +120,17 @@ async fn an_answer_that_starts_over_says_so_beside_it() {
     let (drawn, code) = until_it_ends(asked, &[]).await;
     assert_eq!(code, Some(0), "{drawn}");
     let shown = words(&drawn).replace('\r', "");
-    let all = format!("The salt\n{SAID}\nElias was a man.\n");
+    let all = format!("The salt\n{SAID}\n\nElias was a man.\n");
     assert!(shown.ends_with(&all), "{shown:?}");
 
     let quiet = chat(dir.path(), &["-m", "Two.", "-q"]);
     let (drawn, code) = until_it_ends(quiet, &[]).await;
     assert_eq!(code, Some(0), "{drawn}");
     let shown = words(&drawn).replace('\r', "");
-    assert!(shown.ends_with("The salt\nElias was a man.\n"), "{shown:?}");
+    assert!(
+        shown.ends_with("The salt\n\nElias was a man.\n"),
+        "{shown:?}"
+    );
 
     let piped = chat(dir.path(), &["-m", "Three."]).output().await;
     let piped = piped.expect("the binary runs");

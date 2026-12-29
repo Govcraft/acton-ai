@@ -15,6 +15,7 @@ use crate::conversation::Conversation;
 use crate::facade::ActonAI;
 use crate::messages::Usage;
 use crate::record::RoundRecord;
+use crate::stream::CollectedResponse;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,37 +36,43 @@ fn millis(elapsed: Duration) -> u64 {
 pub(super) fn receipt(
     ai: &ActonAI,
     by: Option<&AnsweredBy>,
-    usage: &Usage,
+    response: &CollectedResponse,
     elapsed: Duration,
 ) -> Receipt {
+    let usage = &response.usage;
+    let incomplete = response.unreported > 0;
     Receipt {
         elapsed_ms: millis(elapsed),
         input_tokens: sent(usage),
         cached_tokens: usage.cache_read_tokens,
         output_tokens: usage.output_tokens,
+        incomplete,
         cap: None,
-        bill: Bill::of(by.map_or(Cost::NotShown, |by| cost(ai, by, usage)), None),
+        bill: by.map_or_else(Bill::default, |by| bill(ai, by, usage, incomplete)),
         agents: Agents::NotSaid,
     }
 }
 
-/// What the answer cost at the prices in force.
+/// What the answer cost at the prices in force. It is a least when requests
+/// used more than `usage` says.
 ///
 /// Where the setup names others to try when a provider cannot answer,
 /// nothing is said: whose prices count is then not known here.
 /// [`from_the_record`] knows it.
-fn cost(ai: &ActonAI, by: &AnsweredBy, usage: &Usage) -> Cost {
+fn bill(ai: &ActonAI, by: &AnsweredBy, usage: &Usage, incomplete: bool) -> Bill {
     if ai.provider_failover(&by.provider).is_some() {
-        return Cost::NotShown;
+        return Bill::default();
     }
     let priced = ai.pricing().cost_for(&by.provider, usage);
-    match (priced, &by.place) {
+    let cost = match (&priced, &by.place) {
         // A usage of nothing at all means that none was reported.
-        (Some(_), _) if usage.is_empty() => Cost::NotReported,
+        (Some(_), _) if usage.is_empty() || incomplete => Cost::NotReported,
         (Some(cost), _) => Cost::Micros(cost.total_microusd),
         (None, Sent::Host(_)) => Cost::NoPrice,
         (None, _) => Cost::NotShown,
-    }
+    };
+    let known = priced.filter(|_| !usage.is_empty());
+    Bill::of(cost, None).at_least(known.map(|cost| cost.total_microusd))
 }
 
 /// Says whether agents had a part that is not in the figures, unless the
@@ -108,7 +115,7 @@ pub(super) fn from_the_record(ai: &ActonAI, receipt: Receipt, requests: &[RoundR
 }
 
 /// The receipt of a turn that failed or was stopped, from its record. `None`
-/// when no provider reported tokens for it.
+/// when it used no tokens that anybody knows of.
 pub(super) fn of_a_broken_turn(
     ai: &ActonAI,
     elapsed: Duration,
@@ -119,7 +126,8 @@ pub(super) fn of_a_broken_turn(
         ..Receipt::default()
     };
     let receipt = from_the_record(ai, receipt, requests);
-    (receipt.input_tokens > 0 || receipt.output_tokens > 0).then_some(receipt)
+    let used = receipt.input_tokens > 0 || receipt.output_tokens > 0 || receipt.incomplete;
+    used.then_some(receipt)
 }
 
 fn figures(receipt: Receipt, requests: &[RoundRecord], paid: impl Fn(&str) -> Paid) -> Receipt {
@@ -150,6 +158,7 @@ fn figures(receipt: Receipt, requests: &[RoundRecord], paid: impl Fn(&str) -> Pa
         input_tokens,
         cached_tokens,
         output_tokens,
+        incomplete: counted.iter().any(|request| request.is_unreported()),
         bill: Bill::of(cost_of(&counted, &paid), receipt.bill.spend)
             .at_least(known_cost_of(&counted)),
         agents,
@@ -389,6 +398,7 @@ mod tests {
         let partly = took(&[first, second, request("b", 0, None)]);
         assert_eq!(partly.bill.cost, Cost::NotReported);
         assert_eq!(partly.bill.at_least, Some(320));
+        assert!(partly.incomplete && !took(&known).incomplete);
         assert_eq!(took(&known).bill.at_least, None, "all of it is known");
         let nothing = took(&[request("b", 0, None)]);
         assert_eq!(nothing.bill.at_least, None);
