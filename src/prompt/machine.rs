@@ -2882,7 +2882,7 @@ mod tests {
             provider: "backup".to_string(),
             model: "model".to_string(),
         };
-        assert_eq!(response.answered_by, [by.clone()]);
+        assert_eq!(response.answered_by, std::slice::from_ref(&by));
         let reasons: Vec<&str> = response
             .stood_in
             .iter()
