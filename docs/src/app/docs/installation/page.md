@@ -11,7 +11,7 @@ Use a current stable [Rust toolchain](https://rustup.rs) and choose a model prov
 ## Install the CLI
 
 ```bash
-cargo install acton-ai --version 0.44.1
+cargo install acton-ai --version 0.44.2
 acton-ai --version
 ```
 
@@ -20,7 +20,7 @@ acton-ai --version
 From version 0.44.0, each [release](https://github.com/Govcraft/acton-ai/releases) has static binaries that run on any Linux distribution and in any container image, with nothing to install first. Use `x86_64` or `aarch64` for your machine.
 
 ```bash
-version=0.44.1
+version=0.44.2
 name="acton-ai-${version}-$(uname -m)-unknown-linux-musl"
 curl -fsSL "https://github.com/Govcraft/acton-ai/releases/download/v${version}/${name}.tar.gz" | tar -xz
 "./${name}/acton-ai" --version
@@ -48,7 +48,7 @@ For [tool proposals and per-call settings](/docs/running-jobs), use the CLI and 
 ## Add the library
 
 ```bash
-cargo add acton-ai@0.44.1
+cargo add acton-ai@0.44.2
 cargo add tokio --features macros,rt-multi-thread
 ```
 
