@@ -212,7 +212,8 @@ async fn an_answer_of_the_backup_costs_what_the_backup_takes() {
 }
 
 /// The chat's own provider refuses each question, then fails for another
-/// reason, then answers. The person hears of each once.
+/// reason, answers, and fails as before. The person hears of each once, and
+/// again of what comes back after an answer.
 #[tokio::test]
 async fn who_answers_instead_is_news_once_for_each_reason() {
     let first = MockServer::start(vec![
@@ -220,9 +221,11 @@ async fn who_answers_instead_is_news_once_for_each_reason() {
         Round::refused(401, "no such key sk-secret"),
         Round::refused(404, "no such model"),
         Round::text("I am back."),
+        Round::refused(404, "no such model"),
+        Round::refused(404, "no such model"),
     ])
     .await;
-    let texts = ["One.", "Two.", "Three."].map(Round::text);
+    let texts = ["One.", "Two.", "Three.", "Five.", "Six."].map(Round::text);
     let backup = MockServer::start(texts.to_vec()).await;
     let config = format!(
         "default_provider = \"{PROVIDER}\"\n{}failover = [\"backup\"]\n{}",
@@ -247,6 +250,8 @@ async fn who_answers_instead_is_news_once_for_each_reason() {
         ("two", true),
         ("three", true),
         ("four", false),
+        ("five", true),
+        ("six", true),
     ] {
         let answer = answer(&session, question).await;
         let view = session.view();
@@ -262,7 +267,7 @@ async fn who_answers_instead_is_news_once_for_each_reason() {
     assert!(reasons[0][0].contains("the API key was refused"));
     assert!(reasons[2][0].contains("was not found"), "{reasons:?}");
     let counts: Vec<usize> = reasons.iter().map(Vec::len).collect();
-    assert_eq!(counts, [1, 0, 1, 0]);
+    assert_eq!(counts, [1, 0, 1, 0, 1, 0]);
     assert!(!format!("{reasons:?}").contains("sk-secret"));
 
     // A saved answer still says who gave it.
@@ -276,7 +281,14 @@ async fn who_answers_instead_is_news_once_for_each_reason() {
     let small = Some("small".to_string());
     assert_eq!(
         stood_in.collect::<Vec<_>>(),
-        [small.clone(), small.clone(), small, None]
+        [
+            small.clone(),
+            small.clone(),
+            small.clone(),
+            None,
+            small.clone(),
+            small
+        ]
     );
 }
 

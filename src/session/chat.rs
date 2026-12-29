@@ -587,7 +587,8 @@ pub(super) struct Carried {
     /// Who answered the last turn in the place of the provider that was
     /// asked, which comes first.
     stand_in: Option<(String, Arc<AnsweredBy>)>,
-    /// What the person was last told of each provider that did not serve.
+    /// What the person was last told of each provider that did not serve,
+    /// until it answers again.
     stand_ins_told: Vec<StoodIn>,
     /// How the turns ended that may still have a tool that lets go. A record
     /// is ended once nothing of its turn runs.
@@ -634,6 +635,12 @@ impl Carried {
             news.push(it.clone());
         }
         news
+    }
+
+    /// Forgets what the person was told of `provider`, which gave the last
+    /// answer. Should it fail again, that is news, whatever the reason.
+    fn works_again(&mut self, provider: &str) {
+        self.stand_ins_told.retain(|at| at.instead_of != provider);
     }
 
     pub(super) fn new(ledger: Ledger, choices: Option<String>) -> Self {
@@ -1774,10 +1781,12 @@ fn turn_over(actor: &mut Chat, mut ended: Ended, doing: &mut Doing) {
             let asked = asked_of.as_ref().map_or("", |by| by.provider.as_str());
             let find = |name: &str| setup.ai.provider_info(name).as_ref().map(AnsweredBy::of);
             let carried = &mut actor.model.carried;
-            (
-                carried.answered(asked, response.answered_by.last(), find),
-                carried.news_of(&response.stood_in),
-            )
+            let last = response.answered_by.last();
+            let news = carried.news_of(&response.stood_in);
+            if let Some(by) = last {
+                carried.works_again(&by.provider);
+            }
+            (carried.answered(asked, last, find), news)
         }
         Err(_) => (None, Vec::new()),
     };

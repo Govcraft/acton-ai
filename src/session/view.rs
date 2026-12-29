@@ -244,8 +244,9 @@ pub struct EndedTurn {
     pub said_goodbye: bool,
     /// What the person has to hear of providers that did not serve the turn
     /// and who answered instead: `'first' refused the API key, 'second'
-    /// answers instead`. Each is here once in an open chat, and again when
-    /// its reason or who answers is another one.
+    /// answers instead`. Each is here once while it lasts, and again when
+    /// its reason or who answers is another one, or when the provider had
+    /// answered in between.
     pub news_of_stand_ins: Vec<StoodIn>,
     /// How the chat's calls were held back when it ended.
     pub guard: Guard,

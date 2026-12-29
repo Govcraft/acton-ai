@@ -173,6 +173,39 @@ async fn who_answers_for_a_provider_that_refuses_is_said_once() {
     }
 }
 
+/// What the log kept of a turn that was stopped is not shown under a later
+/// one that fails.
+#[tokio::test]
+async fn a_stopped_turn_leaves_none_of_its_log_for_a_later_failure() {
+    let first = MockServer::start(vec![
+        Round::refused(401, "the early word"),
+        Round::refused(401, "the later word"),
+    ])
+    .await;
+    let slow = Round::text_by_word("alpha beta gamma delta epsilon zeta eta theta");
+    let gemma = MockServer::start(vec![
+        slow.paced(Duration::from_millis(400)),
+        Round::refused(401, "no key either"),
+    ])
+    .await;
+    let dir = project(&first);
+    let config = format!(
+        "default_provider = \"first\"\n{}\nfailover = [\"gemma\"]\n{}",
+        first.provider_toml("first", "large"),
+        gemma.provider_toml("gemma", "small"),
+    );
+    std::fs::write(dir.path().join("acton-ai.toml"), config).expect("config is written");
+    let steps: &[(&[&str], Then)] = &[
+        (&[PROMPT], Then::Enter("one")),
+        (&["beta"], Then::Interrupt),
+        (&["canceled", PROMPT], Then::Enter("two")),
+        (&["still in the chat", PROMPT], LEAVE),
+    ];
+    let shown = words(&at_a_prompt(chat(dir.path()), steps).await);
+    assert!(shown.contains("the later word"), "{shown}");
+    assert!(!shown.contains("the early word"), "{shown}");
+}
+
 #[tokio::test]
 async fn a_turn_that_reached_nobody_says_that_it_cost_nothing() {
     let server = MockServer::start(vec![]).await;

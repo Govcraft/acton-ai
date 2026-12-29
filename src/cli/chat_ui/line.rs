@@ -470,7 +470,9 @@ impl<'a> Turns<'a> {
         let Some(last) = view.last_turn.clone() else {
             return Next::Prompt;
         };
-        if !canceled {
+        if canceled {
+            forget_failed_requests();
+        } else {
             self.say_how_it_ended(&last).await;
         }
         self.saved(&mut views, before.unsaved.why.is_some()).await;

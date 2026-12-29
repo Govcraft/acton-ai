@@ -209,7 +209,7 @@ When the chat's provider has a [`failover`](providers.md#failover-and-circuit-br
   'claude' refused the API key; 'gemma' answers instead
 ```
 
-It says it once for each reason, not under every answer, and again when the reason changes. Meanwhile the status row names the model that answers. `chat -m` says it on stderr, unless you pass `-q`.
+It says it once for each reason, not under every answer, and again when the reason changes or the provider had answered in between. Meanwhile the status row names the model that answers. `chat -m` says it on stderr, unless you pass `-q`.
 
 When a turn fails before anything went out, because its provider could not be reached or is left alone after several failures, the chat says: "Nothing was sent to the model, so this cost nothing."
 
