@@ -2865,7 +2865,7 @@ async fn process_streaming_request(
         Ok(mut stream) => {
             let mut accumulated_text = String::new();
             let mut tool_calls = Vec::new();
-            let mut stop_reason = StopReason::EndTurn;
+            let mut stop_reason;
             let mut usage = Usage::default();
             // Carries the failure out of the event loop's two error arms so
             // the terminal broadcast can say whether re-dispatching the
@@ -2894,10 +2894,17 @@ async fn process_streaming_request(
             // what keeps a long stream from re-recording on every chunk.
             let mut awaiting_first_token = Some(stream_started);
 
-            while let Some(result) = await_http(ctx, cancelled, stream.try_next())
-                .await
-                .transpose()
-            {
+            // Left at the word that says how the reply ended.
+            loop {
+                let next = await_http(ctx, cancelled, stream.try_next()).await;
+                let result = match next.transpose() {
+                    Some(result) => result,
+                    // Its connection closed in the middle of the reply. What
+                    // arrived is not taken for the whole of it.
+                    None => Err(Halted::Failed(LLMError::stream_error(
+                        "the stream ended before the reply was complete",
+                    ))),
+                };
                 match result {
                     Ok(event) => {
                         match event {

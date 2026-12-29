@@ -1270,11 +1270,16 @@ fn convert_anthropic_stream(
             // when an event happens to carry nothing worth emitting.
             let event = match result {
                 Some(result) => convert_one_event(state, result),
-                None => state
-                    .broken
-                    .take()
-                    .map(|broken| Err(broken.error_without_an_end())),
+                None if state.over => None,
+                None => Some(Err(match state.broken.take() {
+                    Some(broken) => broken.error_without_an_end(),
+                    None => LLMError::ended_early(),
+                })),
             };
+            state.over |= matches!(
+                event,
+                Some(Err(_) | Ok(LLMStreamEvent::End { .. } | LLMStreamEvent::Error { .. }))
+            );
             let thought = match &event {
                 // Nothing of a discarded reply is kept.
                 Some(Ok(LLMStreamEvent::End {
@@ -1353,6 +1358,8 @@ struct StreamState {
     /// A call that did not parse. The end of the message says whether the
     /// token limit was the reason.
     broken: Option<BrokenCall>,
+    /// Whether the end of the reply was passed on, or an error.
+    over: bool,
     /// The parts of this reply, to send its thinking back in their midst.
     reply: thinking::Collected,
 }

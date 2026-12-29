@@ -79,7 +79,7 @@ Return the same `LLMError` values the built-in clients do, and the runtime respo
 
 ### Streaming
 
-`send_streaming_request` has a default that calls `send_request` and delivers the whole answer as one piece, so token callbacks fire once. Override it when your model can stream. Return a stream of `LLMStreamEvent`: `Start`, then `Token` and `ToolCall` events, then `End` with the stop reason and usage.
+`send_streaming_request` has a default that calls `send_request` and delivers the whole answer as one piece, so token callbacks fire once. Override it when your model can stream. Return a stream of `LLMStreamEvent`: `Start`, then `Token` and `ToolCall` events, then `End` with the stop reason and usage. `End` is required: a stream that stops without it is a reply that was cut off, so the turn asks again and then fails, as when a connection is lost.
 
 ## Register it
 

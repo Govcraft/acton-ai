@@ -247,6 +247,11 @@ impl BrokenCall {
 }
 
 impl LLMError {
+    /// The stream of a reply stopped before the server said that it is over.
+    pub(crate) fn ended_early() -> Self {
+        Self::stream_error("the stream ended before the reply was complete")
+    }
+
     /// Creates a new LLMError with the given kind.
     #[must_use]
     pub fn new(kind: LLMErrorKind) -> Self {

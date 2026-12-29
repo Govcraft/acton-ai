@@ -447,6 +447,33 @@ async fn a_provider_that_is_down_fails_the_trials_and_exits_5_not_8() {
     assert!(!last.contains("bar") && !last.contains("trial"), "{stderr}");
 }
 
+/// The answer would pass its check as far as it got, and the connection
+/// closed before the server said that it is whole.
+#[tokio::test]
+async fn an_answer_that_breaks_off_is_not_judged() {
+    let server = MockServer::start_looping(vec![Round::breaks_off("hello, and")]).await;
+    let case = json!({
+        "id": "one",
+        "input": "hi",
+        "params": { "tier": "Gold" },
+        "expect": { "contains": "hello" },
+    });
+    let dir = project(&server, &[case]);
+    let output = acton(
+        dir.path(),
+        &["--json", "eval", "support", "--dataset", "cases.jsonl"],
+    )
+    .await;
+
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    let results = results_on_stdout(&output);
+    assert_eq!(results["summary"]["not_judged"], 1, "{results}");
+    assert_eq!(
+        results["cases"][0]["trials"][0]["error"]["kind"],
+        "provider"
+    );
+}
+
 #[tokio::test]
 async fn the_report_names_who_answered_when_it_was_not_the_provider_asked() {
     let first = MockServer::start_looping(vec![Round::refused(401, "no such key")]).await;

@@ -78,6 +78,9 @@ pub struct Round {
     /// any scripted text, standing in for a provider whose 200 response
     /// dies mid-flight.
     mid_stream_error: Option<String>,
+    /// Whether the stream ends after the scripted text and calls, with
+    /// nothing that says so.
+    breaks_off: bool,
 }
 
 impl Round {
@@ -202,6 +205,20 @@ impl Round {
         Self {
             text: vec![text.to_string()],
             mid_stream_error: Some(message.to_string()),
+            ..Self::default()
+        }
+    }
+
+    /// The connection closes after `text`, without an error and without a
+    /// word that the reply is over: a server that was stopped, or a proxy
+    /// that gave up on it.
+    ///
+    /// A request that did not ask for a stream gets `text` as a whole
+    /// reply, since its length says when it is all there.
+    pub fn breaks_off(text: &str) -> Self {
+        Self {
+            text: vec![text.to_string()],
+            breaks_off: true,
             ..Self::default()
         }
     }
@@ -352,6 +369,10 @@ impl Round {
         // the `[DONE]` sentinel — the error event is the last thing sent.
         if let Some(ref message) = self.mid_stream_error {
             push(error_json(message));
+            return events;
+        }
+
+        if self.breaks_off {
             return events;
         }
 

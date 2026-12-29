@@ -110,6 +110,41 @@ impl LLMClient for CountsStreaming {
     }
 }
 
+/// A client that streams `The salt` and never says that the reply is over.
+#[derive(Debug)]
+struct BreaksOff;
+
+#[async_trait]
+impl LLMClient for BreaksOff {
+    async fn send_request(&self, _: ClientRequest<'_>) -> Result<LLMClientResponse, LLMError> {
+        answer("not asked for")
+    }
+
+    async fn send_streaming_request(
+        &self,
+        _: ClientRequest<'_>,
+    ) -> Result<LLMEventStream, LLMError> {
+        let text = "The salt".to_string();
+        let events = [Ok(LLMStreamEvent::Token { text })];
+        Ok(Box::pin(futures::stream::iter(events)))
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "breaks-off"
+    }
+}
+
+/// Whoever wrote the client, its answer is whole only when it says so.
+#[tokio::test]
+async fn a_stream_without_an_end_is_a_reply_that_was_cut_off() {
+    let ai = runtime("custom-breaks-off", config(), Arc::new(BreaksOff)).await;
+    let error = ai.prompt("go").collect().await.expect_err("it broke off");
+    assert!(
+        error.to_string().contains("the connection was lost"),
+        "{error}"
+    );
+}
+
 fn answer(text: &str) -> Result<LLMClientResponse, LLMError> {
     Ok(
         LLMClientResponse::new(text, StopReason::EndTurn).with_usage(Usage {

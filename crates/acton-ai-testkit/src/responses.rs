@@ -113,7 +113,7 @@ impl Round {
                     "error": {"code": "server_error", "message": message},
                 },
             }));
-        } else {
+        } else if !self.breaks_off {
             events.extend(
                 response["output"]
                     .as_array()

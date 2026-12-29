@@ -1025,9 +1025,7 @@ impl LLMClient for OllamaClient {
                         state.finished = true;
                         let error = match state.broken.take() {
                             Some(broken) => broken.error_without_an_end(),
-                            None => LLMError::stream_error(
-                                "the stream ended before the reply was complete",
-                            ),
+                            None => LLMError::ended_early(),
                         };
                         return Some((Err(error), state));
                     };

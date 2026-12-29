@@ -1323,17 +1323,68 @@ impl LLMClient for OpenAIClient {
             /// Both [DONE] and EOF seal the stream. Drain pending events
             /// without polling the completed line stream again.
             finished: bool,
+            /// Whether an error was passed on, which is how the round ended.
+            failed: bool,
         }
 
         impl<S> StreamState<S> {
-            /// How the round ends, once its last chunk has arrived.
-            fn ended(&mut self) -> Option<Result<LLMStreamEvent, LLMError>> {
-                let stop_reason = self.pending_end.take()?;
+            /// The model stopped for `reason`: its calls are whole, and so is
+            /// its reasoning. The end is held back until the usage chunk or
+            /// the end of the stream arrives.
+            fn finish(&mut self, reason: &str) {
+                self.cut = reason == "length";
+                let mut emitted_tool_calls = false;
+                for acc in std::mem::take(&mut self.tool_accumulators).into_values() {
+                    let (Some(id), Some(name)) = (acc.id, acc.name) else {
+                        continue;
+                    };
+                    // A stream cut mid-JSON leaves a fragment. Defaulting it
+                    // to `{}` would run the tool with arguments the model
+                    // never sent, so the round fails instead.
+                    match parse_tool_arguments(&name, &acc.arguments, self.cut) {
+                        Ok(arguments) => {
+                            let tool_call = ToolCall {
+                                id,
+                                name,
+                                arguments,
+                            };
+                            self.pending_events
+                                .push_back(Ok(LLMStreamEvent::ToolCall { tool_call }));
+                            emitted_tool_calls = true;
+                        }
+                        Err(broken) => {
+                            self.broken.get_or_insert(broken);
+                        }
+                    }
+                }
+                // Some servers, Ollama's among them, say "stop" after a call.
+                let stop_reason = if emitted_tool_calls {
+                    StopReason::ToolUse
+                } else {
+                    OpenAIClient::parse_stop_reason(Some(reason))
+                };
+                let received = std::mem::take(&mut self.reasoning);
+                let kept = self.sent_back.as_ref().and_then(|sent| sent.keep(received));
+                if let Some(state) = kept {
+                    self.pending_events
+                        .push_back(Ok(LLMStreamEvent::ReasoningState { state }));
+                }
+                self.pending_end = Some(stop_reason);
+            }
+
+            /// How the round ends, once its last chunk has arrived. The
+            /// server says that a reply is whole with a finish reason, with
+            /// `[DONE]` or with both. A stream that stops before either was
+            /// cut off.
+            fn ended(&mut self) -> Result<LLMStreamEvent, LLMError> {
+                let Some(stop_reason) = self.pending_end.take() else {
+                    return Err(LLMError::ended_early());
+                };
                 let usage = self.usage;
-                Some(match self.broken.take() {
+                match self.broken.take() {
                     Some(broken) => Err(broken.error(self.cut, usage)),
                     None => Ok(LLMStreamEvent::End { stop_reason, usage }),
-                })
+                }
             }
         }
 
@@ -1350,6 +1401,7 @@ impl LLMClient for OpenAIClient {
                 cut: false,
                 started: false,
                 finished: false,
+                failed: false,
             },
             |mut state| async move {
                 loop {
@@ -1366,8 +1418,10 @@ impl LLMClient for OpenAIClient {
                     // round, so flush any held terminal event first.
                     let Some(result) = state.stream.next().await else {
                         state.finished = true;
-                        let end = state.ended()?;
-                        return Some((end, state));
+                        if state.failed {
+                            return None;
+                        }
+                        return Some((state.ended(), state));
                     };
 
                     match result {
@@ -1449,82 +1503,12 @@ impl LLMClient for OpenAIClient {
 
                                                 // Handle finish reason
                                                 if let Some(ref reason) = choice.finish_reason {
-                                                    state.cut = reason == "length";
-                                                    // Emit any accumulated tool calls
-                                                    let mut emitted_tool_calls = false;
-                                                    for acc in
-                                                        std::mem::take(&mut state.tool_accumulators)
-                                                            .into_values()
-                                                    {
-                                                        if let (Some(id), Some(name)) =
-                                                            (acc.id, acc.name)
-                                                        {
-                                                            // A stream cut mid-JSON leaves a
-                                                            // fragment. Defaulting it to `{}`
-                                                            // would run the tool with arguments
-                                                            // the model never sent, so the
-                                                            // round fails instead.
-                                                            let arguments =
-                                                                match parse_tool_arguments(
-                                                                    &name,
-                                                                    &acc.arguments,
-                                                                    state.cut,
-                                                                ) {
-                                                                    Ok(arguments) => arguments,
-                                                                    Err(broken) => {
-                                                                        state
-                                                                            .broken
-                                                                            .get_or_insert(broken);
-                                                                        continue;
-                                                                    }
-                                                                };
-
-                                                            state.pending_events.push_back(Ok(
-                                                                LLMStreamEvent::ToolCall {
-                                                                    tool_call: ToolCall {
-                                                                        id,
-                                                                        name,
-                                                                        arguments,
-                                                                    },
-                                                                },
-                                                            ));
-                                                            emitted_tool_calls = true;
-                                                        }
-                                                    }
-
-                                                    // If tool calls were emitted, force ToolUse
-                                                    // stop reason even if the provider (e.g. Ollama)
-                                                    // sent "stop" instead of "tool_calls".
-                                                    let stop_reason = if emitted_tool_calls {
-                                                        StopReason::ToolUse
-                                                    } else {
-                                                        OpenAIClient::parse_stop_reason(Some(
-                                                            reason,
-                                                        ))
-                                                    };
-
-                                                    let received =
-                                                        std::mem::take(&mut state.reasoning);
-                                                    if let Some(kept) = state
-                                                        .sent_back
-                                                        .as_ref()
-                                                        .and_then(|sent| sent.keep(received))
-                                                    {
-                                                        state.pending_events.push_back(Ok(
-                                                            LLMStreamEvent::ReasoningState {
-                                                                state: kept,
-                                                            },
-                                                        ));
-                                                    }
-
-                                                    // Held back until the
-                                                    // usage chunk (or the end
-                                                    // of the stream) arrives.
-                                                    state.pending_end = Some(stop_reason);
+                                                    state.finish(reason);
                                                 }
                                             }
                                         }
                                         Err(e) => {
+                                            state.failed = true;
                                             state.pending_events.push_back(Err(e));
                                         }
                                     }
@@ -1540,15 +1524,18 @@ impl LLMClient for OpenAIClient {
 
                             // `[DONE]` is the last thing the server sends, so
                             // whatever usage was going to arrive has arrived.
-                            if state.finished {
-                                if let Some(end) = state.ended() {
-                                    state.pending_events.push_back(end);
+                            if state.finished && !state.failed {
+                                if state.pending_end.is_none() {
+                                    state.finish("stop");
                                 }
+                                let end = state.ended();
+                                state.pending_events.push_back(end);
                             }
 
                             // Loop continues to return first pending event (or get next chunk if none)
                         }
                         Err(e) => {
+                            state.failed = true;
                             return Some((Err(e), state));
                         }
                     }
