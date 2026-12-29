@@ -27,7 +27,7 @@ use crate::session::rules::Refusal;
 use crate::session::sessions::{OpenSession, Session, Sessions};
 use crate::session::view::{EndedTurn, Retry, View, Without};
 use acton_reactive::prelude::{ActorHandle, ActorHandleInterface as _};
-use std::io::Stdout;
+use std::io::{Stdout, Write};
 use std::sync::Arc;
 
 /// The chat a message goes to.
@@ -64,7 +64,10 @@ impl Chat<'_> {
     ) -> Result<(), CliError> {
         let session = self.open().await?;
         let is_read = output.mode() == OutputMode::Plain && OutputWriter::stdout_is_tty();
-        let mut arriving = is_read.then(|| Arriving::on(std::io::stdout()));
+        let mut arriving = is_read.then(|| {
+            let aside = || Box::new(std::io::stderr()) as Box<dyn Write + Send>;
+            Arriving::on(std::io::stdout(), (!output.is_quiet()).then(aside))
+        });
         let stopped = answer_ends();
         let ended = tokio::select! {
             biased;

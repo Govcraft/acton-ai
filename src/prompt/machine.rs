@@ -1155,7 +1155,7 @@ impl TurnMachine {
                     %provider,
                     attempt = walk.retries,
                     max_attempts = MAX_STREAM_RETRIES + 1,
-                    reason,
+                    %reason,
                     "round failed transiently; dispatching it again"
                 );
                 if let Some(reason) = failure_reason {
@@ -1841,6 +1841,7 @@ mod tests {
                     output_tokens: 2,
                     ..Usage::default()
                 },
+                usage_incomplete: false,
                 tool_calls,
                 model: "model".to_string(),
                 transient_error: None,

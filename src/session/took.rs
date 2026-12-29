@@ -191,14 +191,14 @@ enum Paid {
 /// What these requests cost together. There is no figure when the cost of
 /// any of them is not known.
 ///
-/// A request that failed and reported no usage is passed over: nothing is
-/// known of what it cost, if it cost anything. One that failed only for a
-/// call that did not parse was answered, so it is not.
+/// A request that failed and reported no usage is passed over, since it cost
+/// nothing. One that broke off is not, since nobody knows what it cost, nor is
+/// one that failed only for a call that did not parse: it was answered.
 fn cost_of(requests: &[&RoundRecord], paid: impl Fn(&str) -> Paid) -> Cost {
     let counted: Vec<_> = requests
         .iter()
         .filter(|request| {
-            request.error.is_none() || request.broken_call.is_some() || !request.usage.is_empty()
+            request.error.is_none() || request.is_unreported() || !request.usage.is_empty()
         })
         .collect();
     let any = |how| counted.iter().any(|request| paid(&request.provider) == how);
@@ -373,6 +373,13 @@ mod tests {
         assert_eq!(with(request("b", 10, None)), Cost::NotShown);
         assert_eq!(cost(&[]), Cost::NotShown);
         assert_eq!(cost(&[failed(request("a", 0, None))]), Cost::NotShown);
+        // It failed because it broke off, and may be charged for.
+        let broke_off = |provider| RoundRecord {
+            usage_incomplete: true,
+            ..failed(request(provider, 0, None))
+        };
+        assert_eq!(with(broke_off("a")), Cost::NotReported);
+        assert_eq!(with(broke_off("here")), Cost::NotShown);
     }
 
     #[test]

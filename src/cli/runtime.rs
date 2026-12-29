@@ -18,6 +18,7 @@
 //! terminal does. The turn is stopped, what it did and wrote so far is saved,
 //! and the program ends within 5 seconds.
 
+use crate::cli::chat_ui::ansi::plain;
 use crate::cli::error::CliError;
 use crate::cli::output::OutputWriter;
 use crate::cli::trust::Trust;
@@ -727,13 +728,55 @@ pub(crate) fn forget_failed_requests() {
 
 /// Writes the log's lines about failed requests after all, which hold what
 /// the provider itself said. For a turn that failed because of them.
+///
+/// A request goes out several times before its turn fails. Of the lines that
+/// say the same, only the last is written.
 pub(crate) fn show_failed_requests() {
     let mut kept = KEPT_BACK.lock().unwrap_or_else(PoisonError::into_inner);
     let mut sink = LogSink;
-    for line in kept.drain(..) {
+    for line in without_repeats(kept.drain(..).collect()) {
         // As with every line of the log, one that can't be written is lost.
         let _ = std::io::Write::write_all(&mut sink, &line);
     }
+}
+
+/// `lines` without those that a later one says again.
+fn without_repeats(lines: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let said: Vec<_> = lines.iter().map(|line| what_it_says(line)).collect();
+    let is_last = |at: usize| !said[at + 1..].contains(&said[at]);
+    let last = lines.iter().enumerate().filter(|(at, _)| is_last(*at));
+    last.map(|(_, line)| line.clone()).collect()
+}
+
+/// What a line of the log says of a failed request: the provider it is about
+/// and why it failed. For a line that gives no reason, all of it but what is
+/// another number each time.
+fn what_it_says(line: &[u8]) -> (String, String) {
+    const NUMBERS: [&str; 5] = [
+        "correlation_id=",
+        "attempt=",
+        "attempts=",
+        "queue_size=",
+        "remaining_secs=",
+    ];
+    let line = plain(&String::from_utf8_lossy(line));
+    let reason = [" error=", " reason=", " message="]
+        .into_iter()
+        .filter_map(|field| Some((line.find(field)?, field.len())))
+        .min();
+    let before = reason.map_or(&line[..], |(at, _)| &line[..at]);
+    let mut words = before.split_whitespace();
+    let provider = words.clone().find(|word| word.starts_with("provider="));
+    let why = match reason {
+        Some((at, field)) => line[at + field..].trim_end().to_string(),
+        None => {
+            // The time comes first.
+            words.next();
+            let same = words.filter(|word| !NUMBERS.iter().any(|it| word.starts_with(it)));
+            same.collect::<Vec<_>>().join(" ")
+        }
+    };
+    (provider.unwrap_or_default().to_string(), why)
 }
 
 /// Initialize tracing with the given verbosity.
@@ -812,6 +855,40 @@ mod tests {
         \x1b[2macton_reactive::common::actor_handle\x1b[0m\x1b[2m:\x1b[0m Message delivery failed \
         \x1b[3msender\x1b[0m\x1b[2m=\x1b[0mern:acton:reactive:component:supervisor_01 \
         \x1b[3merror\x1b[0m\x1b[2m=\x1b[0mRecipient channel is closed\n";
+
+    #[test]
+    fn of_log_lines_that_say_the_same_the_last_one_stays() {
+        let line = |at: usize, rest: &str| {
+            let head = format!("2026-12-29T07:21:4{at}Z \x1b[31mERROR\x1b[0m a::requests: ");
+            format!("{head}{rest}\n").into_bytes()
+        };
+        let broke = |id: &str, by: &str| {
+            format!("Stream error \x1b[3mprovider\x1b[0m\x1b[2m=\x1b[0m{by} correlation_id={id} error=it ended")
+        };
+        let again = |attempt: usize| {
+            format!(
+                "dispatching it again provider=a attempt={attempt} max_attempts=3 reason=it ended"
+            )
+        };
+        let lines = vec![
+            line(1, &broke("c1", "a")),
+            line(2, &again(1)),
+            line(3, &broke("c2", "a")),
+            line(4, &again(2)),
+            line(5, &broke("c3", "a")),
+            line(
+                6,
+                "circuit is open correlation_id=c4 provider=b remaining_secs=29.5",
+            ),
+            line(
+                7,
+                "circuit is open correlation_id=c5 provider=b remaining_secs=28.1",
+            ),
+            line(8, &broke("c6", "b")),
+        ];
+        let kept = without_repeats(lines.clone());
+        assert_eq!(kept, [&lines[4..5], &lines[6..]].concat());
+    }
 
     /// Only the framework's own word is left out. What acton-ai sends in an
     /// envelope and what else goes wrong as actors stop is there to be seen.

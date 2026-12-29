@@ -144,7 +144,8 @@ mod tests {
         answered_by: &[AnsweredBy],
         stood_in: bool,
     ) -> Vec<String> {
-        super::said_of_turn(&SetupNews::of_turn(earlier, setups, answered_by, stood_in))
+        let news = SetupNews::of_turn(earlier, setups, answered_by, stood_in, &[]);
+        super::said_of_turn(&news)
     }
 
     #[test]
@@ -192,6 +193,16 @@ mod tests {
                 setups[1].id().short()
             )]
         );
+        // The chat has just said that it answers instead.
+        let told = [StoodIn {
+            instead_of: setups[0].provider().to_string(),
+            reason: "the connection was lost".to_string(),
+            fault: None,
+            remedy: None,
+            by: by("backup"),
+        }];
+        let news = SetupNews::of_turn(Some(&setups[0]), &setups, &both, true, &told);
+        assert_eq!(news, SetupNews::default());
         // It answered all of it.
         assert!(said_of_turn(Some(&setups[0]), &setups, &both[1..], true).is_empty());
         // Only it was asked: the chat's own is left alone.
@@ -200,6 +211,28 @@ mod tests {
         // The person chose it.
         let chosen = said_of_turn(Some(&setups[0]), alone, &both[1..], false);
         assert!(chosen[0].starts_with("setup changed"), "{chosen:?}");
+    }
+
+    /// That another provider answers hides no change the person made to the
+    /// chat's own.
+    #[test]
+    fn a_change_to_the_same_provider_is_told_while_another_stands_in() {
+        let last = setup(&record());
+        let failed_over = with(|record| {
+            record["rounds"][0]["model"] = json!("another-model");
+            let rounds = record["rounds"].as_array_mut().expect("rounds");
+            rounds.push(round("backup", "claude-sonnet-5-6"));
+        });
+        let setups = Setup::of_record(&failed_over);
+        assert_eq!(setups[0].provider(), last.provider());
+        let by = [AnsweredBy {
+            provider: "backup".to_string(),
+            model: "claude-sonnet-5-6".to_string(),
+        }];
+        let news = SetupNews::of_turn(Some(&last), &setups, &by, true, &[]);
+        let change = news.change.expect("the model is another one");
+        let parts: Vec<_> = change.parts.iter().map(|it| it.part.to_string()).collect();
+        assert_eq!(parts, ["model"]);
     }
 
     #[test]

@@ -472,6 +472,15 @@ async fn an_answer_that_breaks_off_is_not_judged() {
         results["cases"][0]["trials"][0]["error"]["kind"],
         "provider"
     );
+    // The provider may charge for the three requests, and a cap counts them.
+    assert_eq!(results["summary"]["unreported"], 3, "{results}");
+    assert_eq!(results["cases"][0]["trials"][0]["unreported"], 3);
+
+    let args = ["eval", "support", "--dataset", "cases.jsonl"];
+    let output = acton(dir.path(), &args).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let said = "tokens not known: 3 requests ended before saying what was used";
+    assert!(stdout.contains(said), "{stdout}");
 }
 
 #[tokio::test]

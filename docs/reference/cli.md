@@ -189,7 +189,7 @@ Without `--session`, `chat` opens the chat of the project it is started in and c
 
 **A turn that fails stays in the chat**, with the tool work it had done. Send the same message again, with `chat -m` as well, and the model takes it up where it stopped; the chat holds the message once. Another message follows the unanswered one, and the model reads both.
 
-**`chat -m` on a terminal shows the answer as it is written.** What the model says before it uses a tool is a paragraph of its own. Ctrl+C stops it, keeps the answer so far in the chat, says so on standard error and ends with 130. Output to a file or a pipe is the last answer alone, once it is whole and saved, and nothing when you stop it.
+**`chat -m` on a terminal shows the answer as it is written.** What the model says before it uses a tool is a paragraph of its own. When an answer breaks off and is asked for again, standard error says that it starts over, unless you pass `-q`. Ctrl+C stops it, keeps the answer so far in the chat, says so on standard error and ends with 130. Output to a file or a pipe is the last answer alone, once it is whole and saved, and nothing when you stop it.
 
 **Closing the terminal keeps the answer so far.** When the window of an interactive chat is closed, its connection drops, or the system stops the program with `SIGTERM`, the chat stops its turn and saves your message, the calls that ran and the text written so far. It takes at most five seconds, and the exit code is 128 plus the signal's number. The next time you open the chat, it says that the answer was cut off. `/retry` asks again, and with your next message the model reads what happened.
 
@@ -213,7 +213,7 @@ It says it once for each reason, not under every answer, and again when the reas
 
 When a turn fails before anything went out, because its provider could not be reached or is left alone after several failures, the chat says: "Nothing was sent to the model, so this cost nothing."
 
-The log's own lines about requests that failed stay off the screen as long as somebody answers. A turn that fails shows them at the line prompt and with `chat -m`. The system's journal has them, on Linux with systemd, and so does the log file of a chat with an input box. `-v` or `RUST_LOG` puts them on stderr, with the provider's own words.
+The log's own lines about requests that failed stay off the screen as long as somebody answers. A turn that fails shows them at the line prompt and with `chat -m`, and of several that say the same only the last. The system's journal has them, on Linux with systemd, and so does the log file of a chat with an input box. `-v` or `RUST_LOG` puts them on stderr, with the provider's own words.
 
 ### Change to another chat
 
@@ -250,7 +250,7 @@ The interactive chat keeps a record of every turn and says so on the line under 
   3 tool calls, 1 you approved · 38s · $0.04 · recorded …9edd1r
 ```
 
-That is the turn's tool calls and how many of them you allowed when asked, how long it took, what it cost, and the end of the turn's id, which is also the name of its record. The cost is shown only when every provider that answered has a `[providers.NAME.pricing]` table. Without one the line shows the tokens instead, and never a dollar figure. When a request reported no tokens, as one you stopped, the line says `at least $0.02`: what the other requests cost. A turn that failed, and one you stopped, are recorded too.
+That is the turn's tool calls and how many of them you allowed when asked, how long it took, what it cost, and the end of the turn's id, which is also the name of its record. The cost is shown only when every provider that answered has a `[providers.NAME.pricing]` table. Without one the line shows the tokens instead, and never a dollar figure. When the provider did not report all the tokens of a request, as of one you stopped or one that broke off, the line says `at least $0.02`: what the other requests cost. A turn that failed, and one you stopped, are recorded too.
 
 `/receipt` shows the rest for the last turn:
 
@@ -1103,7 +1103,7 @@ is reported in `session_error` beside the answer. The file holds:
 | `rounds` | One entry per request to a provider, retries and failovers included: the messages it added, the sampling settings it was sent with, under `context` the estimated size of the turn's history, its room, and what a summary replaced or what was left out before the request, for an `openai` provider the `api` it went to, the reply, under `broken_call` a tool call that was cut off or is not valid JSON, as far as it had arrived, the stop reason, tokens, cost and duration. |
 | `tool_calls` | One entry per call the model made: the arguments, whether it was approved or refused and by what, the full result and the duration. |
 | `tools` | Every tool the model was offered, with its schema. |
-| `usage`, `cost` | Tokens and cost across the run. `cost` is `null` unless the provider has a `[providers.NAME.pricing]` table, and when a request that did not fail reported no tokens. Each round has its own. |
+| `usage`, `cost` | Tokens and cost across the run. `cost` is `null` unless the provider has a `[providers.NAME.pricing]` table, and when the tokens of a request are not known in full. Each round has its own. A round that broke off has `usage_incomplete`: the provider may charge for more than `usage` says. |
 
 The file is a [`RunRecord`](https://docs.rs/acton-ai/latest/acton_ai/record/struct.RunRecord.html),
 so Rust code can read it back with `serde_json`. A library caller records a
@@ -1260,7 +1260,12 @@ The tokens line counts input as the run record does. `in` is uncached input.
 When the provider's prompt cache served or stored input, `cache read` and
 `cache write` counts follow it. `results.json` keeps the same counts for
 each trial and in `summary`, as `input_tokens`, `cache_read_tokens` and
-`cache_creation_tokens`. A cost under $0.0001 is shown to six places, so a
+`cache_creation_tokens`. A request that broke off, or that its provider did not
+count, may still be charged for, and a spending cap counts it. The line then says
+`tokens at least` and how many such requests there were, or `tokens not known`
+when nothing was counted. The cost is then `at least` that of the other requests.
+`results.json` has the number as `unreported` and that cost as `at_least_usd` in
+`summary` and `at_least_microusd` for a trial. A cost under $0.0001 is shown to six places, so a
 small cost is never shown as `$0.0000`.
 
 `--out DIR` writes `results.json` and one [run record](#record-a-run) per

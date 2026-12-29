@@ -101,6 +101,41 @@ async fn a_terminal_shows_all_the_model_wrote_and_a_pipe_its_answer() {
     assert_eq!(String::from_utf8_lossy(&piped.stdout), "It is 42.\n");
 }
 
+/// A person hears that the words above are no part of the answer. A program
+/// gets the answer alone.
+#[tokio::test]
+async fn an_answer_that_starts_over_says_so_beside_it() {
+    const SAID: &str = "(that answer broke off; it starts over)";
+    let turn = || {
+        [
+            Round::breaks_off("The salt"),
+            Round::text("Elias was a man."),
+        ]
+    };
+    let rounds = [turn(), turn(), turn()].concat();
+    let server = MockServer::start(rounds).await;
+    let dir = project(&server);
+
+    let asked = chat(dir.path(), &["--create", "-m", "One."]);
+    let (drawn, code) = until_it_ends(asked, &[]).await;
+    assert_eq!(code, Some(0), "{drawn}");
+    let shown = words(&drawn).replace('\r', "");
+    let all = format!("The salt\n{SAID}\nElias was a man.\n");
+    assert!(shown.ends_with(&all), "{shown:?}");
+
+    let quiet = chat(dir.path(), &["-m", "Two.", "-q"]);
+    let (drawn, code) = until_it_ends(quiet, &[]).await;
+    assert_eq!(code, Some(0), "{drawn}");
+    let shown = words(&drawn).replace('\r', "");
+    assert!(shown.ends_with("The salt\nElias was a man.\n"), "{shown:?}");
+
+    let piped = chat(dir.path(), &["-m", "Three."]).output().await;
+    let piped = piped.expect("the binary runs");
+    assert_eq!(String::from_utf8_lossy(&piped.stdout), "Elias was a man.\n");
+    let stderr = String::from_utf8_lossy(&piped.stderr);
+    assert!(!stderr.contains("starts over"), "{stderr}");
+}
+
 fn interrupt(run: &tokio::process::Child) {
     let id = run.id().and_then(|id| i32::try_from(id).ok());
     let id = nix::unistd::Pid::from_raw(id.expect("it runs"));

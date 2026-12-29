@@ -6,7 +6,7 @@ use crate::clock::WaitClock;
 use crate::error::ActonAIError;
 use crate::messages::{
     CancelRequest, LLMRequest, LLMResponse, LLMStreamEnd, LLMStreamStart, LLMStreamToken,
-    LLMStreamToolCall, Message, RequestHeld, RequestSent, ToolCall,
+    LLMStreamToolCall, Message, RequestHeld, RequestSent, RoundOutcome, RoundSettled, ToolCall,
 };
 use crate::providers::ProviderFacts;
 use crate::record::{BrokenOff, RunRecorder};
@@ -38,6 +38,8 @@ struct ActiveRound {
     text: String,
     token_count: usize,
     tool_calls: Vec<ToolCall>,
+    /// Whether it may have used more tokens than its end will say.
+    usage_incomplete: bool,
     forward_tokens: bool,
     events: mpsc::UnboundedSender<RoundEvent>,
 }
@@ -132,6 +134,7 @@ pub(crate) async fn start_stream_collector(
                 text: String::new(),
                 token_count: 0,
                 tool_calls: Vec::new(),
+                usage_incomplete: false,
                 forward_tokens: registration.forward_tokens,
                 events: registration.events.clone(),
             },
@@ -194,6 +197,13 @@ pub(crate) async fn start_stream_collector(
             round.tool_calls = response.tool_calls.clone().unwrap_or_default();
         }
     });
+    // Comes before the end of the round it is about.
+    collector.mutate_on_sync::<RoundSettled>(|actor, ctx| {
+        let settled = ctx.message();
+        if let Some(round) = actor.model.rounds.get_mut(&settled.correlation_id) {
+            round.usage_incomplete |= settled.outcome == RoundOutcome::Unknown;
+        }
+    });
     collector.mutate_on_sync::<LLMStreamEnd>(|actor, ctx| {
         let end = ctx.message();
         if let Some(round) = actor.model.rounds.remove(&end.correlation_id) {
@@ -203,6 +213,7 @@ pub(crate) async fn start_stream_collector(
                 tool_calls: round.tool_calls,
                 stop_reason: end.stop_reason,
                 usage: end.usage,
+                usage_incomplete: round.usage_incomplete,
                 model: end.model.clone(),
                 transient_error: end.transient_error.clone(),
                 failure_reason: end.failure_reason.clone(),
@@ -223,6 +234,7 @@ pub(crate) async fn start_stream_collector(
     collector.handle().subscribe::<LLMStreamToken>().await;
     collector.handle().subscribe::<LLMStreamToolCall>().await;
     collector.handle().subscribe::<LLMResponse>().await;
+    collector.handle().subscribe::<RoundSettled>().await;
     collector.handle().subscribe::<LLMStreamEnd>().await;
     collector.start().await
 }

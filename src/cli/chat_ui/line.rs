@@ -465,6 +465,8 @@ impl<'a> Turns<'a> {
             drawn: Drawn::default(),
             began: false,
         };
+        // What was asked of a service before is not about this turn.
+        forget_failed_requests();
         self.printer.send(TurnBegan).await;
         if let Err(why) = self.send(ask).await {
             let _ = self.printer.ask(TurnOver { canceled: false }).await;

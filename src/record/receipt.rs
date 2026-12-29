@@ -51,14 +51,16 @@ pub struct TurnReceipt {
     /// The tokens of all requests together.
     pub usage: Usage,
     /// What the turn cost in millionths of a dollar. `None` when a provider
-    /// that answered has no price or a request reported no tokens, so a cost
-    /// is never shown as less than it was.
+    /// that answered has no price or the tokens of a request are not known in
+    /// full, so a cost is never shown as less than it was.
     pub cost_microusd: Option<u64>,
     /// What the requests cost whose cost is known, in millionths of a dollar.
     /// The turn cost at least this. `None` when that is known of none.
     pub at_least_microusd: Option<u64>,
-    /// How many requests reported no tokens, though they did not fail. One
-    /// that was stopped before its answer was complete is among them.
+    /// How many requests used more tokens than their providers reported, as
+    /// far as anybody can tell: those that reported none though they did not
+    /// fail, and those that broke off or were stopped before the answer was
+    /// complete.
     pub unreported: usize,
     /// The setup of each provider the turn asked: the one first asked, then
     /// any that took over.

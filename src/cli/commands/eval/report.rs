@@ -142,6 +142,8 @@ pub(super) fn render(results: &EvalResults, results_file: Option<&str>, has_a_ba
     text.push_str(&tokens(summary));
     if let Some(cost) = summary.cost_usd {
         let _ = write!(text, ", cost {}", Usd::from_dollars(cost));
+    } else if let Some(least) = summary.at_least_usd {
+        let _ = write!(text, ", cost at least {}", Usd::from_dollars(least));
     }
     if let Some(time) = summary.time_of_judged() {
         let _ = write!(
@@ -299,10 +301,35 @@ pub(crate) fn doubted(doubt: Doubt, (units, unit): (usize, &str)) -> String {
     }
 }
 
+/// Whether no provider said what any request used.
+pub(super) fn has_no_counts(summary: &Summary) -> bool {
+    let counts = [
+        summary.input_tokens,
+        summary.cache_read_tokens,
+        summary.cache_creation_tokens,
+        summary.output_tokens,
+    ];
+    counts == [0; 4]
+}
+
 /// The tokens every trial used, named as `results.json` names them.
-/// A prompt cache's reads and writes appear only when there were any.
+/// A prompt cache's reads and writes appear only when there were any. What
+/// requests used without a word from their provider is not in the counts, and
+/// is said beside them.
 fn tokens(summary: &Summary) -> String {
-    let mut text = format!("tokens {} in", summary.input_tokens);
+    let requests = match summary.unreported {
+        1 => "1 request".to_string(),
+        more => format!("{more} requests"),
+    };
+    if summary.unreported > 0 && has_no_counts(summary) {
+        return format!("tokens not known: {requests} ended before saying what was used");
+    }
+    let least = if summary.unreported > 0 {
+        "at least "
+    } else {
+        ""
+    };
+    let mut text = format!("tokens {least}{} in", summary.input_tokens);
     for (count, label) in [
         (summary.cache_read_tokens, "cache read"),
         (summary.cache_creation_tokens, "cache write"),
@@ -312,6 +339,9 @@ fn tokens(summary: &Summary) -> String {
         }
     }
     let _ = write!(text, ", {} out", summary.output_tokens);
+    if summary.unreported > 0 {
+        let _ = write!(text, " ({requests} ended before saying all that was used)");
+    }
     text
 }
 
@@ -931,6 +961,27 @@ mod tests {
         summary.cache_read_tokens = 1_200;
 
         assert_eq!(tokens(&summary), "tokens 400 in, 1200 cache read, 80 out");
+    }
+
+    /// A spending cap counts such requests, so the report can't say nothing.
+    #[test]
+    fn tokens_nobody_counted_are_never_a_plain_zero() {
+        let mut results = results();
+        let summary = &mut results.summary;
+        summary.unreported = 3;
+        (summary.cost_usd, summary.at_least_usd) = (None, Some(0.006));
+        let some = render(&results, None, true);
+        let said = "tokens at least 400 in, 80 out (3 requests ended before saying all that was \
+                    used), cost at least $0.0060, ";
+        assert!(some.contains(said), "{some}");
+
+        let summary = &mut results.summary;
+        summary.unreported = 1;
+        (summary.input_tokens, summary.output_tokens) = (0, 0);
+        assert_eq!(
+            tokens(summary),
+            "tokens not known: 1 request ended before saying what was used"
+        );
     }
 
     #[test]
