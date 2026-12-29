@@ -441,6 +441,7 @@ pub(crate) fn sheet(
         file_exists: file.exists(),
         file,
         in_chat: running.is_some(),
+        stand_in: None,
         context: Context {
             provider,
             no_price,

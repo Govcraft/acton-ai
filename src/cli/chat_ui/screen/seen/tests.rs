@@ -549,7 +549,10 @@ fn what_a_turn_goes_without_is_said_once() {
     };
     // Until its request is out, the chat may still tell of the turn before.
     assert!(chat.apply(prepared).is_empty());
-    let lines = chat.apply(Event::RoundStarted { turn });
+    let lines = chat.apply(Event::RoundStarted {
+        turn,
+        starts_over: false,
+    });
     let said = "  Memory could not be checked for changes: no answer";
     assert_eq!(lines.iter().filter(|line| *line == said).count(), 1);
     assert!(!lines.iter().any(|line| line.contains("no room")));

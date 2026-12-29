@@ -1182,6 +1182,10 @@ impl Screen {
     pub(crate) fn turn_went_on(&mut self, news: &[News<'_>], now: Instant) {
         for piece in news {
             match piece {
+                News::StartsOver => {
+                    let said = format!("  ({})", super::STARTS_OVER);
+                    self.say(vec![Line::dim(said)]);
+                }
                 News::Wrote(text) => {
                     self.steps_after_all();
                     if std::mem::take(&mut self.starts_anew) {
@@ -2974,10 +2978,10 @@ impl Screen {
             .filter(|_| with_setup)
             .map(|setup| format!("setup {setup}"))
             .unwrap_or_default();
-        let model = self
-            .stand_in
-            .as_ref()
-            .map_or(&self.facts.model, |by| &by.model);
+        let model = self.stand_in.as_ref().map_or_else(
+            || self.facts.model.clone(),
+            |by| format!("{}, for {}", by.model, self.facts.provider),
+        );
         let mut parts = vec![session.as_str(), model.as_str(), setup.as_str(), safety];
         parts.retain(|part| !part.is_empty());
         Line::dim(format!("  {}", parts.join(" · ")))
@@ -4842,8 +4846,7 @@ mod tests {
         latest.view.stand_in = Some(Arc::new(gemma));
         screen.seen(&mut latest, now, &mut Vec::new());
         let row = status(&screen, now);
-        assert!(row.starts_with("  gemma-4 · "), "{row}");
-        assert!(!row.contains("claude"), "{row}");
+        assert!(row.starts_with("  gemma-4, for claude · "), "{row}");
 
         latest.view.stand_in = None;
         screen.seen(&mut latest, now, &mut Vec::new());

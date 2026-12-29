@@ -54,6 +54,10 @@ pub struct StreamContext {
     pub turn_id: TurnId,
     /// The round that is starting or ending.
     pub correlation_id: CorrelationId,
+    /// Whether the round is in the place of one that broke off or failed,
+    /// with the same provider or with the next one of its chain. What that
+    /// one streamed is not part of the answer.
+    pub starts_over: bool,
 }
 
 impl StreamContext {
@@ -63,6 +67,7 @@ impl StreamContext {
         Self {
             turn_id,
             correlation_id,
+            starts_over: false,
         }
     }
 }

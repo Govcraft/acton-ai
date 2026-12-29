@@ -847,3 +847,34 @@ async fn a_conversations_turn_reports_its_tool_call_in_place_too() {
 
     ai.shutdown().await.expect("shutdown");
 }
+
+/// What a request wrote before it broke off is told apart from the answer,
+/// and is not among what a stopped turn had written.
+#[tokio::test]
+async fn a_request_in_the_place_of_one_that_broke_off_says_so() {
+    let server = MockServer::start(vec![Round::breaks_off("The salt"), slow_answer()]).await;
+    let ai = runtime_pointed_at(&server, "turn-reports-starts-over").await;
+    let conv = ai.conversation().build().await;
+    let (session, mut log) = session(&ai, Some(&conv)).await;
+    let turn = conv
+        .start("Go on.", TurnOptions::new().report_to(&session))
+        .await
+        .expect("started");
+
+    let mut starts = Vec::new();
+    loop {
+        match next(&mut log).await {
+            Seen::RoundStarted(started) => starts.push(started.starts_over),
+            Seen::Token(_, token) if token.contains("word3") => break,
+            _ => {}
+        }
+    }
+    assert_eq!(starts, [false, true]);
+    ai.cancel_turn(&turn).await;
+    let partial = loop {
+        if let Seen::Ended { partial, .. } = next(&mut log).await {
+            break partial.expect("it had begun");
+        }
+    };
+    assert!(partial.starts_with("word1 word2 word3"), "{partial}");
+}

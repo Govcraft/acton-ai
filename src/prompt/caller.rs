@@ -165,6 +165,11 @@ pub(super) struct Listener {
     turn_id: TurnId,
     callbacks: StreamCallbacks,
     tool_callbacks: HashMap<String, SyncWrapper<ToolResultCallback>>,
+    /// Whether a round has started that did not serve. The next one is in
+    /// its place.
+    unserved: bool,
+    /// Whether the round that runs is in the place of another.
+    starts_over: bool,
 }
 
 /// Opens a line, taking the caller's callbacks off what the turn will run.
@@ -201,6 +206,8 @@ pub(super) fn connect(
         turn_id,
         callbacks,
         tool_callbacks,
+        unserved: false,
+        starts_over: false,
     };
     (line, listener)
 }
@@ -235,13 +242,21 @@ impl Listener {
     pub(super) async fn listen(mut self) -> Result<Answer, ActonAIError> {
         while let Some(update) = self.updates.recv().await {
             match update {
-                Update::RoundStarted(context) => {
+                Update::RoundStarted(mut context) => {
+                    self.starts_over = std::mem::replace(&mut self.unserved, true);
+                    context.starts_over = self.starts_over;
+                    if let Some(heard) = &self.callbacks.heard {
+                        let _ = heard.send(super::Arrived::Round {
+                            starts_over: context.starts_over,
+                        });
+                    }
                     if let Some(callback) = &mut self.callbacks.on_start {
                         callback.get_mut()(&context);
                     }
                     self.report(RoundStarted {
                         turn_id: self.turn_id.clone(),
                         correlation_id: context.correlation_id,
+                        starts_over: context.starts_over,
                     })
                     .await?;
                 }
@@ -252,7 +267,7 @@ impl Listener {
                     // First, so the copy never lacks a token an actor was
                     // sent.
                     if let Some(heard) = &self.callbacks.heard {
-                        let _ = heard.send(text.clone());
+                        let _ = heard.send(super::Arrived::Token(text.clone()));
                     }
                     if let Some(target) = &self.callbacks.token_target {
                         target
@@ -275,10 +290,12 @@ impl Listener {
                     }
                 }
                 Update::RoundEnded {
-                    context,
+                    mut context,
                     stop_reason,
                     heard,
                 } => {
+                    self.unserved &= stop_reason == StopReason::Error;
+                    context.starts_over = self.starts_over;
                     if let Some(callback) = &mut self.callbacks.on_end {
                         callback.get_mut()(&context, stop_reason);
                     }

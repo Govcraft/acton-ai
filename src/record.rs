@@ -58,7 +58,7 @@ pub use meta::MemoryUse;
 pub use places::ChatFiles;
 pub use receipt::{AnsweredBy, DecidedAlike, DecidedCall, TurnReceipt, Verdict};
 pub use remover::RecordsRemover;
-pub use setup::{ChangedPart, Setup, SetupChange, SetupPart};
+pub use setup::{ChangedPart, Setup, SetupChange, SetupNews, SetupPart};
 pub use turns::{
     ConversationKept, KeepConversation, LetGo, LetGone, ListRecords, ReadRecord, RecordFile,
     RecordKept, RecordRead, Recorded, RecordsConfig, RecordsError, RecordsErrorKind, RecordsListed,

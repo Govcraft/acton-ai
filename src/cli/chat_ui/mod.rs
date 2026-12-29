@@ -261,6 +261,10 @@ pub fn safety_in_short(
     format!("{sandbox} · {approval}")
 }
 
+/// Said when words that are on screen are no part of the answer: their
+/// request broke off, and another one goes out in its place.
+pub(crate) const STARTS_OVER: &str = "that answer broke off; it starts over";
+
 /// What the model is told about the screen its answers appear on.
 ///
 /// A model that takes its reader for a bare terminal avoids tables and
@@ -587,7 +591,11 @@ pub(crate) async fn run(
             action @ (slash::SlashAction::Settings(_) | slash::SlashAction::Model(_)) => {
                 let arguments = slash::settings_arguments(&action);
                 (awaiting_word, stayed) = match &settings {
-                    Some(desk) => settings_at_the_prompt(desk, &arguments, stayed).await,
+                    Some(desk) => {
+                        let stand_in = session.view().stand_in;
+                        let stand_in = stand_in.as_deref().map(|by| by.provider.as_str());
+                        settings_at_the_prompt(desk, &arguments, stand_in, stayed).await
+                    }
                     None => {
                         println!("(this chat has no settings to show)");
                         (None, stayed)
@@ -792,6 +800,7 @@ async fn left(others: &ActorHandle, last: &View) -> Result<Left, ActonAIError> {
 async fn settings_at_the_prompt(
     desk: &SettingsDesk,
     arguments: &str,
+    stand_in: Option<&str>,
     stayed: bool,
 ) -> (Option<Pending>, bool) {
     let print = |lines: Vec<text::Line>| {
@@ -815,6 +824,9 @@ async fn settings_at_the_prompt(
                 }
                 Some((_, Some(entry))) => {
                     print(settings_view::about_lines(entry));
+                    if let Some(by) = stand_in.filter(|_| entry.id == Id::Provider) {
+                        println!("    Now {by} answers instead of {}.", entry.shown);
+                    }
                     if let Some(ai) = desk.ai.as_ref().filter(|_| entry.id == Id::Provider) {
                         models_at_the_prompt(ai, print).await;
                     }

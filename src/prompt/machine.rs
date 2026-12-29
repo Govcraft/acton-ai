@@ -976,7 +976,7 @@ impl TurnMachine {
         );
         walk.passed_over.push(StoodIn {
             instead_of: provider.clone(),
-            reason: reason.clone(),
+            reason: crate::llm::failover::cause_of(&reason).to_string(),
             fault,
             remedy: remedy.clone(),
             by: AnsweredBy::default(),

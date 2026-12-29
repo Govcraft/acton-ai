@@ -12,6 +12,9 @@ pub(super) struct Arriving<W> {
     to: W,
     /// What of the answer has been written, as the model wrote it.
     shown: String,
+    /// Where in it the words of the last request begin, as far as is known.
+    /// What stands before them stays.
+    round_at: usize,
     /// Leaves out instructions to the terminal, also one that is split
     /// between two pieces.
     unstyled: Unstyled,
@@ -30,6 +33,7 @@ impl<W: Write> Arriving<W> {
         Self {
             to,
             shown: String::new(),
+            round_at: 0,
             unstyled: Unstyled::default(),
             broken_at: 0,
             breaks: Self::PARAGRAPH,
@@ -38,7 +42,9 @@ impl<W: Write> Arriving<W> {
 
     /// Writes what `turn` has that is not written yet.
     pub(super) fn show(&mut self, turn: &RunningTurn) -> io::Result<()> {
-        self.go_on(&turn.text, turn.tools.iter().map(|tool| tool.at))
+        self.go_on(&turn.text, turn.tools.iter().map(|tool| tool.at))?;
+        self.round_at = turn.round_at;
+        Ok(())
     }
 
     /// Writes the rest of `answer`, and ends its line.
@@ -60,12 +66,15 @@ impl<W: Write> Arriving<W> {
 
     fn go_on(&mut self, text: &str, calls: impl Iterator<Item = usize>) -> io::Result<()> {
         if !text.starts_with(&self.shown) {
-            // The answer began anew, as after a request that broke off. It
-            // is written whole, on a line of its own.
+            // The answer began anew, as after a request that broke off. What
+            // comes in its place is written on a line of its own.
             self.end_line()?;
-            self.shown.clear();
+            let stays = self.shown.get(..self.round_at);
+            let stays = stays.filter(|before| text.starts_with(before));
+            let stays = stays.map_or(0, str::len);
+            self.shown.truncate(stays);
             self.unstyled.end();
-            self.broken_at = 0;
+            self.broken_at = self.broken_at.min(stays);
         }
         let from = self.shown.len();
         if text.len() == from {
@@ -192,6 +201,23 @@ mod tests {
         // Also when what there is of it so far is how the first one began.
         let steps: &[(&str, &[usize])] = &[("It is", &[]), ("It", &[]), ("It was", &[])];
         assert_eq!(after(steps), ["It is", "It is\nIt", "It is\nIt was"]);
+    }
+
+    /// What it wrote before it called its tools is not written twice.
+    #[test]
+    fn what_stands_before_the_request_that_broke_off_stays() {
+        let mut arriving = Arriving::on(Vec::new());
+        for (text, round_at) in [
+            ("I look.", 0),
+            ("I look.The salt", 7),
+            ("I look.", 7),
+            ("I look.Elias", 7),
+        ] {
+            arriving.go_on(text, [7].into_iter()).expect("written");
+            arriving.round_at = round_at;
+        }
+        let written = String::from_utf8(arriving.to).expect("it is text");
+        assert_eq!(written, "I look.\n\nThe salt\nElias");
     }
 
     /// What a model read on a page can make it write to the terminal's

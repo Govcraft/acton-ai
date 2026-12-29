@@ -120,7 +120,7 @@ fn a_question_is_asked_shown_answered_and_saved() {
     let live = view.turn.expect("a turn runs");
     assert_eq!((live.step, live.since), (Step::Sending, at(0)));
 
-    rules.apply(Event::RoundStarted { turn: turn.clone() });
+    rules.apply(round_started(&turn, false));
     assert_eq!(rules.view().turn.expect("runs").step, Step::Thinking);
     wrote(&mut rules, &turn, "Nothing");
     assert_eq!(rules.view().turn.expect("runs").step, Step::Answering);
@@ -258,11 +258,43 @@ fn a_stop_reaches_only_the_turn_it_names() {
 
     // What the model still writes is not part of what the person saw.
     wrote(&mut rules, &turn, " and more");
-    rules.apply(Event::RoundStarted { turn: turn.clone() });
+    rules.apply(round_started(&turn, false));
     assert_eq!(rules.view().turn.expect("runs").step, Step::Stopping);
     end(&mut rules, &turn, Outcome::stopped());
     let answer = last_answer(&rules);
     assert_eq!((&*answer.text, answer.ending), ("Half", Ending::Stopped));
+}
+
+fn round_started(turn: &TurnId, starts_over: bool) -> Event {
+    Event::RoundStarted {
+        turn: turn.clone(),
+        starts_over,
+    }
+}
+
+#[test]
+fn what_a_request_wrote_before_it_broke_off_is_no_part_of_the_answer() {
+    let mut rules = Rules::default();
+    let (_, effects) = submit(&mut rules, "one");
+    let (turn, ..) = asked(&effects);
+    let text = |rules: &Rules| {
+        let live = rules.view().turn.expect("runs");
+        (live.text.to_string(), live.round_at)
+    };
+    rules.apply(round_started(&turn, false));
+    wrote(&mut rules, &turn, "I look.");
+    started(&mut rules, &turn, "call_1");
+    returned(&mut rules, &turn, "call_1");
+    rules.apply(round_started(&turn, false));
+    wrote(&mut rules, &turn, "The salt");
+    assert_eq!(text(&rules), ("I look.The salt".to_string(), 7));
+
+    rules.apply(round_started(&turn, true));
+    assert_eq!(text(&rules), ("I look.".to_string(), 7));
+    wrote(&mut rules, &turn, "Elias");
+    end(&mut rules, &turn, Outcome::answered("Elias"));
+    let answer = last_answer(&rules);
+    assert_eq!((&*answer.text, answer.tools[0].at), ("I look.Elias", 7));
 }
 
 #[test]

@@ -123,7 +123,8 @@ impl std::fmt::Display for ProviderHealth {
 pub struct StoodIn {
     /// The provider that did not serve.
     pub instead_of: String,
-    /// Why, in our own words and never the server's.
+    /// Why, in our own words and never the server's. It is only the cause.
+    /// What to do about it is in [`remedy`](Self::remedy).
     pub reason: String,
     /// What its failure was, where that decides what to do next.
     pub fault: Option<ProviderFault>,
@@ -131,6 +132,12 @@ pub struct StoodIn {
     pub remedy: Option<Remedy>,
     /// Who answered.
     pub by: AnsweredBy,
+}
+
+/// The cause in a failure's words. The advice, where there is some, stands
+/// after it.
+pub(crate) fn cause_of(reason: &str) -> &str {
+    reason.split("; ").next().unwrap_or_default()
 }
 
 impl StoodIn {
@@ -339,6 +346,13 @@ impl FailoverEventListener {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cause_of_a_failure_is_told_without_the_advice() {
+        let refused = "the API key was refused; check the key this provider is configured with";
+        assert_eq!(cause_of(refused), "the API key was refused");
+        assert_eq!(cause_of("the network failed"), "the network failed");
+    }
 
     #[test]
     fn health_reports_the_state_the_breaker_is_in() {

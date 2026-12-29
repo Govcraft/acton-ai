@@ -943,8 +943,11 @@ fn from_the_turn(chat: &mut ManagedActor<Idle, ChatSession>) {
         }
     });
     chat.mutate_on::<RoundStarted>(|actor, ctx| {
-        let turn = ctx.message().turn_id.clone();
-        apply(actor, |_| Event::RoundStarted { turn }).0.all()
+        let started = ctx.message();
+        let (turn, starts_over) = (started.turn_id.clone(), started.starts_over);
+        apply(actor, |_| Event::RoundStarted { turn, starts_over })
+            .0
+            .all()
     });
     chat.mutate_on::<StreamToken>(|actor, ctx| {
         let StreamToken { turn_id, text } = ctx.message().clone();
@@ -2232,6 +2235,7 @@ mod tests {
             tools: Arc::default(),
             for_agents: Arc::default(),
             added: Arc::default(),
+            round_at: 0,
             step: Step::Answering,
             since: ai.now(),
         };

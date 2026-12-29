@@ -308,6 +308,9 @@ pub(crate) struct Sheet {
     /// nothing takes effect "at once": there is nothing for it to take
     /// effect in.
     pub(crate) in_chat: bool,
+    /// The provider that answers in the place of the one the chat is on, by
+    /// name. Whoever shows the sheet knows it from the chat.
+    pub(crate) stand_in: Option<String>,
     /// What the checks need to know about the configuration.
     pub(crate) context: propose::Context,
 }

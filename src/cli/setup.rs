@@ -4,7 +4,7 @@
 
 use crate::error::ProviderFault;
 use crate::llm::StoodIn;
-use crate::record::{AnsweredBy, Setup};
+use crate::record::SetupNews;
 use crate::remedy::Remedy;
 
 /// That one provider did not serve, why, and who answers instead.
@@ -19,65 +19,36 @@ pub(crate) fn said_of_stand_in(news: &StoodIn) -> String {
         (_, Some(ProviderFault::LeftAlone(_))) => {
             "is left alone for a while, after it failed several times".to_string()
         }
-        _ => {
-            // What to do about it comes after the cause.
-            let cause = news.reason.split("; ").next().unwrap_or_default();
-            format!("did not answer: {cause}")
-        }
+        _ => format!("did not answer: {}", news.reason),
     };
     format!("'{first}' {why}; '{}' answers instead", by.provider)
 }
 
 /// What there is to say under a turn about what it was made with.
-///
-/// `earlier` is the setup of the turn before it, and `setups` are the
-/// turn's own: the provider it first asked, then any that took over.
-/// Nothing is said of a turn made the way the last one was, nor that it was
-/// another provider's when one `stood_in` for the chat's own in either.
-///
-/// `answered_by` is who answered its rounds. That one of the others answered
-/// a part is said only when there was more than one.
-pub(crate) fn said_of_turn(
-    earlier: Option<&Setup>,
-    setups: &[Setup],
-    answered_by: &[AnsweredBy],
-    stood_in: bool,
-) -> Vec<String> {
-    let mut said = Vec::new();
-    let Some((first, others)) = setups.split_first() else {
-        return said;
-    };
-    let earlier = earlier.filter(|it| !stood_in || it.provider() == first.provider());
-    if let Some(change) = earlier.and_then(|earlier| first.change_from(earlier)) {
+pub(crate) fn said_of_turn(news: &SetupNews) -> Vec<String> {
+    let changed = news.change.as_ref().map(|change| {
         let parts = change.parts.iter().map(|changed| changed.part.to_string());
-        said.push(format!(
+        format!(
             "setup changed since the last turn: {} · was …{}, now …{}",
             parts.collect::<Vec<_>>().join(", "),
             change.from.id().short(),
             change.to.id().short(),
-        ));
-    }
-    let answered = |name: &str| answered_by.iter().any(|by| by.provider == name);
-    let in_parts = answered_by
-        .iter()
-        .any(|by| by.provider != answered_by[0].provider);
-    for other in others
-        .iter()
-        .filter(|it| in_parts && answered(it.provider()))
-    {
-        said.push(format!(
+        )
+    });
+    let took_over = news.took_over.iter().map(|other| {
+        format!(
             "provider {} answered part of this turn · its setup is …{}",
             other.provider(),
             other.id().short(),
-        ));
-    }
-    said
+        )
+    });
+    changed.into_iter().chain(took_over).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::record::RunRecord;
+    use crate::record::{AnsweredBy, RunRecord, Setup};
     use serde_json::{json, Value};
 
     /// A record of one request to `local`, as the CLI writes it.
@@ -167,6 +138,15 @@ mod tests {
         serde_json::from_value(value).expect("the changed record reads")
     }
 
+    fn said_of_turn(
+        earlier: Option<&Setup>,
+        setups: &[Setup],
+        answered_by: &[AnsweredBy],
+        stood_in: bool,
+    ) -> Vec<String> {
+        super::said_of_turn(&SetupNews::of_turn(earlier, setups, answered_by, stood_in))
+    }
+
     #[test]
     fn a_turn_made_as_the_last_one_was_says_nothing() {
         let last = setup(&record());
@@ -239,7 +219,7 @@ mod tests {
         let provider = "first".to_string();
         assert_eq!(
             said(
-                "the API key was refused; check the key",
+                "the API key was refused",
                 Some(ProviderFault::Refused),
                 Some(Remedy::AddKey { provider })
             ),
@@ -247,7 +227,7 @@ mod tests {
         );
         assert_eq!(
             said(
-                "the provider could not be reached; check that it is running",
+                "the provider could not be reached",
                 Some(ProviderFault::NoConnection),
                 None
             ),

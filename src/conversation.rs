@@ -534,7 +534,7 @@ pub struct ToolEnded {
 /// other messages: before the first [`StreamToken`] of the round, and after
 /// the last [`ToolEnded`] of the round before. A turn has one for each
 /// request it sends, so also one more when a request that broke off is sent
-/// again.
+/// again: see [`starts_over`](Self::starts_over).
 ///
 /// The provider broadcasts
 /// [`LLMStreamStart`](crate::messages::LLMStreamStart) at the same moment,
@@ -546,6 +546,11 @@ pub struct RoundStarted {
     pub turn_id: TurnId,
     /// The request, as named on the provider's broadcasts about it.
     pub correlation_id: CorrelationId,
+    /// Whether it is in the place of a request that broke off or failed,
+    /// with the same provider or with the next one of its chain. The tokens
+    /// since the [`RoundStarted`] before are not part of the answer then:
+    /// take them away, or say that the answer starts over.
+    pub starts_over: bool,
 }
 
 /// A turn that reports to an actor is over, and this is how it went.

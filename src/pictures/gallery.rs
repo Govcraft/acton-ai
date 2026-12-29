@@ -866,6 +866,7 @@ mod tests {
                 row: id.clone(),
                 turn: TurnId::new(),
                 text: Arc::from(text),
+                round_at: 0,
                 tools: Arc::default(),
                 for_agents: Arc::default(),
                 added: Arc::default(),
