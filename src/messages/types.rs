@@ -538,17 +538,17 @@ pub struct LLMStreamEnd {
     /// the turn through [`ActonAIError::remedies`](crate::error::ActonAIError::remedies).
     #[serde(default)]
     pub remedy: Option<crate::remedy::Remedy>,
-    /// Why the request was not sent, when it was not: the provider is left
-    /// alone for its failures, or no connection to it could be made. `None`
-    /// when an earlier attempt at the same request had reached it.
+    /// What the provider's failure was, where that decides what to do next:
+    /// it is left alone for its failures, no connection to it could be made,
+    /// or it works and refused the request. The first two mean that the
+    /// request was not sent, and not at an earlier attempt either.
     ///
-    /// `Some` only alongside [`StopReason::Error`]. A turn that sent nothing
-    /// at all says so through
-    /// [`ActonAIError::left_alone_for`](crate::error::ActonAIError::left_alone_for)
-    /// and
-    /// [`ActonAIError::had_no_connection`](crate::error::ActonAIError::had_no_connection).
+    /// `Some` only alongside [`StopReason::Error`]. For a turn ask
+    /// [`ActonAIError::left_alone_for`](crate::error::ActonAIError::left_alone_for),
+    /// [`ActonAIError::had_no_connection`](crate::error::ActonAIError::had_no_connection)
+    /// and [`ActonAIError::was_refused`](crate::error::ActonAIError::was_refused).
     #[serde(default)]
-    pub not_sent: Option<crate::error::NotSent>,
+    pub fault: Option<crate::error::ProviderFault>,
     /// Whether the round failed because the sign-in it needs is missing or
     /// has ended, which only the person can mend by signing in again.
     ///
@@ -606,7 +606,7 @@ impl LLMStreamEnd {
             transient_error: None,
             failure_reason: None,
             remedy: None,
-            not_sent: None,
+            fault: None,
             sign_in_required: false,
             user_after_tools_refused: false,
             request_refused: None,

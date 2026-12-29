@@ -134,9 +134,10 @@ pub enum FailoverEvent {
         /// How long it stays open, in seconds.
         cooldown_secs: u64,
     },
-    /// A half-open probe succeeded, so the provider is back in service.
+    /// Requests go to the provider again: a half-open probe succeeded, or the
+    /// next model of a line-up begins without the failures of those before.
     CircuitClosed {
-        /// Configured name of the provider that recovered.
+        /// Configured name of the provider.
         provider: String,
     },
     /// The prompt loop gave up on one provider for this round and moved to

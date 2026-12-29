@@ -1481,7 +1481,9 @@ failure that the outage began with.
 model. An earlier model without any answer changes nothing for the next one. Without an
 answer the address or the name of the model is as likely to be wrong. When such a
 provider is left alone, the evaluation ends at once with that failure, and the trials that
-are left are not sent.
+are left are not sent. It ends in the same way when a model's first five trials in a row are
+refused, for a wrong name, key or setting, also when an earlier model was answered. After an
+answer, a trial that is refused is a failure of that case alone.
 
 A trial for which no connection could be made sent nothing, so it is made again too: at once
 at first, then after the wait. A trial whose request went out

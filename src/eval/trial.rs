@@ -110,6 +110,8 @@ pub(super) enum Home {
         /// What it comes to when it is not made again.
         scored: Box<Scored>,
     },
+    /// The provider works and refused what the trial asked of it.
+    Refused(Box<Scored>),
     /// The end of the evaluation kept it from finishing.
     Stopped,
     /// A spending cap ended it, which says nothing about the answers and
@@ -150,11 +152,13 @@ impl Plan {
         self.cases.len().saturating_mul(self.trials)
     }
 
-    /// How often a trial is made again at once when no connection to the
-    /// provider could be made. As many failures in a row have the provider
-    /// left alone, and then the evaluation waits. A provider that never is
-    /// left alone would be asked for good, so there it is not done.
-    pub(super) fn made_again(&self) -> usize {
+    /// How many failures in a row have the provider left alone. 0 when it
+    /// never is.
+    ///
+    /// A trial for which no connection could be made is made again at once as
+    /// often, and as many trials that were refused end an evaluation without
+    /// an answer.
+    pub(super) fn failures_borne(&self) -> usize {
         let engine = self.job.engine();
         let provider = engine.inner.roster.get(&self.job.facts().provider);
         let breaker = provider.map(|it| it.facts.breaker);
@@ -250,8 +254,10 @@ impl Plan {
                 self.score(by, trial, run, stop).await
             }
         };
-        if let Home::Scored(scored) | Home::NotSent { scored, .. } | Home::NotConnected { scored } =
-            &mut home
+        if let Home::Scored(scored)
+        | Home::Refused(scored)
+        | Home::NotSent { scored, .. }
+        | Home::NotConnected { scored } = &mut home
         {
             without_keys(&mut scored.result, &self.keys().await);
         }
@@ -375,6 +381,10 @@ impl Plan {
             }
             (JobEnding::Failed(error), ..) => {
                 result.error = Some(TrialError::of(error.class(), error.to_string()));
+                if error.was_refused() {
+                    let case = trial.case;
+                    return Home::Refused(Box::new(Scored { case, result }));
+                }
             }
             (JobEnding::Stopped, ..) if stop.is_cancelled() => return Home::Stopped,
             (JobEnding::Stopped, ..) => {

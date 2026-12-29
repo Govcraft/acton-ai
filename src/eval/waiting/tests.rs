@@ -16,9 +16,10 @@ use serde_json::json;
 use tokio::sync::{mpsc, Notify};
 use tokio::time::timeout;
 
-use super::{Outage, Stage};
+use super::{Outage, Stage, Tried};
 use crate::again::bench::Trial;
-use crate::eval::results::{Scored, TrialResult};
+use crate::error::FailureClass;
+use crate::eval::results::{Scored, TrialError, TrialResult};
 use crate::eval::{
     Candidate, CandidateState, DatasetFile, EvalSetup, Evaluation, EvaluationEnding,
     EvaluationOver, EvaluationSoFar, EvaluationWaits, Lineup, LineupSetup, ReadEvaluation,
@@ -83,6 +84,11 @@ fn lost() -> LLMError {
 /// The request did not go out.
 fn not_connected() -> LLMError {
     LLMError::connection_failed("nobody is there")
+}
+
+/// The provider works and knows no such model.
+fn refused() -> LLMError {
+    LLMError::api_error(404, "no such model", None)
 }
 
 /// A case for each letter of `cases`.
@@ -535,6 +541,64 @@ async fn in_a_line_up_the_models_of_another_provider_go_on_meanwhile() {
     used.usage.stopped.expect("it stops");
 }
 
+/// What the second of two models comes to, passed and not sent, whose
+/// provider answered all four trials of the first and then `fails` in two
+/// requests, or in all.
+async fn after_a_model_that_was_answered(down: Down, fails: fn() -> LLMError) -> (usize, usize) {
+    let home = tempfile::tempdir().expect("a folder");
+    let clock = ManualClock::new();
+    let model: Arc<dyn LLMClient> = Arc::new(NowAndThen {
+        down,
+        fails,
+        began: clock.now(),
+        asked: Mutex::new(0),
+        clock: clock.clone(),
+    });
+    let config = crate::config::from_str(&(provider("main") + JOB)).expect("it reads");
+    let by = clock.clone();
+    let job = JobSetup::new(config, "ask", home.path()).building(move |builder| {
+        let main = ProviderConfig::custom("m");
+        builder
+            .wait_clock(&by)
+            .provider_client("main", main, Arc::clone(&model))
+    });
+    let setup = LineupSetup::new(EvalSetup::new(dataset(home.path(), "abcd")))
+        .candidate(Candidate::new("one"))
+        .candidate(Candidate::new("two").max_tokens(50));
+    let lineup = Lineup::prepare(job, setup).await.expect("it is ready");
+    let handle = lineup.handle().clone();
+    let a_wait_ends = async {
+        loop {
+            let so_far = handle.ask(ReadLineup).await.expect("so far");
+            let waits =
+                |it: &CandidateState| matches!(it, CandidateState::Running { waits: Some(_), .. });
+            if so_far.candidates.iter().any(|it| waits(&it.state)) {
+                clock.advance(COOLDOWN);
+                break std::future::pending::<()>().await;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    let over = tokio::select! {
+        over = timeout(LIMIT, lineup.run()) => over.expect("it goes on"),
+        () = a_wait_ends => unreachable!("it never ends"),
+    };
+
+    let results = over.expect("it runs").results;
+    assert_eq!(results.finished[0].summary.passed, 4);
+    let two = results.finished.get(1).map(|it| &it.summary);
+    let two = two.map_or((0, 0), |it| (it.passed, it.not_sent));
+    let used = lineup.shutdown(LIMIT).await;
+    used.usage.stopped.expect("it stops");
+    two
+}
+
+#[tokio::test]
+async fn an_outage_right_after_a_model_that_was_answered_is_waited_out() {
+    let down = |request, _| matches!(request, 5 | 6);
+    assert_eq!(after_a_model_that_was_answered(down, lost).await, (2, 0));
+}
+
 #[tokio::test]
 async fn in_a_line_up_a_model_is_not_held_to_the_failures_of_one_without_an_answer() {
     let home = tempfile::tempdir().expect("a folder");
@@ -548,11 +612,17 @@ async fn in_a_line_up_a_model_is_not_held_to_the_failures_of_one_without_an_answ
         clock: clock.clone(),
     });
     let config = crate::config::from_str(&(provider("main") + JOB)).expect("it reads");
+    let turned = Arc::new(Mutex::new(Vec::new()));
+    let tells = Arc::clone(&turned);
     let job = JobSetup::new(config, "ask", home.path()).building(move |builder| {
         let main = ProviderConfig::custom("m");
+        let tells = Arc::clone(&tells);
         builder
             .wait_clock(&clock)
             .provider_client("main", main, Arc::clone(&model))
+            .on_failover_event(move |event| {
+                tells.lock().expect("nobody panicked").push(event.kind());
+            })
     });
     let setup = LineupSetup::new(EvalSetup::new(dataset(home.path(), "abcd")))
         .candidate(Candidate::new("one"))
@@ -568,6 +638,9 @@ async fn in_a_line_up_a_model_is_not_held_to_the_failures_of_one_without_an_answ
     assert_eq!((two.name.as_str(), two.summary.passed), ("two", 4));
     let used = lineup.shutdown(LIMIT).await;
     used.usage.stopped.expect("it stops");
+    // Whoever heard that the circuit opened hears that it is closed.
+    let turned = turned.lock().expect("nobody panicked");
+    assert_eq!(*turned, ["circuit_opened", "circuit_closed"]);
 }
 
 #[test]
@@ -657,6 +730,105 @@ async fn a_provider_that_never_answered_is_not_waited_for() {
         let not_sent: Vec<_> = why.iter().map(|(_, not_sent)| *not_sent).collect();
         assert_eq!(not_sent, [false, false, true, true]);
         end(evaluation).await;
+    }
+}
+
+#[tokio::test]
+async fn a_provider_that_refuses_every_trial_ends_the_evaluation() {
+    // Without any wait, whether or not it may wait.
+    for waits in [0, 3] {
+        let home = tempfile::tempdir().expect("a folder");
+        let how: (Down, _) = (|_, _| true, refused as _);
+        let with = |setup: EvalSetup| setup.waits(waits);
+        let made = evaluation_that_fails(home.path(), "abcd", how, BREAKER, with).await;
+        let (evaluation, model) = made;
+
+        let mut begun = begin(&evaluation).await;
+        let (said, over) = until_over(&mut begun.0, &evaluation, &model.clock).await;
+
+        assert_eq!(
+            said,
+            [
+                "a begins",
+                "a failed 1/4",
+                "b begins",
+                "b failed 2/4",
+                "c not sent 3/4",
+                "d not sent 4/4",
+            ]
+        );
+        let trials = over.results.cases.iter().map(|case| &case.trials[0]);
+        let why: Vec<_> = trials.map(|it| it.error.clone()).collect();
+        assert!(
+            why.iter().all(|it| it.is_some() && *it == why[0]),
+            "{why:?}"
+        );
+        end(evaluation).await;
+    }
+}
+
+#[tokio::test]
+async fn refusals_after_an_answer_are_failures_of_their_cases() {
+    let home = tempfile::tempdir().expect("a folder");
+    let how: (Down, _) = (|request, _| (2..=5).contains(&request), refused as _);
+    let made = evaluation_that_fails(home.path(), "abcdef", how, BREAKER, |it| it).await;
+    let (evaluation, _) = made;
+
+    let over = evaluation.run().await.expect("it runs");
+
+    let summary = &over.results.summary;
+    assert_eq!((summary.passed, summary.not_judged), (2, 4));
+    assert_eq!(summary.not_sent, 0);
+    end(evaluation).await;
+}
+
+#[test]
+fn many_refusals_wait_for_the_trials_that_are_out() {
+    let trial = |case| Trial { case, number: 1 };
+    let mut why = TrialResult::began(1);
+    why.error = Some(TrialError::of(FailureClass::Provider, "why".to_string()));
+    let mut answered = TrialResult::began(1);
+    answered.answer = Some("yes".to_string());
+    answered.passed = true;
+
+    // The last one out decides.
+    let mut outage = Outage::default();
+    assert_eq!(
+        outage.came_home(trial(0), &why, Some(2), false),
+        Tried::Nothing
+    );
+    assert_eq!(
+        outage.came_home(trial(1), &why, Some(2), false),
+        Tried::Listen
+    );
+    let mut other = Outage::default();
+    other.came_home(trial(0), &why, Some(2), false);
+    other.came_home(trial(1), &why, Some(2), false);
+    assert_eq!(
+        outage.came_home(trial(2), &answered, None, true),
+        Tried::AllGoOn
+    );
+    // An answer to another evaluation says nothing of this one's model.
+    other.has_answered();
+    assert_eq!(
+        other.came_home(trial(2), &why, None, true),
+        Tried::NobodyIsAnswered
+    );
+
+    // Only refusals count, and those in a row.
+    let mut mixed = Outage::default();
+    for refused in [Some(2), None, Some(2), None] {
+        assert_eq!(
+            mixed.came_home(trial(0), &why, refused, true),
+            Tried::Nothing
+        );
+    }
+    // 0 is a provider that is never left alone.
+    for _ in 0..9 {
+        assert_eq!(
+            mixed.came_home(trial(0), &why, Some(0), true),
+            Tried::Nothing
+        );
     }
 }
 

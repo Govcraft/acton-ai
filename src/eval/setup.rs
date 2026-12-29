@@ -159,7 +159,9 @@ impl EvalSetup {
     /// A provider that has not answered a trial yet, nor one of an earlier
     /// model of a [line-up](super::Lineup), is not waited for: its address,
     /// or the name of the model, is as likely to be wrong. The evaluation
-    /// then makes no other trial once it is left alone.
+    /// then makes no other trial once it is left alone. Nor does it when as
+    /// many trials in a row were [refused](crate::error::ActonAIError::was_refused)
+    /// and none of its own was answered, with 0 waits too.
     ///
     /// When the last wait has brought nothing, the trials that are left are
     /// not made. They are [not judged](super::TrialOutcome::NotJudged) and

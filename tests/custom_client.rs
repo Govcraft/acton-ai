@@ -852,6 +852,23 @@ async fn a_turn_says_when_no_connection_was_made_and_it_sent_nothing() {
 }
 
 #[tokio::test]
+async fn a_turn_says_when_the_provider_refused_it() {
+    for (fails, refused) in [
+        (LLMError::authentication_failed("no"), true),
+        (LLMError::api_error(404, "no such model", None), true),
+        (LLMError::api_error(500, "oops", None), false),
+        (LLMError::connection_failed("nobody is there"), false),
+    ] {
+        let client = ScriptedClient::new([Err(fails)]);
+        let ai = runtime("custom-client-refused", config(), client).await;
+        let error = ai.prompt("go").collect().await.expect_err("no answer");
+        assert_eq!(error.was_refused(), refused, "{error:?}");
+        assert!(!(refused && error.had_no_connection()), "{error:?}");
+        ai.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn a_chain_had_no_connection_when_nobody_in_it_was_reached() {
     let nobody = || Err(LLMError::connection_failed("nobody is there"));
     for (backup, none) in [(nobody(), true), (Err(LLMError::network("lost")), false)] {

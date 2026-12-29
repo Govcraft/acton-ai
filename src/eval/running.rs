@@ -619,14 +619,16 @@ fn came_home(actor: &mut Actor, trial: Trial, home: Home) -> BoxFuture<'static, 
     if plan.is_known_to_answer() {
         model.outage.has_answered();
     }
+    let is_refused = matches!(home, Home::Refused(_));
     let home = match home {
+        Home::Refused(scored) => Home::Scored(scored),
         Home::NotSent { .. } if stop.is_cancelled() => Home::Stopped,
         Home::NotSent { scored, .. } if !model.outage.may_wait(plan.waits) => {
             Home::Scored(Box::new(model.outage.refused(*scored)))
         }
         Home::NotConnected { .. } if stop.is_cancelled() => Home::Stopped,
         Home::NotConnected { scored } => {
-            let (waits, limit) = (plan.waits, plan.made_again());
+            let (waits, limit) = (plan.waits, plan.failures_borne());
             if model.outage.may_go_again(trial, waits, limit) {
                 Home::NotConnected { scored }
             } else {
@@ -643,11 +645,15 @@ fn came_home(actor: &mut Actor, trial: Trial, home: Home) -> BoxFuture<'static, 
             let sent = !scored.result.not_sent;
             let record = started.filter(|_| !sent).and_then(|it| it.record);
             let last = !model.is_any_out();
-            let tried = model.outage.came_home(trial, &scored.result, last);
+            let refused = is_refused.then(|| plan.failures_borne());
+            let tried = model.outage.came_home(trial, &scored.result, refused, last);
+            if matches!(tried, Tried::Listen | Tried::NobodyIsAnswered) {
+                model.queue.hold();
+            }
             let next = model.queue.came_in(*scored);
             let finished = model.finished_since(model.queue.scores().len() - 1);
             let next = match tried {
-                Tried::Nothing | Tried::NobodyIsAnswered => next,
+                Tried::Nothing | Tried::Listen | Tried::NobodyIsAnswered => next,
                 Tried::Another => waiting::try_one(actor),
                 Tried::AllGoOn => model.queue.go_on(),
             };
@@ -673,7 +679,8 @@ fn came_home(actor: &mut Actor, trial: Trial, home: Home) -> BoxFuture<'static, 
             };
             return waiting::go_again(actor, trial, PutBack { started, scored });
         }
-        Home::Stopped => model.queue.went_away(),
+        // A refused trial has its score, see above.
+        Home::Stopped | Home::Refused(_) => model.queue.went_away(),
         Home::Capped(cap) => {
             // After a stop it says nothing new: the evaluation was at its
             // end already.

@@ -74,7 +74,8 @@ Return the same `LLMError` values the built-in clients do, and the runtime respo
 | Return | The runtime |
 |---|---|
 | `LLMError::rate_limited(retry_after)` | queues the request and sends it again after the wait |
-| Any other error, such as `LLMError::api_error(status, message, None)`, `LLMError::network(..)` or `LLMError::invalid_request(..)` | fails the round and counts a failure toward the circuit breaker. With a failover chain, the next provider is tried. Without one, the turn fails. |
+| A request that is refused, such as `LLMError::invalid_request(..)`, `LLMError::authentication_failed(..)` or `LLMError::api_error(404, message, None)` | fails the round. It does not count toward the circuit breaker, because the next request can be served. With a failover chain, the next provider is tried. Without one, the turn fails. |
+| Any other error, such as `LLMError::network(..)` or `LLMError::api_error(503, message, None)` | fails the round and counts a failure toward the circuit breaker: `is_the_providers_failure()` tells the two apart. With a failover chain, the next provider is tried. Without one, the turn fails. |
 
 ### Streaming
 

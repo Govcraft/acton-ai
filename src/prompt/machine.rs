@@ -39,7 +39,7 @@ use crate::checkpoint::{
     PendingToolCall, RoundProgress,
 };
 use crate::conversation::{AddedMessage, Addition};
-use crate::error::{ActonAIError, NotSent, ProviderAttempt};
+use crate::error::{ActonAIError, ProviderAttempt, ProviderFault};
 use crate::extract::{repairs_exhausted_error, AnswerSpec, Capture, MAX_VALIDATION_REPAIRS};
 use crate::memory::{is_request, CompactionRecord, ContextWindow};
 use crate::messages::{
@@ -283,8 +283,8 @@ pub(super) enum Unserved {
         reason: String,
         /// What a person can do about it, where that is known.
         remedy: Option<Remedy>,
-        /// Why nothing was sent to it, when that is so.
-        not_sent: Option<NotSent>,
+        /// What its failure was, where that decides what to do next.
+        fault: Option<ProviderFault>,
     },
     /// The budget refused, or the request could not be sent.
     Rejected(ActonAIError),
@@ -946,14 +946,14 @@ impl TurnMachine {
     /// one-entry list of providers that failed.
     fn unserved(&mut self, mut walk: Walk, why: Unserved) -> Step {
         let chained = self.config.providers.len() > 1;
-        let (reason, remedy, not_sent) = match why {
+        let (reason, remedy, fault) = match why {
             Unserved::Rejected(error) if !chained => return Step::fail(error),
             Unserved::Rejected(error) => (error.to_string(), error.remedy(), None),
             Unserved::Unavailable {
                 reason,
                 remedy,
-                not_sent,
-            } => (reason, remedy, not_sent),
+                fault,
+            } => (reason, remedy, fault),
         };
 
         let provider = self.provider(walk.candidate);
@@ -965,7 +965,7 @@ impl TurnMachine {
         );
         let mut attempt = ProviderAttempt::new(provider.clone(), reason);
         attempt.remedy = remedy;
-        attempt.not_sent = not_sent.filter(|_| !self.sent);
+        attempt.fault = self.for_the_turn(fault);
         walk.failures.push(attempt);
         walk.candidate += 1;
 
@@ -1000,7 +1000,7 @@ impl TurnMachine {
         // Spent whether or not the answer is usable.
         self.token_count += result.token_count;
         self.usage += result.usage;
-        self.sent |= result.not_sent.is_none();
+        self.sent |= !result.fault.is_some_and(ProviderFault::sent_nothing);
 
         if result.stop_reason == StopReason::Error {
             // Sent once more with the roles in turn, and so for the rest of
@@ -1046,23 +1046,32 @@ impl TurnMachine {
         self.round_served(correlation_id, result).after(learned)
     }
 
+    /// What a round's `fault` says of the turn. That nothing was sent it says
+    /// only when no round before had sent anything.
+    fn for_the_turn(&self, fault: Option<ProviderFault>) -> Option<ProviderFault> {
+        fault.filter(|it| !(self.sent && it.sent_nothing()))
+    }
+
     /// Retries a failed round when another request could succeed.
     fn round_failed(&mut self, mut walk: Walk, result: RoundResult) -> Step {
         let RoundResult {
             transient_error,
             mut failure_reason,
             mut remedy,
-            not_sent,
+            fault,
             sign_in_required,
             ..
         } = result;
         // The provider is left alone for the failure the round is dispatched
         // again for, and that failure is what went wrong.
-        if let Some((reason, step)) = walk.failed.take_if(|_| not_sent.is_some()) {
+        if let Some((reason, step)) = walk
+            .failed
+            .take_if(|_| fault.is_some_and(ProviderFault::sent_nothing))
+        {
             failure_reason = Some(reason);
             remedy = step;
         }
-        let not_sent = not_sent.filter(|_| !self.sent);
+        let fault = self.for_the_turn(fault);
         let provider = self.provider(walk.candidate);
 
         if let Some(reason) = transient_error {
@@ -1131,12 +1140,12 @@ impl TurnMachine {
             (true, Some(reason)) => Unserved::Unavailable {
                 reason,
                 remedy,
-                not_sent,
+                fault,
             },
             (true, None) => Unserved::Unavailable {
                 reason: "the round failed; see provider logs for details".to_string(),
                 remedy,
-                not_sent,
+                fault,
             },
             // A provider's failure, named as one: a caller deciding whether
             // to run again has to tell it from a failure of the turn itself.
@@ -1145,7 +1154,7 @@ impl TurnMachine {
             (false, Some(reason)) => Unserved::Rejected(
                 ActonAIError::provider_error(format!("provider '{provider}': {reason}"))
                     .with_remedy(remedy)
-                    .with_not_sent(not_sent),
+                    .with_fault(fault),
             ),
             (false, None) => Unserved::Rejected(ActonAIError::provider_error(
                 "the request failed; see provider logs for details",
@@ -1790,7 +1799,7 @@ mod tests {
                 transient_error: None,
                 failure_reason: None,
                 remedy: None,
-                not_sent: None,
+                fault: None,
                 sign_in_required: false,
                 user_after_tools_refused: false,
                 request_refused: None,
@@ -2600,7 +2609,7 @@ mod tests {
         Unserved::Unavailable {
             reason: reason.to_string(),
             remedy: None,
-            not_sent: None,
+            fault: None,
         }
     }
 
@@ -2629,7 +2638,7 @@ mod tests {
     fn refused_for(time: Duration) -> Event {
         let mut event = failed_because("it is left alone for now");
         if let Event::RoundEnded { result, .. } = &mut event {
-            result.not_sent = Some(NotSent::LeftAlone(time));
+            result.fault = Some(ProviderFault::LeftAlone(time));
         }
         event
     }
@@ -2658,7 +2667,7 @@ mod tests {
     fn not_connected() -> Event {
         let mut event = failed_because("the provider could not be reached");
         if let Event::RoundEnded { result, .. } = &mut event {
-            result.not_sent = Some(NotSent::NoConnection);
+            result.fault = Some(ProviderFault::NoConnection);
         }
         event
     }

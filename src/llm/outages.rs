@@ -136,15 +136,25 @@ impl Outages {
         });
         builder.mutate_on::<Afresh>(|actor, ctx| {
             let provider = &ctx.message().provider;
-            actor.model.publish.send_if_modified(|known| {
-                let forgets = known.get(provider).is_some_and(|it| !it.answered);
-                if forgets {
+            let stood = of(&actor.model.publish.borrow(), provider);
+            let forgets = !stood.answered && stood != Stands::default();
+            if forgets {
+                actor.model.publish.send_modify(|known| {
                     Arc::make_mut(known).remove(provider);
-                }
-                forgets
+                });
+            }
+            // It was told that the circuit had opened.
+            let was_open = forgets && matches!(stood.breaker, BreakerState::Open { .. });
+            let closed = was_open.then(|| FailoverEvent::CircuitClosed {
+                provider: provider.clone(),
             });
-            let to = ctx.reply_envelope();
-            Reply::pending(async move { to.send(AfreshDone).await })
+            let (to, broker) = (ctx.reply_envelope(), actor.broker().clone());
+            Reply::pending(async move {
+                if let Some(closed) = closed {
+                    broker.broadcast(closed).await;
+                }
+                to.send(AfreshDone).await;
+            })
         });
         Self {
             keeper: builder.start().await,

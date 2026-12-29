@@ -387,6 +387,91 @@ async fn a_cooled_down_circuit_lets_one_real_request_through_and_closes_on_succe
     );
 }
 
+/// Two providers of which the first has this `breaker`, and what it says to
+/// a prompt for each of the first's `rounds`, the second one covering.
+async fn asked_with(breaker: CircuitBreakerConfig, rounds: Vec<Round>) -> (usize, EventLog) {
+    let prompts = rounds.len();
+    let primary = MockServer::start(rounds).await;
+    let backup = MockServer::start_looping(vec![Round::text("covering")]).await;
+    let log = EventLog::default();
+    let ai = ActonAI::builder()
+        .app_name("failover-refusals")
+        .provider_named(
+            "primary",
+            ProviderConfig::openai_compatible(primary.base_url(), "primary-model")
+                .with_circuit_breaker(breaker)
+                .with_failover(["backup"]),
+        )
+        .provider_named(
+            "backup",
+            ProviderConfig::openai_compatible(backup.base_url(), "backup-model"),
+        )
+        .default_provider("primary")
+        .on_failover_event(log.recorder())
+        .launch()
+        .await
+        .expect("launching the runtime must succeed");
+    for _ in 0..prompts {
+        ai.prompt("go")
+            .collect()
+            .await
+            .expect("one of them answers");
+        flush_broadcasts(&ai).await;
+    }
+    (primary.request_count(), log)
+}
+
+#[tokio::test]
+async fn a_provider_that_refuses_requests_is_not_left_alone() {
+    let breaker = CircuitBreakerConfig::new(2, Duration::from_secs(3600));
+    let refused = |status| Round::refused(status, "not this one");
+    let rounds = [400, 401, 403, 404, 413, 422].map(refused).to_vec();
+
+    let (asked, log) = asked_with(breaker, rounds).await;
+
+    assert_eq!(asked, 6, "each round asks the first provider first");
+    assert!(
+        !log.kinds().contains(&"circuit_opened"),
+        "{:?}",
+        log.kinds()
+    );
+}
+
+#[tokio::test]
+async fn a_refusal_does_not_take_back_the_failures_before_it() {
+    let breaker = CircuitBreakerConfig::new(2, Duration::from_secs(3600));
+    // As a proxy may do in front of a server that is down.
+    let refused = Round::refused(404, "nothing here");
+    let rounds = vec![Round::server_error(), refused, Round::server_error()];
+
+    let (_, log) = asked_with(breaker, rounds).await;
+
+    assert!(log.kinds().contains(&"circuit_opened"), "{:?}", log.kinds());
+}
+
+#[tokio::test]
+async fn a_refused_probe_leaves_room_for_the_next_one() {
+    // Open after one failure, and half-open at once.
+    let breaker = CircuitBreakerConfig::new(1, Duration::from_nanos(1));
+    let refused = || Round::refused(404, "not this one");
+    let rounds = vec![
+        Round::server_error(),
+        refused(),
+        refused(),
+        Round::text("yes"),
+    ];
+
+    let (asked, log) = asked_with(breaker, rounds).await;
+
+    assert_eq!(asked, 4, "no probe is held back by the one before");
+    let turned: Vec<_> = log
+        .kinds()
+        .into_iter()
+        .filter(|it| it.starts_with("circuit"))
+        .collect();
+    assert_eq!(turned, ["circuit_opened", "circuit_closed"]);
+}
+
 #[tokio::test]
 async fn a_circuit_still_inside_its_cooldown_stays_open() {
     let primary = MockServer::start(vec![Round::server_error(), Round::text("never asked")]).await;

@@ -464,6 +464,48 @@ impl LLMError {
         )
     }
 
+    /// Whether a provider that is down or overloaded could cause this.
+    ///
+    /// `false` for a request that the provider understood and refused: it
+    /// does not know the model or the key, the conversation is too long, or
+    /// [the account](Self::is_account_state) does not allow it. The next
+    /// request can be served, so a circuit breaker should not count these.
+    /// Nor do they show that the provider works: a proxy in front of a server
+    /// that is down can refuse a request too.
+    ///
+    /// ```
+    /// use acton_llm::LLMError;
+    ///
+    /// assert!(LLMError::api_error(503, "unavailable", None).is_the_providers_failure());
+    /// assert!(!LLMError::api_error(404, "no such model", None).is_the_providers_failure());
+    /// ```
+    #[must_use]
+    pub fn is_the_providers_failure(&self) -> bool {
+        match &self.kind {
+            LLMErrorKind::ApiError { status_code, .. } => {
+                !matches!(status_code, 400..=499) || matches!(status_code, 408 | 429)
+            }
+            LLMErrorKind::Network { .. }
+            | LLMErrorKind::ConnectionFailed { .. }
+            | LLMErrorKind::RateLimited { .. }
+            | LLMErrorKind::StreamError { .. }
+            | LLMErrorKind::ClientPanicked { .. }
+            | LLMErrorKind::ParseError { .. }
+            | LLMErrorKind::ModelOverloaded { .. }
+            | LLMErrorKind::Timeout { .. } => true,
+            LLMErrorKind::AuthenticationFailed { .. }
+            | LLMErrorKind::InvalidRequest { .. }
+            | LLMErrorKind::InvalidConfig { .. }
+            | LLMErrorKind::BrokenToolCall { .. }
+            | LLMErrorKind::ShuttingDown
+            | LLMErrorKind::CircuitOpen { .. }
+            | LLMErrorKind::PlanLimitReached { .. }
+            | LLMErrorKind::QuotaExhausted { .. }
+            | LLMErrorKind::PlanNotEligible { .. }
+            | LLMErrorKind::SignInRequired { .. } => false,
+        }
+    }
+
     /// Returns true if this error is retriable.
     #[must_use]
     pub fn is_retriable(&self) -> bool {
@@ -689,6 +731,34 @@ mod tests {
         assert!(message.contains("500"));
         assert!(message.contains("internal server error"));
         assert!(!message.contains("type:"));
+    }
+
+    #[test]
+    fn a_refused_request_is_not_the_providers_failure() {
+        let after = Duration::from_secs(1);
+        for down in [
+            LLMError::network("lost"),
+            LLMError::connection_failed("nobody is there"),
+            LLMError::rate_limited(after),
+            LLMError::stream_error("cut off"),
+            LLMError::api_error(500, "oops", None),
+            LLMError::api_error(408, "too slow", None),
+            LLMError::api_error(302, "elsewhere", None),
+        ] {
+            assert!(down.is_the_providers_failure(), "{down:?}");
+        }
+        for refused in [
+            LLMError::authentication_failed("no"),
+            LLMError::invalid_request("too long"),
+            LLMError::api_error(400, "no", None),
+            LLMError::api_error(403, "no", None),
+            LLMError::api_error(404, "no such model", None),
+            LLMError::api_error(413, "too large", None),
+            LLMError::plan_limit_reached("used up"),
+            LLMError::circuit_open(after, 5),
+        ] {
+            assert!(!refused.is_the_providers_failure(), "{refused:?}");
+        }
     }
 
     #[test]

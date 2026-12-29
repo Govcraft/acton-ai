@@ -516,7 +516,7 @@ match runtime.prompt("hello").collect().await {
 }
 ```
 
-By default, five consecutive failures open the circuit for thirty seconds. The next request after the cooldown tests whether the provider has recovered. Use `.without_circuit_breaker()` or `enabled = false` to disable this check.
+By default, five consecutive failures open the circuit for thirty seconds. The next request after the cooldown tests whether the provider has recovered. Only what a provider that is down could cause counts as such a failure: no connection, a lost one, a timeout, a server error, a rate limit. A request that the provider refuses, because of its model name, key, settings or length, does not count and does not clear the count. With a failover chain the next provider is tried all the same, so a first provider with a wrong key is asked, and refuses, in every round. Use `.without_circuit_breaker()` or `enabled = false` to disable this check.
 
 ```toml
 [providers.claude.circuit_breaker]
