@@ -2,18 +2,52 @@
 //!
 //! The setup itself is the library's: see [`Setup`].
 
-use crate::record::Setup;
+use crate::error::ProviderFault;
+use crate::llm::StoodIn;
+use crate::record::{AnsweredBy, Setup};
+use crate::remedy::Remedy;
+
+/// That one provider did not serve, why, and who answers instead.
+pub(crate) fn said_of_stand_in(news: &StoodIn) -> String {
+    let StoodIn {
+        instead_of: first,
+        by,
+        ..
+    } = news;
+    let why = match (&news.remedy, news.fault) {
+        (Some(Remedy::AddKey { .. }), _) => "refused the API key".to_string(),
+        (_, Some(ProviderFault::LeftAlone(_))) => {
+            "is left alone for a while, after it failed several times".to_string()
+        }
+        _ => {
+            // What to do about it comes after the cause.
+            let cause = news.reason.split("; ").next().unwrap_or_default();
+            format!("did not answer: {cause}")
+        }
+    };
+    format!("'{first}' {why}; '{}' answers instead", by.provider)
+}
 
 /// What there is to say under a turn about what it was made with.
 ///
 /// `earlier` is the setup of the turn before it, and `setups` are the
 /// turn's own: the provider it first asked, then any that took over.
-/// Nothing is said of a turn made the way the last one was.
-pub(crate) fn said_of_turn(earlier: Option<&Setup>, setups: &[Setup]) -> Vec<String> {
+/// Nothing is said of a turn made the way the last one was, nor that it was
+/// another provider's when one `stood_in` for the chat's own in either.
+///
+/// `answered_by` is who answered its rounds. That one of the others answered
+/// a part is said only when there was more than one.
+pub(crate) fn said_of_turn(
+    earlier: Option<&Setup>,
+    setups: &[Setup],
+    answered_by: &[AnsweredBy],
+    stood_in: bool,
+) -> Vec<String> {
     let mut said = Vec::new();
     let Some((first, others)) = setups.split_first() else {
         return said;
     };
+    let earlier = earlier.filter(|it| !stood_in || it.provider() == first.provider());
     if let Some(change) = earlier.and_then(|earlier| first.change_from(earlier)) {
         let parts = change.parts.iter().map(|changed| changed.part.to_string());
         said.push(format!(
@@ -23,7 +57,14 @@ pub(crate) fn said_of_turn(earlier: Option<&Setup>, setups: &[Setup]) -> Vec<Str
             change.to.id().short(),
         ));
     }
-    for other in others {
+    let answered = |name: &str| answered_by.iter().any(|by| by.provider == name);
+    let in_parts = answered_by
+        .iter()
+        .any(|by| by.provider != answered_by[0].provider);
+    for other in others
+        .iter()
+        .filter(|it| in_parts && answered(it.provider()))
+    {
         said.push(format!(
             "provider {} answered part of this turn · its setup is …{}",
             other.provider(),
@@ -129,9 +170,9 @@ mod tests {
     #[test]
     fn a_turn_made_as_the_last_one_was_says_nothing() {
         let last = setup(&record());
-        assert!(said_of_turn(Some(&last), std::slice::from_ref(&last)).is_empty());
-        assert!(said_of_turn(None, std::slice::from_ref(&last)).is_empty());
-        assert!(said_of_turn(Some(&last), &[]).is_empty());
+        assert!(said_of_turn(Some(&last), std::slice::from_ref(&last), &[], false).is_empty());
+        assert!(said_of_turn(None, std::slice::from_ref(&last), &[], false).is_empty());
+        assert!(said_of_turn(Some(&last), &[], &[], false).is_empty());
     }
 
     #[test]
@@ -142,7 +183,7 @@ mod tests {
             record["tools"][1]["description"] = json!("Run a shell command.");
         }));
         assert_eq!(
-            said_of_turn(Some(&last), std::slice::from_ref(&now)),
+            said_of_turn(Some(&last), std::slice::from_ref(&now), &[], false),
             [format!(
                 "setup changed since the last turn: model, tools · was …{}, now …{}",
                 last.id().short(),
@@ -159,12 +200,68 @@ mod tests {
             rounds.push(round("backup", "claude-sonnet-5-6"));
         });
         let setups = Setup::of_record(&failed_over);
+        let by = |provider: &str| AnsweredBy {
+            provider: provider.to_string(),
+            model: "claude-sonnet-5-6".to_string(),
+        };
+        let both = [by(setups[0].provider()), by("backup")];
         assert_eq!(
-            said_of_turn(Some(&setups[0]), &setups),
+            said_of_turn(Some(&setups[0]), &setups, &both, true),
             [format!(
                 "provider backup answered part of this turn · its setup is …{}",
                 setups[1].id().short()
             )]
+        );
+        // It answered all of it.
+        assert!(said_of_turn(Some(&setups[0]), &setups, &both[1..], true).is_empty());
+        // Only it was asked: the chat's own is left alone.
+        let alone = &setups[1..];
+        assert!(said_of_turn(Some(&setups[0]), alone, &both[1..], true).is_empty());
+        // The person chose it.
+        let chosen = said_of_turn(Some(&setups[0]), alone, &both[1..], false);
+        assert!(chosen[0].starts_with("setup changed"), "{chosen:?}");
+    }
+
+    #[test]
+    fn who_answers_instead_is_said_in_plain_words() {
+        let said = |reason: &str, fault, remedy| {
+            said_of_stand_in(&StoodIn {
+                instead_of: "first".to_string(),
+                reason: reason.to_string(),
+                fault,
+                remedy,
+                by: AnsweredBy {
+                    provider: "gemma".to_string(),
+                    model: "gemma-4".to_string(),
+                },
+            })
+        };
+        let provider = "first".to_string();
+        assert_eq!(
+            said(
+                "the API key was refused; check the key",
+                Some(ProviderFault::Refused),
+                Some(Remedy::AddKey { provider })
+            ),
+            "'first' refused the API key; 'gemma' answers instead"
+        );
+        assert_eq!(
+            said(
+                "the provider could not be reached; check that it is running",
+                Some(ProviderFault::NoConnection),
+                None
+            ),
+            "'first' did not answer: the provider could not be reached; 'gemma' answers instead"
+        );
+        let time = std::time::Duration::from_secs(9);
+        assert_eq!(
+            said(
+                "circuit open for another 9s",
+                Some(ProviderFault::LeftAlone(time)),
+                None
+            ),
+            "'first' is left alone for a while, after it failed several times; \
+             'gemma' answers instead"
         );
     }
 }

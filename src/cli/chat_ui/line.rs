@@ -30,8 +30,11 @@ use super::style::Theme;
 use super::turn_news::{Drawn, News};
 use super::{ansi, question, render, spinner, tool_render, unless};
 use crate::approval::desk::{Answered, Guard};
+use crate::cli::error::SENT_NOTHING;
 use crate::cli::output::CUT_OFF_IN_CHAT;
 use crate::cli::project_memory;
+use crate::cli::runtime::{forget_failed_requests, show_failed_requests};
+use crate::cli::setup::said_of_stand_in;
 use crate::config::tool::ProposeSetting;
 use crate::error::ActonAIError;
 use crate::messages::{LLMStreamToolResult, PlanUpdated, ToolCall, TurnLifecycle};
@@ -694,6 +697,9 @@ impl<'a> Turns<'a> {
         if last.result.as_ref().is_ok_and(|it| it.is_truncated()) {
             self.dim(&format!("({CUT_OFF_IN_CHAT})"));
         }
+        for news in &last.news_of_stand_ins {
+            self.dim(&format!("({})", said_of_stand_in(news)));
+        }
     }
 
     async fn show_how_it_ended(&self, last: &EndedTurn) {
@@ -702,10 +708,14 @@ impl<'a> Turns<'a> {
         let settled = self.printer.ask(TurnOver { canceled: false }).await;
         match &last.result {
             Ok(response) if self.whole => {
+                forget_failed_requests();
                 println!("{}", self.theme.assistant_label);
                 render::render_to_stdout(&ansi::plain(&response.text));
             }
-            Ok(_) => println!(),
+            Ok(_) => {
+                forget_failed_requests();
+                println!();
+            }
             Err(failure) => {
                 // An answer cut short leaves the cursor at its end. The
                 // report of the failure starts on a line of its own.
@@ -770,9 +780,14 @@ pub(super) async fn ask_about_files_again(agents: &Option<AgentsDesk>, skills: &
 /// Says why a turn failed, in the words the same failure gets when it ends
 /// a one-shot run, and how to send the message again.
 fn report_failed_turn(failure: ActonAIError, theme: &Theme) {
+    show_failed_requests();
+    let sent_nothing = failure.sent_nothing();
     let failure = crate::cli::error::CliError::from(failure);
     let writer = crate::cli::output::OutputWriter::new(crate::cli::output::OutputMode::Plain);
     let _ = writer.error_with_hint(&failure.to_string(), failure.hint().as_deref());
+    if sent_nothing {
+        eprintln!("{}({SENT_NOTHING}){}", theme.dim_open, theme.dim_close);
+    }
     eprintln!(
         "{}(still in the chat; /retry sends your message again){}",
         theme.dim_open, theme.dim_close

@@ -27,7 +27,9 @@
 //! }
 //! ```
 
+use crate::llm::StoodIn;
 use crate::messages::{StopReason, Usage};
+use crate::record::AnsweredBy;
 use crate::types::{CorrelationId, TurnId};
 
 /// Who a stream event belongs to: the turn, and the round inside it.
@@ -329,6 +331,13 @@ pub struct CollectedResponse {
     /// [`TurnOptions::leave_out_refused_images`](crate::conversation::TurnOptions::leave_out_refused_images):
     /// any other fails.
     pub images_left_out: Option<crate::prompt::ImagesLeftOut>,
+    /// Who answered the turn's rounds, each once, in the order they first
+    /// did. In a failover chain it can be another provider than the one that
+    /// was asked, and more than one. Empty for a response that no turn made.
+    pub answered_by: Vec<AnsweredBy>,
+    /// The providers of the chain that did not serve a round and who
+    /// answered it instead, each reason once.
+    pub stood_in: Vec<StoodIn>,
 }
 
 impl CollectedResponse {
@@ -345,6 +354,8 @@ impl CollectedResponse {
             compactions: Vec::new(),
             turn_id: TurnId::new(),
             images_left_out: None,
+            answered_by: Vec::new(),
+            stood_in: Vec::new(),
         }
     }
 
@@ -352,6 +363,18 @@ impl CollectedResponse {
     #[must_use]
     pub fn with_usage(mut self, usage: Usage) -> Self {
         self.usage = usage;
+        self
+    }
+
+    /// Says who answered, and in whose place.
+    #[must_use]
+    pub(crate) fn with_answered_by(
+        mut self,
+        answered_by: Vec<AnsweredBy>,
+        stood_in: Vec<StoodIn>,
+    ) -> Self {
+        self.answered_by = answered_by;
+        self.stood_in = stood_in;
         self
     }
 
@@ -410,6 +433,8 @@ impl CollectedResponse {
             compactions: Vec::new(),
             turn_id: TurnId::new(),
             images_left_out: None,
+            answered_by: Vec::new(),
+            stood_in: Vec::new(),
         }
     }
 
@@ -450,6 +475,8 @@ impl Default for CollectedResponse {
             compactions: Vec::new(),
             turn_id: TurnId::new(),
             images_left_out: None,
+            answered_by: Vec::new(),
+            stood_in: Vec::new(),
         }
     }
 }

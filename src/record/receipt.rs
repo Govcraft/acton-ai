@@ -14,7 +14,7 @@ use crate::accounting::PlanUse;
 use crate::approval::desk::DecidedBy;
 use crate::messages::Usage;
 use crate::policy::Decider;
-use crate::record::{RunRecord, Setup, ToolCallRecord, ToolDecision};
+use crate::record::{RoundRecord, RunRecord, Setup, ToolCallRecord, ToolDecision};
 use crate::tools::Source;
 use crate::types::TurnId;
 
@@ -42,8 +42,9 @@ pub struct TurnReceipt {
     /// How long it took, in milliseconds.
     pub duration_ms: u64,
     /// The model and provider behind each request, each pair once, in the
-    /// order they first answered. A request that never reached a model
-    /// names none.
+    /// order they first answered. One whose requests all failed is not among
+    /// them, unless nobody answered: these are then who was asked. A request
+    /// that never reached a model names none.
     pub answered_by: Vec<AnsweredBy>,
     /// The tool calls the model asked for, in order.
     pub calls: Vec<DecidedCall>,
@@ -67,7 +68,7 @@ pub struct TurnReceipt {
 }
 
 /// A model and the provider it answered from.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct AnsweredBy {
     /// The model, by the name the provider was asked for.
@@ -261,7 +262,10 @@ impl TurnReceipt {
     #[must_use]
     pub fn of(turn: &TurnId, record: &RunRecord) -> Self {
         let mut answered_by: Vec<AnsweredBy> = Vec::new();
-        for round in &record.rounds {
+        let failed = |round: &&RoundRecord| round.error.is_some();
+        let nobody_answered = record.rounds.iter().all(|round| failed(&round));
+        let rounds = record.rounds.iter();
+        for round in rounds.filter(|round| nobody_answered || !failed(round)) {
             let pair = AnsweredBy {
                 model: round.model.clone(),
                 provider: round.provider.clone(),

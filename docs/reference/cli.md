@@ -201,6 +201,20 @@ A chat that ends prints the command that resumes it, named as the program was st
 
 **Several chats at once.** A session is open in one terminal at a time, so two chats never write into one history. A second `acton-ai chat` in a project whose chat is open gets the project's next chat, `api-2` beside `api`, creates it when there is none, and says so in one line. Each chat shows its session's name at the start of the row at the bottom. With several chats in a project and none open, `chat` continues the one used last and says which; `acton-ai session list` shows them all, and `--session NAME` opens one by name. A session asked for by name that is open in another terminal is refused, and so are `run-job --session` and `session delete` for it: close it there first, or start another with `--session NAME --create`. The session is let go when its chat ends, however it ends. Where the file system cannot lock a file, the chat opens anyway and says that the session is not kept to one terminal.
 
+### When another provider answers
+
+When the chat's provider has a [`failover`](providers.md#failover-and-circuit-breaking) list and can't answer, the next one does, and the chat says so under the answer:
+
+```text
+  'claude' refused the API key; 'gemma' answers instead
+```
+
+It says it once for each reason, not under every answer, and again when the reason changes. Meanwhile the status row names the model that answers. `chat -m` says it on stderr, unless you pass `-q`.
+
+When a turn fails before anything went out, because its provider could not be reached or is left alone after several failures, the chat says: "Nothing was sent to the model, so this cost nothing."
+
+The log's own lines about requests that failed stay off the screen as long as somebody answers. A turn that fails shows them at the line prompt and with `chat -m`. The system's journal has them, on Linux with systemd, and so does the log file of a chat with an input box. `-v` or `RUST_LOG` puts them on stderr, with the provider's own words.
+
 ### Change to another chat
 
 `/sessions` lists the chats of the project and those of no project, the one used last first. Type to find one by its name, its title, or the start of your first or last message in it, choose with the arrows, and press Enter. `/sessions NAME` goes there without the list, and `/new` starts another chat of the project. The program stays open: the window is emptied and the other chat shows its last exchange, as it does when it is started. At the line prompt the list is text, and both commands work.

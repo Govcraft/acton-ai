@@ -22,7 +22,7 @@ use super::companions::{About, Companions, FilesAsked, Prepared};
 use super::errand::{Errand, ErrandOver, YourTurn};
 use super::ledger::{self, is_missing, Held, Ledger, NotKept, Place};
 use super::next;
-use super::note::{self, AnsweredBy, Receipt, Returned};
+use super::note::{self, AnsweredBy, Receipt, Returned, Sent};
 use super::room;
 use super::row::{self, Command, Printed, Question, RowId, What};
 use super::rules::{Effect, Event, Outcome, Refusal, Rules};
@@ -42,6 +42,7 @@ use crate::error::ActonAIError;
 use crate::facade::{ActonAI, ProvidersChanged};
 use crate::input::Goes;
 use crate::kept_files::LetGoOfFiles;
+use crate::llm::StoodIn;
 use crate::memory::{ConversationCleared, MemoryNews, NewsTold, ReleaseSession};
 use crate::messages::{Content, Message, TurnLifecycle};
 use crate::prompt::BackgroundTurn;
@@ -583,6 +584,11 @@ pub(super) struct Carried {
     last: Option<Arc<EndedTurn>>,
     /// What answers the turn that runs.
     asked_of: Option<AnsweredBy>,
+    /// Who answered the last turn in the place of the provider that was
+    /// asked, which comes first.
+    stand_in: Option<(String, Arc<AnsweredBy>)>,
+    /// What the person was last told of each provider that did not serve.
+    stand_ins_told: Vec<StoodIn>,
     /// How the turns ended that may still have a tool that lets go. A record
     /// is ended once nothing of its turn runs.
     to_record: Vec<TurnOver>,
@@ -596,6 +602,40 @@ pub(super) struct Carried {
 }
 
 impl Carried {
+    /// Notes who answered a turn that `asked` was to answer. `find` says
+    /// where a provider is.
+    fn answered(
+        &mut self,
+        asked: &str,
+        by: Option<&crate::record::AnsweredBy>,
+        find: impl FnOnce(&str) -> Option<AnsweredBy>,
+    ) -> Option<Arc<AnsweredBy>> {
+        let by = by?;
+        self.stand_in = (by.provider != asked).then(|| {
+            let stands_in = find(&by.provider).unwrap_or_else(|| {
+                AnsweredBy::new(by.provider.as_str(), by.model.as_str(), Sent::Unknown)
+            });
+            (asked.to_string(), Arc::new(stands_in))
+        });
+        self.stand_in.as_ref().map(|(_, by)| Arc::clone(by))
+    }
+
+    /// Those of `stood_in` that the person was not told of, who is told now.
+    fn news_of(&mut self, stood_in: &[StoodIn]) -> Vec<StoodIn> {
+        let mut news = Vec::new();
+        for it in stood_in {
+            let told = &mut self.stand_ins_told;
+            let before = told.iter_mut().find(|at| at.instead_of == it.instead_of);
+            match before {
+                Some(before) if it.is_known_from(before) => continue,
+                Some(before) => before.clone_from(it),
+                None => told.push(it.clone()),
+            }
+            news.push(it.clone());
+        }
+        news
+    }
+
     pub(super) fn new(ledger: Ledger, choices: Option<String>) -> Self {
         Self {
             ledger,
@@ -1259,8 +1299,16 @@ impl ChatSession {
             last_turn: self.carried.last.clone(),
             guard: self.asking_person.guard,
             room: self.carried.gauge.room(),
+            stand_in: self.stand_in(),
             ..self.rules.view()
         }
+    }
+
+    /// Who answers in the place of the provider the chat is on.
+    fn stand_in(&self) -> Option<Arc<AnsweredBy>> {
+        let (asked, by) = self.carried.stand_in.as_ref()?;
+        let on = self.choices.answers(self.setup.as_ref()?)?;
+        (on.provider == *asked).then(|| Arc::clone(by))
     }
 
     /// Whether the turn that runs is shown doing something else than
@@ -1720,8 +1768,22 @@ fn turn_over(actor: &mut Chat, mut ended: Ended, doing: &mut Doing) {
     let outcome = ended.outcome();
     let compactions = ended.result.as_ref().ok();
     let compactions = compactions.map_or(&[][..], |response| &response.compactions);
+    let asked_of = actor.model.carried.asked_of.take();
+    let (stand_in, news_of_stand_ins) = match &ended.result {
+        Ok(response) => {
+            let asked = asked_of.as_ref().map_or("", |by| by.provider.as_str());
+            let find = |name: &str| setup.ai.provider_info(name).as_ref().map(AnsweredBy::of);
+            let carried = &mut actor.model.carried;
+            (
+                carried.answered(asked, response.answered_by.last(), find),
+                carried.news_of(&response.stood_in),
+            )
+        }
+        Err(_) => (None, Vec::new()),
+    };
     let outcome = Outcome {
-        answered_by: actor.model.carried.asked_of.take().map(Arc::new),
+        answered_by: asked_of.map(Arc::new),
+        stand_in,
         ..outcome
     };
     let history = setup.conversation.history();
@@ -1741,6 +1803,7 @@ fn turn_over(actor: &mut Chat, mut ended: Ended, doing: &mut Doing) {
         result: ended.result,
         record: ended.record,
         said_goodbye,
+        news_of_stand_ins,
         guard: actor.model.asking_person.guard,
     }));
     if setup.place.is_some() {

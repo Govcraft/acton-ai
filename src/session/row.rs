@@ -294,9 +294,12 @@ pub struct Answer {
     pub added: Arc<[Added]>,
     /// The web pages those calls drew on.
     pub sources: Arc<TurnSources>,
-    /// What answered, and where the turn was sent for it. The receipt is
-    /// of this model.
+    /// What was asked for the answer, and where the turn was sent for it.
     pub answered_by: Option<Arc<AnsweredBy>>,
+    /// Who answered in the place of [`answered_by`](Self::answered_by), when
+    /// that provider could not and the next one of its failover chain did.
+    /// The last of them, when there were several.
+    pub stand_in: Option<Arc<AnsweredBy>>,
     /// How long it took, from the question to its end, however it ended.
     /// `None` for one that was saved before this was kept, and for one the
     /// application did not live to see the end of.
@@ -390,6 +393,7 @@ impl Answer {
         note.shown = (!self.text.is_empty() && !reads_back).then(|| self.text.to_string());
         note.shown_clipped = self.clipped.filter(|_| note.shown.is_some());
         note.answered_by = self.answered_by.as_deref().cloned();
+        note.stand_in = self.stand_in.as_deref().cloned();
         note.receipt = self.receipt;
         note.cut_at_limit = self.cut_at_limit;
         note.elapsed_ms = self
@@ -493,6 +497,7 @@ impl Answer {
             added,
             sources: Arc::new(sources),
             answered_by: note.answered_by.clone().map(Arc::new),
+            stand_in: note.stand_in.clone().map(Arc::new),
             elapsed: receipt
                 .map(|receipt| receipt.elapsed_ms)
                 .or(note.elapsed_ms)

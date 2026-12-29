@@ -43,7 +43,7 @@ use crate::case::{
 };
 use crate::cli::chat_records::ChatRecords;
 use crate::cli::commands::eval::case::{notes, replaced};
-use crate::cli::error::CliError;
+use crate::cli::error::{CliError, SENT_NOTHING};
 use crate::cli::stopping::{chat_is_ended, CHAT_SAVES_WITHIN};
 use crate::cli::turn_shelf;
 use crate::conversation::{Conversation, DEFAULT_SYSTEM_PROMPT};
@@ -2750,6 +2750,7 @@ fn room_for_output() -> (u16, u16) {
 /// one-shot run, and how to send the message again.
 fn failure_lines(failure: &ActonAIError) -> Vec<Line> {
     let steps: Vec<_> = failure.remedies().iter().filter_map(step_here).collect();
+    let sent_nothing = failure.sent_nothing();
     let failure = CliError::from(failure.clone());
     let mut lines = vec![Line::plain("  ")
         .with(Tone::Bad, "✗ ")
@@ -2761,6 +2762,9 @@ fn failure_lines(failure: &ActonAIError) -> Vec<Line> {
                 .with(Tone::Accent, *command)
                 .with(Tone::Plain, format!(" {does}")),
         );
+    }
+    if sent_nothing {
+        lines.push(Line::dim(format!("    {SENT_NOTHING}")));
     }
     if let Some(hint) = failure.hint().filter(|_| steps.is_empty()) {
         lines.push(Line::plain("    ").with(Tone::Plain, hint));
@@ -2946,6 +2950,8 @@ mod tests {
 
     #[test]
     fn a_failure_names_the_command_of_this_chat_that_helps() {
+        use crate::error::ProviderFault;
+
         let shown = |failure: ActonAIError| -> Vec<String> {
             failure_lines(&failure).iter().map(Line::text).collect()
         };
@@ -2970,6 +2976,13 @@ mod tests {
             }),
         );
         assert_eq!(key.len(), 2, "{key:?}");
+
+        let gone = ActonAIError::provider_error("the provider could not be reached");
+        let gone = shown(gone.with_fault(Some(ProviderFault::NoConnection)));
+        assert_eq!(
+            gone[1],
+            "    Nothing was sent to the model, so this cost nothing."
+        );
     }
 
     #[test]

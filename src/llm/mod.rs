@@ -11,8 +11,11 @@ pub(crate) mod pacer;
 mod provider;
 mod streaming;
 
-/// The log target of the requests to a provider and what came of them.
-pub(crate) const REQUEST_LOG: &str = "acton_ai::llm::provider";
+/// The log target of what a provider's actor does.
+pub(crate) const PROVIDER_LOG: &str = "acton_ai::llm::provider";
+
+/// The log target of requests that failed, a part of the one above.
+pub(crate) const REQUEST_LOG: &str = "acton_ai::llm::provider::requests";
 
 pub use acton_llm::{
     async_trait, AnthropicClient, BrokenToolCall, CircuitBreakerConfig, ClientRequest, ExtraBody,
@@ -25,7 +28,7 @@ pub use acton_llm::{
 pub(crate) use acton_llm::{describes_model_tool_fault, names_the_token_limit, sanitize};
 pub(crate) use describe::{AskThinking, TakeSampling, ThinkingLearned};
 pub use describe::{DescribeModel, HoldWindow, ModelDescription};
-pub use failover::{CheckHealth, FailoverEvent, ProviderHealth};
+pub use failover::{CheckHealth, FailoverEvent, ProviderHealth, StoodIn};
 pub(crate) use pacer::RequestPacer;
 pub use provider::{InitLLMProvider, LLMProvider};
 pub(crate) use provider::{SendNothingMore, ShareLimit, WhenIdle};

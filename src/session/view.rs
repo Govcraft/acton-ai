@@ -11,7 +11,7 @@
 
 use super::asked::AskedCall;
 use super::choices::ChatSettings;
-use super::note::{AgentCall, Consent, Tool};
+use super::note::{AgentCall, AnsweredBy, Consent, Tool};
 use super::row::{Added, Row, RowId, What};
 use crate::agreements::FileShown;
 use crate::approval::desk::Guard;
@@ -19,6 +19,7 @@ use crate::clock::EventTime;
 use crate::config::tool::ProposeSetting;
 use crate::error::ActonAIError;
 use crate::input::{MessageQueue, Waiting};
+use crate::llm::StoodIn;
 use crate::record::{HistoryRoom, Recorded};
 use crate::session::note::Ending;
 use crate::stream::CollectedResponse;
@@ -77,6 +78,10 @@ pub struct View {
     /// All that is known of the last turn that ended since the chat was
     /// opened. It is there from the moment its answer is a row.
     pub last_turn: Option<Arc<EndedTurn>>,
+    /// Who answers now in the place of the chat's own provider, which could
+    /// not when it was last asked. `None` once that one has answered, and
+    /// when another one was chosen.
+    pub stand_in: Option<Arc<AnsweredBy>>,
     /// How full the chat was when the model was last asked, in tokens as the
     /// engine estimates them. `None` before that: when the chat was just
     /// opened, [cleared](super::chat::Clear) or taken back, when another
@@ -237,6 +242,11 @@ pub struct EndedTurn {
     /// [exit tool](crate::conversation::ConversationBuilder::with_exit_tool).
     /// Whether that closes anything is for the front end to say.
     pub said_goodbye: bool,
+    /// What the person has to hear of providers that did not serve the turn
+    /// and who answered instead: `'first' refused the API key, 'second'
+    /// answers instead`. Each is here once in an open chat, and again when
+    /// its reason or who answers is another one.
+    pub news_of_stand_ins: Vec<StoodIn>,
     /// How the chat's calls were held back when it ended.
     pub guard: Guard,
 }

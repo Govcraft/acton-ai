@@ -658,6 +658,7 @@ fn refuse(
     error: &LLMError,
 ) -> BoxFuture<'static, ()> {
     tracing::error!(
+        target: super::REQUEST_LOG,
         correlation_id = %correlation_id,
         error = %error,
         "LLM request failed"
@@ -806,6 +807,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
 
             if actor.model.shutting_down {
                 tracing::warn!(
+                    target: super::REQUEST_LOG,
                     correlation_id = %correlation_id,
                     "Rejecting request - provider is shutting down"
                 );
@@ -824,6 +826,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
             // the rate limiter are consulted, it costs nobody else anything.
             if let Err(error) = acton_llm::validate_images(&request.messages) {
                 tracing::warn!(
+                    target: super::REQUEST_LOG,
                     correlation_id = %correlation_id,
                     error = %error,
                     "Rejecting request - it carries an image that cannot be sent"
@@ -846,6 +849,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                 ProviderHealth::from_state(actor.model.breaker(), now)
             {
                 tracing::warn!(
+                    target: super::REQUEST_LOG,
                     correlation_id = %correlation_id,
                     provider = %actor.model.name,
                     remaining_secs = remaining.as_secs_f64(),
@@ -894,6 +898,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
 
                 if !queue_has_room(actor.model.queue.len(), config.rate_limit.max_queue_size) {
                     tracing::warn!(
+                        target: super::REQUEST_LOG,
                         correlation_id = %correlation_id,
                         queue_size = actor.model.queue.len(),
                         "Request queue full, rejecting request"
@@ -1158,6 +1163,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         };
 
         tracing::warn!(
+            target: super::REQUEST_LOG,
             correlation_id = %request.correlation_id,
             attempts,
             queue_size = actor.model.queue.len(),
@@ -2973,6 +2979,7 @@ async fn process_streaming_request(
                                 message,
                             } => {
                                 tracing::error!(
+                                    target: super::REQUEST_LOG,
                                     correlation_id = %correlation_id,
                                     error_type = %error_type,
                                     message = %message,
@@ -3001,6 +3008,7 @@ async fn process_streaming_request(
                     }
                     Err(Halted::Failed(e)) => {
                         tracing::error!(
+                            target: super::REQUEST_LOG,
                             correlation_id = %correlation_id,
                             error = %e,
                             "Stream error"
@@ -3147,6 +3155,7 @@ async fn process_streaming_request(
         }
         Err(Halted::Failed(e)) => {
             tracing::error!(
+                target: super::REQUEST_LOG,
                 correlation_id = %correlation_id,
                 error = %e,
                 "Failed to start streaming request"
@@ -3290,6 +3299,7 @@ async fn process_non_streaming_request(
         }
         Err(Halted::Failed(e)) => {
             tracing::error!(
+                target: super::REQUEST_LOG,
                 correlation_id = %correlation_id,
                 error = %e,
                 "Non-streaming request failed"
