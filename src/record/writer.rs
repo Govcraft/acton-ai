@@ -530,33 +530,14 @@ pub(crate) fn write_whole(
     let mut partial = path.to_path_buf().into_os_string();
     partial.push(format!(".{}.partial", std::process::id()));
     let partial = PathBuf::from(partial);
-    write_private(&partial, &body)
+    // A record holds everything the run saw: prompts, file contents, command
+    // output. On a shared machine that is not for other accounts to read.
+    crate::owner_only::write_new(&partial, &body)
         .and_then(|()| std::fs::rename(&partial, path))
         .map_err(|error| {
             let _ = std::fs::remove_file(&partial);
             failed(&error)
         })
-}
-
-/// Writes a new file that only its owner can read.
-///
-/// A record holds everything the run saw: prompts, file contents, command
-/// output. On a shared machine that is not for other accounts to read, so
-/// the file does not take the looser mode a new file usually gets.
-///
-/// What an earlier attempt left under that name is removed first, and the
-/// file is always a new one: a link of that name, which a repository or a
-/// tool can have put there, is never followed.
-fn write_private(path: &Path, body: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-
-    match std::fs::remove_file(path) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
-    let mut options = crate::owner_only::options();
-    let mut file = options.write(true).create_new(true).open(path)?;
-    file.write_all(body)
 }
 
 #[cfg(test)]

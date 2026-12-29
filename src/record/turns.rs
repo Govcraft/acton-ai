@@ -508,7 +508,7 @@ pub struct RecordsRemoved {
     /// are gone.
     pub kept_files: usize,
     /// Whether there was a file of [typed](RecordsConfig::with_typed)
-    /// messages that is gone.
+    /// messages, sent or not, that is gone.
     pub typed: bool,
     /// How many records of turns there were, or why something is left. This
     /// is the first of [`left`](Self::left) then.
