@@ -5,6 +5,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+## 0.44.2 - 2026-12-29
+
+### Fixed
+
+- An answer that broke off passed as a whole one when the connection closed without an error.
+  The chat said nothing, no other provider was asked, and `eval` judged what there was of it.
+  It is now a lost connection: the request is sent again, then the next provider is asked,
+  then the turn fails. `eval` does not judge it, and it counts as spending. This concerns
+  OpenAI-compatible servers and Anthropic.
+- Tool calls from a server that says only `[DONE]`, and no finish reason, are made. They were
+  dropped without a word.
+
+Both fixes are in `acton-llm` 0.6.1. A program built on `acton-ai` 0.44.1 gets them with
+`cargo update`. The `acton-ai` command needs 0.44.2.
+
 ## 0.44.1 - 2026-12-28
 
 ### Fixed
