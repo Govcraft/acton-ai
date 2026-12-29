@@ -292,6 +292,8 @@ struct Turn {
     tools: usize,
     tokens_in: u64,
     tokens_out: u64,
+    /// Whether it used more than that, as far as anybody can tell.
+    incomplete: bool,
 }
 
 /// A call that is over, as the screen draws it.
@@ -888,6 +890,7 @@ impl Screen {
             tools: 0,
             tokens_in: 0,
             tokens_out: 0,
+            incomplete: false,
         });
     }
 
@@ -3174,8 +3177,13 @@ fn summarize(turn: &Turn, took: &str, approved: usize, brief: Option<&Brief>) ->
         parts.push(tools);
     }
     parts.push(took.to_string());
-    let tokens = (turn.tokens_in + turn.tokens_out > 0)
-        .then(|| tokens_in_short(turn.tokens_in, turn.tokens_out));
+    let tokens = tokens_in_short(turn.tokens_in, turn.tokens_out);
+    let tokens = match (turn.tokens_in + turn.tokens_out, turn.incomplete) {
+        (0, false) => None,
+        (0, true) => Some("tokens not known".to_string()),
+        (_, false) => Some(tokens),
+        (_, true) => Some(format!("at least {tokens}")),
+    };
     match brief {
         Some(brief) => parts.extend(brief.parts(tokens)),
         None => parts.extend(tokens),
@@ -4559,6 +4567,22 @@ mod tests {
                 "  1 tool call, 1 you approved · 38s · $0.04 · recorded …9edd1r"
             ]
         );
+    }
+
+    #[test]
+    fn tokens_that_are_not_all_known_are_a_least() {
+        for (sent, said) in [
+            (900, "  1s · at least 900 tokens in, 80 out"),
+            (0, "  1s · tokens not known"),
+        ] {
+            let start = Instant::now();
+            let mut screen = screen();
+            screen.turn_began(None, start);
+            screen.round_ended(sent, if sent > 0 { 80 } else { 0 });
+            screen.turn.as_mut().expect("it runs").incomplete = true;
+            screen.turn_over(Ended::Completed, start + Duration::from_secs(1));
+            assert_eq!(printed(&screen.take_effects()), [said]);
+        }
     }
 
     #[test]

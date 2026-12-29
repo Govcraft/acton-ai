@@ -251,8 +251,18 @@ impl Receipt {
                 Line::plain(tools).with(Tone::Dim, format!("  {who}")),
             ));
         }
-        if !self.took.usage.is_empty() {
-            lines.push(row("tokens", Line::plain(tokens(&self.took.usage))));
+        let unreported = self.took.unreported;
+        let counted = tokens(&self.took.usage);
+        match (self.took.usage.is_empty(), unreported) {
+            (true, 0) => {}
+            (true, _) => lines.push(row("tokens", Line::plain("not known"))),
+            (false, 0) => lines.push(row("tokens", Line::plain(counted))),
+            (false, _) => lines.push(row("tokens", Line::plain(format!("at least {counted}")))),
+        }
+        if unreported > 0 {
+            let all = self.took.requests;
+            let said = format!("{unreported} of {all} requests did not report all their tokens");
+            lines.push(row("", Line::dim(said)));
         }
         let at_least = self.at_least();
         let known = self.took.cost_microusd.or(at_least);
@@ -275,15 +285,6 @@ impl Receipt {
                     said.push(Tone::Dim, total);
                 }
                 lines.push(row("cost", said));
-                if at_least.is_some() {
-                    let (unreported, all) = (self.took.unreported, self.took.requests);
-                    lines.push(row(
-                        "",
-                        Line::dim(format!(
-                            "{unreported} of {all} requests did not report all their tokens"
-                        )),
-                    ));
-                }
             }
             (None, false) => match self.took.on_plan(plans) {
                 // A plan has no price to be missing. What it has used in
@@ -652,8 +653,9 @@ mod tests {
             .collect();
         let at = lines
             .iter()
-            .position(|line| line.contains("at least $0.0029"));
-        let next = &lines[at.expect("the cost") + 1];
+            .position(|line| line.contains("at least 14,210 in"));
+        assert!(lines.iter().any(|line| line.contains("at least $0.0029")));
+        let next = &lines[at.expect("the tokens") + 1];
         assert!(
             next.contains("1 of 4 requests did not report all their tokens"),
             "{lines:?}"

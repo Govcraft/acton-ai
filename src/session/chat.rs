@@ -1032,7 +1032,7 @@ fn from_the_turn(chat: &mut ManagedActor<Idle, ChatSession>) {
         let elapsed = took::between(running.since, setup.ai.now());
         let receipt = ended.result.as_ref().ok().map(|response| {
             let by = actor.model.carried.asked_of.as_ref();
-            took::receipt(&setup.ai, by, &response.usage, elapsed)
+            took::receipt(&setup.ai, by, response, elapsed)
         });
         let begins_at = actor.model.carried.ledger.begins_at();
         let stopped = matches!(&ended.result, Err(error) if error.is_turn_cancelled());

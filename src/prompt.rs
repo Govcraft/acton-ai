@@ -2856,6 +2856,7 @@ impl CompactionGate {
         // Spent whether or not the summary is usable.
         pass.token_count = round.token_count;
         pass.usage = round.usage;
+        pass.unreported = round.is_unreported();
 
         let summary = round.text.trim().to_string();
         if round.stop_reason == StopReason::Error || summary.is_empty() {
@@ -3251,6 +3252,15 @@ pub(crate) struct RoundResult {
     /// The call that did not parse; see
     /// [`crate::messages::LLMStreamEnd::broken_call`].
     pub(crate) broken_call: Option<acton_llm::BrokenToolCall>,
+}
+
+impl RoundResult {
+    /// Whether the round used tokens, or may have, that nobody knows of. A
+    /// turn's record says the same of it.
+    pub(crate) fn is_unreported(&self) -> bool {
+        let was_served = self.stop_reason != StopReason::Error || self.broken_call.is_some();
+        self.usage_incomplete || (was_served && self.usage.is_empty())
+    }
 }
 
 #[cfg(test)]

@@ -469,6 +469,7 @@ fn a_turn_that_is_seen_only_once_it_is_over_is_drawn_whole() {
         row: view.rows.last().expect("the answer").id.clone(),
         failure: Vec::new(),
         used: Some((1_200, 30)),
+        incomplete: false,
         brief: None,
         spend: Spends::default(),
         plans: Plans::new(),

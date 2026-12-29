@@ -250,7 +250,7 @@ The interactive chat keeps a record of every turn and says so on the line under 
   3 tool calls, 1 you approved · 38s · $0.04 · recorded …9edd1r
 ```
 
-That is the turn's tool calls and how many of them you allowed when asked, how long it took, what it cost, and the end of the turn's id, which is also the name of its record. The cost is shown only when every provider that answered has a `[providers.NAME.pricing]` table. Without one the line shows the tokens instead, and never a dollar figure. When the provider did not report all the tokens of a request, as of one you stopped or one that broke off, the line says `at least $0.02`: what the other requests cost. A turn that failed, and one you stopped, are recorded too.
+That is the turn's tool calls and how many of them you allowed when asked, how long it took, what it cost, and the end of the turn's id, which is also the name of its record. The cost is shown only when every provider that answered has a `[providers.NAME.pricing]` table. Without one the line shows the tokens instead, and never a dollar figure. When the provider did not report all the tokens of a request, as of one you stopped or one that broke off, the line says `at least $0.02`: what the other requests cost. Without a price it says `at least` before the tokens, or `tokens not known` when nothing was counted. A turn that failed, and one you stopped, are recorded too.
 
 `/receipt` shows the rest for the last turn:
 

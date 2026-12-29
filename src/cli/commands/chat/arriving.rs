@@ -71,10 +71,14 @@ impl<W: Write> Arriving<W> {
     fn go_on(&mut self, text: &str, calls: impl Iterator<Item = usize>) -> io::Result<()> {
         if !text.starts_with(&self.shown) {
             // The answer began anew, as after a request that broke off. What
-            // comes in its place is written on a line of its own.
+            // comes in its place is parted from it by an empty line.
             self.end_line()?;
             if let Some(aside) = &mut self.aside {
                 writeln!(aside, "({STARTS_OVER})")?;
+            }
+            if self.breaks < Self::PARAGRAPH {
+                self.put("\n")?;
+                self.to.flush()?;
             }
             let stays = self.shown.get(..self.round_at);
             let stays = stays.filter(|before| text.starts_with(before));
@@ -186,12 +190,12 @@ mod tests {
             .go_on("It is", std::iter::empty())
             .expect("written");
         arriving.end(&answer("No.")).expect("it is written");
-        assert_eq!(arriving.to, b"It is\nNo.\n");
+        assert_eq!(arriving.to, b"It is\n\nNo.\n");
     }
 
     /// A request that breaks off is made again, and its answer begins anew.
     #[test]
-    fn an_answer_that_begins_anew_gets_a_line_of_its_own() {
+    fn an_answer_that_begins_anew_is_a_new_paragraph() {
         let steps: &[(&str, &[usize])] = &[
             ("It is probably", &[]),
             ("The answer", &[]),
@@ -201,13 +205,13 @@ mod tests {
             after(steps),
             [
                 "It is probably",
-                "It is probably\nThe answer",
-                "It is probably\nThe answer is 42."
+                "It is probably\n\nThe answer",
+                "It is probably\n\nThe answer is 42."
             ]
         );
         // Also when what there is of it so far is how the first one began.
         let steps: &[(&str, &[usize])] = &[("It is", &[]), ("It", &[]), ("It was", &[])];
-        assert_eq!(after(steps), ["It is", "It is\nIt", "It is\nIt was"]);
+        assert_eq!(after(steps), ["It is", "It is\n\nIt", "It is\n\nIt was"]);
     }
 
     /// What it wrote before it called its tools is not written twice.
@@ -224,7 +228,7 @@ mod tests {
             arriving.round_at = round_at;
         }
         let written = String::from_utf8(arriving.to).expect("it is text");
-        assert_eq!(written, "I look.\n\nThe salt\nElias");
+        assert_eq!(written, "I look.\n\nThe salt\n\nElias");
     }
 
     /// What a model read on a page can make it write to the terminal's
