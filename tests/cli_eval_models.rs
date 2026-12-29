@@ -205,7 +205,7 @@ async fn a_bar_names_the_models_it_can_say_nothing_about_too() {
     assert_eq!(ran.code, Some(8), "{}", ran.stderr);
     let missed = "'bad': the pass rate is 0.0%, under the 70.0% asked for";
     assert!(ran.stderr.contains(missed), "{}", ran.stderr);
-    let open = "'good' is undecided: 1 of the trials failed at the provider";
+    let open = "'good' is undecided: 1 trial failed at the provider";
     assert!(ran.stderr.contains(open), "{}", ran.stderr);
     // The report says what went wrong, so the log has no line of its own.
     assert!(!ran.stderr.contains("llm::provider"), "{}", ran.stderr);

@@ -65,7 +65,8 @@ pub struct TrialResult {
     /// Whether the model was never asked. The provider had failed several
     /// times in a row and was left alone, or no connection to it could be
     /// made and the trial was not made again. Nothing was sent then and
-    /// nothing paid: [`error`](Self::error) says which. Such a trial is not
+    /// nothing paid. [`error`](Self::error) is the failure that this began
+    /// with, which can be that of an earlier trial. Such a trial is not
     /// judged, and it has no [`record`](Self::record).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub not_sent: bool,

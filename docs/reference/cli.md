@@ -1474,11 +1474,16 @@ times in a row, five unless you configured it otherwise, is left alone for 30 se
 `eval` waits for that time, says so, tries one trial and goes on once that one is
 answered. After three waits in a row without an answer it gives up. The trials that are left
 are reported as not sent. It is the same with `--copy`, and models that ask the same provider
-know of each other's failures.
+know of each other's failures. Every trial that was not sent has the same reason: the
+failure that the outage began with.
+
+`eval` waits only for a provider that has answered a trial before, also one of an earlier
+model. Otherwise the address or the name of the model is as likely to be wrong. When such a
+provider is left alone, the evaluation ends at once with that failure, and the trials that
+are left are not sent.
 
 A trial for which no connection could be made sent nothing, so it is made again too: at once
-at first, then after the wait. That begins when the provider has answered one trial. Until
-then a wrong address is as likely, and you hear of it without a wait. A trial whose request went out
+at first, then after the wait. A trial whose request went out
 and failed is not made again, because its tools may have changed something. When requests
 fail in that way with no more trials left than it takes failures, five here, nothing is
 waited out: each of those trials goes out and fails.

@@ -531,6 +531,11 @@ impl Running {
             .collect()
     }
 
+    /// Whether any trial is out.
+    pub(super) fn is_any_out(&self) -> bool {
+        !self.out.is_empty()
+    }
+
     /// Whether `trial` had gone out and is in line again.
     pub(super) fn waits_again(&self, trial: Trial) -> bool {
         self.back.contains_key(&(trial.case, trial.number))
@@ -611,9 +616,14 @@ fn came_home(actor: &mut Actor, trial: Trial, home: Home) -> BoxFuture<'static, 
     if stop.is_cancelled() {
         model.let_none_wait();
     }
+    if plan.is_known_to_answer() {
+        model.outage.has_answered();
+    }
     let home = match home {
         Home::NotSent { .. } if stop.is_cancelled() => Home::Stopped,
-        Home::NotSent { scored, .. } if !model.outage.may_wait(plan.waits) => Home::Scored(scored),
+        Home::NotSent { scored, .. } if !model.outage.may_wait(plan.waits) => {
+            Home::Scored(Box::new(model.outage.refused(*scored)))
+        }
         Home::NotConnected { .. } if stop.is_cancelled() => Home::Stopped,
         Home::NotConnected { scored } => {
             let (waits, limit) = (plan.waits, plan.made_again());
@@ -630,20 +640,25 @@ fn came_home(actor: &mut Actor, trial: Trial, home: Home) -> BoxFuture<'static, 
     }
     let next = match home {
         Home::Scored(scored) => {
-            let served = scored.result.was_served();
             let sent = !scored.result.not_sent;
             let record = started.filter(|_| !sent).and_then(|it| it.record);
+            let last = !model.is_any_out();
+            let tried = model.outage.came_home(trial, &scored.result, last);
             let next = model.queue.came_in(*scored);
             let finished = model.finished_since(model.queue.scores().len() - 1);
-            let next = match model.outage.came_home(trial, served) {
-                Tried::Nothing => next,
+            let next = match tried {
+                Tried::Nothing | Tried::NobodyIsAnswered => next,
                 Tried::Another => waiting::try_one(actor),
                 Tried::AllGoOn => model.queue.go_on(),
             };
             let goes_on = lets_go(actor, next, finished);
+            let given_up = (tried == Tried::NobodyIsAnswered).then(|| waiting::give_up(actor, 0));
             return Reply::pending(async move {
                 waiting::no_record(record).await;
                 goes_on.await;
+                if let Some(given_up) = given_up {
+                    given_up.await;
+                }
             });
         }
         Home::NotSent { after, scored } => {

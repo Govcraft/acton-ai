@@ -163,6 +163,13 @@ impl Plan {
         })
     }
 
+    /// Whether the provider answered an evaluation that counts its failures
+    /// together with this one, such as that of an earlier model.
+    pub(super) fn is_known_to_answer(&self) -> bool {
+        let outages = self.job.engine().inner.outages.as_ref();
+        outages.is_some_and(|it| it.has_answered(&self.job.facts().provider))
+    }
+
     /// The cases' IDs, in the dataset's order.
     pub(super) fn ids(&self) -> Vec<String> {
         self.cases.iter().map(|case| case.id.clone()).collect()
