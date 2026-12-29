@@ -44,7 +44,7 @@ use crate::checkpoint::{
     plan_from_record, CheckpointRecord, CheckpointSink, ResumePlan, TurnFingerprint, TurnInputs,
 };
 use crate::conversation::TurnEnded;
-use crate::error::ActonAIError;
+use crate::error::{ActonAIError, Advice};
 use crate::extract::{ensure_name_is_available, AnswerSpec, StructuredSpec};
 use crate::facade::ActonAI;
 use crate::llm::{ExtraBody, SamplingParams};
@@ -2940,7 +2940,7 @@ fn outcome_for(error: &ActonAIError) -> &'static str {
         Kind::NoProgress { .. } => "no_progress",
         Kind::EmptyAnswer { .. } => "empty_answer",
         Kind::ToolCallCutOff { .. } => "tool_call_cut_off",
-        Kind::Configuration { .. } => "configuration",
+        Kind::Configuration { .. } | Kind::PricesMissing { .. } => "configuration",
         Kind::LaunchFailed { .. } => "launch_failed",
         Kind::PromptFailed { .. } => "prompt_failed",
         Kind::StreamError { .. } => "stream_error",
@@ -3170,19 +3170,33 @@ fn refusal(decision: BudgetDecision) -> Result<(), ActonAIError> {
                 request_tokens,
             },
         )),
-        BudgetDecision::Unpriced { providers } => Err(ActonAIError::configuration(
+        // The launch refuses this for every provider it knows, so these are
+        // ones the configuration says nothing about.
+        BudgetDecision::Unpriced { providers } => Err(ActonAIError::configuration_with(
             "budget",
             format!(
                 "a budget is set but provider(s) {} reported usage with no configured pricing, \
-                 so the cap cannot be trusted; add [providers.<name>.pricing] for them, cap \
-                 them in tokens under [budget.provider_tokens], or accept the blind spot with Budget::allow_unpriced() / `allow_unpriced = true` \
-                 under [budget]",
+                 so the cap cannot be trusted",
                 providers
                     .iter()
                     .map(|name| format!("`{name}`"))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
+            Advice {
+                in_file: Some(
+                    "Add a table [providers.NAME.pricing] for each, cap them in tokens under \
+                     [budget.provider_tokens], or set `allow_unpriced = true` under [budget] to \
+                     go on without counting them"
+                        .to_string(),
+                ),
+                in_code: Some(
+                    "Give each a price with ActonAIBuilder::pricing(name, ..), cap it with \
+                     Budget::provider_tokens(name, tokens), or go on without counting it with \
+                     Budget::allow_unpriced()"
+                        .to_string(),
+                ),
+            },
         )),
         BudgetDecision::LedgerUnavailable { ledger, reason } => Err(ActonAIError::configuration(
             "budget.ledger",

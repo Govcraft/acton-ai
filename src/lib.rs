@@ -193,7 +193,9 @@ pub mod prelude {
         ConversationBuilder, RoundStarted, StreamToken, ToolEnded, ToolStarted, TurnEnded,
         TurnOptions, TurnSettled, DEFAULT_SYSTEM_PROMPT,
     };
-    pub use crate::error::{ActonAIError, ActonAIErrorKind, ProviderAttempt, ProviderFault};
+    pub use crate::error::{
+        ActonAIError, ActonAIErrorKind, Advice, ProviderAttempt, ProviderFault,
+    };
     pub use crate::extract::STRUCTURED_OUTPUT_TOOL;
     pub use crate::facade::{
         ActonAI, ActonAIBuilder, AddModel, FinalUsage, LimitsChanged, ListProviderModels,

@@ -92,6 +92,27 @@ The other steps are `SetUpProvider`, `AddCredit`, `WaitForPlan`, `SayItDifferent
 
 `was_refused()` is the opposite: the provider works and refused the turn, because of its model name, key, settings or length. The same turn would be refused again until that is changed.
 
+### Advice in words
+
+An error's text says what went wrong and, where a setting in the configuration file helps, which one. It leaves out what only a programmer can do. Three methods give the parts:
+
+```rust
+use acton_ai::prelude::*;
+
+let advice = error.advice();
+println!("{}", error.problem());      // what is wrong, and nothing else
+if let Some(advice) = advice.in_file { // keys to write in the configuration file
+    println!("{advice}");
+}
+if let Some(advice) = advice.in_code { // functions to call in your program
+    tracing::debug!("{advice}");
+}
+```
+
+A runtime with a cap in dollars does not start while a model has no price. The error is `ActonAIErrorKind::PricesMissing`. It lists the models that need one in `unpriced`, and those on a ChatGPT plan, which can only be capped in tokens, in `on_plan`. `WithoutPrice::price_setting()` is the setting to open.
+
+To show a setting's key as a person writes it, use `acton_ai::config::written_key`. It puts a name in quotes where TOML needs them: `budget.providers."router/large"`.
+
 ### Convenience predicates
 
 ```rust

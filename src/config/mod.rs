@@ -123,6 +123,7 @@ pub(crate) mod redact;
 pub(crate) mod scrub;
 pub mod tool;
 mod types;
+mod written;
 
 // Re-export file loading functions
 pub use file::{from_path, from_str, load, search_paths, xdg_config_dir};
@@ -141,6 +142,7 @@ pub use keeper::{
 };
 
 pub use models::{model_name, ModelFileConfig};
+pub use written::written_key;
 
 // Re-export types
 pub use types::{

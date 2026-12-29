@@ -4,7 +4,7 @@
 //! at XDG-compliant locations.
 
 use crate::config::types::ActonAIConfig;
-use crate::error::{ActonAIError, ActonAIErrorKind};
+use crate::error::ActonAIError;
 use std::path::{Path, PathBuf};
 
 /// Default configuration file name for project-local config.
@@ -80,17 +80,17 @@ pub fn load() -> Result<ActonAIConfig, ActonAIError> {
 /// ```
 pub fn from_path(path: &Path) -> Result<ActonAIConfig, ActonAIError> {
     let contents = std::fs::read_to_string(path).map_err(|e| {
-        ActonAIError::new(ActonAIErrorKind::Configuration {
-            field: "config_file".to_string(),
-            reason: format!("failed to read '{}': {}", path.display(), e),
-        })
+        ActonAIError::configuration(
+            "config_file",
+            format!("failed to read '{}': {}", path.display(), e),
+        )
     })?;
 
     from_str(&contents).map_err(|e| {
-        ActonAIError::new(ActonAIErrorKind::Configuration {
-            field: "config_file".to_string(),
-            reason: format!("failed to parse '{}': {}", path.display(), e),
-        })
+        ActonAIError::configuration(
+            "config_file",
+            format!("failed to parse '{}': {}", path.display(), e),
+        )
     })
 }
 
@@ -129,10 +129,7 @@ pub fn from_str(toml_str: &str) -> Result<ActonAIConfig, ActonAIError> {
         } else {
             invalid_toml(toml_str, e.inner())
         };
-        ActonAIError::new(ActonAIErrorKind::Configuration {
-            field: "config".to_string(),
-            reason,
-        })
+        ActonAIError::configuration("config", reason)
     })?;
     config.check_models()?;
     Ok(config)

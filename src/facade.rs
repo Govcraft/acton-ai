@@ -72,12 +72,13 @@
 //! ```
 
 use crate::accounting::{
-    Budget, BudgetConfig, BudgetEvent, GetUsage, PricingTable, UsageSnapshot, CHATGPT_SIGN_IN,
+    Budget, BudgetConfig, BudgetEvent, GetUsage, PricingTable, UsageSnapshot, WithoutPrice,
+    CHATGPT_SIGN_IN,
 };
 use crate::actor_host::ActorHost;
 use crate::config::{self, ActonAIConfig, SandboxFileConfig};
 use crate::conversation::ConversationBuilder;
-use crate::error::{ActonAIError, ActonAIErrorKind};
+use crate::error::{ActonAIError, ActonAIErrorKind, Advice};
 use crate::launch::Announcer;
 use crate::llm::outages::{Outages, ShareOutages};
 use crate::llm::RequestPacer;
@@ -1290,10 +1291,13 @@ impl ActonAI {
     /// ```
     pub async fn audit_head(&self) -> Result<crate::audit::ChainHead, ActonAIError> {
         let Some(audit) = self.inner.audit.as_ref() else {
-            return Err(ActonAIError::configuration(
+            return Err(ActonAIError::configuration_with(
                 "audit",
-                "no audit trail is configured, so nothing was recorded; enable it with \
-                 ActonAIBuilder::audit(..) or an `[audit]` section in your config file",
+                "no audit trail is configured, so nothing was recorded",
+                Advice {
+                    in_file: Some("Add an `[audit]` section to the configuration file".to_string()),
+                    in_code: Some("Turn it on with ActonAIBuilder::audit(..)".to_string()),
+                },
             ));
         };
 
@@ -1600,10 +1604,15 @@ impl ActonAI {
     /// The checkpoint runtime, or the error telling the caller how to get one.
     fn checkpoint_runtime(&self) -> Result<&CheckpointRuntime, ActonAIError> {
         self.inner.checkpoint.as_ref().ok_or_else(|| {
-            ActonAIError::configuration(
+            ActonAIError::configuration_with(
                 "checkpoint",
-                "checkpointing is not configured; add a `[checkpoint]` section to your config \
-                 file or call ActonAIBuilder::checkpoint(..)",
+                "checkpointing is not configured",
+                Advice {
+                    in_file: Some(
+                        "Add a `[checkpoint]` section to the configuration file".to_string(),
+                    ),
+                    in_code: Some("Turn it on with ActonAIBuilder::checkpoint(..)".to_string()),
+                },
             )
         })
     }
@@ -1638,11 +1647,18 @@ impl ActonAI {
     /// ```
     pub async fn usage(&self) -> Result<UsageSnapshot, ActonAIError> {
         let Some(accountant) = self.inner.accountant.as_ref() else {
-            return Err(ActonAIError::configuration(
+            return Err(ActonAIError::configuration_with(
                 "usage_tracking",
-                "usage tracking is disabled, so no usage was recorded; enable it with \
-                 ActonAIBuilder::usage_tracking(true) or `usage_tracking = true` under \
-                 [defaults] in your config file",
+                "usage tracking is disabled, so no usage was recorded",
+                Advice {
+                    in_file: Some(
+                        "Set `usage_tracking = true` under [defaults] in the configuration file"
+                            .to_string(),
+                    ),
+                    in_code: Some(
+                        "Turn it on with ActonAIBuilder::usage_tracking(true)".to_string(),
+                    ),
+                },
             ));
         };
 
@@ -5232,10 +5248,20 @@ impl ActonAIBuilder {
     ) -> Result<ActonAI, ActonAIError> {
         // Validate we have at least one provider
         if self.providers.is_empty() {
-            return Err(ActonAIError::new(ActonAIErrorKind::Configuration {
-                field: crate::remedy::NO_PROVIDER.to_string(),
-                reason: "no LLM provider configured; use ollama(), anthropic(), openai(), provider(), provider_named(), or from_config()".to_string(),
-            }));
+            return Err(ActonAIError::configuration_with(
+                crate::remedy::NO_PROVIDER,
+                "no LLM provider configured",
+                Advice {
+                    in_file: Some(
+                        "Add a [providers.NAME] section to the configuration file".to_string(),
+                    ),
+                    in_code: Some(
+                        "Use ollama(), anthropic(), openai(), provider(), provider_named(), or \
+ from_config()"
+                            .to_string(),
+                    ),
+                },
+            ));
         }
 
         // Requests to Anthropic write to its cache, and a write costs more
@@ -5335,11 +5361,20 @@ impl ActonAIBuilder {
         // A shared budget was checked when its own runtime launched.
         if let (Some(budget), None) = (&budget, &shared_spend) {
             if !self.usage_tracking.unwrap_or(true) {
-                return Err(ActonAIError::configuration(
+                return Err(ActonAIError::configuration_with(
                     "budget",
-                    "a budget needs the cost accountant, but usage tracking is off; drop \
-                     usage_tracking(false) / `usage_tracking = false` under [defaults], or drop \
-                     the budget",
+                    "a budget needs the cost accountant, but usage tracking is off",
+                    Advice {
+                        in_file: Some(
+                            "Take out `usage_tracking = false` under [defaults], or the [budget] \
+ section"
+                                .to_string(),
+                        ),
+                        in_code: Some(
+                            "Leave out ActonAIBuilder::usage_tracking(false), or the budget"
+                                .to_string(),
+                        ),
+                    },
                 ));
             }
             validate_budget_coverage(budget, &self.providers, &self.pricing)?;
@@ -5651,16 +5686,16 @@ impl ActonAIBuilder {
             None => None,
             Some(root) => {
                 let resolved = root.canonicalize().map_err(|err| {
-                    ActonAIError::new(ActonAIErrorKind::Configuration {
-                        field: "workspace".to_string(),
-                        reason: format!("cannot use '{}' as the workspace: {err}", root.display()),
-                    })
+                    ActonAIError::configuration(
+                        "workspace",
+                        format!("cannot use '{}' as the workspace: {err}", root.display()),
+                    )
                 })?;
                 if !resolved.is_dir() {
-                    return Err(ActonAIError::new(ActonAIErrorKind::Configuration {
-                        field: "workspace".to_string(),
-                        reason: format!("workspace '{}' is not a directory", resolved.display()),
-                    }));
+                    return Err(ActonAIError::configuration(
+                        "workspace",
+                        format!("workspace '{}' is not a directory", resolved.display()),
+                    ));
                 }
                 Some(resolved)
             }
@@ -5718,16 +5753,16 @@ impl ActonAIBuilder {
             SandboxMode::None => None,
             SandboxMode::Process(cfg) => {
                 let factory = ProcessSandboxFactory::new(*cfg).map_err(|err| {
-                    ActonAIError::new(ActonAIErrorKind::Configuration {
-                        field: "sandbox".to_string(),
-                        reason: format!("failed to initialize process sandbox: {err}"),
-                    })
+                    ActonAIError::configuration(
+                        "sandbox",
+                        format!("failed to initialize process sandbox: {err}"),
+                    )
                 })?;
                 if factory.lacks_child_guard() {
-                    return Err(ActonAIError::new(ActonAIErrorKind::Configuration {
-                        field: "sandbox".to_string(),
-                        reason: crate::tools::sandbox::process::runner::GUARD_MISSING.to_string(),
-                    }));
+                    return Err(ActonAIError::configuration(
+                        "sandbox",
+                        crate::tools::sandbox::process::runner::GUARD_MISSING.to_string(),
+                    ));
                 }
                 tracing::info!(
                     exe = %factory.exe().display(),
@@ -5743,12 +5778,10 @@ impl ActonAIBuilder {
             BuiltinToolsConfig::All => Some(BuiltinTools::all()),
             BuiltinToolsConfig::Select(ref tools) => {
                 let tool_refs: Vec<&str> = tools.iter().map(String::as_str).collect();
-                Some(BuiltinTools::select(&tool_refs).map_err(|e| {
-                    ActonAIError::new(ActonAIErrorKind::Configuration {
-                        field: "builtins".to_string(),
-                        reason: e.to_string(),
-                    })
-                })?)
+                Some(
+                    BuiltinTools::select(&tool_refs)
+                        .map_err(|e| ActonAIError::configuration("builtins", e.to_string()))?,
+                )
             }
         };
 
@@ -5900,12 +5933,7 @@ impl ActonAIBuilder {
                 .is_some()
             {
                 let tool = crate::tools::builtins::WebSearchTool::from_config(web_search).map_err(
-                    |error| {
-                        ActonAIError::new(ActonAIErrorKind::Configuration {
-                            field: "web_search".to_string(),
-                            reason: error.to_string(),
-                        })
-                    },
+                    |error| ActonAIError::configuration("web_search", error.to_string()),
                 )?;
                 // Results are aged against the runtime's clock, like the
                 // date line in the prompt.
@@ -5952,12 +5980,7 @@ impl ActonAIBuilder {
             } else {
                 crate::skills::SkillRegistry::from_paths(&path_refs)
                     .await
-                    .map_err(|e| {
-                        ActonAIError::new(ActonAIErrorKind::Configuration {
-                            field: "skills".to_string(),
-                            reason: e.to_string(),
-                        })
-                    })?
+                    .map_err(|e| ActonAIError::configuration("skills", e.to_string()))?
             };
             tracing::info!(count = registry.len(), "skill registry loaded");
             Some(registry)
@@ -6715,9 +6738,9 @@ impl ActonAIBuilder {
             if self.providers.contains_key(name) {
                 return Ok(name.clone());
             }
-            return Err(ActonAIError::new(ActonAIErrorKind::Configuration {
-                field: "default_provider".to_string(),
-                reason: format!(
+            return Err(ActonAIError::configuration(
+                "default_provider",
+                format!(
                     "default provider '{}' not found; available providers: {}",
                     name,
                     self.providers
@@ -6726,7 +6749,7 @@ impl ActonAIBuilder {
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
-            }));
+            ));
         }
 
         // If only one provider, use it as default. Its further models are
@@ -6745,13 +6768,22 @@ impl ActonAIBuilder {
         }
 
         // Multiple providers but no default specified
-        Err(ActonAIError::new(ActonAIErrorKind::Configuration {
-            field: "default_provider".to_string(),
-            reason: format!(
-                "multiple providers configured but no default specified; use default_provider() to set one; available: {}",
-                self.providers.keys().cloned().collect::<Vec<_>>().join(", ")
+        let mut names: Vec<&str> = self.providers.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        Err(ActonAIError::configuration_with(
+            "default_provider",
+            format!(
+                "multiple providers configured but no default specified; available: {}",
+                names.join(", ")
             ),
-        }))
+            Advice {
+                in_file: Some(
+                    "Name one with `default_provider` at the top of the configuration file"
+                        .to_string(),
+                ),
+                in_code: Some("Name one with ActonAIBuilder::default_provider(name)".to_string()),
+            },
+        ))
     }
 
     /// Returns whether auto-builtins is currently enabled.
@@ -6977,63 +7009,34 @@ fn validate_budget_coverage(
         return Ok(());
     }
 
-    let mut unpriced: Vec<&str> = providers
-        .keys()
-        .map(String::as_str)
-        .filter(|name| pricing.get(name).is_none())
-        .filter(|name| !budget.is_token_capped(name))
-        .collect();
-    if unpriced.is_empty() {
+    let mut unpriced: Vec<WithoutPrice> = Vec::new();
+    // A plan has no price to configure, so it gets its own advice.
+    let mut on_plan: Vec<WithoutPrice> = Vec::new();
+    for (name, config) in providers {
+        if pricing.get(name).is_some() || budget.is_token_capped(name) {
+            continue;
+        }
+        let model = WithoutPrice {
+            provider: name.clone(),
+            service: budget.service_of(name).to_string(),
+            model: config.model.clone(),
+        };
+        if config.provider_type.is_chatgpt_plan() {
+            on_plan.push(model);
+        } else {
+            unpriced.push(model);
+        }
+    }
+    if unpriced.is_empty() && on_plan.is_empty() {
         return Ok(());
     }
-    unpriced.sort_unstable();
-
-    // A plan has no price to configure, so it gets its own advice.
-    let mut plans: Vec<&str> = unpriced
-        .iter()
-        .copied()
-        .filter(|name| {
-            providers
-                .get(*name)
-                .is_some_and(|config| config.provider_type.is_chatgpt_plan())
-        })
-        .collect();
-    plans.sort_unstable();
-    if !plans.is_empty() {
-        return Err(ActonAIError::configuration(
-            "budget",
-            format!(
-                "a dollar budget is set but provider(s) {} use a ChatGPT plan, which has no \
-                 price, so their usage would be invisible to the cap. Cap what they use \
-                 together in tokens, with a line under [budget]:\n\nchatgpt_tokens = \
-                 2000000\n\nor call Budget::chatgpt_tokens(tokens), or accept the blind spot \
-                 with Budget::allow_unpriced() / `allow_unpriced = true` under [budget]",
-                quoted(&plans),
-            ),
-        ));
+    for models in [&mut unpriced, &mut on_plan] {
+        models.sort_unstable_by(|one, other| one.provider.cmp(&other.provider));
     }
-
-    let tables = unpriced
-        .iter()
-        .map(|name| {
-            let table = crate::config::models::price_table(budget.service_of(name), name);
-            format!("{table}\ninput_per_mtok = ...\noutput_per_mtok = ...")
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
-
-    Err(ActonAIError::configuration(
-        "budget",
-        format!(
-            "a budget is set but provider(s) {} have no pricing, so their spending would be \
-             invisible to the cap. Add:\n\n{tables}\n\nor call \
-             ActonAIBuilder::pricing(name, ModelPricing::from_dollars_per_mtok(..)), or cap \
-             them in tokens under [budget.provider_tokens], or accept \
-             the blind spot with Budget::allow_unpriced() / `allow_unpriced = true` under \
-             [budget]",
-            quoted(&unpriced),
-        ),
-    ))
+    Err(ActonAIError::new(ActonAIErrorKind::PricesMissing {
+        unpriced,
+        on_plan,
+    }))
 }
 
 /// What the launch probe prints when the sandbox refused the listing.
@@ -7140,13 +7143,21 @@ fn validate_chatgpt_providers(
             continue;
         }
         if !signs_in {
-            return Err(ActonAIError::configuration(
+            return Err(ActonAIError::configuration_with(
                 format!("providers.{name}"),
                 format!(
-                    "provider '{name}' uses a ChatGPT plan, which needs a sign-in; name the app \
-                     and its credential folder with chatgpt(ChatGptApp::new(name, folder)), in a \
-                     build with TLS"
+                    "provider '{name}' uses a ChatGPT plan, which needs a sign-in that this \
+                     program does not offer"
                 ),
+                Advice {
+                    in_file: None,
+                    in_code: Some(
+                        "Name the app and its credential folder with \
+                         ActonAIBuilder::chatgpt(ChatGptApp::new(name, folder)), in a build with \
+                         TLS"
+                        .to_string(),
+                    ),
+                },
             ));
         }
         if let Some(model) = &config.fallback_model {
@@ -9199,6 +9210,74 @@ mod tests {
             message.contains("allow_unpriced"),
             "the error must name the opt-out: {message}"
         );
+    }
+
+    /// A front end lists the models and links to the settings, so what is
+    /// missing comes as data. The lines for the file can be pasted, and
+    /// what only a programmer can use is kept apart from them.
+    #[tokio::test]
+    async fn a_start_without_prices_says_which_models_lack_one() {
+        let config = crate::config::from_str(
+            "default_provider = \"a/b\"\n\
+             [providers.\"a/b\"]\ntype = \"ollama\"\nmodel = \"m\"\n\
+             [providers.\"a/b\".models.\"x \\\"1\\\"\"]\n\
+             [providers.priced]\ntype = \"ollama\"\nmodel = \"m\"\n\
+             [providers.priced.pricing]\ninput_per_mtok = 1.0\noutput_per_mtok = 2.0\n\
+             [providers.capped]\ntype = \"ollama\"\nmodel = \"m\"\n\
+             [providers.plan]\ntype = \"chatgpt\"\nmodel = \"gpt\"\n\
+             [budget]\ntotal_usd = 5.0\n[budget.provider_tokens]\ncapped = 1000\n",
+        )
+        .expect("a configuration");
+        let error = ActonAI::builder()
+            .apply_config(config)
+            .expect("apply_config")
+            .launch()
+            .await
+            .expect_err("two models have no price and one is on a plan");
+
+        assert!(error.is_configuration());
+        let ActonAIErrorKind::PricesMissing { unpriced, on_plan } = &error.kind else {
+            panic!("{error}");
+        };
+        let found: Vec<_> = unpriced
+            .iter()
+            .map(|it| (it.provider.as_str(), it.service.as_str(), it.model.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [("a/b", "a/b", "m"), ("a/b/x \"1\"", "a/b", "x \"1\"")]
+        );
+        assert_eq!(on_plan.len(), 1);
+        assert_eq!(on_plan[0].provider, "plan");
+        assert_eq!(
+            unpriced[1].price_setting(),
+            ["providers", "a/b", "models", "x \"1\"", "pricing"]
+        );
+
+        let advice = error.advice();
+        let in_file = advice.in_file.expect("advice for the file");
+        let in_code = advice.in_code.expect("advice for code");
+        let pasted: String = in_file
+            .lines()
+            .filter(|line| line.starts_with("[providers") || line.contains(" = "))
+            .filter(|line| !line.contains('`'))
+            .map(|line| format!("{}\n", line.replace("...", "1.0")))
+            .collect();
+        let pasted: toml::Table = pasted.parse().expect("lines to paste");
+        for model in unpriced {
+            let priced = model
+                .price_setting()
+                .iter()
+                .try_fold(&pasted, |table, step| table.get(step)?.as_table());
+            assert!(priced.is_some_and(|it| it.len() >= 2), "{pasted}");
+        }
+        assert!(in_file.contains("chatgpt_tokens"), "{in_file}");
+        assert!(in_code.contains("ActonAIBuilder::pricing"), "{in_code}");
+        assert!(in_code.contains("Budget::chatgpt_tokens"), "{in_code}");
+
+        let said = error.to_string();
+        assert_eq!(said, format!("{}. {in_file}", error.problem()));
+        assert!(!said.contains("::"), "{said}");
     }
 
     #[tokio::test]

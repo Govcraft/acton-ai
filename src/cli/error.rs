@@ -422,7 +422,7 @@ fn said_beside(remedies: &[Remedy], program: &str) -> Option<String> {
                 said.push_str(&format!(
                     ". `{name}` under [{}] in acton-ai.toml sets the limit, and 0 turns the \
                      check off",
-                    table.join(".")
+                    crate::config::written_key(table)
                 ));
             }
             Some(said)

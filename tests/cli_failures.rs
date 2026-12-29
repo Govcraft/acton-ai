@@ -555,3 +555,29 @@ async fn a_command_to_run_next_names_the_binary_as_it_was_started() {
     assert!(stdout.contains("Next: acton-ai-dev chat"), "{stdout}");
     assert!(!stdout.contains("acton-ai chat"), "{stdout}");
 }
+
+/// Whoever runs the command can write to its file and can't call the
+/// library, so that is all it advises. The table it names can be pasted.
+#[tokio::test]
+async fn a_cap_without_a_price_is_told_in_the_words_of_the_file() {
+    let server = MockServer::start(Vec::new()).await;
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let config = format!(
+        "[providers.\"local/big\"]\ntype = \"openai-compatible\"\nmodel = \"scripted\"\n\
+         base_url = \"{}\"\napi_key = \"sk-test\"\n[budget]\ntotal_usd = 5.0\n",
+        server.base_url()
+    );
+    std::fs::write(dir.path().join("acton-ai.toml"), config).expect("config is written");
+
+    let output = acton(dir.path(), &["chat", "-m", "Hi", "--json"]).await;
+
+    let error = error_on_stdout(&output);
+    assert_eq!(error["kind"], "configuration", "{error}");
+    let said = error["message"].as_str().expect("a message");
+    assert!(said.contains("[providers.\"local/big\".pricing]"), "{said}");
+    assert!(said.contains("allow_unpriced = true"), "{said}");
+    let shown = String::from_utf8_lossy(&output.stderr);
+    for words in [said, &*shown] {
+        assert!(!words.contains("::"), "{words}");
+    }
+}

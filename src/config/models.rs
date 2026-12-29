@@ -25,6 +25,7 @@
 //! from cutting its name at the slash: an entry may be called `a/b`.
 
 use super::types::{finite_sample, ActonAIConfig, NamedProviderConfig, PricingFileConfig};
+use super::written::written_key;
 use crate::error::ActonAIError;
 use crate::llm::{ExtraBody, ReasoningEffort, SamplingParams};
 use crate::providers::{sort_for_a_picker, ProviderInfo};
@@ -171,13 +172,20 @@ impl Place {
 /// writes it. `entry` is the entry it belongs to, its own name for one that
 /// is no further model.
 pub(crate) fn price_table(entry: &str, name: &str) -> String {
+    format!("[{}]", written_key(&price_key(entry, name)))
+}
+
+/// The key of the price of the provider `name`, which belongs to `entry`.
+pub(crate) fn price_key(entry: &str, name: &str) -> Vec<String> {
     let model = name
         .strip_prefix(entry)
         .and_then(|rest| rest.strip_prefix(SEPARATOR));
-    match model {
-        Some(model) => format!("[providers.{entry}.models.\"{model}\".pricing]"),
-        None => format!("[providers.{name}.pricing]"),
-    }
+    let (entry, model) = match model {
+        Some(model) => (entry, Some(model.to_string())),
+        None => (name, None),
+    };
+    let entry = entry.to_string();
+    Place { entry, model }.key("pricing")
 }
 
 /// The provider a key of the configuration is about, by the name it has in
@@ -440,10 +448,15 @@ impl ActonAIConfig {
         let mut taken: BTreeMap<String, String> = self
             .providers
             .keys()
-            .map(|name| (name.clone(), format!("[providers.{name:?}]")))
+            .map(|name| {
+                (
+                    name.clone(),
+                    format!("[{}]", written_key(&["providers", name])),
+                )
+            })
             .collect();
         for (entry, model, ..) in self.further_models() {
-            let written = format!("[providers.{entry:?}.models.{model:?}]");
+            let written = format!("[{}]", written_key(&["providers", entry, "models", model]));
             let refused = |reason: String| Err(ActonAIError::configuration("providers", reason));
             if model.trim().is_empty() {
                 return refused(format!("{written} names no model"));
@@ -638,10 +651,7 @@ model = "gemma"
         let text = format!("{}[providers.a.models.b]\n{}", entry("a"), entry("a/b"));
         let refused = from_str(&text).expect_err("a clash").to_string();
         assert!(refused.contains("[providers.\"a/b\"]"), "{refused}");
-        assert!(
-            refused.contains("[providers.\"a\".models.\"b\"]"),
-            "{refused}"
-        );
+        assert!(refused.contains("[providers.a.models.b]"), "{refused}");
 
         let text = format!("{}[providers.a.models.\" \"]\n", entry("a"));
         assert!(from_str(&text)
@@ -681,10 +691,14 @@ model = "gemma"
     #[test]
     fn a_price_is_asked_for_in_the_table_it_belongs_in() {
         assert_eq!(price_table("a", "a"), "[providers.a.pricing]");
-        assert_eq!(price_table("a/b", "a/b"), "[providers.a/b.pricing]");
+        assert_eq!(price_table("a/b", "a/b"), "[providers.\"a/b\".pricing]");
         assert_eq!(
             price_table("a", "a/x.1"),
             "[providers.a.models.\"x.1\".pricing]"
+        );
+        assert_eq!(
+            price_table("my key", r#"my key/a "b""#),
+            r#"[providers."my key".models.'a "b"'.pricing]"#
         );
     }
 }
