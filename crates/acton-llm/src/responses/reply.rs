@@ -295,8 +295,6 @@ impl Reply {
             return None;
         }
         self.over = true;
-        Some(Err(LLMError::stream_error(
-            "the stream ended before the reply was complete",
-        )))
+        Some(Err(LLMError::ended_early()))
     }
 }

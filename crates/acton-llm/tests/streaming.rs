@@ -1,26 +1,39 @@
 #![cfg(feature = "transport")]
 
 use acton_llm::{
-    build_client, ClientRequest, LLMError, LLMStreamEvent, Message, ProviderConfig, StopReason,
+    build_client, ClientRequest, LLMError, LLMErrorKind, LLMStreamEvent, Message, ProviderConfig,
+    StopReason,
 };
 use axum::{routing::post, Router};
-use futures::TryStreamExt;
+use futures::StreamExt;
 use serde_json::json;
 use tokio::net::TcpListener;
 
 /// What the client makes of `body` when an OpenAI-compatible server streams it.
 async fn events_from(body: String) -> Result<Vec<LLMStreamEvent>, LLMError> {
+    all_from(body, false).await.into_iter().collect()
+}
+
+/// Every event of `body`, those after an error included, from an
+/// OpenAI-compatible server or from Anthropic.
+async fn all_from(body: String, is_claude: bool) -> Vec<Result<LLMStreamEvent, LLMError>> {
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/v1", socket.local_addr().unwrap());
-    let router = Router::new().route("/v1/chat/completions", post(|| async move { body }));
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    let answers = post(|| async move { body });
+    let router = Router::new()
+        .route("/v1/chat/completions", answers.clone())
+        .route("/v1/messages", answers);
     let server = tokio::spawn(async move { axum::serve(socket, router).await });
 
-    let client = build_client(&ProviderConfig::openai_compatible(url, "local"))?;
-    let events = client
-        .send_streaming_request(ClientRequest::new(&[Message::user("echo")]))
-        .await?
-        .try_collect()
-        .await;
+    let config = if is_claude {
+        ProviderConfig::anthropic("key").with_base_url(url)
+    } else {
+        ProviderConfig::openai_compatible(format!("{url}/v1"), "local")
+    };
+    let client = build_client(&config).expect("a client");
+    let messages = [Message::user("echo")];
+    let events = client.send_streaming_request(ClientRequest::new(&messages));
+    let events = events.await.expect("the server answers").collect().await;
     server.abort();
     events
 }
@@ -78,5 +91,82 @@ async fn tool_calls_arrive_in_the_order_the_model_made_them() -> Result<(), LLME
         .collect();
     let expected: Vec<_> = (0..12).map(|index| format!("call-{index}")).collect();
     assert_eq!(ids, expected);
+    Ok(())
+}
+
+fn openai(chunks: &[serde_json::Value], end: &str) -> String {
+    let chunks = chunks.iter().map(|chunk| format!("data: {chunk}\n\n"));
+    chunks.collect::<String>() + end
+}
+
+/// The connection can close without an error in the middle of a reply. What
+/// arrived is not the whole of it, also when nothing did.
+#[tokio::test]
+async fn a_stream_that_stops_before_the_reply_ends_is_an_error() {
+    let text = json!({"id":"one","choices":[{"index":0,"delta":{"content":"The salt"}}]});
+    let call = json!({"id":"one","choices":[{"index":0,"delta":{"tool_calls":[{
+        "index":0,"id":"call-1","function":{"name":"echo","arguments":"{}"}
+    }]}}]});
+    let begun = json!({"type":"message_start","message":{"id":"one","type":"message",
+        "role":"assistant","content":[],"model":"m","stop_reason":null,
+        "usage":{"input_tokens":8,"output_tokens":1}}});
+    let block = json!({"type":"content_block_start","index":0,
+        "content_block":{"type":"text","text":""}});
+    let delta = json!({"type":"content_block_delta","index":0,
+        "delta":{"type":"text_delta","text":"The salt"}});
+    for (body, is_claude) in [
+        (openai(&[text], ""), false),
+        (openai(&[call], ""), false),
+        (String::new(), false),
+        (openai(&[begun.clone(), block, delta], ""), true),
+        (openai(&[begun], ""), true),
+        (String::new(), true),
+    ] {
+        let mut events = all_from(body.clone(), is_claude).await;
+        let last = events.pop().expect("an end").expect_err(&body);
+        assert!(
+            matches!(last.kind, LLMErrorKind::StreamError { .. }),
+            "{last}"
+        );
+        assert!(last.is_transient(), "{last}");
+        // No call that may have been cut off is there to be run, and nothing
+        // says twice that it failed.
+        let is_fine = |event: &Result<_, _>| {
+            matches!(
+                event,
+                Ok(LLMStreamEvent::Start { .. } | LLMStreamEvent::Token { .. })
+            )
+        };
+        assert!(events.iter().all(is_fine), "{events:?}");
+    }
+}
+
+/// `[DONE]` alone says that the reply is whole.
+#[tokio::test]
+async fn a_reply_that_names_no_reason_is_whole_when_the_server_says_done() -> Result<(), LLMError> {
+    let text = json!({"id":"one","choices":[{"index":0,"delta":{"content":"Salt."}}]});
+    let events = events_from(openai(&[text], "data: [DONE]\n\n")).await?;
+    assert!(
+        matches!(
+            events.last(),
+            Some(LLMStreamEvent::End {
+                stop_reason: StopReason::EndTurn,
+                ..
+            })
+        ),
+        "{events:?}"
+    );
+
+    let call = json!({"id":"one","choices":[{"index":0,"delta":{"tool_calls":[{
+        "index":0,"id":"call-1","function":{"name":"echo","arguments":"{\"value\":42}"}
+    }]}}]});
+    let events = events_from(openai(&[call], "data: [DONE]\n\n")).await?;
+    let [.., LLMStreamEvent::ToolCall { tool_call }, LLMStreamEvent::End { stop_reason, .. }] =
+        events.as_slice()
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(tool_call.arguments, json!({"value": 42}));
+    assert_eq!(*stop_reason, StopReason::ToolUse);
     Ok(())
 }

@@ -1271,10 +1271,21 @@ fn convert_anthropic_stream(
     asked: thinking::Asked,
 ) -> impl futures::Stream<Item = Result<LLMStreamEvent, LLMError>> + Send {
     stream
+        .map(Some)
+        // The source's end, for a reply that never said how it ended.
+        .chain(futures::stream::iter([None]))
         .scan(StreamState::default(), move |state, result| {
             // Never yields `None`: the stream ends when the source does, not
             // when an event happens to carry nothing worth emitting.
-            let event = convert_one_event(state, result);
+            let event = match result {
+                Some(result) => convert_one_event(state, result),
+                None if state.over => None,
+                None => Some(Err(LLMError::ended_early())),
+            };
+            state.over |= matches!(
+                event,
+                Some(Err(_) | Ok(LLMStreamEvent::End { .. } | LLMStreamEvent::Error { .. }))
+            );
             let thought = match &event {
                 // Nothing of a discarded reply is kept.
                 Some(Ok(LLMStreamEvent::End {
@@ -1350,6 +1361,8 @@ struct StreamState {
     /// Tool blocks open right now, keyed by their content-block index.
     /// Anthropic may interleave blocks, so this cannot be a single slot.
     tools: std::collections::HashMap<usize, ToolBlock>,
+    /// Whether the end of the reply was passed on, or an error.
+    over: bool,
     /// The parts of this reply, to send its thinking back in their midst.
     reply: thinking::Collected,
 }
