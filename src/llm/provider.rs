@@ -4,6 +4,7 @@
 //! rate limiting, retry logic, and streaming support.
 
 use crate::clock::WaitClock;
+use crate::error::NotSent;
 use crate::facade::listing::{AskService, ServiceAnswered, Unanswered};
 use crate::llm::describe::{
     AskThinking, DescribeModel, HoldWindow, ModelDescription, TakeSampling, ThinkingLearned,
@@ -664,8 +665,10 @@ fn refuse(
     // An open circuit or a full queue: the caller is told which.
     let told = failure_reason(error, &model);
     let remedy = remedy(error, &actor.model.service, &model);
-    let left_alone_for = match error.kind {
-        acton_llm::LLMErrorKind::CircuitOpen { remaining, .. } => Some(remaining),
+    let not_sent = match error.kind {
+        acton_llm::LLMErrorKind::CircuitOpen { remaining, .. } => {
+            Some(NotSent::LeftAlone(remaining))
+        }
         _ => None,
     };
     let rate_limit = error.retry_after().map(|retry_after| {
@@ -707,7 +710,7 @@ fn refuse(
                 transient_error: None,
                 failure_reason: told,
                 remedy,
-                left_alone_for,
+                not_sent,
                 sign_in_required: false,
                 user_after_tools_refused: false,
                 request_refused: None,
@@ -1165,7 +1168,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         let end = LLMStreamEnd {
             failure_reason: failure_reason(&limited, &model),
             remedy: remedy(&limited, &actor.model.service, &model),
-            left_alone_for: None,
+            not_sent: None,
             ..failed_round(request.correlation_id, model)
         };
         Reply::pending(async move {
@@ -2189,7 +2192,7 @@ fn failed_round(correlation_id: CorrelationId, model: String) -> LLMStreamEnd {
         transient_error: None,
         failure_reason: None,
         remedy: None,
-        left_alone_for: None,
+        not_sent: None,
         sign_in_required: false,
         user_after_tools_refused: false,
         request_refused: None,
@@ -2492,6 +2495,13 @@ fn failure_reason(error: &LLMError, model: &str) -> Option<String> {
 }
 
 impl DispatchContext {
+    /// Why the request never got to the provider, if there was no connection.
+    /// One that goes out again after a rate limit had got there.
+    fn not_sent(&self, error: &LLMError) -> Option<NotSent> {
+        let none = matches!(error.kind, acton_llm::LLMErrorKind::ConnectionFailed { .. });
+        (none && self.attempts == 0).then_some(NotSent::NoConnection)
+    }
+
     /// What the caller of the turn is told about this request's failure.
     fn failure_reason(&self, error: &LLMError) -> Option<String> {
         self.asks_for_reasoning_field
@@ -3069,7 +3079,7 @@ async fn process_streaming_request(
                     transient_error,
                     failure_reason: told,
                     remedy,
-                    left_alone_for: None,
+                    not_sent: None,
                     sign_in_required,
                     user_after_tools_refused,
                     request_refused,
@@ -3135,7 +3145,7 @@ async fn process_streaming_request(
                     .broadcast(LLMStreamEnd {
                         failure_reason: ctx.failure_reason(&e),
                         remedy: ctx.remedy(&e),
-                        left_alone_for: None,
+                        not_sent: ctx.not_sent(&e),
                         sign_in_required: needs_sign_in(&e),
                         user_after_tools_refused: wants_roles_in_turn(&e),
                         request_refused: request_refusal(&e),
@@ -3232,7 +3242,7 @@ async fn process_non_streaming_request(
                     transient_error: told.clone(),
                     failure_reason: told,
                     remedy: None,
-                    left_alone_for: None,
+                    not_sent: None,
                     sign_in_required: false,
                     user_after_tools_refused: false,
                     request_refused: None,
@@ -3269,7 +3279,7 @@ async fn process_non_streaming_request(
                     .broadcast(LLMStreamEnd {
                         failure_reason: ctx.failure_reason(&e),
                         remedy: ctx.remedy(&e),
-                        left_alone_for: None,
+                        not_sent: ctx.not_sent(&e),
                         sign_in_required: needs_sign_in(&e),
                         user_after_tools_refused: wants_roles_in_turn(&e),
                         request_refused: request_refusal(&e),

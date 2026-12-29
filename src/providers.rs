@@ -309,6 +309,8 @@ pub(crate) struct ProviderFacts {
     pub(crate) api: Option<acton_llm::OpenAiApi>,
     /// The settings its API has no field for.
     pub(crate) rules: acton_llm::SettingRules,
+    /// When it is left alone for its failures.
+    pub(crate) breaker: acton_llm::CircuitBreakerConfig,
     /// Which reasoning goes back to this provider.
     reasoning: ReasoningTaken,
 }
@@ -383,6 +385,7 @@ impl ProviderFacts {
             thinking: None,
             chatgpt_plan: config.provider_type.is_chatgpt_plan(),
             leaves_effort_out: false,
+            breaker: config.circuit_breaker,
             api: config.openai_api(),
             rules: config.setting_rules(),
             reasoning: match config.provider_type {

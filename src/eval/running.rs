@@ -22,7 +22,7 @@ use super::place::{Kept, Place};
 use super::results::{by_case, CaseResult, EvalResults, RanAs, Scored, TrialResult};
 use super::setup::{EvaluationError, EvaluationErrorKind};
 use super::trial::{lost, Home, Plan, RECORDS_DIR};
-use super::waiting::{self, Outage, PutBack, Tried, TryOne};
+use super::waiting::{self, OutAgain, Outage, PutBack, Tried, TryOne};
 use crate::again::bench::{schedule, Queue, Trial};
 use crate::error::ActonAIError;
 use crate::prompt::Unanswered;
@@ -142,8 +142,9 @@ pub struct TrialFinished {
 }
 
 /// A trial that had begun did not begin after all: the provider is left alone
-/// and refused its first request. It is made later, which another
-/// [`TrialStarted`] says. It has no record, because it sent nothing.
+/// and refused its first request, or no connection to it could be made. It is
+/// made later, which another [`TrialStarted`] says. It has no record, because
+/// it sent nothing.
 #[acton_message]
 #[non_exhaustive]
 pub struct TrialPutBack {
@@ -422,6 +423,10 @@ pub(super) fn configure(actor: &mut ManagedActor<Idle, Running>, plan: &Arc<Plan
         let one = waiting::wake(actor, ctx.message());
         lets_go(actor, one, Vec::new())
     });
+    actor.mutate_on::<OutAgain>(|actor, _| {
+        let next = waiting::out_again(actor);
+        lets_go(actor, next, Vec::new())
+    });
     actor.mutate_on::<StopEvaluation>(|actor, _| {
         actor.model.stop();
         // While it waits for a provider nothing may be out that would come
@@ -526,6 +531,11 @@ impl Running {
             .collect()
     }
 
+    /// Whether `trial` had gone out and is in line again.
+    pub(super) fn waits_again(&self, trial: Trial) -> bool {
+        self.back.contains_key(&(trial.case, trial.number))
+    }
+
     /// Who hears how it goes, and what stops it.
     pub(super) fn heard_by(&self) -> Option<(Listener, CancellationToken)> {
         let began = self.began.as_ref()?;
@@ -604,6 +614,15 @@ fn came_home(actor: &mut Actor, trial: Trial, home: Home) -> BoxFuture<'static, 
     let home = match home {
         Home::NotSent { .. } if stop.is_cancelled() => Home::Stopped,
         Home::NotSent { scored, .. } if !model.outage.may_wait(plan.waits) => Home::Scored(scored),
+        Home::NotConnected { .. } if stop.is_cancelled() => Home::Stopped,
+        Home::NotConnected { scored } => {
+            let (waits, limit) = (plan.waits, plan.made_again());
+            if model.outage.may_go_again(trial, waits, limit) {
+                Home::NotConnected { scored }
+            } else {
+                Home::Scored(Box::new(model.outage.not_made(*scored, waits, limit)))
+            }
+        }
         home => home,
     };
     if matches!(home, Home::Stopped | Home::Capped(_)) {
@@ -612,6 +631,8 @@ fn came_home(actor: &mut Actor, trial: Trial, home: Home) -> BoxFuture<'static, 
     let next = match home {
         Home::Scored(scored) => {
             let served = scored.result.was_served();
+            let sent = !scored.result.not_sent;
+            let record = started.filter(|_| !sent).and_then(|it| it.record);
             let next = model.queue.came_in(*scored);
             let finished = model.finished_since(model.queue.scores().len() - 1);
             let next = match model.outage.came_home(trial, served) {
@@ -619,13 +640,23 @@ fn came_home(actor: &mut Actor, trial: Trial, home: Home) -> BoxFuture<'static, 
                 Tried::Another => waiting::try_one(actor),
                 Tried::AllGoOn => model.queue.go_on(),
             };
-            return lets_go(actor, next, finished);
+            let goes_on = lets_go(actor, next, finished);
+            return Reply::pending(async move {
+                waiting::no_record(record).await;
+                goes_on.await;
+            });
         }
         Home::NotSent { after, scored } => {
             let Some(started) = started else {
                 return Reply::ready();
             };
             return waiting::put_back(actor, trial, PutBack { started, scored }, after);
+        }
+        Home::NotConnected { scored } => {
+            let Some(started) = started else {
+                return Reply::ready();
+            };
+            return waiting::go_again(actor, trial, PutBack { started, scored });
         }
         Home::Stopped => model.queue.went_away(),
         Home::Capped(cap) => {

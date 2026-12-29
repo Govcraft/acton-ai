@@ -82,7 +82,11 @@ for remedy in error.remedies() {
 
 The other steps are `SetUpProvider`, `AddCredit`, `WaitForPlan`, `SayItDifferently`, `UseStrongerModel`, `AllowMoreRepeats`, `Shorten` and `CheckProvider`. A step holds names out of your configuration and nothing the provider said. The list is empty when nothing settles what would help. It holds more than one step when a model kept repeating itself, with the likeliest first, and when every provider of a failover chain failed, in the order of the chain.
 
-`left_alone_for()` tells the one failure after which a turn can be made again as it was. The provider had failed several times in a row and refused the turn's first request, so nothing was sent, nothing was paid and no tool ran. It returns how long until the provider takes requests again, and `None` for every other failure.
+`left_alone_for()` and `had_no_connection()` tell the failures after which a turn can be made again as it was, because nothing was sent, nothing was paid and no tool ran.
+
+`left_alone_for()` is for a provider that had failed several times in a row, so that the turn's first request was refused. It returns how long until the provider takes requests again, and `None` for every other failure.
+
+`had_no_connection()` is `true` when no connection to the provider could be made for the turn's first request. It says nothing of how long that lasts, and a wrong address looks the same, so try only a few times.
 
 ### Convenience predicates
 

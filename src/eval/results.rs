@@ -39,7 +39,8 @@ pub struct TrialResult {
     /// The answer, as `run-job` would have printed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
-    /// The run's record, relative to the results file.
+    /// The run's record, relative to the results file. None for a trial that
+    /// was [not sent](Self::not_sent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<String>,
     /// How long the run took.
@@ -62,8 +63,10 @@ pub struct TrialResult {
     #[serde(default)]
     pub tool_calls: Vec<String>,
     /// Whether the model was never asked. The provider had failed several
-    /// times in a row and was left alone, so nothing was sent and nothing
-    /// paid: [`error`](Self::error) says so too. Such a trial is not judged.
+    /// times in a row and was left alone, or no connection to it could be
+    /// made and the trial was not made again. Nothing was sent then and
+    /// nothing paid: [`error`](Self::error) says which. Such a trial is not
+    /// judged, and it has no [`record`](Self::record).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub not_sent: bool,
     /// Whether a part of the case's earlier conversation was left out or
@@ -197,9 +200,10 @@ impl TrialResult {
     }
 
     /// The same for a trial that was never sent. It cost nothing, which is
-    /// known whatever the model's price.
+    /// known whatever the model's price, and it has no record.
     pub(super) fn never_sent(mut self) -> Self {
         self.not_sent = true;
+        self.record = None;
         self.cost_microusd = Some(0);
         self
     }

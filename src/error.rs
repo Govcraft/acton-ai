@@ -265,11 +265,11 @@ pub enum ActonAIErrorKind {
         /// What a person can do about it, where the failure tells. Read it
         /// with [`ActonAIError::remedies`], which covers every kind.
         remedy: Option<Remedy>,
-        /// How long the provider is still left alone, when that is why
-        /// nothing was sent. Read it with
-        /// [`ActonAIError::left_alone_for`], which covers a chain of
+        /// Why nothing was sent to it, when that is so. Read it with
+        /// [`ActonAIError::left_alone_for`] and
+        /// [`ActonAIError::had_no_connection`], which cover a chain of
         /// providers too.
-        left_alone_for: Option<Duration>,
+        not_sent: Option<NotSent>,
     },
     /// The provider needs a sign-in that is missing or has ended, such as a
     /// ChatGPT plan nobody is signed in to. The provider is not failing:
@@ -495,6 +495,20 @@ pub enum ActonAIErrorKind {
     },
 }
 
+/// Why a provider was sent nothing.
+///
+/// Whatever was asked of it has cost nothing there and can be asked again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum NotSent {
+    /// It had failed several times in a row and is
+    /// [left alone](crate::llm::CircuitBreakerConfig) for this long still.
+    LeftAlone(Duration),
+    /// No connection to it could be made.
+    NoConnection,
+}
+
 /// One provider's turn in a failover chain, and how it ended.
 ///
 /// Carried by [`ActonAIErrorKind::AllProvidersFailed`], which is only raised
@@ -508,9 +522,9 @@ pub struct ProviderAttempt {
     pub reason: String,
     /// What a person can do about it, where the failure tells.
     pub remedy: Option<Remedy>,
-    /// How long this provider is still left alone, when that is the one
-    /// reason and the turn had sent nothing to anyone before.
-    pub left_alone_for: Option<Duration>,
+    /// Why nothing was sent to this provider, when that is so and the turn
+    /// had sent nothing to anyone before.
+    pub not_sent: Option<NotSent>,
 }
 
 impl ProviderAttempt {
@@ -521,7 +535,7 @@ impl ProviderAttempt {
             provider: provider.into(),
             reason: reason.into(),
             remedy: None,
-            left_alone_for: None,
+            not_sent: None,
         }
     }
 }
@@ -630,7 +644,7 @@ impl ActonAIError {
         Self::new(ActonAIErrorKind::ProviderError {
             reason: reason.into(),
             remedy: None,
-            left_alone_for: None,
+            not_sent: None,
         })
     }
 
@@ -644,13 +658,39 @@ impl ActonAIError {
         self
     }
 
-    /// Says that the provider was left alone, so nothing was sent.
+    /// Says why nothing was sent, if nothing was.
     #[must_use]
-    pub(crate) fn with_left_alone_for(mut self, time: Option<Duration>) -> Self {
-        if let ActonAIErrorKind::ProviderError { left_alone_for, .. } = &mut self.kind {
-            *left_alone_for = time;
+    pub(crate) fn with_not_sent(mut self, why: Option<NotSent>) -> Self {
+        if let ActonAIErrorKind::ProviderError { not_sent, .. } = &mut self.kind {
+            *not_sent = why;
         }
         self
+    }
+
+    /// Whether the turn sent nothing because no connection to its provider
+    /// could be made.
+    ///
+    /// Like a provider that is [left alone](Self::left_alone_for), this cost
+    /// nothing and ran no tool, so the turn can be made again as if it had
+    /// never been. `false` for a turn that had sent a request before. In a
+    /// chain no provider was reached: there was no connection to one at
+    /// least, and the others were left alone.
+    ///
+    /// It can last: a wrong address looks the same as a server that starts
+    /// again. So make such a turn again only a few times.
+    #[must_use]
+    pub fn had_no_connection(&self) -> bool {
+        match &self.kind {
+            ActonAIErrorKind::ProviderError { not_sent, .. } => {
+                *not_sent == Some(NotSent::NoConnection)
+            }
+            ActonAIErrorKind::AllProvidersFailed { attempts } => {
+                let mut why = attempts.iter().map(|it| it.not_sent);
+                why.clone().all(|it| it.is_some())
+                    && why.any(|it| it == Some(NotSent::NoConnection))
+            }
+            _ => false,
+        }
     }
 
     /// How long until a provider takes requests again, when that is all that
@@ -665,11 +705,15 @@ impl ActonAIError {
     /// and this is the shortest time.
     #[must_use]
     pub fn left_alone_for(&self) -> Option<Duration> {
+        let left_alone = |why| match why {
+            Some(NotSent::LeftAlone(time)) => Some(time),
+            Some(NotSent::NoConnection) | None => None,
+        };
         match &self.kind {
-            ActonAIErrorKind::ProviderError { left_alone_for, .. } => *left_alone_for,
+            ActonAIErrorKind::ProviderError { not_sent, .. } => left_alone(*not_sent),
             ActonAIErrorKind::AllProvidersFailed { attempts } => {
                 let times: Option<Vec<Duration>> =
-                    attempts.iter().map(|it| it.left_alone_for).collect();
+                    attempts.iter().map(|it| left_alone(it.not_sent)).collect();
                 times?.into_iter().min()
             }
             _ => None,
