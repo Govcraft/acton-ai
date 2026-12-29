@@ -784,7 +784,7 @@ async fn a_further_model_without_a_price_fails_a_launch_under_a_dollar_cap() {
         .expect_err("the model's spending would not be seen")
         .to_string();
     assert!(
-        error.contains("[providers.claude.models.\"opus\".pricing]"),
+        error.contains("[providers.claude.models.opus.pricing]"),
         "{error}"
     );
 }
