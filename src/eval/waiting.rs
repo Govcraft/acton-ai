@@ -9,7 +9,9 @@
 //! provider has answered that one.
 //!
 //! A provider that never answered is not waited for: its address, or the name
-//! of the model, is as likely to be wrong.
+//! of the model, is as likely to be wrong. Where it works and refuses every
+//! trial for such a reason, it is never left alone, and the evaluation ends
+//! after as many refusals as it would take failures.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -60,8 +62,11 @@ pub(super) enum Tried {
     Another,
     /// The provider answers again.
     AllGoOn,
-    /// It was left alone before it answered anyone, and this was the last
-    /// trial that could still have been answered.
+    /// It refused so many in a row, and answered none, that no other is to go
+    /// out until those that are out were heard.
+    Listen,
+    /// It was left alone before it answered anyone, or refused too many, and
+    /// this was the last trial that could still have been answered.
     NobodyIsAnswered,
 }
 
@@ -72,8 +77,13 @@ pub(super) struct Outage {
     in_a_row: usize,
     /// The waits so far.
     number: u64,
-    /// Whether the provider answered a trial of this evaluation.
+    /// Whether the provider answered a trial of this evaluation, or of one
+    /// that counts its failures together with this one.
     answered: bool,
+    /// Whether it answered a trial of this evaluation itself.
+    served: bool,
+    /// How many trials it refused in a row, and why the first of them.
+    refusals: Option<(usize, Option<TrialError>)>,
     /// The first failure since the provider last answered.
     failed: Option<TrialError>,
     /// How often each trial that got no connection went back at once.
@@ -95,9 +105,10 @@ enum Stage {
     },
     /// This one is out to see whether the provider answers.
     Tries(Trial),
-    /// The provider is left alone and has answered nobody yet, but trials
-    /// are out that it may still answer. No other goes out until then.
-    Listens,
+    /// The provider is left alone, or refused many trials, and has answered
+    /// nobody yet. But trials are out that it may still answer, and no other
+    /// goes out until then.
+    Listens { refused: bool },
     /// It waited this often in a row, and makes no other trial.
     GaveUp(usize),
 }
@@ -188,34 +199,74 @@ impl Outage {
         match self.stage {
             Stage::Waits { .. } => false,
             Stage::Tries(one) => one == trial,
-            Stage::None | Stage::Listens | Stage::GaveUp(_) => true,
+            Stage::None | Stage::Listens { .. } | Stage::GaveUp(_) => true,
         }
     }
 
     /// Notes that `trial` is over with this `result`, and whether it was the
-    /// `last` one out.
-    pub(super) fn came_home(&mut self, trial: Trial, result: &TrialResult, last: bool) -> Tried {
+    /// `last` one out. When the provider refused it, `refused` is how many of
+    /// those in a row are enough.
+    pub(super) fn came_home(
+        &mut self,
+        trial: Trial,
+        result: &TrialResult,
+        refused: Option<usize>,
+        last: bool,
+    ) -> Tried {
         let served = result.was_served();
         if served {
             self.answered = true;
+            self.served = true;
             self.in_a_row = 0;
             self.failed = None;
         }
-        self.notes(result);
+        match refused.filter(|_| !served) {
+            Some(enough) => {
+                if let Some(tried) = self.refusal(result, enough, last) {
+                    return tried;
+                }
+            }
+            None => {
+                self.refusals = None;
+                self.notes(result);
+            }
+        }
         match self.stage {
-            Stage::Tries(_) | Stage::Listens if served => {
+            Stage::Tries(_) | Stage::Listens { .. } if served => {
                 self.stage = Stage::None;
                 Tried::AllGoOn
             }
             Stage::Tries(tried) if tried == trial => Tried::Another,
             // Another evaluation may know by now that it answers.
-            Stage::Listens if last && self.answered => {
+            Stage::Listens { refused: false } if last && self.answered => {
                 self.stage = Stage::None;
                 Tried::AllGoOn
             }
-            Stage::Listens if last => Tried::NobodyIsAnswered,
+            Stage::Listens { .. } if last => Tried::NobodyIsAnswered,
             _ => Tried::Nothing,
         }
+    }
+
+    /// Counts a trial that was refused, and says what follows when `enough`
+    /// were in a row and none was answered: those that are left would be
+    /// refused as well. An answer to another evaluation does not count here,
+    /// because the name or a setting of this one's model can be wrong.
+    fn refusal(&mut self, result: &TrialResult, enough: usize, last: bool) -> Option<Tried> {
+        let error = result.error.clone();
+        let (count, first) = self.refusals.get_or_insert((0, error));
+        *count += 1;
+        let gave_up = matches!(self.stage, Stage::GaveUp(_));
+        if self.served || gave_up || enough == 0 || *count < enough {
+            return None;
+        }
+        self.failed.clone_from(first);
+        self.is_over();
+        self.stage = Stage::Listens { refused: true };
+        Some(if last {
+            Tried::NobodyIsAnswered
+        } else {
+            Tried::Listen
+        })
     }
 
     /// The wait it is in.
@@ -261,7 +312,7 @@ pub(super) fn put_back(
     let begins = model.outage.begins_with(trial);
     let waits = if model.outage.answered { plan.waits } else { 0 };
     if waits == 0 && model.is_any_out() {
-        model.outage.stage = Stage::Listens;
+        model.outage.stage = Stage::Listens { refused: false };
         return told;
     }
     if begins && model.outage.in_a_row >= waits {
@@ -289,6 +340,7 @@ pub(super) fn go_again(actor: &mut Actor, trial: Trial, back: PutBack) -> BoxFut
     };
     let outage = &mut actor.model.outage;
     let tries = outage.tries(trial);
+    outage.refusals = None;
     outage.notes(&back.scored.result);
     let times = outage.not_connected.entry((trial.case, trial.number));
     *times.or_default() += usize::from(!tries);
@@ -308,7 +360,7 @@ pub(super) fn out_again(actor: &mut Actor) -> Vec<Trial> {
         Stage::Tries(one) if actor.model.waits_again(one) => try_one(actor),
         // A trial goes back this way only when the provider is known to
         // answer, so there is no more to listen for.
-        Stage::None | Stage::Listens => {
+        Stage::None | Stage::Listens { .. } => {
             actor.model.outage.stage = Stage::None;
             actor.model.queue.go_on()
         }

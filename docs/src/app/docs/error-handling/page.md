@@ -88,6 +88,8 @@ The other steps are `SetUpProvider`, `AddCredit`, `WaitForPlan`, `SayItDifferent
 
 `had_no_connection()` is `true` when no connection to the provider could be made for the turn's first request. It says nothing of how long that lasts, and a wrong address looks the same, so try only a few times.
 
+`was_refused()` is the opposite: the provider works and refused the turn, because of its model name, key, settings or length. The same turn would be refused again until that is changed.
+
 ### Convenience predicates
 
 ```rust

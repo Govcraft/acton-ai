@@ -3216,9 +3216,9 @@ pub(crate) struct RoundResult {
     /// What a person can do about it; see
     /// [`crate::messages::LLMStreamEnd::remedy`].
     pub(crate) remedy: Option<crate::remedy::Remedy>,
-    /// Why the request was not sent, when it was not; see
-    /// [`crate::messages::LLMStreamEnd::not_sent`].
-    pub(crate) not_sent: Option<crate::error::NotSent>,
+    /// What the failure was; see
+    /// [`crate::messages::LLMStreamEnd::fault`].
+    pub(crate) fault: Option<crate::error::ProviderFault>,
     /// Whether the round failed for want of a sign-in; see
     /// [`crate::messages::LLMStreamEnd::sign_in_required`].
     pub(crate) sign_in_required: bool,

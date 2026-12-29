@@ -4,7 +4,7 @@
 //! rate limiting, retry logic, and streaming support.
 
 use crate::clock::WaitClock;
-use crate::error::NotSent;
+use crate::error::ProviderFault;
 use crate::facade::listing::{AskService, ServiceAnswered, Unanswered};
 use crate::llm::describe::{
     AskThinking, DescribeModel, HoldWindow, ModelDescription, TakeSampling, ThinkingLearned,
@@ -260,9 +260,20 @@ impl InFlight {
 #[acton_message]
 struct RequestOutcome {
     dispatch: DispatchId,
-    /// Whether the request completed successfully, or `None` when how it
-    /// ended says nothing about the provider's health.
-    succeeded: Option<bool>,
+    ended: Ended,
+}
+
+/// How a request ended, for the provider's health.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    Served,
+    /// It failed in a way that a provider which is down would cause.
+    Failed,
+    /// It was refused, so nothing is known: a proxy in front of a dead server
+    /// can refuse a request too.
+    Refused,
+    /// Whoever asked went away.
+    Cancelled,
 }
 
 /// Pending request in the queue.
@@ -665,9 +676,9 @@ fn refuse(
     // An open circuit or a full queue: the caller is told which.
     let told = failure_reason(error, &model);
     let remedy = remedy(error, &actor.model.service, &model);
-    let not_sent = match error.kind {
+    let fault = match error.kind {
         acton_llm::LLMErrorKind::CircuitOpen { remaining, .. } => {
-            Some(NotSent::LeftAlone(remaining))
+            Some(ProviderFault::LeftAlone(remaining))
         }
         _ => None,
     };
@@ -710,7 +721,7 @@ fn refuse(
                 transient_error: None,
                 failure_reason: told,
                 remedy,
-                not_sent,
+                fault,
                 sign_in_required: false,
                 user_after_tools_refused: false,
                 request_refused: None,
@@ -1168,7 +1179,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
         let end = LLMStreamEnd {
             failure_reason: failure_reason(&limited, &model),
             remedy: remedy(&limited, &actor.model.service, &model),
-            not_sent: None,
+            fault: None,
             ..failed_round(request.correlation_id, model)
         };
         Reply::pending(async move {
@@ -1180,21 +1191,21 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
 
     // Handle request outcome reports from the processing helpers
     builder.mutate_on::<RequestOutcome>(|actor, envelope| {
-        let RequestOutcome {
-            dispatch,
-            succeeded,
-        } = *envelope.message();
+        let RequestOutcome { dispatch, ended } = *envelope.message();
         if let Some(request) = actor.model.in_flight.get_mut(&dispatch) {
             request.over = true;
         }
-        let Some(succeeded) = succeeded else {
-            return Reply::ready();
-        };
-        if succeeded {
-            actor.model.metrics.requests_success += 1;
-        } else {
-            actor.model.metrics.requests_failed += 1;
+        match ended {
+            Ended::Served => actor.model.metrics.requests_success += 1,
+            Ended::Failed | Ended::Refused => actor.model.metrics.requests_failed += 1,
+            Ended::Cancelled => {}
         }
+        // The count stays as it is, and a circuit that lets a request out to
+        // see how the provider is goes on letting them out.
+        if matches!(ended, Ended::Refused | Ended::Cancelled) {
+            return Reply::ready();
+        }
+        let succeeded = ended == Ended::Served;
 
         let config = actor
             .model
@@ -1886,14 +1897,20 @@ async fn report_failure(ctx: &DispatchContext, request: &LLMRequest, error: &LLM
         let correlation_id = request.correlation_id.clone();
         ctx.broker.broadcast(RequestHeld { correlation_id }).await;
     }
-    // A plan that has run out and a sign-in that has ended are answers the
-    // service gave correctly about one person's account. They are no
-    // evidence that the provider is failing, so its health hears nothing.
+    // An unknown model, a refused key and a conversation that is too long are
+    // answers the service gave correctly about one request or one account.
+    // They are no evidence that the provider is failing, and must not take it
+    // away from other conversations.
+    let ended = if error.is_the_providers_failure() {
+        Ended::Failed
+    } else {
+        Ended::Refused
+    };
     tell::while_running(
         &ctx.provider,
         RequestOutcome {
             dispatch: ctx.dispatch,
-            succeeded: (!error.is_account_state()).then_some(false),
+            ended,
         },
     )
     .await;
@@ -2192,7 +2209,7 @@ fn failed_round(correlation_id: CorrelationId, model: String) -> LLMStreamEnd {
         transient_error: None,
         failure_reason: None,
         remedy: None,
-        not_sent: None,
+        fault: None,
         sign_in_required: false,
         user_after_tools_refused: false,
         request_refused: None,
@@ -2236,7 +2253,7 @@ async fn end_broken_reply(
         &ctx.provider,
         RequestOutcome {
             dispatch: ctx.dispatch,
-            succeeded: Some(true),
+            ended: Ended::Served,
         },
     )
     .await;
@@ -2495,11 +2512,17 @@ fn failure_reason(error: &LLMError, model: &str) -> Option<String> {
 }
 
 impl DispatchContext {
-    /// Why the request never got to the provider, if there was no connection.
-    /// One that goes out again after a rate limit had got there.
-    fn not_sent(&self, error: &LLMError) -> Option<NotSent> {
-        let none = matches!(error.kind, acton_llm::LLMErrorKind::ConnectionFailed { .. });
-        (none && self.attempts == 0).then_some(NotSent::NoConnection)
+    /// What the failure was, where that decides what the caller does next. A
+    /// request that goes out again after a rate limit had got there before.
+    fn fault(&self, error: &LLMError) -> Option<ProviderFault> {
+        use acton_llm::LLMErrorKind as Kind;
+        match &error.kind {
+            Kind::ConnectionFailed { .. } if self.attempts == 0 => {
+                Some(ProviderFault::NoConnection)
+            }
+            Kind::ShuttingDown => None,
+            _ => (!error.is_the_providers_failure()).then_some(ProviderFault::Refused),
+        }
     }
 
     /// What the caller of the turn is told about this request's failure.
@@ -3033,7 +3056,13 @@ async fn process_streaming_request(
             let model_fault = transient_error
                 .as_deref()
                 .is_some_and(crate::llm::describes_model_tool_fault);
-            let succeeded = stop_reason != StopReason::Error || model_fault || answered;
+            let ended = if was_cancelled {
+                Ended::Cancelled
+            } else if stop_reason != StopReason::Error || model_fault || answered {
+                Ended::Served
+            } else {
+                Ended::Failed
+            };
 
             // The books are settled before anyone hears the round is over, so
             // a caller that asks what its request cost gets an answer that
@@ -3065,7 +3094,7 @@ async fn process_streaming_request(
                 &ctx.provider,
                 RequestOutcome {
                     dispatch: ctx.dispatch,
-                    succeeded: (!was_cancelled).then_some(succeeded),
+                    ended,
                 },
             )
             .await;
@@ -3079,7 +3108,7 @@ async fn process_streaming_request(
                     transient_error,
                     failure_reason: told,
                     remedy,
-                    not_sent: None,
+                    fault: None,
                     sign_in_required,
                     user_after_tools_refused,
                     request_refused,
@@ -3145,7 +3174,7 @@ async fn process_streaming_request(
                     .broadcast(LLMStreamEnd {
                         failure_reason: ctx.failure_reason(&e),
                         remedy: ctx.remedy(&e),
-                        not_sent: ctx.not_sent(&e),
+                        fault: ctx.fault(&e),
                         sign_in_required: needs_sign_in(&e),
                         user_after_tools_refused: wants_roles_in_turn(&e),
                         request_refused: request_refusal(&e),
@@ -3210,7 +3239,7 @@ async fn process_non_streaming_request(
                 &ctx.provider,
                 RequestOutcome {
                     dispatch: ctx.dispatch,
-                    succeeded: Some(true),
+                    ended: Ended::Served,
                 },
             )
             .await;
@@ -3242,7 +3271,7 @@ async fn process_non_streaming_request(
                     transient_error: told.clone(),
                     failure_reason: told,
                     remedy: None,
-                    not_sent: None,
+                    fault: None,
                     sign_in_required: false,
                     user_after_tools_refused: false,
                     request_refused: None,
@@ -3279,7 +3308,7 @@ async fn process_non_streaming_request(
                     .broadcast(LLMStreamEnd {
                         failure_reason: ctx.failure_reason(&e),
                         remedy: ctx.remedy(&e),
-                        not_sent: ctx.not_sent(&e),
+                        fault: ctx.fault(&e),
                         sign_in_required: needs_sign_in(&e),
                         user_after_tools_refused: wants_roles_in_turn(&e),
                         request_refused: request_refusal(&e),

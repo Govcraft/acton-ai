@@ -269,6 +269,11 @@ impl<S> Queue<S> {
         self.held = true;
     }
 
+    /// Lets no other trial out until [`go_on`](Self::go_on).
+    pub(crate) const fn hold(&mut self) {
+        self.held = true;
+    }
+
     /// Lets one waiting trial out while the others are held.
     pub(crate) fn try_one(&mut self) -> Vec<Trial> {
         let one: Vec<Trial> = self.waiting.pop_front().into_iter().collect();

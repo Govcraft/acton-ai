@@ -13,7 +13,7 @@ use super::{check_budget, reserve_budget, CompactionGate, Origin, RoundResult, T
 use crate::checkpoint::{CheckpointSink, TurnFingerprint};
 use crate::config::tool::Asker;
 use crate::conversation::{Added, AddedMessage};
-use crate::error::{ActonAIError, NotSent};
+use crate::error::{ActonAIError, ProviderFault};
 use crate::facade::ActonAI;
 use crate::llm::{CheckHealth, FailoverEvent, ProviderHealth, SamplingParams};
 use crate::messages::{
@@ -385,7 +385,7 @@ impl TurnDriver {
                         remedy: Some(Remedy::TryAgain {
                             after: Some(remaining),
                         }),
-                        not_sent: Some(NotSent::LeftAlone(remaining)),
+                        fault: Some(ProviderFault::LeftAlone(remaining)),
                     });
                 }
                 Ok(_) => {}
@@ -395,7 +395,7 @@ impl TurnDriver {
                             "could not reach the provider to check its circuit: {error}"
                         ),
                         remedy: None,
-                        not_sent: None,
+                        fault: None,
                     });
                 }
             }
