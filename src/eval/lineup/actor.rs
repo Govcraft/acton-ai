@@ -561,6 +561,7 @@ fn begin(actor: &mut Actor, listener: Listener) -> Result<BoxFuture<'static, ()>
 
 /// A candidate that is about to begin.
 struct Begins {
+    plan: Arc<Plan>,
     says: CandidateStarted,
     asks: OutboundEnvelope,
     start: StartEvaluation,
@@ -573,6 +574,7 @@ impl Begins {
     /// which is handled after that one, reaches the evaluation after its
     /// start and never before it.
     async fn go(self, listener: &Listener) {
+        self.plan.begins_afresh().await;
         listener.hears(self.says).await;
         self.asks.send(self.start).await;
     }
@@ -600,6 +602,7 @@ fn let_next_begin(actor: &mut Actor, lane: usize) -> Option<Begins> {
     });
     let me = actor.handle();
     Some(Begins {
+        plan: Arc::clone(&seat.plan),
         says: CandidateStarted {
             id: table.id.clone(),
             name: seat.name.clone(),

@@ -65,6 +65,20 @@ struct TellHealth {
     to: OutboundEnvelope,
 }
 
+/// Forgets the failures of `provider`, unless it ever answered.
+#[acton_message]
+struct Afresh {
+    provider: String,
+}
+
+/// The provider's failures are forgotten, or it had answered.
+#[acton_message]
+struct AfreshDone;
+
+impl Request for Afresh {
+    type Response = AfreshDone;
+}
+
 /// Owns the breakers of all the runtimes' providers.
 #[acton_actor(no_default)]
 struct OutageKeeper {
@@ -120,6 +134,18 @@ impl Outages {
             let health = ProviderHealth::from_state(state, actor.model.clock.now());
             Reply::pending(async move { to.send(health).await })
         });
+        builder.mutate_on::<Afresh>(|actor, ctx| {
+            let provider = &ctx.message().provider;
+            actor.model.publish.send_if_modified(|known| {
+                let forgets = known.get(provider).is_some_and(|it| !it.answered);
+                if forgets {
+                    Arc::make_mut(known).remove(provider);
+                }
+                forgets
+            });
+            let to = ctx.reply_envelope();
+            Reply::pending(async move { to.send(AfreshDone).await })
+        });
         Self {
             keeper: builder.start().await,
             known,
@@ -134,6 +160,15 @@ impl Outages {
     /// Whether `provider` answered a request of one of the runtimes.
     pub(crate) fn has_answered(&self, provider: &str) -> bool {
         of(&self.known.borrow(), provider).answered
+    }
+
+    /// Forgets the failures of `provider`, unless it ever answered. What is
+    /// asked of it after this is sent.
+    pub(crate) async fn begin_afresh(&self, provider: &str) {
+        let provider = provider.to_string();
+        if let Err(error) = self.keeper.ask(Afresh { provider }).await {
+            tracing::debug!(%error, "the failures of a provider are still counted");
+        }
     }
 
     /// Counts how a request to `provider` ended, for `me`.

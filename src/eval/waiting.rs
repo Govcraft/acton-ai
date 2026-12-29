@@ -208,6 +208,11 @@ impl Outage {
                 Tried::AllGoOn
             }
             Stage::Tries(tried) if tried == trial => Tried::Another,
+            // Another evaluation may know by now that it answers.
+            Stage::Listens if last && self.answered => {
+                self.stage = Stage::None;
+                Tried::AllGoOn
+            }
             Stage::Listens if last => Tried::NobodyIsAnswered,
             _ => Tried::Nothing,
         }
@@ -301,8 +306,13 @@ pub(super) fn out_again(actor: &mut Actor) -> Vec<Trial> {
     match actor.model.outage.stage {
         // The one that was to find out has not, unless it is out again.
         Stage::Tries(one) if actor.model.waits_again(one) => try_one(actor),
-        Stage::None => actor.model.queue.go_on(),
-        Stage::Tries(_) | Stage::Waits { .. } | Stage::Listens | Stage::GaveUp(_) => Vec::new(),
+        // A trial goes back this way only when the provider is known to
+        // answer, so there is no more to listen for.
+        Stage::None | Stage::Listens => {
+            actor.model.outage.stage = Stage::None;
+            actor.model.queue.go_on()
+        }
+        Stage::Tries(_) | Stage::Waits { .. } | Stage::GaveUp(_) => Vec::new(),
     }
 }
 

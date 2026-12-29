@@ -535,6 +535,41 @@ async fn in_a_line_up_the_models_of_another_provider_go_on_meanwhile() {
     used.usage.stopped.expect("it stops");
 }
 
+#[tokio::test]
+async fn in_a_line_up_a_model_is_not_held_to_the_failures_of_one_without_an_answer() {
+    let home = tempfile::tempdir().expect("a folder");
+    let clock = ManualClock::new();
+    // The name of the first model is wrong, say.
+    let model: Arc<dyn LLMClient> = Arc::new(NowAndThen {
+        down: |request, _| request <= 2,
+        fails: lost,
+        began: clock.now(),
+        asked: Mutex::new(0),
+        clock: clock.clone(),
+    });
+    let config = crate::config::from_str(&(provider("main") + JOB)).expect("it reads");
+    let job = JobSetup::new(config, "ask", home.path()).building(move |builder| {
+        let main = ProviderConfig::custom("m");
+        builder
+            .wait_clock(&clock)
+            .provider_client("main", main, Arc::clone(&model))
+    });
+    let setup = LineupSetup::new(EvalSetup::new(dataset(home.path(), "abcd")))
+        .candidate(Candidate::new("one"))
+        .candidate(Candidate::new("two").max_tokens(50));
+    let lineup = Lineup::prepare(job, setup).await.expect("it is ready");
+
+    // The clock stands still, so a wait would never end.
+    let over = timeout(LIMIT, lineup.run()).await.expect("nothing waits");
+
+    let results = over.expect("it runs").results;
+    assert_eq!(results.not_finished[0].name, "one");
+    let two = &results.finished[0];
+    assert_eq!((two.name.as_str(), two.summary.passed), ("two", 4));
+    let used = lineup.shutdown(LIMIT).await;
+    used.usage.stopped.expect("it stops");
+}
+
 #[test]
 fn a_trial_that_comes_back_late_begins_no_wait_of_its_own() {
     let trial = |case| Trial { case, number: 1 };
@@ -631,7 +666,8 @@ async fn a_provider_that_never_answered_is_not_waited_for() {
 struct FirstWhenTold {
     asked: Mutex<usize>,
     told: Notify,
-    answers: bool,
+    /// How the first ends, or `None` when it is answered.
+    fails: Option<fn() -> LLMError>,
 }
 
 #[async_trait]
@@ -645,9 +681,9 @@ impl LLMClient for FirstWhenTold {
         if number == 1 {
             self.told.notified().await;
         }
-        match number {
-            1 if !self.answers => Err(lost()),
-            2 | 3 => Err(lost()),
+        match (number, self.fails) {
+            (1, Some(fails)) => Err(fails()),
+            (2 | 3, _) => Err(lost()),
             _ => Ok(LLMClientResponse::new("yes", StopReason::EndTurn)),
         }
     }
@@ -657,40 +693,61 @@ impl LLMClient for FirstWhenTold {
     }
 }
 
+/// Waits and passed and unsent trials of five, two at once, when the first
+/// request `fails` or is answered. By then the next two were lost and one was
+/// refused. `answers` says that another evaluation got an answer meanwhile.
+async fn after_the_first(fails: Option<fn() -> LLMError>, answers: bool) -> (usize, usize, usize) {
+    let home = tempfile::tempdir().expect("a folder");
+    let clock = ManualClock::new();
+    let model = Arc::new(FirstWhenTold {
+        fails,
+        ..FirstWhenTold::default()
+    });
+    let config = crate::config::from_str(&(provider("main") + JOB)).expect("it reads");
+    let (client, by) = (Arc::clone(&model), clock.clone());
+    let job = JobSetup::new(config, "ask", home.path()).building(move |builder| {
+        let client = Arc::clone(&client) as Arc<dyn LLMClient>;
+        let main = ProviderConfig::custom("m");
+        builder
+            .wait_clock(&by)
+            .provider_client("main", main, client)
+    });
+    let job = job.sharing_outages(None);
+    let setup = EvalSetup::new(dataset(home.path(), "abcde")).at_once(2);
+    let evaluation = Evaluation::prepare(job, setup).await.expect("it is ready");
+    let mut begun = begin(&evaluation).await;
+    while !matches!(next(&mut begun.0).await, Heard::PutBack(_)) {}
+    if answers {
+        let outages = evaluation.plan().job.engine().inner.outages.clone();
+        let outages = outages.expect("they are shared");
+        let config = CircuitBreakerConfig::new(2, COOLDOWN);
+        let me = evaluation.handle();
+        outages.ended(me, "main".to_string(), true, config).await;
+        // Its answer comes after that was counted.
+        outages.begin_afresh("main").await;
+    }
+
+    model.told.notify_one();
+    let (said, over) = until_over(&mut begun.0, &evaluation, &clock).await;
+
+    let waits = said.iter().filter(|it| it.starts_with("waits")).count();
+    let summary = &over.results.summary;
+    let came_to = (waits, summary.passed, summary.not_sent);
+    end(evaluation).await;
+    came_to
+}
+
 #[tokio::test]
 async fn a_provider_that_may_still_answer_a_trial_is_not_given_up() {
-    for answers in [true, false] {
-        let home = tempfile::tempdir().expect("a folder");
-        let clock = ManualClock::new();
-        let model = Arc::new(FirstWhenTold {
-            answers,
-            ..FirstWhenTold::default()
-        });
-        let config = crate::config::from_str(&(provider("main") + JOB)).expect("it reads");
-        let (client, by) = (Arc::clone(&model), clock.clone());
-        let job = JobSetup::new(config, "ask", home.path()).building(move |builder| {
-            let client = Arc::clone(&client) as Arc<dyn LLMClient>;
-            let main = ProviderConfig::custom("m");
-            builder
-                .wait_clock(&by)
-                .provider_client("main", main, client)
-        });
-        let setup = EvalSetup::new(dataset(home.path(), "abcde")).at_once(2);
-        let evaluation = Evaluation::prepare(job, setup).await.expect("it is ready");
-        let mut begun = begin(&evaluation).await;
-        // One is out, two were lost, and the next was refused.
-        while !matches!(next(&mut begun.0).await, Heard::PutBack(_)) {}
+    assert_eq!(after_the_first(None, false).await, (0, 3, 0));
+    assert_eq!(after_the_first(Some(lost), false).await, (0, 0, 2));
+}
 
-        model.told.notify_one();
-        let (said, over) = until_over(&mut begun.0, &evaluation, &clock).await;
-
-        let waits = said.iter().filter(|it| it.starts_with("waits")).count();
-        let summary = &over.results.summary;
-        let came_to = (waits, summary.passed, summary.not_sent);
-        let expected = if answers { (0, 3, 0) } else { (0, 0, 2) };
-        assert_eq!(came_to, expected, "{said:?}");
-        end(evaluation).await;
-    }
+#[tokio::test]
+async fn an_answer_elsewhere_lets_the_trials_go_on_that_wait_for_one() {
+    assert_eq!(after_the_first(Some(lost), true).await, (0, 2, 0));
+    // The first sent nothing, so it is made again.
+    assert_eq!(after_the_first(Some(not_connected), true).await, (0, 3, 0));
 }
 
 #[tokio::test]

@@ -1478,7 +1478,8 @@ know of each other's failures. Every trial that was not sent has the same reason
 failure that the outage began with.
 
 `eval` waits only for a provider that has answered a trial before, also one of an earlier
-model. Otherwise the address or the name of the model is as likely to be wrong. When such a
+model. An earlier model without any answer changes nothing for the next one. Without an
+answer the address or the name of the model is as likely to be wrong. When such a
 provider is left alone, the evaluation ends at once with that failure, and the trials that
 are left are not sent.
 
