@@ -70,12 +70,33 @@ async fn eval(dir: &Path, flags: &[&str]) -> Ended {
 }
 
 async fn answering(text: &str) -> MockServer {
-    MockServer::start_looping(vec![Round::text(text)]).await
+    MockServer::start_looping(vec![Round::text(text).with_usage(10, 1)]).await
 }
 
 fn json_file(path: &Path) -> Value {
     let text = std::fs::read_to_string(path).expect("the file is there");
     serde_json::from_str(&text).expect("it is JSON")
+}
+
+/// A model may cost something though its provider never said how much.
+#[tokio::test]
+async fn the_cost_of_a_model_whose_provider_counts_no_tokens_is_not_known() {
+    let good = answering("yes").await;
+    let silent = MockServer::start_looping(vec![Round::text("yes")]).await;
+    let dir = project(&good, &silent, 1, "");
+    let ran = eval(dir.path(), &["--model", "bad", "--model", "good-model"]).await;
+    let row = |name: &str| ran.stdout.lines().find(|line| line.starts_with(name));
+    let (silent, good) = (row("bad  "), row("good-model  "));
+    assert!(
+        silent.is_some_and(|it| it.contains("not known")),
+        "{}",
+        ran.stdout
+    );
+    assert!(
+        good.is_some_and(|it| it.contains("no price")),
+        "{}",
+        ran.stdout
+    );
 }
 
 #[tokio::test]

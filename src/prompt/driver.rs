@@ -545,6 +545,7 @@ impl TurnDriver {
                     broken_call: round.broken_call.clone(),
                     stop_reason: round.stop_reason,
                     usage: round.usage,
+                    usage_incomplete: round.usage_incomplete,
                     error: round
                         .transient_error
                         .clone()

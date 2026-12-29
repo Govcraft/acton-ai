@@ -33,7 +33,8 @@ pub(crate) struct Brief {
     /// What the turn cost in millionths of a dollar, when every request in
     /// it could be priced.
     pub cost_microusd: Option<u64>,
-    /// What it cost at the least, when a request reported no tokens.
+    /// What it cost at the least, when a request did not report all its
+    /// tokens.
     pub at_least_microusd: Option<u64>,
     /// The end of the turn's id, when its record is on disk.
     pub recorded: Option<String>,
@@ -278,7 +279,9 @@ impl Receipt {
                     let (unreported, all) = (self.took.unreported, self.took.requests);
                     lines.push(row(
                         "",
-                        Line::dim(format!("{unreported} of {all} requests reported no tokens")),
+                        Line::dim(format!(
+                            "{unreported} of {all} requests did not report all their tokens"
+                        )),
                     ));
                 }
             }
@@ -652,7 +655,7 @@ mod tests {
             .position(|line| line.contains("at least $0.0029"));
         let next = &lines[at.expect("the cost") + 1];
         assert!(
-            next.contains("1 of 4 requests reported no tokens"),
+            next.contains("1 of 4 requests did not report all their tokens"),
             "{lines:?}"
         );
 

@@ -60,6 +60,16 @@ pub struct TrialResult {
     pub output_tokens: u64,
     /// What the run cost, when every request could be priced.
     pub cost_microusd: Option<u64>,
+    /// What the run cost at the least, when [`unreported`](Self::unreported)
+    /// requests keep the whole from being known and others could be priced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_least_microusd: Option<u64>,
+    /// How many of its requests used more tokens than the counts above say,
+    /// as far as anybody can tell: they broke off, or their provider
+    /// reported none. A spending cap counts them by estimate, or at the most
+    /// they can have cost.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unreported: usize,
     /// The tools the model called, in the order the calls finished.
     #[serde(default)]
     pub tool_calls: Vec<String>,
@@ -275,6 +285,8 @@ impl TrialResult {
             cache_creation_tokens: 0,
             output_tokens: 0,
             cost_microusd: None,
+            at_least_microusd: None,
+            unreported: 0,
             tool_calls: Vec::new(),
             not_sent: false,
             history_shortened: false,
@@ -464,6 +476,15 @@ pub struct Summary {
     pub output_tokens: u64,
     /// What every trial cost together. Absent when any could not be priced.
     pub cost_usd: Option<f64>,
+    /// What they cost at the least, when it is not known in full because of
+    /// [`unreported`](Self::unreported) requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_least_usd: Option<f64>,
+    /// How many requests used more tokens than the counts above say, over
+    /// every trial. With any, those counts are a least:
+    /// [`TrialResult::unreported`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unreported: usize,
     /// How long one trial took, over every trial. A provider that was down
     /// fails fast: [`time_of_judged`](Self::time_of_judged) leaves such
     /// trials out.
@@ -499,6 +520,10 @@ impl Summary {
             .map(|trial| trial.cost_microusd)
             .sum::<Option<u64>>()
             .filter(|_| trials().next().is_some());
+        let unreported = trials().map(|trial| trial.unreported).sum();
+        let known = trials().filter_map(|trial| trial.cost_microusd.or(trial.at_least_microusd));
+        let known = known.reduce(u64::saturating_add).filter(|known| *known > 0);
+        let at_least = known.filter(|_| cost.is_none() && unreported > 0);
         let durations = trials().map(|trial| trial.duration_ms).collect();
         let summary = Self {
             cases: cases.len(),
@@ -518,6 +543,8 @@ impl Summary {
             cache_creation_tokens: trials().map(|trial| trial.cache_creation_tokens).sum(),
             output_tokens: trials().map(|trial| trial.output_tokens).sum(),
             cost_usd: cost.map(crate::accounting::pricing::microusd_to_usd),
+            at_least_usd: at_least.map(crate::accounting::pricing::microusd_to_usd),
+            unreported,
             duration_ms: Spread::of(durations),
             judged_duration_ms: None,
             answered_by: AnsweredTrials::count(trials().map(|it| it.answered_by.as_slice())),

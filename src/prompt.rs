@@ -3214,6 +3214,9 @@ pub(crate) struct RoundResult {
     pub(crate) token_count: usize,
     /// Usage the provider reported for the round.
     pub(crate) usage: Usage,
+    /// Whether it may have used more than that; see
+    /// [`crate::messages::RoundOutcome::Unknown`].
+    pub(crate) usage_incomplete: bool,
     /// Tool calls the round emitted.
     pub(crate) tool_calls: Vec<ToolCall>,
     /// The model that actually served the round.

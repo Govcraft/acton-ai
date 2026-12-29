@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::llm::OpenAiApi;
+use crate::llm::{OpenAiApi, StoodIn};
 use crate::record::{AnsweredBy, RoundLimits, RunRecord};
 use crate::types::SetupId;
 
@@ -288,7 +288,8 @@ pub struct SetupNews {
     /// How the setup differs from that of the turn before.
     pub change: Option<SetupChange>,
     /// The setups of the providers that took over and answered a part of the
-    /// turn, when another one answered the rest.
+    /// turn, when another one answered the rest. Without those that the
+    /// chat's news of the turn names already.
     pub took_over: Vec<Setup>,
 }
 
@@ -305,12 +306,15 @@ impl SetupNews {
     /// tells. That the setups are of two providers is no change then: the
     /// person set nothing else up, and hears who answers from
     /// [`EndedTurn::news_of_stand_ins`](crate::session::view::EndedTurn).
+    /// `told` is that news of this turn. Whoever it says answers instead is
+    /// not named a second time for having answered a part.
     #[must_use]
     pub fn of_turn(
         earlier: Option<&Setup>,
         setups: &[Setup],
         answered_by: &[AnsweredBy],
         stood_in: bool,
+        told: &[StoodIn],
     ) -> Self {
         let Some((first, others)) = setups.split_first() else {
             return Self::default();
@@ -322,7 +326,8 @@ impl SetupNews {
             .any(|by| by.provider != answered_by[0].provider);
         let took_over = others
             .iter()
-            .filter(|it| in_parts && answered(it.provider()));
+            .filter(|it| in_parts && answered(it.provider()))
+            .filter(|it| told.iter().all(|news| news.by.provider != it.provider()));
         Self {
             change: earlier.and_then(|earlier| first.change_from(earlier)),
             took_over: took_over.cloned().collect(),

@@ -1,6 +1,6 @@
 //! An answer on a terminal while the model writes it.
 
-use crate::cli::chat_ui::ansi::Unstyled;
+use crate::cli::chat_ui::{ansi::Unstyled, STARTS_OVER};
 use crate::session::row::Answer;
 use crate::session::view::RunningTurn;
 use std::io::{self, Write};
@@ -10,6 +10,9 @@ use std::io::{self, Write};
 /// terminal are left out, as in the open chat.
 pub(super) struct Arriving<W> {
     to: W,
+    /// Where it is said that the answer starts over, which is not a part of
+    /// it. `None` when nobody wants to hear it.
+    aside: Option<Box<dyn Write + Send>>,
     /// What of the answer has been written, as the model wrote it.
     shown: String,
     /// Where in it the words of the last request begin, as far as is known.
@@ -29,9 +32,10 @@ impl<W: Write> Arriving<W> {
     /// The line breaks before a new paragraph.
     const PARAGRAPH: usize = 2;
 
-    pub(super) fn on(to: W) -> Self {
+    pub(super) fn on(to: W, aside: Option<Box<dyn Write + Send>>) -> Self {
         Self {
             to,
+            aside,
             shown: String::new(),
             round_at: 0,
             unstyled: Unstyled::default(),
@@ -69,6 +73,9 @@ impl<W: Write> Arriving<W> {
             // The answer began anew, as after a request that broke off. What
             // comes in its place is written on a line of its own.
             self.end_line()?;
+            if let Some(aside) = &mut self.aside {
+                writeln!(aside, "({STARTS_OVER})")?;
+            }
             let stays = self.shown.get(..self.round_at);
             let stays = stays.filter(|before| text.starts_with(before));
             let stays = stays.map_or(0, str::len);
@@ -123,7 +130,7 @@ mod tests {
     /// What is on the terminal after each of `steps`, a text with where in
     /// it tools were called.
     fn after(steps: &[(&str, &[usize])]) -> Vec<String> {
-        let mut arriving = Arriving::on(Vec::new());
+        let mut arriving = Arriving::on(Vec::new(), None);
         let written = |arriving: &Arriving<Vec<u8>>| {
             String::from_utf8(arriving.to.clone()).expect("it is text")
         };
@@ -170,11 +177,11 @@ mod tests {
             text: text.into(),
             ..Answer::default()
         };
-        let mut arriving = Arriving::on(Vec::new());
+        let mut arriving = Arriving::on(Vec::new(), None);
         arriving.end(&answer("It is 42.")).expect("it is written");
         assert_eq!(arriving.to, b"It is 42.\n");
 
-        let mut arriving = Arriving::on(Vec::new());
+        let mut arriving = Arriving::on(Vec::new(), None);
         arriving
             .go_on("It is", std::iter::empty())
             .expect("written");
@@ -206,7 +213,7 @@ mod tests {
     /// What it wrote before it called its tools is not written twice.
     #[test]
     fn what_stands_before_the_request_that_broke_off_stays() {
-        let mut arriving = Arriving::on(Vec::new());
+        let mut arriving = Arriving::on(Vec::new(), None);
         for (text, round_at) in [
             ("I look.", 0),
             ("I look.The salt", 7),
@@ -235,7 +242,7 @@ mod tests {
             ["a\tb\n", "a\tb\nc", "a\tb\ncd", "a\tb\ncdef"]
         );
 
-        let mut arriving = Arriving::on(Vec::new());
+        let mut arriving = Arriving::on(Vec::new(), None);
         let whole = Answer {
             text: "\u{1b}[31mIt is\u{1b}[0m 42.\u{1b}[".into(),
             ..Answer::default()

@@ -553,6 +553,7 @@ mod tests {
             text: text.to_string(),
             tool_calls: Vec::new(),
             broken_call: None,
+            usage_incomplete: false,
             stop_reason: Some(StopReason::EndTurn),
             usage: Usage {
                 input_tokens: 100,

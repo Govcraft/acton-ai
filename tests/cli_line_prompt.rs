@@ -217,6 +217,67 @@ async fn an_answer_that_breaks_off_does_not_run_into_the_one_in_its_place() {
     }
 }
 
+/// The box says who answers instead. That the same one answered a part of the
+/// turn is no more than that.
+#[tokio::test]
+async fn who_takes_over_after_a_tool_call_is_named_once() {
+    let sum = json!({ "expression": "20 + 22" });
+    let first = MockServer::start(vec![
+        Round::tool_call("call_1", "calculate", sum),
+        Round::refused(401, "no such key"),
+    ])
+    .await;
+    let gemma = MockServer::start(vec![Round::text("It is 42.")]).await;
+    let dir = project(&first);
+    let config = format!(
+        "default_provider = \"first\"\n{}\nfailover = [\"gemma\"]\n{}\n\
+         [persistence]\ndb_path = \"chats.db\"\n",
+        first.provider_toml("first", "large"),
+        gemma.provider_toml("gemma", "small"),
+    );
+    std::fs::write(dir.path().join("acton-ai.toml"), config).expect("config is written");
+    let mut command = chat(dir.path());
+    command.env("ACTON_AI_CHAT_UI", "pinned");
+    let steps: &[(&[&str], Then)] = &[
+        (&["Message the model"], Then::Enter("one")),
+        (&["It is 42.", "recorded"], LEAVE),
+    ];
+    let shown = words(&on_a_terminal(command, steps).await);
+    assert!(shown.contains("answers instead"), "{shown}");
+    assert!(!shown.contains("answered part"), "{shown}");
+}
+
+/// Three attempts that break off the same way are one fault. What a service
+/// said to `/model` before is another matter.
+#[tokio::test]
+async fn a_failed_turn_shows_its_log_once_and_nothing_of_a_list_asked_for_before() {
+    let server = MockServer::start(vec![Round::breaks_off("The salt"); 3]).await;
+    let nobody = mock_llm::RefusedAddress::hold();
+    let dir = project(&server);
+    let config = format!(
+        "default_provider = \"local\"\n{}\n[providers.away]\ntype = \"openai\"\n\
+         base_url = \"http://{}/v1\"\nmodel = \"m\"\ncontext_window_tokens = 8000\n\
+         [persistence]\ndb_path = \"chats.db\"\n",
+        server.provider_toml("local", "scripted"),
+        nobody.address(),
+    );
+    std::fs::write(dir.path().join("acton-ai.toml"), config).expect("config is written");
+    let drawn = at_a_prompt(
+        chat(dir.path()),
+        &[
+            (&[PROMPT], Then::Enter("/model")),
+            (&["Move this session", PROMPT], Then::Enter("one")),
+            (&["still in the chat", PROMPT], LEAVE),
+        ],
+    )
+    .await;
+    let shown = words(&drawn);
+    assert!(shown.contains("'away' gave no list of models"), "{shown}");
+    assert!(!shown.contains("the service gave no list"), "{shown}");
+    let of_the_log = shown.matches("acton_ai::llm").count();
+    assert_eq!(of_the_log, 1, "{shown}");
+}
+
 /// What the log kept of a turn that was stopped is not shown under a later
 /// one that fails.
 #[tokio::test]

@@ -416,6 +416,7 @@ pub(crate) enum RoundEnd {
         broken_call: Option<BrokenToolCall>,
         stop_reason: StopReason,
         usage: Usage,
+        usage_incomplete: bool,
         error: Option<String>,
     },
     /// The request never produced an answer.
@@ -591,6 +592,7 @@ impl Recording {
             broken_call: None,
             stop_reason: None,
             usage: Usage::default(),
+            usage_incomplete: false,
             cost: None,
             error: None,
         });
@@ -639,6 +641,7 @@ impl Recording {
                 broken_call,
                 stop_reason,
                 usage,
+                usage_incomplete,
                 error,
             } => {
                 round.text.clone_from(text);
@@ -646,6 +649,7 @@ impl Recording {
                 round.broken_call.clone_from(broken_call);
                 round.stop_reason = Some(*stop_reason);
                 round.usage = *usage;
+                round.usage_incomplete = *usage_incomplete;
                 round.cost = if usage.is_empty() {
                     None
                 } else {
@@ -970,6 +974,13 @@ pub struct RoundRecord {
     pub stop_reason: Option<StopReason>,
     /// Tokens the provider reported. All zeros means it reported nothing.
     pub usage: Usage,
+    /// Whether the request used more tokens than [`usage`](Self::usage)
+    /// says, as far as anybody can tell. It was sent and did not end as it
+    /// should: the connection was lost, it took too long, or it was stopped.
+    /// The provider may charge for it. A spending cap counts such a request
+    /// by estimate, or at the most it can have cost.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub usage_incomplete: bool,
     /// What the request cost, when the provider is priced.
     pub cost: Option<CostBreakdown>,
     /// What went wrong, when the request failed. The provider's own words
@@ -983,12 +994,13 @@ impl RoundRecord {
         self.stop_reason.is_none()
     }
 
-    /// Whether the request used tokens, or may have, that nobody knows of:
-    /// the provider reported none, and the request did not fail. One that was
-    /// stopped before its answer was complete is such a request, and so is
-    /// one that failed only for a call that did not parse.
+    /// Whether the request used tokens, or may have, that nobody knows of.
+    /// It broke off, or the provider reported none and the request did not
+    /// fail. One that was stopped before its answer was complete is such a
+    /// request, and so is one that failed only for a call that did not parse.
     pub(crate) fn is_unreported(&self) -> bool {
-        (self.error.is_none() || self.broken_call.is_some()) && self.usage.is_empty()
+        let was_served = self.error.is_none() || self.broken_call.is_some();
+        self.usage_incomplete || (was_served && self.usage.is_empty())
     }
 }
 
@@ -1311,6 +1323,7 @@ mod tests {
                     broken_call: None,
                     stop_reason: StopReason::EndTurn,
                     usage,
+                    usage_incomplete: false,
                     error: None,
                 },
             });

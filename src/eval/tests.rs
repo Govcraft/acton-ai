@@ -29,6 +29,8 @@ fn trial(number: usize, passed: bool) -> TrialResult {
         cache_creation_tokens: 3,
         output_tokens: 5,
         cost_microusd: Some(2_000),
+        at_least_microusd: None,
+        unreported: 0,
         tool_calls: Vec::new(),
         history_shortened: false,
         cut_off: false,

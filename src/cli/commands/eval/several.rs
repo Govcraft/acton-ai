@@ -13,8 +13,9 @@ use tokio::sync::mpsc;
 
 use super::progress::{end_the_line, line, of_a_cap, seconds, unanswered, waits};
 use super::report::{
-    between, compared_others, counted, first_reason_in, for_the_bar, not_judged, not_judged_of,
-    of_the_bar, over_cases, passed, plainly, stood_in, WhyNotJudged, NOTHING_COMPARED,
+    between, compared_others, counted, first_reason_in, for_the_bar, has_no_counts, not_judged,
+    not_judged_of, of_the_bar, over_cases, passed, plainly, stood_in, WhyNotJudged,
+    NOTHING_COMPARED,
 };
 use super::{
     has_a_bar, in_copies, in_words, not_copied, not_prepared, or_not_written, say_copies_left,
@@ -441,13 +442,18 @@ fn table(text: &mut String, results: &LineupResults, room: Option<usize>, has_a_
             if let Some(interval) = between(summary) {
                 let _ = write!(passed, " ({interval})");
             }
-            let cost = summary
-                .cost_usd
-                .map(|cost| Usd::from_dollars(cost).to_string());
+            let cost = match (summary.cost_usd, summary.at_least_usd) {
+                (Some(cost), _) => Usd::from_dollars(cost).to_string(),
+                (None, Some(least)) => format!("at least {}", Usd::from_dollars(least)),
+                (None, None) if summary.unreported > 0 && has_no_counts(summary) => {
+                    "not known".to_string()
+                }
+                (None, None) => "no price".to_string(),
+            };
             [
                 candidate.name.clone(),
                 passed,
-                cost.unwrap_or_else(|| "no price".to_string()),
+                cost,
                 time.map_or_else(String::new, |time| seconds(time.p50)),
             ]
         })

@@ -180,7 +180,9 @@ impl Sources {
         let mut notes: Vec<Line> = news
             .map(|news| Line::of(Tone::Busy, format!("  {}", setup::said_of_stand_in(news))))
             .collect();
-        let of_setup = setup::said_of_turn(&SetupNews::of_turn(earlier, setups, by, stood_in));
+        let told = &last.news_of_stand_ins[..];
+        let of_setup = SetupNews::of_turn(earlier, setups, by, stood_in, told);
+        let of_setup = setup::said_of_turn(&of_setup);
         notes.extend(
             of_setup
                 .into_iter()

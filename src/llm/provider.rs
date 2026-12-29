@@ -659,6 +659,7 @@ fn refuse(
 ) -> BoxFuture<'static, ()> {
     tracing::error!(
         target: super::REQUEST_LOG,
+        provider = %actor.model.name,
         correlation_id = %correlation_id,
         error = %error,
         "LLM request failed"
@@ -1336,7 +1337,12 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
                 None => Err(LLMError::shutting_down()),
             };
             let outcome = answer.map_err(|error| {
-                tracing::warn!(provider = %entry, %error, "the service gave no list of models");
+                tracing::warn!(
+                    target: super::REQUEST_LOG,
+                    provider = %entry,
+                    %error,
+                    "the service gave no list of models"
+                );
                 let why = failure_reason(&error, &model)
                     .unwrap_or_else(|| "its answer could not be read".to_string());
                 Unanswered {
@@ -2987,6 +2993,7 @@ async fn process_streaming_request(
                             } => {
                                 tracing::error!(
                                     target: super::REQUEST_LOG,
+                                    provider = %ctx.configured_name,
                                     correlation_id = %correlation_id,
                                     error_type = %error_type,
                                     message = %message,
@@ -3016,6 +3023,7 @@ async fn process_streaming_request(
                     Err(Halted::Failed(e)) => {
                         tracing::error!(
                             target: super::REQUEST_LOG,
+                            provider = %ctx.configured_name,
                             correlation_id = %correlation_id,
                             error = %e,
                             "Stream error"
@@ -3163,6 +3171,7 @@ async fn process_streaming_request(
         Err(Halted::Failed(e)) => {
             tracing::error!(
                 target: super::REQUEST_LOG,
+                provider = %ctx.configured_name,
                 correlation_id = %correlation_id,
                 error = %e,
                 "Failed to start streaming request"
@@ -3307,6 +3316,7 @@ async fn process_non_streaming_request(
         Err(Halted::Failed(e)) => {
             tracing::error!(
                 target: super::REQUEST_LOG,
+                provider = %ctx.configured_name,
                 correlation_id = %correlation_id,
                 error = %e,
                 "Non-streaming request failed"
