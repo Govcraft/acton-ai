@@ -6336,7 +6336,8 @@ impl ActonAIBuilder {
             .or_else(|| self.context_config.as_ref()?.tool_history_tokens);
 
         // Subscribe once before any caller or resumed turn can dispatch.
-        let stream_collector = crate::prompt::start_stream_collector(&mut runtime).await;
+        let stream_collector =
+            crate::prompt::start_stream_collector(&mut runtime, &self.wait_clock).await;
         let (turns, turns_stopped) = crate::prompt::start_turns(&mut runtime).await;
         let host = starting.take().map(|(host, _)| host);
         let ai = ActonAI {

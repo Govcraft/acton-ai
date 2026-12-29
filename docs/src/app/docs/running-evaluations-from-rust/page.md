@@ -57,7 +57,7 @@ The program has to call `run_if_sandbox_child()` first in `main`, as for any job
 | `waits(3)` | How often in a row it waits for a provider that is down. 3 unless you set it, and 0 waits for none. See below |
 | `with_limit_mb(500)` | Keeps the folder that holds `out` within 500 MB. Off unless you set it. See below |
 
-A provider that failed several times in a row is left alone for a while, usually 30 seconds. A trial that meets this with its first request sent nothing, so it goes back in line and no other begins. After that while one trial goes out, and the others follow once the provider has answered it. The count of waits then starts again. After the last wait the trials that are left are not made: their results have `not_sent`, and `summary.not_sent` counts them. A trial whose request went out and failed is not made again. Trials that work in copies, and the models of a line-up that ask the same provider, count its failures together, though each has a runtime of its own.
+A provider that failed several times in a row is left alone for a while, usually 30 seconds. A trial that meets this with its first request sent nothing, so it goes back in line and no other begins. After that while one trial goes out, and the others follow once the provider has answered it. The count of waits then starts again. After the last wait the trials that are left are not made: their results have `not_sent`, and `summary.not_sent` counts them. A trial whose request went out and failed is not made again. So an outage that begins with no more trials left than it takes failures, usually five, is not waited out: each of them goes out and fails. Trials that work in copies, and the models of a line-up that ask the same provider, count its failures together, though each has a runtime of its own.
 
 `with_limit_mb` is for a program that gives each evaluation a new folder inside one folder for all of them. When they take more than the limit together, `shutdown` deletes the oldest evaluations and line-ups there, and `removed` names their folders. Results with only a part of their trials go first. The newest complete results of each job, and those they were compared with, go last. The evaluation that just ended stays whatever its size, and so does one that still runs, in this program or another. A line-up goes as a whole or not at all. Files that no evaluation wrote stay.
 
@@ -203,7 +203,7 @@ result?;
 evaluation.handle().send(StopEvaluation).await;
 ```
 
-`TrialStarted` names the file a trial's record is written to while it runs, so a screen can open it. `EvaluationWaits` says that no trial begins for a while and why, and `TrialPutBack` that one which had begun is made later: take it off the list of those that run. A window that opens late asks `ReadEvaluation` for what there is so far. If the actor stops, so do the trials. Dropping the future of `evaluation.run()` stops them as well.
+`TrialStarted` names the file a trial's record is written to while it runs, so a screen can open it. `EvaluationWaits` says that no trial begins for a while and why, and `TrialPutBack` that one which had begun is made later: take it off the list of those that run. `TrialUnanswered` says once for a trial that a request of it has no answer after a minute, and when it is given up. A window that opens late asks `ReadEvaluation` for what there is so far. If the actor stops, so do the trials. Dropping the future of `evaluation.run()` stops them as well.
 
 ## How it can end
 

@@ -831,6 +831,53 @@ async fn the_configured_timeout_ends_a_client_that_never_answers() {
     ai.shutdown().await.unwrap();
 }
 
+/// A client that falls silent after the first word of its answer.
+#[derive(Debug)]
+struct FallsSilent;
+
+#[async_trait]
+impl LLMClient for FallsSilent {
+    async fn send_request(&self, _: ClientRequest<'_>) -> Result<LLMClientResponse, LLMError> {
+        std::future::pending().await
+    }
+
+    async fn send_streaming_request(
+        &self,
+        _: ClientRequest<'_>,
+    ) -> Result<LLMEventStream, LLMError> {
+        use futures::StreamExt;
+        let first = LLMStreamEvent::Token {
+            text: "Well".to_string(),
+        };
+        let first = futures::stream::iter([Ok(first)]);
+        Ok(Box::pin(first.chain(futures::stream::pending())))
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "falls-silent"
+    }
+}
+
+#[tokio::test]
+async fn an_answer_that_had_begun_when_the_time_ran_out_was_not_finished() {
+    let config = || config().with_timeout(Duration::from_millis(50));
+    let ai = runtime("custom-client-half", config(), Arc::new(FallsSilent)).await;
+    let outcome = ai.prompt("go").collect().await;
+    let error = outcome.expect_err("no whole answer").to_string();
+    assert!(
+        error.contains("did not finish its answer within"),
+        "{error}"
+    );
+    ai.shutdown().await.unwrap();
+
+    let whole = config().without_streaming();
+    let ai = runtime("custom-client-none", whole, Arc::new(FallsSilent)).await;
+    let outcome = ai.prompt("go").collect().await;
+    let error = outcome.expect_err("no answer").to_string();
+    assert!(error.contains("did not answer within"), "{error}");
+    ai.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn an_image_that_cannot_be_sent_is_refused_with_its_reason_and_harms_nobody() {
     let client = ScriptedClient::new([answer("fine")]);

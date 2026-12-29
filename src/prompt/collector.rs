@@ -2,10 +2,11 @@
 
 use super::caller::Line;
 use super::{Hold, RoundResult};
+use crate::clock::WaitClock;
 use crate::error::ActonAIError;
 use crate::messages::{
     CancelRequest, LLMRequest, LLMResponse, LLMStreamEnd, LLMStreamStart, LLMStreamToken,
-    LLMStreamToolCall, Message, RequestSent, ToolCall,
+    LLMStreamToolCall, Message, RequestHeld, RequestSent, ToolCall,
 };
 use crate::providers::ProviderFacts;
 use crate::record::{BrokenOff, RunRecorder};
@@ -13,17 +14,27 @@ use crate::stream::StreamContext;
 use crate::tell;
 use crate::types::{CorrelationId, TurnId};
 use acton_reactive::prelude::*;
+use silence::{Silence, Watcher};
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+pub(crate) mod silence;
+
 #[acton_actor]
 struct StreamCollector {
     rounds: HashMap<CorrelationId, ActiveRound>,
+    /// The turns that somebody watches.
+    watched: HashMap<TurnId, Watcher>,
+    /// How many requests of those went out.
+    sent: u64,
 }
 
 #[derive(Debug)]
 struct ActiveRound {
+    turn: TurnId,
+    /// Set while a request of a watched turn has no answer.
+    silence: Option<Silence>,
     text: String,
     token_count: usize,
     tool_calls: Vec<ToolCall>,
@@ -31,9 +42,16 @@ struct ActiveRound {
     events: mpsc::UnboundedSender<RoundEvent>,
 }
 
+impl ActiveRound {
+    fn was_sent_to(&self, model: &str) {
+        let _ = self.events.send(RoundEvent::SentTo(model.to_string()));
+    }
+}
+
 #[acton_message]
 struct RegisterRound {
     id: CorrelationId,
+    turn: TurnId,
     forward_tokens: bool,
     events: mpsc::UnboundedSender<RoundEvent>,
 }
@@ -96,7 +114,12 @@ enum RoundEvent {
 
 /// Register the subscriber once, before the runtime starts serving turns.
 /// A stopped root remains in Acton's registry for the runtime's lifetime.
-pub(crate) async fn start_stream_collector(runtime: &mut ActorRuntime) -> ActorHandle {
+///
+/// `clock` measures how long a request has no answer.
+pub(crate) async fn start_stream_collector(
+    runtime: &mut ActorRuntime,
+    clock: &WaitClock,
+) -> ActorHandle {
     let mut collector = runtime.new_actor::<StreamCollector>();
 
     collector.mutate_on_sync::<RegisterRound>(|actor, ctx| {
@@ -104,6 +127,8 @@ pub(crate) async fn start_stream_collector(runtime: &mut ActorRuntime) -> ActorH
         actor.model.rounds.insert(
             registration.id.clone(),
             ActiveRound {
+                turn: registration.turn.clone(),
+                silence: None,
                 text: String::new(),
                 token_count: 0,
                 tool_calls: Vec::new(),
@@ -129,12 +154,7 @@ pub(crate) async fn start_stream_collector(runtime: &mut ActorRuntime) -> ActorH
         let asker = ctx.reply_envelope();
         Reply::pending(async move { asker.send(Written(written)).await })
     });
-    collector.mutate_on_sync::<RequestSent>(|actor, ctx| {
-        let sent = ctx.message();
-        if let Some(round) = actor.model.rounds.get(&sent.correlation_id) {
-            let _ = round.events.send(RoundEvent::SentTo(sent.model.clone()));
-        }
-    });
+    silence::configure(&mut collector, clock);
     collector.mutate_on_sync::<LLMStreamStart>(|actor, ctx| {
         if let Some(round) = actor.model.rounds.get(&ctx.message().correlation_id) {
             let _ = round.events.send(RoundEvent::Start);
@@ -143,6 +163,7 @@ pub(crate) async fn start_stream_collector(runtime: &mut ActorRuntime) -> ActorH
     collector.mutate_on_sync::<LLMStreamToken>(|actor, ctx| {
         let event = ctx.message();
         if let Some(round) = actor.model.rounds.get_mut(&event.correlation_id) {
+            round.silence = None;
             round.text.push_str(&event.token);
             round.token_count += 1;
             if round.forward_tokens {
@@ -153,6 +174,7 @@ pub(crate) async fn start_stream_collector(runtime: &mut ActorRuntime) -> ActorH
     collector.mutate_on_sync::<LLMStreamToolCall>(|actor, ctx| {
         let event = ctx.message();
         if let Some(round) = actor.model.rounds.get_mut(&event.correlation_id) {
+            round.silence = None;
             round.tool_calls.push(event.tool_call.clone());
         }
     });
@@ -161,6 +183,7 @@ pub(crate) async fn start_stream_collector(runtime: &mut ActorRuntime) -> ActorH
     collector.mutate_on_sync::<LLMResponse>(|actor, ctx| {
         let response = ctx.message();
         if let Some(round) = actor.model.rounds.get_mut(&response.correlation_id) {
+            round.silence = None;
             let _ = round.events.send(RoundEvent::Start);
             if round.forward_tokens && !response.content.is_empty() {
                 let _ = round
@@ -195,6 +218,7 @@ pub(crate) async fn start_stream_collector(runtime: &mut ActorRuntime) -> ActorH
     });
 
     collector.handle().subscribe::<RequestSent>().await;
+    collector.handle().subscribe::<RequestHeld>().await;
     collector.handle().subscribe::<LLMStreamStart>().await;
     collector.handle().subscribe::<LLMStreamToken>().await;
     collector.handle().subscribe::<LLMStreamToolCall>().await;
@@ -219,6 +243,7 @@ impl<'a> PendingRound<'a> {
         collector: &'a ActorHandle,
         provider: &'a ActorHandle,
         id: &CorrelationId,
+        turn: &TurnId,
         forward_tokens: bool,
     ) -> Result<(Self, mpsc::UnboundedReceiver<RoundEvent>), ActonAIError> {
         let (events, receiver) = mpsc::unbounded_channel();
@@ -226,6 +251,7 @@ impl<'a> PendingRound<'a> {
             .create_envelope(None)
             .try_send(RegisterRound {
                 id: id.clone(),
+                turn: turn.clone(),
                 forward_tokens,
                 events,
             })
@@ -306,6 +332,7 @@ pub(super) async fn run_stream_round(
         collector,
         provider,
         &request.correlation_id,
+        turn_id,
         line.is_some_and(Line::wants_tokens),
     )
     .await?;
@@ -362,11 +389,16 @@ mod tests {
     #[tokio::test]
     async fn cancelled_round_releases_its_sender_without_waiting_for_more_events() {
         let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let collector = start_stream_collector(&mut runtime).await;
-        let (pending, mut events) =
-            PendingRound::register(&collector, &collector, &CorrelationId::new(), false)
-                .await
-                .unwrap();
+        let collector = start_stream_collector(&mut runtime, &WaitClock::default()).await;
+        let (pending, mut events) = PendingRound::register(
+            &collector,
+            &collector,
+            &CorrelationId::new(),
+            &TurnId::new(),
+            false,
+        )
+        .await
+        .unwrap();
         drop(pending);
 
         // Only removing the round drops its last sender.
@@ -380,15 +412,21 @@ mod tests {
     #[tokio::test]
     async fn end_removes_only_its_round_and_shutdown_wakes_remaining_waiters() {
         let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
-        let collector = start_stream_collector(&mut runtime).await;
+        let collector = start_stream_collector(&mut runtime, &WaitClock::default()).await;
         let id = CorrelationId::new();
-        let (mut first, mut events) = PendingRound::register(&collector, &collector, &id, false)
-            .await
-            .unwrap();
-        let (mut other, waiting) =
-            PendingRound::register(&collector, &collector, &CorrelationId::new(), false)
+        let (mut first, mut events) =
+            PendingRound::register(&collector, &collector, &id, &TurnId::new(), false)
                 .await
                 .unwrap();
+        let (mut other, waiting) = PendingRound::register(
+            &collector,
+            &collector,
+            &CorrelationId::new(),
+            &TurnId::new(),
+            false,
+        )
+        .await
+        .unwrap();
         collector
             .send(LLMStreamToken {
                 correlation_id: id.clone(),

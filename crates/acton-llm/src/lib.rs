@@ -53,6 +53,8 @@ mod openai;
 mod responses;
 #[cfg(feature = "transport")]
 mod sse;
+#[cfg(feature = "transport")]
+mod transport;
 
 #[cfg(feature = "transport")]
 pub use anthropic::AnthropicClient;

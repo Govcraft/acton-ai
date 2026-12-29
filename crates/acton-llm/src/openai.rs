@@ -15,6 +15,7 @@ use crate::messages::{
 };
 use crate::models::{chats, not_listed, read_models, ListedModel, LIST_TIMEOUT};
 use crate::responses::AccessToken;
+use crate::transport::{no_response, not_read};
 use crate::ExtraBody;
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -35,6 +36,8 @@ struct Described {
 pub struct OpenAIClient {
     /// HTTP client
     client: Client,
+    /// How long a request may take, to the end of its answer.
+    timeout: Duration,
     /// Base URL for the API
     base_url: String,
     /// API key (optional for local providers like Ollama)
@@ -684,6 +687,7 @@ impl OpenAIClient {
 
         Ok(Self {
             client,
+            timeout: config.timeout,
             base_url,
             api_key,
             model: config.model.clone(),
@@ -1198,22 +1202,20 @@ impl LLMClient for OpenAIClient {
         let request_body = self.chat_request(request, false)?;
         let request = self.build_request(&request_body)?;
 
-        let response = request.send().await.map_err(|e| {
-            if e.is_connect() {
-                LLMError::connection_failed(format!("request failed: {e}"))
-            } else {
-                LLMError::network(format!("request failed: {e}"))
-            }
-        })?;
+        let response = request
+            .send()
+            .await
+            .map_err(|e| no_response(&e, self.timeout))?;
 
         if !response.status().is_success() {
             return Err(self.parse_error_response(response).await);
         }
 
-        let completion: ChatCompletionResponse = response
-            .json()
-            .await
-            .map_err(|e| LLMError::parse_error(format!("failed to parse response: {}", e)))?;
+        let completion: ChatCompletionResponse = response.json().await.map_err(|e| {
+            not_read(&e, self.timeout, |e| {
+                LLMError::parse_error(format!("failed to parse response: {e}"))
+            })
+        })?;
 
         let mut choice =
             completion.choices.into_iter().next().ok_or_else(|| {
@@ -1279,13 +1281,10 @@ impl LLMClient for OpenAIClient {
         let request_body = self.chat_request(request, true)?;
         let request = self.build_request(&request_body)?;
 
-        let response = request.send().await.map_err(|e| {
-            if e.is_connect() {
-                LLMError::connection_failed(format!("request failed: {e}"))
-            } else {
-                LLMError::network(format!("request failed: {e}"))
-            }
-        })?;
+        let response = request
+            .send()
+            .await
+            .map_err(|e| no_response(&e, self.timeout))?;
 
         if !response.status().is_success() {
             return Err(self.parse_error_response(response).await);
@@ -1293,7 +1292,7 @@ impl LLMClient for OpenAIClient {
 
         // Chunk boundaries can split an SSE line (or a UTF-8 character)
         // anywhere, so reassemble complete lines before parsing.
-        let stream = crate::sse::lines(response.bytes_stream());
+        let stream = crate::sse::lines(response.bytes_stream(), self.timeout);
 
         // State carried through the unfold iteration.
         // This eliminates the need for Arc<Mutex<>> by owning state directly.
@@ -1550,10 +1549,7 @@ impl LLMClient for OpenAIClient {
                             // Loop continues to return first pending event (or get next chunk if none)
                         }
                         Err(e) => {
-                            return Some((
-                                Err(LLMError::stream_error(format!("stream read error: {}", e))),
-                                state,
-                            ));
+                            return Some((Err(e), state));
                         }
                     }
                 }

@@ -1370,7 +1370,7 @@ the command says so, and another run can settle it. Two models are compared on t
 cases that both have a judged answer for, since one that was down for the hard cases
 would look better than it is. When those are not all cases, the command says how many
 they are, and the two rates in the table can then be in another order. Below come the first five cases that each model failed, with a
-reason, and apart from them those that could not be judged. A reason that all of those share is said once. On a narrow terminal the figures of a long name go on a line under it.
+reason, and apart from them those that could not be judged. A reason that several of those cases share is said once. On a narrow terminal the figures of a long name go on a line under it.
 
 **What runs at the same time.** Models on one machine, models of one provider
 entry and models under one spending cap run one after another. The others run side
@@ -1473,9 +1473,14 @@ A short outage costs only the trials that were out. A provider that failed sever
 times in a row, five unless you configured it otherwise, is left alone for 30 seconds.
 `eval` waits for that time, says so, tries one trial and goes on once that one is
 answered. After three waits in a row without an answer it gives up. The trials that are left
-are reported as not sent. A trial whose request went out and failed is not made again,
+are reported as not sent. An outage that begins with no more trials left than it takes
+failures, five here, is not waited out: each of them goes out and fails. A trial whose request went out and failed is not made again,
 because its tools may have changed something. It is the same with `--copy`, and models
 that ask the same provider know of each other's failures.
+
+A provider can also take a request and say nothing. After a minute `eval` says once for
+that trial that it still has no answer, and when the request is given up: after the
+provider's `timeout_secs`, 300 unless you set it.
 
 A failed evaluation exits with code 8 after the results are printed and
 written, so a CI step needs no parsing:

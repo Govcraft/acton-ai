@@ -1,5 +1,6 @@
 //! What a person sees while an evaluation runs.
 
+use std::fmt::Write as _;
 use std::io::{IsTerminal as _, Write as _};
 
 use acton_reactive::prelude::runtime::sync::CancellationToken;
@@ -12,7 +13,7 @@ use crate::cli::error::CliError;
 use crate::cli::output::OutputWriter;
 use crate::eval::{
     Evaluation, EvaluationOver, EvaluationStarted, EvaluationWaits, StartEvaluation,
-    StopEvaluation, TrialFinished,
+    StopEvaluation, TrialFinished, TrialUnanswered,
 };
 
 /// Prints a line as each trial comes in, and hands on the end.
@@ -41,6 +42,11 @@ pub(super) async fn until_over(
     progress.mutate_on_sync::<TrialFinished>(|actor, ctx| {
         if let Some(lines) = &actor.model.lines {
             let _ = lines.status(&line(ctx.message()));
+        }
+    });
+    progress.act_on_sync::<TrialUnanswered>(|actor, ctx| {
+        if let Some(lines) = &actor.model.lines {
+            let _ = lines.status(&unanswered(ctx.message()));
         }
     });
     progress.act_on_sync::<EvaluationWaits>(|actor, ctx| {
@@ -95,13 +101,26 @@ pub(super) fn line(finished: &TrialFinished) -> String {
         (None, true) => "pass".to_string(),
         (None, false) => "fail".to_string(),
     };
+    let mut line = format!(
+        "[{}/{}] {} #{}: {verdict}",
+        finished.done, finished.of, finished.case, result.trial
+    );
+    // What was not sent took no time.
+    if !result.not_sent {
+        let _ = write!(line, " ({})", seconds(result.duration_ms));
+    }
+    line
+}
+
+/// That a trial has no answer yet:
+/// `refund #1: still no answer after 60s, given up after 300s`.
+pub(super) fn unanswered(told: &TrialUnanswered) -> String {
     format!(
-        "[{}/{}] {} #{}: {verdict} ({})",
-        finished.done,
-        finished.of,
-        finished.case,
-        result.trial,
-        seconds(result.duration_ms)
+        "{} #{}: still no answer after {}s, given up after {}s",
+        told.case,
+        told.trial,
+        told.after.as_secs(),
+        told.limit.as_secs()
     )
 }
 
@@ -111,8 +130,13 @@ pub(super) fn waits(told: &EvaluationWaits) -> String {
     // The breaker's time is a fraction short of the whole seconds it was
     // set to.
     let seconds = told.time.as_millis().div_ceil(1000).max(1);
+    let how = if told.wait > 1 {
+        "still does not answer"
+    } else {
+        "failed several times in a row"
+    };
     format!(
-        "'{}' failed several times in a row, trying again in {seconds}s ({} of {})",
+        "'{}' {how}, trying again in {seconds}s ({} of {})",
         told.provider, told.wait, told.of
     )
 }
@@ -176,6 +200,7 @@ pub(super) fn seconds(duration_ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::EvalId;
 
     #[test]
     fn durations_read_in_seconds() {
@@ -184,6 +209,63 @@ mod tests {
         assert_eq!(seconds(100), "0.1s");
         assert_eq!(seconds(1234), "1.2s");
         assert_eq!(seconds(61_950), "61.9s");
+    }
+
+    fn waited(wait: usize) -> EvaluationWaits {
+        EvaluationWaits {
+            id: EvalId::new(),
+            provider: "gemma".to_string(),
+            time: std::time::Duration::from_millis(29_950),
+            wait,
+            of: 3,
+        }
+    }
+
+    #[test]
+    fn only_the_first_wait_says_what_went_before_it() {
+        assert_eq!(
+            waits(&waited(1)),
+            "'gemma' failed several times in a row, trying again in 30s (1 of 3)"
+        );
+        assert_eq!(
+            waits(&waited(2)),
+            "'gemma' still does not answer, trying again in 30s (2 of 3)"
+        );
+    }
+
+    #[test]
+    fn a_trial_that_was_not_sent_has_no_time() {
+        let result = serde_json::json!({
+            "trial": 1, "passed": false, "duration_ms": 10, "not_sent": true,
+            "input_tokens": 0, "output_tokens": 0, "cost_microusd": 0,
+            "error": { "kind": "provider", "message": "not sent" }
+        });
+        let mut finished = TrialFinished {
+            id: EvalId::new(),
+            case: "refund".to_string(),
+            result: serde_json::from_value(result).expect("it reads"),
+            done: 2,
+            of: 6,
+        };
+        assert_eq!(line(&finished), "[2/6] refund #1: not sent");
+        finished.result.not_sent = false;
+        assert_eq!(line(&finished), "[2/6] refund #1: error (provider) (10ms)");
+    }
+
+    #[test]
+    fn a_trial_without_an_answer_says_when_it_is_given_up() {
+        let told = TrialUnanswered {
+            id: EvalId::new(),
+            case: "refund".to_string(),
+            trial: 1,
+            run: crate::types::TurnId::new(),
+            after: std::time::Duration::from_secs(60),
+            limit: std::time::Duration::from_secs(300),
+        };
+        assert_eq!(
+            unanswered(&told),
+            "refund #1: still no answer after 60s, given up after 300s"
+        );
     }
 
     #[test]

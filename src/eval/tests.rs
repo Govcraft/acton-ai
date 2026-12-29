@@ -415,8 +415,29 @@ fn a_bar_missed_only_by_provider_failures_is_left_undecided() {
         judged.verdict.reasons[1],
         Missed::NotTheAnswers {
             provider: 2,
+            not_sent: 0,
             grader: 0
         }
+    );
+}
+
+#[test]
+fn a_verdict_counts_what_could_not_be_judged_and_what_was_not_sent() {
+    let mut down = failing_with(case("a", 1, 4), "provider");
+    down.trials[3].not_sent = true;
+    let reasons = |cases: &[CaseResult]| said(&judged(cases, Bar::every_trial(), None).verdict);
+
+    assert_eq!(
+        reasons(&[down.clone(), case("b", 2, 2)]),
+        [
+            "3 of 6 trials could not be judged, and every trial has to pass",
+            "2 of the trials failed at the provider, 1 of the trials was not sent, and had they \
+             passed the bar would have been met, so this run does not show worse answers",
+        ]
+    );
+    assert_eq!(
+        reasons(&[down, case("b", 1, 2)]),
+        ["1 of 6 trials failed, 3 could not be judged, and every trial has to pass"]
     );
 }
 

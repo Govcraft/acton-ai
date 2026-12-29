@@ -140,7 +140,7 @@ impl Outage {
 pub(super) fn put_back(
     actor: &mut Actor,
     trial: Trial,
-    back: PutBack,
+    mut back: PutBack,
     after: Duration,
 ) -> BoxFuture<'static, ()> {
     let model = &mut actor.model;
@@ -153,6 +153,17 @@ pub(super) fn put_back(
         trial: back.started.trial,
         run: back.started.run.clone(),
     };
+    let record = back.started.record.clone();
+    back.scored.result.record = None;
+    let removed = async move {
+        // Before anyone hears that it is put back, and before it can begin
+        // a second time under the same name.
+        if let Some(record) = record {
+            if let Err(error) = tokio::fs::remove_file(&record).await {
+                tracing::debug!(%error, "the record of a trial that sent nothing");
+            }
+        }
+    };
     model.queue.put_back(trial);
     model.back.insert((trial.case, trial.number), back);
 
@@ -160,12 +171,14 @@ pub(super) fn put_back(
     if begins && model.outage.in_a_row >= plan.waits {
         let given_up = give_up(actor, plan.waits);
         return Reply::pending(async move {
+            removed.await;
             listener.hears(put_back).await;
             given_up.await;
         });
     }
     let told = begins.then(|| wait(actor, &plan, stop, after));
     Reply::pending(async move {
+        removed.await;
         listener.hears(put_back).await;
         if let Some(told) = told {
             listener.hears(told).await;
