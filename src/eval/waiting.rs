@@ -9,6 +9,7 @@
 //! provider has answered that one.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use acton_reactive::prelude::*;
@@ -119,9 +120,11 @@ impl Outage {
     }
 
     /// What a trial that got no connection comes to when it is made no more.
-    pub(super) fn not_made(&self, scored: Scored) -> Scored {
-        let key = (scored.case, scored.result.trial);
-        if !self.not_connected.contains_key(&key) {
+    ///
+    /// It was not sent where the evaluation makes such trials again, and only
+    /// did so often enough or gave up. Elsewhere it failed.
+    pub(super) fn not_made(&self, scored: Scored, waits: usize, limit: usize) -> Scored {
+        if !self.answered || waits == 0 || limit == 0 {
             return scored;
         }
         Scored {
@@ -270,13 +273,18 @@ fn in_line_again(
     Box::pin(async move {
         // Before anyone hears that it is put back, and before it can begin
         // a second time under the same name.
-        if let Some(record) = record {
-            if let Err(error) = tokio::fs::remove_file(&record).await {
-                tracing::debug!(%error, "the record of a trial that sent nothing");
-            }
-        }
+        no_record(record).await;
         listener.hears(put_back).await;
     })
+}
+
+/// Removes the record of a trial that sent nothing.
+pub(super) async fn no_record(record: Option<PathBuf>) {
+    if let Some(record) = record {
+        if let Err(error) = tokio::fs::remove_file(&record).await {
+            tracing::debug!(%error, "the record of a trial that sent nothing");
+        }
+    }
 }
 
 /// Begins a wait of `time`, and returns what to say of it.
@@ -349,10 +357,9 @@ fn give_up(actor: &mut Actor, waits: usize) -> BoxFuture<'static, ()> {
         let key = (trial.case, trial.number);
         // What happened to it says more than that it was not made again.
         if let Some((_, last)) = not_connected.get(&key) {
-            let mut scored = Scored::clone(last);
-            scored.result.record = None;
-            scored.result = scored.result.never_sent();
-            return scored;
+            let Scored { case, result } = Scored::clone(last);
+            let result = result.never_sent();
+            return Scored { case, result };
         }
         let mut scored = match back.remove(&key) {
             Some(refused) => *refused.scored,

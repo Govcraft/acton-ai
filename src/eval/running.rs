@@ -615,12 +615,13 @@ fn came_home(actor: &mut Actor, trial: Trial, home: Home) -> BoxFuture<'static, 
         Home::NotSent { .. } if stop.is_cancelled() => Home::Stopped,
         Home::NotSent { scored, .. } if !model.outage.may_wait(plan.waits) => Home::Scored(scored),
         Home::NotConnected { .. } if stop.is_cancelled() => Home::Stopped,
-        Home::NotConnected { scored }
-            if !model
-                .outage
-                .may_go_again(trial, plan.waits, plan.made_again()) =>
-        {
-            Home::Scored(Box::new(model.outage.not_made(*scored)))
+        Home::NotConnected { scored } => {
+            let (waits, limit) = (plan.waits, plan.made_again());
+            if model.outage.may_go_again(trial, waits, limit) {
+                Home::NotConnected { scored }
+            } else {
+                Home::Scored(Box::new(model.outage.not_made(*scored, waits, limit)))
+            }
         }
         home => home,
     };
@@ -630,6 +631,8 @@ fn came_home(actor: &mut Actor, trial: Trial, home: Home) -> BoxFuture<'static, 
     let next = match home {
         Home::Scored(scored) => {
             let served = scored.result.was_served();
+            let sent = !scored.result.not_sent;
+            let record = started.filter(|_| !sent).and_then(|it| it.record);
             let next = model.queue.came_in(*scored);
             let finished = model.finished_since(model.queue.scores().len() - 1);
             let next = match model.outage.came_home(trial, served) {
@@ -637,7 +640,11 @@ fn came_home(actor: &mut Actor, trial: Trial, home: Home) -> BoxFuture<'static, 
                 Tried::Another => waiting::try_one(actor),
                 Tried::AllGoOn => model.queue.go_on(),
             };
-            return lets_go(actor, next, finished);
+            let goes_on = lets_go(actor, next, finished);
+            return Reply::pending(async move {
+                waiting::no_record(record).await;
+                goes_on.await;
+            });
         }
         Home::NotSent { after, scored } => {
             let Some(started) = started else {

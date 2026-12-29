@@ -380,18 +380,20 @@ async fn trials_that_go_side_by_side_wait_together() {
 #[tokio::test]
 async fn an_evaluation_that_is_not_to_wait_marks_what_was_refused() {
     let home = tempfile::tempdir().expect("a folder");
-    let (evaluation, _) =
-        evaluation(home.path(), "abcd", |_, _| true, |setup| setup.waits(0)).await;
+    let with = |setup: EvalSetup| setup.waits(0).out(home.path().join("out"));
+    let (evaluation, _) = evaluation(home.path(), "abcd", |_, _| true, with).await;
 
     let over = evaluation.run().await.expect("it runs");
 
-    let marked: Vec<bool> = over
-        .results
-        .cases
-        .iter()
-        .map(|case| case.trials[0].not_sent)
+    let trials = over.results.cases.iter().map(|case| &case.trials[0]);
+    let marked: Vec<_> = trials
+        .map(|it| (it.not_sent, it.record.is_some()))
         .collect();
-    assert_eq!(marked, [false, false, true, true]);
+    let (sent, refused) = ((false, true), (true, false));
+    assert_eq!(marked, [sent, sent, refused, refused]);
+    // What was not sent has no record on the disk either.
+    let records = std::fs::read_dir(over.records.expect("a folder")).expect("it reads");
+    assert_eq!(records.count(), 2);
     end(evaluation).await;
 }
 
@@ -649,13 +651,26 @@ fn a_trial_goes_out_again_at_once_only_so_often() {
     }
     assert!(!outage.may_go_again(trial, 3, 3));
     // It has the reason, and that it was not sent.
-    assert!(outage.not_made(Scored::clone(&scored)).result.not_sent);
+    let not_sent = |outage: &Outage, waits, limit| {
+        let scored = outage.not_made(Scored::clone(&scored), waits, limit);
+        scored.result.not_sent
+    };
+    assert!(not_sent(&outage, 3, 3));
+    // As does one that comes back only after the evaluation gave up.
+    outage.stage = Stage::GaveUp;
+    outage.not_connected.clear();
+    assert!(!outage.may_go_again(trial, 3, 3));
+    assert!(not_sent(&outage, 3, 3));
+    // Where none is made again it failed.
+    assert!(!not_sent(&outage, 0, 3));
+    assert!(!not_sent(&outage, 3, 0));
     // Beside a wait it finds out for the others.
     outage.stage = Stage::Tries(trial);
     assert!(outage.may_go_again(trial, 3, 3));
 
     outage.answered = false;
     assert!(!outage.may_go_again(trial, 3, 3));
+    assert!(!not_sent(&outage, 3, 3));
 }
 
 /// A model that takes each request and answers when it is told to.
