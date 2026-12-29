@@ -8,6 +8,8 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::accounting::PlanUse;
 use crate::approval::desk::DecidedBy;
 use crate::messages::Usage;
@@ -65,13 +67,34 @@ pub struct TurnReceipt {
 }
 
 /// A model and the provider it answered from.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct AnsweredBy {
     /// The model, by the name the provider was asked for.
     pub model: String,
     /// The provider, by its configured name.
     pub provider: String,
+}
+
+impl AnsweredBy {
+    /// Who answered the requests of the run's own turn, each once, in the
+    /// order they first did. A provider that failed or refused is not among
+    /// them, nor who answered an agent that was delegated to.
+    pub(crate) fn all_in(record: &RunRecord) -> Vec<Self> {
+        let mut all: Vec<Self> = Vec::new();
+        let rounds = record.rounds.iter();
+        let answered = rounds.filter(|it| it.stop_reason.is_some() && it.error.is_none());
+        for round in answered.filter(|it| it.delegated_by.is_none()) {
+            let by = Self {
+                model: round.model.clone(),
+                provider: round.provider.clone(),
+            };
+            if !all.contains(&by) {
+                all.push(by);
+            }
+        }
+        all
+    }
 }
 
 /// One tool call of a turn, as far as who decided it goes.

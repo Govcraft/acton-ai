@@ -30,6 +30,7 @@ use crate::error::{ActonAIError, FailureClass};
 use crate::job::{Job, JobAnswer, JobEnding, JobInput};
 use crate::llm::SamplingParams;
 use crate::prompt::Watched;
+use crate::record::AnsweredBy;
 use crate::record::RunRecord;
 use crate::secrets::Secrets;
 use crate::stream::CollectedResponse;
@@ -355,6 +356,7 @@ impl Plan {
             result.output_tokens = record.usage.output_tokens;
             result.cost_microusd = ran.cost_microusd;
             result.tool_calls = ran.tool_calls;
+            result.answered_by = AnsweredBy::all_in(record);
             result.history_shortened = ran.history_shortened;
         }
         let response = ran.response.as_ref();

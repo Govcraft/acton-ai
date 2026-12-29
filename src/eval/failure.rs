@@ -80,6 +80,7 @@ fn not_judged(message: String) -> TrialError {
     TrialError {
         kind: GRADER.to_string(),
         message,
+        waits: 0,
     }
 }
 

@@ -15,6 +15,7 @@ use super::verdict::{Bar, Judged, Verdict};
 use crate::again::rate::wilson;
 use crate::again::PassRate;
 use crate::error::FailureClass;
+use crate::record::AnsweredBy;
 use crate::types::EvalId;
 
 /// The layout of `results.json` that this version writes and reads.
@@ -78,6 +79,82 @@ pub struct TrialResult {
     /// other.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cut_off: bool,
+    /// Who answered, each once, in the order they first did. In a chain of
+    /// providers that need not be the one the job was addressed to, and it
+    /// can be several. Empty when nobody did, and in a file from before
+    /// version 0.45, which does not say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answered_by: Vec<AnsweredBy>,
+}
+
+/// Trials that a provider and model answered.
+///
+/// ```no_run
+/// use acton_ai::eval::EvalResults;
+/// use std::path::Path;
+///
+/// let results = EvalResults::read(Path::new("eval/results.json"))?;
+/// for other in results.stand_ins() {
+///     println!("{} of {} trials: '{}'", other.trials, other.of, other.by.provider);
+/// }
+/// # Ok::<(), acton_ai::eval::EvalError>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AnsweredTrials {
+    /// Who answered.
+    #[serde(flatten)]
+    pub by: AnsweredBy,
+    /// How many trials it answered, or a part of them.
+    pub trials: usize,
+    /// How many of those another one answered a part of as well.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub in_part: usize,
+    /// How many trials anyone answered.
+    pub of: usize,
+}
+
+impl AnsweredTrials {
+    /// Counts them, given who answered each trial, in the order they first
+    /// did.
+    pub(super) fn count<'a>(trials: impl Iterator<Item = &'a [AnsweredBy]>) -> Vec<Self> {
+        let mut counts: Vec<Self> = Vec::new();
+        let mut of = 0;
+        for answered_by in trials.filter(|it| !it.is_empty()) {
+            of += 1;
+            for by in answered_by {
+                let at = counts.iter().position(|it| it.by == *by);
+                let at = at.unwrap_or_else(|| {
+                    counts.push(Self {
+                        by: by.clone(),
+                        trials: 0,
+                        in_part: 0,
+                        of: 0,
+                    });
+                    counts.len() - 1
+                });
+                counts[at].trials += 1;
+                counts[at].in_part += usize::from(answered_by.len() > 1);
+            }
+        }
+        for count in &mut counts {
+            count.of = of;
+        }
+        counts
+    }
+
+    /// Those of `counts` that are not of `addressed`, the provider and model
+    /// of a results file.
+    pub(super) fn of_others(counts: &[Self], addressed: &serde_json::Value) -> Vec<Self> {
+        let (Some(provider), Some(model)) =
+            (addressed["name"].as_str(), addressed["model"].as_str())
+        else {
+            return Vec::new();
+        };
+        let others = counts.iter();
+        let others = others.filter(|it| it.by.provider != provider || it.by.model != model);
+        others.cloned().collect()
+    }
 }
 
 /// How a finished trial counts. See [`TrialResult::outcome`].
@@ -143,6 +220,10 @@ pub struct TrialError {
     pub kind: String,
     /// What went wrong.
     pub message: String,
+    /// How often in a row the evaluation had waited for the provider when it
+    /// gave this trial up. Zero when it did not wait.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub waits: usize,
 }
 
 impl TrialError {
@@ -151,6 +232,7 @@ impl TrialError {
         Self {
             kind: class.name().to_string(),
             message,
+            waits: 0,
         }
     }
 
@@ -197,6 +279,7 @@ impl TrialResult {
             not_sent: false,
             history_shortened: false,
             cut_off: false,
+            answered_by: Vec::new(),
         }
     }
 
@@ -389,6 +472,10 @@ pub struct Summary {
     /// when all were judged, or none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judged_duration_ms: Option<Spread>,
+    /// Who answered how many of the trials. Empty in a file from before
+    /// version 0.45.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answered_by: Vec<AnsweredTrials>,
 }
 
 /// Where a set of durations sits.
@@ -433,6 +520,7 @@ impl Summary {
             cost_usd: cost.map(crate::accounting::pricing::microusd_to_usd),
             duration_ms: Spread::of(durations),
             judged_duration_ms: None,
+            answered_by: AnsweredTrials::count(trials().map(|it| it.answered_by.as_slice())),
         };
         summary.with_judged(cases)
     }
@@ -708,6 +796,15 @@ impl EvalResults {
     #[must_use]
     pub fn answers(&self) -> Answers {
         Answers::of(self.cases.iter().flat_map(|case| &case.trials))
+    }
+
+    /// Who answered though the job was addressed to another
+    /// [`provider`](Self::provider): the next ones of its chain, or the
+    /// fallback model of its own. The rates are then not of the model that
+    /// the results name, or not of it alone.
+    #[must_use]
+    pub fn stand_ins(&self) -> Vec<AnsweredTrials> {
+        AnsweredTrials::of_others(&self.summary.answered_by, &self.provider)
     }
 
     /// Compares these results with an earlier run, over the cases both ran.

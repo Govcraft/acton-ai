@@ -1456,6 +1456,22 @@ wrong answer that could not be judged is marked `----` and not `FAIL`. In `resul
 the two can differ. The trial time is that of the judged trials too: `summary.duration_ms`
 is over all of them, and `summary.judged_duration_ms` is there when some were not judged.
 
+When a provider has a [`failover`](providers.md#failover-and-circuit-breaking) chain, the job runs
+as it would anywhere: another one answers when the first can't. The report then says so
+under its first line, and so does the comparison with a `--baseline`, whichever of the two
+runs it was in:
+
+```
+eval support: 4 cases x 1 trial on first (large)
+
+'backup' (small) answered 4 of 4 trials, in the place of 'first'
+```
+
+The rates are those of the answers, whoever gave them. In `results.json` each trial has
+`answered_by`, with every `provider` and `model` that answered a request of it, and
+`summary.answered_by` counts the trials of each. A fallback model counts as another model.
+With several `--model` no other provider stands in for one that fails.
+
 What fails the command:
 
 - With neither `--fail-under` nor `--baseline`, any failed trial.
@@ -1475,7 +1491,8 @@ times in a row, five unless you configured it otherwise, is left alone for 30 se
 answered. After three waits in a row without an answer it gives up. The trials that are left
 are reported as not sent. It is the same with `--copy`, and models that ask the same provider
 know of each other's failures. Every trial that was not sent has the same reason: the
-failure that the outage began with.
+failure that the outage began with. In `results.json` its `error.waits` says how often `eval`
+had waited by then.
 
 `eval` waits only for a provider that has answered a trial before, also one of an earlier
 model. An earlier model without any answer changes nothing for the next one. Without an

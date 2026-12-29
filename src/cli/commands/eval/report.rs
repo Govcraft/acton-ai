@@ -1,13 +1,16 @@
 //! The evaluation as a person reads it at a terminal.
 
 use super::progress::seconds;
+use super::several::listed;
 use crate::accounting::pricing::Usd;
 use crate::again::Doubt;
 use crate::error::FailureClass;
 use crate::eval::TrialOutcome::{NotJudged, Wrong};
 use crate::eval::{
-    percent, Answers, CaseResult, Comparison, EvalResults, Missed, Summary, TrialResult,
+    percent, AnsweredTrials, Answers, CaseResult, Comparison, EvalResults, Missed, Summary,
+    TrialResult,
 };
+use crate::record::AnsweredBy;
 use std::fmt::Write as _;
 
 /// How wide a failure reason may run before it is cut.
@@ -29,6 +32,12 @@ pub(super) fn render(results: &EvalResults, results_file: Option<&str>, has_a_ba
         counted(results.dataset.cases, "case"),
         counted(results.trials_per_case, "trial")
     );
+    for other in results.stand_ins() {
+        let _ = writeln!(text, "{}", stood_in(&other, provider));
+    }
+    if !results.stand_ins().is_empty() {
+        text.push('\n');
+    }
 
     let width = results
         .cases
@@ -94,7 +103,7 @@ pub(super) fn render(results: &EvalResults, results_file: Option<&str>, has_a_ba
         if let Some(why) = why.the_one() {
             let _ = write!(text, ": {why}");
         }
-        if has_a_bar && !results.interrupted {
+        if has_a_bar && !results.interrupted && answers.judged > 0 {
             let _ = write!(text, ". {}", for_the_bar(summary));
         }
         text.push('\n');
@@ -145,12 +154,69 @@ pub(super) fn render(results: &EvalResults, results_file: Option<&str>, has_a_ba
     text.push('\n');
 
     if let Some(comparison) = &results.comparison {
-        compared(&mut text, comparison);
+        compared(&mut text, comparison, &results.stand_ins());
     }
     if let Some(file) = results_file {
         let _ = writeln!(text, "results: {file}");
     }
     text
+}
+
+/// Who answered in the place of `provider`:
+/// `'gemma' (gemma-4) answered 4 of 4 trials in the place of 'first'`.
+pub(super) fn stood_in(other: &AnsweredTrials, provider: &str) -> String {
+    let AnsweredBy {
+        model,
+        provider: by,
+        ..
+    } = &other.by;
+    // The fallback model of the provider itself.
+    let place = if by == provider {
+        "its usual model".to_string()
+    } else {
+        format!("'{provider}'")
+    };
+    let part = match other.in_part {
+        0 => String::new(),
+        all if all == other.trials => ", in part".to_string(),
+        some => format!(", {some} of them in part"),
+    };
+    format!(
+        "'{by}' ({model}) answered {} of {}{part}, in the place of {place}",
+        other.trials,
+        counted(other.of, "trial")
+    )
+}
+
+/// The names of those who stood in: `'gemma' and 'luna'`.
+fn names(others: &[AnsweredTrials]) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for other in others {
+        let name = format!("'{}' ({})", other.by.provider, other.by.model);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    listed(&names)
+}
+
+/// Whose answers a comparison is about, when they are not of the models that
+/// the two runs were addressed to.
+pub(super) fn compared_others(
+    stand_ins: &[AnsweredTrials],
+    baseline: &[AnsweredTrials],
+) -> Option<String> {
+    let of = match (stand_ins, baseline) {
+        ([], []) => return None,
+        (now, []) => format!("this run has answers of {}", names(now)),
+        ([], then) => format!("the baseline has answers of {}", names(then)),
+        (now, then) => format!(
+            "this run has answers of {}, the baseline of {}",
+            names(now),
+            names(then)
+        ),
+    };
+    Some(format!("{of}, who stood in for the model that was asked"))
 }
 
 /// How many trials passed, of those that could be judged.
@@ -274,10 +340,24 @@ pub(super) struct WhyNotJudged(Vec<Reason>);
 
 struct Reason {
     said: String,
+    /// The most waits after which a trial with it was given up.
+    waits: usize,
     /// How many trials have it.
     trials: usize,
     /// How many cases have such a trial.
     cases: usize,
+}
+
+impl Reason {
+    /// The reason, and that the evaluation waited in vain, when it did.
+    fn in_words(&self) -> String {
+        let said = &self.said;
+        match self.waits {
+            0 => said.clone(),
+            1 => format!("{said} (after a wait it still did not answer)"),
+            waits => format!("{said} (after {waits} waits it still did not answer)"),
+        }
+    }
 }
 
 impl WhyNotJudged {
@@ -286,17 +366,25 @@ impl WhyNotJudged {
         let mut reasons: Vec<Reason> = Vec::new();
         for case in cases {
             let mut here: Vec<String> = Vec::new();
-            for said in not_judged_in(case).flat_map(|trial| reasons_of(trial, provider)) {
+            let trials = not_judged_in(case);
+            let all = trials.flat_map(|trial| {
+                let waits = trial.error.as_ref().map_or(0, |error| error.waits);
+                let reasons = reasons_of(trial, provider).into_iter();
+                reasons.map(move |said| (said, waits))
+            });
+            for (said, waits) in all {
                 let place = reasons.iter().position(|it| it.said == said);
                 let place = place.unwrap_or_else(|| {
                     reasons.push(Reason {
                         said: said.clone(),
+                        waits: 0,
                         trials: 0,
                         cases: 0,
                     });
                     reasons.len() - 1
                 });
                 reasons[place].trials += 1;
+                reasons[place].waits = reasons[place].waits.max(waits);
                 if !here.contains(&said) {
                     reasons[place].cases += 1;
                     here.push(said);
@@ -307,9 +395,9 @@ impl WhyNotJudged {
     }
 
     /// The reason that all have, when there is only one.
-    pub(super) fn the_one(&self) -> Option<&str> {
+    pub(super) fn the_one(&self) -> Option<String> {
         match self.0.as_slice() {
-            [only] => Some(&only.said),
+            [only] => Some(only.in_words()),
             _ => None,
         }
     }
@@ -319,8 +407,9 @@ impl WhyNotJudged {
     pub(super) fn repeated(&self) -> String {
         let mut text = String::new();
         if self.the_one().is_none() {
-            for Reason { said, trials, .. } in self.0.iter().filter(|it| it.cases > 1) {
-                let _ = writeln!(text, "  {}: {said}", counted(*trials, "trial"));
+            for reason in self.0.iter().filter(|it| it.cases > 1) {
+                let trials = counted(reason.trials, "trial");
+                let _ = writeln!(text, "  {trials}: {}", reason.in_words());
             }
         }
         text
@@ -333,7 +422,10 @@ impl WhyNotJudged {
             return None;
         }
         let reasons = not_judged_in(case).flat_map(|trial| reasons_of(trial, provider));
-        first_of(reasons.filter(|said| self.0.iter().any(|it| it.said == *said && it.cases == 1)))
+        first_of(reasons.filter_map(|said| {
+            let of_all = self.0.iter().find(|it| it.said == said)?;
+            (of_all.cases == 1).then(|| of_all.in_words())
+        }))
     }
 }
 
@@ -399,8 +491,15 @@ pub(super) fn not_judged_of(case: &CaseResult) -> String {
     }
 }
 
-/// What of the bar was missed, in words that name the flag to change it by.
-pub(super) fn of_the_bar(missed: &Missed, comparison: Option<&Comparison>) -> String {
+/// What of the bar `results` missed, in words that name the flag to change it
+/// by.
+pub(super) fn of_the_bar(missed: &Missed, results: &EvalResults) -> String {
+    let comparison = results.comparison.as_ref();
+    if let Missed::NothingJudged { why, .. } = missed {
+        // It comes after "could not be judged".
+        let provider = results.provider["name"].as_str().unwrap_or_default();
+        return plainly(why, provider).to_string();
+    }
     let Missed::Fell { from, to, allowed } = missed else {
         return missed.to_string();
     };
@@ -488,7 +587,7 @@ pub(super) fn over_cases(comparison: &Comparison) -> String {
     }
 }
 
-fn compared(text: &mut String, comparison: &Comparison) {
+fn compared(text: &mut String, comparison: &Comparison, stand_ins: &[AnsweredTrials]) {
     let _ = write!(text, "baseline {}: ", comparison.baseline);
     let _ = if comparison.compared_cases() == 0 {
         write!(text, "{NOTHING_COMPARED}")
@@ -506,6 +605,9 @@ fn compared(text: &mut String, comparison: &Comparison) {
         let _ = write!(text, " (95% interval {} to {})", signed(low), signed(high));
     }
     text.push('\n');
+    if let Some(said) = compared_others(stand_ins, &comparison.baseline_stand_ins) {
+        let _ = writeln!(text, "  {said}");
+    }
     if let Some(counted) = &comparison.counted_as_failed {
         let _ = writeln!(
             text,
@@ -755,6 +857,28 @@ mod tests {
     }
 
     #[test]
+    fn one_outage_is_one_reason_whether_or_not_a_trial_was_sent() {
+        let mut results = results();
+        results.provider = json!({ "name": "m", "model": "m" });
+        let error = |waits: usize| {
+            let error = json!({ "kind": "provider", "message": "it is gone", "waits": waits });
+            serde_json::from_value(error).expect("it reads")
+        };
+        for (at, case) in results.cases.iter_mut().enumerate() {
+            for trial in &mut case.trials {
+                trial.passed = false;
+                trial.failures.clear();
+                trial.error = Some(error(3 * at));
+            }
+        }
+
+        let why = WhyNotJudged::of(results.cases.iter(), "m");
+
+        let said = "it is gone (after 3 waits it still did not answer)";
+        assert_eq!(why.the_one().as_deref(), Some(said));
+    }
+
+    #[test]
     fn a_change_goes_by_judged_answers_and_the_bar_is_said_apart() {
         let mut results = results();
         let comparison = results.comparison.as_mut().expect("there is one");
@@ -776,7 +900,7 @@ mod tests {
             to: 0.5,
             allowed: 0.1,
         };
-        let why = of_the_bar(&fell, results.comparison.as_ref());
+        let why = of_the_bar(&fell, &results);
         let said = "the pass rate fell 50.0 points from the baseline (100.0% to 50.0%, with \
                     answers that could not be judged counted as failed), more than the 10.0";
         assert!(why.starts_with(said), "{why}");

@@ -87,8 +87,8 @@ pub use lineup::{
     Pair, ReadLineup, StartLineup, StopLineup, WhyInTurn, WhyNotFinished, LINEUP_LAYOUT,
 };
 pub use results::{
-    Answers, CaseResult, DatasetInfo, EvalResults, RateInterval, Spread, Summary, TrialError,
-    TrialOutcome, TrialResult, RESULTS_LAYOUT,
+    AnsweredTrials, Answers, CaseResult, DatasetInfo, EvalResults, RateInterval, Spread, Summary,
+    TrialError, TrialOutcome, TrialResult, RESULTS_LAYOUT,
 };
 pub use running::{
     EvaluationEnding, EvaluationOver, EvaluationSoFar, EvaluationStarted, EvaluationWaits,

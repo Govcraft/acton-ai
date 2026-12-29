@@ -438,7 +438,77 @@ async fn a_provider_that_is_down_fails_the_trials_and_exits_5_not_8() {
     assert_eq!(results["verdict"]["passed"], false);
     assert_eq!(results["verdict"]["undecided"], true);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("could not be judged"), "{stderr}");
+    // The last line has the reason and nothing of a bar.
+    let last = stderr.lines().last().unwrap_or_default();
+    assert!(
+        last.starts_with("error: the evaluation could not be judged: "),
+        "{stderr}"
+    );
+    assert!(!last.contains("bar") && !last.contains("trial"), "{stderr}");
+}
+
+#[tokio::test]
+async fn the_report_names_who_answered_when_it_was_not_the_provider_asked() {
+    let first = MockServer::start_looping(vec![Round::refused(401, "no such key")]).await;
+    let backup = MockServer::start_looping(vec![Round::text("hello")]).await;
+    let case = |id: &str| json!({ "id": id, "input": "hi", "expect": { "contains": "hello" } });
+    let dir = project(&first, &[case("one"), case("two")]);
+    let config = format!(
+        r#"
+        default_provider = "first"
+
+        [providers.first]
+        type = "openai-compatible"
+        model = "large"
+        base_url = "{}"
+        api_key = "sk-wrong"
+        failover = ["backup"]
+
+        [providers.backup]
+        type = "openai-compatible"
+        model = "small"
+        base_url = "{}"
+        api_key = "sk-test"
+
+        [jobs.greet]
+        system_prompt = "Greet."
+        "#,
+        first.base_url(),
+        backup.base_url()
+    );
+    std::fs::write(dir.path().join("acton-ai.toml"), config).expect("config is written");
+    let eval = ["eval", "greet", "--dataset", "cases.jsonl"];
+
+    let before = acton(dir.path(), &[&eval[..], &["--out", "before"]].concat()).await;
+
+    assert_eq!(before.status.code(), Some(0), "{before:?}");
+    let stood_in = "'backup' (small) answered 2 of 2 trials, in the place of 'first'";
+    let text = String::from_utf8_lossy(&before.stdout).into_owned();
+    assert!(text.contains(stood_in), "{text}");
+    let results = read_json(&dir.path().join("before/results.json"));
+    assert_eq!(results["provider"]["name"], "first");
+    let by = json!({ "model": "small", "provider": "backup" });
+    assert_eq!(results["cases"][0]["trials"][0]["answered_by"], json!([by]));
+    assert_eq!(results["summary"]["answered_by"][0]["trials"], 2);
+
+    let after = [
+        &eval[..],
+        &["--baseline", "before/results.json", "--provider", "backup"],
+    ];
+    let after = acton(dir.path(), &after.concat()).await;
+    let text = String::from_utf8_lossy(&after.stdout).into_owned();
+    let said = "the baseline has answers of 'backup' (small), who stood in for";
+    assert!(text.contains(said) && !text.contains(stood_in), "{text}");
+
+    // Beside other models nobody stands in for one.
+    let both = [&eval[..], &["--model", "first", "--model", "backup"]].concat();
+    let both = acton(dir.path(), &both).await;
+    let text = String::from_utf8_lossy(&both.stdout).into_owned();
+    assert!(
+        text.contains("first  none of 2 trials could be judged"),
+        "{text}"
+    );
+    assert!(!text.contains("in the place of"), "{text}");
 }
 
 #[tokio::test]

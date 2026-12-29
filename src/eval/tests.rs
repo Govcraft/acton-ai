@@ -10,6 +10,7 @@ use super::verdict::Judged;
 use super::*;
 use crate::error::{ActonAIError, ActonAIErrorKind, FailureClass};
 use crate::prelude::BudgetScope;
+use crate::record::AnsweredBy;
 use crate::types::EvalId;
 use serde_json::json;
 
@@ -31,6 +32,7 @@ fn trial(number: usize, passed: bool) -> TrialResult {
         tool_calls: Vec::new(),
         history_shortened: false,
         cut_off: false,
+        answered_by: Vec::new(),
     }
 }
 
@@ -58,6 +60,7 @@ fn baseline(cases: &[(&str, f64)]) -> Baseline {
                 trials_excused: Vec::new(),
             })
             .collect(),
+        stand_ins: Vec::new(),
     }
 }
 
@@ -79,6 +82,7 @@ fn failing_with(mut case: CaseResult, kind: &str) -> CaseResult {
         trial.error = Some(TrialError {
             kind: kind.to_string(),
             message: "it failed".to_string(),
+            waits: 0,
         });
     }
     case
@@ -437,11 +441,7 @@ fn a_verdict_counts_what_could_not_be_judged_and_what_was_not_sent() {
     );
     assert_eq!(
         reasons(&[failing_with(case("a", 0, 1), "provider")]),
-        [
-            "the only trial could not be judged",
-            "1 trial failed at the provider, and had it passed the bar would have been met, so \
-             this run does not show worse answers",
-        ]
+        ["the only trial could not be judged: it failed"]
     );
     assert_eq!(
         reasons(&[down, case("b", 1, 2)]),
@@ -493,11 +493,86 @@ fn a_grader_that_ran_for_no_answer_is_not_a_worse_model() {
     let error = trial.error.as_ref().expect("it was not judged");
     assert_eq!(error.kind, "grader");
     assert!(trial.failures.is_empty());
-    assert_eq!(
-        said(&results.verdict)[1],
-        "the grader could not judge 2 trials, and had they passed the bar would have been met, \
-         so this run does not show worse answers"
-    );
+    // There is nothing to hold against the bar, so nothing is said of it.
+    let [why] = said(&results.verdict).try_into().expect("one reason");
+    let nothing = format!("none of 2 trials could be judged: {}", error.message);
+    assert_eq!(why, nothing);
+}
+
+fn by(provider: &str, model: &str) -> AnsweredBy {
+    let by = json!({ "provider": provider, "model": model });
+    serde_json::from_value(by).expect("it reads")
+}
+
+/// Trials that these answered, of a job addressed to `first` with `m`.
+fn answered(trials: &[&[(&str, &str)]]) -> EvalResults {
+    let trials = trials.iter().enumerate().map(|(at, them)| TrialResult {
+        answered_by: them.iter().map(|(it, model)| by(it, model)).collect(),
+        ..trial(at + 1, true)
+    });
+    let mut results = results_of(trials.collect());
+    results.provider = json!({ "name": "first", "model": "m" });
+    results
+}
+
+#[test]
+fn trials_say_who_answered_in_the_place_of_the_one_asked() {
+    let first = ("first", "m");
+    let results = answered(&[
+        &[first],
+        &[first, ("backup", "m")],
+        &[("backup", "m")],
+        &[("first", "small")],
+        &[],
+    ]);
+
+    let others = results.stand_ins();
+    let counts: Vec<_> = others.iter().map(|it| (it.trials, it.in_part)).collect();
+    assert_eq!(counts, [(2, 1), (1, 0)]);
+    assert_eq!(others[0].by, by("backup", "m"));
+    // The fallback model of the same provider is another model too.
+    assert_eq!(others[1].by, by("first", "small"));
+    assert!(others.iter().all(|it| it.of == 4), "{others:?}");
+
+    assert!(answered(&[&[first], &[first]]).stand_ins().is_empty());
+}
+
+#[test]
+fn a_comparison_knows_who_answered_the_earlier_run() {
+    let backup: &[(&str, &str)] = &[("backup", "b")];
+    let before = answered(&[backup, backup]);
+    let folder = tempfile::tempdir().expect("a folder");
+    let file = folder.path().join("results.json");
+    let mut saved = serde_json::to_value(&before).expect("it is JSON");
+    std::fs::write(&file, saved.to_string()).expect("it is written");
+    let read = Baseline::read(&file).expect("it reads");
+    let now = answered(&[&[("first", "m")], &[("first", "m")]]);
+
+    for baseline in [
+        &read,
+        &Baseline::of("before", &before).expect("it is whole"),
+    ] {
+        let comparison = now.compared_with(baseline).expect("they share a case");
+        assert_eq!(comparison.baseline_stand_ins, before.stand_ins());
+    }
+
+    // A file from before this was kept says nothing of it.
+    saved["summary"]
+        .as_object_mut()
+        .expect("one")
+        .remove("answered_by");
+    for trial in saved["cases"][0]["trials"].as_array_mut().expect("some") {
+        trial.as_object_mut().expect("one").remove("answered_by");
+    }
+    std::fs::write(&file, saved.to_string()).expect("it is written");
+    assert!(Baseline::read(&file)
+        .expect("it reads")
+        .stand_ins
+        .is_empty());
+    assert!(EvalResults::read(&file)
+        .expect("it reads")
+        .stand_ins()
+        .is_empty());
 }
 
 /// A trial with an answer on which the grader panicked.
@@ -867,6 +942,7 @@ fn an_outage_before_the_cap_does_not_count_against_the_job() {
     outage.error = Some(TrialError {
         kind: "provider".to_string(),
         message: "down".to_string(),
+        waits: 0,
     });
     let results = capped(vec![outage], Bar::every_trial(), None);
 
