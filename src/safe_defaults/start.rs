@@ -53,6 +53,8 @@ use crate::tools::sandbox::HardeningMode;
 pub struct SafeStart {
     /// `None` for a run without tools.
     defaults: Option<SafeDefaults>,
+    /// Whether the settings keep what is left out because it has no tools.
+    keeps_left_out: bool,
     attended: bool,
     follows_auto: bool,
     sign_ins: Vec<PathBuf>,
@@ -64,6 +66,7 @@ impl SafeStart {
     fn with(defaults: Option<SafeDefaults>) -> Self {
         Self {
             defaults,
+            keeps_left_out: false,
             attended: true,
             follows_auto: false,
             sign_ins: Vec::new(),
@@ -85,6 +88,21 @@ impl SafeStart {
     /// rules, MCP servers and skills are left out with them.
     pub fn without_tools() -> Self {
         Self::with(None)
+    }
+
+    /// A runtime without tools that holds what others share, which are
+    /// launched [`beside`](ActonAIBuilder::beside) it.
+    ///
+    /// It uses the configuration's sandbox, tool rules, MCP servers and
+    /// skills as little as [`without_tools`](Self::without_tools) does. Its
+    /// settings still say what the configuration says of them, such as
+    /// whether the sandbox is on: they are the settings of the others too,
+    /// whose tools go by them.
+    pub fn to_share() -> Self {
+        Self {
+            keeps_left_out: true,
+            ..Self::without_tools()
+        }
     }
 
     fn defaults(mut self, change: impl FnOnce(SafeDefaults) -> SafeDefaults) -> Self {
@@ -278,11 +296,16 @@ impl ActonAIBuilder {
                 self.with_safe_defaults(config, defaults)?
             }
             None => {
+                let whole = start.keeps_left_out.then(|| config.clone());
                 config.mcp_servers.clear();
                 config.skills = None;
                 config.sandbox = None;
                 config.tool_policy = None;
-                self.apply_config(config)?
+                let mut builder = self.apply_config(config)?;
+                if let Some(whole) = whole {
+                    builder.config_kept.is_all_of(&whole);
+                }
+                builder
             }
         };
         // The process can change its folder, and the sandbox takes no

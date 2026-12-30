@@ -266,6 +266,39 @@ async fn a_start_without_tools_leaves_out_everything_that_is_about_them() {
     ai.shutdown().await.unwrap();
 }
 
+/// They are the settings of the runtimes beside it, whose tools go by them.
+#[tokio::test]
+async fn a_start_to_share_says_how_the_others_run() {
+    let toml = "[sandbox]\nenabled = false\n\
+                [mcp_servers.gone]\ncommand = \"/not/a/program\"\n\
+                [skills]\npaths = [\"/not/a/folder\"]\n\
+                [tool_policy]\ndeny = [\"web_fetch\"]\n";
+    let home = started(from_str(toml).expect("it parses"), SafeStart::to_share())
+        .await
+        .expect("nothing that is about tools can fail it");
+    assert!(!home.has_builtins());
+    assert!(home.mcp().is_none());
+
+    let folder = tempfile::tempdir().expect("a folder");
+    let server = MockServer::start(Vec::new()).await;
+    let ai = ActonAI::builder()
+        .app_name("my-app")
+        .provider(ProviderConfig::openai_compatible(server.base_url(), "mock"))
+        .safe_start(unsandboxed(""), SafeStart::new(folder.path()).ask(yes))
+        .expect("the config applies")
+        .beside(&home)
+        .launch()
+        .await
+        .expect("it starts");
+    for one in [&home, &ai] {
+        let list = one.list_settings().await.expect("the keeper answers");
+        let sandbox = list.get("sandbox.enabled").expect("it is listed");
+        assert_eq!(sandbox.value, Some(toml::Value::Boolean(false)));
+    }
+    ai.shutdown().await.unwrap();
+    home.shutdown().await.unwrap();
+}
+
 /// Several runtimes in one run: each launch looks again.
 #[tokio::test]
 async fn the_next_start_sees_a_sign_in_made_since_the_last() {

@@ -104,7 +104,7 @@ impl ActonAIBuilder {
     /// let config = acton_ai::config::load()?;
     /// // No tools: it holds what the others share.
     /// let home = ActonAI::builder()
-    ///     .apply_config(config.clone())?
+    ///     .safe_start(config.clone(), SafeStart::to_share())?
     ///     .launch()
     ///     .await?;
     /// let site = ActonAI::builder()

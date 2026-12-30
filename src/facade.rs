@@ -3032,7 +3032,7 @@ pub struct ActonAIBuilder {
     early_actors: Vec<EarlyActor>,
     /// What the configuration said, for the runtime's configuration
     /// keeper: without its credentials, and with the file it came from.
-    config_kept: crate::config::keeper::Kept,
+    pub(crate) config_kept: crate::config::keeper::Kept,
 }
 
 /// Another runtime's books, for one that spends on them.
