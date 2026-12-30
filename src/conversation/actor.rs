@@ -199,6 +199,8 @@ pub(super) struct Dialogue {
     pub(super) exit_tool_enabled: Arc<AtomicBool>,
     /// Whether a turn's tool calls and their results stay in the history.
     pub(super) keep_tool_rounds: bool,
+    /// Whether the turns' requests wait for room under a spending cap.
+    pub(super) waits_for_room: bool,
     /// The cap on what tool calls returned, when one was set.
     pub(super) tool_history_tokens: Option<usize>,
     /// What the person added to the last message sent while the model worked
@@ -644,6 +646,9 @@ impl Dialogue {
             .keeps_tool_work(self.keep_tool_rounds)
             .with_tool_specs(self.tools.iter().map(SharedToolSpec::to_tool_spec));
 
+        if self.waits_for_room {
+            prompt = prompt.wait_for_room();
+        }
         if self.window_is_own {
             prompt = prompt.history_window(HistoryWindow::of(self.context_window.as_ref()));
         }

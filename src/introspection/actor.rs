@@ -218,6 +218,8 @@ impl IntrospectionActor {
                 // told by its `TurnFinished`.
                 TurnLifecycle::RoundsRepeating { .. }
                 | TurnLifecycle::ContextCompacting { .. }
+                | TurnLifecycle::WaitingForRoom { .. }
+                | TurnLifecycle::WaitForRoomOver { .. }
                 | TurnLifecycle::ContextMeasured { .. }
                 | TurnLifecycle::ContextTrimmed { .. } => {}
             }

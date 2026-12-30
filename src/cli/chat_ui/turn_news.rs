@@ -7,7 +7,7 @@
 
 use crate::session::note::Tool;
 use crate::session::row::{Added, Answer};
-use crate::session::view::RunningTurn;
+use crate::session::view::{RunningTurn, Step};
 use std::borrow::Borrow;
 
 /// One new piece of a turn.
@@ -24,6 +24,21 @@ pub(super) enum News<'turn> {
     Returned(&'turn Tool),
     /// The model has read this message of the person's.
     WentIn(&'turn Added),
+}
+
+/// What to say while a request of the turn, or of an agent at work for it,
+/// waits for others near a spending cap.
+pub(super) fn waits_for_room(turn: &RunningTurn) -> Option<String> {
+    let who = match (turn.step, turn.agents_waiting_for_room) {
+        (Step::Stopping, _) => return None,
+        (Step::WaitingForRoom, _) => "waits".to_string(),
+        (_, 0) => return None,
+        (_, 1) => "1 agent waits".to_string(),
+        (_, count) => format!("{count} agents wait"),
+    };
+    Some(format!(
+        "({who} for other requests to finish: together they could cross the cap)"
+    ))
 }
 
 /// How much of a turn the screen has drawn.
@@ -132,7 +147,6 @@ mod tests {
     use super::*;
     use crate::session::note::{Consent, Returned};
     use crate::session::row::{Question, RowId};
-    use crate::session::view::Step;
     use crate::types::TurnId;
     use serde_json::json;
     use std::sync::Arc;
@@ -217,19 +231,28 @@ mod tests {
         assert!(told(&mut drawn, &answer("A longer text", vec![], vec![])).is_empty());
     }
 
+    fn a_turn() -> RunningTurn {
+        RunningTurn {
+            row: RowId::new(),
+            turn: TurnId::new(),
+            text: Arc::default(),
+            round_at: 0,
+            tools: Arc::default(),
+            for_agents: Arc::default(),
+            added: Arc::default(),
+            agents_waiting_for_room: 0,
+            step: Step::Answering,
+            since: crate::clock::EventTime::wall_clock(),
+        }
+    }
+
     /// Nothing of a chat tells the reader more than the text it finds.
     #[test]
     fn a_request_that_broke_off_is_told_apart_from_the_one_in_its_place() {
         let turn = |text: &str, round_at: usize| RunningTurn {
-            row: RowId::new(),
-            turn: TurnId::new(),
             text: text.into(),
             round_at,
-            tools: Arc::default(),
-            for_agents: Arc::default(),
-            added: Arc::default(),
-            step: Step::Answering,
-            since: crate::clock::EventTime::wall_clock(),
+            ..a_turn()
         };
         let read = |drawn: &mut Drawn, turn: &RunningTurn| {
             let news = drawn.running(turn).into_iter();
@@ -247,5 +270,25 @@ mod tests {
         let end = answer("I look.The salt was gone.", vec![], vec![]);
         assert_eq!(told(&mut drawn, &end), ["↺", "The salt was gone."]);
         assert!(told(&mut drawn, &end).is_empty());
+    }
+
+    #[test]
+    fn a_wait_near_a_cap_is_said_for_the_turn_or_its_agents() {
+        let said = |step: Step, agents_waiting_for_room: usize| {
+            waits_for_room(&RunningTurn {
+                agents_waiting_for_room,
+                step,
+                ..a_turn()
+            })
+        };
+        let why = "for other requests to finish: together they could cross the cap";
+        assert_eq!(said(Step::Working, 0), None);
+        let own = said(Step::WaitingForRoom, 0);
+        assert_eq!(own, Some(format!("(waits {why})")));
+        let one = said(Step::Working, 1);
+        assert_eq!(one, Some(format!("(1 agent waits {why})")));
+        let two = said(Step::Working, 2);
+        assert_eq!(two, Some(format!("(2 agents wait {why})")));
+        assert_eq!(said(Step::Stopping, 2), None);
     }
 }

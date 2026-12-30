@@ -616,13 +616,24 @@ pub(crate) struct RequestOver {
     pub(crate) key: String,
 }
 
+/// Asks the accountant to let one request go, like [`ReserveBudget`], unless
+/// it would have to wait for that as a [`ReserveInTurn`].
+///
+/// For whoever says that it waits before it does. The difference to a
+/// [`ReserveBudget`] is that it does not pass those that wait already.
+#[acton_message]
+pub(crate) struct ReserveIfRoom(pub(crate) ReserveBudget);
+
+impl Request for ReserveIfRoom {
+    type Response = BudgetDecision;
+}
+
 /// Asks the accountant to let one request go, like [`ReserveBudget`], and to
 /// answer only when there is room for it beside the requests on their way.
 ///
 /// It is refused when a cap is reached, and never because of what others
-/// could still cost: then it waits its turn. For work that nobody watches and
-/// that is sent several at a time, such as the trials of an evaluation. Books
-/// with a ledger answer at once, as they do a [`ReserveBudget`].
+/// could still cost: then it waits its turn. Books with a ledger answer at
+/// once, as they do a [`ReserveBudget`].
 ///
 /// A caller that leaves takes its place in the queue back with
 /// [`ReleaseBudget`]. One whose accountant stops gets no reply.
@@ -1228,10 +1239,23 @@ impl CostAccountant {
     fn reserve_beside_others(&mut self, request: &ReserveBudget, now_ms: i64) -> BudgetDecision {
         let hold = self.most_of(request, now_ms);
         let decision = self.decide_beside(&hold, &[]);
-        if decision == BudgetDecision::Allowed {
+        self.goes_if_allowed(hold, &decision);
+        decision
+    }
+
+    /// The same for a request that lets those that wait go first.
+    fn reserve_behind_the_queue(&mut self, request: &ReserveBudget, now_ms: i64) -> BudgetDecision {
+        let hold = self.most_of(request, now_ms);
+        let decision = self.decide_beside(&hold, &self.waiting);
+        self.goes_if_allowed(hold, &decision);
+        decision
+    }
+
+    /// Notes a request as on its way, if `decision` lets it go.
+    fn goes_if_allowed(&mut self, hold: SpendHold, decision: &BudgetDecision) {
+        if *decision == BudgetDecision::Allowed {
             self.on_their_way.insert(hold.key.clone(), hold);
         }
-        decision
     }
 
     /// Decides about a request, and returns the answer that is due now and
@@ -1281,9 +1305,7 @@ impl CostAccountant {
             match self.decide_beside(&one.hold, &ahead) {
                 BudgetDecision::OthersOnTheirWay(_) => ahead.push(one),
                 decision => {
-                    if decision == BudgetDecision::Allowed {
-                        self.on_their_way.insert(one.hold.key.clone(), one.hold);
-                    }
+                    self.goes_if_allowed(one.hold, &decision);
                     answers.push((one.asker, decision));
                 }
             }
@@ -1512,6 +1534,20 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
         Reply::pending(write_and_tell(batch, answer.into_iter().collect()))
     });
 
+    // The same for a request that waits next, should there be no room for it.
+    builder.mutate_on::<ReserveIfRoom>(|actor, envelope| {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let asker = envelope.reply_envelope();
+        let ReserveIfRoom(request) = envelope.message();
+        if actor.model.ledger.is_none() {
+            let decision = actor.model.reserve_behind_the_queue(request, now_ms);
+            return Reply::pending(tell_all(vec![(asker, decision)]));
+        }
+        let (answer, batch) = actor.model.answer(request, asker, now_ms);
+        let batch = batch.map(|(journal, batch)| (envelope.new_envelope(&journal), batch));
+        Reply::pending(write_and_tell(batch, answer.into_iter().collect()))
+    });
+
     // The same for a request that can wait. Without a ledger it is answered
     // when there is room for it, which may be now.
     builder.mutate_on::<ReserveInTurn>(|actor, envelope| {
@@ -1606,8 +1642,6 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
         })
     });
 
-    // Nobody waits for the answer any more. A ledger goes by what the
-    // provider says instead, which may still be charged for it.
     #[cfg(test)]
     builder.mutate_on::<AskQueued>(|actor, envelope| {
         let reply = envelope.reply_envelope();
@@ -1616,6 +1650,8 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
         Reply::pending(async move { reply.send(Queued(keys)).await })
     });
 
+    // Nobody waits for the answer any more. A ledger goes by what the
+    // provider says instead, which may still be charged for it.
     builder.mutate_on::<RequestOver>(|actor, envelope| {
         let answers = actor.model.over(&envelope.message().key);
         Reply::pending(tell_all(answers))
@@ -3299,6 +3335,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_request_that_asks_first_does_not_pass_those_that_wait() {
+        let mut app = ActonApp::launch_async().await;
+        let budget = crate::accounting::Budget::usd(0.65).provider("other", 1.0);
+        let accountant = without_a_ledger(&mut app, budget).await;
+        let first = accountant.ask(ReserveIfRoom(request("a"))).await;
+        assert_eq!(first, Ok(BudgetDecision::Allowed));
+        let large = waits(&accountant, request("b")).await;
+
+        // It would fit beside the first, and there is somebody before it.
+        let small = accountant.ask(ReserveIfRoom(request_named("c"))).await;
+        assert!(matches!(small, Ok(BudgetDecision::OthersOnTheirWay(_))));
+        assert_eq!(queued(&accountant).await, ["b"], "asking takes no place");
+
+        is_over(&accountant, "a").await;
+        assert_eq!(large.await.unwrap(), Ok(BudgetDecision::Allowed));
+        let small = accountant.ask(ReserveIfRoom(request_named("c"))).await;
+        assert_eq!(small, Ok(BudgetDecision::Allowed));
+        app.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_request_under_another_cap_does_not_wait_behind() {
         let mut app = ActonApp::launch_async().await;
         let budget = crate::accounting::Budget::usd(10.0)
@@ -3521,10 +3578,10 @@ mod tests {
             relay: None,
         };
 
-        let hold = crate::prompt::reserve_budget(&books, "claude", "sonnet", &request(), false)
+        let hold = crate::prompt::reserve_budget(&books, "claude", "sonnet", &request(), None)
             .await
             .expect("the first request fits");
-        let refused = crate::prompt::reserve_budget(&books, "claude", "sonnet", &request(), false)
+        let refused = crate::prompt::reserve_budget(&books, "claude", "sonnet", &request(), None)
             .await
             .err()
             .expect("a second does not fit beside it");
@@ -3535,7 +3592,7 @@ mod tests {
 
         let mut again = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                match crate::prompt::reserve_budget(&books, "claude", "sonnet", &request(), false)
+                match crate::prompt::reserve_budget(&books, "claude", "sonnet", &request(), None)
                     .await
                 {
                     Ok(hold) => return hold,

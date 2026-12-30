@@ -807,6 +807,7 @@ impl Making<'_> {
             .conversation(&self.rt.ai)
             .system(system)
             .sampling(settings.sampling())
+            .wait_for_room()
             .with_exit_tool();
         // Always there, so that asking for a plan changes nothing at the
         // start of what the model is sent.

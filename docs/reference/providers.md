@@ -463,7 +463,8 @@ What a request costs is known when it has ended, so several at once could each f
 - The error is `OthersOnTheirWay`, for which `is_budget_exceeded()` is true. The cap is not reached: send the request again when the others have ended. To send more at once, lower `max_tokens` or raise the cap.
 - A request that is alone on its way is never refused for its size, only once the cap is reached. A small cap with a large `max_tokens` works, one request at a time. That one request can cross the cap.
 - The room is free again when a request ends, fails or is cancelled, also when its runtime is shut down first. What a cancelled request used is counted once its provider says how it ended.
-- `prompt(..).wait_for_room()` lets a request wait for the others instead, first come first served. It is then refused only when the cap is reached. The trials of an evaluation and the runs of `/again` always wait.
+- `prompt(..).wait_for_room()` lets a request wait for the others instead, first come first served. It is then refused only when the cap is reached. `conversation().wait_for_room()` does so for every turn of a conversation. The agents a waiting turn delegates to wait as well, and the wait doesn't count toward the time their task has. The chats of `acton-ai chat`, the trials of an evaluation and the runs of `/again` always wait.
+- A request that waits is announced with `TurnLifecycle::WaitingForRoom`, and the end of its wait with `TurnLifecycle::WaitForRoomOver`. A chat session shows it as `Step::WaitingForRoom`, and counts the agents that wait in `agents_waiting_for_room`. Stopping the turn or closing the chat ends the wait and gives up the place.
 
 With a ledger file, which the next section describes, the rules are stricter: a request that is alone is refused too when it does not fit, and nothing waits.
 

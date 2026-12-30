@@ -49,7 +49,7 @@ use crate::memory::{ConversationCleared, MemoryNews, NewsTold, ReleaseSession};
 use crate::messages::{Content, Message, TurnLifecycle};
 use crate::prompt::BackgroundTurn;
 use crate::providers::ProviderInfo;
-use crate::record::{LetGo, Recorded, TurnEnding, TurnOver};
+use crate::record::{HistoryRoom, LetGo, Recorded, TurnEnding, TurnOver};
 use crate::shell::{
     command_in, note_of_a_lost, CommandEnded, CommandPrinted, Ending, OutputLine, OutputShown,
     RunCommand, StopCommand,
@@ -895,7 +895,7 @@ pub(super) fn configure(
     asked::handlers(chat);
     choices::handlers(chat);
     next::handlers(chat);
-    room::handlers(chat);
+    from_the_engine(chat);
     back::handlers(chat);
     when_done::handlers(chat);
     beside::handlers(chat);
@@ -1031,6 +1031,45 @@ fn from_a_front_end(chat: &mut ManagedActor<Idle, ChatSession>) {
             close(actor, &mut doing);
         }
         doing.all()
+    });
+}
+
+/// The engine tells of every turn it runs, those of agents and other chats
+/// too.
+fn from_the_engine(chat: &mut ManagedActor<Idle, ChatSession>) {
+    chat.mutate_on::<TurnLifecycle>(|actor, ctx| match ctx.message() {
+        TurnLifecycle::ContextMeasured {
+            turn_id,
+            history_tokens,
+            history_room,
+            ..
+        } => {
+            let room = HistoryRoom {
+                used: *history_tokens,
+                available: *history_room,
+            };
+            room::measured(&mut actor.model, turn_id, room);
+            Reply::ready()
+        }
+        TurnLifecycle::WaitingForRoom {
+            turn_id, begun_by, ..
+        } => {
+            let by = turn_id.clone();
+            let turn = begun_by.as_ref().unwrap_or(turn_id).clone();
+            if actor.model.rules.running_turn() != Some(&turn) {
+                return Reply::ready();
+            }
+            apply(actor, |_| Event::WaitsForRoom { turn, by }).0.all()
+        }
+        // One whose turn ended while it waited has no other end.
+        TurnLifecycle::WaitForRoomOver { turn_id, .. }
+        | TurnLifecycle::TurnFinished { turn_id, .. }
+            if actor.model.rules.waits_for_room(turn_id) =>
+        {
+            let by = turn_id.clone();
+            apply(actor, |_| Event::WaitForRoomOver { by }).0.all()
+        }
+        _ => Reply::ready(),
     });
 }
 
@@ -2387,6 +2426,7 @@ mod tests {
             tools: Arc::default(),
             for_agents: Arc::default(),
             added: Arc::default(),
+            agents_waiting_for_room: 0,
             round_at: 0,
             step: Step::Answering,
             since: ai.now(),

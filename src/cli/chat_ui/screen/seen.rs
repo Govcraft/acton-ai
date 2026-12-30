@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::{Ended, Line, Screen};
+use super::{Ended, Line, Screen, Step as Shows};
 use crate::cli::chat_ui::agents_md;
 use crate::cli::chat_ui::receipt::{Brief, Plans, Spends};
 use crate::cli::chat_ui::skills;
@@ -358,8 +358,15 @@ impl Screen {
         };
         let news = drawn.running(turn);
         self.turn_went_on(&news, now);
+        if turn.step == Step::WaitingForRoom {
+            self.step(Shows::Room, now);
+        } else if self.turn.as_ref().is_some_and(|it| it.step == Shows::Room) {
+            // The request goes out next.
+            self.step(Shows::Waiting, now);
+        }
         if let Some(shown) = self.turn.as_mut() {
             shown.stopping |= turn.step == Step::Stopping;
+            shown.agents_waiting = turn.agents_waiting_for_room;
         }
     }
 

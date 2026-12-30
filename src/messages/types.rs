@@ -980,6 +980,33 @@ pub enum TurnLifecycle {
         /// The turn whose history is being summarized.
         turn_id: TurnId,
     },
+    /// A request of a turn waits until others on their way have ended,
+    /// because together they could cross a spending cap.
+    ///
+    /// Published only for a turn whose requests may wait, see
+    /// [`PromptBuilder::wait_for_room`](crate::prompt::PromptBuilder::wait_for_room),
+    /// and only when one really has to. [`Self::WaitForRoomOver`] follows, or
+    /// the turn's [`Self::TurnFinished`] when the turn ends while it waits.
+    /// The request may be one for a summary of the turn's history.
+    #[non_exhaustive]
+    WaitingForRoom {
+        /// The turn whose request waits.
+        turn_id: TurnId,
+        /// The turn a caller started that this one works for, when an agent
+        /// runs it for another turn.
+        begun_by: Option<TurnId>,
+    },
+    /// The request that was [waiting for room](Self::WaitingForRoom) does not
+    /// wait any more: it goes to its provider, or it was refused because the
+    /// cap is reached.
+    #[non_exhaustive]
+    WaitForRoomOver {
+        /// The turn whose request waited.
+        turn_id: TurnId,
+        /// The turn a caller started that this one works for, when an agent
+        /// runs it for another turn.
+        begun_by: Option<TurnId>,
+    },
     /// How large a turn's history is as a round begins, and how much room
     /// the model has for it.
     ///

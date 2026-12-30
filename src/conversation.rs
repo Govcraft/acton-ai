@@ -1528,6 +1528,7 @@ pub struct ConversationBuilder {
     exit_tool_enabled: bool,
     keep_tool_rounds: Option<bool>,
     tool_history_tokens: Option<usize>,
+    waits_for_room: bool,
     /// Override for the per-turn context window. `Some(None)` = explicit
     /// opt-out; `Some(Some(cw))` = explicit override; `None` = inherit
     /// from the runtime at [`build`](Self::build).
@@ -1551,6 +1552,7 @@ impl ConversationBuilder {
             exit_tool_enabled: false,
             keep_tool_rounds: None,
             tool_history_tokens: None,
+            waits_for_room: false,
             context_window_override: None,
             tools: Vec::new(),
         }
@@ -1714,6 +1716,23 @@ impl ConversationBuilder {
     #[must_use]
     pub fn keep_tool_rounds(mut self, keep: bool) -> Self {
         self.keep_tool_rounds = Some(keep);
+        self
+    }
+
+    /// Lets the requests of this conversation wait when others that are still
+    /// on their way could use up what is left under a spending cap.
+    ///
+    /// Off, such a request is refused and its turn fails, though the cap is
+    /// not reached. Turn it on where several conversations are at work at
+    /// once, or one with several agents. It is
+    /// [`PromptBuilder::wait_for_room`](crate::prompt::PromptBuilder::wait_for_room)
+    /// for every turn, and for the agents that work for it. An open chat shows
+    /// a wait in its view, as
+    /// [`Step::WaitingForRoom`](crate::session::view::Step::WaitingForRoom) and
+    /// [`agents_waiting_for_room`](crate::session::view::RunningTurn::agents_waiting_for_room).
+    #[must_use]
+    pub const fn wait_for_room(mut self) -> Self {
+        self.waits_for_room = true;
         self
     }
 
@@ -1971,6 +1990,7 @@ impl ConversationBuilder {
             exit_requested: exit_requested.clone(),
             exit_tool_enabled: exit_tool_enabled.clone(),
             keep_tool_rounds: keeps_tool_rounds,
+            waits_for_room: self.waits_for_room,
             tool_history_tokens: self
                 .tool_history_tokens
                 .or_else(|| self.runtime.tool_history_tokens()),
