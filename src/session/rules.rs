@@ -862,6 +862,7 @@ impl Rules {
             last_turn: None,
             stand_in: None,
             unsaved: self.unsaved.clone(),
+            others_at_work: Arc::default(),
             room: None,
             settings: ChatSettings::default(),
             guard: Guard::default(),
@@ -1221,6 +1222,12 @@ impl Rules {
     /// after that is not part of the answer.
     fn at_work(&mut self, turn: &TurnId) -> Option<&mut LiveTurn> {
         self.live(turn).filter(|live| live.step != Step::Stopping)
+    }
+
+    /// Whether a turn or a command runs, or a tool of one still lets go.
+    pub(super) fn works(&self) -> bool {
+        let runs = matches!(self.running, Some(Running::Turn(_) | Running::Command(_)));
+        runs || !self.settling.is_empty()
     }
 
     /// Whether something has to end before the next thing starts.

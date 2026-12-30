@@ -29,6 +29,10 @@
 //!   person is away. Work that is followed at once by more, as with
 //!   messages that waited, is told at the end of the last. Work the person
 //!   stopped is not told.
+//! - Someone who is in the application and at another conversation,
+//!   [`Presence::Elsewhere`], is told nothing: the application shows how
+//!   each one [stands](Standing). A question they have not been to is told
+//!   once they leave the application.
 //! - A front end that cannot tell whether its window is in use says so with
 //!   [`Presence::Unknown`]. The person then counts as away once the
 //!   keyboard has been still for [`STILL`].

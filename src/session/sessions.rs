@@ -26,6 +26,7 @@
 //! the session that runs.
 
 use super::asked::{Attend, Presence};
+use super::beside::{AtWork, Beside, ChatWorks};
 use super::chat::{configure, Carried, ChatSession, Close, Opening, Setup, Stage, CLOSE_LIMIT};
 use super::choices::ChatSettings;
 use super::companions::Companions;
@@ -57,6 +58,10 @@ use std::time::Duration;
 /// take to do so.
 const ANSWERING: Duration = Duration::from_secs(5);
 
+/// How often a session is asked that does not answer. Each time may find it
+/// starting again.
+const TRIES: usize = 3;
+
 /// Supervises the open chats of a runtime. See the
 /// [module documentation](self).
 #[acton_actor]
@@ -68,6 +73,8 @@ pub struct Sessions {
     leaving: HashMap<usize, BackgroundTurn>,
     /// Who waits until a session is gone, by its number.
     waiting: Vec<(usize, OutboundEnvelope)>,
+    /// The chats that work, which every open one listens to.
+    at_work: tokio::sync::watch::Sender<AtWork>,
 }
 
 /// A chat that is open.
@@ -163,7 +170,12 @@ impl Session {
     /// long as they are needed in it, and never closes over something the
     /// store did not take. See [`when_done`](super::when_done).
     pub async fn close_when_done(&self) -> Option<StillOpen> {
-        self.heard(CloseWhenDone).await?.still_open
+        match self.heard(CloseWhenDone).await {
+            Some(answer) => answer.still_open,
+            // It was not heard, so nothing says that it closes.
+            None if self.is_open() => Some(self.view().still_open.unwrap_or(StillOpen::Works)),
+            None => None,
+        }
     }
 
     /// Takes [`close_when_done`](Self::close_when_done) back, for a person
@@ -177,7 +189,7 @@ impl Session {
                 return true;
             }
         } else if self.is_open() {
-            // It could not go on, and lets go of nothing.
+            // It could not go on, or does not answer, and lets go of nothing.
             return false;
         }
         self.left(CLOSE_LIMIT).await;
@@ -197,9 +209,10 @@ impl Session {
     }
 
     /// What the chat's actor answers, also when it has to start again before
-    /// it does. `None` when the chat has closed.
+    /// it does. `None` when the chat has closed, and when it is still open
+    /// and did not answer any of [`TRIES`].
     async fn heard<M: Request + Clone>(&self, message: M) -> Option<M::Response> {
-        loop {
+        for _ in 0..TRIES {
             let mut chat = self.chat.clone();
             let next = chat.status().generation().next();
             match self.running().await?.ask(message.clone()).await {
@@ -216,6 +229,8 @@ impl Session {
             // It may also have been too busy to answer in time.
             let _ = runtime::time::timeout(ANSWERING, changes).await;
         }
+        tracing::warn!("a session does not answer");
+        None
     }
 
     /// Closes the chat: stops what runs, saves what is not saved, and lets go
@@ -794,6 +809,18 @@ impl Sessions {
         !self.leaving.contains_key(&number) && !open.any(|session| session.number == number)
     }
 
+    /// Notes whether a chat works, for all the others.
+    fn works(&self, chat: &ConversationId, works: bool) {
+        self.at_work.send_if_modified(|at_work| {
+            if at_work.contains(chat) == works {
+                return false;
+            }
+            let others = at_work.iter().filter(|other| *other != chat);
+            *at_work = others.chain(works.then_some(chat)).cloned().collect();
+            true
+        });
+    }
+
     /// Starts it, with no chat open. It stops with the runtime, and every
     /// session with it: [close](Session::close) them first, or what is
     /// not saved is lost.
@@ -837,6 +864,7 @@ impl Sessions {
             let proposals = setup.proposals.clone();
             actor.model.started += 1;
             let number = actor.model.started;
+            let at_work = actor.model.at_work.subscribe();
             let config = ActorConfig::for_supervised_child(
                 format!("chat-{number}"),
                 actor.handle().clone(),
@@ -848,6 +876,7 @@ impl Sessions {
                     actor
                         .supervise_deferred::<ChatSession, _>(config, move |chat| {
                             configure(chat, &setup, number);
+                            chat.model.beside = Beside::of(at_work.clone());
                         })
                         .map_err(|error| error.to_string())
                 });
@@ -902,6 +931,7 @@ impl Sessions {
             let Some(session) = actor.model.open.remove(conversation) else {
                 return;
             };
+            actor.model.works(conversation, false);
             // Letting go of a child waits for this actor's mailbox, so it is
             // done beside it.
             let me = actor.handle().clone();
@@ -915,6 +945,14 @@ impl Sessions {
             };
             let leaving = BackgroundTurn::start(actor.handle(), leaving);
             actor.model.leaving.insert(number, leaving);
+        });
+        sessions.mutate_on_sync::<ChatWorks>(|actor, ctx| {
+            let told = ctx.message();
+            let open = actor.model.open.get(&told.conversation);
+            // One that has closed says nothing about the chat any more.
+            if open.is_some_and(|session| session.number == told.number) {
+                actor.model.works(&told.conversation, told.works);
+            }
         });
         sessions.mutate_on::<Left>(|actor, ctx| {
             let number = ctx.message().number;

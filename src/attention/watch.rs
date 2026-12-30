@@ -22,6 +22,10 @@ const MORE: Duration = Duration::from_secs(1);
 pub enum Presence {
     /// Its window is the one in use.
     Here,
+    /// They are in the application, and at something else in it, such as
+    /// another conversation. It shows how this one stands, so nothing is
+    /// told. What is still asked when they leave the application is.
+    Elsewhere,
     /// Another window is.
     Away,
     /// The front end cannot tell. The keyboard says it instead.
@@ -47,6 +51,8 @@ pub enum WorkEnd {
 pub enum Happened {
     /// The person came or left. Say [`Presence::Here`] or
     /// [`Presence::Away`] each time the window gains or loses the focus.
+    /// In an application with several conversations, the ones that are not
+    /// shown are told [`Presence::Elsewhere`] while it has the focus.
     Presence(Presence),
     /// The person used the keyboard.
     Typed,
@@ -166,8 +172,11 @@ impl Watch {
                 }
                 self.presence = presence;
                 self.since = now;
-                if presence == Presence::Here {
-                    self.over = None;
+                match (presence, &mut self.over) {
+                    (Presence::Here, over) => *over = None,
+                    // They are back, and see how it stands.
+                    (Presence::Elsewhere, Some(over)) => over.to_tell = false,
+                    _ => {}
                 }
             }
             Happened::Typed => {
@@ -200,7 +209,8 @@ impl Watch {
                 self.over = Some(Over {
                     at: now,
                     failed,
-                    to_tell: now.saturating_duration_since(since) >= LONG_WORK,
+                    to_tell: self.presence != Presence::Elsewhere
+                        && now.saturating_duration_since(since) >= LONG_WORK,
                 });
             }
             Happened::Asked(id) => self.asked.push(Asked {
@@ -228,10 +238,11 @@ impl Watch {
         }
     }
 
-    /// From when on the person counts as away. `None` while they are here.
+    /// From when on the person counts as away. `None` while they are in the
+    /// application.
     fn away_from(&self) -> Option<Instant> {
         match self.presence {
-            Presence::Here => None,
+            Presence::Here | Presence::Elsewhere => None,
             Presence::Away => Some(self.since),
             Presence::Unknown => Some(self.typed + STILL),
         }
@@ -409,6 +420,47 @@ mod tests {
             .at(9, Happened::Presence(Presence::Away));
         assert_eq!(seen.next(), None);
         assert_eq!(seen.watch.standing(), Standing::NeedsAnswer);
+    }
+
+    #[test]
+    fn someone_elsewhere_in_the_application_sees_how_it_stands_and_is_not_told() {
+        let mut story = Story::new(Presence::Elsewhere);
+        story.at(0, Happened::WorkBegan).at(60, FINISHED);
+        assert_eq!(story.next(), None);
+        assert_eq!(story.watch.standing(), Standing::Finished);
+        // It was there to see, so leaving brings nothing.
+        story.at(70, Happened::Presence(Presence::Away));
+        assert_eq!(story.next(), None);
+        assert_eq!(story.watch.standing(), Standing::Finished);
+        story.at(80, Happened::Presence(Presence::Here));
+        assert_eq!(story.watch.standing(), Standing::Quiet);
+
+        // Whoever comes back to the application sees it there too.
+        let mut back = Story::new(Presence::Away);
+        back.at(0, Happened::WorkBegan)
+            .at(60, FINISHED)
+            .at(60, Happened::Presence(Presence::Elsewhere))
+            .at(90, Happened::Presence(Presence::Away));
+        assert_eq!(back.next(), None);
+        assert_eq!(back.watch.standing(), Standing::Finished);
+    }
+
+    #[test]
+    fn a_question_still_open_when_they_leave_the_application_is_told() {
+        let mut story = Story::new(Presence::Elsewhere);
+        story.at(5, Happened::Asked(1));
+        assert_eq!(story.next(), None);
+        assert_eq!(story.watch.standing(), Standing::NeedsAnswer);
+        story.at(60, Happened::Presence(Presence::Away));
+        assert_eq!(story.next(), Some((About::Question, 60)));
+        assert_eq!(story.next(), None);
+
+        // They had read it before they went to another conversation.
+        let mut read = Story::new(Presence::Here);
+        read.at(5, Happened::Asked(1))
+            .at(9, Happened::Presence(Presence::Elsewhere))
+            .at(20, Happened::Presence(Presence::Away));
+        assert_eq!(read.next(), None);
     }
 
     #[test]

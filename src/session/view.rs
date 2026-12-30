@@ -24,7 +24,7 @@ use crate::record::{HistoryRoom, Recorded};
 use crate::session::note::Ending;
 use crate::stream::CollectedResponse;
 use crate::tools::present_plan::is_plan_note;
-use crate::types::TurnId;
+use crate::types::{ConversationId, TurnId};
 use std::sync::Arc;
 
 /// Everything there is to know about an open chat. Cheap to clone.
@@ -88,6 +88,16 @@ pub struct View {
     /// model is to answer from here on, and for a model whose window is not
     /// known.
     pub room: Option<HistoryRoom>,
+    /// The other open chats of the same [`Sessions`] in which a turn or a
+    /// command runs, the one that began first in front. They share the
+    /// runtime's workspace, so they may be changing the same files.
+    ///
+    /// Say so where the person answers a call.
+    /// [`FindSession::of`](super::sessions::FindSession::of) gives a chat's
+    /// name.
+    ///
+    /// [`Sessions`]: super::sessions::Sessions
+    pub others_at_work: Arc<[ConversationId]>,
     /// What is not in the store yet.
     pub unsaved: Unsaved,
     /// Whether the chat is [going back](super::back::GoBack) to an earlier

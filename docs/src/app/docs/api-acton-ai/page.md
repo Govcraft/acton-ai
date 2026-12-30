@@ -967,6 +967,7 @@ attention.happened(chat, Happened::WorkEnded(WorkEnd::Finished)).await;
 - It broadcasts a `Notice` when the person should be told something, once for each question and each piece of work. `about` says which: `Question`, `Finished` or `Failed`.
 - It broadcasts a `StandingChanged` when a conversation stands differently, for a mark in a list or a title.
 - Say `Presence::Here` and `Presence::Away` as the window gains and loses the focus. Without that, the person counts as away once no `Typed` has come for ten seconds.
+- An application with several conversations says `Presence::Elsewhere` for those it does not show, while it has the focus. Nothing is told of them then, because its list can mark how each one stands. A question that is still open when the person leaves the application is told.
 - Neither message holds anything a person, a model or a tool wrote. A notification can show on a locked screen, so keep it that way.
 - `Watch` has the rules without an actor, with the time given to it.
 
