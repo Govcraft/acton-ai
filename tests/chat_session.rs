@@ -516,9 +516,11 @@ async fn a_long_answer_is_shown_at_a_steady_pace() {
     timeout(PATIENCE, writes).await.expect("it ends");
     let took = begun.expect("it was shown").elapsed();
 
-    // It grows while it is written, and not once for each of its words.
+    // It grows while it is written, and not once for each of its words. A
+    // few views come beside the pace: the first words, the last ones, and
+    // what is told of the turn and shows the words so far with it.
     lengths.dedup();
-    let most = took.as_millis() / 40 + 3;
+    let most = took.as_millis() / 40 + 10;
     let shown = lengths.len();
     assert!(
         shown > 3 && shown as u128 <= most,

@@ -146,7 +146,10 @@ async fn a_sign_in_still_to_come_counts_where_a_person_is_asked() {
         let ai = started(unsandboxed(config), start).await.expect(what);
         let held = ai.safeguards();
         assert_eq!(held.shell_each_time, each_time, "{what}: {held:?}");
-        assert_eq!(!held.notices.is_empty(), each_time, "{what}: {held:?}");
+        // Other notices depend on whether whoever runs this has signed in.
+        let folder = sign_in.display().to_string();
+        let told = held.notices.iter().any(|notice| notice.contains(&folder));
+        assert_eq!(told, each_time, "{what}: {held:?}");
         ai.shutdown().await.unwrap();
     }
 
