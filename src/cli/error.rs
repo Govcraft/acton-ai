@@ -608,7 +608,7 @@ mod tests {
 
     #[test]
     fn each_kind_of_failure_has_its_own_exit_code() {
-        let cases: [(CliError, FailureClass, i32); 8] = [
+        let cases: [(CliError, FailureClass, i32); 9] = [
             (
                 CliError::configuration("bad"),
                 FailureClass::Configuration,
