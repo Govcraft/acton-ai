@@ -68,11 +68,12 @@ impl ActonAIBuilder {
     /// reached, and those on their way by then are let finish.
     ///
     /// `other` must outlive this runtime. Shutting this one down leaves
-    /// everything it shares open. When `other` is shut down first, this one
-    /// sends nothing more that nobody would count: its next request fails,
-    /// also in a turn that is going, and so does one that needs the sign-in.
-    /// A request on its way by then ends as usual. A ledger is charged the
-    /// most it could cost.
+    /// everything it shares open. When `other` is shut down first, nobody
+    /// counts any more. Where a cap holds, or the configuration can set one,
+    /// this one's next request then fails before it is sent, also in a turn
+    /// that is going. So does one that needs `other`'s sign-in. A request on
+    /// its way by then ends as usual, and a ledger is charged the most it
+    /// could cost.
     ///
     /// ```rust,ignore
     /// let config = acton_ai::config::load()?;
