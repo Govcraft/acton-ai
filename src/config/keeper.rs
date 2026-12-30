@@ -479,6 +479,11 @@ impl Kept {
         }
     }
 
+    /// The keeper has all of `config`, of which the runtime uses a part.
+    pub(crate) fn is_all_of(&mut self, config: &ActonAIConfig) {
+        self.shown = crate::config::scrub::scrub_secrets(config.clone());
+    }
+
     /// The runtime starts under the approval mode `mode`, which somebody
     /// named. Where that was not the configuration, it was the program.
     pub(crate) fn approval_is(&mut self, mode: ApprovalMode) {
