@@ -456,6 +456,17 @@ if let Some(budget) = &usage.budget {
 
 See the [budget example](../../examples/budget.rs) for per-provider limits and usage reports.
 
+### Requests that are sent at the same time
+
+What a request costs is known when it has ended, so several at once could each fit under a cap and cross it together. A request is therefore refused while others are on their way that, together with it, could use up what is left. The most one can cost is taken as one token for every three bytes of the request, plus the provider's whole `max_tokens` of output.
+
+- The error is `OthersOnTheirWay`, for which `is_budget_exceeded()` is true. The cap is not reached: send the request again when the others have ended. To send more at once, lower `max_tokens` or raise the cap.
+- A request that is alone on its way is never refused for its size, only once the cap is reached. A small cap with a large `max_tokens` works, one request at a time. That one request can cross the cap.
+- The room is free again when a request ends, fails or is cancelled, also when its runtime is shut down first. What a cancelled request used is counted once its provider says how it ended.
+- `prompt(..).wait_for_room()` lets a request wait for the others instead, first come first served. It is then refused only when the cap is reached. The trials of an evaluation and the runs of `/again` always wait.
+
+With a ledger file, which the next section describes, the rules are stricter: a request that is alone is refused too when it does not fit, and nothing waits.
+
 ### Keeping a budget across restarts
 
 A budget is counted in memory, so a restarted process starts from zero. Name a ledger file and spending is written to it and counted by the next process.
@@ -484,7 +495,7 @@ An application that starts one runtime after another in the same process can han
 
 An application that runs several runtimes at once, such as one for each folder it works in, launches one that lasts as long as the application and the others beside it with `ActonAIBuilder::beside(&home)`, from the same configuration. `safe_start` with `SafeStart::to_share()` launches the first one: it has no tools and starts no MCP server, and its settings still say what the configuration says of those, since they are the settings of the others too. They have one set of settings: a change made through one of them counts in all, and what code set on a runtime stays its own. Where their configurations differ, the value in `home` is in force. The approval mode is the exception: a runtime is launched with the stricter of its own and the one in force, and its own reaches no other. A mode that a person sets later is the mode of all of them, and their word is asked for if it loosens any. `Approvals::watch_mode` has the one a runtime rules by, for a screen that shows it. They have one set of books too, so a cap holds for all of them, and also one count of a provider's requests per minute, one circuit breaker for each provider, one ChatGPT sign-in, one audit trail and one checkpoint store. A provider that `home` does not have is counted there too, and the launch fails if a cap in dollars would not see what it spends. `spend_on(&home)` shares the books and nothing else.
 
-The cap holds for requests that several of them send at the same moment as it does for the requests of one runtime. With a ledger file the most a request can cost is set aside before it is sent, so together they are not let past the cap. Without one, a request is refused once the cap is reached, and those on their way by then are let finish. Shut `home` down last. When it goes first, settings can no longer be read or changed, and the others' next request under a cap or on its sign-in fails and is not sent.
+The cap holds for requests that several of them send at the same moment as it does for the requests of one runtime. Shut `home` down last. When it goes first, settings can no longer be read or changed, and the others' next request under a cap or on its sign-in fails and is not sent.
 
 A provider that reports no usage is counted by estimate: one token for every three bytes sent and received, which overstates most text. So is a request that was sent and never finished: cancelled, timed out or cut off, also before anything came back. One that was refused, by the provider or by a connection that could not be made, is not counted. `usage()` says how many requests were counted that way in `estimated_requests`.
 

@@ -18,6 +18,11 @@ pub(crate) struct Origin {
     pub(crate) agent: Option<String>,
     /// The call that asked for the turn. `None` unless it was delegated.
     pub(crate) delegation: Option<Delegation>,
+    /// Whether the turn's requests wait for room under a spending cap
+    /// instead of being refused, see
+    /// [`PromptBuilder::wait_for_room`](super::PromptBuilder::wait_for_room).
+    /// A turn it delegates does the same.
+    pub(crate) waits_for_room: bool,
 }
 
 impl Origin {
@@ -67,4 +72,7 @@ pub(crate) struct Delegation {
     /// call was made, this call included. Where the delegated turn's counts
     /// start when it keeps them itself.
     pub(crate) counts: TurnCounts,
+    /// Whether the delegating turn's requests wait for room under a cap, and
+    /// so those of the delegated one.
+    pub(crate) waits_for_room: bool,
 }

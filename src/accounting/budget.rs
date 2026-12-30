@@ -7,10 +7,15 @@
 //! loop asks the accountant whether the next request may go out, and a `Denied`
 //! answer becomes an
 //! [`ActonAIErrorKind::BudgetExceeded`](crate::error::ActonAIErrorKind::BudgetExceeded).
-//! A request already in flight when the ceiling is crossed still completes, so
-//! the worst-case overshoot is one request per concurrent prompt loop. Nothing
-//! here can cancel spending that has already happened; it can only refuse the
-//! next call.
+//! A request already in flight when the ceiling is crossed still completes.
+//! Nothing here can cancel spending that has already happened; it can only
+//! refuse the next call.
+//!
+//! What a request costs is known when it has ended. So that several at once
+//! don't cross a cap together, one is refused with
+//! [`BudgetDecision::OthersOnTheirWay`] while others are in flight that could
+//! use up the rest together with it. One that is alone is not refused for its
+//! size, so the worst-case overshoot is a single request.
 //!
 //! # Money is an integer
 //!
@@ -34,10 +39,11 @@ use crate::error::ActonAIError;
 pub(crate) use acton_inference_accounting::budget::{
     counted_tokens, crossings, decide, status, Spend,
 };
+pub(crate) use acton_inference_accounting::room_taken;
 use acton_inference_accounting::Budget as SpendingBudget;
 pub use acton_inference_accounting::{
-    BudgetConfig, BudgetDecision, BudgetEvent, BudgetScope, BudgetStatus, DollarCap, ScopeStatus,
-    SharedTokenCap, TokenStatus, TokensCapped, DEFAULT_WARN_AT_PERCENT,
+    BudgetConfig, BudgetDecision, BudgetEvent, BudgetScope, BudgetStatus, CapOn, DollarCap,
+    RoomTaken, ScopeStatus, SharedTokenCap, TokenStatus, TokensCapped, DEFAULT_WARN_AT_PERCENT,
 };
 use acton_reactive::prelude::*;
 use std::path::{Path, PathBuf};
@@ -380,8 +386,8 @@ impl Request for CheckBudget {
     type Response = BudgetDecision;
 }
 
-/// Asks the accountant whether a request may go out and, when the budget
-/// keeps a ledger, to set an estimate of the most it can cost aside.
+/// Asks the accountant whether a request may go out, and to count the most it
+/// can cost against the requests after it until it has ended.
 ///
 /// Sent by the prompt loop for every dispatch, after [`CheckBudget`], and
 /// for the summaries it requests when it compacts a conversation. With a
@@ -389,8 +395,16 @@ impl Request for CheckBudget {
 /// refused with [`BudgetDecision::WouldExceed`] when its estimated worst
 /// case does not fit under a cap. Requests are refused, not queued: one that
 /// does not fit while others are in flight is refused even if it would fit
-/// once they finish. Without a ledger the answer is the same as
-/// [`CheckBudget`]'s.
+/// once they finish.
+///
+/// Without a ledger a request is refused as with [`CheckBudget`], and with
+/// [`BudgetDecision::OthersOnTheirWay`] when others in flight together with
+/// it could cross a cap. One that is alone is not refused for its size.
+///
+/// A request that was allowed counts as in flight until the provider reports
+/// that it is [settled](crate::messages::RoundSettled). Whoever asks for one
+/// that is then not sent to a provider must send a [`ReleaseBudget`], or its
+/// room stays taken.
 #[acton_message]
 pub struct ReserveBudget {
     /// The configured provider name the request would go to.
@@ -408,8 +422,8 @@ impl Request for ReserveBudget {
     type Response = BudgetDecision;
 }
 
-/// Tells the accountant that a request it set money aside for never reached
-/// a provider, so nothing will report back for it.
+/// Tells the accountant that a request it allowed never reached a provider,
+/// so nothing will report back for it.
 ///
 /// The prompt loop sends it when a caller leaves between the reservation and
 /// the dispatch. Once a request has reached a provider, the provider's

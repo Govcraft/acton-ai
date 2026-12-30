@@ -10,6 +10,7 @@ use super::kept::Kept;
 use super::machine::{Command, CompactionPass, Event, Notice, Unserved};
 use super::tool_call::{Tool, ToolStep};
 use super::{check_budget, reserve_budget, CompactionGate, Origin, RoundResult, ToolSpec};
+use crate::accounting::Books;
 use crate::checkpoint::{CheckpointSink, TurnFingerprint};
 use crate::config::tool::Asker;
 use crate::conversation::{Added, AddedMessage};
@@ -44,7 +45,7 @@ pub(super) struct TurnDriver {
     /// The first is the caller's own.
     pub(super) candidates: Vec<(String, ActorHandle)>,
     /// `None` when nothing is capped.
-    pub(super) accountant: Option<ActorHandle>,
+    pub(super) books: Option<Books>,
     pub(super) policy: Option<ToolPolicy>,
     pub(super) audit: Option<(ActorHandle, crate::audit::AuditConfig)>,
     /// Where audit entries read their timestamps.
@@ -276,11 +277,11 @@ impl TurnDriver {
     /// Whether the budget lets any of the turn's providers take another
     /// request.
     async fn can_go_on(&self) -> bool {
-        let Some(accountant) = &self.accountant else {
+        let Some(books) = &self.books else {
             return true;
         };
         let providers = self.candidates.iter();
-        let asked = providers.map(|(name, _)| check_budget(accountant, name));
+        let asked = providers.map(|(name, _)| check_budget(&books.accountant, name));
         let answers = futures::future::join_all(asked).await;
         answers.iter().any(Result::is_ok)
     }
@@ -401,8 +402,8 @@ impl TurnDriver {
             }
         }
 
-        if let Some(accountant) = &self.accountant {
-            check_budget(accountant, name)
+        if let Some(books) = &self.books {
+            check_budget(&books.accountant, name)
                 .await
                 .map_err(Unserved::Rejected)?;
         }
@@ -456,12 +457,20 @@ impl TurnDriver {
                 .and_then(|tokens| usize::try_from(tokens).ok()),
         };
 
-        // With a budget that keeps a ledger, the most this request can cost
-        // is set aside before it is sent. A refusal here costs nothing and
-        // is not a round: nothing has been sent or recorded.
-        let hold = match &self.accountant {
-            Some(accountant) => {
-                match reserve_budget(accountant, name, configured_model, &request).await {
+        // The most this request can cost is set aside before it is sent. A
+        // refusal here costs nothing and is not a round: nothing has been
+        // sent or recorded.
+        let hold = match &self.books {
+            Some(books) => {
+                match reserve_budget(
+                    books,
+                    name,
+                    configured_model,
+                    &request,
+                    self.origin.waits_for_room,
+                )
+                .await
+                {
                     Ok(hold) => Some(hold),
                     Err(refused) => return Event::Unserved(Unserved::Rejected(refused)),
                 }

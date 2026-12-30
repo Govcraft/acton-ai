@@ -328,6 +328,9 @@ impl RecordedRequest<'_> {
 /// never waits on a particular caller, and only turns asking for individual
 /// tokens queue a copy alongside the collected text.
 ///
+/// `hold`, when there is one, is given up when this returns or is dropped,
+/// whichever way the request ended.
+///
 /// `noted`, when there is one, puts into the turn's record which model the
 /// request goes to, as soon as the provider says so.
 pub(super) async fn run_stream_round(
@@ -336,7 +339,7 @@ pub(super) async fn run_stream_round(
     request: LLMRequest,
     turn_id: &TurnId,
     line: Option<&Line>,
-    hold: Option<Hold>,
+    mut hold: Option<Hold>,
     mut noted: Option<RecordedRequest<'_>>,
 ) -> Result<RoundResult, ActonAIError> {
     let context = StreamContext::new(turn_id.clone(), request.correlation_id.clone());
@@ -356,7 +359,7 @@ pub(super) async fn run_stream_round(
     // The provider has the request and will say how it ends. Nothing is
     // awaited between the send and this line, so a caller that is stopped
     // cannot land in between.
-    if let Some(hold) = hold {
+    if let Some(hold) = &mut hold {
         hold.handed_over();
     }
 

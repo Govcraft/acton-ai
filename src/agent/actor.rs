@@ -399,7 +399,7 @@ fn begin(
     let turn_id = TurnId::new();
     let origin = Origin {
         agent: Some(setup.name()),
-        delegation: None,
+        ..Origin::default()
     };
     let turn = actor
         .model
@@ -523,7 +523,7 @@ fn configure_collaboration(builder: &mut ManagedActor<Idle, Agent>) {
 
         let origin = actor.model.setup.as_ref().map(|setup| Origin {
             agent: Some(setup.name()),
-            delegation: None,
+            ..Origin::default()
         });
         let deadline = msg.deadline.map(|limit| {
             let task_id = msg.task_id.clone();
@@ -571,6 +571,7 @@ fn configure_collaboration(builder: &mut ManagedActor<Idle, Agent>) {
             .unwrap_or(order.called_as);
         let origin = Origin {
             agent: Some(name),
+            waits_for_room: order.delegation.waits_for_room,
             delegation: Some(order.delegation),
         };
         start_task(
@@ -864,6 +865,7 @@ mod tests {
                 call: caller.clone(),
                 keeper: None,
                 counts: crate::policy::TurnCounts::new(),
+                waits_for_room: false,
             },
             recorder: None,
             files: None,

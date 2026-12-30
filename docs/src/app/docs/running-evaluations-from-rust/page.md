@@ -48,7 +48,7 @@ The program has to call `run_if_sandbox_child()` first in `main`, as for any job
 | Setting | What it does |
 | --- | --- |
 | `trials(3)` | Runs each case three times |
-| `at_once(4)` | Lets four trials go at once. They share a folder, unless each has a copy |
+| `at_once(4)` | Lets four trials go at once. They share a folder, unless each has a copy. Near a spending cap they wait for each other |
 | `grader(…)` | Judges each answer after its case's own checks |
 | `baseline(…)` | Compares with an earlier run, case by case |
 | `bar(…)` | The lowest pass rate, and how far it may fall from the baseline |

@@ -1138,6 +1138,13 @@ fn refusals_at_a_cap() -> Vec<String> {
             committed_tokens: 0,
             request_tokens: 2,
         },
+        ActonAIErrorKind::OthersOnTheirWay(crate::accounting::RoomTaken {
+            cap: crate::accounting::CapOn::SharedTokens("chatgpt".to_string()),
+            limit: 1,
+            spent: 0,
+            on_their_way: 1,
+            request: 1,
+        }),
     ]
     .into_iter()
     .map(|kind| ActonAIError::new(kind).to_string())

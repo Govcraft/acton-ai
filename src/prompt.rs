@@ -38,7 +38,9 @@
 //!     .await?;
 //! ```
 
-use crate::accounting::{BudgetDecision, CheckBudget, ReleaseBudget, ReserveBudget};
+use crate::accounting::{
+    Books, BudgetDecision, CheckBudget, ReleaseBudget, ReserveBudget, ReserveInTurn,
+};
 use crate::audit::{RecordTurn, RecordTurnDurably, TurnAuditOutcome, TurnRecord};
 use crate::checkpoint::{
     plan_from_record, CheckpointRecord, CheckpointSink, ResumePlan, TurnFingerprint, TurnInputs,
@@ -1382,6 +1384,27 @@ impl PromptBuilder {
         self
     }
 
+    /// Lets the prompt's requests wait when others that are still on their
+    /// way could use up what is left under a spending cap.
+    ///
+    /// What a request costs is known when it has ended. Without a
+    /// [ledger](crate::accounting::Budget::ledger) one is therefore refused
+    /// at once while others on their way, together with it, could cross the
+    /// cap, with the error kind
+    /// [`OthersOnTheirWay`](crate::error::ActonAIErrorKind::OthersOnTheirWay).
+    /// That suits a person, who can send it again. For work that nobody
+    /// watches and that is sent several at a time, call this: each request
+    /// then waits its turn, first come first served, and is refused only when
+    /// the cap is reached. The turns this one delegates do the same. The
+    /// trials of an evaluation always do.
+    ///
+    /// Books with a ledger answer at once, with or without this.
+    #[must_use]
+    pub fn wait_for_room(mut self) -> Self {
+        self.origin.waits_for_room = true;
+        self
+    }
+
     /// Limits how long each tool call in this prompt may run.
     ///
     /// A tool that runs out of time is stopped, and the model is told so it
@@ -2173,7 +2196,7 @@ impl PromptBuilder {
         let billed_provider = provider_name
             .clone()
             .unwrap_or_else(|| runtime.default_provider_name().to_string());
-        let accountant = runtime.budget_accountant().cloned();
+        let books = runtime.books();
         let policy = runtime.tool_policy().cloned();
 
         // Images attached before the history was set would otherwise be
@@ -2263,7 +2286,8 @@ impl PromptBuilder {
             window.clone(),
             provider_handle.clone(),
             billed_provider.clone(),
-            accountant.clone(),
+            books.clone(),
+            origin.waits_for_room,
         );
 
         // Checkpoint state, resolved once. `checkpoint_inputs` is what decides
@@ -2443,7 +2467,7 @@ impl PromptBuilder {
             turn_id,
             conversation_id,
             candidates,
-            accountant,
+            books,
             policy,
             compaction,
             checkpoint,
@@ -2715,7 +2739,9 @@ struct CompactionGate {
     /// The name the summarization spend is billed under.
     provider_name: String,
     /// The budget gate, when one is configured: a summary costs money too.
-    accountant: Option<ActorHandle>,
+    books: Option<Books>,
+    /// Whether the summary waits for room under a cap, as the turn does.
+    waits_for_room: bool,
     /// Latched on the first failed or refused summarization. A provider that
     /// cannot summarize now is unlikely to summarize on the very next round,
     /// and without the latch every remaining round of the turn would pay for
@@ -2730,7 +2756,8 @@ impl CompactionGate {
         window: Option<crate::memory::ContextWindow>,
         provider: ActorHandle,
         provider_name: String,
-        accountant: Option<ActorHandle>,
+        books: Option<Books>,
+        waits_for_room: bool,
     ) -> Option<Self> {
         let config = limits.compaction_for(&provider_name)?;
         // No window means no budget to measure against, so a policy alone is
@@ -2744,7 +2771,8 @@ impl CompactionGate {
             config,
             provider,
             provider_name,
-            accountant,
+            books,
+            waits_for_room,
             stalled: false,
         })
     }
@@ -2776,8 +2804,8 @@ impl CompactionGate {
         // the rounds it exists to protect. A refusal stalls the gate rather
         // than erroring the turn: the caller's own dispatch will run the same
         // check and produce the caller-facing answer.
-        if let Some(ref accountant) = self.accountant {
-            if let Err(error) = check_budget(accountant, &self.provider_name).await {
+        if let Some(books) = &self.books {
+            if let Err(error) = check_budget(&books.accountant, &self.provider_name).await {
                 tracing::warn!(
                     error = %error,
                     "budget refused the summarization request; \
@@ -2805,9 +2833,17 @@ impl CompactionGate {
 
         // The summary is set aside for like any other request. Checking
         // alone would let it through whenever nothing is over the cap yet.
-        let hold = match &self.accountant {
-            Some(accountant) => {
-                match reserve_budget(accountant, &self.provider_name, "", &request).await {
+        let hold = match &self.books {
+            Some(books) => {
+                match reserve_budget(
+                    books,
+                    &self.provider_name,
+                    "",
+                    &request,
+                    self.waits_for_room,
+                )
+                .await
+                {
                     Ok(hold) => Some(hold),
                     Err(error) => {
                         tracing::warn!(
@@ -2933,7 +2969,8 @@ fn outcome_for(error: &ActonAIError) -> &'static str {
         | Kind::TokenCapReached { .. }
         | Kind::TokenCapWouldBeExceeded { .. }
         | Kind::SignInTokenCapReached { .. }
-        | Kind::SignInTokenCapWouldBeExceeded { .. } => "budget_exceeded",
+        | Kind::SignInTokenCapWouldBeExceeded { .. }
+        | Kind::OthersOnTheirWay(_) => "budget_exceeded",
         Kind::ToolRoundsExceeded { .. } => "tool_rounds_exceeded",
         // A team watching a fleet wants these apart from the round limit:
         // one says the work was long, these say the model was lost.
@@ -2980,63 +3017,93 @@ async fn check_budget(accountant: &ActorHandle, provider: &str) -> Result<(), Ac
     refusal(decision)
 }
 
-/// What the budget set aside for one request, until the request reaches a
-/// provider.
+/// How long a request waits for room under a cap: as long as those on their
+/// way take.
 ///
-/// From then on the provider reports how the request ended and that settles
-/// the hold. Before then, nothing else knows about it: if the caller leaves,
-/// this is dropped and tells the accountant to give the money back.
+/// A year stands in for "no limit". Each of them ends by its own limits, and
+/// a caller that leaves gives up its place.
+const PATIENCE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// What the budget set aside for one request, kept for as long as somebody
+/// waits for its answer.
+///
+/// Dropped before the request reaches a provider, it tells the accountant to
+/// give the money back, since nothing else knows about it. Dropped later, it
+/// says that the request is over: answered, cancelled, or cut short because
+/// the runtime stopped, when no provider is left to say so. A ledger goes by
+/// the provider's word from the hand-over on.
 pub(crate) struct Hold {
-    accountant: ActorHandle,
-    key: Option<String>,
+    books: Books,
+    key: String,
+    handed_over: bool,
 }
 
 impl Hold {
     /// The request has been handed to a provider, which now answers for it.
-    pub(crate) fn handed_over(mut self) {
-        self.key = None;
+    pub(crate) fn handed_over(&mut self) {
+        self.handed_over = true;
     }
 }
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        if let Some(key) = self.key.take() {
-            tell::soon_while_running(&self.accountant, ReleaseBudget { key });
+        let key = std::mem::take(&mut self.key);
+        if self.handed_over {
+            self.books.soon_over(key);
+        } else {
+            tell::soon_while_running(&self.books.accountant, ReleaseBudget { key });
         }
     }
 }
 
-/// Asks the accountant to let one request go and, when the budget keeps a
-/// ledger, to set its estimated worst-case cost aside first.
+/// Asks the accountant to let one request go and to set its estimated
+/// worst-case cost aside first.
 ///
 /// Called for every request to a provider, once the request and its
 /// correlation id exist. With a ledger the answer arrives only after the
 /// hold is on disk. Pass the returned [`Hold`] to the dispatch.
+///
+/// With `waits_for_room` the answer also waits while others on their way
+/// could use up what is left under a cap.
 pub(crate) async fn reserve_budget(
-    accountant: &ActorHandle,
+    books: &Books,
     provider: &str,
     model: &str,
     request: &LLMRequest,
+    waits_for_room: bool,
 ) -> Result<Hold, ActonAIError> {
     // Made before asking, so a caller that leaves while the answer is on
     // its way still gives the hold back.
     let hold = Hold {
-        accountant: accountant.clone(),
-        key: Some(request.correlation_id.to_string()),
+        books: books.clone(),
+        key: request.correlation_id.to_string(),
+        handed_over: false,
     };
-    let decision = accountant
-        .ask(ReserveBudget {
-            provider: provider.to_owned(),
-            model: model.to_owned(),
-            key: request.correlation_id.to_string(),
-            input_tokens: input_token_estimate(request),
-        })
-        .await
-        .map_err(|e| {
-            ActonAIError::provider_error(format!(
-                "could not reach the cost accountant to reserve the budget: {e}"
-            ))
-        })?;
+    // The relay is this runtime's own, and stops only with it.
+    let up_to_date = books.up_to_date().await;
+    up_to_date.map_err(|_| ActonAIError::runtime_shutdown())?;
+    let reservation = ReserveBudget {
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+        key: request.correlation_id.to_string(),
+        input_tokens: input_token_estimate(request),
+    };
+    let answer = if waits_for_room {
+        let in_turn = ReserveInTurn(reservation);
+        let answer = books.accountant.ask_with_timeout(in_turn, PATIENCE).await;
+        if matches!(answer, Err(AskError::NoReply)) {
+            // The accountant stopped, and with it everything that waited.
+            return Err(ActonAIError::runtime_shutdown());
+        }
+        answer
+    } else {
+        books.accountant.ask(reservation).await
+    };
+    let decision = answer.map_err(|e| {
+        ActonAIError::provider_error(format!(
+            "could not reach the cost accountant to reserve the budget: {e}"
+        ))
+    })?;
     refusal(decision)?;
     Ok(hold)
 }
@@ -3169,6 +3236,9 @@ fn refusal(decision: BudgetDecision) -> Result<(), ActonAIError> {
                 committed_tokens,
                 request_tokens,
             },
+        )),
+        BudgetDecision::OthersOnTheirWay(taken) => Err(ActonAIError::new(
+            crate::error::ActonAIErrorKind::OthersOnTheirWay(taken),
         )),
         // The launch refuses this for every provider it knows, so these are
         // ones the configuration says nothing about.

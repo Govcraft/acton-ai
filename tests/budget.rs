@@ -843,6 +843,75 @@ async fn with_a_ledger_a_request_that_could_cross_the_cap_is_not_sent() {
     ai.shutdown().await.expect("clean shutdown");
 }
 
+/// $1.00 for everything, with no ledger, and answers that may cost
+/// `max_tokens` times $0.000015.
+async fn without_a_ledger(server: &MockServer, max_tokens: u64, name: &str) -> ActonAI {
+    let provider = provider_toml("claude", server, "sonnet");
+    let toml = format!("{provider}max_tokens = {max_tokens}\n{PRICING}[budget]\ntotal_usd = 1.0\n");
+    runtime_from_toml(&toml, name).await
+}
+
+#[tokio::test]
+async fn without_a_ledger_two_at_once_do_not_cross_the_cap() {
+    // It says one word and is then silent for longer than the test runs.
+    let slow = Round::text_by_word("one two").paced(std::time::Duration::from_secs(600));
+    let server = MockServer::start(vec![slow, Round::text("here")]).await;
+    let ai = without_a_ledger(&server, 50_000, "budget-at-once").await;
+    let works = ai.clone();
+    let first = tokio::spawn(async move { works.prompt("go").collect().await });
+    while server.request_count() == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    let refused = ai.prompt("go").collect().await.expect_err("no room");
+    assert!(
+        matches!(refused.kind, ActonAIErrorKind::OthersOnTheirWay(_)),
+        "{refused}"
+    );
+    assert!(refused.is_budget_exceeded());
+    assert_eq!(server.request_count(), 1);
+
+    // One that is cancelled gives its share back.
+    first.abort();
+    let answer = ai.prompt("go").wait_for_room().collect().await;
+    assert_eq!(answer.expect("there is room again").text, "here");
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+/// A small cap and a large `max_tokens` would refuse every request if the
+/// size of one that is alone counted.
+#[tokio::test]
+async fn without_a_ledger_a_lone_request_may_be_larger_than_the_cap() {
+    let small = || Round::text("small").with_usage(1_000, 0);
+    let server = MockServer::start(vec![small(), small()]).await;
+    let ai = without_a_ledger(&server, 100_000, "budget-alone").await;
+
+    for _ in 0..2 {
+        ai.prompt("go").collect().await.expect("nobody else asks");
+    }
+
+    assert_eq!(spent(&ai).await, 6_000);
+    ai.shutdown().await.expect("clean shutdown");
+}
+
+/// Requests that may wait all get their turn, however little room there is.
+#[tokio::test]
+async fn requests_that_wait_for_room_are_all_served() {
+    let small = Round::text("small").with_usage(1_000, 0);
+    let server = MockServer::start_looping(vec![small]).await;
+    let ai = without_a_ledger(&server, 100_000, "budget-in-turn").await;
+
+    let all = (0..8).map(|_| ai.prompt("go").wait_for_room().collect());
+    let answers = futures::future::join_all(all).await;
+
+    for answer in answers {
+        answer.expect("it gets its turn");
+    }
+    assert_eq!(server.request_count(), 8);
+    assert_eq!(spent(&ai).await, 24_000);
+    ai.shutdown().await.expect("clean shutdown");
+}
+
 #[tokio::test]
 async fn a_request_that_fails_gives_back_what_was_set_aside_for_it() {
     let dir = tempfile::tempdir().expect("a temporary directory");

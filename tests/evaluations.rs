@@ -610,6 +610,70 @@ async fn a_spending_cap_ends_an_evaluation_undecided_and_without_a_file() {
     assert_eq!(over.earlier_file, None);
 }
 
+/// Four trials at once under a cap with room for only one request's most.
+/// Each answer takes `tokens`.
+async fn four_at_once(tokens: u64) -> (EvaluationOver, usize) {
+    // Slow enough that they would be on their way together.
+    let round = Round::text_by_word("yes it is").paced(Duration::from_millis(20));
+    let server = MockServer::start_looping(vec![round.with_usage(tokens, 0)]).await;
+    let place = Place::new(&server, "[budget.provider_tokens]\nlocal = 1000\n");
+    let cases = [case("a"), case("b"), case("c"), case("d")];
+    let setup = EvalSetup::new(place.dataset(&cases)).at_once(4);
+    let evaluation = place.prepare(setup).await;
+    let over = evaluation.run().await.expect("it runs");
+    end(evaluation).await;
+    (over, server.request_count())
+}
+
+#[tokio::test]
+async fn trials_at_once_wait_for_each_other_near_a_cap() {
+    let (over, asked) = four_at_once(100).await;
+
+    assert_eq!(over.ending, EvaluationEnding::Finished);
+    let summary = &over.results.summary;
+    assert_eq!((summary.trials, summary.passed, summary.errors), (4, 4, 0));
+    assert_eq!(asked, 4);
+}
+
+#[tokio::test]
+async fn trials_that_wait_end_with_the_evaluation_once_the_cap_is_reached() {
+    let (over, asked) = four_at_once(1_200).await;
+
+    let EvaluationEnding::Capped(cap) = &over.ending else {
+        panic!("it ended as {:?}", over.ending);
+    };
+    assert!(
+        matches!(cap.kind, ActonAIErrorKind::TokenCapReached { .. }),
+        "{cap}"
+    );
+    assert_eq!((over.results.summary.trials, asked), (1, 1));
+}
+
+#[tokio::test]
+async fn a_trial_that_waits_for_room_stops_with_the_evaluation() {
+    let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+    let server = MockServer::start_looping(vec![endless()]).await;
+    let place = Place::new(&server, "[budget.provider_tokens]\nlocal = 1000\n");
+    let setup = EvalSetup::new(place.dataset(&[case("a"), case("b")])).at_once(2);
+    let evaluation = place.prepare(setup).await;
+    let (front_end, mut hears) = front_end(&mut runtime).await;
+    evaluation
+        .handle()
+        .ask(StartEvaluation::new(&front_end))
+        .await
+        .expect("it answers");
+    for _ in 0..2 {
+        assert!(matches!(next(&mut hears).await, Heard::Started(_)));
+    }
+
+    evaluation.handle().send(StopEvaluation).await;
+
+    let (_, over) = until_over(&mut hears).await;
+    assert_eq!(over.ending, EvaluationEnding::Stopped);
+    assert!(server.request_count() <= 1);
+    end(evaluation).await;
+}
+
 #[tokio::test]
 async fn a_bar_already_out_of_reach_is_missed_although_a_cap_was_reached() {
     let (over, wrote, _) = capped("no", Bar::every_trial()).await;

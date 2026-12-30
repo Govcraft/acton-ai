@@ -6,7 +6,7 @@
 //! No external error crates (anyhow, thiserror, eyre) are used.
 
 use crate::accounting::pricing::Usd;
-use crate::accounting::{BudgetScope, WithoutPrice};
+use crate::accounting::{BudgetScope, CapOn, RoomTaken, WithoutPrice};
 use crate::messages::StopReason;
 use crate::remedy::Remedy;
 use crate::types::AgentId;
@@ -416,6 +416,16 @@ pub enum ActonAIErrorKind {
         /// The most the refused request could have used.
         request_tokens: u64,
     },
+    /// Other requests on their way could use up what is left under a cap, so
+    /// the request was refused before it was sent.
+    ///
+    /// Only raised when the budget keeps no ledger. The cap is not reached,
+    /// and the request can go out once the others have ended: a request that
+    /// is alone on its way is never refused for what it could cost. A program
+    /// that sends several at a time can let them wait instead, with
+    /// [`PromptBuilder::wait_for_room`](crate::prompt::PromptBuilder::wait_for_room).
+    /// [`ActonAIError::is_budget_exceeded`] is true for this kind too.
+    OthersOnTheirWay(RoomTaken),
     /// The turn used every tool round it was allowed and the model still
     /// had not finished.
     ///
@@ -1039,6 +1049,7 @@ impl ActonAIError {
                 | ActonAIErrorKind::TokenCapWouldBeExceeded { .. }
                 | ActonAIErrorKind::SignInTokenCapReached { .. }
                 | ActonAIErrorKind::SignInTokenCapWouldBeExceeded { .. }
+                | ActonAIErrorKind::OthersOnTheirWay(_)
         )
     }
 
@@ -1058,6 +1069,7 @@ impl ActonAIError {
             | Kind::TokenCapWouldBeExceeded { .. }
             | Kind::SignInTokenCapReached { .. }
             | Kind::SignInTokenCapWouldBeExceeded { .. }
+            | Kind::OthersOnTheirWay(_)
             | Kind::ToolRoundsExceeded { .. }
             | Kind::ToolCallCutOff {
                 reached_limit: true,
@@ -1087,7 +1099,12 @@ impl ActonAIError {
     pub fn cap_setting(&self) -> Option<Vec<String>> {
         use ActonAIErrorKind as Kind;
         let (section, name) = match &self.kind {
-            Kind::BudgetExceeded { scope, .. } | Kind::BudgetWouldBeExceeded { scope, .. } => {
+            Kind::BudgetExceeded { scope, .. }
+            | Kind::BudgetWouldBeExceeded { scope, .. }
+            | Kind::OthersOnTheirWay(RoomTaken {
+                cap: CapOn::Dollars(scope),
+                ..
+            }) => {
                 match scope {
                     BudgetScope::Total => ("total_usd", None),
                     BudgetScope::Provider(name) => ("providers", Some(name)),
@@ -1096,10 +1113,17 @@ impl ActonAIError {
                 }
             }
             Kind::TokenCapReached { provider, .. }
-            | Kind::TokenCapWouldBeExceeded { provider, .. } => ("provider_tokens", Some(provider)),
-            Kind::SignInTokenCapReached { .. } | Kind::SignInTokenCapWouldBeExceeded { .. } => {
-                ("chatgpt_tokens", None)
-            }
+            | Kind::TokenCapWouldBeExceeded { provider, .. }
+            | Kind::OthersOnTheirWay(RoomTaken {
+                cap: CapOn::Tokens(provider),
+                ..
+            }) => ("provider_tokens", Some(provider)),
+            Kind::SignInTokenCapReached { .. }
+            | Kind::SignInTokenCapWouldBeExceeded { .. }
+            | Kind::OthersOnTheirWay(RoomTaken {
+                cap: CapOn::SharedTokens(_),
+                ..
+            }) => ("chatgpt_tokens", None),
             _ => return None,
         };
         let key = ["budget", section].map(String::from).into_iter();
@@ -1119,6 +1143,17 @@ impl ActonAIError {
             }
             _ => "",
         };
+        if matches!(self.kind, Kind::OthersOnTheirWay(_)) {
+            // Waiting is enough here, so it comes first.
+            let again = "Send it again when the others have ended. To send more at once, \
+                         lower the provider's `max_tokens` or raise the cap";
+            return Some(Advice {
+                in_file: Some(format!(
+                    "{again}, which is `{key}` in the configuration file"
+                )),
+                in_code: Some(format!("{again} given to ActonAIBuilder::budget(..)")),
+            });
+        }
         Some(Advice {
             in_file: Some(format!(
                 "Raise the cap, which is `{key}` in the configuration file{or_lower}"
@@ -1258,6 +1293,38 @@ impl fmt::Display for ActonAIError {
     }
 }
 
+/// Says why a request does not fit beside those on their way.
+fn write_room_taken(f: &mut fmt::Formatter<'_>, taken: &RoomTaken) -> fmt::Result {
+    let whose = match &taken.cap {
+        CapOn::Dollars(scope) => scope.to_string(),
+        CapOn::Tokens(provider) => format!("provider `{provider}`"),
+        // The one cap that providers share is the ChatGPT sign-in's.
+        _ => "the ChatGPT sign-in".to_string(),
+    };
+    write!(
+        f,
+        "other requests on their way could use up what is left under the cap for {whose}: "
+    )?;
+    if matches!(taken.cap, CapOn::Dollars(_)) {
+        write!(
+            f,
+            "{} is spent, they could cost up to {} and this request up to {}, against a {} cap",
+            Usd::from_microusd(taken.spent),
+            Usd::from_microusd(taken.on_their_way),
+            Usd::from_microusd(taken.request),
+            Usd::from_microusd(taken.limit),
+        )?;
+    } else {
+        write!(
+            f,
+            "{} tokens are used, they could use up to {} and this request up to {}, against a \
+             cap of {}",
+            taken.spent, taken.on_their_way, taken.request, taken.limit,
+        )?;
+    }
+    write!(f, "; the request was refused before it was sent")
+}
+
 impl ActonAIError {
     fn write_problem(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
@@ -1375,6 +1442,7 @@ impl ActonAIError {
                      request was refused before it was sent",
                 )
             }
+            ActonAIErrorKind::OthersOnTheirWay(taken) => write_room_taken(f, taken),
             ActonAIErrorKind::ToolRoundsExceeded { limit } => {
                 write!(
                     f,
@@ -1583,6 +1651,47 @@ mod tests {
         assert!(!said.contains("ActonAIBuilder"), "{said}");
         assert!(!error.problem().contains("Raise"), "{}", error.problem());
         assert!(error.advice().in_code.is_some());
+    }
+
+    /// The cap isn't reached, so waiting comes before raising it.
+    #[test]
+    fn a_request_without_room_beside_others_says_what_they_could_use() {
+        let taken = |cap| {
+            ActonAIError::new(ActonAIErrorKind::OthersOnTheirWay(RoomTaken {
+                cap,
+                limit: 1_000_000,
+                spent: 250_000,
+                on_their_way: 500_000,
+                request: 400_000,
+            }))
+        };
+        let dollars = taken(CapOn::Dollars(BudgetScope::Total));
+        assert_eq!(
+            dollars.problem(),
+            "other requests on their way could use up what is left under the cap for total: \
+             $0.2500 is spent, they could cost up to $0.5000 and this request up to $0.4000, \
+             against a $1.0000 cap; the request was refused before it was sent"
+        );
+        let said = dollars.to_string();
+        assert!(said.contains("Send it again when the others"), "{said}");
+        assert!(said.contains("`budget.total_usd`"), "{said}");
+
+        let tokens = taken(CapOn::Tokens("local".to_string()));
+        assert_eq!(
+            tokens.problem(),
+            "other requests on their way could use up what is left under the cap for provider \
+             `local`: 250000 tokens are used, they could use up to 500000 and this request up to \
+             400000, against a cap of 1000000; the request was refused before it was sent"
+        );
+        let shared = taken(CapOn::SharedTokens("chatgpt".to_string()));
+        for (error, key) in [
+            (tokens, "`budget.provider_tokens.local`"),
+            (shared, "`budget.chatgpt_tokens`"),
+        ] {
+            let said = error.to_string();
+            assert!(said.contains(key), "{said}");
+            assert!(error.is_budget_exceeded());
+        }
     }
 
     /// Advice for code is there to be asked for and never in the text,
