@@ -267,6 +267,44 @@ async fn a_chat_that_cannot_go_on_says_so_and_does_not_count_as_working() {
     assert!(!gave_up.expect("it is told").expect("no panic"));
 }
 
+/// Whoever held it open, or opens it again, has no use for a session that
+/// answers nothing.
+#[tokio::test]
+async fn a_chat_that_could_not_go_on_can_be_opened_again() {
+    let script = vec![Round::text("Before."), Round::text("After.")];
+    let place = Place::new(script).await;
+    let failed = place.open().await;
+    say(&failed, "one").await;
+    once(&failed, |view| at_rest(view) && view.rows.len() == 2).await;
+    while let Some(chat) = failed.running().await {
+        chat.stop().await.expect("it stops");
+    }
+    assert!(failed.gave_up().await);
+    let claimed = || async { OpenChat::named("main").ask(&place.store).await.is_err() };
+    assert!(claimed().await, "nobody has let go of it yet");
+
+    // Two at once, as two front ends would.
+    let (closed, stays) = tokio::join!(failed.close(CLOSE_LIMIT), failed.stay_open());
+    assert_eq!(read(&closed.rows), ["> one", "Complete: Before."]);
+    assert!(!stays);
+    let find = FindSession::of(failed.conversation().clone());
+    let found = place.sessions.ask(find).await.expect("they answer");
+    assert!(found.session.is_none());
+
+    let again = place.open().await;
+    assert_eq!(again.conversation(), failed.conversation());
+    assert_eq!(read(&again.view().rows), ["> one", "Complete: Before."]);
+    say(&again, "two").await;
+    let view = once(&again, |view| at_rest(view) && view.rows.len() == 4).await;
+    assert_eq!(read(&view.rows)[2..], ["> two", "Complete: After."]);
+
+    // Closing the old one once more does nothing to the new one.
+    failed.close(CLOSE_LIMIT).await;
+    assert!(again.running().await.is_some());
+    assert!(claimed().await, "the new session has it");
+    close(&again).await;
+}
+
 #[tokio::test]
 async fn a_stopped_answer_is_kept_and_its_question_is_tried_again_in_place() {
     let slow = Round::text_by_word("This answer takes its time and is never read to its end")
