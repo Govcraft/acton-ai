@@ -238,9 +238,14 @@ async fn a_chat_says_which_others_work_while_it_is_open() {
 
 /// The runtime starts a chat's actor again a few times, and then gives up.
 #[tokio::test]
-async fn a_chat_that_cannot_go_on_does_not_count_as_working() {
+async fn a_chat_that_cannot_go_on_says_so_and_does_not_count_as_working() {
     let place = Place::new(Vec::new()).await;
     let (main, other) = (place.open().await, place.open_named("other").await);
+    let ends = |chat: &Session| {
+        let chat = chat.clone();
+        tokio::spawn(async move { chat.gave_up().await })
+    };
+    let (main_gave_up, other_gave_up) = (ends(&main), ends(&other));
     let works = |view: &View| *view.others_at_work == [other.conversation().clone()];
     while let Some(chat) = other.running().await {
         let command = Submit::new(Question::new("!sleep 60"));
@@ -249,11 +254,17 @@ async fn a_chat_that_cannot_go_on_does_not_count_as_working() {
         chat.stop().await.expect("it stops");
         once(&main, |view| view.others_at_work.is_empty()).await;
     }
+    let gave_up = timeout(PATIENCE, other_gave_up).await;
+    assert!(gave_up.expect("it is told").expect("no panic"));
 
-    // The other one goes on as before.
+    // The other one goes on as before, and one that is closed did not fail.
     say(&main, "!echo here").await;
     let view = once(&main, |view| at_rest(view) && !view.rows.is_empty()).await;
     assert_eq!(read(&view.rows), ["$ echo here: here"]);
+    assert!(!main_gave_up.is_finished());
+    close(&main).await;
+    let gave_up = timeout(PATIENCE, main_gave_up).await;
+    assert!(!gave_up.expect("it is told").expect("no panic"));
 }
 
 #[tokio::test]

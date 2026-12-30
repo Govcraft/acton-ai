@@ -236,6 +236,29 @@ impl Session {
         None
     }
 
+    /// Waits until the chat is over. Gives `true` when it cannot go on: its
+    /// actor failed too often, and nobody starts it again. Gives `false` when
+    /// it was closed, or the runtime stops.
+    ///
+    /// For whoever shows a chat that nobody is in. What it says of its work
+    /// stays as it was when it failed, so the view alone does not tell.
+    ///
+    /// The session of such a chat lets go of nothing, not even when it is
+    /// [closed](Self::close). Send the store a
+    /// [`ReleaseSession`](crate::memory::ReleaseSession) for a saved one
+    /// before it is opened again.
+    pub async fn gave_up(&self) -> bool {
+        self.has_ended().await && self.is_open()
+    }
+
+    /// Waits until the chat's actor has ended for good. Gives `false` when
+    /// the sessions stop before that.
+    async fn has_ended(&self) -> bool {
+        let mut chat = self.chat.clone();
+        let ended = chat.wait_for(|status| status.state().is_terminal()).await;
+        ended.is_ok()
+    }
+
     /// Closes the chat: stops what runs, saves what is not saved, and lets go
     /// of it, within `limit`. Gives the chat as it was left, in which
     /// [`View::unsaved`] names what the store does not have.
@@ -988,9 +1011,7 @@ impl Sessions {
 /// Waits until the session's actor has failed too often to be started again,
 /// and says for it that the chat does not work any more.
 async fn given_up(session: Session) -> ChatWorks {
-    let mut chat = session.chat;
-    let ended = chat.wait_for(|status| status.state().is_terminal()).await;
-    if ended.is_err() {
+    if !session.has_ended().await {
         // The sessions stop, and this with them.
         std::future::pending::<()>().await;
     }
