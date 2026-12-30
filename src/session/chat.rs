@@ -730,6 +730,53 @@ struct Writing {
     behind: bool,
 }
 
+impl ChatSession {
+    /// Has the chat wait for nothing any more. Its actor stops once the chat
+    /// has closed, and what is told to it then finds nobody. Returns what is
+    /// to be [ended](BackgroundTurn::over) before that.
+    ///
+    /// Each part of the chat is named, so that a new one is not forgotten.
+    fn wait_for_nothing(&mut self) -> Vec<BackgroundTurn> {
+        let Self {
+            saving,
+            keeping,
+            working,
+            choices,
+            asking_person,
+            held_open,
+            beside,
+            overdue,
+            // Going back is over with the chat, and closing tells who asked
+            // for it.
+            carried: _,
+            // The chat closes only when this is over.
+            records: _,
+            // These wait for nothing.
+            setup: _,
+            number: _,
+            rules: _,
+            taken_up: _,
+            printers: _,
+            saves_next: _,
+            asking: _,
+            closes_once_saved: _,
+            closing: _,
+            writing: _,
+        } = self;
+        if let Some(overdue) = overdue.take() {
+            overdue.cancel();
+        }
+        let mut ends = asking_person.wait_for_nothing();
+        ends.extend(saving.take());
+        ends.extend(keeping.take());
+        ends.extend(working.take());
+        ends.extend(choices.wait_for_nothing());
+        ends.extend(held_open.take());
+        ends.extend(beside.wait_for_nothing());
+        ends
+    }
+}
+
 pub(super) type Chat = ManagedActor<Started, ChatSession>;
 type Told = BoxFuture<'static, ()>;
 
@@ -2057,12 +2104,6 @@ pub(super) fn close(actor: &mut Chat, doing: &mut Doing) {
     choices::over(actor, doing);
     // Of a turn that never settled, when closing took too long.
     records_over(actor, |_| true, doing);
-    if let Some(overdue) = actor.model.overdue.take() {
-        overdue.cancel();
-    }
-    actor.model.saving = None;
-    actor.model.keeping = None;
-    actor.model.working = None;
     if actor.model.asking_person.guard != Guard::Nothing {
         let setup = Arc::clone(&setup);
         doing.then(async move {
@@ -2071,7 +2112,9 @@ pub(super) fn close(actor: &mut Chat, doing: &mut Doing) {
             }
         });
     }
-    actor.model.asking_person = asked::Asking::default();
+    for waits in actor.model.wait_for_nothing() {
+        doing.then(waits.over());
+    }
     let view = actor.model.view();
     let askers = std::mem::take(&mut actor.model.closing);
     let went_back = actor.model.carried.going_back.take().map(Going::over);
@@ -2119,6 +2162,7 @@ pub(super) fn close(actor: &mut Chat, doing: &mut Doing) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::beside::AtWork;
     use super::super::choices::{ChatSettings, ChoiceMade, ChooseForConversation};
     use super::super::row::Row;
     use super::super::view::{RunningTurn, Step};
@@ -2211,6 +2255,25 @@ mod tests {
         drop(left.expect("the chat is there"));
         let after = choose().await;
         assert_eq!(after.map_err(|error| error.to_string()), closed);
+    }
+
+    /// Its actor stops right after, and what comes then finds nobody.
+    #[tokio::test]
+    async fn a_chat_that_has_closed_listens_to_the_others_no_more() {
+        let nowhere = ProviderConfig::openai_compatible("http://127.0.0.1:9/v1", "small");
+        let ai = ActonAI::builder().app_name("chat-actor").provider(nowhere);
+        let ai = ai.launch().await.expect("it launches");
+        let setup = at_nothing(&ai, View::default(), Stage::Open).await;
+        let (others_work, at_work) = tokio::sync::watch::channel(AtWork::default());
+        let mut chat = ai.runtime().clone().new_actor::<ChatSession>();
+        configure(&mut chat, &setup, 2);
+        chat.model.beside = Beside::of(at_work);
+        let chat = chat.start().await;
+        assert!(!others_work.is_closed(), "it listens while it is open");
+
+        let closed = chat.ask_with_timeout(Close::new(), CLOSE_LIMIT * 2).await;
+        closed.expect("it closes");
+        assert!(others_work.is_closed());
     }
 
     #[tokio::test]

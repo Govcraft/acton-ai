@@ -33,6 +33,16 @@ impl BackgroundTurn {
         let report = async move { recipient.send(work.await).await };
         Self(owner.tracker().spawn(report.in_current_span()))
     }
+
+    /// Stops the work and waits until it has stopped.
+    ///
+    /// Dropping it only asks for that. What is being sent at that moment, on
+    /// another thread, still goes to the owner. So one that is about to stop
+    /// waits here, or the message finds nobody.
+    pub(crate) async fn over(mut self) {
+        self.0.abort();
+        let _ = (&mut self.0).await;
+    }
 }
 
 impl Drop for BackgroundTurn {
@@ -62,5 +72,42 @@ impl PromptBuilder {
                     "the turn panicked: {message}"
                 )))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::pin;
+
+    #[acton_message]
+    struct Done;
+
+    #[acton_actor]
+    struct Owner;
+
+    /// The work can be in the middle of sending when it is told to stop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn it_is_over_only_when_nothing_of_it_runs() {
+        let mut runtime = ActonApp::launch_async().await;
+        let owner = runtime.new_actor::<Owner>().start().await;
+        let (begins, begun) = tokio::sync::oneshot::channel();
+        let (goes_on, waits) = std::sync::mpsc::channel::<()>();
+        let turn = BackgroundTurn::start(&owner, async move {
+            let _ = begins.send(());
+            // As a thread that is not given a CPU for a while.
+            let _ = waits.recv();
+            Done
+        });
+        begun.await.expect("the work runs");
+
+        let mut over = pin!(turn.over());
+        for _ in 0..100 {
+            runtime::task::yield_now().await;
+            assert!(over.as_mut().now_or_never().is_none(), "it runs still");
+        }
+        drop(goes_on);
+        over.await;
+        runtime.shutdown_all().await.expect("a clean shutdown");
     }
 }

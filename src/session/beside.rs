@@ -50,6 +50,13 @@ impl Beside {
             ..Self::default()
         }
     }
+
+    /// Listens to the others no more. What is known of them stays. Returns
+    /// what is to be ended.
+    pub(super) fn wait_for_nothing(&mut self) -> Option<BackgroundTurn> {
+        self.at_work = None;
+        self.watching.take()
+    }
 }
 
 pub(super) fn handlers(chat: &mut ManagedActor<Idle, ChatSession>) {
@@ -62,7 +69,12 @@ pub(super) fn handlers(chat: &mut ManagedActor<Idle, ChatSession>) {
     });
 }
 
-/// Reads who works now, and waits for the next change.
+/// All that work but the chat itself.
+fn others(at_work: &AtWork, own: &ConversationId) -> AtWork {
+    at_work.iter().filter(|id| *id != own).cloned().collect()
+}
+
+/// Reads which others work now, and waits until it is not the same ones.
 pub(super) fn watch(actor: &mut Chat) {
     let me = actor.handle().clone();
     let own = actor.model.setup().conversation.id().clone();
@@ -70,12 +82,12 @@ pub(super) fn watch(actor: &mut Chat) {
     let Some(at_work) = &mut beside.at_work else {
         return;
     };
-    let others = at_work.borrow_and_update();
-    beside.others = others.iter().filter(|id| **id != own).cloned().collect();
-    drop(others);
+    let known = others(&at_work.borrow_and_update(), &own);
+    beside.others = Arc::clone(&known);
     let mut at_work = at_work.clone();
     let changed = async move {
-        if at_work.changed().await.is_err() {
+        let news = at_work.wait_for(|now| others(now, &own) != known).await;
+        if news.map(drop).is_err() {
             // Whoever keeps the list has stopped, and stops this too.
             std::future::pending::<()>().await;
         }
