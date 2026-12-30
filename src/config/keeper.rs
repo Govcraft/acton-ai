@@ -5659,6 +5659,90 @@ PATH = "/usr/bin"
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
+    /// What a runtime launched from `text` has to say when it joins.
+    fn of_another(text: &str) -> Kept {
+        let config = crate::config::from_str(text).expect("a configuration");
+        Kept {
+            providers: (config.clone().expanded().providers.into_keys())
+                .map(|name| (name, false))
+                .collect(),
+            ..Kept::of(&config, None)
+        }
+    }
+
+    async fn joined(keeper: &ActorHandle, runtime: &ActorRuntime, kept: Kept) -> Joined {
+        let (broker, kept) = (runtime.broker(), Arc::new(kept));
+        keeper.ask(Join { broker, kept }).await.expect("answered")
+    }
+
+    /// A provider that only the other runtime has is a setting from then
+    /// on. Where the file says the same it is the file's, although that came
+    /// too late for this runtime.
+    #[tokio::test]
+    async fn the_providers_of_a_runtime_that_joins_are_listed() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let (_beside, other) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, file, mut hears) = following(&mut runtime, folder.path(), FOLLOWED).await;
+        let more = "\n[providers.late]\ntype = \"openai-compatible\"\nmodel = \"m\"\n\
+                    base_url = \"http://127.0.0.1:1/v1\"\npricing = { input_per_mtok = 1.0, \
+                    output_per_mtok = 1.0 }\n";
+        put(&file, &format!("{FOLLOWED}{more}"));
+        let told = reloaded(&mut hears).await;
+        assert!(!told.next_start.is_empty(), "{told:?}");
+
+        let model = "\n[providers.local.models.big]\nmax_tokens = 9\n\
+                     pricing = { input_per_mtok = 1.0, output_per_mtok = 1.0 }\n";
+        let kept = of_another(&format!(
+            "{}{more}{model}",
+            FOLLOWED.replace("temperature = 0.7", "temperature = 0.1")
+        ));
+        let answer = joined(&keeper, &other, kept).await;
+
+        assert_eq!(answer.refused, None);
+        let list = listed(&keeper).await;
+        assert_eq!(list.revision, told.revision + 1);
+        let late = entry(&list, "providers.late.model");
+        assert_eq!(late.source, SettingSource::File);
+        assert_eq!(late.next, None);
+        let big = entry(&list, "providers.local.models.big.max_tokens");
+        assert_eq!(big.source, SettingSource::Host);
+        // What both have is as it was.
+        let warm = entry(&list, "providers.local.temperature");
+        assert_eq!(warm.value, Some(0.7.into()));
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// The books were asked to count the provider before there was a cap in
+    /// dollars, and the cap was set before the runtime joined.
+    #[tokio::test]
+    async fn a_runtime_with_a_provider_the_cap_would_not_see_cannot_join() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let (_beside, other) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, _, _hears) = following(&mut runtime, folder.path(), FOLLOWED).await;
+        let rogue = "\n[providers.rogue]\ntype = \"openai-compatible\"\nmodel = \"m\"\n\
+                     base_url = \"http://127.0.0.1:1/v1\"\n";
+
+        let kept = of_another(&format!("{FOLLOWED}{rogue}"));
+        let why = joined(&keeper, &other, kept).await.refused;
+
+        let why = why.expect("what it spends would not count");
+        assert!(why.contains("rogue would have none"), "{why}");
+        let settings = keeper.ask(ReadSettings).await.expect("answered");
+        assert_eq!(settings.get("providers.rogue.model"), None);
+        assert_eq!(settings.revision, 0);
+
+        // And this one goes on as before.
+        let rounds = SettingChange::set(["defaults", "max_tool_rounds"], 3);
+        let outcome = save(&keeper, [rounds]).await;
+        assert!(
+            matches!(outcome, SettingsOutcome::Changed { revision: 1, .. }),
+            "{outcome:?}"
+        );
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
     #[tokio::test]
     async fn a_runtime_with_no_configuration_lists_nothing() {
         let settings = asked(Kept::default()).await;

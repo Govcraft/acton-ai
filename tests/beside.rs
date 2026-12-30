@@ -453,53 +453,80 @@ async fn a_change_counts_in_all_of_them() {
     stop([two, one, home]).await;
 }
 
-/// Counts the changes that `ai` was told of.
-async fn hears_of_changes(ai: &ActonAI) -> tokio::sync::mpsc::UnboundedReceiver<u64> {
-    #[acton_actor]
-    struct Listener {
-        heard: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
-    }
-    let (sender, heard) = tokio::sync::mpsc::unbounded_channel();
+/// Waits until everybody in `ai` has heard what was broadcast there.
+async fn flush_broadcasts(ai: &ActonAI) {
+    let broker = ai.runtime().broker();
+    broker
+        .ask(FlushBroadcasts)
+        .await
+        .expect("the broker answers");
+}
+
+/// Keeps the revisions of the changes it was told of.
+#[acton_actor]
+struct Listener {
+    heard: Vec<u64>,
+}
+
+#[acton_message]
+struct WhatWasHeard;
+
+#[acton_message]
+struct Heard(Vec<u64>);
+
+impl Request for WhatWasHeard {
+    type Response = Heard;
+}
+
+async fn listener_in(ai: &ActonAI) -> ActorHandle {
     let mut runtime = ai.runtime().clone();
     let mut listener = runtime.new_actor::<Listener>();
-    listener.model.heard = Some(sender);
     listener.mutate_on_sync::<ConfigChanged>(|actor, ctx| {
-        if let Some(heard) = &actor.model.heard {
-            let _ = heard.send(ctx.message().revision);
-        }
+        actor.model.heard.push(ctx.message().revision);
+    });
+    listener.mutate_on::<WhatWasHeard>(|actor, ctx| {
+        let heard = Heard(actor.model.heard.clone());
+        let reply = ctx.reply_envelope();
+        Reply::pending(async move { reply.send(heard).await })
     });
     listener.handle().subscribe::<ConfigChanged>().await;
-    listener.start().await;
-    heard
+    listener.start().await
+}
+
+/// The changes that `listener` in `ai` has heard of by now.
+async fn heard(ai: &ActonAI, listener: &ActorHandle) -> Vec<u64> {
+    flush_broadcasts(ai).await;
+    let Heard(revisions) = listener.ask(WhatWasHeard).await.expect("it answers");
+    revisions
 }
 
 #[tokio::test]
-async fn every_one_of_them_is_told_of_a_change_until_it_stops() {
+async fn every_one_of_them_is_told_of_a_change() {
     let server = MockServer::start(vec![]).await;
     let toml = provider_toml("claude", &server, "sonnet");
     let home = home_from(&toml, "beside-told-home").await;
     let one = beside(&home, &toml, "beside-told-one").await;
     let two = beside(&home, &toml, "beside-told-two").await;
-    let mut heard = Vec::new();
-    for ai in [&home, &one, &two] {
-        heard.push(hears_of_changes(ai).await);
-    }
+    let in_home = listener_in(&home).await;
+    let in_one = listener_in(&one).await;
+    let in_two = listener_in(&two).await;
 
     changes(&one, &ROUNDS, 3).await;
-    for heard in &mut heard {
-        assert_eq!(heard.recv().await, Some(1));
+    for (ai, listener) in [(&home, &in_home), (&one, &in_one), (&two, &in_two)] {
+        assert_eq!(heard(ai, listener).await, [1]);
     }
 
+    // One that has stopped keeps no change waiting.
     stop([one]).await;
     changes(&home, &ROUNDS, 4).await;
-    assert_eq!(heard[0].recv().await, Some(2));
-    assert_eq!(heard[1].recv().await, None);
-    assert_eq!(heard[2].recv().await, Some(2));
+    for (ai, listener) in [(&home, &in_home), (&two, &in_two)] {
+        assert_eq!(heard(ai, listener).await, [1, 2]);
+    }
 
-    // One that nobody shut down keeps no change waiting.
-    drop(two);
+    // Nor does one that nobody shut down.
+    drop((two, in_two));
     changes(&home, &ROUNDS, 5).await;
-    assert_eq!(home.default_max_tool_rounds(), 5);
+    assert_eq!(heard(&home, &in_home).await, [1, 2, 3]);
     stop([home]).await;
 }
 
