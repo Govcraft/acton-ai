@@ -31,5 +31,5 @@ pub use describe::{DescribeModel, HoldWindow, ModelDescription};
 pub use failover::{CheckHealth, FailoverEvent, ProviderHealth, StoodIn};
 pub(crate) use pacer::RequestPacer;
 pub use provider::{InitLLMProvider, LLMProvider};
-pub(crate) use provider::{SendNothingMore, ShareLimit, WhenIdle};
+pub(crate) use provider::{JoinOutages, SendNothingMore, ShareLimit, WhenIdle};
 pub use streaming::{ActiveStream, StreamAccumulator};

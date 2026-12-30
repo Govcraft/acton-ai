@@ -99,6 +99,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod beside;
 mod limits;
 pub(crate) mod listing;
 mod registry;
@@ -342,7 +343,9 @@ pub(crate) struct ActonAIInner {
     pub(crate) is_shutdown: AtomicBool,
 }
 
-/// The checkpoint store a launched runtime owns, and the policy it applied.
+/// The checkpoint store a launched runtime owns, or shares with the one it
+/// works beside, and the policy it was started with.
+#[derive(Clone)]
 pub(crate) struct CheckpointRuntime {
     /// The `MemoryStore` actor holding the checkpoint database.
     pub(crate) store: ActorHandle,
@@ -2902,6 +2905,8 @@ pub struct ActonAIBuilder {
     shared_limits: Option<ActorHandle>,
     /// Whose failures of a provider it counts with its own.
     share_outages: Option<ShareOutages>,
+    /// The runtime it works beside, set with [`beside`](Self::beside).
+    beside: Option<ActonAI>,
     spend_carried: crate::accounting::SpendCarried,
     /// Callback registered with [`on_budget_event`](Self::on_budget_event).
     budget_event_callback: Option<Arc<dyn Fn(BudgetEvent) + Send + Sync>>,
@@ -3004,6 +3009,17 @@ struct SharedSpend {
     /// Whether that runtime asks before every request, so that this one
     /// does too.
     asks_before_requests: bool,
+}
+
+impl SharedSpend {
+    /// The books of `other`. `None` when it tracks no usage.
+    fn of(other: &ActonAI) -> Option<Self> {
+        Some(Self {
+            accountant: other.inner.accountant.clone()?,
+            budget: other.inner.budget.clone(),
+            asks_before_requests: other.inner.asks_before_requests,
+        })
+    }
 }
 
 /// How a runtime's telemetry providers come to exist.
@@ -3450,15 +3466,7 @@ impl ActonAIBuilder {
     /// down leaves `other`'s books open.
     #[must_use]
     pub fn spend_on(mut self, other: &ActonAI) -> Self {
-        self.shared_spend = other
-            .inner
-            .accountant
-            .clone()
-            .map(|accountant| SharedSpend {
-                accountant,
-                budget: other.inner.budget.clone(),
-                asks_before_requests: other.inner.asks_before_requests,
-            });
+        self.shared_spend = SharedSpend::of(other);
         self
     }
 
@@ -5276,6 +5284,12 @@ impl ActonAIBuilder {
             }
         }
 
+        // Before anything below is settled from this runtime's own sections.
+        let taken = match self.beside.take() {
+            Some(other) => self.take_from(&other).await?,
+            None => beside::Taken::default(),
+        };
+
         // Determine the default provider name.
         let default_provider_name = self.resolve_default_provider_name()?;
         // What is known about each provider's window before its server is
@@ -5428,8 +5442,17 @@ impl ActonAIBuilder {
             .as_ref()
             .and_then(|policy| policy.allowlist())
             .map(<[String]>::to_vec);
-        let audit_config = self.resolve_audit()?;
-        let checkpoint_config = self.resolve_checkpoint();
+        // A trail and a store have one owner each: what the runtime beside
+        // this one has is not opened again.
+        let (shared_audit, audit_config) = match taken.audit {
+            Some((log, config)) => (Some(log), Some(config)),
+            None => (None, self.resolve_audit()?),
+        };
+        let shared_checkpoint = taken.checkpoint;
+        let checkpoint_config = match shared_checkpoint {
+            Some(_) => None,
+            None => self.resolve_checkpoint(),
+        };
 
         // Idempotent, and here for embedders who never run this crate's
         // `main`: a FIPS build must have its provider installed before the
@@ -6156,21 +6179,27 @@ impl ActonAIBuilder {
         // `.audit(..)` call there is no actor and nothing is written.
         let time = self.time_source.take().unwrap_or_default();
 
-        let audit = match audit_config {
-            Some(ref config) => Some(
+        let audit = match (shared_audit, &audit_config) {
+            (Some(shared), _) => Some(shared),
+            (None, Some(config)) => Some(
                 crate::audit::AuditLog::spawn_with_time_source(&mut runtime, config, time.clone())
                     .await?,
             ),
-            None => None,
+            (None, None) => None,
         };
 
         // The checkpoint store, resolved builder-first like audit. Brought up
         // before any prompt can run, so the turns a dead process left behind
         // are settled under the configured policy ahead of new work — and so
         // a runtime with no `[checkpoint]` section opens nothing at all.
-        let checkpoint = match checkpoint_config {
-            Some(config) => Some(launch_checkpoints(&mut runtime, &config, time.clone()).await?),
-            None => None,
+        // One that is shared was settled by the runtime that opened it.
+        let settles_turns = shared_checkpoint.is_none();
+        let checkpoint = match (shared_checkpoint, checkpoint_config) {
+            (Some(shared), _) => Some(shared),
+            (None, Some(config)) => {
+                Some(launch_checkpoints(&mut runtime, &config, time.clone()).await?)
+            }
+            (None, None) => None,
         };
 
         // Spawned after the accountant so the subscription is in place before
@@ -6346,6 +6375,7 @@ impl ActonAIBuilder {
                 accountant: accountant.clone(),
                 time: time.clone(),
                 wait_clock: self.wait_clock.clone(),
+                outages: outages.clone(),
             },
         )
         .await;
@@ -6431,7 +6461,7 @@ impl ActonAIBuilder {
         // their account, and each turn that fails to resume is logged and
         // marked failed rather than wedging the runtime.
         if ai.inner.checkpoint.as_ref().is_some_and(|checkpoint| {
-            checkpoint.policy == crate::checkpoint::ResumePolicy::ResumeAuto
+            settles_turns && checkpoint.policy == crate::checkpoint::ResumePolicy::ResumeAuto
         }) {
             let handle = ai.clone();
             tokio::spawn(async move {
