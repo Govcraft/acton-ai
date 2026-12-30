@@ -362,17 +362,11 @@ pub(crate) fn earlier_chat_note(
         .iter()
         .filter(|s| s.project.is_none() && s.message_count > 0 && typed_back(&s.name))
         .collect();
-    // Stored times sort as text. Of two used at the same moment, the one
-    // listed last was made last.
+    // Stored times sort as text. Of two used in the same second, the list
+    // has the one used last in front, and `min_by` takes the first.
     let latest = earlier
         .iter()
-        .enumerate()
-        .max_by(|(at, a), (other_at, b)| {
-            a.last_active
-                .cmp(&b.last_active)
-                .then_with(|| at.cmp(other_at))
-        })
-        .map(|(_, session)| *session)?;
+        .min_by(|a, b| b.last_active.cmp(&a.last_active))?;
     let others = match earlier.len() - 1 {
         0 => String::new(),
         n => format!(" ({n} more: {program} session list)",),

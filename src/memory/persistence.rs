@@ -2468,6 +2468,15 @@ pub fn free_session_name(preferred: &str, is_taken: impl Fn(&str) -> bool) -> St
         .unwrap_or_else(|| preferred.to_string())
 }
 
+/// Sorts the sessions `s` with the one used last first.
+///
+/// `last_active` is in whole seconds, which two sessions can share when a
+/// program uses them. The one with the newest message was used last then,
+/// and of two without any the one that was made last.
+const USED_LAST_FIRST: &str = "s.last_active DESC,
+    (SELECT MAX(m.rowid) FROM messages m WHERE m.conversation_id = s.conversation_id) DESC,
+    s.created_at DESC, s.rowid DESC";
+
 /// A project's chats, the one used last first.
 pub async fn project_sessions(
     conn: &Connection,
@@ -2476,12 +2485,14 @@ pub async fn project_sessions(
     const OPERATION: &str = "project_sessions";
     let mut rows = conn
         .query(
-            "SELECT s.name, s.conversation_id, s.agent_id, s.system_prompt,
+            &format!(
+                "SELECT s.name, s.conversation_id, s.agent_id, s.system_prompt,
                     s.created_at, s.last_active,
                     (SELECT COUNT(*) FROM messages WHERE conversation_id = s.conversation_id) as msg_count,
                     s.metadata, s.project, s.title, s.settings
-             FROM sessions s WHERE s.project = ?1
-             ORDER BY s.last_active DESC, s.created_at DESC, s.name",
+                 FROM sessions s WHERE s.project = ?1
+                 ORDER BY {USED_LAST_FIRST}"
+            ),
             [project.to_string()],
         )
         .await
@@ -2629,15 +2640,17 @@ pub async fn open_project_session(
     })
 }
 
-/// Lists all sessions.
+/// Lists all sessions, the one used last first.
 pub async fn list_sessions(conn: &Connection) -> Result<Vec<SessionInfo>, PersistenceError> {
     let mut rows = conn
         .query(
-            "SELECT s.name, s.conversation_id, s.agent_id, s.system_prompt,
+            &format!(
+                "SELECT s.name, s.conversation_id, s.agent_id, s.system_prompt,
                     s.created_at, s.last_active,
                     (SELECT COUNT(*) FROM messages WHERE conversation_id = s.conversation_id) as msg_count,
                     s.metadata, s.project, s.title, s.settings
-             FROM sessions s ORDER BY s.last_active DESC",
+                 FROM sessions s ORDER BY {USED_LAST_FIRST}"
+            ),
             (),
         )
         .await
@@ -2723,7 +2736,7 @@ pub async fn list_session_summaries(
                 "SELECT s.name, s.conversation_id, s.project, s.created_at, s.last_active,
                         (SELECT COUNT(*) FROM messages WHERE conversation_id = s.conversation_id),
                         {}, s.title, s.settings, {}
-                 FROM sessions s ORDER BY s.last_active DESC",
+                 FROM sessions s ORDER BY {USED_LAST_FIRST}",
                 asked("ASC"),
                 asked("DESC"),
             ),
@@ -4031,6 +4044,37 @@ CREATE TABLE IF NOT EXISTS sessions (
         let third = open_project_session(&conn, &second).await.unwrap();
         assert!(third.created);
         assert_eq!(third.session.name, "api-3");
+    }
+
+    /// `last_active` is in whole seconds, so two chats that a script uses
+    /// one after the other can have the same.
+    #[tokio::test]
+    async fn of_two_chats_used_in_the_same_second_the_one_written_to_last_goes_first() {
+        let conn = fresh_connection().await;
+        let mut second = project_chat("/work/api", "api");
+        let first = open_project_session(&conn, &second).await.unwrap().session;
+        second.open_elsewhere = vec!["api".to_string()];
+        let second = open_project_session(&conn, &second).await.unwrap().session;
+        let now = at("2026-12-25T10:00:00Z");
+        let chats = [&first, &second];
+        for chat in chats {
+            touch_session(&conn, &chat.name, now).await.unwrap();
+        }
+        // Without a message in either, the one made last was used last.
+        for used in [None, Some(&first), Some(&second), Some(&first)] {
+            if let Some(chat) = used {
+                let asked = Message::user("hello");
+                let saved = save_message(&conn, &chat.conversation_id, &asked);
+                saved.await.unwrap();
+            }
+            let last = &used.unwrap_or(&second).name;
+            let of_project = project_sessions(&conn, "/work/api").await.unwrap();
+            let all = list_sessions(&conn).await.unwrap();
+            let summaries = list_session_summaries(&conn).await.unwrap();
+            assert_eq!(&of_project[0].name, last);
+            assert_eq!(&all[0].name, last);
+            assert_eq!(&summaries[0].name, last);
+        }
     }
 
     /// With several chats and none open, the one used last is the one a
