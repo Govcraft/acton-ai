@@ -252,9 +252,23 @@ fn with_a_ledger(server: &MockServer, dir: &Path) -> String {
 
 type Turn = tokio::task::JoinHandle<Result<CollectedResponse, ActonAIError>>;
 
+/// The refusal is about the others that are on their way, not about what is
+/// spent.
+async fn no_room_for(ai: &ActonAI) {
+    let refused = ai.prompt("go").collect().await.expect_err("no room");
+    assert!(
+        matches!(refused.kind, ActonAIErrorKind::OthersOnTheirWay(_)),
+        "{refused}"
+    );
+    assert!(refused.is_budget_exceeded());
+    let said = refused.to_string();
+    assert!(said.contains("other requests on their way"), "{said}");
+    assert!(said.contains("$0.0000 is spent"), "{said}");
+}
+
 /// Two runtimes on one set of books, and a request of the first that is on
-/// its way and doesn't end by itself. What the server says after that is
-/// `next`.
+/// its way and doesn't end by itself, so there is no room for another. What the
+/// server says after that is `next`.
 async fn one_on_its_way(
     next: impl IntoIterator<Item = Round>,
     name: &str,
@@ -272,29 +286,19 @@ async fn one_on_its_way(
     while server.request_count() == 0 {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
+    for ai in [&two, &one, &home] {
+        no_room_for(ai).await;
+    }
+    assert_eq!(server.request_count(), 1);
     (server, [one, two, home], turn)
 }
 
-/// Without a ledger what is on its way counts as well. The refusal says that
-/// it is about the others and not about what is spent, and the one that is
+/// Without a ledger what is on its way counts as well, and a request that is
 /// cancelled gives its share back.
 #[tokio::test]
 async fn a_request_is_refused_beside_one_that_could_use_up_the_cap() {
-    let (server, [one, two, home], turn) =
+    let (_server, [one, two, home], turn) =
         one_on_its_way([Round::text("here")], "beside-taken").await;
-
-    for ai in [&two, &one, &home] {
-        let refused = ai.prompt("go").collect().await.expect_err("no room");
-        assert!(
-            matches!(refused.kind, ActonAIErrorKind::OthersOnTheirWay(_)),
-            "{refused}"
-        );
-        assert!(refused.is_budget_exceeded());
-        let said = refused.to_string();
-        assert!(said.contains("other requests on their way"), "{said}");
-        assert!(said.contains("$0.0000 is spent"), "{said}");
-    }
-    assert_eq!(server.request_count(), 1);
 
     turn.abort();
     let answer = two.prompt("go").wait_for_room().collect().await;
