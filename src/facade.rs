@@ -642,7 +642,9 @@ impl ActonAI {
     /// Asked of the runtime's configuration keeper, so it describes the
     /// configuration in use and not a file that happens to be nearby. Every
     /// credential is listed as `[redacted]`. See
-    /// [`config::Settings`](crate::config::Settings).
+    /// [`config::Settings`](crate::config::Settings). What
+    /// [`list_settings`](Self::list_settings) says of the approval mode goes
+    /// for this one too.
     ///
     /// # Errors
     ///
@@ -671,6 +673,13 @@ impl ActonAI {
     /// A key the file sets that has no entry here is in
     /// [`settings`](Self::settings): the two together are the whole
     /// configuration.
+    ///
+    /// For runtimes launched [`beside`](ActonAIBuilder::beside) each other it
+    /// is one list. It cannot tell the approval mode of each: the one in it is
+    /// the one they share, and a runtime may rule by another that it was
+    /// launched with. Show the one of
+    /// [`Approvals::mode`](crate::approval::desk::Approvals::mode) where it
+    /// matters which.
     ///
     /// # Errors
     ///
@@ -1938,7 +1947,10 @@ impl ActonAI {
     /// the builder and the configuration.
     ///
     /// An application shows this so a person knows whether they will be
-    /// asked. For the sandbox, see [`sandbox_config`](Self::sandbox_config).
+    /// asked. It does not change with the approval mode while the runtime
+    /// runs: [`Approvals::mode`](crate::approval::desk::Approvals::mode) of
+    /// [`approvals`](Self::approvals) is the mode of now. For the sandbox, see
+    /// [`sandbox_config`](Self::sandbox_config).
     #[must_use]
     pub fn approval_in_force(&self) -> crate::safe_defaults::ApprovalInForce {
         self.inner.approval_in_force
@@ -5454,23 +5466,20 @@ impl ActonAIBuilder {
         // enforcing anything in the meantime. `resolve_audit` also creates the
         // trail's directory, so an unwritable path fails the launch rather
         // than silently dropping every entry.
-        let (tool_policy, approval_in_force, approvals) = self.resolve_tool_policy()?;
+        let (tool_policy, approval_in_force, approvals) =
+            self.resolve_tool_policy(taken.refuses)?;
         // The desk's mode is a setting like any other: the configuration's
         // keeper holds the one in force, so that a change is judged and
         // announced against it.
         let approval_mode = approvals
             .as_ref()
             .and_then(|approvals| approvals.named_under(&self.config_kept.shown));
-        // One that was set in code for a runtime beside another stays: the
-        // settings are the other's, and this mode is not among them.
-        let settings = taken.settings;
-        let mode_followed = approvals
-            .as_ref()
-            .is_some_and(|approvals| settings.is_none() || approvals.is_as_configured());
-        if let Some(mode) = approval_mode.filter(|_| mode_followed) {
+        if let Some(mode) = approval_mode {
             self.config_kept.approval_is(mode);
         }
-        self.config_kept.mode_followed = mode_followed;
+        self.config_kept.desk_mode = approvals
+            .as_ref()
+            .map(|approvals| approvals.starts_under(approval_mode));
         self.config_kept.refuses_by_default = approvals
             .as_ref()
             .is_some_and(crate::approval::desk::Approvals::refuses_by_default);
@@ -6263,7 +6272,7 @@ impl ActonAIBuilder {
         // Before everything the configuration shapes, so that whatever
         // comes to depend on a setting finds its keeper running.
         let kept = std::mem::take(&mut self.config_kept);
-        let (config_keeper, joins_with) = match settings {
+        let (config_keeper, joins_with) = match taken.settings {
             Some(keeper) => (keeper, Some(kept)),
             None => {
                 let keeper = crate::config::keeper::ConfigKeeper::spawn(&mut runtime, kept);
@@ -6280,13 +6289,7 @@ impl ActonAIBuilder {
                 None => secrets,
             };
             approvals
-                .open(
-                    &mut runtime,
-                    approval_mode,
-                    mode_followed,
-                    listed_tools,
-                    secrets,
-                )
+                .open(&mut runtime, approval_mode, listed_tools, secrets)
                 .await;
             if shell_needs_asking {
                 approvals.ask_each_time("bash").await;
@@ -6684,8 +6687,12 @@ impl ActonAIBuilder {
     /// rules and a builder that sets a hook are describing two halves of one
     /// policy rather than competing for the same slot. A hook with no rules
     /// at all is still a policy — every call goes to the callback.
+    ///
+    /// `refuses` says that the settings of the runtime this one is launched
+    /// beside name the approval mode `deny`. No other mode is stricter.
     fn resolve_tool_policy(
         &mut self,
+        refuses: bool,
     ) -> Result<
         (
             Option<crate::policy::ToolPolicy>,
@@ -6721,14 +6728,9 @@ impl ActonAIBuilder {
                 (None, ApprovalInForce::Allowlist)
             }
             (None, Some(Approval::Ask(_) | Approval::Refuse)) if has_allowlist => {
-                if self
-                    .config_kept
-                    .shown
-                    .cli
-                    .as_ref()
-                    .and_then(|cli| cli.approval)
-                    == Some(crate::config::ApprovalMode::Deny)
-                {
+                let named = self.config_kept.shown.cli.as_ref();
+                let named = named.and_then(|cli| cli.approval);
+                if refuses || named == Some(crate::config::ApprovalMode::Deny) {
                     (
                         Some(Arc::new(crate::safe_defaults::refused_by_mode)
                             as Arc<dyn crate::policy::ApprovalHookFn>),
@@ -6740,8 +6742,8 @@ impl ActonAIBuilder {
             }
             (None, Some(Approval::Ask(hook))) => (Some(hook), ApprovalInForce::Asked),
             (None, Some(Approval::Desk(approvals))) => {
-                let refuses = approvals.named_under(&self.config_kept.shown)
-                    == Some(crate::config::ApprovalMode::Deny);
+                let named = approvals.named_under(&self.config_kept.shown);
+                let refuses = refuses || named == Some(crate::config::ApprovalMode::Deny);
                 desk = Some(approvals.clone());
                 let hook = move |invocation| {
                     let approvals = approvals.clone();
