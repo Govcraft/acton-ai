@@ -13,6 +13,7 @@ use acton_reactive::prelude::*;
 use futures::FutureExt;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::time::Duration;
 use tracing::Instrument;
 
 /// Work an actor started and will hear back from.
@@ -34,14 +35,24 @@ impl BackgroundTurn {
         Self(owner.tracker().spawn(report.in_current_span()))
     }
 
-    /// Stops the work and waits until it has stopped.
+    /// Stops the work and waits until all of it has stopped, but no longer
+    /// than `limit`. Returns whether it has.
     ///
     /// Dropping it only asks for that. What is being sent at that moment, on
     /// another thread, still goes to the owner. So one that is about to stop
-    /// waits here, or the message finds nobody.
-    pub(crate) async fn over(mut self) {
-        self.0.abort();
-        let _ = (&mut self.0).await;
+    /// waits here, or the message finds nobody. Work that blocks its thread,
+    /// as a program's own tool can, does not hear of it until it is done.
+    /// That is what the limit is for.
+    pub(crate) async fn all_over(work: Vec<Self>, limit: Duration) -> bool {
+        for one in &work {
+            one.0.abort();
+        }
+        let stopped = async {
+            for mut one in work {
+                let _ = (&mut one.0).await;
+            }
+        };
+        runtime::time::timeout(limit, stopped).await.is_ok()
     }
 }
 
@@ -101,13 +112,16 @@ mod tests {
         });
         begun.await.expect("the work runs");
 
-        let mut over = pin!(turn.over());
+        let mut over = pin!(BackgroundTurn::all_over(
+            vec![turn],
+            Duration::from_secs(60)
+        ));
         for _ in 0..100 {
             runtime::task::yield_now().await;
             assert!(over.as_mut().now_or_never().is_none(), "it runs still");
         }
         drop(goes_on);
-        over.await;
+        assert!(over.await);
         runtime.shutdown_all().await.expect("a clean shutdown");
     }
 }

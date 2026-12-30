@@ -72,6 +72,10 @@ use std::time::Duration;
 pub const CLOSE_LIMIT: Duration =
     Duration::from_secs(super::open::STORE_REPLY.as_secs().saturating_add(10));
 
+/// How long a chat that closes waits until what it had running has stopped.
+/// Each stops at once, unless it blocks its thread.
+const STOPS_WITHIN: Duration = Duration::from_secs(1);
+
 /// How often a view is published while the model writes, at most. Each one
 /// holds the whole answer so far, so one for every piece of a long answer
 /// would copy it over and over. Everything else is shown at once.
@@ -733,7 +737,7 @@ struct Writing {
 impl ChatSession {
     /// Has the chat wait for nothing any more. Its actor stops once the chat
     /// has closed, and what is told to it then finds nobody. Returns what is
-    /// to be [ended](BackgroundTurn::over) before that.
+    /// to be [ended](BackgroundTurn::all_over) before that.
     ///
     /// Each part of the chat is named, so that a new one is not forgotten.
     fn wait_for_nothing(&mut self) -> Vec<BackgroundTurn> {
@@ -2112,9 +2116,13 @@ pub(super) fn close(actor: &mut Chat, doing: &mut Doing) {
             }
         });
     }
-    for waits in actor.model.wait_for_nothing() {
-        doing.then(waits.over());
-    }
+    let running = actor.model.wait_for_nothing();
+    let closes = setup.conversation.id().clone();
+    doing.then(async move {
+        if !BackgroundTurn::all_over(running, STOPS_WITHIN).await {
+            tracing::warn!(conversation = %closes, limit = ?STOPS_WITHIN, "a chat closes while something it had running does not stop");
+        }
+    });
     let view = actor.model.view();
     let askers = std::mem::take(&mut actor.model.closing);
     let went_back = actor.model.carried.going_back.take().map(Going::over);
@@ -2274,6 +2282,37 @@ mod tests {
         let closed = chat.ask_with_timeout(Close::new(), CLOSE_LIMIT * 2).await;
         closed.expect("it closes");
         assert!(others_work.is_closed());
+    }
+
+    /// A program's own tool can block its thread for as long as it likes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_chat_closes_though_something_it_runs_does_not_stop() {
+        let nowhere = ProviderConfig::openai_compatible("http://127.0.0.1:9/v1", "small");
+        let ai = ActonAI::builder().app_name("chat-actor").provider(nowhere);
+        let ai = ai.launch().await.expect("it launches");
+        let setup = at_nothing(&ai, View::default(), Stage::Open).await;
+        let mut chat = ai.runtime().clone().new_actor::<ChatSession>();
+        configure(&mut chat, &setup, 2);
+        let owner = ai
+            .runtime()
+            .clone()
+            .new_actor::<ChatSession>()
+            .start()
+            .await;
+        let (begins, begun) = tokio::sync::oneshot::channel();
+        let (goes_on, waits) = std::sync::mpsc::channel::<()>();
+        chat.model.working = Some(BackgroundTurn::start(&owner, async move {
+            let _ = begins.send(());
+            let _ = waits.recv();
+            CloseOverdue
+        }));
+        let chat = chat.start().await;
+        begun.await.expect("it runs");
+
+        let closed = chat.ask_with_timeout(Close::new(), STOPS_WITHIN * 10).await;
+        closed.expect("it closes");
+        // Until here it was in the way.
+        drop(goes_on);
     }
 
     #[tokio::test]
