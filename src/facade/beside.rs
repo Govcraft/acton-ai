@@ -4,8 +4,8 @@
 //! application that works in several folders at once has a runtime for each.
 //! What a person set for all of their work must not count once for each of
 //! them: the settings, the spend cap, a provider's rate limit, its circuit
-//! breaker, the sign-in and the audit trail are there once. One runtime has them, and the
-//! others are launched [`beside`](ActonAIBuilder::beside) it.
+//! breaker, the sign-in and the audit trail are there once. One runtime has
+//! them, and the others are launched [`beside`](ActonAIBuilder::beside) it.
 //!
 //! Nothing is copied. Each of these belongs to an actor of the first
 //! runtime, and the others are given its handle.
@@ -82,11 +82,11 @@ impl ActonAIBuilder {
     ///
     /// `other` must outlive this runtime. Shutting this one down leaves
     /// everything it shares open. When `other` is shut down first, nobody
-    /// counts any more, and settings can be neither read nor changed. Where a cap holds, or the configuration can set one,
-    /// this one's next request then fails before it is sent, also in a turn
-    /// that is going. So does one that needs `other`'s sign-in. A request on
-    /// its way by then ends as usual, and a ledger is charged the most it
-    /// could cost.
+    /// counts any more, and settings can be neither read nor changed. Where a
+    /// cap holds, or the configuration can set one, this one's next request
+    /// then fails before it is sent, also in a turn that is going. So does one
+    /// that needs `other`'s sign-in. A request on its way by then ends as
+    /// usual, and a ledger is charged the most it could cost.
     ///
     /// ```rust,ignore
     /// let config = acton_ai::config::load()?;
@@ -103,6 +103,7 @@ impl ActonAIBuilder {
     ///     .launch()
     ///     .await?;
     /// ```
+    ///
     /// [`ConfigChanged`]: crate::config::ConfigChanged
     #[must_use]
     pub fn beside(mut self, other: &ActonAI) -> Self {
