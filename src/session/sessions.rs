@@ -267,7 +267,7 @@ impl Session {
     async fn has_ended(&self) -> bool {
         let mut chat = self.chat.clone();
         let ended = chat.wait_for(|status| status.state().is_terminal()).await;
-        ended.is_ok()
+        ended.is_ok_and(|status| failed_for_good(&status))
     }
 
     /// Closes the chat: stops what runs, saves what is not saved, and lets go
@@ -1011,7 +1011,7 @@ impl Sessions {
             let ended = open.is_some_and(|session| {
                 session.number == number
                     && session.is_open()
-                    && session.chat.status().state().is_terminal()
+                    && failed_for_good(&session.chat.status())
             });
             if let Some(held) = actor.model.held.get(&number).filter(|_| ended) {
                 let setup = Arc::clone(&held.setup);
@@ -1090,6 +1090,17 @@ fn leave(
     };
     let leaving = BackgroundTurn::start(actor.handle(), leaving);
     actor.model.leaving.insert(number, leaving);
+}
+
+/// Whether a chat's actor is not started again because of itself. One that
+/// was to start again when the sessions stopped has ended as well, but it did
+/// not fail.
+fn failed_for_good(chat: &SupervisionStatus) -> bool {
+    let sessions_stopped = matches!(
+        chat.failure(),
+        Some(SupervisionError::SupervisorStopped { .. })
+    );
+    chat.state().is_terminal() && !sessions_stopped
 }
 
 /// Waits until the session's actor has failed too often to be started again,
