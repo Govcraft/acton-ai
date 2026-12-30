@@ -1714,6 +1714,7 @@ pub(crate) mod tests {
             .open(
                 runtime,
                 approvals.named_under(&crate::config::ActonAIConfig::default()),
+                true,
                 None,
                 crate::secrets::SecretSource::default(),
             )
@@ -1775,7 +1776,9 @@ pub(crate) mod tests {
         });
         let named = approvals.named_under(&crate::config::ActonAIConfig::default());
         let secrets = crate::secrets::SecretSource::default();
-        approvals.open(&mut runtime, named, None, secrets).await;
+        approvals
+            .open(&mut runtime, named, true, None, secrets)
+            .await;
         let reach = Reach {
             approvals: Some(approvals),
             config: Some(config_keeper(&mut runtime, &file, &folder.join("records")).await),

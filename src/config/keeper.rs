@@ -450,6 +450,8 @@ pub(crate) struct Kept {
     pub(crate) limits_live: crate::config::list::LimitsLive,
     /// Whether changes are refused where nobody named an approval mode.
     pub(crate) refuses_by_default: bool,
+    /// Whether an approval desk takes its mode from the configuration.
+    pub(crate) mode_followed: bool,
     /// How often the file is looked at for edits made from outside.
     /// `None` leaves them for the next start.
     pub(crate) look_every: Option<Duration>,
@@ -470,6 +472,7 @@ impl Kept {
             on_sign_in: BTreeSet::new(),
             limits_live: crate::config::list::LimitsLive::default(),
             refuses_by_default: false,
+            mode_followed: false,
             look_every: None,
         }
     }
@@ -526,6 +529,10 @@ pub(crate) struct ConfigKeeper {
     limits_live: crate::config::list::LimitsLive,
     /// Whether changes are refused where nobody named an approval mode.
     refuses_by_default: bool,
+    /// Whether an approval desk takes its mode from the configuration.
+    mode_followed: bool,
+    /// The brokers of the other runtimes that have these settings.
+    beside: Vec<BrokerRef>,
     /// What the keeper remembers of its file while it follows it.
     following: Option<Following>,
     /// The change that the actors that own a setting are taking.
@@ -828,6 +835,7 @@ impl ConfigKeeper {
         keeper.model.providers = kept.providers;
         keeper.model.limits_live = kept.limits_live;
         keeper.model.refuses_by_default = kept.refuses_by_default;
+        keeper.model.mode_followed = kept.mode_followed;
         // What the program gave that the file does not say is the
         // program's, and is listed so. Compared once, here: a file that
         // is edited later differs for another reason.
@@ -904,6 +912,15 @@ impl ConfigKeeper {
             Reply::pending(async move { asker.send(ModelSettingsAre { name, own }).await })
         });
         keeper.mutate_on_sync::<ModelTaken>(|actor, ctx| actor.model.take_model(ctx.message()));
+        keeper.mutate_on::<Join>(|actor, ctx| {
+            let Join { broker, kept } = ctx.message().clone();
+            let asker = ctx.reply_envelope();
+            join(actor, broker, &kept, asker)
+        });
+        keeper.mutate_on_sync::<Leave>(|actor, ctx| {
+            let gone = &ctx.message().broker;
+            actor.model.beside.retain(|broker| broker != gone);
+        });
         keeper.mutate_on::<ChangeSettings>(|actor, ctx| {
             actor.model.waiting.push_back(Waiting {
                 change: ctx.message().clone(),
@@ -1024,7 +1041,7 @@ impl ConfigKeeper {
             else {
                 return Reply::ready();
             };
-            let told = tell(actor.broker().clone(), taking);
+            let told = tell(Listeners::of(actor), taking);
             // Whatever waited behind this change is next.
             let next = take_next(actor);
             Reply::pending(async move {
@@ -1054,15 +1071,17 @@ impl ConfigKeeper {
             let Some(news) = actor.model.weigh(&ctx.message().0) else {
                 return Reply::ready();
             };
-            let broker = actor.broker().clone();
+            let listeners = Listeners::of(actor);
             match news {
                 Ok(FromFile {
                     announced: Some(announced),
                     read,
                     tell,
                 }) => hand_over(actor, announced, |_| Then::Tell { read, tell }),
-                Ok(FromFile { read, tell, .. }) => Reply::pending(tell_of_file(broker, read, tell)),
-                Err(invalid) => Reply::pending(async move { broker.broadcast(invalid).await }),
+                Ok(FromFile { read, tell, .. }) => Reply::pending(async move {
+                    tell_of_file(&listeners, read, tell).await;
+                }),
+                Err(invalid) => Reply::pending(async move { listeners.hear(invalid).await }),
             }
         });
         let every = keeper.model.following.as_ref().map(|one| one.every);
@@ -1287,6 +1306,101 @@ impl ConfigKeeper {
         if let Some(text) = with(&self.launched, table) {
             self.launched = text;
         }
+    }
+
+    /// Takes in what the runtime that `kept` comes from has and this keeper
+    /// does not know: its providers, so that their settings are listed and
+    /// can be changed, and the approval mode where no desk had one yet. For
+    /// everything else, what this keeper holds stands. An error says why the
+    /// two cannot go together, and then nothing changed.
+    fn take_in(&mut self, kept: &Kept) -> Result<(), String> {
+        let table = |text: &str| text.parse::<toml::Table>().unwrap_or_default();
+        let theirs = table(&toml::to_string(&kept.shown).unwrap_or_default());
+        let mut new = providers_lacking(&table(&self.text), &theirs);
+        let mode = ["cli", "approval"].map(String::from).to_vec();
+        if kept.mode_followed && !self.mode_followed {
+            let theirs = list::lookup(&theirs, &mode);
+            let named = list::lookup(&table(&self.text), &mode).is_some();
+            new.extend(
+                theirs
+                    .filter(|_| !named)
+                    .map(|theirs| (mode, theirs.clone())),
+            );
+        }
+        let edits: Vec<Edit> = new
+            .iter()
+            .map(|(key, value)| Edit::set(key.clone(), value.clone()))
+            .collect();
+        let with = |text: &str| {
+            config_file::edited(text, &edits)
+                .map_err(|why| format!("The two configurations do not go together: {why}."))
+        };
+        let (text, launched) = (with(&self.text)?, with(&self.launched)?);
+        let writing = (self.writing.as_ref())
+            .map(|writing| with(&writing.after))
+            .transpose()?;
+
+        let mut providers = self.providers.clone();
+        for (name, priced) in &kept.providers {
+            providers.entry(name.clone()).or_insert(*priced);
+        }
+        let on_sign_in: BTreeSet<String> =
+            self.on_sign_in.union(&kept.on_sign_in).cloned().collect();
+        if self.caps_live {
+            // A cap in dollars may have been set since the books were asked
+            // to count them.
+            let read = |text: &str| {
+                let config = crate::config::from_str(text).unwrap_or_default();
+                let services = config.services();
+                (config.expanded(), services)
+            };
+            let (held, services) = read(&self.text);
+            let was = uncounted(&held, &services, &self.providers, &self.on_sign_in);
+            let (both, services) = read(&text);
+            let mut now = uncounted(&both, &services, &providers, &on_sign_in);
+            now.retain(|name| !was.contains(name));
+            if !now.is_empty() {
+                return Err(without_a_price(&now, &services));
+            }
+        }
+
+        self.providers = providers;
+        self.on_sign_in = on_sign_in;
+        self.entries = entries(&text);
+        self.text = text;
+        self.launched = launched;
+        if let (Some(writing), Some(after)) = (&mut self.writing, writing) {
+            writing.after = after;
+        }
+        self.capped_by_program
+            .extend(kept.capped_by_program.iter().cloned());
+        self.caps_live |= kept.caps_live;
+        self.limits_live = self.limits_live.or(kept.limits_live);
+        self.refuses_by_default |= kept.refuses_by_default;
+        self.mode_followed |= kept.mode_followed;
+        if !new.is_empty() {
+            self.revision += 1;
+        }
+        // What the file does not say like this is the program's, as it is
+        // at the start. What it does say waits for no start any more.
+        let file = self.following.as_ref().map(|one| table(&one.known));
+        for (key, value) in &new {
+            let mut leaves = Vec::new();
+            leaves_of(key, value, &mut leaves);
+            let held = table(&self.text);
+            leaves.retain(|leaf| {
+                let filed = file.as_ref().and_then(|file| list::lookup(file, leaf));
+                match (filed, list::lookup(&held, leaf)) {
+                    (Some(filed), Some(held)) => !list::same(filed, held),
+                    _ => true,
+                }
+            });
+            self.by_program.extend(leaves);
+            if let Some(following) = &mut self.following {
+                following.next_start.retain(|one| !one.starts_with(key));
+            }
+        }
+        Ok(())
     }
 
     /// The configuration this runtime runs on: what it started with, and
@@ -1870,64 +1984,79 @@ fn budget_holds(
         }
         return Err(format!("The budget would not be one: {error}."));
     }
-    let signed_in = |config: &ActonAIConfig, name: &str| {
-        on_sign_in.contains(name)
-            || config
-                .providers
-                .get(name)
-                .is_some_and(|provider| provider.uses_chatgpt_plan())
-    };
-    let unseen = |config: &ActonAIConfig, services: &BTreeMap<String, String>| -> Vec<String> {
-        let Some(budget) = config.budget.as_ref() else {
-            return Vec::new();
-        };
-        let in_dollars = budget.total_usd.is_some() || !budget.providers.is_empty();
-        if !in_dollars || budget.allow_unpriced == Some(true) {
-            return Vec::new();
-        }
-        let mut names: Vec<String> = config
-            .providers
-            .keys()
-            .chain(running.keys())
-            .filter(|name| {
-                let priced = running.get(*name) == Some(&true)
-                    || config
-                        .providers
-                        .get(*name)
-                        .is_some_and(|provider| provider.pricing.is_some());
-                !priced
-                    && !budget.provider_tokens.contains_key(name.as_str())
-                    && !services
-                        .get(*name)
-                        .is_some_and(|entry| budget.provider_tokens.contains_key(entry))
-                    && !(budget.chatgpt_tokens.is_some() && signed_in(config, name))
-            })
-            .cloned()
-            .collect();
-        names.sort_unstable();
-        names.dedup();
-        names
-    };
-    let was = unseen(&before, &services_before);
-    let new: Vec<String> = unseen(&after, &services)
+    let was = uncounted(&before, &services_before, running, on_sign_in);
+    let new: Vec<String> = uncounted(&after, &services, running, on_sign_in)
         .into_iter()
         .filter(|name| !was.contains(name))
         .collect();
     if new.is_empty() {
         return Ok(());
     }
+    Err(without_a_price(&new, &services))
+}
+
+/// The providers whose use the caps of `config` in dollars would not see: it
+/// has no price for them and no cap in tokens. `running` holds those that the
+/// program has, and whether it gave each a price.
+fn uncounted(
+    config: &ActonAIConfig,
+    services: &BTreeMap<String, String>,
+    running: &BTreeMap<String, bool>,
+    on_sign_in: &BTreeSet<String>,
+) -> Vec<String> {
+    let Some(budget) = config.budget.as_ref() else {
+        return Vec::new();
+    };
+    let in_dollars = budget.total_usd.is_some() || !budget.providers.is_empty();
+    if !in_dollars || budget.allow_unpriced == Some(true) {
+        return Vec::new();
+    }
+    let signed_in = |name: &str| {
+        on_sign_in.contains(name)
+            || config
+                .providers
+                .get(name)
+                .is_some_and(|provider| provider.uses_chatgpt_plan())
+    };
+    let mut names: Vec<String> = config
+        .providers
+        .keys()
+        .chain(running.keys())
+        .filter(|name| {
+            let priced = running.get(*name) == Some(&true)
+                || config
+                    .providers
+                    .get(*name)
+                    .is_some_and(|provider| provider.pricing.is_some());
+            !priced
+                && !budget.provider_tokens.contains_key(name.as_str())
+                && !services
+                    .get(*name)
+                    .is_some_and(|entry| budget.provider_tokens.contains_key(entry))
+                && !(budget.chatgpt_tokens.is_some() && signed_in(name))
+        })
+        .cloned()
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// Why a cap in dollars does not go with the providers `new`, which have no
+/// price.
+fn without_a_price(new: &[String], services: &BTreeMap<String, String>) -> String {
     let them = if new.len() == 1 { "it" } else { "them" };
-    Err(format!(
+    format!(
         "A cap in dollars is counted with prices, and {} would have none and no cap in \
          tokens, so what is used there would not be counted. Give {them} prices under \
          {}, cap {them} in tokens under [budget.provider_tokens], or with \
          chatgpt_tokens for a ChatGPT plan, or set allow_unpriced under [budget].",
         new.join(" and "),
-        match new.as_slice() {
+        match new {
             [one] => price_table(services.get(one).unwrap_or(one), one),
             _ => "[providers.NAME.pricing]".to_string(),
         },
-    ))
+    )
 }
 
 /// Why the last cap stays in a `[budget]` section that holds something else.
@@ -1974,6 +2103,56 @@ pub(crate) struct ConfigHeld {
     pub(crate) before: Arc<ActonAIConfig>,
     pub(crate) after: Arc<ActonAIConfig>,
     pub(crate) not_taken: NotTaken,
+}
+
+/// Has a runtime that works beside the keeper's own go by its settings from
+/// now on: it hears of every change, and its providers are listed with the
+/// others.
+///
+/// Answered once the runtime runs on the settings in force. Until then it
+/// ran on the ones it was launched with, so ask before anything is sent.
+#[acton_message]
+pub(crate) struct Join {
+    /// The runtime's broker, whose subscribers own its settings.
+    pub(crate) broker: BrokerRef,
+    /// What it was launched with.
+    pub(crate) kept: Arc<Kept>,
+}
+
+/// Answers a [`Join`].
+#[acton_message]
+pub(crate) struct Joined {
+    /// Why the runtime can't. Nothing changed then.
+    pub(crate) refused: Option<String>,
+}
+
+impl Request for Join {
+    type Response = Joined;
+}
+
+/// The runtime with this broker is shutting down and hears of no change any
+/// more.
+#[acton_message]
+pub(crate) struct Leave {
+    pub(crate) broker: BrokerRef,
+}
+
+/// The brokers of all runtimes that have the keeper's settings.
+struct Listeners(Vec<BrokerRef>);
+
+impl Listeners {
+    fn of(actor: &ManagedActor<Started, ConfigKeeper>) -> Self {
+        let own = std::iter::once(actor.broker());
+        Self(own.chain(&actor.model.beside).cloned().collect())
+    }
+
+    /// Broadcasts `news` in each of them. One that was dropped without a
+    /// shutdown has nobody left to hear it.
+    async fn hear(&self, news: impl ActonMessage + Clone + 'static) {
+        for broker in &self.0 {
+            crate::tell::while_running(broker, BrokerRequest::new(news.clone())).await;
+        }
+    }
 }
 
 /// Asks the keeper for the configuration in force, for a record of what a
@@ -2517,7 +2696,7 @@ fn hand_over(
 ) -> Doing {
     let Announced {
         held,
-        mut all_taken,
+        all_taken,
         changed,
         settled,
     } = announced;
@@ -2529,29 +2708,100 @@ fn hand_over(
     });
     let keeper = actor.handle().clone();
     actor.handle().tracker().spawn(async move {
-        // Nothing is ever sent: it ends when the last one lets go.
-        if tokio::time::timeout(TAKE_LIMIT, all_taken.recv())
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                revision,
-                "a part of the runtime has not taken a changed setting in time"
-            );
-        }
+        until_taken(all_taken, revision).await;
         keeper.send(Taken { revision }).await;
     });
-    let broker = actor.broker().clone();
+    let listeners = Listeners::of(actor);
+    Box::pin(async move { listeners.hear(held).await })
+}
+
+/// Waits until every actor that owns a setting has let go of its
+/// [`NotTaken`], for as long as they have.
+async fn until_taken(mut all_taken: mpsc::Receiver<()>, revision: u64) {
+    // Nothing is ever sent: it ends when the last one lets go.
+    if tokio::time::timeout(TAKE_LIMIT, all_taken.recv())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            revision,
+            "a part of the runtime has not taken a changed setting in time"
+        );
+    }
+}
+
+/// Has the runtime that `broker` belongs to go by the keeper's settings.
+///
+/// What was changed since its configuration was read reaches it as one
+/// change, before any later one, and it is answered once that is in use.
+fn join(
+    actor: &mut ManagedActor<Started, ConfigKeeper>,
+    broker: BrokerRef,
+    kept: &Kept,
+    asker: OutboundEnvelope,
+) -> Doing {
+    if let Err(why) = actor.model.take_in(kept) {
+        let refused = Some(why);
+        return Box::pin(async move { asker.send(Joined { refused }).await });
+    }
+    let before = kept.shown.clone().expanded();
+    let mut after = actor.model.in_force().expanded();
+    // Where nobody named a mode here, its own desk keeps the one it has.
+    let mode = |config: &ActonAIConfig| config.cli.as_ref().and_then(|cli| cli.approval);
+    if mode(&after).is_none() && mode(&before).is_some() {
+        after.cli.get_or_insert_with(Default::default).approval = mode(&before);
+    }
+    let revision = actor.model.revision;
+    let (not_taken, all_taken) = mpsc::channel(1);
+    let held = ConfigHeld {
+        revision,
+        before: Arc::new(before),
+        after: Arc::new(after),
+        not_taken: NotTaken { _open: not_taken },
+    };
+    actor.model.beside.push(broker.clone());
+    actor.handle().tracker().spawn(async move {
+        until_taken(all_taken, revision).await;
+        asker.send(Joined { refused: None }).await;
+    });
     Box::pin(async move { broker.broadcast(held).await })
 }
 
+/// The providers that `theirs` has and `held` does not, each with the key it
+/// goes under: a whole entry, or a further model of one that both have.
+fn providers_lacking(held: &toml::Table, theirs: &toml::Table) -> Vec<(Vec<String>, toml::Value)> {
+    fn at<'a>(table: &'a toml::Table, name: &str) -> Option<&'a toml::Table> {
+        table.get(name)?.as_table()
+    }
+    let mut lacking = Vec::new();
+    for (entry, table) in at(theirs, "providers").into_iter().flatten() {
+        let key = ["providers", entry].map(String::from).to_vec();
+        let Some(known) = at(held, "providers").and_then(|held| held.get(entry)) else {
+            lacking.push((key, table.clone()));
+            continue;
+        };
+        let models = |entry: &toml::Value| {
+            let models = entry.as_table().and_then(|entry| at(entry, "models"));
+            models.cloned().unwrap_or_default()
+        };
+        let known = models(known);
+        for (model, own) in models(table) {
+            if !known.contains_key(&model) {
+                let under = ["models".to_string(), model];
+                lacking.push((key.iter().cloned().chain(under).collect(), own));
+            }
+        }
+    }
+    lacking
+}
+
 /// Announces a change that is in use, and answers whoever asked for it.
-fn tell(broker: BrokerRef, taking: Taking) -> Doing {
+fn tell(listeners: Listeners, taking: Taking) -> Doing {
     let Taking { changed, then, .. } = taking;
     Box::pin(async move {
         // Announced before it is answered: whoever asked can then flush
         // the broker and know every listener has heard of the change.
-        broker.broadcast(changed).await;
+        listeners.hear(changed).await;
         match then {
             Then::Answer {
                 settled,
@@ -2559,21 +2809,21 @@ fn tell(broker: BrokerRef, taking: Taking) -> Doing {
                 outcome,
             } => {
                 if let Some(settled) = settled {
-                    broker.broadcast(settled).await;
+                    listeners.hear(settled).await;
                 }
                 asker.send(outcome).await;
             }
-            Then::Tell { read, tell } => tell_of_file(broker, read, tell).await,
+            Then::Tell { read, tell } => tell_of_file(&listeners, read, tell).await,
         }
     })
 }
 
 /// Tells what an edited file says, and the program as well where `tell`.
-async fn tell_of_file(broker: BrokerRef, read: FileRead, tell: bool) {
+async fn tell_of_file(listeners: &Listeners, read: FileRead, tell: bool) {
     let told = read.told.clone();
-    broker.broadcast(read).await;
+    listeners.hear(read).await;
     if tell {
-        broker.broadcast(told).await;
+        listeners.hear(told).await;
     }
 }
 

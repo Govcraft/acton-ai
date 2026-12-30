@@ -550,14 +550,25 @@ pub(crate) struct Follows {
     pub(crate) services: BTreeMap<String, String>,
 }
 
+/// What a provider that comes to be counted costs, and who says so.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PriceOf {
+    /// The configuration these books follow, as it is now.
+    Configuration(Option<ModelPricing>),
+    /// The program, so the configuration does not move it.
+    Program(ModelPricing),
+    /// The configuration of a runtime that works beside this one. A price
+    /// that is known here already stands.
+    Beside(Option<ModelPricing>),
+}
+
 /// Asks the accountant to count a provider that is new to the runtime, a
 /// further model of `entry`, under the caps on that entry.
 #[acton_message]
 pub(crate) struct CountModel {
     pub(crate) name: String,
     pub(crate) entry: String,
-    /// What the configuration says it costs.
-    pub(crate) price: Option<ModelPricing>,
+    pub(crate) price: PriceOf,
     /// Whether it uses the ChatGPT sign-in.
     pub(crate) on_sign_in: bool,
     /// The most output one request may ask for, in tokens.
@@ -580,7 +591,12 @@ impl CostAccountant {
     /// Counts a further model from now on, or says why it can't: a cap in
     /// dollars would not see what it spends.
     fn take(&mut self, new: &CountModel) -> Result<(), String> {
-        let price = (new.price).or_else(|| self.pricing.get(&new.name).copied());
+        let known = self.pricing.get(&new.name).copied();
+        let price = match new.price {
+            PriceOf::Configuration(price) => price.or(known),
+            PriceOf::Program(price) => Some(price),
+            PriceOf::Beside(price) => known.or(price),
+        };
         let budget = self.budget.clone().map(|caps| {
             let service = (new.name.clone(), new.entry.clone());
             let caps = caps.with_services([service]);
@@ -626,6 +642,9 @@ impl CostAccountant {
             self.pricing.insert(new.name.clone(), price);
         }
         if let Some(follows) = &mut self.follows {
+            if let PriceOf::Program(price) = new.price {
+                follows.own_prices.insert(new.name.clone(), price);
+            }
             follows.services.insert(new.name.clone(), new.entry.clone());
             if new.on_sign_in {
                 follows.on_sign_in.insert(new.name.clone());
@@ -1387,7 +1406,8 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
         // that was missing or wrong is put right for the whole run. What a
         // ledger file holds keeps the cost it was written with.
         if !prices::moved(&own.own_prices, &held.before, &held.after).is_empty() {
-            actor.model.pricing = prices::with_config(&own.own_prices, &held.after);
+            actor.model.pricing =
+                prices::following(&own.own_prices, &actor.model.pricing, &held.after);
             tracing::info!(
                 revision = held.revision,
                 "the prices follow the configuration"

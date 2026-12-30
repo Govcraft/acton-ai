@@ -3,8 +3,8 @@
 //! Tools, their folder and their sandbox belong to a runtime, so an
 //! application that works in several folders at once has a runtime for each.
 //! What a person set for all of their work must not count once for each of
-//! them: the spend cap, a provider's rate limit, its circuit breaker, the
-//! sign-in and the audit trail are there once. One runtime has them, and the
+//! them: the settings, the spend cap, a provider's rate limit, its circuit
+//! breaker, the sign-in and the audit trail are there once. One runtime has them, and the
 //! others are launched [`beside`](ActonAIBuilder::beside) it.
 //!
 //! Nothing is copied. Each of these belongs to an actor of the first
@@ -12,11 +12,15 @@
 
 use super::registry::LendOutages;
 use super::{ActonAI, ActonAIBuilder, CheckpointRuntime, SharedSpend};
-use crate::accounting::actor::{CountModel, ModelCounted};
+use crate::accounting::actor::{CountModel, ModelCounted, PriceOf};
+use crate::accounting::prices;
+use crate::accounting::PricingTable;
 use crate::audit::AuditConfig;
+use crate::config::keeper::{Join, Joined, Kept};
 use crate::error::ActonAIError;
 use crate::llm::outages::ShareOutages;
 use acton_reactive::prelude::*;
+use std::sync::Arc;
 
 /// What a runtime takes from the one it works beside when it starts its own
 /// actors, which a builder has no setting for.
@@ -25,6 +29,8 @@ pub(super) struct Taken {
     /// The writer of the trail, and the settings it was started with.
     pub(super) audit: Option<(ActorHandle, AuditConfig)>,
     pub(super) checkpoint: Option<CheckpointRuntime>,
+    /// The keeper of the settings, which this runtime goes by as well.
+    pub(super) settings: Option<ActorHandle>,
 }
 
 impl ActonAIBuilder {
@@ -36,6 +42,8 @@ impl ActonAIBuilder {
     /// the application, and each of the others beside it from the same
     /// configuration. Then these are there once for all of them:
     ///
+    /// - **The settings.** One that is changed through any of the runtimes is
+    ///   changed for all of them, and [`ConfigChanged`] is broadcast in each.
     /// - **The books and the budget**, as with [`spend_on`](Self::spend_on),
     ///   and the prices. A provider that `other` does not have is counted
     ///   there too. The launch fails if a cap in dollars would not see what
@@ -57,8 +65,13 @@ impl ActonAIBuilder {
     /// here fails the launch when `other` keeps books, since the cap is
     /// `other`'s then and this one would hold nothing.
     ///
-    /// Settings that are changed while the runtimes run are each runtime's
-    /// own.
+    /// What was changed in `other` since the configuration was read counts
+    /// here from the launch on. Where the two configurations differ, `other`'s
+    /// value is the one in force, also for the approval mode. A provider that
+    /// only this one has is added to the settings, and stays there when this
+    /// runtime is shut down. What code sets on this builder stays as it is,
+    /// an approval mode too, and a setting that a runtime takes only when it
+    /// starts is the one it was launched with.
     ///
     /// The cap holds for requests that several of the runtimes send at the
     /// same moment as it does for one runtime's own. With a
@@ -69,7 +82,7 @@ impl ActonAIBuilder {
     ///
     /// `other` must outlive this runtime. Shutting this one down leaves
     /// everything it shares open. When `other` is shut down first, nobody
-    /// counts any more. Where a cap holds, or the configuration can set one,
+    /// counts any more, and settings can be neither read nor changed. Where a cap holds, or the configuration can set one,
     /// this one's next request then fails before it is sent, also in a turn
     /// that is going. So does one that needs `other`'s sign-in. A request on
     /// its way by then ends as usual, and a ledger is charged the most it
@@ -90,6 +103,7 @@ impl ActonAIBuilder {
     ///     .launch()
     ///     .await?;
     /// ```
+    /// [`ConfigChanged`]: crate::config::ConfigChanged
     #[must_use]
     pub fn beside(mut self, other: &ActonAI) -> Self {
         self.beside = Some(other.clone());
@@ -112,8 +126,13 @@ impl ActonAIBuilder {
                          a budget of its own would not hold: set it on the other one",
                     ));
                 }
-                self.price_as_in(other);
-                self.count_on_the_books_of(other).await?;
+                let own = self.price_as_in(other);
+                self.count_on_the_books_of(other, &own).await?;
+                // The prices that move are the ones that move there.
+                let own = (other.inner.own_prices.as_ref()).map(|_| own);
+                if let Some(shared) = &mut self.shared_spend {
+                    shared.own_prices = own;
+                }
             }
         }
         if self.shared_limits.is_none() {
@@ -144,29 +163,45 @@ impl ActonAIBuilder {
             checkpoint: (other.inner.checkpoint.as_ref())
                 .filter(|_| self.checkpoint.is_none())
                 .cloned(),
+            settings: Some(other.inner.config_keeper.clone()),
         })
     }
 
     /// Gives each provider that `other` has the price in force there, or
     /// none where `other` has none: that is what its requests are counted
-    /// at.
-    fn price_as_in(&mut self, other: &ActonAI) {
-        let prices = other.pricing();
-        for name in other.provider_names() {
+    /// at. Returns the prices that no configuration moves: the ones set in
+    /// code there, and here for a provider that only this runtime has.
+    fn price_as_in(&mut self, other: &ActonAI) -> PricingTable {
+        let known: Vec<String> = other.provider_names().collect();
+        let new = self.providers.keys().filter(|name| !known.contains(name));
+        let config = self.config_kept.shown.clone().expanded();
+        let mut own = prices::of_program(&self.pricing, &config, new);
+        let there = other.pricing();
+        for name in known {
             if !self.providers.contains_key(&name) {
                 continue;
             }
-            if let Some(price) = prices.get(&name) {
+            let set_in_code = other.inner.own_prices.as_ref();
+            if let Some(price) = set_in_code.and_then(|own| own.get(&name)) {
+                own.insert(name.clone(), *price);
+            }
+            if let Some(price) = there.get(&name) {
                 self.pricing.insert(name, *price);
             } else {
                 self.pricing.remove(&name);
             }
         }
+        own
     }
 
     /// Has `other`'s accountant count the providers that `other` does not
-    /// have, or says which one it can't.
-    async fn count_on_the_books_of(&self, other: &ActonAI) -> Result<(), ActonAIError> {
+    /// have, or says which one it can't. `own` holds the prices that were
+    /// set in code.
+    async fn count_on_the_books_of(
+        &self,
+        other: &ActonAI,
+        own: &PricingTable,
+    ) -> Result<(), ActonAIError> {
         let Some(shared) = &self.shared_spend else {
             return Ok(());
         };
@@ -182,7 +217,10 @@ impl ActonAIBuilder {
             let count = CountModel {
                 name: name.clone(),
                 entry: self.services.get(name).unwrap_or(name).clone(),
-                price: self.pricing.get(name).copied(),
+                price: match own.get(name) {
+                    Some(price) => PriceOf::Program(*price),
+                    None => PriceOf::Beside(self.pricing.get(name).copied()),
+                },
                 on_sign_in: config.provider_type.is_chatgpt_plan(),
                 output_limit: u64::from(config.max_tokens),
             };
@@ -196,6 +234,25 @@ impl ActonAIBuilder {
             }
         }
         Ok(())
+    }
+}
+
+/// Has a runtime go by the settings `keeper` keeps, from the ones it was
+/// launched with, which `kept` holds.
+pub(super) async fn go_by(
+    keeper: &ActorHandle,
+    broker: BrokerRef,
+    kept: Kept,
+) -> Result<(), ActonAIError> {
+    let join = Join {
+        broker,
+        kept: Arc::new(kept),
+    };
+    let joined: Joined =
+        (keeper.ask(join).await).map_err(|error| has_stopped(&error.to_string()))?;
+    match joined.refused {
+        Some(why) => Err(ActonAIError::configuration("settings", why)),
+        None => Ok(()),
     }
 }
 

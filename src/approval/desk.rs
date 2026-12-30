@@ -606,8 +606,15 @@ impl Approvals {
         self.as_configured && self.rules.mode == ApprovalMode::Deny
     }
 
+    /// Whether the mode is the configuration's and not one the program set.
+    pub(crate) fn is_as_configured(&self) -> bool {
+        self.as_configured
+    }
+
     /// Starts the desk under the mode `named`, or the one these stand for
-    /// where nobody named one. `listed` is the `allow` list of the tool
+    /// where nobody named one. With `follows` the mode is the
+    /// configuration's to change while the runtime runs. `listed` is the
+    /// `allow` list of the tool
     /// policy in force, when it has one, and what `secrets` gives is taken
     /// out of what a person writes with a no. Until someone
     /// [staffs](Self::staff) the desk, a call that would need asking about
@@ -616,6 +623,7 @@ impl Approvals {
         &self,
         runtime: &mut ActorRuntime,
         named: Option<ApprovalMode>,
+        follows: bool,
         listed: Option<Vec<String>>,
         secrets: SecretSource,
     ) {
@@ -734,7 +742,9 @@ impl Approvals {
             actor.model.stopping.send_replace(true);
             Reply::ready()
         });
-        desk.handle().subscribe::<ConfigHeld>().await;
+        if follows {
+            desk.handle().subscribe::<ConfigHeld>().await;
+        }
 
         let _ = self.desk.set(desk.start().await);
     }
@@ -1838,6 +1848,7 @@ mod tests {
             .open(
                 runtime,
                 approvals.named_under(&crate::config::ActonAIConfig::default()),
+                true,
                 None,
                 SecretSource::default(),
             )
@@ -1849,7 +1860,7 @@ mod tests {
     async fn open_unattended(runtime: &mut ActorRuntime, named: &[&str]) -> Approvals {
         let approvals = Approvals::refusing_by_default(named.iter().copied());
         approvals
-            .open(runtime, None, None, SecretSource::default())
+            .open(runtime, None, true, None, SecretSource::default())
             .await;
         approvals
     }
@@ -2425,6 +2436,7 @@ mod tests {
             .open(
                 &mut runtime,
                 approvals.named_under(&crate::config::ActonAIConfig::default()),
+                true,
                 None,
                 SecretSource::default(),
             )

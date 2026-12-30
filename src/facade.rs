@@ -268,6 +268,11 @@ pub(crate) struct ActonAIInner {
     /// Whether the caps came from the configuration and so follow it
     /// while the runtime runs.
     pub(crate) caps_follow_config: bool,
+    /// The prices that were set in code, when the others follow the
+    /// configuration.
+    pub(crate) own_prices: Option<PricingTable>,
+    /// Whether the settings are kept by the runtime this one works beside.
+    pub(crate) settings_are_shared: bool,
     /// Tools contributed by configured MCP servers, and the supervised actors
     /// owning their connections.
     ///
@@ -1174,7 +1179,10 @@ impl ActonAI {
     /// spent since the runtime started is counted, whenever the cap was
     /// set, so a cap below it refuses the next request. False for caps set
     /// on the builder with [`budget`](ActonAIBuilder::budget), for a count
-    /// shared with another runtime, and with usage tracking off.
+    /// shared with [`spend_on`](ActonAIBuilder::spend_on), and with usage
+    /// tracking off. A runtime launched
+    /// [`beside`](ActonAIBuilder::beside) another says what that one says,
+    /// where it uses its books.
     ///
     /// The prices in the configuration follow it in the same runtimes. A
     /// new price counts for everything used since the start.
@@ -2640,6 +2648,16 @@ impl ActonAI {
     pub async fn shutdown(self) -> Result<(), ActonAIError> {
         self.inner.is_shutdown.store(true, Ordering::SeqCst);
 
+        // The settings go on without this runtime.
+        if self.inner.settings_are_shared {
+            let broker = self.inner.runtime.broker();
+            crate::tell::while_running(
+                &self.inner.config_keeper,
+                crate::config::keeper::Leave { broker },
+            )
+            .await;
+        }
+
         // The socket goes first, before the actors it fronts. A listener that
         // outlived its actor would accept a connection and then fail to route
         // it, which reads to an operator as a broken process rather than a
@@ -3009,6 +3027,10 @@ struct SharedSpend {
     /// Whether that runtime asks before every request, so that this one
     /// does too.
     asks_before_requests: bool,
+    /// The prices that were set in code, when this runtime goes by the
+    /// settings of the other, and the caps and the other prices follow them
+    /// there.
+    own_prices: Option<PricingTable>,
 }
 
 impl SharedSpend {
@@ -3018,6 +3040,7 @@ impl SharedSpend {
             accountant: other.inner.accountant.clone()?,
             budget: other.inner.budget.clone(),
             asks_before_requests: other.inner.asks_before_requests,
+            own_prices: None,
         })
     }
 }
@@ -5311,10 +5334,14 @@ impl ActonAIBuilder {
         };
         // The caps follow the configuration while the runtime runs, a
         // first one too: the accountant replaces them when the keeper
-        // holds another `[budget]`. Caps the program set on the builder,
-        // or shares with another runtime, are not the configuration's.
-        let caps_follow_config =
-            shared_spend.is_none() && self.budget.is_none() && self.usage_tracking.unwrap_or(true);
+        // holds another `[budget]`. Caps the program set on the builder
+        // are not the configuration's. Those of another runtime are where
+        // this one goes by its settings.
+        let shared_prices = (shared_spend.as_ref()).and_then(|shared| shared.own_prices.clone());
+        let caps_follow_config = match &shared_spend {
+            Some(_) => shared_prices.is_some(),
+            None => self.budget.is_none() && self.usage_tracking.unwrap_or(true),
+        };
         self.config_kept.caps_live = caps_follow_config;
         // A price in the configuration that goes down makes the same use
         // count for less against a cap of the program's too, if not in
@@ -5331,11 +5358,13 @@ impl ActonAIBuilder {
         }
         // The prices follow it where the caps do, except the ones the
         // program gave.
-        let own_prices = crate::accounting::prices::of_program(
-            &self.pricing,
-            &self.config_kept.shown.clone().expanded(),
-            self.providers.keys(),
-        );
+        let own_prices = shared_prices.unwrap_or_else(|| {
+            crate::accounting::prices::of_program(
+                &self.pricing,
+                &self.config_kept.shown.clone().expanded(),
+                self.providers.keys(),
+            )
+        });
         // A cap in dollars that is set later is refused over a provider
         // that neither the program nor the configuration has a price for.
         self.config_kept.providers = self
@@ -5432,9 +5461,16 @@ impl ActonAIBuilder {
         let approval_mode = approvals
             .as_ref()
             .and_then(|approvals| approvals.named_under(&self.config_kept.shown));
-        if let Some(mode) = approval_mode {
+        // One that was set in code for a runtime beside another stays: the
+        // settings are the other's, and this mode is not among them.
+        let settings = taken.settings;
+        let mode_followed = approvals
+            .as_ref()
+            .is_some_and(|approvals| settings.is_none() || approvals.is_as_configured());
+        if let Some(mode) = approval_mode.filter(|_| mode_followed) {
             self.config_kept.approval_is(mode);
         }
+        self.config_kept.mode_followed = mode_followed;
         self.config_kept.refuses_by_default = approvals
             .as_ref()
             .is_some_and(crate::approval::desk::Approvals::refuses_by_default);
@@ -6226,11 +6262,14 @@ impl ActonAIBuilder {
         }
         // Before everything the configuration shapes, so that whatever
         // comes to depend on a setting finds its keeper running.
-        let config_keeper = crate::config::keeper::ConfigKeeper::spawn(
-            &mut runtime,
-            std::mem::take(&mut self.config_kept),
-        )
-        .await;
+        let kept = std::mem::take(&mut self.config_kept);
+        let (config_keeper, joins_with) = match settings {
+            Some(keeper) => (keeper, Some(kept)),
+            None => {
+                let keeper = crate::config::keeper::ConfigKeeper::spawn(&mut runtime, kept);
+                (keeper.await, None)
+            }
+        };
         // Open before anything can call a tool, and listening before
         // anything can change a setting.
         if let Some(approvals) = &approvals {
@@ -6241,7 +6280,13 @@ impl ActonAIBuilder {
                 None => secrets,
             };
             approvals
-                .open(&mut runtime, approval_mode, listed_tools, secrets)
+                .open(
+                    &mut runtime,
+                    approval_mode,
+                    mode_followed,
+                    listed_tools,
+                    secrets,
+                )
                 .await;
             if shell_needs_asking {
                 approvals.ask_each_time("bash").await;
@@ -6349,7 +6394,7 @@ impl ActonAIBuilder {
                     pricing,
                 },
                 follows: limits_follow,
-                own_prices,
+                own_prices: own_prices.clone(),
                 seeds: window_seeds,
                 asked: windows_asked,
                 providers: providers.clone(),
@@ -6435,6 +6480,8 @@ impl ActonAIBuilder {
                 budget,
                 asks_before_requests,
                 caps_follow_config,
+                own_prices,
+                settings_are_shared: joins_with.is_some(),
                 mcp,
                 custom_tools: self.custom_tools,
                 telemetry,
@@ -6455,6 +6502,17 @@ impl ActonAIBuilder {
                 is_shutdown: AtomicBool::new(false),
             }),
         };
+
+        // Every actor that owns a setting runs, and nothing was sent yet.
+        if let Some(kept) = joins_with {
+            let broker = ai.inner.runtime.broker();
+            if let Err(error) = beside::go_by(ai.config_keeper(), broker, kept).await {
+                if let Err(stop) = ai.shutdown().await {
+                    tracing::warn!(error = %stop, "a runtime that failed to launch did not stop cleanly");
+                }
+                return Err(error);
+            }
+        }
 
         // Under `ResumeAuto`, the interrupted turns pick themselves back up
         // in the background — launch itself stays fast and infallible on

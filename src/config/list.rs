@@ -323,6 +323,19 @@ pub(crate) struct LimitsLive {
     pub(crate) sampling: bool,
 }
 
+impl LimitsLive {
+    /// The limits that follow it in either of two runtimes.
+    pub(crate) fn or(self, other: Self) -> Self {
+        Self {
+            windows: self.windows || other.windows,
+            summaries: self.summaries || other.summaries,
+            tool_rounds: self.tool_rounds || other.tool_rounds,
+            repeated_rounds: self.repeated_rounds || other.repeated_rounds,
+            sampling: self.sampling || other.sampling,
+        }
+    }
+}
+
 /// What the list is read from.
 pub(crate) struct Facts<'a> {
     /// The configuration in force.

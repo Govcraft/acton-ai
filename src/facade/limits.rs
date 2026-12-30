@@ -575,7 +575,7 @@ impl LimitsKeeper {
         if let Some(own) = &self.own_prices {
             moved.prices = prices::moved(own, before, after);
             if !moved.prices.is_empty() {
-                self.current.pricing = prices::with_config(own, after);
+                self.current.pricing = prices::following(own, &self.current.pricing, after);
             }
         }
 

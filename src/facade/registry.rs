@@ -22,7 +22,7 @@ use super::listing::{
 };
 use super::roster::{Roster, Running};
 use super::{limits, setting_refused, CheckedEffort, WindowSeed};
-use crate::accounting::actor::{CountModel, ModelCounted};
+use crate::accounting::actor::{CountModel, ModelCounted, PriceOf};
 use crate::clock::{TimeSource, WaitClock};
 use crate::config::keeper::{ModelSettings, ModelSettingsAre, ModelTaken};
 use crate::config::redact::Unprinted;
@@ -595,7 +595,7 @@ impl ProviderRegistry {
         let count = CountModel {
             name: said.name.clone(),
             entry,
-            price,
+            price: PriceOf::Configuration(price),
             on_sign_in: facts.chatgpt_plan,
             output_limit: u64::from(config.max_tokens),
         };
