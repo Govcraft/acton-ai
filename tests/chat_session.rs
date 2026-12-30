@@ -238,9 +238,14 @@ async fn a_chat_says_which_others_work_while_it_is_open() {
 
 /// The runtime starts a chat's actor again a few times, and then gives up.
 #[tokio::test]
-async fn a_chat_that_cannot_go_on_does_not_count_as_working() {
+async fn a_chat_that_cannot_go_on_says_so_and_does_not_count_as_working() {
     let place = Place::new(Vec::new()).await;
     let (main, other) = (place.open().await, place.open_named("other").await);
+    let ends = |chat: &Session| {
+        let chat = chat.clone();
+        tokio::spawn(async move { chat.gave_up().await })
+    };
+    let (main_gave_up, other_gave_up) = (ends(&main), ends(&other));
     let works = |view: &View| *view.others_at_work == [other.conversation().clone()];
     while let Some(chat) = other.running().await {
         let command = Submit::new(Question::new("!sleep 60"));
@@ -249,11 +254,55 @@ async fn a_chat_that_cannot_go_on_does_not_count_as_working() {
         chat.stop().await.expect("it stops");
         once(&main, |view| view.others_at_work.is_empty()).await;
     }
+    let gave_up = timeout(PATIENCE, other_gave_up).await;
+    assert!(gave_up.expect("it is told").expect("no panic"));
 
-    // The other one goes on as before.
+    // The other one goes on as before, and one that is closed did not fail.
     say(&main, "!echo here").await;
     let view = once(&main, |view| at_rest(view) && !view.rows.is_empty()).await;
     assert_eq!(read(&view.rows), ["$ echo here: here"]);
+    assert!(!main_gave_up.is_finished());
+    close(&main).await;
+    let gave_up = timeout(PATIENCE, main_gave_up).await;
+    assert!(!gave_up.expect("it is told").expect("no panic"));
+}
+
+/// Whoever held it open, or opens it again, has no use for a session that
+/// answers nothing.
+#[tokio::test]
+async fn a_chat_that_could_not_go_on_can_be_opened_again() {
+    let script = vec![Round::text("Before."), Round::text("After.")];
+    let place = Place::new(script).await;
+    let failed = place.open().await;
+    say(&failed, "one").await;
+    once(&failed, |view| at_rest(view) && view.rows.len() == 2).await;
+    while let Some(chat) = failed.running().await {
+        chat.stop().await.expect("it stops");
+    }
+    assert!(failed.gave_up().await);
+    let claimed = || async { OpenChat::named("main").ask(&place.store).await.is_err() };
+    assert!(claimed().await, "nobody has let go of it yet");
+
+    // Two at once, as two front ends would.
+    let (closed, stays) = tokio::join!(failed.close(CLOSE_LIMIT), failed.stay_open());
+    assert_eq!(read(&closed.rows), ["> one", "Complete: Before."]);
+    assert!(!stays);
+    let find = FindSession::of(failed.conversation().clone());
+    let found = place.sessions.ask(find).await.expect("they answer");
+    assert!(found.session.is_none());
+
+    let again = place.open().await;
+    assert_eq!(again.conversation(), failed.conversation());
+    assert_eq!(read(&again.view().rows), ["> one", "Complete: Before."]);
+    say(&again, "two").await;
+    let view = once(&again, |view| at_rest(view) && view.rows.len() == 4).await;
+    assert_eq!(read(&view.rows)[2..], ["> two", "Complete: After."]);
+
+    // Closing the old one once more does nothing to the new one.
+    failed.close(CLOSE_LIMIT).await;
+    assert!(again.running().await.is_some());
+    assert!(claimed().await, "the new session has it");
+    close(&again).await;
 }
 
 #[tokio::test]

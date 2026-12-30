@@ -51,6 +51,7 @@ use crate::types::ConversationId;
 use acton_reactive::prelude::*;
 use runtime::sync::watch;
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -73,11 +74,20 @@ pub struct Sessions {
     leaving: HashMap<usize, BackgroundTurn>,
     /// Who waits until a session is gone, by its number.
     waiting: Vec<(usize, OutboundEnvelope)>,
-    /// Waits, for each open chat by its number, until its actor failed too
-    /// often to be started again.
-    giving_up: HashMap<usize, BackgroundTurn>,
+    /// What each open chat holds, by its number, for when its actor cannot
+    /// let go of it.
+    held: HashMap<usize, Held>,
     /// The chats that work, which every open one listens to.
     at_work: tokio::sync::watch::Sender<AtWork>,
+}
+
+/// What there is to let go of when a chat's actor failed too often to be
+/// started again.
+#[derive(Debug)]
+struct Held {
+    setup: Arc<Setup>,
+    /// Waits until that happens.
+    _fails: BackgroundTurn,
 }
 
 /// A chat that is open.
@@ -184,15 +194,17 @@ impl Session {
     /// Takes [`close_when_done`](Self::close_when_done) back, for a person
     /// who returns. Gives whether the chat stays open.
     ///
-    /// When it does not, it had begun to close, and this waits until that is
-    /// over: the chat can be opened again from the store.
+    /// When it does not, it had begun to close, or [could not go
+    /// on](Self::gave_up). This waits until that is over: the chat can be
+    /// opened again from the store.
     pub async fn stay_open(&self) -> bool {
         if let Some(answer) = self.heard(StayOpen).await {
             if answer.stays {
                 return true;
             }
         } else if self.is_open() {
-            // It could not go on, or does not answer, and lets go of nothing.
+            // It could not go on, or does not answer.
+            self.let_go_if_failed(CLOSE_LIMIT).await;
             return false;
         }
         self.left(CLOSE_LIMIT).await;
@@ -236,9 +248,34 @@ impl Session {
         None
     }
 
+    /// Waits until the chat is over. Gives `true` when it cannot go on: its
+    /// actor failed too often, and nobody starts it again. Gives `false` when
+    /// it was closed, or the runtime stops.
+    ///
+    /// For whoever shows a chat that nobody is in. What it says of its work
+    /// stays as it was when it failed, so the view alone does not tell.
+    ///
+    /// Such a chat holds on to its place in the store until somebody
+    /// [closes](Self::close) it. Until then, whoever opens it again gets this
+    /// session, which answers nothing.
+    pub async fn gave_up(&self) -> bool {
+        self.has_ended().await && self.is_open()
+    }
+
+    /// Waits until the chat's actor has ended for good. Gives `false` when
+    /// the sessions stop before that.
+    async fn has_ended(&self) -> bool {
+        let mut chat = self.chat.clone();
+        let ended = chat.wait_for(|status| status.state().is_terminal()).await;
+        ended.is_ok()
+    }
+
     /// Closes the chat: stops what runs, saves what is not saved, and lets go
     /// of it, within `limit`. Gives the chat as it was left, in which
     /// [`View::unsaved`] names what the store does not have.
+    ///
+    /// One that [could not go on](Self::gave_up) is let go of as it is, and
+    /// can be opened again.
     ///
     /// Anybody who holds the session can do this, and any number of them at
     /// the same time.
@@ -258,9 +295,10 @@ impl Session {
     async fn closed_by(&self, close: Close, limit: Duration) -> View {
         let gone = self.left(limit);
         let Some(chat) = self.running().await else {
-            // Somebody else closes it, or has. One that could not go on
-            // lets go of nothing.
-            if !self.is_open() {
+            if self.is_open() {
+                self.let_go_if_failed(limit).await;
+            } else {
+                // Somebody else closes it, or has.
                 gone.await;
             }
             return self.view();
@@ -285,6 +323,22 @@ impl Session {
                 view
             }
             () = &mut gone => self.view(),
+        }
+    }
+
+    /// Has the sessions let go of a chat whose actor failed too often, and
+    /// waits until they have. Does nothing to any other.
+    async fn let_go_if_failed(&self, limit: Duration) {
+        let failed = Failed {
+            conversation: self.conversation.clone(),
+            number: self.number,
+        };
+        let gone = self
+            .sessions
+            .ask_with_timeout(failed, limit + ANSWERING)
+            .await;
+        if let Err(error) = gone {
+            tracing::warn!(%error, "a chat that could not go on was not let go of");
         }
     }
 
@@ -798,7 +852,20 @@ struct WhenGone {
     number: usize,
 }
 
-/// Reply to [`WhenGone`].
+/// To the [`Sessions`]: let go of this session if its actor failed too often
+/// to do that itself, and say when nothing is left of it.
+#[acton_message]
+struct Failed {
+    conversation: ConversationId,
+    /// Which of its sessions.
+    number: usize,
+}
+
+impl Request for Failed {
+    type Response = Gone;
+}
+
+/// Reply to [`WhenGone`] and [`Failed`].
 #[acton_message]
 struct Gone;
 
@@ -864,7 +931,7 @@ impl Sessions {
             let (view, shell) = (setup.view.subscribe(), setup.shell.clone());
             let stage = setup.stage.subscribe();
             let (people, holders) = (setup.people.clone(), setup.holders.clone());
-            let proposals = setup.proposals.clone();
+            let (proposals, held) = (setup.proposals.clone(), Arc::clone(&setup));
             actor.model.started += 1;
             let number = actor.model.started;
             let at_work = actor.model.at_work.subscribe();
@@ -908,8 +975,11 @@ impl Sessions {
                 proposals,
             };
             let given_up = given_up(session.clone());
-            let given_up = BackgroundTurn::start(actor.handle(), given_up);
-            actor.model.giving_up.insert(number, given_up);
+            let held = Held {
+                setup: held,
+                _fails: BackgroundTurn::start(actor.handle(), given_up),
+            };
+            actor.model.held.insert(number, held);
             actor
                 .model
                 .open
@@ -929,29 +999,33 @@ impl Sessions {
                 conversation,
                 number,
             } = ctx.message();
-            let number = *number;
+            leave(actor, conversation, *number, async {});
+        });
+        sessions.mutate_on::<Failed>(|actor, ctx| {
+            let Failed {
+                conversation,
+                number,
+            } = ctx.message();
+            let (number, asker) = (*number, ctx.reply_envelope());
             let open = actor.model.open.get(conversation);
-            if !open.is_some_and(|session| session.number == number) {
-                return;
+            let ended = open.is_some_and(|session| {
+                session.number == number
+                    && session.is_open()
+                    && session.chat.status().state().is_terminal()
+            });
+            if let Some(held) = actor.model.held.get(&number).filter(|_| ended) {
+                let setup = Arc::clone(&held.setup);
+                // Whoever asks from here on is not given it any more.
+                setup.stage.send_replace(Stage::Leaving);
+                let broker = actor.broker().clone();
+                let lets_go = async move { setup.let_go_of_failed(&broker).await };
+                leave(actor, conversation, number, lets_go);
             }
-            let Some(session) = actor.model.open.remove(conversation) else {
-                return;
-            };
-            actor.model.works(conversation, false);
-            actor.model.giving_up.remove(&number);
-            // Letting go of a child waits for this actor's mailbox, so it is
-            // done beside it.
-            let me = actor.handle().clone();
-            let leaving = async move {
-                if let Err(error) = me.unsupervise(session.chat.ern()).await {
-                    tracing::warn!(%error, "a session that closed was gone already");
-                }
-                stop(session.shell).await;
-                stop(session.proposals).await;
-                Left { number }
-            };
-            let leaving = BackgroundTurn::start(actor.handle(), leaving);
-            actor.model.leaving.insert(number, leaving);
+            if actor.model.leaving.contains_key(&number) {
+                actor.model.waiting.push((number, asker));
+                return Reply::ready();
+            }
+            Reply::pending(async move { asker.send(Gone).await })
         });
         sessions.mutate_on_sync::<ChatWorks>(|actor, ctx| {
             let told = ctx.message();
@@ -985,12 +1059,43 @@ impl Sessions {
     }
 }
 
+/// Takes a session that is over out of the open ones, and lets go of what is
+/// left of it, once `first` is done.
+fn leave(
+    actor: &mut ManagedActor<Started, Sessions, Supervising>,
+    conversation: &ConversationId,
+    number: usize,
+    first: impl Future<Output = ()> + Send + 'static,
+) {
+    let open = actor.model.open.get(conversation);
+    if !open.is_some_and(|session| session.number == number) {
+        return;
+    }
+    let Some(session) = actor.model.open.remove(conversation) else {
+        return;
+    };
+    actor.model.works(conversation, false);
+    actor.model.held.remove(&number);
+    // Letting go of a child waits for this actor's mailbox, so it is done
+    // beside it.
+    let me = actor.handle().clone();
+    let leaving = async move {
+        first.await;
+        if let Err(error) = me.unsupervise(session.chat.ern()).await {
+            tracing::warn!(%error, "a session that closed was gone already");
+        }
+        stop(session.shell).await;
+        stop(session.proposals).await;
+        Left { number }
+    };
+    let leaving = BackgroundTurn::start(actor.handle(), leaving);
+    actor.model.leaving.insert(number, leaving);
+}
+
 /// Waits until the session's actor has failed too often to be started again,
 /// and says for it that the chat does not work any more.
 async fn given_up(session: Session) -> ChatWorks {
-    let mut chat = session.chat;
-    let ended = chat.wait_for(|status| status.state().is_terminal()).await;
-    if ended.is_err() {
+    if !session.has_ended().await {
         // The sessions stop, and this with them.
         std::future::pending::<()>().await;
     }

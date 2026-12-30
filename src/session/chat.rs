@@ -487,6 +487,51 @@ impl Setup {
     }
 }
 
+impl Setup {
+    /// Lets go of all that is held for the chat, of the store's claim last,
+    /// and says that it is closed. `goes_on` is the conversation it goes on
+    /// as, if it does.
+    async fn let_go(&self, broker: &BrokerRef, goes_on: Option<ConversationId>) {
+        let conversation = self.conversation.id().clone();
+        if let Some(kept) = &self.companions.files {
+            let conversation = conversation.clone();
+            kept.send(LetGoOfFiles { conversation }).await;
+        }
+        if let Some(records) = &self.companions.records {
+            // It was let go of already, unless closing took too long.
+            records.send(LetGo::new(conversation.clone())).await;
+        }
+        if let (Some(desk), Some(_)) = (self.ai.approvals(), &self.companions.memory) {
+            desk.show_no_facts_in(&conversation).await;
+        }
+        if let Some(place) = &self.place {
+            let name = place.session.clone();
+            place.store.send(ReleaseSession { name }).await;
+        }
+        self.stage.send_replace(Stage::Left);
+        let closed = SessionClosed {
+            conversation,
+            goes_on,
+        };
+        broker.broadcast(closed).await;
+    }
+
+    /// The same for a chat whose actor failed too often to be started again,
+    /// and so cannot do it itself.
+    pub(super) async fn let_go_of_failed(&self, broker: &BrokerRef) {
+        if let Some(desk) = self.ai.approvals() {
+            desk.guard(self.conversation.id(), Guard::Nothing).await;
+        }
+        if let Some(records) = &self.companions.records {
+            let over = self.carried.borrow().to_record.clone();
+            for over in over {
+                records.send(over).await;
+            }
+        }
+        self.let_go(broker, None).await;
+    }
+}
+
 impl fmt::Debug for Setup {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Setup")
@@ -2133,32 +2178,12 @@ pub(super) fn close(actor: &mut Chat, doing: &mut Doing) {
         // First of all, so that whoever opens the chat next, or looks for its
         // session, does not get this one.
         let over = SessionOver {
-            conversation: conversation.clone(),
+            conversation,
             number,
         };
         setup.sessions.send(over).await;
-        if let Some(kept) = &setup.companions.files {
-            let conversation = conversation.clone();
-            kept.send(LetGoOfFiles { conversation }).await;
-        }
-        if let Some(records) = &setup.companions.records {
-            // It was let go of already, unless closing took too long.
-            records.send(LetGo::new(conversation.clone())).await;
-        }
-        if let (Some(desk), Some(_)) = (setup.ai.approvals(), &setup.companions.memory) {
-            desk.show_no_facts_in(&conversation).await;
-        }
-        if let Some(place) = &setup.place {
-            let name = place.session.clone();
-            place.store.send(ReleaseSession { name }).await;
-        }
         let goes_on = went_back.as_ref().and_then(|(_, went)| went.goes_on());
-        let closed = SessionClosed {
-            conversation,
-            goes_on: goes_on.cloned(),
-        };
-        setup.stage.send_replace(Stage::Left);
-        broker.broadcast(closed).await;
+        setup.let_go(&broker, goes_on.cloned()).await;
         if let Some((asker, went)) = went_back {
             asker.send(went).await;
         }
