@@ -815,6 +815,38 @@ async fn one_sign_in_outlives_the_runtimes_that_use_it() {
     rig.stop().await;
 }
 
+/// A runtime beside another one uses its sign-in. The sign-in stops with
+/// the runtime that started it: then a request fails, and no token leaves.
+#[tokio::test]
+async fn a_runtime_beside_another_uses_its_sign_in_while_that_runs() {
+    let mut rig = Rig::start().await;
+    signed_in(&mut rig).await;
+    let app = ChatGptApp::new(APP_NAME, rig.dir.path())
+        .with_endpoints(Endpoints::stand_in(&rig.base))
+        .with_time_source(rig.time.clone());
+    // Without books, so that it is the sign-in that ends the second request.
+    let builder = || {
+        acton_ai::prelude::ActonAI::builder()
+            .app_name("acton-ai-tests")
+            .provider_named("plan", ProviderConfig::chatgpt_plan("gpt-stand-in"))
+            .usage_tracking(false)
+    };
+    let home = builder().chatgpt(app).launch().await.expect("it starts");
+    let one = builder().beside(&home).launch().await;
+    let one = one.expect("it starts on the other's sign-in");
+    let ask = || one.prompt("Hello").collect();
+    ask().await.expect("a reply");
+    let sent = || rig.stand_in.with(|service| service.bearers.len());
+    assert_eq!(sent(), 1);
+
+    home.shutdown().await.unwrap();
+
+    ask().await.expect_err("the sign-in has stopped");
+    assert_eq!(sent(), 1);
+    one.shutdown().await.unwrap();
+    rig.stop().await;
+}
+
 /// A second model of the plan joins a runtime that is running. It uses the
 /// same sign-in, and the cap on it counts both from the first request.
 #[tokio::test]

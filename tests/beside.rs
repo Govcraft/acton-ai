@@ -10,6 +10,8 @@
 mod mock_llm;
 
 use acton_ai::audit::{parse_entries, verify_chain};
+use acton_ai::checkpoint::CheckpointStatus;
+use acton_ai::memory::{CheckpointList, ListCheckpoints};
 use acton_ai::prelude::*;
 use mock_llm::{contains_ref, provider_toml, tool_named, MockServer, Round};
 use serde_json::json;
@@ -69,12 +71,12 @@ async fn stop(runtimes: impl IntoIterator<Item = ActonAI>) {
 // The books
 // =============================================================================
 
-/// Waits until `home`'s books show the million tokens of one request. A
-/// runtime beside it passes a request on after it hears of it.
-async fn books_show_it(home: &ActonAI) {
+/// Waits until `home`'s books show the `tokens` of one request. A runtime
+/// beside it passes a request on after it hears of it.
+async fn books_show(home: &ActonAI, tokens: u64) {
     for _ in 0..2000 {
         let usage = home.usage().await.expect("the accountant answers");
-        if usage.totals.input_tokens == 1_000_000 {
+        if usage.totals.input_tokens == tokens {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -95,7 +97,7 @@ async fn one_cap_holds_for_all_of_them() {
     let two = beside(&home, &toml, "beside-cap-two").await;
 
     one.prompt("go").collect().await.expect("under the cap");
-    books_show_it(&home).await;
+    books_show(&home, 1_000_000).await;
 
     for ai in [&home, &one, &two] {
         let error = ai.prompt("again").collect().await;
@@ -130,7 +132,7 @@ async fn a_provider_the_other_lacks_is_counted_there_too() {
 
     let sent = ai.prompt("go").provider("local").collect().await;
     sent.expect("under the cap");
-    books_show_it(&home).await;
+    books_show(&home, 1_000_000).await;
 
     let error = home.prompt("again").collect().await;
     assert!(error.expect_err("passed").is_budget_exceeded());
@@ -199,6 +201,106 @@ async fn a_runtime_that_was_shut_down_has_nothing_to_share() {
 
     let error = launched.launch().await.expect_err("it has stopped");
     assert!(error.to_string().contains("shut down"), "{error}");
+}
+
+/// With a ledger the most a request can cost is set aside before it is sent.
+/// Two of those don't fit under this cap, so of two runtimes that ask at the
+/// same moment one is refused.
+#[tokio::test]
+async fn two_at_once_do_not_cross_a_cap_with_a_ledger() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let spends = || Round::text("spent").with_usage(200_000, 0);
+    let server = MockServer::start(vec![spends(), spends()]).await;
+    let toml = with_a_ledger(&server, dir.path());
+    let home = home_from(&toml, "beside-at-once-home").await;
+    let one = beside(&home, &toml, "beside-at-once-one").await;
+    let two = beside(&home, &toml, "beside-at-once-two").await;
+
+    let asked = tokio::join!(one.prompt("go").collect(), two.prompt("go").collect());
+
+    let refused: Vec<_> = [asked.0, asked.1]
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(refused[0].is_budget_exceeded(), "{}", refused[0]);
+    assert_eq!(server.request_count(), 1);
+    books_show(&home, 200_000).await;
+    assert!(spent(&home).await <= 1_000_000);
+    stop([one, two, home]).await;
+}
+
+/// $1.00 for everything, and a provider whose answer may cost $0.75.
+fn with_a_ledger(server: &MockServer, dir: &Path) -> String {
+    format!(
+        "{}max_tokens = 50000\n{}[budget]\ntotal_usd = 1.00\nledger = {}\n",
+        provider_toml("claude", server, "sonnet"),
+        priced("claude"),
+        quoted(&dir.join("spend.db"))
+    )
+}
+
+/// What `ai`'s budget counts under its cap over everything.
+async fn spent(ai: &ActonAI) -> u64 {
+    let usage = ai.usage().await.expect("the accountant answers");
+    let total = usage.budget.expect("a budget").total;
+    total.expect("a cap over everything").spent_microusd
+}
+
+/// The books are gone with the runtime that kept them. A turn that is still
+/// going ends with an error at its next request, and nothing is sent that
+/// nobody would count.
+#[tokio::test]
+async fn nothing_is_sent_uncounted_once_the_books_are_closed() {
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "echo", json!({"value": "hi"})),
+        Round::text("never sent"),
+    ])
+    .await;
+    let toml = format!(
+        "{}{}[budget]\ntotal_usd = 2.00\n",
+        provider_toml("claude", &server, "sonnet"),
+        priced("claude")
+    );
+    let home = home_from(&toml, "beside-closed-home").await;
+    let one = beside(&home, &toml, "beside-closed-one").await;
+    let (turn, go_on) = stands_still(&one).await;
+
+    stop([home]).await;
+    go_on.send(()).expect("it waits");
+
+    let error = turn.await.expect("no panic").expect_err("nobody counts");
+    assert!(error.to_string().contains("cost accountant"), "{error}");
+    let again = one.prompt("again").collect().await;
+    again.expect_err("nobody counts");
+    assert_eq!(server.request_count(), 1);
+    stop([one]).await;
+}
+
+/// A request that is on its way when the books close is charged in full to
+/// the ledger, so the next start knows of it.
+#[tokio::test]
+async fn a_request_on_its_way_when_the_books_close_is_in_the_ledger() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    // It says one word and stays silent for longer than the test runs.
+    let slow = Round::text_by_word("one two").paced(std::time::Duration::from_secs(600));
+    let server = MockServer::start(vec![slow]).await;
+    let toml = with_a_ledger(&server, dir.path());
+    let home = home_from(&toml, "beside-on-its-way-home").await;
+    let one = beside(&home, &toml, "beside-on-its-way-one").await;
+    let works = one.clone();
+    let turn = tokio::spawn(async move { works.prompt("go").collect().await });
+    while server.request_count() == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    stop([home]).await;
+    turn.abort();
+    stop([one]).await;
+
+    let next = home_from(&toml, "beside-on-its-way-next").await;
+    assert!(spent(&next).await >= 750_000);
+    stop([next]).await;
 }
 
 // =============================================================================
@@ -308,6 +410,37 @@ async fn calls_a_tool(ai: &ActonAI) {
         .expect("the turn ends");
 }
 
+/// Starts a turn in `ai` whose tool waits until it is told to go on.
+async fn stands_still(
+    ai: &ActonAI,
+) -> (
+    tokio::task::JoinHandle<Result<CollectedResponse, ActonAIError>>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (reached, runs) = tokio::sync::oneshot::channel::<()>();
+    let (go_on, waits) = tokio::sync::oneshot::channel::<()>();
+    let held = std::sync::Mutex::new(Some((reached, waits)));
+    let works = ai.clone();
+    let turn = tokio::spawn(async move {
+        works
+            .prompt("go")
+            .with_tool(echo(), move |arguments| {
+                let held = held.lock().expect("no panic").take();
+                async move {
+                    if let Some((reached, waits)) = held {
+                        let _ = reached.send(());
+                        let _ = waits.await;
+                    }
+                    Ok(arguments)
+                }
+            })
+            .collect()
+            .await
+    });
+    runs.await.expect("the tool runs");
+    (turn, go_on)
+}
+
 fn quoted(path: &Path) -> String {
     toml::Value::String(path.display().to_string()).to_string()
 }
@@ -374,28 +507,7 @@ async fn a_turn_that_runs_is_left_alone_when_another_starts() {
     );
     let home = home_from(&toml, "beside-turns-home").await;
 
-    // The tool is where the turn stands still while the other one starts.
-    let (reached, runs) = tokio::sync::oneshot::channel::<()>();
-    let (go_on, waits) = tokio::sync::oneshot::channel::<()>();
-    let held = std::sync::Mutex::new(Some((reached, waits)));
-    let works = home.clone();
-    let turn = tokio::spawn(async move {
-        works
-            .prompt("go")
-            .with_tool(echo(), move |arguments| {
-                let held = held.lock().expect("no panic").take();
-                async move {
-                    if let Some((reached, waits)) = held {
-                        let _ = reached.send(());
-                        let _ = waits.await;
-                    }
-                    Ok(arguments)
-                }
-            })
-            .collect()
-            .await
-    });
-    runs.await.expect("the tool runs");
+    let (turn, go_on) = stands_still(&home).await;
 
     let one = beside(&home, &toml, "beside-turns-one").await;
 

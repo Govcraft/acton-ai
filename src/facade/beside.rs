@@ -60,8 +60,19 @@ impl ActonAIBuilder {
     /// Settings that are changed while the runtimes run are each runtime's
     /// own.
     ///
+    /// The cap holds for requests that several of the runtimes send at the
+    /// same moment as it does for one runtime's own. With a
+    /// [ledger](crate::accounting::Budget::ledger) the most a request can
+    /// cost is set aside before it is sent, so together they are not let
+    /// past the cap. Without one, a request is refused once the cap is
+    /// reached, and those on their way by then are let finish.
+    ///
     /// `other` must outlive this runtime. Shutting this one down leaves
-    /// everything it shares open.
+    /// everything it shares open. When `other` is shut down first, this one
+    /// sends nothing more that nobody would count: its next request fails,
+    /// also in a turn that is going, and so does one that needs the sign-in.
+    /// A request on its way by then ends as usual. A ledger is charged the
+    /// most it could cost.
     ///
     /// ```rust,ignore
     /// let config = acton_ai::config::load()?;
