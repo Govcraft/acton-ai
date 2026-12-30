@@ -267,6 +267,26 @@ async fn a_chat_that_cannot_go_on_says_so_and_does_not_count_as_working() {
     assert!(!gave_up.expect("it is told").expect("no panic"));
 }
 
+/// A program may end without closing its chats. None of them failed then.
+#[tokio::test]
+async fn a_chat_that_ends_with_the_runtime_did_not_give_up() {
+    let place = Place::new(Vec::new()).await;
+    let chat = place.open().await;
+    let ends = tokio::spawn({
+        let chat = chat.clone();
+        async move { chat.gave_up().await }
+    });
+    // It waits to be started again by then, and nobody does that any more.
+    for _ in 0..4 {
+        let running = chat.running().await.expect("it starts again");
+        running.stop().await.expect("it stops");
+    }
+    place.ai.shutdown().await.expect("it stops");
+    let gave_up = timeout(PATIENCE, ends).await;
+    assert!(!gave_up.expect("it is told").expect("no panic"));
+    assert!(!chat.gave_up().await, "nor does it say so later");
+}
+
 /// Whoever held it open, or opens it again, has no use for a session that
 /// answers nothing.
 #[tokio::test]
