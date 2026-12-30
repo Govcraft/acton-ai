@@ -2630,6 +2630,23 @@ impl ActonAI {
         futures::future::join_all(providers).await;
     }
 
+    /// Stops every provider, and returns once each request that was with a
+    /// server has been cut short and settled.
+    ///
+    /// One that takes too long is left to the stop of the whole runtime.
+    async fn stop_providers(&self) {
+        const LIMIT: Duration = Duration::from_secs(5);
+        let roster = self.inner.roster.now();
+        let providers = roster.iter().map(|(name, provider)| async move {
+            match tokio::time::timeout(LIMIT, provider.handle.stop()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%name, %error, "a provider did not stop cleanly"),
+                Err(_) => tracing::warn!(%name, "a provider takes long to stop"),
+            }
+        });
+        futures::future::join_all(providers).await;
+    }
+
     /// Waits, for at most `limit`, until no turn is open and no provider
     /// has a request queued or with its server. Returns whether that came
     /// true in time.
@@ -2699,6 +2716,15 @@ impl ActonAI {
             self.inner.spend_journal.as_ref(),
         ) {
             crate::accounting::stop_in_order(&runtime.broker(), accountant, journal).await;
+        }
+        // On another runtime's books the requests that are still with a
+        // server end first, and each says how it ended while there is still
+        // someone to pass that on. What is set aside for them would
+        // otherwise be kept from the others for as long as the books are
+        // open.
+        if let Some(relay) = self.inner.spend_relay.as_ref() {
+            self.stop_providers().await;
+            crate::accounting::stop_relay(&runtime.broker(), relay).await;
         }
         // The MCP servers stop before their supervisor, each through it, so
         // none reports its end to a mailbox that has closed.

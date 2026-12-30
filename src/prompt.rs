@@ -1387,11 +1387,13 @@ impl PromptBuilder {
     /// Lets the prompt's requests wait when others that are still on their
     /// way could use up what is left under a spending cap.
     ///
-    /// What a request costs is known when it has ended. Without a
-    /// [ledger](crate::accounting::Budget::ledger) one is therefore refused
-    /// at once while others on their way, together with it, could cross the
-    /// cap, with the error kind
-    /// [`OthersOnTheirWay`](crate::error::ActonAIErrorKind::OthersOnTheirWay).
+    /// What a request costs is known when it has ended. One is therefore
+    /// refused at once while others on their way, together with it, could
+    /// cross the cap. The error kind is
+    /// [`OthersOnTheirWay`](crate::error::ActonAIErrorKind::OthersOnTheirWay),
+    /// or with a [ledger](crate::accounting::Budget::ledger) the one that says
+    /// it would exceed the cap, such as
+    /// [`BudgetWouldBeExceeded`](crate::error::ActonAIErrorKind::BudgetWouldBeExceeded).
     /// Call this and each request waits its turn instead, first come first
     /// served, and is refused only when the cap is reached. The turns this one
     /// delegates do the same. The trials of an evaluation always do.
@@ -1405,7 +1407,9 @@ impl PromptBuilder {
     /// For a whole conversation there is
     /// [`ConversationBuilder::wait_for_room`](crate::conversation::ConversationBuilder::wait_for_room).
     ///
-    /// Books with a ledger answer at once, with or without this.
+    /// With a ledger a request is also refused when it does not fit under the
+    /// cap on its own, at once or as soon as so much is spent. While it waits
+    /// nothing is set aside for it in the file.
     #[must_use]
     pub fn wait_for_room(mut self) -> Self {
         self.origin.waits_for_room = true;

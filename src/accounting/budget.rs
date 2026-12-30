@@ -289,8 +289,10 @@ impl Budget {
     /// With a ledger, a request is also refused before it could cross the
     /// cap. Before a request is sent, an estimate of the most it can cost is
     /// set aside: its estimated input plus the provider's whole `max_tokens`
-    /// of output. A request whose estimate does not fit is refused, not
-    /// queued, even when the room is only taken by other requests in flight.
+    /// of output. A request whose estimate does not fit is refused, even when
+    /// the room is only taken by other requests in flight. With
+    /// [`wait_for_room`](crate::prompt::PromptBuilder::wait_for_room) it
+    /// waits for those, and is refused when it does not fit on its own.
     /// A large `max_tokens` therefore makes every estimate large; set it to
     /// what you expect to need.
     ///
@@ -393,9 +395,10 @@ impl Request for CheckBudget {
 /// for the summaries it requests when it compacts a conversation. With a
 /// ledger, the answer arrives once the hold is on disk, and a request is
 /// refused with [`BudgetDecision::WouldExceed`] when its estimated worst
-/// case does not fit under a cap. Requests are refused, not queued: one that
-/// does not fit while others are in flight is refused even if it would fit
-/// once they finish.
+/// case does not fit under a cap. That is so even if it would fit once the
+/// others in flight finish. A prompt that
+/// [waits for room](crate::prompt::PromptBuilder::wait_for_room) asks in
+/// another way.
 ///
 /// Without a ledger a request is refused as with [`CheckBudget`], and with
 /// [`BudgetDecision::OthersOnTheirWay`] when others in flight together with

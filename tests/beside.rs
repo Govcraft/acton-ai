@@ -273,11 +273,25 @@ async fn one_on_its_way(
     next: impl IntoIterator<Item = Round>,
     name: &str,
 ) -> (MockServer, [ActonAI; 3], Turn) {
+    let (server, runtimes, turn) = first_of_three(next, name, room_for_one).await;
+    for ai in &runtimes {
+        no_room_for(ai).await;
+    }
+    assert_eq!(server.request_count(), 1);
+    (server, runtimes, turn)
+}
+
+/// The same with the configuration `toml`, and before anybody else asks.
+async fn first_of_three(
+    next: impl IntoIterator<Item = Round>,
+    name: &str,
+    toml: impl FnOnce(&MockServer) -> String,
+) -> (MockServer, [ActonAI; 3], Turn) {
     // It says one word and stays silent for longer than the test runs.
     let slow = Round::text_by_word("one two").paced(std::time::Duration::from_secs(600));
     let rounds = std::iter::once(slow).chain(next).collect();
     let server = MockServer::start(rounds).await;
-    let toml = room_for_one(&server);
+    let toml = toml(&server);
     let home = home_from(&toml, &format!("{name}-home")).await;
     let one = beside(&home, &toml, &format!("{name}-one")).await;
     let two = beside(&home, &toml, &format!("{name}-two")).await;
@@ -286,10 +300,6 @@ async fn one_on_its_way(
     while server.request_count() == 0 {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    for ai in [&two, &one, &home] {
-        no_room_for(ai).await;
-    }
-    assert_eq!(server.request_count(), 1);
     (server, [one, two, home], turn)
 }
 
@@ -320,6 +330,76 @@ async fn a_runtime_that_is_shut_down_gives_its_share_back() {
     let answer = waiting.await.expect("no panic");
     assert_eq!(answer.expect("there is room again").text, "here");
     stop([two, home]).await;
+}
+
+/// Asks `ai` for something that has to wait for room, and returns once it
+/// does.
+async fn waits(ai: &ActonAI) -> Turn {
+    let asks = ai.clone();
+    let mut turns = ai.runtime().clone();
+    let (heard, mut hears) = tokio::sync::mpsc::unbounded_channel();
+    let mut listener = turns.new_actor::<HearsWaiting>();
+    listener.act_on::<TurnLifecycle>(move |_, envelope| {
+        if matches!(envelope.message(), TurnLifecycle::WaitingForRoom { .. }) {
+            let _ = heard.send(());
+        }
+        Reply::ready()
+    });
+    listener.handle().subscribe::<TurnLifecycle>().await;
+    let listener = listener.start().await;
+    let turn = tokio::spawn(async move { asks.prompt("go").wait_for_room().collect().await });
+    hears.recv().await.expect("it says that it waits");
+    listener.stop().await.expect("it stops");
+    turn
+}
+
+#[acton_actor]
+struct HearsWaiting;
+
+/// With a ledger a request that was cut short is charged in full, also when
+/// that is because its runtime stopped. Whoever waits hears of it, instead of
+/// waiting for a request that nobody will say anything about.
+#[tokio::test]
+async fn a_runtime_that_is_shut_down_settles_its_requests_on_a_ledger() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let toml = |server: &MockServer| with_a_ledger(server, dir.path());
+    let (server, [one, two, home], turn) = first_of_three([], "beside-settles", toml).await;
+    let waiting = waits(&two).await;
+
+    stop([one]).await;
+
+    turn.await.expect("no panic").expect_err("it was cut short");
+    let within = std::time::Duration::from_secs(10);
+    let answer = tokio::time::timeout(within, waiting).await;
+    let refused = answer.expect("it hears").expect("no panic");
+    let refused = refused.expect_err("what is left is too little");
+    assert!(
+        matches!(refused.kind, ActonAIErrorKind::BudgetWouldBeExceeded { .. }),
+        "{refused}"
+    );
+    assert!(spent(&home).await > 750_000);
+    assert_eq!(server.request_count(), 1);
+    stop([two, home]).await;
+}
+
+/// On a ledger too, a cap that a person raises has room at once.
+#[tokio::test]
+async fn a_request_that_waits_on_a_ledger_goes_when_the_cap_is_raised() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let toml = |server: &MockServer| with_a_ledger(server, dir.path());
+    let next = [Round::text("here")];
+    let (_server, [one, two, home], turn) = first_of_three(next, "beside-ledger-up", toml).await;
+    let waiting = waits(&two).await;
+
+    let raised = set(&home, &CAP, 2.00).await;
+    if let SettingsOutcome::Held { ticket, word, .. } = raised {
+        home.confirm_change(ticket, word).await.expect("it is made");
+    }
+
+    let answer = waiting.await.expect("no panic");
+    assert_eq!(answer.expect("there is room").text, "here");
+    turn.abort();
+    stop([one, two, home]).await;
 }
 
 /// The books of a request that waits can close, and its own runtime can.

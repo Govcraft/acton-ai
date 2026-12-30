@@ -912,6 +912,29 @@ async fn requests_that_wait_for_room_are_all_served() {
     ai.shutdown().await.expect("clean shutdown");
 }
 
+/// The same with a ledger, which holds their most against the cap and, in the
+/// end, only what they cost.
+#[tokio::test]
+async fn requests_that_wait_for_room_on_a_ledger_are_all_served() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let small = Round::text("small").with_usage(1_000, 0);
+    let server = MockServer::start_looping(vec![small]).await;
+    let toml = toml_with_budget(&server, &ledger_budget(&dir, 0.10));
+    let ai = runtime_from_toml(&toml, "budget-ledger-turns").await;
+
+    let all = (0..8).map(|_| ai.prompt("go").wait_for_room().collect());
+    let answers = futures::future::join_all(all).await;
+
+    for answer in answers {
+        answer.expect("it gets its turn");
+    }
+    assert_eq!(server.request_count(), 8);
+    ai.shutdown().await.expect("clean shutdown");
+    let ai = runtime_from_toml(&toml, "budget-ledger-turns-again").await;
+    assert_eq!(spent(&ai).await, 24_000);
+    ai.shutdown().await.expect("clean shutdown");
+}
+
 #[tokio::test]
 async fn a_request_that_fails_gives_back_what_was_set_aside_for_it() {
     let dir = tempfile::tempdir().expect("a temporary directory");

@@ -70,7 +70,7 @@ pub use acton_inference_accounting::ledger;
 pub use acton_inference_accounting::pricing;
 
 pub(crate) use actor::{
-    stop_in_order, Books, BudgetEventListener, DurableLedger, Follows, ReserveIfRoom,
+    stop_in_order, stop_relay, Books, BudgetEventListener, DurableLedger, Follows, ReserveIfRoom,
     ReserveInTurn, SpendRelay, BUDGET_EVENTS,
 };
 pub use actor::{
