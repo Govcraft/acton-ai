@@ -7,6 +7,9 @@
 //! tells it how each request ended, and looks at what it publishes before
 //! the next.
 //!
+//! The same goes for an application's runtimes that work
+//! [beside](crate::facade::ActonAIBuilder::beside) each other.
+//!
 //! It is only for runtimes that are launched from one configuration: the
 //! name of a provider then stands for the same address and the same key in
 //! each of them.
@@ -79,6 +82,21 @@ impl Request for Afresh {
     type Response = AfreshDone;
 }
 
+/// Goes on from what a runtime that counted alone knows of `provider`.
+#[acton_message]
+struct TakeOver {
+    provider: String,
+    breaker: BreakerState,
+}
+
+/// What was known is counted on from here.
+#[acton_message]
+struct TakenOver;
+
+impl Request for TakeOver {
+    type Response = TakenOver;
+}
+
 /// Owns the breakers of all the runtimes' providers.
 #[acton_actor(no_default)]
 struct OutageKeeper {
@@ -100,6 +118,17 @@ impl Outages {
     /// runtimes that join. It is there that a circuit that opens or closes
     /// is broadcast, once for all of them.
     pub(crate) async fn start(runtime: &mut ActorRuntime, clock: WaitClock) -> Self {
+        let (outages, begin) = Self::prepare(runtime, clock);
+        begin.await;
+        outages
+    }
+
+    /// The same in two steps, for an actor that keeps these at once and
+    /// has them begin when it can wait. Nothing counts before that.
+    pub(crate) fn prepare(
+        runtime: &mut ActorRuntime,
+        clock: WaitClock,
+    ) -> (Self, impl std::future::Future<Output = ()> + Send + 'static) {
         let mut builder = runtime.new_actor_with_name::<OutageKeeper>("outage_keeper".to_string());
         builder.model.clock = clock;
         let known = builder.model.publish.subscribe();
@@ -156,9 +185,37 @@ impl Outages {
                 to.send(AfreshDone).await;
             })
         });
-        Self {
-            keeper: builder.start().await,
+        builder.mutate_on::<TakeOver>(|actor, ctx| {
+            let TakeOver { provider, breaker } = ctx.message().clone();
+            let stood = of(&actor.model.publish.borrow(), &provider);
+            // Another runtime's count is newer than one that ends here.
+            if stood == Stands::default() && breaker != BreakerState::default() {
+                let stands = Stands {
+                    breaker,
+                    answered: false,
+                };
+                actor.model.publish.send_modify(|known| {
+                    Arc::make_mut(known).insert(provider, stands);
+                });
+            }
+            let to = ctx.reply_envelope();
+            Reply::pending(async move { to.send(TakenOver).await })
+        });
+        let outages = Self {
+            keeper: builder.handle().clone(),
             known,
+        };
+        let begin = async move {
+            builder.start().await;
+        };
+        (outages, begin)
+    }
+
+    /// Goes on from how `provider` stood in a runtime that counted alone
+    /// until now.
+    pub(crate) async fn take_over(&self, provider: String, breaker: BreakerState) {
+        if let Err(error) = self.keeper.ask(TakeOver { provider, breaker }).await {
+            tracing::debug!(%error, "the failures of a provider so far are forgotten");
         }
     }
 

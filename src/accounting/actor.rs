@@ -564,6 +564,10 @@ pub(crate) struct CountModel {
     pub(crate) output_limit: u64,
 }
 
+impl Request for CountModel {
+    type Response = ModelCounted;
+}
+
 /// Answers a [`CountModel`].
 #[acton_message]
 pub(crate) struct ModelCounted {

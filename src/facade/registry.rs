@@ -27,8 +27,10 @@ use crate::clock::{TimeSource, WaitClock};
 use crate::config::keeper::{ModelSettings, ModelSettingsAre, ModelTaken};
 use crate::config::redact::Unprinted;
 use crate::config::{model_name, Caller, ModelFileConfig};
+use crate::llm::outages::Outages;
 use crate::llm::{
-    InitLLMProvider, LLMProvider, ProviderConfig, ProviderType, ReasoningEffort, ShareLimit,
+    InitLLMProvider, JoinOutages, LLMProvider, ProviderConfig, ProviderType, ReasoningEffort,
+    ShareLimit,
 };
 use crate::providers::{check_effort, ProviderFacts, ProviderLocation};
 use acton_reactive::prelude::*;
@@ -139,6 +141,9 @@ pub(crate) struct Founding {
     pub(crate) time: TimeSource,
     /// What a provider measures its limits and its breaker by.
     pub(crate) wait_clock: WaitClock,
+    /// Who counts the failures of the providers together with other
+    /// runtimes'.
+    pub(crate) outages: Option<Outages>,
 }
 
 /// A model on its way in.
@@ -191,6 +196,9 @@ pub(crate) struct ProviderRegistry {
     lists: Lists,
     time: TimeSource,
     wait_clock: WaitClock,
+    /// Who counts the failures of every provider, once this runtime does so
+    /// together with another.
+    outages: Option<Outages>,
 }
 
 /// Asks for the rate limits of a runtime, for one that works beside it. The
@@ -224,6 +232,20 @@ impl Lent {
 
 impl Request for LendLimits {
     type Response = LimitsLent;
+}
+
+/// Asks who counts the failures of this runtime's providers, for a runtime
+/// that works beside it. One that counted them alone has an actor do it from
+/// then on. The answer comes once every provider here goes by that.
+#[acton_message]
+pub(crate) struct LendOutages;
+
+/// Reply to [`LendOutages`].
+#[acton_message]
+pub(crate) struct OutagesLent(pub(crate) Outages);
+
+impl Request for LendOutages {
+    type Response = OutagesLent;
 }
 
 /// The actor of a model on its way in runs.
@@ -267,6 +289,7 @@ impl ProviderRegistry {
             lists: Lists::default(),
             time: founding.time,
             wait_clock: founding.wait_clock,
+            outages: founding.outages,
         };
 
         builder.mutate_on::<AddModel>(|actor, ctx| {
@@ -294,6 +317,27 @@ impl ProviderRegistry {
                     tell_to_share(&main, share).await;
                 }
                 asker.send(LimitsLent { limits }).await;
+            })
+        });
+
+        builder.mutate_on::<LendOutages>(|actor, ctx| {
+            let asker = ctx.reply_envelope();
+            if let Some(outages) = actor.model.outages.clone() {
+                return Reply::pending(async move { asker.send(OutagesLent(outages)).await });
+            }
+            let Some(mut runtime) = actor.model.runtime.clone() else {
+                return Reply::ready();
+            };
+            let clock = actor.model.wait_clock.clone();
+            let (outages, begin) = Outages::prepare(&mut runtime, clock);
+            actor.model.outages = Some(outages.clone());
+            let providers = actor.model.started_providers();
+            Reply::pending(async move {
+                begin.await;
+                for provider in providers {
+                    tell_to_join(&provider, outages.clone()).await;
+                }
+                asker.send(OutagesLent(outages)).await;
             })
         });
 
@@ -329,7 +373,13 @@ impl ProviderRegistry {
                 return Reply::ready();
             };
             let to = ctx.new_envelope(&peers.limits_keeper.reply_address());
-            Reply::pending(async move { to.send(take).await })
+            let (provider, outages) = (take.handle.clone(), actor.model.outages.clone());
+            Reply::pending(async move {
+                if let Some(outages) = outages {
+                    tell_to_join(&provider, outages).await;
+                }
+                to.send(take).await;
+            })
         });
 
         builder.mutate_on::<limits::ProviderSized>(|actor, ctx| {
@@ -431,6 +481,14 @@ impl ProviderRegistry {
         }
         let main = self.roster().get(entry)?.handle.clone();
         Some((main, ShareLimit(pacer.clone())))
+    }
+
+    /// Every provider whose actor runs, with those on their way in.
+    fn started_providers(&self) -> Vec<ActorHandle> {
+        let coming = self.coming.values().filter_map(|one| one.handle.clone());
+        let roster = self.roster();
+        let running = roster.iter().map(|(_, one)| one.handle.clone());
+        running.chain(coming).collect()
     }
 
     /// Takes a request for a model.
@@ -672,6 +730,14 @@ fn start(actor: &mut ManagedActor<Started, ProviderRegistry>, name: String) -> D
 async fn tell_to_share(main: &ActorHandle, share: ShareLimit) {
     if let Err(error) = main.ask(share).await {
         tracing::debug!(%error, "a provider did not share its count");
+    }
+}
+
+/// Has `provider` count its failures with those of other runtimes. Asked, so
+/// that its next request goes by them. It never waits for the registry.
+async fn tell_to_join(provider: &ActorHandle, outages: Outages) {
+    if let Err(error) = provider.ask(JoinOutages(outages)).await {
+        tracing::debug!(%error, "a provider counts its failures alone");
     }
 }
 

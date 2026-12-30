@@ -128,6 +128,20 @@ impl InitLLMProvider {
 #[acton_message]
 pub(crate) struct ShareLimit(pub(crate) ActorHandle);
 
+/// Tells a provider that its failures are counted together with those of the
+/// same provider of other runtimes from here on. What it counted so far
+/// counts.
+#[acton_message]
+pub(crate) struct JoinOutages(pub(crate) Outages);
+
+/// What the provider knew of its failures is with the others'.
+#[acton_message]
+pub(crate) struct OutagesJoined;
+
+impl Request for JoinOutages {
+    type Response = OutagesJoined;
+}
+
 /// The pacer this provider asked is not there any more.
 #[acton_message]
 struct PacerGone;
@@ -1087,6 +1101,19 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, LLMProvider>) {
             }
             asked.await;
             reply.send(LimitShared).await;
+        })
+    });
+
+    builder.mutate_on::<JoinOutages>(|actor, envelope| {
+        let outages = envelope.message().0.clone();
+        let stood = std::mem::take(&mut actor.model.breaker);
+        let name = actor.model.name.clone();
+        actor.model.outages = Some(outages.clone());
+        let reply = envelope.reply_envelope();
+        // Awaited here, so that the next request goes by it.
+        Reply::pending(async move {
+            outages.take_over(name, stood).await;
+            reply.send(OutagesJoined).await;
         })
     });
 
