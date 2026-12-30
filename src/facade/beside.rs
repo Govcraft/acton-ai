@@ -16,7 +16,8 @@ use crate::accounting::actor::{CountModel, ModelCounted, PriceOf};
 use crate::accounting::prices;
 use crate::accounting::PricingTable;
 use crate::audit::AuditConfig;
-use crate::config::keeper::{Join, Joined, Kept};
+use crate::config::keeper::{mode_in, ConfigNow, Join, Joined, Kept, ReadConfig};
+use crate::config::ApprovalMode;
 use crate::error::ActonAIError;
 use crate::llm::outages::ShareOutages;
 use acton_reactive::prelude::*;
@@ -31,6 +32,9 @@ pub(super) struct Taken {
     pub(super) checkpoint: Option<CheckpointRuntime>,
     /// The keeper of the settings, which this runtime goes by as well.
     pub(super) settings: Option<ActorHandle>,
+    /// Whether those settings name the approval mode `deny`. The desk hears
+    /// of the mode when it runs. What is settled before that needs to know.
+    pub(super) refuses: bool,
 }
 
 impl ActonAIBuilder {
@@ -67,11 +71,20 @@ impl ActonAIBuilder {
     ///
     /// What was changed in `other` since the configuration was read counts
     /// here from the launch on. Where the two configurations differ, `other`'s
-    /// value is the one in force, also for the approval mode. A provider that
-    /// only this one has is added to the settings, and stays there when this
-    /// runtime is shut down. What code sets on this builder stays as it is,
-    /// an approval mode too, and a setting that a runtime takes only when it
-    /// starts is the one it was launched with.
+    /// value is the one in force. A provider that only this one has is added
+    /// to the settings, and stays there when this runtime is shut down. What
+    /// code sets on this builder stays as it is, and a setting that a runtime
+    /// takes only when it starts is the one it was launched with.
+    ///
+    /// The approval mode is the exception: a launch never loosens one. This
+    /// runtime rules by the stricter of its own, from its configuration or
+    /// from code, and the one in the settings. Its own counts for no other
+    /// runtime, also where the settings name none. A mode that a person sets
+    /// later, through any of the runtimes, is the mode of all of them, also
+    /// of one that has its mode from code. Their word is asked for if it
+    /// loosens any. What the settings list is the shared one:
+    /// [`Approvals::mode`](crate::approval::desk::Approvals::mode) says which
+    /// one a runtime rules by.
     ///
     /// The cap holds for requests that several of the runtimes send at the
     /// same moment as it does for one runtime's own. With a
@@ -156,7 +169,11 @@ impl ActonAIBuilder {
             self.telemetry_file = None;
             self.telemetry = Some(super::TelemetrySetup::Globals);
         }
+        let settings = other.inner.config_keeper.clone();
+        let now: ConfigNow =
+            (settings.ask(ReadConfig).await).map_err(|error| has_stopped(&error.to_string()))?;
         Ok(Taken {
+            refuses: mode_in(&now.config) == Some(ApprovalMode::Deny),
             audit: other
                 .audit()
                 .filter(|_| self.audit.is_none())
@@ -164,7 +181,7 @@ impl ActonAIBuilder {
             checkpoint: (other.inner.checkpoint.as_ref())
                 .filter(|_| self.checkpoint.is_none())
                 .cloned(),
-            settings: Some(other.inner.config_keeper.clone()),
+            settings: Some(settings),
         })
     }
 

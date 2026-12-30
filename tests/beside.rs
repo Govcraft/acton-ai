@@ -17,7 +17,7 @@ use acton_ai::config::{
 };
 use acton_ai::memory::{CheckpointList, ListCheckpoints};
 use acton_ai::prelude::*;
-use acton_ai::safe_defaults::SafeDefaults;
+use acton_ai::safe_defaults::{ApprovalInForce, SafeDefaults};
 use mock_llm::{contains_ref, provider_toml, tool_named, MockServer, Round};
 use serde_json::json;
 use std::path::Path;
@@ -706,40 +706,166 @@ async fn what_code_set_stays() {
     stop([one, home]).await;
 }
 
-/// The mode a person has in the settings is the one of each runtime that
-/// takes it from there. One that code gave a mode of its own keeps that.
-#[tokio::test]
-async fn the_approval_mode_is_the_one_in_the_settings() {
-    let server = MockServer::start(vec![]).await;
-    let toml = format!(
-        "{}[cli]\napproval = \"ask\"\n",
-        provider_toml("claude", &server, "sonnet")
-    );
+/// The configuration with this approval mode, or with none.
+fn in_mode(server: &MockServer, mode: Option<&str>) -> String {
+    let mode = mode.map(|mode| format!("[cli]\napproval = \"{mode}\"\n"));
+    let provider = provider_toml("claude", server, "sonnet");
+    format!("{provider}{}", mode.unwrap_or_default())
+}
+
+/// A runtime with the configuration `toml` and an approval desk, beside
+/// `home`.
+async fn with_a_desk(
+    home: &ActonAI,
+    toml: &str,
+    approvals: Approvals,
+    app_name: &str,
+) -> (ActonAI, Approvals) {
     acton_ai::tools::sandbox::process::runner::run_if_sandbox_child();
     let folder = tempfile::tempdir().expect("a folder");
+    let config = acton_ai::config::from_str(toml).expect("it parses");
+    let defaults = SafeDefaults::new(folder.path()).ask_through(&approvals);
+    let launched = ActonAI::builder()
+        .app_name(app_name)
+        .with_safe_defaults(config, defaults)
+        .expect("the defaults apply")
+        .beside(home)
+        .launch()
+        .await;
+    (launched.expect("it starts"), approvals)
+}
+
+const MODE: [&str; 2] = ["cli", "approval"];
+
+/// Has a person set the mode through `ai`, with their word where it loosens
+/// something. Answers whether that was asked for.
+async fn sets_the_mode(ai: &ActonAI, mode: ApprovalMode) -> bool {
+    match set(ai, &MODE, mode.as_str()).await {
+        SettingsOutcome::Changed { .. } => false,
+        SettingsOutcome::Held { ticket, .. } => {
+            let made = ai.confirm_change(ticket, mode.as_str()).await;
+            let made = made.expect("the keeper answers");
+            assert!(matches!(made, SettingsOutcome::Changed { .. }), "{made:?}");
+            true
+        }
+        other => panic!("{mode}: {other:?}"),
+    }
+}
+
+/// The mode a person sets while the runtimes run is the one of each of them,
+/// also where code gave one at the start.
+#[tokio::test]
+async fn a_mode_that_a_person_sets_counts_for_all_of_them() {
+    let server = MockServer::start(vec![]).await;
+    let toml = in_mode(&server, Some("ask"));
     // It has no tools, so nobody approves anything there.
     let home = home_from(&toml, "beside-mode-home").await;
-    let start = |approvals: Approvals, app_name: &str| {
-        let config = acton_ai::config::from_str(&toml).expect("it parses");
-        let defaults = SafeDefaults::new(folder.path()).ask_through(&approvals);
-        let launched = ActonAI::builder()
-            .app_name(app_name)
-            .with_safe_defaults(config, defaults)
-            .expect("the defaults apply")
-            .beside(&home)
-            .launch();
-        async move { (launched.await.expect("it starts"), approvals) }
+    let named = Approvals::as_configured();
+    let (one, named) = with_a_desk(&home, &toml, named, "beside-mode-one").await;
+    let coded = Approvals::new(ApprovalRules::new(ApprovalMode::Ask));
+    let (two, coded) = with_a_desk(&home, &toml, coded, "beside-mode-two").await;
+
+    for (ai, mode) in [(&home, ApprovalMode::Deny), (&one, ApprovalMode::Auto)] {
+        sets_the_mode(ai, mode).await;
+        assert_eq!(named.mode().await, Some(mode));
+        assert_eq!(coded.mode().await, Some(mode));
+    }
+    stop([one, two, home]).await;
+}
+
+/// The first one runs everything unasked. A folder where that was not wanted
+/// keeps its own mode.
+#[tokio::test]
+async fn a_stricter_mode_is_kept_at_the_launch() {
+    let server = MockServer::start(vec![]).await;
+    let home = home_from(&in_mode(&server, Some("auto")), "beside-strict-home").await;
+
+    for (mode, expected) in [
+        (Some("ask"), ApprovalMode::Ask),
+        (Some("deny"), ApprovalMode::Deny),
+        // Nobody named one, and then a person is asked.
+        (None, ApprovalMode::Ask),
+    ] {
+        let toml = in_mode(&server, mode);
+        let approvals = Approvals::as_configured();
+        let (ai, approvals) = with_a_desk(&home, &toml, approvals, "beside-strict-one").await;
+        assert_eq!(approvals.mode().await, Some(expected));
+        // Nor does a change to something else touch it.
+        changes(&home, &ROUNDS, 3).await;
+        assert_eq!(approvals.mode().await, Some(expected));
+        stop([ai]).await;
+    }
+    stop([home]).await;
+}
+
+/// A person can loosen the mode of a stricter runtime, also to the one the
+/// others have. When what they set for this run ends, it has its own again.
+#[tokio::test]
+async fn a_stricter_mode_gives_way_to_a_person_and_comes_back() {
+    let server = MockServer::start(vec![]).await;
+    let home = home_from(&in_mode(&server, Some("auto")), "beside-back-home").await;
+    let ask = in_mode(&server, Some("ask"));
+    let approvals = Approvals::as_configured();
+    let (one, approvals) = with_a_desk(&home, &ask, approvals, "beside-back-one").await;
+
+    assert!(sets_the_mode(&one, ApprovalMode::Auto).await, "it loosens");
+    assert_eq!(approvals.mode().await, Some(ApprovalMode::Auto));
+    let ended = home.end_for_this_run(MODE, Caller::Person).await;
+    let ended = ended.expect("the keeper answers");
+    assert!(
+        matches!(ended, SettingsOutcome::Changed { .. }),
+        "{ended:?}"
+    );
+    assert_eq!(approvals.mode().await, Some(ApprovalMode::Ask));
+    stop([one, home]).await;
+}
+
+/// Nobody named a mode for the first one. The one that a runtime brings is
+/// that runtime's alone.
+#[tokio::test]
+async fn a_mode_that_one_brings_reaches_no_other() {
+    let server = MockServer::start(vec![]).await;
+    let home = home_from(&in_mode(&server, None), "beside-brings-home").await;
+    let start = |mode, app_name| {
+        let toml = in_mode(&server, mode);
+        let home = &home;
+        async move { with_a_desk(home, &toml, Approvals::as_configured(), app_name).await }
     };
-    let (one, follows) = start(Approvals::as_configured(), "beside-mode-one").await;
-    let own = Approvals::new(ApprovalRules::new(ApprovalMode::Ask));
-    let (two, own) = start(own, "beside-mode-two").await;
 
-    changes(&home, &["cli", "approval"], "deny").await;
+    let (one, auto) = start(Some("auto"), "beside-brings-one").await;
+    let (two, ask) = start(Some("ask"), "beside-brings-two").await;
+    let (three, unnamed) = start(None, "beside-brings-three").await;
 
-    assert_eq!(follows.mode().await, Some(ApprovalMode::Deny));
-    assert_eq!(own.mode().await, Some(ApprovalMode::Ask));
-    let (late, follows) = start(Approvals::as_configured(), "beside-mode-late").await;
-    assert_eq!(follows.mode().await, Some(ApprovalMode::Deny));
+    assert_eq!(auto.mode().await, Some(ApprovalMode::Auto));
+    assert_eq!(ask.mode().await, Some(ApprovalMode::Ask));
+    assert_eq!(unnamed.mode().await, Some(ApprovalMode::Ask));
+    let settings = home.settings().await.expect("the keeper answers");
+    assert_eq!(settings.get("cli.approval"), None);
+    stop([one, two, three, home]).await;
+}
+
+/// A folder's own configuration, and code, cannot have more run than the
+/// person allows everywhere.
+#[tokio::test]
+async fn a_looser_mode_gives_way_at_the_launch() {
+    let server = MockServer::start(vec![]).await;
+    let auto = in_mode(&server, Some("auto"));
+    let home = home_from(&in_mode(&server, Some("ask")), "beside-loose-home").await;
+    let named = Approvals::as_configured();
+    let (one, named) = with_a_desk(&home, &auto, named, "beside-loose-one").await;
+    let coded = Approvals::new(ApprovalRules::new(ApprovalMode::Auto));
+    let (two, coded) = with_a_desk(&home, &auto, coded, "beside-loose-two").await;
+    assert_eq!(named.mode().await, Some(ApprovalMode::Ask));
+    assert_eq!(coded.mode().await, Some(ApprovalMode::Ask));
+
+    // One that was set since then counts as well. It refuses the tools on
+    // the folder's list too, and the runtime says so.
+    changes(&home, &MODE, "deny").await;
+    let listed = format!("{auto}[tool_policy]\nallow = [\"bash\"]\n");
+    let named = Approvals::as_configured();
+    let (late, named) = with_a_desk(&home, &listed, named, "beside-loose-late").await;
+    assert_eq!(named.mode().await, Some(ApprovalMode::Deny));
+    assert_eq!(late.approval_in_force(), ApprovalInForce::ChangesRefused);
     stop([one, two, late, home]).await;
 }
 

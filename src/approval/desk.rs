@@ -112,8 +112,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::approval::{is_known_to_change, needs_approval, refusal, too_long_to_ask, Limits};
-use crate::config::keeper::ConfigHeld;
-use crate::config::{ActonAIConfig, ApprovalMode};
+use crate::config::keeper::{mode_in, ConfigHeld, HeldFor};
+use crate::config::{ActonAIConfig, ApprovalMode, KeepSetting};
 use crate::memory::persistence::BUSY_WAIT;
 use crate::memory::{LookUpCall, MEMORY_FORGET_TOOL, MEMORY_UPDATE_TOOL};
 use crate::policy::{name_matches, ApprovalDecision, ToolInvocation};
@@ -601,29 +601,26 @@ impl Approvals {
         }
     }
 
+    /// The mode the desk starts under where `named` is what somebody named.
+    pub(crate) fn starts_under(&self, named: Option<ApprovalMode>) -> ApprovalMode {
+        named.unwrap_or(self.rules.mode)
+    }
+
     /// Whether changes are refused where nobody named a mode.
     pub(crate) fn refuses_by_default(&self) -> bool {
         self.as_configured && self.rules.mode == ApprovalMode::Deny
     }
 
-    /// Whether the mode is the configuration's and not one the program set.
-    pub(crate) fn is_as_configured(&self) -> bool {
-        self.as_configured
-    }
-
     /// Starts the desk under the mode `named`, or the one these stand for
-    /// where nobody named one. With `follows` the mode is the
-    /// configuration's to change while the runtime runs. `listed` is the
-    /// `allow` list of the tool
-    /// policy in force, when it has one, and what `secrets` gives is taken
-    /// out of what a person writes with a no. Until someone
-    /// [staffs](Self::staff) the desk, a call that would need asking about
-    /// is refused.
+    /// where nobody named one. From then on it is the configuration's to
+    /// change. `listed` is the `allow` list of the tool policy in force, when
+    /// it has one, and what `secrets` gives is taken out of what a person
+    /// writes with a no. Until someone [staffs](Self::staff) the desk, a call
+    /// that would need asking about is refused.
     pub(crate) async fn open(
         &self,
         runtime: &mut ActorRuntime,
         named: Option<ApprovalMode>,
-        follows: bool,
         listed: Option<Vec<String>>,
         secrets: SecretSource,
     ) {
@@ -676,8 +673,8 @@ impl Approvals {
         desk.mutate_on_sync::<ConfigHeld>(|actor, ctx| {
             let held = ctx.message();
             let (was, now) = (mode_in(&held.before), mode_in(&held.after));
-            if was != now {
-                actor.model.set_mode(now);
+            if was != now || held.why != HeldFor::Other {
+                actor.model.go_by(now, held.why);
                 tracing::info!(
                     revision = held.revision,
                     mode = %actor.model.mode(),
@@ -742,9 +739,7 @@ impl Approvals {
             actor.model.stopping.send_replace(true);
             Reply::ready()
         });
-        if follows {
-            desk.handle().subscribe::<ConfigHeld>().await;
-        }
+        desk.handle().subscribe::<ConfigHeld>().await;
 
         let _ = self.desk.set(desk.start().await);
     }
@@ -915,9 +910,27 @@ impl Approvals {
     }
 }
 
-/// The approval mode `config` names.
-fn mode_in(config: &ActonAIConfig) -> Option<ApprovalMode> {
-    config.cli.as_ref().and_then(|cli| cli.approval)
+/// The mode a runtime was launched with, before it went by the settings of
+/// another. `None` where nobody named one.
+#[derive(Debug, Clone, Copy)]
+struct Own {
+    named: Option<ApprovalMode>,
+}
+
+/// What a runtime rules by that goes by the settings of another: the mode
+/// they name, or the one `own` it was launched with where that is stricter.
+/// `unnamed` is what holds where nobody named one.
+///
+/// Of two that are the same, one that somebody named is the stricter: a
+/// `deny` that is named refuses the listed tools too.
+fn stricter(
+    settings: Option<ApprovalMode>,
+    own: Option<ApprovalMode>,
+    unnamed: ApprovalMode,
+) -> Option<ApprovalMode> {
+    settings
+        .filter(|settings| settings.strictness() >= own.unwrap_or(unnamed).strictness())
+        .or(own)
 }
 
 /// Refuses a call the desk could not rule on. Nothing runs unapproved
@@ -1270,6 +1283,9 @@ struct Desk {
     /// The mode somebody named: the configuration, the program, or a
     /// person while the runtime runs. `None` leaves the rules' own.
     named: Option<ApprovalMode>,
+    /// The mode this runtime was launched with, where it goes by another
+    /// one's settings. A stricter one holds until a person sets another.
+    own: Option<Own>,
     /// The `allow` list of the tool policy in force. The gate refuses
     /// every other tool before it asks the desk.
     listed: Option<Vec<String>>,
@@ -1495,6 +1511,28 @@ impl Desk {
             (ApprovalMode::Ask, None) => Ruling::Nobody,
             (ApprovalMode::Deny, _) => Ruling::Refuse,
         }
+    }
+
+    /// Takes the mode the settings name from now on, or none.
+    ///
+    /// One that a person sets counts in every runtime with these settings.
+    /// Whatever else moves it, nobody decided that this runtime may do more
+    /// than it was launched for, so its own mode holds where it is stricter.
+    fn go_by(&mut self, settings: Option<ApprovalMode>, why: HeldFor) {
+        match why {
+            HeldFor::Join => self.own = Some(Own { named: self.named }),
+            HeldFor::ModeSet { keep } => {
+                if keep == KeepSetting::Saved {
+                    self.own = None;
+                }
+                return self.set_mode(settings);
+            }
+            HeldFor::ModeEnded | HeldFor::Other => {}
+        }
+        self.set_mode(match self.own {
+            Some(own) => stricter(settings, own.named, self.rules.mode),
+            None => settings,
+        });
     }
 
     /// Takes a new mode. Refusing everything also forgets each "always"
@@ -1848,7 +1886,6 @@ mod tests {
             .open(
                 runtime,
                 approvals.named_under(&crate::config::ActonAIConfig::default()),
-                true,
                 None,
                 SecretSource::default(),
             )
@@ -1860,7 +1897,7 @@ mod tests {
     async fn open_unattended(runtime: &mut ActorRuntime, named: &[&str]) -> Approvals {
         let approvals = Approvals::refusing_by_default(named.iter().copied());
         approvals
-            .open(runtime, None, true, None, SecretSource::default())
+            .open(runtime, None, None, SecretSource::default())
             .await;
         approvals
     }
@@ -2436,7 +2473,6 @@ mod tests {
             .open(
                 &mut runtime,
                 approvals.named_under(&crate::config::ActonAIConfig::default()),
-                true,
                 None,
                 SecretSource::default(),
             )

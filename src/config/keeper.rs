@@ -119,6 +119,7 @@
 //! inside an address, an MCP server's environment and telemetry headers are
 //! treated the same way. A key therefore cannot leave in a message.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
@@ -450,8 +451,9 @@ pub(crate) struct Kept {
     pub(crate) limits_live: crate::config::list::LimitsLive,
     /// Whether changes are refused where nobody named an approval mode.
     pub(crate) refuses_by_default: bool,
-    /// Whether an approval desk takes its mode from the configuration.
-    pub(crate) mode_followed: bool,
+    /// The mode the runtime's approval desk starts under. `None` where it
+    /// has no desk.
+    pub(crate) desk_mode: Option<ApprovalMode>,
     /// How often the file is looked at for edits made from outside.
     /// `None` leaves them for the next start.
     pub(crate) look_every: Option<Duration>,
@@ -472,7 +474,7 @@ impl Kept {
             on_sign_in: BTreeSet::new(),
             limits_live: crate::config::list::LimitsLive::default(),
             refuses_by_default: false,
-            mode_followed: false,
+            desk_mode: None,
             look_every: None,
         }
     }
@@ -481,6 +483,39 @@ impl Kept {
     /// named. Where that was not the configuration, it was the program.
     pub(crate) fn approval_is(&mut self, mode: ApprovalMode) {
         self.shown.cli.get_or_insert_with(Default::default).approval = Some(mode);
+    }
+}
+
+/// The approval modes of the runtimes that joined, as far as a person needs
+/// to know of them who sets one for all.
+#[derive(Debug, Default)]
+struct ModesBeside {
+    /// The strictest that one of them was launched with. One that has stopped
+    /// is still counted: then a person is asked once more than needed.
+    strictest: Option<ApprovalMode>,
+    /// Whether a person set one for all of them since, for this run.
+    overruled: bool,
+}
+
+impl ModesBeside {
+    /// A runtime that starts under `mode` joins.
+    fn joined_by(&mut self, mode: ApprovalMode) {
+        let stricter = |known: &ApprovalMode| known.strictness() >= mode.strictness();
+        self.strictest = self.strictest.filter(stricter).or(Some(mode));
+        self.overruled = false;
+    }
+
+    /// A person sets the mode of all of them.
+    fn set(&mut self, keep: KeepSetting) {
+        match keep {
+            KeepSetting::ThisRun => self.overruled = true,
+            KeepSetting::Saved => *self = Self::default(),
+        }
+    }
+
+    /// The strictest that is in force in one of them.
+    fn in_force(&self) -> Option<ApprovalMode> {
+        self.strictest.filter(|_| !self.overruled)
     }
 }
 
@@ -529,8 +564,8 @@ pub(crate) struct ConfigKeeper {
     limits_live: crate::config::list::LimitsLive,
     /// Whether changes are refused where nobody named an approval mode.
     refuses_by_default: bool,
-    /// Whether an approval desk takes its mode from the configuration.
-    mode_followed: bool,
+    /// What the runtimes that joined have as their approval mode.
+    beside_modes: ModesBeside,
     /// The brokers of the other runtimes that have these settings.
     beside: Vec<BrokerRef>,
     /// What the keeper remembers of its file while it follows it.
@@ -835,7 +870,6 @@ impl ConfigKeeper {
         keeper.model.providers = kept.providers;
         keeper.model.limits_live = kept.limits_live;
         keeper.model.refuses_by_default = kept.refuses_by_default;
-        keeper.model.mode_followed = kept.mode_followed;
         // What the program gave that the file does not say is the
         // program's, and is listed so. Compared once, here: a file that
         // is edited later differs for another reason.
@@ -1310,23 +1344,15 @@ impl ConfigKeeper {
 
     /// Takes in what the runtime that `kept` comes from has and this keeper
     /// does not know: its providers, so that their settings are listed and
-    /// can be changed, and the approval mode where no desk had one yet. For
-    /// everything else, what this keeper holds stands. An error says why the
-    /// two cannot go together, and then nothing changed.
+    /// can be changed. For everything else, what this keeper holds stands. An
+    /// error says why the two cannot go together, and then nothing changed.
+    ///
+    /// Its approval mode is not taken in, also where this keeper has none. It
+    /// was meant for one runtime, and would reach the others from here.
     fn take_in(&mut self, kept: &Kept) -> Result<(), String> {
         let table = |text: &str| text.parse::<toml::Table>().unwrap_or_default();
         let theirs = table(&toml::to_string(&kept.shown).unwrap_or_default());
-        let mut new = providers_lacking(&table(&self.text), &theirs);
-        let mode = ["cli", "approval"].map(String::from).to_vec();
-        if kept.mode_followed && !self.mode_followed {
-            let theirs = list::lookup(&theirs, &mode);
-            let named = list::lookup(&table(&self.text), &mode).is_some();
-            new.extend(
-                theirs
-                    .filter(|_| !named)
-                    .map(|theirs| (mode, theirs.clone())),
-            );
-        }
+        let new = providers_lacking(&table(&self.text), &theirs);
         let edits: Vec<Edit> = new
             .iter()
             .map(|(key, value)| Edit::set(key.clone(), value.clone()))
@@ -1375,9 +1401,10 @@ impl ConfigKeeper {
         self.capped_by_program
             .extend(kept.capped_by_program.iter().cloned());
         self.caps_live |= kept.caps_live;
+        if let Some(mode) = kept.desk_mode {
+            self.beside_modes.joined_by(mode);
+        }
         self.limits_live = self.limits_live.or(kept.limits_live);
-        self.refuses_by_default |= kept.refuses_by_default;
-        self.mode_followed |= kept.mode_followed;
         if !new.is_empty() {
             self.revision += 1;
         }
@@ -1741,18 +1768,28 @@ impl ConfigKeeper {
         self.entries = entries(&after);
         self.text = after;
         self.revision += 1;
-        let (not_taken, all_taken) = mpsc::channel(1);
-        let held = ConfigHeld {
-            revision: self.revision,
-            before: Arc::new(was),
-            after: Arc::new(now),
-            not_taken: NotTaken { _open: not_taken },
-        };
         let touched: Vec<Vec<String>> = change
             .changes
             .iter()
             .flat_map(|one| touched(one, &before))
             .collect();
+        let mut why = HeldFor::Other;
+        if touched.iter().any(|key| *key == APPROVAL) {
+            if change.by == Caller::Person && mode_in(&now).is_some() {
+                self.beside_modes.set(change.keep);
+                why = HeldFor::ModeSet { keep: change.keep };
+            } else {
+                self.beside_modes.overruled = false;
+            }
+        }
+        let (not_taken, all_taken) = mpsc::channel(1);
+        let held = ConfigHeld {
+            revision: self.revision,
+            before: Arc::new(was),
+            after: Arc::new(now),
+            why,
+            not_taken: NotTaken { _open: not_taken },
+        };
         // A value saved is the file's from now on. One kept to this run
         // is the run's own until it is saved or the run ends.
         for key in &touched {
@@ -1877,7 +1914,12 @@ impl ConfigKeeper {
     /// Counts a change for this run as ended.
     fn end(&mut self, ending: Ending) -> Announced {
         let Ending { change, after, .. } = ending;
-        let announced = self.apply(&change, after);
+        let mut announced = self.apply(&change, after);
+        // To go back is not to set a mode for all of the runtimes.
+        if change.changes.iter().any(|one| one.key == APPROVAL) {
+            announced.held.why = HeldFor::ModeEnded;
+            self.beside_modes.overruled = false;
+        }
         let ended = |key: &Vec<String>| {
             let mut settings = change.changes.iter();
             settings.any(|one| key.starts_with(&one.key))
@@ -1896,7 +1938,27 @@ impl ConfigKeeper {
         let held: toml::Table = self.text.parse().unwrap_or_default();
         let touches = change.changes.iter().flat_map(|one| touched(one, &held));
         let keys: Vec<Vec<String>> = touches.collect();
-        loosening::of(&self.text, after, &keys, &self.capped_by_program)
+        let before = self.with_the_strictest_mode(after, &keys);
+        loosening::of(&before, after, &keys, &self.capped_by_program)
+    }
+
+    /// The text that a person's change of `keys` to `after` is judged
+    /// against. A mode they set is the one of every runtime from then on, so
+    /// it is judged against the strictest of them.
+    fn with_the_strictest_mode(&self, after: &str, keys: &[Vec<String>]) -> Cow<'_, str> {
+        let read = |text: &str| mode_in(&crate::config::from_str(text).unwrap_or_default());
+        let stricter = self.beside_modes.in_force().filter(|beside| {
+            let shared = read(&self.text).unwrap_or(ApprovalMode::Auto);
+            beside.strictness() > shared.strictness()
+        });
+        match stricter {
+            Some(mode) if keys.iter().any(|key| *key == APPROVAL) && read(after).is_some() => {
+                let named = Edit::set(APPROVAL, mode.as_str());
+                config_file::edited(&self.text, &[named])
+                    .map_or(Cow::Borrowed(self.text.as_str()), Cow::Owned)
+            }
+            _ => Cow::Borrowed(&self.text),
+        }
     }
 
     /// Lets go of what waited from an edit to the file and is in force by
@@ -2102,7 +2164,32 @@ pub(crate) struct ConfigHeld {
     pub(crate) revision: u64,
     pub(crate) before: Arc<ActonAIConfig>,
     pub(crate) after: Arc<ActonAIConfig>,
+    pub(crate) why: HeldFor,
     pub(crate) not_taken: NotTaken,
+}
+
+/// The key of the approval mode.
+const APPROVAL: [&str; 2] = ["cli", "approval"];
+
+/// The approval mode `config` names.
+pub(crate) fn mode_in(config: &ActonAIConfig) -> Option<ApprovalMode> {
+    config.cli.as_ref().and_then(|cli| cli.approval)
+}
+
+/// Why a [`ConfigHeld`] is sent. An actor whose own value may be stricter
+/// than the shared one needs to know whether a person decided on the change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeldFor {
+    /// A person set the approval mode, maybe to the one it was.
+    ModeSet { keep: KeepSetting },
+    /// The runtime that hears it goes by these settings from now on.
+    Join,
+    /// The approval mode that was set for this run ended, maybe for the
+    /// same one.
+    ModeEnded,
+    /// Anything else, which may be a mode that the program set or that an
+    /// edit to the file brought.
+    Other,
 }
 
 /// Has a runtime that works beside the keeper's own go by its settings from
@@ -2745,18 +2832,14 @@ fn join(
         return Box::pin(async move { asker.send(Joined { refused }).await });
     }
     let before = kept.shown.clone().expanded();
-    let mut after = actor.model.in_force().expanded();
-    // Where nobody named a mode here, its own desk keeps the one it has.
-    let mode = |config: &ActonAIConfig| config.cli.as_ref().and_then(|cli| cli.approval);
-    if mode(&after).is_none() && mode(&before).is_some() {
-        after.cli.get_or_insert_with(Default::default).approval = mode(&before);
-    }
+    let after = actor.model.in_force().expanded();
     let revision = actor.model.revision;
     let (not_taken, all_taken) = mpsc::channel(1);
     let held = ConfigHeld {
         revision,
         before: Arc::new(before),
         after: Arc::new(after),
+        why: HeldFor::Join,
         not_taken: NotTaken { _open: not_taken },
     };
     actor.model.beside.push(broker.clone());
@@ -5673,6 +5756,63 @@ PATH = "/usr/bin"
     async fn joined(keeper: &ActorHandle, runtime: &ActorRuntime, kept: Kept) -> Joined {
         let (broker, kept) = (runtime.broker(), Arc::new(kept));
         keeper.ask(Join { broker, kept }).await.expect("answered")
+    }
+
+    /// The mode a person sets counts in every runtime, so their word is asked
+    /// for where it loosens the one that a runtime was launched with.
+    #[tokio::test]
+    async fn a_mode_is_judged_against_the_strictest_of_the_runtimes() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let auto = "[cli]\napproval = \"auto\"\n";
+        let config = crate::config::from_str(auto).expect("a configuration");
+        let keeper = ConfigKeeper::spawn(&mut runtime, Kept::of(&config, None)).await;
+        for mode in [ApprovalMode::Deny, ApprovalMode::Ask] {
+            let kept = Kept {
+                desk_mode: Some(mode),
+                ..of_another(auto)
+            };
+            let (_beside, other) = ActorHost::launch().await.expect("a host");
+            assert_eq!(joined(&keeper, &other, kept).await.refused, None);
+        }
+        let set = |mode: ApprovalMode| {
+            let change = SettingChange::set(APPROVAL, mode.as_str());
+            ChangeSettings::for_this_run([change], Caller::Person)
+        };
+        let says = |outcome: SettingsOutcome| match outcome {
+            SettingsOutcome::Held { means, ticket, .. } => (means.join(" "), ticket),
+            other => panic!("it is not held: {other:?}"),
+        };
+
+        for mode in [ApprovalMode::Auto, ApprovalMode::Ask] {
+            let held = keeper.ask(set(mode)).await.expect("answered");
+            let (means, _) = says(held);
+            assert!(means.contains("from deny to"), "{means}");
+        }
+        let held = keeper.ask(set(ApprovalMode::Ask)).await.expect("answered");
+        let word = "ask".to_string();
+        let ticket = says(held).1;
+        let made = keeper.ask(ConfirmChange { ticket, word }).await;
+        assert!(matches!(made, Ok(SettingsOutcome::Changed { .. })));
+
+        // Now all of them ask, and it is that which a change loosens.
+        let held = keeper.ask(set(ApprovalMode::Auto)).await.expect("answered");
+        let (means, _) = says(held);
+        assert!(means.contains("from ask to auto"), "{means}");
+        // The change ends, and each has its own again.
+        let end = EndForThisRun::new(APPROVAL, Caller::Person);
+        let ended = keeper.ask(end).await.expect("answered");
+        assert!(
+            !matches!(ended, SettingsOutcome::Refused { .. }),
+            "{ended:?}"
+        );
+        let (_, ticket) = says(ended);
+        let word = "auto".to_string();
+        let ended = keeper.ask(ConfirmChange { ticket, word }).await;
+        assert!(matches!(ended, Ok(SettingsOutcome::Changed { .. })));
+        let held = keeper.ask(set(ApprovalMode::Auto)).await.expect("answered");
+        let (means, _) = says(held);
+        assert!(means.contains("from deny to auto"), "{means}");
+        runtime.shutdown_all().await.expect("a clean shutdown");
     }
 
     /// A provider that only the other runtime has is a setting from then

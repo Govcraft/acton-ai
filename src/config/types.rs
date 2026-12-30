@@ -2255,6 +2255,15 @@ impl ApprovalMode {
             Self::Deny => "deny",
         }
     }
+
+    /// How little this mode lets run unasked: the higher, the less.
+    pub(crate) const fn strictness(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::Ask => 1,
+            Self::Deny => 2,
+        }
+    }
 }
 
 impl std::fmt::Display for ApprovalMode {
