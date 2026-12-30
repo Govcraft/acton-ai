@@ -17,7 +17,7 @@ use super::choices::ChatSettings;
 use super::note::{AgentCall, AnsweredBy, Consent, Ending, Receipt, Returned, Tool};
 use super::row::{sources, Added, Answer, Command, Question, Row, RowId, What};
 use super::view::{
-    Retry, RunningCommand, RunningErrand, RunningTurn, Step, Unsaved, View, Without,
+    Retry, RunningCommand, RunningErrand, RunningTurn, Step, StillOpen, Unsaved, View, Without,
 };
 use crate::agreements::FileShown;
 use crate::approval::desk::{Answer as Answers, DecidedBy, Guard};
@@ -309,6 +309,14 @@ pub enum Event {
         /// How the turn that runs ends for it.
         turn_ends: Ending,
     },
+    /// The chat is to close by itself, once nothing keeps it open any more:
+    /// see [`StillOpen`]. What the store refused is tried once more.
+    CloseWhenDone,
+    /// It is not to do that any more. Nothing comes of it once the chat
+    /// closes.
+    StayOpen,
+    /// What else keeps the chat open is this now.
+    Outside(Outside),
     /// Closing has taken as long as it may. The chat closes with whatever
     /// still runs, and with what is not saved named in the view.
     CloseOverdue,
@@ -316,6 +324,30 @@ pub enum Event {
     /// [`Rules::resumed`] gave it. What was not saved is saved now, unless
     /// something has to end first.
     Started,
+}
+
+/// What keeps a chat open that is told to [close when it is
+/// done](Event::CloseWhenDone), and that its rules can't see by themselves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Outside {
+    /// Whether somebody else still has work for the chat.
+    pub held_open: bool,
+    /// Whether the store has the chat's own model and settings.
+    pub choices: Kept,
+}
+
+/// Whether the store has something that belongs to a chat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Kept {
+    /// It has, or there is nothing to keep.
+    #[default]
+    Yes,
+    /// It is asked to.
+    Soon,
+    /// It refused.
+    Refused,
 }
 
 /// How a turn went.
@@ -508,6 +540,8 @@ pub struct Rules {
     /// The turns that are over and may have a tool that still lets go.
     settling: Vec<TurnId>,
     going_back: GoingBack,
+    when_done: WhenDone,
+    outside: Outside,
     closing: Closing,
     /// How a turn ends that closing stops.
     closes_as: Ending,
@@ -530,6 +564,17 @@ enum GoingBack {
     Asked,
     /// [`Effect::GoBack`] was given out.
     Begun,
+}
+
+/// Whether a chat closes by itself when its work is over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WhenDone {
+    #[default]
+    StaysOpen,
+    /// It was told to before it was [resumed](Rules::resumed). What is still
+    /// to be done is known from [`Event::Started`] on.
+    OnceStarted,
+    Closes,
 }
 
 /// How far a chat is with closing.
@@ -751,6 +796,11 @@ impl Rules {
             } else {
                 GoingBack::No
             },
+            when_done: if view.still_open.is_some() {
+                WhenDone::OnceStarted
+            } else {
+                WhenDone::StaysOpen
+            },
             closing: if view.closing {
                 Closing::Asked
             } else {
@@ -816,8 +866,54 @@ impl Rules {
             settings: ChatSettings::default(),
             guard: Guard::default(),
             going_back: self.going_back != GoingBack::No,
-            closing: self.closing != Closing::Open,
+            closing: self.is_closing(),
+            still_open: self.told_to_close().then(|| {
+                // It has not looked yet, right after it was resumed.
+                self.keeps_it_open().unwrap_or(StillOpen::Works)
+            }),
         }
+    }
+
+    /// Whether the chat closes. Nothing takes that back.
+    pub(super) fn is_closing(&self) -> bool {
+        self.closing != Closing::Open
+    }
+
+    /// Whether it is open, and only until its work is over.
+    fn told_to_close(&self) -> bool {
+        self.when_done != WhenDone::StaysOpen && !self.is_closing()
+    }
+
+    /// What keeps the chat open, for one that closes when it is done. What
+    /// the person can do something about comes first.
+    fn keeps_it_open(&self) -> Option<StillOpen> {
+        let asks =
+            !(self.asked.is_empty() && self.proposed.is_empty()) || !self.asked_files.is_empty();
+        let works = self.is_busy()
+            || !self.settling.is_empty()
+            || self.choosing
+            || self.tries_again.is_some()
+            || self.outside.choices == Kept::Soon;
+        let has_nowhere = self.unstored && !self.rows.is_empty();
+        let unsaved = !self.unsaved.rows.is_empty() || self.outside.choices == Kept::Refused;
+        if asks {
+            Some(StillOpen::Asks)
+        } else if works {
+            Some(StillOpen::Works)
+        } else if !self.queue.is_empty() {
+            Some(StillOpen::Waits)
+        } else if unsaved || has_nowhere {
+            Some(StillOpen::NotSaved)
+        } else if self.outside.held_open {
+            Some(StillOpen::HeldOpen)
+        } else {
+            None
+        }
+    }
+
+    /// Takes in what the next event is judged with.
+    pub(super) const fn outside_is(&mut self, outside: Outside) {
+        self.outside = outside;
     }
 
     /// What the turn may take in now, which has asked for it between two of
@@ -853,6 +949,7 @@ impl Rules {
     pub fn apply(&mut self, event: Event) -> Vec<Effect> {
         let mut effects = self.changed_by(event);
         effects.extend(self.goes_back());
+        self.closes_when_done();
         effects.extend(self.closed());
         effects
     }
@@ -1086,6 +1183,14 @@ impl Rules {
                     return effects;
                 }
             }
+            Event::CloseWhenDone => {
+                self.when_done = WhenDone::Closes;
+                if !self.is_closing() && self.may_save() {
+                    return self.save_next();
+                }
+            }
+            Event::StayOpen => self.when_done = WhenDone::StaysOpen,
+            Event::Outside(outside) => self.outside = outside,
             Event::CloseOverdue => {
                 if self.closing == Closing::Asked {
                     self.closing = Closing::Done;
@@ -1093,6 +1198,9 @@ impl Rules {
                 }
             }
             Event::Started => {
+                if self.when_done == WhenDone::OnceStarted {
+                    self.when_done = WhenDone::Closes;
+                }
                 if self.may_save() {
                     return self.save_next();
                 }
@@ -1549,6 +1657,15 @@ impl Rules {
                 self.keep(row, at)
             }
             None => self.go_on(at),
+        }
+    }
+
+    /// Closes a chat that was told to close when it is done, if it is.
+    fn closes_when_done(&mut self) {
+        let is_done = self.when_done == WhenDone::Closes && self.keeps_it_open().is_none();
+        if is_done && !self.is_closing() {
+            self.closing = Closing::Asked;
+            self.closes_as = Ending::Left;
         }
     }
 

@@ -7,6 +7,8 @@
 //! - [`sessions`] runs open chats, each in an actor of its own, and
 //!   [`chat`] is what such an actor is told and says.
 //! - [`asked`] is what a chat asks the person, and how they answer.
+//! - [`when_done`] has a chat go on while the person is elsewhere, and close
+//!   by itself once its work is over.
 //! - [`choices`] is the provider, effort and temperature of a chat, and
 //!   [`next`] is all that its next question is sent with.
 //! - [`view`] is an open chat at one moment, with what runs and what waits.
@@ -38,3 +40,4 @@ pub mod sessions;
 mod took;
 pub mod turn;
 pub mod view;
+pub mod when_done;

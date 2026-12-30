@@ -10,7 +10,8 @@ use super::chat::{apply, close, publish, Chat, ChatSession, Doing, Setup};
 use super::companions::Prepared;
 use super::note::AnsweredBy;
 use super::open::STORE_REPLY;
-use super::rules::Event;
+use super::rules::{Event, Kept};
+use super::when_done;
 use crate::config::conversation::{
     provider_called, ConversationChoice, ConversationSettings, NotChosen, OpensOn,
 };
@@ -227,6 +228,25 @@ impl Choices {
         self.saving.is_some()
     }
 
+    /// Whether the store has them. One that differs from what is there and
+    /// was not refused is about to be sent to it.
+    pub(super) fn kept(&self, setup: &Setup, stored: Option<&str>) -> Kept {
+        if setup.place.is_none() {
+            return Kept::Yes;
+        }
+        if self.are_being_saved() {
+            return Kept::Soon;
+        }
+        match (
+            self.shown.own.written().as_deref() == stored,
+            &self.shown.unsaved,
+        ) {
+            (true, _) => Kept::Yes,
+            (false, None) => Kept::Soon,
+            (false, Some(_)) => Kept::Refused,
+        }
+    }
+
     /// Leaves off waiting for the store. Whoever waits for it hears so when
     /// the chat closes.
     pub(super) fn give_up_saving(&mut self) {
@@ -387,7 +407,8 @@ pub(super) fn handlers(chat: &mut ManagedActor<Idle, ChatSession>) {
         if why.is_none() || !actor.model.choices.next.is_empty() {
             save(actor);
         }
-        publish(&mut actor.model);
+        // It may be all that kept the chat open.
+        doing.extend(when_done::look(actor));
         if actor.model.closes_once_saved && !actor.model.choices.are_being_saved() {
             close(actor, &mut doing);
         }
@@ -649,7 +670,7 @@ fn in_force(actor: &mut Chat, doing: &mut Doing) {
 
 /// Has the store keep the chat's choices, if it does not have them and is
 /// not being asked.
-fn save(actor: &mut Chat) {
+pub(super) fn save(actor: &mut Chat) {
     let setup = actor.model.setup();
     let choices = &mut actor.model.choices;
     let text = choices.shown.own.written();
