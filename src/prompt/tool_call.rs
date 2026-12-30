@@ -88,13 +88,13 @@ pub(super) struct Release {
 }
 
 /// From a turn this call delegated: one of its tools started or stopped
-/// waiting on an approval hook.
+/// waiting on an approval hook, or one of its requests for room under a cap.
 ///
-/// A person may be the one deciding, so the wait does not count toward the
-/// time the task is given.
+/// A person may be the one deciding, and the room is taken by the work of
+/// others, so neither wait counts toward the time the task is given.
 #[acton_message]
-struct Deliberating {
-    waiting: bool,
+pub(super) struct Deliberating {
+    pub(super) waiting: bool,
 }
 
 /// What a tool call tells the turn that asked for it.
@@ -411,9 +411,8 @@ fn configure(call: &mut ManagedActor<Idle, ToolCaller>, assignment: Option<Assig
 ///
 /// An agent still working for it is told to stop. A place under the caps
 /// that it claimed and did not use is given back. And the call above is told
-/// that nothing below here waits on an approval any more: a wait this call
-/// was in, or one it had passed on, would otherwise hold that call's clock
-/// for good.
+/// that nothing below here waits any more: a wait this call was in, or one it
+/// had passed on, would otherwise hold that call's clock for good.
 fn leave(actor: &ManagedActor<Started, ToolCaller>) -> BoxFuture<'static, ()> {
     actor.model.stopping.store(true, Ordering::SeqCst);
     let run = actor.model.run.as_ref();
@@ -709,8 +708,8 @@ fn task_answered(actor: &mut ManagedActor<Started, ToolCaller>, answer: &TaskAns
     conclude(actor, result, None);
 }
 
-/// Stops or restarts the clock as approvals below this call come and go,
-/// and tells the call above, whose clock they hold up too.
+/// Stops or restarts the clock as waits below this call come and go, and
+/// tells the call above, whose clock they hold up too.
 fn deliberating(
     actor: &mut ManagedActor<Started, ToolCaller>,
     waiting: bool,
@@ -744,7 +743,7 @@ fn deliberating(
 }
 
 /// Lets the call's time run, if it is running a tool and nothing below it
-/// waits on an approval.
+/// waits on an approval or for room.
 ///
 /// The deadline is a message rather than a wrapper around the tool: a tool
 /// that blocks its thread cannot be stopped, but its turn still gets an

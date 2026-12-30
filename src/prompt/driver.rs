@@ -9,7 +9,9 @@ use super::collector::{run_stream_round, RecordedRequest};
 use super::kept::Kept;
 use super::machine::{Command, CompactionPass, Event, Notice, Unserved};
 use super::tool_call::{Tool, ToolStep};
-use super::{check_budget, reserve_budget, CompactionGate, Origin, RoundResult, ToolSpec};
+use super::{
+    check_budget, reserve_budget, CompactionGate, Origin, RoomWait, RoundResult, ToolSpec,
+};
 use crate::accounting::Books;
 use crate::checkpoint::{CheckpointSink, TurnFingerprint};
 use crate::config::tool::Asker;
@@ -462,15 +464,8 @@ impl TurnDriver {
         // sent or recorded.
         let hold = match &self.books {
             Some(books) => {
-                match reserve_budget(
-                    books,
-                    name,
-                    configured_model,
-                    &request,
-                    self.origin.waits_for_room,
-                )
-                .await
-                {
+                let room = RoomWait::of(&self.origin, &self.turn_id, &self.runtime);
+                match reserve_budget(books, name, configured_model, &request, room.as_ref()).await {
                     Ok(hold) => Some(hold),
                     Err(refused) => return Event::Unserved(Unserved::Rejected(refused)),
                 }

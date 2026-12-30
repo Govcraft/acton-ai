@@ -38,9 +38,7 @@
 //!     .await?;
 //! ```
 
-use crate::accounting::{
-    Books, BudgetDecision, CheckBudget, ReleaseBudget, ReserveBudget, ReserveInTurn,
-};
+use crate::accounting::{Books, BudgetDecision, CheckBudget, ReleaseBudget, ReserveBudget};
 use crate::audit::{RecordTurn, RecordTurnDurably, TurnAuditOutcome, TurnRecord};
 use crate::checkpoint::{
     plan_from_record, CheckpointRecord, CheckpointSink, ResumePlan, TurnFingerprint, TurnInputs,
@@ -81,6 +79,7 @@ mod machine;
 mod origin;
 pub mod portable;
 mod progress;
+mod room;
 pub(crate) mod today;
 mod tool_call;
 mod turn;
@@ -97,6 +96,7 @@ pub(crate) use kept::{
 };
 use machine::{CompactionPass, ToolRound, TurnConfig, TurnMachine, TurnSeed};
 pub(crate) use origin::{Delegation, Origin};
+use room::RoomWait;
 pub(crate) use tool_call::panic_message;
 use tool_call::ToolOutcome;
 use turn::Prepared;
@@ -1392,11 +1392,18 @@ impl PromptBuilder {
     /// at once while others on their way, together with it, could cross the
     /// cap, with the error kind
     /// [`OthersOnTheirWay`](crate::error::ActonAIErrorKind::OthersOnTheirWay).
-    /// That suits a person, who can send it again. For work that nobody
-    /// watches and that is sent several at a time, call this: each request
-    /// then waits its turn, first come first served, and is refused only when
-    /// the cap is reached. The turns this one delegates do the same. The
-    /// trials of an evaluation always do.
+    /// Call this and each request waits its turn instead, first come first
+    /// served, and is refused only when the cap is reached. The turns this one
+    /// delegates do the same. The trials of an evaluation always do.
+    ///
+    /// A request that waits is announced with
+    /// [`TurnLifecycle::WaitingForRoom`](crate::messages::TurnLifecycle::WaitingForRoom),
+    /// so that whoever watches can be told. Dropping the turn ends the wait and
+    /// gives up its place. A wait is no part of the time a tool call has that
+    /// delegated the turn.
+    ///
+    /// For a whole conversation there is
+    /// [`ConversationBuilder::wait_for_room`](crate::conversation::ConversationBuilder::wait_for_room).
     ///
     /// Books with a ledger answer at once, with or without this.
     #[must_use]
@@ -2287,7 +2294,7 @@ impl PromptBuilder {
             provider_handle.clone(),
             billed_provider.clone(),
             books.clone(),
-            origin.waits_for_room,
+            RoomWait::of(&origin, &turn_id, &runtime),
         );
 
         // Checkpoint state, resolved once. `checkpoint_inputs` is what decides
@@ -2740,8 +2747,9 @@ struct CompactionGate {
     provider_name: String,
     /// The budget gate, when one is configured: a summary costs money too.
     books: Option<Books>,
-    /// Whether the summary waits for room under a cap, as the turn does.
-    waits_for_room: bool,
+    /// How the summary waits for room under a cap, when the turn's requests
+    /// do.
+    room: Option<RoomWait>,
     /// Latched on the first failed or refused summarization. A provider that
     /// cannot summarize now is unlikely to summarize on the very next round,
     /// and without the latch every remaining round of the turn would pay for
@@ -2757,7 +2765,7 @@ impl CompactionGate {
         provider: ActorHandle,
         provider_name: String,
         books: Option<Books>,
-        waits_for_room: bool,
+        room: Option<RoomWait>,
     ) -> Option<Self> {
         let config = limits.compaction_for(&provider_name)?;
         // No window means no budget to measure against, so a policy alone is
@@ -2772,7 +2780,7 @@ impl CompactionGate {
             provider,
             provider_name,
             books,
-            waits_for_room,
+            room,
             stalled: false,
         })
     }
@@ -2835,14 +2843,8 @@ impl CompactionGate {
         // alone would let it through whenever nothing is over the cap yet.
         let hold = match &self.books {
             Some(books) => {
-                match reserve_budget(
-                    books,
-                    &self.provider_name,
-                    "",
-                    &request,
-                    self.waits_for_room,
-                )
-                .await
+                match reserve_budget(books, &self.provider_name, "", &request, self.room.as_ref())
+                    .await
                 {
                     Ok(hold) => Some(hold),
                     Err(error) => {
@@ -3017,13 +3019,6 @@ async fn check_budget(accountant: &ActorHandle, provider: &str) -> Result<(), Ac
     refusal(decision)
 }
 
-/// How long a request waits for room under a cap: as long as those on their
-/// way take.
-///
-/// A year stands in for "no limit". Each of them ends by its own limits, and
-/// a caller that leaves gives up its place.
-const PATIENCE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
-
 /// What the budget set aside for one request, kept for as long as somebody
 /// waits for its answer.
 ///
@@ -3063,14 +3058,14 @@ impl Drop for Hold {
 /// correlation id exist. With a ledger the answer arrives only after the
 /// hold is on disk. Pass the returned [`Hold`] to the dispatch.
 ///
-/// With `waits_for_room` the answer also waits while others on their way
-/// could use up what is left under a cap.
+/// With `room` the request waits its turn while others on their way could
+/// use up what is left under a cap. Without, it is refused then.
 pub(crate) async fn reserve_budget(
     books: &Books,
     provider: &str,
     model: &str,
     request: &LLMRequest,
-    waits_for_room: bool,
+    room: Option<&RoomWait>,
 ) -> Result<Hold, ActonAIError> {
     // Made before asking, so a caller that leaves while the answer is on
     // its way still gives the hold back.
@@ -3088,9 +3083,8 @@ pub(crate) async fn reserve_budget(
         key: request.correlation_id.to_string(),
         input_tokens: input_token_estimate(request),
     };
-    let answer = if waits_for_room {
-        let in_turn = ReserveInTurn(reservation);
-        let answer = books.accountant.ask_with_timeout(in_turn, PATIENCE).await;
+    let answer = if let Some(room) = room {
+        let answer = room.ask(&books.accountant, reservation).await;
         if matches!(answer, Err(AskError::NoReply)) {
             // The accountant stopped, and with it everything that waited.
             return Err(ActonAIError::runtime_shutdown());
