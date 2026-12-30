@@ -479,7 +479,7 @@ let conv = runtime.conversation()
     .await;
 ```
 
-The agents its turns delegate to wait as well. A request is still refused once the cap is reached, and with a ledger file nothing waits.
+The agents its turns delegate to wait as well. A request is still refused once the cap is reached, and with a ledger file also when it does not fit under the cap on its own.
 
 ### Building and running
 
