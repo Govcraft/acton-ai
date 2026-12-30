@@ -73,6 +73,9 @@ pub struct Sessions {
     leaving: HashMap<usize, BackgroundTurn>,
     /// Who waits until a session is gone, by its number.
     waiting: Vec<(usize, OutboundEnvelope)>,
+    /// Waits, for each open chat by its number, until its actor failed too
+    /// often to be started again.
+    giving_up: HashMap<usize, BackgroundTurn>,
     /// The chats that work, which every open one listens to.
     at_work: tokio::sync::watch::Sender<AtWork>,
 }
@@ -904,6 +907,9 @@ impl Sessions {
                 shell,
                 proposals,
             };
+            let given_up = given_up(session.clone());
+            let given_up = BackgroundTurn::start(actor.handle(), given_up);
+            actor.model.giving_up.insert(number, given_up);
             actor
                 .model
                 .open
@@ -932,6 +938,7 @@ impl Sessions {
                 return;
             };
             actor.model.works(conversation, false);
+            actor.model.giving_up.remove(&number);
             // Letting go of a child waits for this actor's mailbox, so it is
             // done beside it.
             let me = actor.handle().clone();
@@ -975,6 +982,22 @@ impl Sessions {
             Reply::ready()
         });
         sessions.start().await.into()
+    }
+}
+
+/// Waits until the session's actor has failed too often to be started again,
+/// and says for it that the chat does not work any more.
+async fn given_up(session: Session) -> ChatWorks {
+    let mut chat = session.chat;
+    let ended = chat.wait_for(|status| status.state().is_terminal()).await;
+    if ended.is_err() {
+        // The sessions stop, and this with them.
+        std::future::pending::<()>().await;
+    }
+    ChatWorks {
+        conversation: session.conversation,
+        number: session.number,
+        works: false,
     }
 }
 

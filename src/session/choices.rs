@@ -184,7 +184,7 @@ pub(super) struct Choices {
 #[derive(Debug)]
 struct Saving {
     askers: Vec<OutboundEnvelope>,
-    _asking: BackgroundTurn,
+    asking: BackgroundTurn,
 }
 
 impl Choices {
@@ -221,6 +221,15 @@ impl Choices {
             return None;
         }
         Some(prepared)
+    }
+
+    /// Has the chat wait for no list and no save any more. Returns what is
+    /// to be ended.
+    pub(super) fn wait_for_nothing(&mut self) -> Option<BackgroundTurn> {
+        if let Some(limit) = self.limit.take() {
+            limit.cancel();
+        }
+        self.saving.take().map(|saving| saving.asking)
     }
 
     /// Whether the store is being asked to keep them.
@@ -699,6 +708,6 @@ pub(super) fn save(actor: &mut Chat) {
     let me = actor.handle().clone();
     actor.model.choices.saving = Some(Saving {
         askers,
-        _asking: BackgroundTurn::start(&me, saving),
+        asking: BackgroundTurn::start(&me, saving),
     });
 }

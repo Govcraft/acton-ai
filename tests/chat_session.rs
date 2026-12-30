@@ -236,6 +236,26 @@ async fn a_chat_says_which_others_work_while_it_is_open() {
     once(&other, at_work(&[])).await;
 }
 
+/// The runtime starts a chat's actor again a few times, and then gives up.
+#[tokio::test]
+async fn a_chat_that_cannot_go_on_does_not_count_as_working() {
+    let place = Place::new(Vec::new()).await;
+    let (main, other) = (place.open().await, place.open_named("other").await);
+    let works = |view: &View| *view.others_at_work == [other.conversation().clone()];
+    while let Some(chat) = other.running().await {
+        let command = Submit::new(Question::new("!sleep 60"));
+        chat.ask(command).await.expect("it answers");
+        once(&main, works).await;
+        chat.stop().await.expect("it stops");
+        once(&main, |view| view.others_at_work.is_empty()).await;
+    }
+
+    // The other one goes on as before.
+    say(&main, "!echo here").await;
+    let view = once(&main, |view| at_rest(view) && !view.rows.is_empty()).await;
+    assert_eq!(read(&view.rows), ["$ echo here: here"]);
+}
+
 #[tokio::test]
 async fn a_stopped_answer_is_kept_and_its_question_is_tried_again_in_place() {
     let slow = Round::text_by_word("This answer takes its time and is never read to its end")

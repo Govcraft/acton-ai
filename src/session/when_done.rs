@@ -155,8 +155,10 @@ pub(super) fn look(actor: &mut Chat) -> Doing {
 
 /// Waits for the last one to go who holds the chat open, if anybody does.
 pub(super) fn watch(actor: &mut Chat) {
-    let holders = actor.model.setup().holders.clone();
-    if holders.receiver_count() == 0 || actor.model.held_open.is_some() {
+    let setup = actor.model.setup();
+    let holders = setup.holders.clone();
+    let is_open = setup.stage.borrow().is_open();
+    if !is_open || holders.receiver_count() == 0 || actor.model.held_open.is_some() {
         return;
     }
     let gone = async move {

@@ -269,10 +269,19 @@ pub(super) struct Asking {
 struct OpenCall {
     desk: OutboundEnvelope,
     /// Waits for the call to be let go of.
-    _watching: BackgroundTurn,
+    watching: BackgroundTurn,
 }
 
 impl Asking {
+    /// Has nobody asked any more. Returns what is to be ended.
+    pub(super) fn wait_for_nothing(&mut self) -> Vec<BackgroundTurn> {
+        let Self {
+            watching, calls, ..
+        } = std::mem::take(self);
+        let calls = calls.into_values().map(|call| call.watching);
+        watching.into_iter().chain(calls).collect()
+    }
+
     /// Sends the person's answer to the desk.
     pub(super) fn answer(&mut self, answered: Answered, doing: &mut Doing) {
         if let Some(open) = self.calls.remove(&answered.ticket) {
@@ -317,7 +326,7 @@ pub(super) fn handlers(chat: &mut ManagedActor<Idle, ChatSession>) {
         };
         let open = OpenCall {
             desk: ctx.reply_envelope(),
-            _watching: BackgroundTurn::start(actor.handle(), gone),
+            watching: BackgroundTurn::start(actor.handle(), gone),
         };
         actor.model.asking_person.calls.insert(ticket, open);
         let asked = AskedCall {
@@ -470,6 +479,9 @@ pub(super) fn staff(actor: &mut Chat, doing: &mut Doing) {
     let setup = actor.model.setup();
     let me = actor.handle().clone();
     let asking = &mut actor.model.asking_person;
+    if !setup.stage.borrow().is_open() {
+        return;
+    }
     if setup.people.receiver_count() == 0 {
         asking.staffed = None;
         ask_through(&setup, None, doing);
