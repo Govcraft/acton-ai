@@ -392,6 +392,8 @@ pub struct Approvals {
     /// The chat's memory, which says what a fact reads. Written once when a
     /// chat has memory.
     memory: Arc<OnceLock<ActorHandle>>,
+    /// The mode as the desk publishes it, written once when it opens.
+    published: Arc<OnceLock<watch::Receiver<ApprovalMode>>>,
 }
 
 /// How long a question waits for the store to say what a fact reads. The
@@ -482,6 +484,7 @@ impl Approvals {
             never_unasked: false,
             desk: Arc::new(OnceLock::new()),
             memory: Arc::new(OnceLock::new()),
+            published: Arc::new(OnceLock::new()),
         }
     }
 
@@ -633,6 +636,8 @@ impl Approvals {
         desk.model.listed = listed;
         desk.model.never_unasked = self.never_unasked;
         desk.model.secrets = secrets;
+        let (publish, published) = watch::channel(desk.model.mode());
+        desk.model.publish = Some(publish);
 
         desk.mutate_on::<Decide>(|actor, ctx| {
             let Decide { invocation, leash } = ctx.message().clone();
@@ -741,6 +746,7 @@ impl Approvals {
         });
         desk.handle().subscribe::<ConfigHeld>().await;
 
+        let _ = self.published.set(published);
         let _ = self.desk.set(desk.start().await);
     }
 
@@ -887,6 +893,17 @@ impl Approvals {
     pub async fn mode(&self) -> Option<ApprovalMode> {
         let desk = self.desk.get()?;
         desk.ask(Mode).await.ok().map(|ModeIs(mode)| mode)
+    }
+
+    /// The same mode for a screen that shows it: the latest one, and word of
+    /// each change until the runtime stops. `None` where no desk is open.
+    ///
+    /// Go by this and not by the `cli.approval` that the settings list. A
+    /// runtime launched [`beside`](crate::prelude::ActonAIBuilder::beside)
+    /// another one can rule by a stricter mode than the settings they share.
+    #[must_use]
+    pub fn watch_mode(&self) -> Option<watch::Receiver<ApprovalMode>> {
+        self.published.get().cloned()
     }
 
     /// Decides one call. This is the body of the tool-approval hook.
@@ -1291,6 +1308,8 @@ struct Desk {
     listed: Option<Vec<String>>,
     /// Whether a mode that asks nothing asks all the same.
     never_unasked: bool,
+    /// Where the mode in force is read from outside.
+    publish: Option<watch::Sender<ApprovalMode>>,
     /// Who answers for every conversation with nobody of its own.
     everyone: Post,
     /// Who answers for one conversation. A post is here only while it is
@@ -1540,8 +1559,12 @@ impl Desk {
     /// they waved through an hour ago is part of that.
     fn set_mode(&mut self, mode: Option<ApprovalMode>) {
         self.named = mode;
-        if self.mode() == ApprovalMode::Deny {
+        let mode = self.mode();
+        if mode == ApprovalMode::Deny {
             self.remembered.clear();
+        }
+        if let Some(publish) = &self.publish {
+            publish.send_if_modified(|published| std::mem::replace(published, mode) != mode);
         }
     }
 

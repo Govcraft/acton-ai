@@ -676,9 +676,14 @@ async fn a_stricter_mode_gives_way_to_a_person_and_comes_back() {
     let ask = in_mode(&server, Some("ask"));
     let approvals = Approvals::as_configured();
     let (one, approvals) = with_a_desk(&home, &ask, approvals, "beside-back-one").await;
+    // For a screen, which the shared settings would tell another mode.
+    let mut shown = approvals.watch_mode().expect("the desk is open");
+    assert_eq!(*shown.borrow_and_update(), ApprovalMode::Ask);
 
     assert!(sets_the_mode(&one, ApprovalMode::Auto).await, "it loosens");
     assert_eq!(approvals.mode().await, Some(ApprovalMode::Auto));
+    assert!(shown.has_changed().expect("the desk is open"));
+    assert_eq!(*shown.borrow_and_update(), ApprovalMode::Auto);
     let ended = home.end_for_this_run(MODE, Caller::Person).await;
     let ended = ended.expect("the keeper answers");
     assert!(
@@ -686,7 +691,9 @@ async fn a_stricter_mode_gives_way_to_a_person_and_comes_back() {
         "{ended:?}"
     );
     assert_eq!(approvals.mode().await, Some(ApprovalMode::Ask));
+    assert_eq!(*shown.borrow_and_update(), ApprovalMode::Ask);
     stop([one, home]).await;
+    shown.changed().await.expect_err("the desk has stopped");
 }
 
 /// Nobody named a mode for the first one. The one that a runtime brings is
