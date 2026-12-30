@@ -1431,3 +1431,42 @@ fn a_chat_that_closes_when_done_still_does_after_it_is_taken_up() {
     assert_eq!(still_open(&rules), Some(StillOpen::Works));
     assert_eq!(rules.apply(Event::Started), [Effect::Close]);
 }
+
+#[test]
+fn a_turn_shows_that_its_request_or_its_agents_wait_for_room() {
+    let mut rules = Rules::default();
+    let (turn, ..) = asked(&submit(&mut rules, "one").1);
+    let agent = TurnId::new();
+    let waits = |rules: &mut Rules, turn: &TurnId, by: &TurnId| {
+        let (turn, by) = (turn.clone(), by.clone());
+        assert_eq!(rules.apply(Event::WaitsForRoom { turn, by }), []);
+    };
+    let over = |rules: &mut Rules, by: &TurnId| {
+        assert_eq!(rules.apply(Event::WaitForRoomOver { by: by.clone() }), []);
+    };
+    let shown = |rules: &Rules| {
+        let turn = rules.view().turn.expect("runs");
+        (turn.step, turn.agents_waiting_for_room)
+    };
+
+    // What waits for the turn of another chat is not this one's.
+    waits(&mut rules, &TurnId::new(), &agent);
+    assert_eq!(shown(&rules), (Step::Sending, 0));
+
+    waits(&mut rules, &turn, &turn);
+    assert_eq!(shown(&rules), (Step::WaitingForRoom, 0));
+    over(&mut rules, &turn);
+    assert_eq!(shown(&rules), (Step::Sending, 0));
+
+    waits(&mut rules, &turn, &agent);
+    assert_eq!(shown(&rules), (Step::Sending, 1));
+    waits(&mut rules, &turn, &turn);
+    assert_eq!(shown(&rules), (Step::WaitingForRoom, 1));
+    assert!(rules.waits_for_room(&agent) && rules.waits_for_room(&turn));
+
+    let row = rules.view().turn.expect("runs").row;
+    let _ = rules.apply(Event::StopRequested { row });
+    assert_eq!(shown(&rules).0, Step::Stopping, "it is being stopped now");
+    over(&mut rules, &agent);
+    assert_eq!(shown(&rules).1, 0);
+}

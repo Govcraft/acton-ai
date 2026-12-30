@@ -189,6 +189,36 @@ fn done() -> Ending {
 }
 
 #[test]
+fn a_wait_near_a_cap_shows_until_the_request_goes_out() {
+    let mut chat = Sitting::new();
+    chat.enter("go on");
+    let own = chat.turn();
+    let waits = |chat: &mut Sitting, by: &TurnId| {
+        let (turn, by) = (chat.turn(), by.clone());
+        chat.apply(Event::WaitsForRoom { turn, by });
+    };
+
+    waits(&mut chat, &own);
+    assert!(chat.shows("Waits for other requests to finish"));
+    // Why is left out where there is little room, and how to stop it stays.
+    assert!(chat.shows("finish 0s · esc to stop"));
+    chat.apply(Event::WaitForRoomOver { by: own });
+    assert!(!chat.shows("Waits for"));
+    assert!(chat.shows("Waiting for the model"));
+
+    chat.calls("one");
+    let agents = [TurnId::new(), TurnId::new()];
+    waits(&mut chat, &agents[0]);
+    assert!(chat.shows("Running bash"));
+    assert!(chat.shows("1 agent waits for other requests"));
+    waits(&mut chat, &agents[1]);
+    assert!(chat.shows("2 agents wait for other requests"));
+
+    chat.press(KeyCode::Esc);
+    assert!(chat.shows("Stopping"));
+}
+
+#[test]
 fn enter_sends_the_message_and_shows_it_above() {
     let mut chat = Sitting::new();
     type_text(&mut chat.screen, "fix the median", chat.now);

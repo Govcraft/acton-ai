@@ -27,7 +27,7 @@ use super::agents_md::{self, AgentsDesk};
 use super::screen::{search_setup_hint, went_without, Finished, NOT_HELD};
 use super::skills::{self, Skills};
 use super::style::Theme;
-use super::turn_news::{Drawn, News};
+use super::turn_news::{waits_for_room, Drawn, News};
 use super::{ansi, question, render, spinner, tool_render, unless};
 use crate::approval::desk::{Answered, Guard};
 use crate::cli::error::SENT_NOTHING;
@@ -395,6 +395,8 @@ struct Shown {
     drawn: Drawn,
     /// Whether what the turn goes without was said.
     began: bool,
+    /// Whether it was said that a request waits, while one does.
+    waits: bool,
 }
 
 impl<'a> Turns<'a> {
@@ -464,6 +466,7 @@ impl<'a> Turns<'a> {
             rows: before.rows.iter().map(|row| row.id.clone()).collect(),
             drawn: Drawn::default(),
             began: false,
+            waits: false,
         };
         // What was asked of a service before is not about this turn.
         forget_failed_requests();
@@ -698,6 +701,9 @@ impl<'a> Turns<'a> {
         if let Some(running) = running {
             let news = shown.drawn.running(running);
             pieces.extend(news.iter().filter_map(Piece::of));
+            let waits = waits_for_room(running);
+            let waited = std::mem::replace(&mut shown.waits, waits.is_some());
+            pieces.extend(waits.filter(|_| !waited).map(Piece::Said));
         } else if let Some(last) = view.last_turn.as_ref().filter(|_| over) {
             turn = Some(last.turn.clone());
             let answer = view.rows.iter().find(|row| row.id == last.row);

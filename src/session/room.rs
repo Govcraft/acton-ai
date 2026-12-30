@@ -5,11 +5,9 @@
 //! until that one has been asked.
 
 use super::chat::{publish, ChatSession};
-use crate::messages::TurnLifecycle;
 use crate::providers::ProviderInfo;
 use crate::record::HistoryRoom;
 use crate::types::TurnId;
-use acton_reactive::prelude::*;
 
 /// What is known of the room in one open chat.
 #[derive(Clone, Debug, Default)]
@@ -67,27 +65,11 @@ impl Gauge {
     }
 }
 
-pub(super) fn handlers(chat: &mut ManagedActor<Idle, ChatSession>) {
-    // The engine tells of every turn it runs, those of agents and other
-    // chats too.
-    chat.mutate_on_sync::<TurnLifecycle>(|actor, ctx| {
-        let TurnLifecycle::ContextMeasured {
-            turn_id,
-            history_tokens,
-            history_room,
-            ..
-        } = ctx.message()
-        else {
-            return;
-        };
-        let room = HistoryRoom {
-            used: *history_tokens,
-            available: *history_room,
-        };
-        if actor.model.carried.gauge.measured(turn_id, room) {
-            publish(&mut actor.model);
-        }
-    });
+/// How full it is, for the turn that was measured.
+pub(super) fn measured(model: &mut ChatSession, turn: &TurnId, room: HistoryRoom) {
+    if model.carried.gauge.measured(turn, room) {
+        publish(model);
+    }
 }
 
 #[cfg(test)]

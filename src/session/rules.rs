@@ -31,7 +31,7 @@ use crate::shell::command_in;
 use crate::skills::SkillsTold;
 use crate::types::{ProposalId, TurnId};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -122,6 +122,19 @@ pub enum Event {
         /// Whether it is in the place of a request that broke off or
         /// failed, whose words are not part of the answer.
         starts_over: bool,
+    },
+    /// A request of the turn, or of one that works for it, waits until
+    /// others on their way have ended.
+    WaitsForRoom {
+        /// The turn.
+        turn: TurnId,
+        /// The turn whose request waits: the same one, or an agent's.
+        by: TurnId,
+    },
+    /// The request of this turn does not wait any more, or the turn is over.
+    WaitForRoomOver {
+        /// The turn whose request waited.
+        by: TurnId,
     },
     /// The model wrote something.
     Wrote {
@@ -603,6 +616,9 @@ struct LiveTurn {
     /// What the person was asked for agents that work for this turn.
     for_agents: Vec<AgentCall>,
     added: Vec<Added>,
+    /// The turns with a request that waits for room under a cap: this one,
+    /// or those of agents that work for it.
+    waits_for_room: HashSet<TurnId>,
     step: Step,
     /// How it ends when it was stopped because the chat closed.
     closed_as: Option<Ending>,
@@ -676,13 +692,17 @@ impl LiveTurn {
         let works = self.tools.iter().any(|tool| tool.result.is_none());
         match self.step {
             Step::Stopping => Step::Stopping,
+            _ if self.waits_for_room.contains(&self.turn) => Step::WaitingForRoom,
             _ if works => Step::Working,
             step => step,
         }
     }
 
     fn view(&self) -> RunningTurn {
+        let waiting = self.waits_for_room.iter();
+        let agents_waiting_for_room = waiting.filter(|by| **by != self.turn).count();
         RunningTurn {
+            agents_waiting_for_room,
             row: self.row.clone(),
             turn: self.turn.clone(),
             text: Arc::from(self.text.as_str()),
@@ -775,6 +795,7 @@ impl Rules {
                 early: HashMap::new(),
                 for_agents: turn.for_agents.to_vec(),
                 added: turn.added.to_vec(),
+                waits_for_room: HashSet::new(),
                 step: Step::Stopping,
                 closed_as: view.closing.then_some(Ending::Left),
                 since: turn.since,
@@ -827,6 +848,19 @@ impl Rules {
             Some(Running::Turn(live)) => Some(live.step()),
             _ => None,
         }
+    }
+
+    /// The turn that runs.
+    pub(super) fn running_turn(&self) -> Option<&TurnId> {
+        match &self.running {
+            Some(Running::Turn(live)) => Some(&live.turn),
+            _ => None,
+        }
+    }
+
+    /// Whether a request of `turn` waits for room, for the turn that runs.
+    pub(super) fn waits_for_room(&self, turn: &TurnId) -> bool {
+        matches!(&self.running, Some(Running::Turn(live)) if live.waits_for_room.contains(turn))
     }
 
     /// Whether what waits is held until the person sends it.
@@ -1033,6 +1067,16 @@ impl Rules {
             Event::RoundStarted { turn, starts_over } => {
                 if let Some(live) = self.at_work(&turn) {
                     live.round_started(starts_over);
+                }
+            }
+            Event::WaitsForRoom { turn, by } => {
+                if let Some(live) = self.at_work(&turn) {
+                    live.waits_for_room.insert(by);
+                }
+            }
+            Event::WaitForRoomOver { by } => {
+                if let Some(Running::Turn(live)) = &mut self.running {
+                    live.waits_for_room.remove(&by);
                 }
             }
             Event::Wrote { turn, text } => {
@@ -1394,6 +1438,7 @@ impl Rules {
             early: HashMap::new(),
             for_agents: Vec::new(),
             added: Vec::new(),
+            waits_for_room: HashSet::new(),
             closed_as: None,
             step: Step::Sending,
             since: at,

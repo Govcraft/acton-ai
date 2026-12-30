@@ -316,6 +316,10 @@ pub struct RunningTurn {
     pub for_agents: Arc<[AgentCall]>,
     /// What the person added while it ran, and the model has read.
     pub added: Arc<[Added]>,
+    /// How many agents that work for it can't go on for now: a request of
+    /// theirs waits as one of the turn's own does with
+    /// [`Step::WaitingForRoom`]. The calls they answer still run.
+    pub agents_waiting_for_room: usize,
     /// What the turn is doing.
     pub step: Step,
     /// When the question was sent, on the runtime's clock.
@@ -333,6 +337,11 @@ pub enum Step {
     Thinking,
     /// The model writes.
     Answering,
+    /// The next request waits until others on their way have ended, of this
+    /// chat or of others. Together they could cross a spending cap, which is
+    /// not reached. It goes by itself. See
+    /// [`ConversationBuilder::wait_for_room`](crate::conversation::ConversationBuilder::wait_for_room).
+    WaitingForRoom,
     /// At least one tool runs.
     Working,
     /// The person asked to stop it, and it has not ended yet. A tool
@@ -440,6 +449,7 @@ mod tests {
                 ]),
                 for_agents: Arc::default(),
                 added: Arc::default(),
+                agents_waiting_for_room: 0,
                 round_at: 0,
                 step: Step::Working,
                 since: EventTime::wall_clock(),

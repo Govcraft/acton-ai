@@ -870,6 +870,7 @@ mod tests {
                 tools: Arc::default(),
                 for_agents: Arc::default(),
                 added: Arc::default(),
+                agents_waiting_for_room: 0,
                 step: Step::Answering,
                 since: EventTime::parse_rfc3339("2026-12-28T10:00:00Z").expect("a time"),
             }),

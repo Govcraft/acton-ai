@@ -262,6 +262,8 @@ enum Block {
 enum Step {
     /// A request is with the model and nothing has come back.
     Waiting,
+    /// A request waits for others on their way, near a spending cap.
+    Room,
     /// The answer is arriving.
     Writing,
     /// A tool is running.
@@ -290,6 +292,8 @@ struct Turn {
     /// Set by the first interrupt, so a second key press is not a second
     /// interrupt.
     stopping: bool,
+    /// How many agents at work for it wait as [`Step::Room`] does.
+    agents_waiting: usize,
     tools: usize,
     tokens_in: u64,
     tokens_out: u64,
@@ -888,6 +892,7 @@ impl Screen {
             step_began: now,
             heard: now,
             stopping: false,
+            agents_waiting: 0,
             tools: 0,
             tokens_in: 0,
             tokens_out: 0,
@@ -3035,8 +3040,9 @@ impl Screen {
         gauge
     }
 
-    /// What is happening now, for how long, and how to stop it.
-    fn turn_status(&self, turn: &Turn, now: Instant, with_turn_time: bool) -> Line {
+    /// What is happening now, for how long, and how to stop it. With `all`
+    /// also what can be left out where there is little room.
+    fn turn_status(&self, turn: &Turn, now: Instant, all: bool) -> Line {
         let step_for = now.saturating_duration_since(turn.step_began);
         let turn_for = now.saturating_duration_since(turn.began);
         let silent_for = now.saturating_duration_since(turn.heard);
@@ -3077,6 +3083,16 @@ impl Screen {
                     row.push(Tone::Busy, format!("{spin} Waiting for the model"));
                     row.push(Tone::Dim, format!(" {step_took}"));
                 }
+                Step::Room => {
+                    row.push(
+                        Tone::Busy,
+                        format!("{spin} Waits for other requests to finish"),
+                    );
+                    row.push(Tone::Dim, format!(" {step_took}"));
+                    if all {
+                        row.push(Tone::Dim, " · together they could cross the cap");
+                    }
+                }
                 Step::Writing if silent_for >= QUIET_MODEL => {
                     row.push(
                         Tone::Busy,
@@ -3101,12 +3117,15 @@ impl Screen {
                     };
                     row.push(Tone::Busy, format!("{spin} {what}"));
                     row.push(Tone::Dim, format!(" {step_took}"));
+                    if let Some(waiting) = agents_waiting(turn.agents_waiting) {
+                        row.push(Tone::Dim, format!(" · {waiting}"));
+                    }
                 }
             }
         }
         // The turn's own time, once this step is not the whole of it.
         let earlier = turn.step_began.saturating_duration_since(turn.began);
-        if with_turn_time && earlier >= Duration::from_secs(1) {
+        if all && earlier >= Duration::from_secs(1) {
             row.push(
                 Tone::Dim,
                 format!(" · turn {}", elapsed(turn_for.as_secs())),
@@ -3126,6 +3145,15 @@ impl Screen {
             row.push(Tone::Dim, esc);
         }
         row
+    }
+}
+
+/// What the status row says of the agents whose requests wait for others.
+fn agents_waiting(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 agent waits for other requests".to_string()),
+        count => Some(format!("{count} agents wait for other requests")),
     }
 }
 
