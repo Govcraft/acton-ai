@@ -34,10 +34,11 @@ use crate::error::ActonAIError;
 pub(crate) use acton_inference_accounting::budget::{
     counted_tokens, crossings, decide, status, Spend,
 };
+pub(crate) use acton_inference_accounting::room_taken;
 use acton_inference_accounting::Budget as SpendingBudget;
 pub use acton_inference_accounting::{
-    BudgetConfig, BudgetDecision, BudgetEvent, BudgetScope, BudgetStatus, DollarCap, ScopeStatus,
-    SharedTokenCap, TokenStatus, TokensCapped, DEFAULT_WARN_AT_PERCENT,
+    BudgetConfig, BudgetDecision, BudgetEvent, BudgetScope, BudgetStatus, CapOn, DollarCap,
+    RoomTaken, ScopeStatus, SharedTokenCap, TokenStatus, TokensCapped, DEFAULT_WARN_AT_PERCENT,
 };
 use acton_reactive::prelude::*;
 use std::path::{Path, PathBuf};

@@ -468,6 +468,9 @@ impl Ready {
         if let Some(most) = self.settled.rules.max_rounds {
             prompt = prompt.max_tool_rounds(most);
         }
+        if input.trial_of().is_some() {
+            prompt = prompt.wait_for_room();
+        }
         if !input.said_before.is_empty() {
             let said = input.said_before.iter().cloned();
             prompt = prompt.messages(said.chain([Message::user(message)]));

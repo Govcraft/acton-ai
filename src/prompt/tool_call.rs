@@ -666,6 +666,7 @@ fn hand_over(
             call: call.clone(),
             keeper: step.keeper.clone(),
             counts,
+            waits_for_room: step.origin.waits_for_room,
         },
         recorder: step.recorder.clone(),
         files: step.files.clone(),

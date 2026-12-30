@@ -236,13 +236,144 @@ async fn two_at_once_do_not_cross_a_cap_with_a_ledger() {
 }
 
 /// $1.00 for everything, and a provider whose answer may cost $0.75.
-fn with_a_ledger(server: &MockServer, dir: &Path) -> String {
+fn room_for_one(server: &MockServer) -> String {
     format!(
-        "{}max_tokens = 50000\n{}[budget]\ntotal_usd = 1.00\nledger = {}\n",
+        "{}max_tokens = 50000\n{}[budget]\ntotal_usd = 1.00\n",
         provider_toml("claude", server, "sonnet"),
         priced("claude"),
-        quoted(&dir.join("spend.db"))
     )
+}
+
+/// The same with a ledger.
+fn with_a_ledger(server: &MockServer, dir: &Path) -> String {
+    let ledger = quoted(&dir.join("spend.db"));
+    format!("{}ledger = {ledger}\n", room_for_one(server))
+}
+
+type Turn = tokio::task::JoinHandle<Result<CollectedResponse, ActonAIError>>;
+
+/// Two runtimes on one set of books, and a request of the first that is on
+/// its way and doesn't end by itself. What the server says after that is
+/// `next`.
+async fn one_on_its_way(
+    next: impl IntoIterator<Item = Round>,
+    name: &str,
+) -> (MockServer, [ActonAI; 3], Turn) {
+    // It says one word and stays silent for longer than the test runs.
+    let slow = Round::text_by_word("one two").paced(std::time::Duration::from_secs(600));
+    let rounds = std::iter::once(slow).chain(next).collect();
+    let server = MockServer::start(rounds).await;
+    let toml = room_for_one(&server);
+    let home = home_from(&toml, &format!("{name}-home")).await;
+    let one = beside(&home, &toml, &format!("{name}-one")).await;
+    let two = beside(&home, &toml, &format!("{name}-two")).await;
+    let works = one.clone();
+    let turn = tokio::spawn(async move { works.prompt("go").collect().await });
+    while server.request_count() == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    (server, [one, two, home], turn)
+}
+
+/// Without a ledger what is on its way counts as well. The refusal says that
+/// it is about the others and not about what is spent, and the one that is
+/// cancelled gives its share back.
+#[tokio::test]
+async fn a_request_is_refused_beside_one_that_could_use_up_the_cap() {
+    let (server, [one, two, home], turn) =
+        one_on_its_way([Round::text("here")], "beside-taken").await;
+
+    for ai in [&two, &one, &home] {
+        let refused = ai.prompt("go").collect().await.expect_err("no room");
+        assert!(
+            matches!(refused.kind, ActonAIErrorKind::OthersOnTheirWay(_)),
+            "{refused}"
+        );
+        assert!(refused.is_budget_exceeded());
+        let said = refused.to_string();
+        assert!(said.contains("other requests on their way"), "{said}");
+        assert!(said.contains("$0.00 is spent"), "{said}");
+    }
+    assert_eq!(server.request_count(), 1);
+
+    turn.abort();
+    let answer = two.prompt("go").wait_for_room().collect().await;
+    assert_eq!(answer.expect("there is room again").text, "here");
+    stop([one, two, home]).await;
+}
+
+/// A runtime that stops takes its requests with it.
+#[tokio::test]
+async fn a_runtime_that_is_shut_down_gives_its_share_back() {
+    let (_server, [one, two, home], turn) =
+        one_on_its_way([Round::text("here")], "beside-share").await;
+    let asks = two.clone();
+    let waiting = tokio::spawn(async move { asks.prompt("go").wait_for_room().collect().await });
+
+    stop([one]).await;
+
+    turn.await.expect("no panic").expect_err("it was cut short");
+    let answer = waiting.await.expect("no panic");
+    assert_eq!(answer.expect("there is room again").text, "here");
+    stop([two, home]).await;
+}
+
+/// The books of a request that waits can close, and its own runtime can.
+#[tokio::test]
+async fn a_request_that_waits_ends_with_the_runtime() {
+    let (server, [one, two, home], turn) = one_on_its_way([], "beside-ends").await;
+    let asks = two.clone();
+    let waiting = tokio::spawn(async move { asks.prompt("go").wait_for_room().collect().await });
+
+    stop([home]).await;
+
+    let error = waiting.await.expect("no panic");
+    error.expect_err("nobody counts");
+    assert_eq!(server.request_count(), 1);
+    turn.abort();
+    stop([one, two]).await;
+}
+
+/// A cap that a person raises has room at once for what waits.
+#[tokio::test]
+async fn a_request_that_waits_goes_when_the_cap_is_raised() {
+    let (_server, [one, two, home], turn) =
+        one_on_its_way([Round::text("here")], "beside-raised").await;
+    let asks = two.clone();
+    let waiting = tokio::spawn(async move { asks.prompt("go").wait_for_room().collect().await });
+
+    let raised = set(&home, &CAP, 2.00).await;
+    if let SettingsOutcome::Held { ticket, .. } = raised {
+        home.confirm_settings(ticket).await.expect("it is made");
+    }
+
+    let answer = waiting.await.expect("no panic");
+    assert_eq!(answer.expect("there is room").text, "here");
+    turn.abort();
+    stop([one, two, home]).await;
+}
+
+/// What a request cost is on the books before the next one of the same turn
+/// is asked about, so a turn is not in its own way.
+#[tokio::test]
+async fn a_turn_of_many_rounds_is_not_in_its_own_way() {
+    let calls = (0..5).map(|n| {
+        let round = Round::tool_call(&format!("call_{n}"), "echo", json!({"value": n}));
+        round.with_usage(10_000, 0)
+    });
+    let rounds = calls.chain([Round::text("done").with_usage(10_000, 0)]);
+    let server = MockServer::start(rounds.collect()).await;
+    let toml = room_for_one(&server);
+    let home = home_from(&toml, "beside-rounds-home").await;
+    let one = beside(&home, &toml, "beside-rounds-one").await;
+
+    let prompt = one.prompt("go");
+    let prompt = prompt.with_tool(echo(), |arguments| async move { Ok(arguments) });
+    let answer = prompt.collect().await.expect("there is room");
+
+    assert_eq!(answer.text, "done");
+    assert_eq!(spent(&home).await, 180_000);
+    stop([one, home]).await;
 }
 
 /// What `ai`'s budget counts under its cap over everything.
@@ -720,12 +851,7 @@ async fn calls_a_tool(ai: &ActonAI) {
 }
 
 /// Starts a turn in `ai` whose tool waits until it is told to go on.
-async fn stands_still(
-    ai: &ActonAI,
-) -> (
-    tokio::task::JoinHandle<Result<CollectedResponse, ActonAIError>>,
-    tokio::sync::oneshot::Sender<()>,
-) {
+async fn stands_still(ai: &ActonAI) -> (Turn, tokio::sync::oneshot::Sender<()>) {
     let (reached, runs) = tokio::sync::oneshot::channel::<()>();
     let (go_on, waits) = tokio::sync::oneshot::channel::<()>();
     let held = std::sync::Mutex::new(Some((reached, waits)));
