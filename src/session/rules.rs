@@ -1224,13 +1224,13 @@ impl Rules {
         self.live(turn).filter(|live| live.step != Step::Stopping)
     }
 
-    /// Whether something has to end before the next thing starts.
     /// Whether a turn or a command runs, or a tool of one still lets go.
     pub(super) fn works(&self) -> bool {
         let runs = matches!(self.running, Some(Running::Turn(_) | Running::Command(_)));
         runs || !self.settling.is_empty()
     }
 
+    /// Whether something has to end before the next thing starts.
     fn is_busy(&self) -> bool {
         self.running.is_some() || self.saving.is_some() || self.going_back != GoingBack::No
     }
